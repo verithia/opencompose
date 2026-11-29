@@ -33,6 +33,9 @@ const BUILDS = {
   background: { stage: "background", label: "", done: 21, total: 54, generation: 3, progress: 412 },
   instrument: { stage: "instruments", label: "Pad With A Long Preset Name", done: 2, total: 54, generation: 3, progress: 40 },
 };
+// A project name long enough to fill the bar's centre track.
+const LONG_PROJECT = "QA Dark Sidebar With An Arrangement Name That Runs Long";
+
 // The first instruments of a cold Play, before any of them is named.
 const FOREGROUND = { stage: "instruments", label: "", done: 0, total: 14, generation: 4, progress: 0 };
 
@@ -124,6 +127,8 @@ async function measure(engine: string, body: string, viewport: { width: number; 
       const left = document.querySelector(".status-left")!.getBoundingClientRect();
       const right = document.querySelector(".status-right")!.getBoundingClientRect();
       const name = document.querySelector<HTMLElement>(".build-progress-name");
+      const project = document.querySelector(".status-project")!.getBoundingClientRect();
+      const barWidth = Math.round(bar.width);
       return {
         // The transport state leads the left side and must survive the squeeze.
         state: {
@@ -132,6 +137,15 @@ async function measure(engine: string, body: string, viewport: { width: number; 
           insideBar: stateBox.left >= bar.left - 0.5 && stateBox.right <= left.left + 0.5,
         },
         overlap: right.left < left.right - 0.5,
+        barWidth,
+        // A box wider than its own track spills over its neighbours even when
+        // its text is clipped to the box.
+        project: {
+          left: Math.round(project.left),
+          right: Math.round(project.right),
+          overlapsState: project.left < stateBox.right - 0.5,
+          insideBar: project.left >= bar.left - 0.5 && project.right <= bar.right + 0.5,
+        },
         nameCut: name && name.getBoundingClientRect().width > 1 ? name.scrollWidth > name.clientWidth : null,
         compact: painted(".build-progress-compact") !== null,
         chip: whole(".status-chip.build-progress"),
@@ -160,11 +174,15 @@ describe("status bar while a project loads", () => {
     // 1147 points at 150 %: the sidebar floats over the main area.
     { name: "150 % narrow", viewport: { width: 764, height: 550 }, theme: "dark" },
     { name: "100 % light", viewport: { width: 1400, height: 900 }, theme: "light" },
+    // A bar just above the narrow rules, and a project name long enough to ask
+    // for more room than its track has.
+    { name: "100 % dark, long name", viewport: { width: 1120, height: 700 }, theme: "dark", sidebar: 320, longName: true },
   ];
-  for (const { name, viewport, theme, sidebar } of cases) {
+  for (const { name, viewport, theme, sidebar, longName } of cases) {
     const runs = ["chromium", "webkit"].flatMap((engine) => [...Object.keys(BUILDS), "foreground"].map((build) => [engine, build]));
     it.each(runs)(`${name}, %s: the %s chip and the transport time keep their text`, async (engine, build) => {
-      const body = sidebar === undefined ? markup[build] : markup[build].replace("width: 320px", `width: ${sidebar}px`);
+      const sized = sidebar === undefined ? markup[build] : markup[build].replace("width: 320px", `width: ${sidebar}px`);
+      const body = longName ? sized.replace(">QA Dark Sidebar<", `>${LONG_PROJECT}<`) : sized;
       if (sidebar !== undefined) expect(body).toContain(`width: ${sidebar}px`);
       const found = await measure(engine, body, viewport, theme);
       for (const part of [found.chip, found.time, found.history]) {
@@ -180,10 +198,12 @@ describe("status bar while a project loads", () => {
         insideBar: true,
       });
       expect(found.overlap).toBe(false);
+      expect(found.project, JSON.stringify(found.project)).toMatchObject({ overlapsState: false, insideBar: true });
       // The long preset name is the one that shows it was cut, unless the
       // bar is too narrow for any of it and the stage and count stand alone.
-      const narrow = viewport.width === 933;
+      // A narrow bar keeps the stage and count alone, whatever the window is.
       const named = build === "instrument";
+      const narrow = found.barWidth < 720;
       expect(found.compact).toBe(named && narrow);
       expect(found.nameCut).toBe(named && !narrow ? true : null);
     });
