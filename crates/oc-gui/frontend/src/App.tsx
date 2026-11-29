@@ -517,12 +517,14 @@ export default function App() {
 
           {/* Status bar */}
           <div class="status-bar">
+            {/* The transport state owns a grid track: whatever else crowds the
+                bar, it never shrinks. */}
+            <span class="status-chip strong status-state">{transportLabel()}</span>
             <div class="status-left">
               <Show when={store.error()}>
                 <span class="status-error selectable">{store.error()}</span>
               </Show>
               <Show when={!store.error()}>
-                <span class="status-chip strong">{transportLabel()}</span>
                 <span class="status-chip">{store.project.tracks.length} {i18n.t("status.tracks")}</span>
                 <span class="status-chip">{store.project.buses.length} {i18n.t("status.buses")}</span>
                 <span class="status-chip">{statusKey()}</span>
@@ -595,7 +597,9 @@ export default function App() {
                 {" / "}
                 {formatTime(store.transport().duration_seconds)}
               </span>
-              <Show when={store.loading()}>
+              {/* While instruments load, the loading chip already says why
+                  playback waits; a second chip would only take its room. */}
+              <Show when={store.loading() && !buildProgress()}>
                 <span class="status-chip loading">{i18n.t("status.rendering")}</span>
               </Show>
               <BuildProgressChip build={buildProgress()} />

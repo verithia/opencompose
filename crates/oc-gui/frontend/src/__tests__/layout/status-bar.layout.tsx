@@ -4,7 +4,8 @@
  * is a ~933 CSS px viewport, and the open DSL sidebar takes its width out of
  * the bar. The loading chip, the transport time and the history toggle must
  * keep their whole text there: the stage and count are what tell the user the
- * load is moving, and a chip squeezed to a sliver hides them.
+ * load is moving, and a chip squeezed to a sliver hides them. The transport
+ * state leading the bar stays whole as well, through a cold Play included.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { render } from "@solidjs/testing-library";
@@ -32,6 +33,8 @@ const BUILDS = {
   background: { stage: "background", label: "", done: 21, total: 54, generation: 3, progress: 412 },
   instrument: { stage: "instruments", label: "Pad With A Long Preset Name", done: 2, total: 54, generation: 3, progress: 40 },
 };
+// The first instruments of a cold Play, before any of them is named.
+const FOREGROUND = { stage: "instruments", label: "", done: 0, total: 14, generation: 4, progress: 0 };
 
 // The desktop app paints with WebKit; Chromium guards the shared rules too.
 const engines: Record<string, Browser> = {};
@@ -47,6 +50,8 @@ beforeAll(async () => {
     if (cmd === "take_startup_project") return null;
     if (cmd === "get_transport_state") return TRANSPORT_STOPPED();
     if (cmd === "project_build_progress") return build;
+    // The worker is still preparing the arrangement.
+    if (cmd === "transport_play") return new Promise(() => {});
     if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
     if (cmd === "history_page" || cmd === "list_recoveries" || cmd === "scan_plugins") return [];
     return {
@@ -72,6 +77,17 @@ beforeAll(async () => {
     }
     markup[name] = container.innerHTML;
   }
+  // A cold Play while the instruments load: the transport reads PLAY while the
+  // worker prepares the arrangement.
+  build = FOREGROUND;
+  void store.play();
+  const deadline = Date.now() + 3000;
+  while (!store.loading() || !store.transport().playing
+    || !container.querySelector(".build-progress-text")?.textContent?.includes(`/${FOREGROUND.total}`)) {
+    if (Date.now() > deadline) throw new Error("the foreground load never rendered");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  markup.foreground = container.innerHTML;
 });
 
 afterAll(async () => {
@@ -96,19 +112,25 @@ async function measure(engine: string, body: string, viewport: { width: number; 
         if (!element) return { selector, missing: true };
         const box = element.getBoundingClientRect();
         return {
+          text: element.textContent,
           selector,
           clipped: element.scrollWidth > element.clientWidth + 1,
           insideBar: box.left >= bar.left - 0.5 && box.right <= bar.right + 0.5,
           width: Math.round(box.width),
         };
       };
+      const state = document.querySelector<HTMLElement>(".status-state")!;
+      const stateBox = state.getBoundingClientRect();
       const left = document.querySelector(".status-left")!.getBoundingClientRect();
-      const state = document.querySelector(".status-left .status-chip.strong")!.getBoundingClientRect();
       const right = document.querySelector(".status-right")!.getBoundingClientRect();
       const name = document.querySelector<HTMLElement>(".build-progress-name");
       return {
         // The transport state leads the left side and must survive the squeeze.
-        stateVisible: state.left >= left.left - 0.5 && state.right <= left.right + 0.5,
+        state: {
+          text: state.textContent,
+          whole: state.scrollWidth <= state.clientWidth + 1 && stateBox.width > 1,
+          insideBar: stateBox.left >= bar.left - 0.5 && stateBox.right <= left.left + 0.5,
+        },
         overlap: right.left < left.right - 0.5,
         nameCut: name && name.getBoundingClientRect().width > 1 ? name.scrollWidth > name.clientWidth : null,
         compact: painted(".build-progress-compact") !== null,
@@ -124,17 +146,27 @@ async function measure(engine: string, body: string, viewport: { width: number; 
 }
 
 describe("status bar while a project loads", () => {
+  it("names a waiting Play once: the loading chip, not a second rendering chip", () => {
+    const bar = new DOMParser().parseFromString(markup.foreground, "text/html").querySelector(".status-bar")!;
+    expect(bar.querySelector(".status-chip.build-progress")).not.toBeNull();
+    expect(bar.querySelectorAll(".status-chip.loading:not(.build-progress)")).toHaveLength(0);
+  });
+
   const cases = [
     // 1400 x 900 points at 150 %, with the sidebar sharing the width.
     { name: "150 % dark", viewport: { width: 933, height: 600 }, theme: "dark" },
+    // The same window with the sidebar dragged wider: a ~500 px bar.
+    { name: "150 % dark, wide sidebar", viewport: { width: 933, height: 600 }, theme: "dark", sidebar: 420 },
     // 1147 points at 150 %: the sidebar floats over the main area.
     { name: "150 % narrow", viewport: { width: 764, height: 550 }, theme: "dark" },
     { name: "100 % light", viewport: { width: 1400, height: 900 }, theme: "light" },
   ];
-  for (const { name, viewport, theme } of cases) {
-    const runs = ["chromium", "webkit"].flatMap((engine) => Object.keys(BUILDS).map((build) => [engine, build]));
+  for (const { name, viewport, theme, sidebar } of cases) {
+    const runs = ["chromium", "webkit"].flatMap((engine) => [...Object.keys(BUILDS), "foreground"].map((build) => [engine, build]));
     it.each(runs)(`${name}, %s: the %s chip and the transport time keep their text`, async (engine, build) => {
-      const found = await measure(engine, markup[build], viewport, theme);
+      const body = sidebar === undefined ? markup[build] : markup[build].replace("width: 320px", `width: ${sidebar}px`);
+      if (sidebar !== undefined) expect(body).toContain(`width: ${sidebar}px`);
+      const found = await measure(engine, body, viewport, theme);
       for (const part of [found.chip, found.time, found.history]) {
         expect(part, JSON.stringify(part)).toMatchObject({ insideBar: true });
       }
@@ -142,13 +174,18 @@ describe("status bar while a project loads", () => {
       expect(found.time).toMatchObject({ clipped: false });
       expect(found.label, JSON.stringify(found)).toMatchObject({ clipped: false });
       expect(found.chip.width, JSON.stringify(found)).toBeGreaterThanOrEqual(180);
-      expect(found.stateVisible, JSON.stringify(found)).toBe(true);
+      expect(found.state, JSON.stringify(found)).toMatchObject({
+        text: build === "foreground" ? "PLAY" : "STOP",
+        whole: true,
+        insideBar: true,
+      });
       expect(found.overlap).toBe(false);
       // The long preset name is the one that shows it was cut, unless the
       // bar is too narrow for any of it and the stage and count stand alone.
       const narrow = viewport.width === 933;
-      expect(found.compact).toBe(build === "instrument" && narrow);
-      expect(found.nameCut).toBe(build === "instrument" && !narrow ? true : null);
+      const named = build === "instrument";
+      expect(found.compact).toBe(named && narrow);
+      expect(found.nameCut).toBe(named && !narrow ? true : null);
     });
   }
 });

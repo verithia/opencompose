@@ -119,11 +119,12 @@
 
 .status-bar {
   display: grid;
-  /* The left and centre tracks shrink: a centred project name must
+  /* The transport state leads in a track of its own that keeps its content.
+     The left and centre tracks shrink: a centred project name must
      ellipsize, not spill over both edges of a narrow window. The right track
      never goes below its content, so the transport time and the loading
      chip's stage and count stay readable; the left gives way instead. */
-  grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(auto, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto) minmax(auto, 1fr);
   align-items: center;
   gap: 8px;
   padding: 0 10px;
@@ -157,7 +158,11 @@
   overflow: hidden;
 }
 
-/* Counters and the transport state stay whole; the selection text is the one
+.status-state {
+  white-space: nowrap;
+}
+
+/* Counters stay whole; the selection text is the one
    that gives up characters before the row spills into the project name. */
 .status-left .status-chip {
   flex: 0 0 auto;
