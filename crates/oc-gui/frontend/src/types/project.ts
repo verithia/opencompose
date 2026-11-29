@@ -1,3 +1,5 @@
+import type { SettledTransport } from "./transport";
+
 /**
  * TypeScript types mirroring the Rust AST (opencompose_dsl::ast).
  * All types derive Serialize/Deserialize in Rust, so Tauri IPC
@@ -850,6 +852,8 @@ export interface ProjectSnapshot {
   duration_seconds: number;
   /** The recovery copy or previous version a restore applied. */
   restored_from?: string | null;
+  /** The paused cursor an edit left at the new end, while it rests there. */
+  settled_transport?: SettledTransport | null;
 }
 
 /** One recovery copy written by the autosave timer. */

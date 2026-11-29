@@ -3,6 +3,7 @@ import type { BarBeat, Effect, Project, ProjectSnapshot } from "../types/project
 import { createProjectClock } from "../utils/projectClock";
 import * as api from "./api";
 import type { AbSnapshot, AuditionSnapshot, TransportSnapshot } from "./api";
+import type { SettledTransport } from "../types/transport";
 import { pollAutomationReadouts } from "./automationReadout";
 import { pollAutomationWrites } from "./automationWrite";
 import { log } from "./log";
@@ -1200,28 +1201,45 @@ export function createPlaybackStore(
     setCursorActive(false);
   }
 
+  let settledGeneration: number | null = null;
+
   function adoptArrangementDuration(duration: number | undefined) {
     if (typeof duration !== "number") return;
-    const previous = arrangementSeconds;
-    if (duration !== previous) renditionBehind = true;
+    if (duration !== arrangementSeconds) renditionBehind = true;
     arrangementSeconds = duration;
     if (previewAnchor) previewAnchor.duration = duration;
     // Arrangement length arrives with the snapshot, so no render probe is needed.
-    // An arrangement shorter than the one before takes the cursor with it, as the
-    // worker does once it loads one; otherwise the bar pairs a new total with the
-    // old document's cursor, and an empty document reads `0:01.8 / 0:00.0`.
-    setTransport(current => {
-      const shorter = duration < previous && !current.playing && !previewAnchor
-        && current.position_seconds > duration;
-      if (!shorter) return { ...current, duration_seconds: duration };
-      const clock = transportClock();
-      return {
-        ...current,
-        duration_seconds: duration,
-        position_seconds: duration,
-        position_beats: clock ? clock.quarterAtSeconds(duration) : 0,
-      };
-    });
+    setTransport(current => ({ ...current, duration_seconds: duration }));
+  }
+
+  /**
+   * Show the transport an edit settled. The arrangement now ends before the
+   * old cursor, so the backend paused at the new end within the edit; its
+   * reply is the transport the user hears, and a poll that is late cannot
+   * bring the old cursor or the old load back.
+   */
+  function adoptSettledTransport(settled: SettledTransport) {
+    // Later snapshots repeat the settle while the cursor rests there.
+    if (settled.generation === settledGeneration) return;
+    settledGeneration = settled.generation;
+    // A Play still in flight reached the backend after this edit, so its
+    // reply, not this one, says what the transport does.
+    if (previewAnchor || playPending) return;
+    ++playbackEpoch;
+    setLoading(false);
+    stopTransportPoll();
+    releasePlayheadHold();
+    setTransport(current => ({
+      ...current,
+      playing: false,
+      position_seconds: settled.position_seconds,
+      position_beats: settled.position_beats,
+      duration_seconds: arrangementSeconds,
+      build: settled.build,
+    }));
+    lastPollTime = performance.now();
+    lastPollBeats = settled.position_beats;
+    setSmoothPositionBeats(settled.position_beats);
   }
 
   return {
@@ -1276,5 +1294,6 @@ export function createPlaybackStore(
     endPlaybackForProjectReplacement,
     resetPosition,
     adoptArrangementDuration,
+    adoptSettledTransport,
   };
 }

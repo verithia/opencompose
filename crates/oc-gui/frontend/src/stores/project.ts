@@ -147,6 +147,7 @@ const {
   endPlaybackForProjectReplacement,
   resetPosition,
   adoptArrangementDuration,
+  adoptSettledTransport,
 } = createPlaybackStore(project, applyWithUndo, setLoading, setError);
 
 /** User library entries, refreshed after every save and on project load. */
@@ -337,6 +338,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
   noteDocument(snap);
   clampTrackPicks(snap.project.tracks.length);
   adoptArrangementDuration(snap.duration_seconds);
+  if (snap.settled_transport) adoptSettledTransport(snap.settled_transport);
   // Update window title
   updateWindowTitle(snap.project.name, snap.file_path, snap.dirty);
   return true;

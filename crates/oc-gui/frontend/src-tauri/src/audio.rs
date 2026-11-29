@@ -190,6 +190,12 @@ pub struct AudioState {
     transport_status: Option<String>,
     /// A ProjectChanged has been sent and has not been observed as loaded yet.
     load_queued: bool,
+    /// Written length of the last document handed over, to tell a shorter one.
+    arrangement_seconds: Option<f64>,
+    /// The parked frame an edit moved the cursor to; see [`edit_cursor`].
+    settled_frame: Option<u64>,
+    /// How many times an edit has settled the cursor.
+    settles: u64,
     /// Newest FX-chain document waiting for the render thread. A drag replaces
     /// it, so one patch is in flight instead of one per input event.
     pending_chain: Option<Box<Project>>,
@@ -494,6 +500,9 @@ impl AudioState {
             first_block_start: None,
             transport_status: None,
             load_queued: false,
+            arrangement_seconds: None,
+            settled_frame: None,
+            settles: 0,
             pending_chain: None,
             #[cfg(test)]
             simulate_output: false,
@@ -1510,6 +1519,8 @@ impl AudioState {
             .take()
             .map_or(StartPath::Play, |(_, path)| path);
         self.first_block_start = Some((now_ns(), path));
+        // What plays is the length a later edit is compared with.
+        self.arrangement_seconds = crate::project_extent::arrangement_seconds(project).ok();
         let prepared =
             oc_engine::block_source::prepare_project(project, self.resource_root.as_deref())?;
         #[cfg(test)]
@@ -2625,6 +2636,9 @@ impl AudioState {
         project: &Project,
         rack_macro: Option<crate::render_thread::RackMacroEdit>,
     ) {
+        // Before the early returns: whether the worker gets this document now
+        // or on the next Play, the transport must not rest past its end.
+        self.settle_cursor_on(project);
         // Headless edits and file operations do not request hardware output.
         // Explicit transport commands prepare their own playback on demand.
         if !self.automatic_preload_allowed() {
@@ -4806,6 +4820,9 @@ fn default_soundfont_in(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     // AppImage), so Tauri's resolver gets the final say in setup().
     None
 }
+
+mod edit_cursor;
+pub use edit_cursor::SettledTransport;
 
 #[cfg(test)]
 mod tests;

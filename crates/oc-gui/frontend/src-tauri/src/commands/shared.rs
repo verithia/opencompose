@@ -39,6 +39,10 @@ pub struct ProjectSnapshot {
     /// snapshot answers a restore.
     #[serde(default)]
     pub restored_from: Option<String>,
+    /// Present while the transport rests where this or an earlier edit put
+    /// it, because the arrangement now ends before the old cursor.
+    #[serde(default)]
+    pub settled_transport: Option<crate::audio::SettledTransport>,
 }
 
 /// Check the observed target authority under the same lock as membership minting.
@@ -76,6 +80,7 @@ pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
         revision: inner.revision,
         parameter_target_stamp: inner.undo.parameter_target_stamp().cloned(),
         restored_from: None,
+        settled_transport: inner.audio.settled_transport(&inner.project),
     }
 }
 
