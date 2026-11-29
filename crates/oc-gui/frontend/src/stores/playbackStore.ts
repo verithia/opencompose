@@ -1202,11 +1202,26 @@ export function createPlaybackStore(
 
   function adoptArrangementDuration(duration: number | undefined) {
     if (typeof duration !== "number") return;
-    if (duration !== arrangementSeconds) renditionBehind = true;
+    const previous = arrangementSeconds;
+    if (duration !== previous) renditionBehind = true;
     arrangementSeconds = duration;
     if (previewAnchor) previewAnchor.duration = duration;
     // Arrangement length arrives with the snapshot, so no render probe is needed.
-    setTransport(current => ({ ...current, duration_seconds: duration }));
+    // An arrangement shorter than the one before takes the cursor with it, as the
+    // worker does once it loads one; otherwise the bar pairs a new total with the
+    // old document's cursor, and an empty document reads `0:01.8 / 0:00.0`.
+    setTransport(current => {
+      const shorter = duration < previous && !current.playing && !previewAnchor
+        && current.position_seconds > duration;
+      if (!shorter) return { ...current, duration_seconds: duration };
+      const clock = transportClock();
+      return {
+        ...current,
+        duration_seconds: duration,
+        position_seconds: duration,
+        position_beats: clock ? clock.quarterAtSeconds(duration) : 0,
+      };
+    });
   }
 
   return {

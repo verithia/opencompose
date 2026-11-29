@@ -388,6 +388,50 @@ describe("transport polling", () => {
       await store.stop();
     });
 
+    it("an empty draft applied while stopped takes the cursor with it", async () => {
+      await store.stop();
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "get_project") return { ...makeSnapshot(), duration_seconds: 54 };
+        if (cmd === "update_dsl") return { ...makeSnapshot({ tracks: [] }), duration_seconds: 0 };
+        if (cmd === "transport_play") return { ...TRANSPORT_PLAYING(), position_seconds: 1.8, duration_seconds: 54 };
+        if (cmd === "transport_pause") return { ...TRANSPORT_STOPPED(), position_seconds: 1.8, duration_seconds: 54 };
+        return { ...TRANSPORT_STOPPED(), position_seconds: 1.8, duration_seconds: 54 };
+      });
+      await store.initProject();
+      await store.play();
+      await vi.advanceTimersByTimeAsync(100);
+      await store.pause();
+      expect(store.transport().position_seconds).toBe(1.8);
+      await store.updateDsl("@project\n  tempo: 120\n");
+      // A total of zero with a cursor from the previous arrangement says two
+      // different documents at once.
+      expect(store.transport().duration_seconds).toBe(0);
+      expect(store.transport().position_seconds).toBe(0);
+      expect(store.transport().position_beats).toBe(0);
+    });
+
+    it("a shorter draft applied while stopped brings the cursor to its end", async () => {
+      await store.stop();
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "get_project") return { ...makeSnapshot(), duration_seconds: 54 };
+        if (cmd === "update_dsl") return { ...makeSnapshot(), duration_seconds: 1 };
+        if (cmd === "transport_play") return { ...TRANSPORT_PLAYING(), position_seconds: 1.8, duration_seconds: 54 };
+        if (cmd === "transport_pause") return { ...TRANSPORT_STOPPED(), position_seconds: 1.8, duration_seconds: 54 };
+        return { ...TRANSPORT_STOPPED(), position_seconds: 1.8, duration_seconds: 54 };
+      });
+      await store.initProject();
+      await store.play();
+      await vi.advanceTimersByTimeAsync(100);
+      await store.pause();
+      await store.updateDsl("@project\n  tempo: 120\n");
+      // The worker clamps its cursor to the new end once it loads the draft.
+      const shown = store.transport();
+      expect(shown.duration_seconds).toBe(1);
+      expect(shown.position_seconds).toBe(1);
+      // The fixture's 128 bpm clock: the end of a one-second arrangement.
+      expect(shown.position_beats).toBeCloseTo(128 / 60, 6);
+    });
+
     it("an applied draft shows its own extent and cursor while the old one still plays", async () => {
       await store.stop();
       let worker: Record<string, unknown> = { ...TRANSPORT_PLAYING(), position_seconds: 20, position_beats: 40, duration_seconds: 120.5 };
