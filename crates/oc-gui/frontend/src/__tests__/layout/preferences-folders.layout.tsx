@@ -78,8 +78,8 @@ afterEach(() => {
 });
 
 /** Attach the production focus behavior to the smallest real layout. */
-async function openPage(engine: Browser, theme: string) {
-  const page = await engine.newPage({ viewport: { width: 960, height: 600 } });
+async function openPage(engine: Browser, theme: string, viewport = { width: 960, height: 600 }) {
+  const page = await engine.newPage({ viewport });
   await page.setContent(`<!doctype html><html data-theme="${theme}"><head>
     <meta charset="utf-8"><style>${stylesheet} html,body{margin:0}
     *,*::before,*::after{animation:none!important;transition:none!important}</style></head>
@@ -90,9 +90,19 @@ async function openPage(engine: Browser, theme: string) {
   return page;
 }
 
+// The interface scale is a webview zoom: a 1400 x 900 point window is a
+// 933 x 600 CSS px viewport at 150 % and 1400 x 900 at 100 %.
+const SCALES = [
+  { scale: "150 %", viewport: { width: 933, height: 600 } },
+  { scale: "100 %", viewport: { width: 1400, height: 900 } },
+];
+
 describe("Folders preferences page keyboard focus", () => {
-  for (const [name, engine] of [["chromium", () => browser], ["webkit", () => safari]] as const) {
-    it(`${name}: every row reached with Tab stays clear of the details strip`, async () => {
+  const runs = (["chromium", "webkit"] as const).flatMap((name) => SCALES.flatMap(({ scale, viewport }) =>
+    (["forward", "backward"] as const).map((direction) => ({ name, scale, viewport, direction }))));
+  for (const { name, scale, viewport, direction } of runs) {
+    const engine = () => (name === "webkit" ? safari : browser);
+    it(`${name} ${scale}: every row reached with Tab ${direction} stays clear of the details strip`, async () => {
       listenMock.mockImplementation(async () => () => {});
       invokeMock.mockImplementation(async (command: string) =>
         command === "local_content_summary" || command === "local_content_scan" ? summary() : null);
@@ -101,11 +111,19 @@ describe("Folders preferences page keyboard focus", () => {
       await screen.findByText(i18n.t("folders.plugins"));
       fireEvent.click(screen.getByTitle(LONG));
 
-      const page = await openPage(engine(), "graphite");
+      const page = await openPage(engine(), "graphite", viewport);
       try {
-        await page.focus(".preferences-folder-tab.active");
+        // Backward traversal enters the list from the strip's last control.
+        if (direction === "forward") await page.focus(".preferences-folder-tab.active");
+        else {
+          await page.evaluate(() => {
+            const controls = document.querySelectorAll<HTMLElement>(".preferences-folder-details button");
+            controls[controls.length - 1].focus();
+          });
+        }
         // WebKit moves focus to buttons with Alt+Tab, as Safari does by default.
-        const key = engine() === safari ? "Alt+Tab" : "Tab";
+        const shift = direction === "backward" ? "Shift+" : "";
+        const key = engine() === safari ? `Alt+${shift}Tab` : `${shift}Tab`;
         const hidden: string[] = [];
         let rows = 0;
         for (let step = 0; step < 40; step += 1) {
@@ -116,7 +134,13 @@ describe("Folders preferences page keyboard focus", () => {
             if (!focused?.closest(".preferences-folder-panel")) return null;
             const box = focused.getBoundingClientRect();
             const strip = document.querySelector(".preferences-folder-details")!.getBoundingClientRect();
-            return { text: focused.textContent?.slice(0, 30) ?? "", under: box.bottom > strip.top + 1 };
+            const scroller = document.querySelector(".preferences-page")!.getBoundingClientRect();
+            // The strip's own controls sit inside it; only rows can hide under it.
+            const inStrip = focused.closest(".preferences-folder-details") !== null;
+            return {
+              text: focused.textContent?.slice(0, 30) ?? "",
+              under: !inStrip && (box.bottom > strip.top + 1 || box.top < scroller.top - 1),
+            };
           });
           if (!state) continue;
           rows += 1;
@@ -125,6 +149,7 @@ describe("Folders preferences page keyboard focus", () => {
         expect(rows).toBeGreaterThan(10);
         expect(hidden).toEqual([]);
 
+        if (scale !== "150 %" || direction !== "forward") return;
         // Exercise the fallback even when native Tab scrolling honors padding.
         const recovered = await page.evaluate(async () => {
           const scroller = document.querySelector<HTMLElement>(".preferences-page")!;
