@@ -179,9 +179,12 @@ export default function App() {
       if (buildPollTimer !== undefined) window.clearTimeout(buildPollTimer);
     });
     // Each transport snapshot is a fresh object, while local transport edits
-    // (pause, seek, a new document) copy the previous one: only a snapshot the
-    // backend just sent changes this reference.
-    createEffect(on(() => store.transport().build, (build) => setBuildProgress(build ?? null), { defer: true }));
+    // (an optimistic Play, a seek, a new document) copy the previous one: only
+    // a snapshot the backend just sent changes this reference. The effect still
+    // runs on every transport change, so an unchanged reference is skipped.
+    createEffect(on(() => store.transport().build, (build, previous) => {
+      if (build !== previous) setBuildProgress(build ?? null);
+    }, { defer: true }));
     // Any document revision may start a build; ask quickly afterwards.
     createEffect(on(() => store.projectRevision, () => {
       buildPollFastUntil = performance.now() + 8000;

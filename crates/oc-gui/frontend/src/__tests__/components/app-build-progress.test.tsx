@@ -77,4 +77,39 @@ describe("build progress while stopped", () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(chip()).toBeNull();
   });
+
+  it("keeps a finished load's report off the chip when the transport is edited locally", async () => {
+    const loading = { stage: "instruments", label: "", done: 21, total: 54, generation: 3, progress: 380 };
+    let finished = false;
+    let stalled = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "take_startup_project") return null;
+      if (cmd === "scan_plugins") return [];
+      if (cmd === "project_build_progress") return finished ? null : loading;
+      // The second Play waits on the render worker, as a cold start does.
+      if (cmd === "transport_play") return stalled ? new Promise(() => {}) : { ...TRANSPORT_PLAYING(), build: loading };
+      if (cmd === "get_transport_state") return { ...TRANSPORT_PLAYING(), build: loading };
+      if (cmd === "transport_pause") return { ...TRANSPORT_STOPPED(), build: loading };
+      return makeSnapshot();
+    });
+    const view = render(() => <App />);
+    const chip = () => view.container.querySelector(".status-chip.build-progress");
+    await store.play();
+    await waitFor(() => expect(chip()).toBeTruthy());
+    await store.pause();
+    finished = true;
+    await waitFor(() => expect(chip()).toBeNull(), { timeout: 3000 });
+
+    // Play shows itself at once by copying the paused snapshot, report included;
+    // the copy is not news from the backend.
+    stalled = true;
+    void store.play();
+    await waitFor(() => expect(store.transport().playing).toBe(true));
+    expect(chip()).toBeNull();
+    // Another document arriving resets the position the same way.
+    const next = { ...makeSnapshot({ name: "Next" }), revision: 1_000, file_path: "/projects/next.ocp", duration_seconds: 12 };
+    expect(store.applyExternalSnapshot(next, true)).toBe(true);
+    await waitFor(() => expect(store.transport().duration_seconds).toBe(12));
+    expect(chip()).toBeNull();
+  });
 });
