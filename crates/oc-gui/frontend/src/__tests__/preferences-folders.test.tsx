@@ -254,6 +254,22 @@ describe("the Folders preferences page", () => {
     expect(within(group("plugins", "standard")).getByTitle("/Library/Audio/Plug-Ins/VST3")).toBeInTheDocument();
   });
 
+  it("says how many of a folder's directories did not answer in time", async () => {
+    current = summary({
+      sounds: [
+        { path: "/Users/me/Music/SoundFonts", origin: "standard", exists: true, count: 1, unreadable: 2 },
+        LIBRARY,
+      ],
+    });
+    await openFolders();
+    fireEvent.click(screen.getByTitle("/Users/me/Music/SoundFonts"));
+    expect(details()).toHaveTextContent("Instruments 1 · Samples 5");
+    expect(within(details()).getByText("2 folders did not answer in time")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTitle("/Volumes/Studio/Fonts"));
+    expect(details()).not.toHaveTextContent("did not answer in time");
+  });
+
   it("shows the selected folder's full path, source and contents, and reveals it", async () => {
     const original = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
@@ -416,6 +432,35 @@ describe("the Folders preferences page", () => {
     await waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull());
     expect(again).toBeEnabled();
     expect(document.querySelector(".preferences-folders-totals")!.textContent).toContain("Plugins 9");
+  });
+
+  it("names the directory being read and keeps the sounds bar moving", async () => {
+    let emit!: (payload: LocalScanProgress) => void;
+    listenMock.mockImplementation(async (event: string, handler: (event: { payload: LocalScanProgress }) => void) => {
+      if (event === "local_content_scan_progress") emit = (payload) => handler({ payload });
+      return () => {};
+    });
+    let finish!: (value: LocalContentSummary) => void;
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, ...args: unknown[]) =>
+      command === "local_content_scan"
+        ? new Promise((resolve) => { finish = resolve; })
+        : original(command, ...args));
+    await openFolders();
+    fireEvent.click(screen.getByRole("button", { name: "Scan again" }));
+    await waitFor(() => expect(emit).toBeDefined());
+
+    // A walk reports every directory it starts, so a scan waiting on one folder
+    // says which folder it waits on.
+    emit({ phase: "sounds", done: 4, total: 21, current: "/Users/qa/Documents/MuseScore4/SoundFonts" });
+    const bar = screen.getByRole("progressbar", { name: "Sounds" });
+    await waitFor(() =>
+      expect(screen.getByText("Searching /Users/qa/Documents/MuseScore4/SoundFonts · 5 of 21")).toBeInTheDocument(),
+    );
+    expect(bar.querySelector(".onboarding-progress-bar")).toHaveClass("busy");
+
+    finish(summary());
+    await waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull());
   });
 });
 

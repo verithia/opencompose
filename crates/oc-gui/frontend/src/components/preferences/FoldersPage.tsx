@@ -314,7 +314,14 @@ export function FoldersPage() {
                   </Show>
                 </dd>
                 <dt>{i18n.t("folders.details.contents")}</dt>
-                <dd>{row().folder.exists ? row().counts : i18n.t("folders.notFound")}</dd>
+                <dd>
+                  {row().folder.exists ? row().counts : i18n.t("folders.notFound")}
+                  <Show when={(row().folder.unreadable ?? 0) > 0}>
+                    <span class="preferences-folder-unreadable">
+                      {i18n.t("folders.details.unreadable", { count: count(row().folder.unreadable ?? 0) })}
+                    </span>
+                  </Show>
+                </dd>
               </dl>
               <button
                 type="button"

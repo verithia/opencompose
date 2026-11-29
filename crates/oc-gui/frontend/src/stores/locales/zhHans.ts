@@ -428,6 +428,7 @@ export const zhHans = {
   "folders.details.path": "路径",
   "folders.details.source": "来源",
   "folders.details.contents": "内容",
+  "folders.details.unreadable": "{count} 个文件夹未及时响应",
   "folders.revealFailed": "无法显示该文件夹：{error}",
   "preferences.page.help": "帮助与关于",
   "preferences.page.network": "网络",

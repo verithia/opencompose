@@ -274,6 +274,27 @@ const fitsCard = (page: import("@playwright/test").Page, selectors: string) =>
     return found;
   }, selectors);
 
+describe("first-run scan progress bar", () => {
+  it("carries a moving light while a directory read is outstanding", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 200 } });
+    const animated = async () => {
+      await page.setContent(`<!doctype html><html data-theme="graphite"><head>
+        <meta charset="utf-8"><style>${stylesheet}</style></head>
+        <body><div class="onboarding-progress"><span class="onboarding-progress-bar busy"></span></div></body></html>`);
+      return page.evaluate(() =>
+        getComputedStyle(document.querySelector(".onboarding-progress-bar")!).animationName);
+    };
+    try {
+      // A listing call can last minutes; the bar must show it is alive.
+      expect(await animated()).toBe("onboarding-progress-sheen");
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      expect(await animated()).toBe("none");
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 describe("first-run scan page layout", () => {
   for (const locale of ["en", "zh-Hans"] as const) {
     it(`${locale}: progress shows both phases`, async () => {

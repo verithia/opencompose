@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -26,6 +26,10 @@ const MAX_ITEMS: usize = 2_000;
 const MAX_WALK_ENTRIES: usize = 20_000;
 /// Folder levels below a sound folder that are searched.
 const MAX_WALK_DEPTH: usize = 8;
+/// How long one directory may take to list before the walk gives up on it and
+/// moves on. A folder the system guards with a privacy prompt, or one a
+/// provider has to fetch, can keep the listing call waiting indefinitely.
+pub const DIRECTORY_BUDGET: Duration = Duration::from_secs(600);
 /// How often a waiting scan reports plugin progress.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -64,6 +68,8 @@ pub struct SearchedFolder {
     pub count: usize,
     /// The content-library id that removes a user sound folder.
     pub library_id: Option<String>,
+    /// Directories under this folder that did not answer in time.
+    pub unreadable: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -210,6 +216,7 @@ fn plugin_summary(
             exists: path.is_dir(),
             count,
             library_id: None,
+            unreadable: 0,
         });
     }
 
@@ -362,6 +369,18 @@ fn sound_roots_by(
 struct WalkResult {
     instruments: Vec<(PathBuf, &'static str)>,
     samples: Vec<PathBuf>,
+    /// Directories the walk gave up on because listing them did not return.
+    unreadable: usize,
+}
+
+/// One directory's entries, sorted by what the walk keeps.
+#[derive(Debug, Default)]
+struct ListedDirectory {
+    /// Entries looked at, whatever their kind, for the walk's entry budget.
+    visited: usize,
+    directories: Vec<PathBuf>,
+    instruments: Vec<(PathBuf, &'static str)>,
+    samples: Vec<PathBuf>,
 }
 
 fn extension_of(path: &Path) -> Option<String> {
@@ -370,52 +389,162 @@ fn extension_of(path: &Path) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// Walk one folder for instrument files and samples. Symlinks and hidden
-/// folders are skipped, and the walk stops after [`MAX_WALK_ENTRIES`]
-/// entries, so one huge library cannot stall the scan.
-fn walk_sounds(root: &Path) -> WalkResult {
-    walk_sounds_within(root, MAX_WALK_ENTRIES)
+/// Read one directory's entries. Hidden folders are not descended into, and a
+/// directory that cannot be opened contributes nothing.
+fn list_directory(directory: &Path, limit: usize) -> ListedDirectory {
+    let mut listed = ListedDirectory::default();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return listed;
+    };
+    for entry in entries.flatten() {
+        if listed.visited == limit {
+            break;
+        }
+        listed.visited += 1;
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if !hidden {
+                listed.directories.push(path);
+            }
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        let Some(extension) = extension_of(&path) else {
+            continue;
+        };
+        match extension.as_str() {
+            "sf2" | "sf3" if soundfont_store::has_soundfont_header(&path) => {
+                let format = if extension == "sf2" { "sf2" } else { "sf3" };
+                listed.instruments.push((path, format));
+            }
+            "sfz" => listed.instruments.push((path, "sfz")),
+            other if SAMPLE_EXTENSIONS.contains(&other) => listed.samples.push(path),
+            _ => {}
+        }
+    }
+    listed
 }
 
-fn walk_sounds_within(root: &Path, max_entries: usize) -> WalkResult {
+/// One directory's listing, as the reader thread produces it.
+type DirectoryListing = dyn Fn(&Path, usize) -> ListedDirectory + Send + Sync;
+
+/// Reads directories on a thread of its own, so the walk can put a deadline on
+/// one listing call.
+///
+/// Nothing cancels a system call that is waiting on the operating system, so a
+/// directory that does not answer costs the walk one abandoned thread, not the
+/// whole scan: the answer of that thread goes to a dropped channel and the
+/// walk reads on with a new one.
+struct DirectoryReader {
+    jobs: Option<mpsc::Sender<(PathBuf, usize)>>,
+    answers: mpsc::Receiver<ListedDirectory>,
+    read: Arc<DirectoryListing>,
+}
+
+impl DirectoryReader {
+    fn spawn() -> Self {
+        Self::with(Arc::new(list_directory))
+    }
+
+    fn with(read: Arc<DirectoryListing>) -> Self {
+        let (jobs, queue) = mpsc::channel::<(PathBuf, usize)>();
+        let (answers, results) = mpsc::channel::<ListedDirectory>();
+        let work = Arc::clone(&read);
+        let _ = std::thread::Builder::new()
+            .name("sound-walk".into())
+            .spawn(move || {
+                for (directory, limit) in queue {
+                    if answers.send(work(&directory, limit)).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            jobs: Some(jobs),
+            answers: results,
+            read,
+        }
+    }
+
+    /// List `directory`, waiting at most `budget`. `None` means the call is
+    /// still outstanding and this reader is spent.
+    fn list(
+        &mut self,
+        directory: &Path,
+        limit: usize,
+        budget: Duration,
+    ) -> Option<ListedDirectory> {
+        let jobs = self.jobs.as_ref()?;
+        if jobs.send((directory.to_path_buf(), limit)).is_err() {
+            return None;
+        }
+        self.answers.recv_timeout(budget).ok()
+    }
+
+    /// Read on with a fresh thread, keeping what one directory is read with.
+    fn restart(&mut self) {
+        *self = Self::with(Arc::clone(&self.read));
+    }
+}
+
+/// Walk one folder for instrument files and samples. Symlinks and hidden
+/// folders are skipped, the walk stops after [`MAX_WALK_ENTRIES`] entries and
+/// after [`DIRECTORY_BUDGET`] per directory, so neither a huge library nor a
+/// folder the system holds can stall the scan. `announce` hears each directory
+/// before it is read.
+fn walk_sounds(root: &Path, announce: &dyn Fn(&Path)) -> WalkResult {
+    walk_sounds_within(root, MAX_WALK_ENTRIES, DIRECTORY_BUDGET, announce)
+}
+
+fn walk_sounds_within(
+    root: &Path,
+    max_entries: usize,
+    budget: Duration,
+    announce: &dyn Fn(&Path),
+) -> WalkResult {
+    walk_with(
+        &mut DirectoryReader::spawn(),
+        root,
+        max_entries,
+        budget,
+        announce,
+    )
+}
+
+fn walk_with(
+    reader: &mut DirectoryReader,
+    root: &Path,
+    max_entries: usize,
+    budget: Duration,
+    announce: &dyn Fn(&Path),
+) -> WalkResult {
     let mut result = WalkResult::default();
     let mut remaining = max_entries;
     let mut pending = vec![(root.to_path_buf(), 0usize)];
     while let Some((directory, depth)) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
+        announce(&directory);
+        let Some(listed) = reader.list(&directory, remaining, budget) else {
+            // What it holds is unknown; the rest of the library still counts.
+            result.unreadable += 1;
+            reader.restart();
             continue;
         };
-        for entry in entries.flatten() {
-            if remaining == 0 {
-                return result;
+        remaining = remaining.saturating_sub(listed.visited);
+        for directory in listed.directories {
+            if depth + 1 < MAX_WALK_DEPTH {
+                pending.push((directory, depth + 1));
             }
-            remaining -= 1;
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if kind.is_dir() {
-                let hidden = entry.file_name().to_string_lossy().starts_with('.');
-                if !hidden && depth + 1 < MAX_WALK_DEPTH {
-                    pending.push((path, depth + 1));
-                }
-                continue;
-            }
-            if !kind.is_file() {
-                continue;
-            }
-            let Some(extension) = extension_of(&path) else {
-                continue;
-            };
-            match extension.as_str() {
-                "sf2" | "sf3" if soundfont_store::has_soundfont_header(&path) => {
-                    let format = if extension == "sf2" { "sf2" } else { "sf3" };
-                    result.instruments.push((path, format));
-                }
-                "sfz" => result.instruments.push((path, "sfz")),
-                other if SAMPLE_EXTENSIONS.contains(&other) => result.samples.push(path),
-                _ => {}
-            }
+        }
+        result.instruments.extend(listed.instruments);
+        result.samples.extend(listed.samples);
+        if remaining == 0 {
+            return result;
         }
     }
     result
@@ -437,13 +566,16 @@ fn sound_summaries(
     let mut instrument_folders = Vec::with_capacity(roots.len());
     let mut sample_folders = Vec::with_capacity(roots.len());
     for (index, root) in roots.iter().enumerate() {
-        progress(ScanProgressEvent {
-            phase: ScanPhase::Sounds,
-            done: index,
-            total: roots.len(),
-            current: Some(root.path.display().to_string()),
+        // Each directory names itself as it starts, so a scan that waits on one
+        // folder still shows which folder it is waiting on.
+        let mut walked = walk_sounds(&root.path, &|directory| {
+            progress(ScanProgressEvent {
+                phase: ScanPhase::Sounds,
+                done: index,
+                total: roots.len(),
+                current: Some(directory.display().to_string()),
+            });
         });
-        let mut walked = walk_sounds(&root.path);
         if let Some(id) = &root.library_id
             && let Some(library) = libraries.iter().find(|library| &library.id == id)
         {
@@ -455,15 +587,16 @@ fn sound_summaries(
                     .map(|item| (PathBuf::from(&item.path), "sampler_asset")),
             );
         }
-        let folder = |count| SearchedFolder {
+        let folder = |count, unreadable| SearchedFolder {
             path: root.path.display().to_string(),
             origin: root.origin,
             exists: root.path.exists(),
             count,
             library_id: root.library_id.clone(),
+            unreadable,
         };
-        instrument_folders.push(folder(walked.instruments.len()));
-        sample_folders.push(folder(walked.samples.len()));
+        instrument_folders.push(folder(walked.instruments.len(), walked.unreadable));
+        sample_folders.push(folder(walked.samples.len(), walked.unreadable));
         for (path, format) in walked.instruments {
             instruments.entry(canonical(path)).or_insert(format);
         }
@@ -579,6 +712,7 @@ fn listing_from(
         exists: true,
         count: 0,
         library_id,
+        unreadable: 0,
     };
     let counted = |folders: Option<&Vec<SearchedFolder>>, path: &str| {
         folders.and_then(|folders| folders.iter().find(|folder| folder.path == path).cloned())
@@ -651,7 +785,7 @@ pub(crate) fn sample_search_roots() -> Vec<PathBuf> {
 
 /// The audio files under one sound folder, with the summary's walk bounds.
 pub(crate) fn sample_files(root: &Path) -> Vec<PathBuf> {
-    walk_sounds(root).samples
+    walk_sounds(root, &|_| {}).samples
 }
 
 fn plugin_progress(progress: Option<oc_host::scanner::ScanProgress>) -> ScanProgressEvent {
@@ -1033,7 +1167,7 @@ mod tests {
 
         let heard = Mutex::new(Vec::new());
         let (instruments, samples) = sound_summaries(&roots, &[library], &|event| {
-            heard.lock().unwrap().push((event.done, event.total));
+            heard.lock().unwrap().push(event);
         });
 
         assert_eq!(instruments.total, 4);
@@ -1054,9 +1188,24 @@ mod tests {
         assert_eq!(instruments.folders[1].library_id.as_deref(), Some("lib-1"));
         assert_eq!(instruments.folders[1].origin, FolderOrigin::User);
         assert_eq!(instruments.folders[2].origin, FolderOrigin::Convention);
+        // Every directory names itself while its own root is being walked, so
+        // the scan can show which folder it waits on.
+        let heard = heard.into_inner().unwrap();
+        let names: Vec<&str> = heard
+            .iter()
+            .filter_map(|event| event.current.as_deref())
+            .collect();
+        assert_eq!(names.first().copied(), Some(fonts.to_str().unwrap()));
+        assert!(names.contains(&fonts.join("Strings").display().to_string().as_str()));
+        assert!(names.contains(&packs.join("Kit").display().to_string().as_str()));
+        assert!(
+            heard.windows(2).all(|pair| pair[0].done <= pair[1].done),
+            "the roots are walked in order"
+        );
+        let last = heard.last().unwrap();
         assert_eq!(
-            heard.into_inner().unwrap(),
-            vec![(0, 3), (1, 3), (2, 3), (3, 3)]
+            (last.done, last.total, last.current.as_deref()),
+            (3, 3, None)
         );
     }
 
@@ -1211,7 +1360,91 @@ mod tests {
         for index in 0..40 {
             scratch.file(&format!("Big/{index}.wav"), b"");
         }
-        assert_eq!(walk_sounds_within(&root, 25).samples.len(), 25);
+        assert_eq!(
+            walk_sounds_within(&root, 25, DIRECTORY_BUDGET, &|_| {})
+                .samples
+                .len(),
+            25
+        );
+    }
+
+    #[test]
+    fn a_walk_names_each_directory_before_reading_it() {
+        let scratch = Scratch::new("announce");
+        let root = scratch.dir("Library");
+        scratch.dir("Library/Strings");
+        scratch.file("Library/Strings/Piano.wav", b"");
+        let announced = Mutex::new(Vec::new());
+        let walked = walk_sounds_within(&root, MAX_WALK_ENTRIES, DIRECTORY_BUDGET, &|directory| {
+            announced.lock().unwrap().push(directory.to_path_buf())
+        });
+        let announced = announced.into_inner().unwrap();
+        assert_eq!(walked.samples.len(), 1);
+        // The root first, then the folder under it, so a scan waiting on either
+        // names the one it waits on.
+        assert_eq!(announced.first(), Some(&root));
+        assert!(announced.contains(&root.join("Strings")), "{announced:?}");
+    }
+
+    #[test]
+    fn a_directory_that_never_answers_costs_only_itself() {
+        let scratch = Scratch::new("stalled");
+        let root = scratch.dir("Library");
+        scratch.file("Library/First/Piano.wav", b"");
+        scratch.file("Library/Second/Taken.sf2", BANK);
+        let stuck = root.join("First");
+        // One folder's listing call does not return; the other still counts.
+        let read = Arc::new(move |directory: &Path, limit: usize| {
+            if directory == stuck {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            list_directory(directory, limit)
+        });
+        let mut reader = DirectoryReader::with(read);
+        let walked = walk_with(
+            &mut reader,
+            &root,
+            MAX_WALK_ENTRIES,
+            Duration::from_millis(50),
+            &|_| {},
+        );
+        assert_eq!(walked.unreadable, 1);
+        assert_eq!(
+            walked
+                .instruments
+                .iter()
+                .map(|(path, _)| path.file_name().unwrap().to_string_lossy().to_string())
+                .collect::<Vec<_>>(),
+            vec!["Taken.sf2"]
+        );
+        assert!(walked.samples.is_empty());
+    }
+
+    #[test]
+    fn a_directory_budget_leaves_the_rest_of_the_walk_alone() {
+        let scratch = Scratch::new("budget");
+        let root = scratch.dir("Library");
+        scratch.file("Library/Tokyo.wav", b"");
+        // A read that takes longer than the caller waits for, once.
+        let slow = Arc::new(|directory: &Path, limit: usize| {
+            std::thread::sleep(Duration::from_millis(120));
+            list_directory(directory, limit)
+        });
+        let mut reader = DirectoryReader::with(slow);
+        let walked = walk_with(
+            &mut reader,
+            &root,
+            MAX_WALK_ENTRIES,
+            Duration::from_millis(20),
+            &|_| {},
+        );
+        assert_eq!(walked.unreadable, 1);
+        reader.restart();
+        // The next read answers, so a scan resumes after a timed-out folder.
+        let again = reader
+            .list(&root, MAX_WALK_ENTRIES, Duration::from_secs(5))
+            .expect("the restarted reader answers");
+        assert_eq!(again.samples.len(), 1);
     }
 
     #[test]

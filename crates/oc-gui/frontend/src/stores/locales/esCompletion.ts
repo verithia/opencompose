@@ -992,6 +992,7 @@ export const esCompletion = {
   "folders.details.path": "Ruta",
   "folders.details.source": "Origen",
   "folders.details.contents": "Contenido",
+  "folders.details.unreadable": "{count} carpetas no respondieron a tiempo",
   "folders.revealFailed": "No se pudo mostrar la carpeta: {error}",
   "preferences.performance.auto": "Automático ({cores} núcleos)",
   "preferences.performance.block": "Tamaño de bloque",

@@ -151,6 +151,10 @@ export function ScanPhases() {
     });
   };
 
+  /** A listing call in flight can last minutes; the bar shows it is alive. */
+  const busy = (phase: FolderKind) =>
+    !phaseDone(phase) && phase === "sounds" && progress().sounds?.current != null;
+
   return (
     <ul class="onboarding-scan-phases" aria-live="polite">
       <For each={["plugins", "sounds"] as const}>
@@ -179,7 +183,10 @@ export function ScanPhases() {
                 >
                   <span
                     class="onboarding-progress-bar"
-                    classList={{ indeterminate: value() === null && localScan.running() }}
+                    classList={{
+                      indeterminate: value() === null && localScan.running(),
+                      busy: busy(phase),
+                    }}
                     style={{ width: value() === null ? undefined : `${value()}%` }}
                   />
                 </div>

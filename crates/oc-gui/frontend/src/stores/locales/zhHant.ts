@@ -428,6 +428,7 @@ export const zhHant = {
   "folders.details.path": "路徑",
   "folders.details.source": "來源",
   "folders.details.contents": "內容",
+  "folders.details.unreadable": "{count} 個資料夾未及時回應",
   "folders.revealFailed": "無法顯示該資料夾：{error}",
   "preferences.page.help": "說明與關於",
   "preferences.page.network": "網路",

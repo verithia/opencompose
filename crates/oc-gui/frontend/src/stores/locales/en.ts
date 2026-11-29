@@ -390,6 +390,7 @@ export const en = {
   "folders.details.path": "Path",
   "folders.details.source": "Source",
   "folders.details.contents": "Contents",
+  "folders.details.unreadable": "{count} folders did not answer in time",
   "folders.revealFailed": "Could not show the folder: {error}",
   "preferences.page.help": "Help & About",
   "preferences.page.sources": "External Sources",

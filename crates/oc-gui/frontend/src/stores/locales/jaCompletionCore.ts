@@ -206,6 +206,7 @@ export const jaCompletionCore = {
   "folders.details.path": "パス",
   "folders.details.source": "出どころ",
   "folders.details.contents": "内容",
+  "folders.details.unreadable": "{count} 個のフォルダーが時間内に応答しませんでした",
   "folders.revealFailed": "フォルダーを表示できませんでした: {error}",
   "preferences.page.help": "ヘルプとバージョン情報",
   "preferences.page.network": "ネットワーク",

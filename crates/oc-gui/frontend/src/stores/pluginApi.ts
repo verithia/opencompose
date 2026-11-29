@@ -272,6 +272,8 @@ export interface SearchedFolder {
   count: number;
   /** Removes a user sound folder through `sound_folder_remove`. */
   library_id?: string | null;
+  /** Directories under this folder that did not answer in time. */
+  unreadable?: number;
 }
 
 /** One plugin or instrument file the scan found. */
