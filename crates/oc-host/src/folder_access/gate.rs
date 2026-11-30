@@ -158,15 +158,17 @@ impl Gate {
                 None => return Access::Asking(area),
             }
             let elapsed = started.elapsed();
-            if elapsed >= wait.budget {
-                return Access::Asking(area);
-            }
+            // Noticed before the budget is checked: a wake-up that comes late
+            // still tells the caller it waited.
             if notice && !noticed && elapsed >= wait.notice_after {
                 noticed = true;
                 drop(shared);
                 (wait.notice)();
                 shared = self.lock();
                 continue;
+            }
+            if elapsed >= wait.budget {
+                return Access::Asking(area);
             }
             let until = if notice && !noticed {
                 wait.notice_after
@@ -404,6 +406,40 @@ mod tests {
         prompt.answer(Ok(()));
         assert_eq!(settle(&gate, GUARDED), Access::Open);
         assert_eq!(prompt.asked(), 1, "the open question is not asked twice");
+    }
+
+    /// A loaded machine can wake the wait only after its budget; the caller
+    /// still hears that it waited.
+    #[test]
+    fn a_wait_woken_after_its_budget_still_says_it_waited() {
+        let prompt = Arc::new(Prompt::default());
+        let gate = Arc::new(gate(&prompt));
+        let notices = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let gate = Arc::clone(&gate);
+            let notices = Arc::clone(&notices);
+            std::thread::spawn(move || {
+                let wait = Wait {
+                    budget: Duration::from_millis(60),
+                    notice_after: Duration::from_millis(20),
+                    notice: &|| {
+                        notices.fetch_add(1, Ordering::SeqCst);
+                    },
+                };
+                gate.wait(Path::new(GUARDED), &wait)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        // Hold the gate past the budget, as a busy scheduler would.
+        let held = gate.lock();
+        std::thread::sleep(Duration::from_millis(150));
+        drop(held);
+        assert_eq!(
+            waiter.join().unwrap(),
+            Access::Asking(GuardedArea::Documents)
+        );
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+        prompt.answer(Ok(()));
     }
 
     #[test]
