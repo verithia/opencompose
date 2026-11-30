@@ -199,3 +199,47 @@ fn the_render_worker_publishes_the_project_before_its_later_lanes_load() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
+
+/// A later lane that brings an auxiliary return still renders with the rest
+/// of the block on the workers: its return joins the tables the schedule
+/// binds, instead of sending every following block down the staged path.
+#[test]
+fn a_later_lane_with_an_aux_return_keeps_the_block_scheduled() {
+    let project = oc_dsl::parse(
+        "@project\n  tempo: 120\n@preset gated\n  source: vst3\n  plugin: \"test.fake.note_gated\"\n\
+         @preset split\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n\
+         @track lead | preset: gated, instrument: keys/kontakt\n  @phrase a [1:1 - 2:1]\n    C4 w\n\
+         @track host | preset: split, instrument: synth/pad\n  mix: send(host.out2->drums=100%)\n\
+         \x20 @phrase b [3:1 - 4:1]\n    E4 w\n@bus drums\n  routes: [master]\n",
+    )
+    .unwrap();
+    let mut state = loaded(&project, true);
+    state.block_workers =
+        Some(oc_engine::block_workers::BlockWorkers::new(4, "ocp-test-block", || {}).unwrap());
+    state.prepare_streaming().unwrap();
+    assert!(state.deferred.as_ref().unwrap().is_pending(1));
+    let mut out = Vec::new();
+    render_until(&mut state, u64::from(RATE), &mut out);
+
+    assert_eq!(load_next(&mut state), 1);
+    assert_eq!(state.source_outputs[1].aux_pairs(), &[1]);
+    let mut chunks = std::mem::take(&mut state.track_chunks);
+    for chunk in &mut chunks {
+        chunk.clear();
+        chunk.resize(CHUNK_FRAMES * 2, 0.0);
+    }
+    for buffer in state.aux_buffers.values_mut() {
+        buffer.clear();
+        buffer.resize(CHUNK_FRAMES * 2, 0.0);
+    }
+    let start = state.render_cursor;
+    let mut mixed = Vec::new();
+    let scheduled = state.render_scheduled_block(
+        &mut chunks,
+        start,
+        start + CHUNK_FRAMES as u64,
+        CHUNK_FRAMES,
+        &mut mixed,
+    );
+    assert_eq!(scheduled, Some(true), "{:?}", state.render_error);
+}

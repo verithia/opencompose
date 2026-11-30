@@ -443,7 +443,11 @@ impl super::RenderState {
             })
             .collect();
         if !wanted.is_empty() {
+            // The stand-in had no returns, so the scheduled block's tables
+            // were sized without these; without room for them every later
+            // block renders in stages.
             self.rebuild_aux_buffers();
+            self.prepare_lane_buffers();
         }
     }
 
