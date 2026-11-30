@@ -188,7 +188,13 @@ export function createPlaybackStore(
     const epoch = playbackEpoch;
     let pollCount = 0;
     let consecutiveStoppedPolls = 0;
+    // One request at a time: while a plug-in start holds the app's main
+    // thread, requests cannot be answered, and a queue of them would only be
+    // answered all at once afterwards.
+    let requesting = false;
     transportPollId = setInterval(async () => {
+      if (requesting) return;
+      requesting = true;
       try {
         const raw = await api.getTransportState();
         if (raw.project) applyWithUndo(raw.project);
@@ -237,6 +243,8 @@ export function createPlaybackStore(
         }
       } catch (_) {
         // ignore poll errors
+      } finally {
+        requesting = false;
       }
     }, 50); // 20Hz update rate
     startCursorRaf();

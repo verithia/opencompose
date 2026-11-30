@@ -124,8 +124,14 @@ export default function App() {
     const privateSeconds = store.auditionPositionSeconds();
     if (privateSeconds !== null) return privateSeconds;
     const displayedBeat = store.previewCursorBeats();
-    if (displayedBeat === null) return store.transport().position_seconds;
-    return projectClock(store.project.properties).secondsAt(displayedBeat);
+    if (displayedBeat !== null) return projectClock(store.project.properties).secondsAt(displayedBeat);
+    const transport = store.transport();
+    if (!transport.playing) return transport.position_seconds;
+    // The time follows the playhead, which runs on between two polls and
+    // while a plug-in start keeps the app from answering one.
+    const seconds = projectClock(store.project.properties).secondsAt(store.smoothPositionBeats());
+    const end = transport.duration_seconds > 0 ? transport.duration_seconds : Infinity;
+    return Math.min(Math.max(0, seconds), end);
   });
 
   const transportLabel = createMemo(() => {
