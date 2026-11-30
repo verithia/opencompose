@@ -878,6 +878,13 @@
 
 .onboarding-scan-phase.done .onboarding-scan-status { color: var(--text-secondary); }
 
+/* An instruction to the user is read whole, so it wraps instead of clipping. */
+.onboarding-scan-status.asking {
+  color: var(--text-primary);
+  text-overflow: clip;
+  white-space: normal;
+}
+
 .onboarding-local-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

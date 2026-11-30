@@ -4,6 +4,16 @@
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>OpenCompose records audio from the input device you choose for takes and monitoring.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>OpenCompose searches the sound and plug-in folders you keep in Documents for instruments and samples.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>OpenCompose searches the sound and plug-in folders you keep on the Desktop for instruments and samples.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>OpenCompose searches the sound and plug-in folders you keep in Downloads for instruments and samples.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>OpenCompose searches the sound and plug-in folders you keep on external drives for instruments and samples.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>OpenCompose searches the sound and plug-in folders you keep on network volumes for instruments and samples.</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>11.0</string>
 	<key>NSAppTransportSecurity</key>

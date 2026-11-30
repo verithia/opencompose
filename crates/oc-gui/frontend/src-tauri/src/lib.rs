@@ -18,12 +18,14 @@ mod content_library;
 mod device_catalog;
 mod device_presets;
 mod diagnostics;
+mod directory_reader;
 pub use diagnostics::profile_log_dir;
 mod edit_history;
 mod editor_helper;
 mod first_block;
 #[cfg(test)]
 mod first_block_tests;
+mod folder_access;
 mod gui_settings;
 mod input;
 mod live_synth;
@@ -610,6 +612,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::sound_pack_remove,
             commands::list_sampler_assets,
             content_library::list_content_libraries,
+            folder_access::open_folder_privacy_settings,
             local_content::local_content_summary,
             local_content::local_content_listing,
             local_content::local_content_scan,

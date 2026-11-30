@@ -18,6 +18,12 @@ the start, so a repeat scan finishes almost at once. If the inventory scan that
 starts with the app is already running, the page follows that scan and does not
 start a second one.
 
+The sound bar names the folder being searched. On macOS, a folder in Documents,
+on the Desktop, in Downloads or on another drive asks for your permission the
+first time; the bar says it is waiting for your answer to the system prompt
+and goes on once you answer. See [Preferences › Folders](preferences.md#folders)
+for a folder you denied.
+
 When the scan ends, the page shows three counts:
 
 - **Plugins**, by format. A bundle the scan could not read is listed with that

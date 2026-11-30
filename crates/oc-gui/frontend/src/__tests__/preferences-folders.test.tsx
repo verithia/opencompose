@@ -254,6 +254,33 @@ describe("the Folders preferences page", () => {
     expect(within(group("plugins", "standard")).getByTitle("/Library/Audio/Plug-Ins/VST3")).toBeInTheDocument();
   });
 
+  it("points a refused guarded folder at the privacy settings", async () => {
+    current = summary({
+      sounds: [
+        {
+          path: "/Users/me/Documents/SoundFonts", origin: "standard", exists: true, count: 0,
+          refused: 1, refused_area: "documents",
+        },
+        { path: "/Users/me/Music/Locked", origin: "standard", exists: true, count: 0, refused: 2 },
+      ],
+    });
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) =>
+      command === "open_folder_privacy_settings" ? undefined : original(command, ...args));
+    await openFolders();
+    fireEvent.click(screen.getByTitle("/Users/me/Documents/SoundFonts"));
+    expect(details()).toHaveTextContent(
+      "macOS denied access to 1 folders. Allow OpenCompose in Privacy & Security › Files and Folders, then scan again.",
+    );
+    fireEvent.click(within(details()).getByRole("button", { name: "Open Privacy settings" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_folder_privacy_settings"));
+
+    // A refusal outside a guarded location is not a privacy setting.
+    fireEvent.click(screen.getByTitle("/Users/me/Music/Locked"));
+    expect(details()).toHaveTextContent("2 folders could not be opened");
+    expect(within(details()).queryByRole("button", { name: "Open Privacy settings" })).toBeNull();
+  });
+
   it("says how many of a folder's directories did not answer in time", async () => {
     current = summary({
       sounds: [
@@ -458,6 +485,24 @@ describe("the Folders preferences page", () => {
       expect(screen.getByText("Searching /Users/qa/Documents/MuseScore4/SoundFonts · 5 of 21")).toBeInTheDocument(),
     );
     expect(bar.querySelector(".onboarding-progress-bar")).toHaveClass("busy");
+
+    // The read has waited: macOS is asking the user, so the line says so.
+    emit({
+      phase: "sounds", done: 4, total: 21, current: "/Users/qa/Documents/MuseScore4/SoundFonts",
+      waiting: { reason: "permission", area: "documents" },
+    });
+    await waitFor(() =>
+      expect(screen.getByText(
+        "Waiting for your permission to read Documents. Answer the macOS prompt to continue.",
+      )).toBeInTheDocument(),
+    );
+    emit({ phase: "sounds", done: 5, total: 21, current: "/Volumes/Cloud/Kits", waiting: { reason: "slow" } });
+    await waitFor(() => expect(screen.getByText("Waiting for /Volumes/Cloud/Kits to answer…")).toBeInTheDocument());
+    // The answer arrives and the walk reads on.
+    emit({ phase: "sounds", done: 5, total: 21, current: "/Volumes/Cloud/Kits/Drums", waiting: null });
+    await waitFor(() =>
+      expect(screen.getByText("Searching /Volumes/Cloud/Kits/Drums · 6 of 21")).toBeInTheDocument(),
+    );
 
     finish(summary());
     await waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull());

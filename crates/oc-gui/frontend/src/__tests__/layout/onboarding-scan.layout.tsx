@@ -317,6 +317,37 @@ describe("first-run scan page layout", () => {
     });
   }
 
+  for (const locale of ["en", "zh-Hans", "ja"] as const) {
+    it(`${locale}: the permission request is shown whole`, async () => {
+      i18n.setLocale(locale);
+      let emit!: (payload: LocalScanProgress) => void;
+      listenMock.mockImplementation(async (event: string, handler: (event: { payload: LocalScanProgress }) => void) => {
+        if (event === "local_content_scan_progress") {
+          emit = (payload) => handler({ payload });
+        }
+        return () => {};
+      });
+      answer("macos-aarch64", new Promise<LocalContentSummary>(() => {}));
+      const fixture = render(() => <Onboarding onDone={() => {}} />);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await screen.findByRole("progressbar", { name: i18n.t("onboarding.scan.plugins") });
+      emit({ phase: "plugins", done: 41, total: 41, current: null });
+      emit({
+        phase: "sounds", done: 4, total: 21, current: "/Users/qa/Documents/MuseScore4/SoundFonts",
+        waiting: { reason: "permission", area: "volume" },
+      });
+      await screen.findByText(i18n.t("onboarding.scan.waitingVolume"));
+      await shoot(fixture.container, "graphite", `asking-${locale}`, async (page) => [
+        ...await fitsCard(page, ".onboarding-scan-phase, .onboarding-scan-status"),
+        ...await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".onboarding-scan-status.asking")]
+          .filter((status) => status.scrollWidth > status.clientWidth + 1 || status.scrollHeight > status.clientHeight + 1)
+          .map((status) => `clipped: ${status.textContent}`)),
+        ...await page.evaluate(() => document.querySelectorAll(".onboarding-scan-status.asking").length === 1
+          ? [] : ["the request is not marked"]),
+      ]);
+    });
+  }
+
   for (const platform of Object.keys(FOLDERS)) {
     for (const locale of ["en", "zh-Hans"] as const) {
       for (const theme of ["graphite", "ivory"]) {

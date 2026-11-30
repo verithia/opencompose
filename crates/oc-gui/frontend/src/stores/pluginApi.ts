@@ -274,7 +274,20 @@ export interface SearchedFolder {
   library_id?: string | null;
   /** Directories under this folder that did not answer in time. */
   unreadable?: number;
+  /** Directories under this folder the operating system refused to list. */
+  refused?: number;
+  /** Where the first refusal lies, when the system asks the user for it. */
+  refused_area?: GuardedArea | null;
 }
+
+/** A location whose first read asks the user (macOS only). */
+export type GuardedArea = "documents" | "desktop" | "downloads" | "volume";
+
+/** Why a scan is waiting on its current directory. */
+export type ScanWait = { reason: "permission"; area: GuardedArea } | { reason: "slow" };
+
+/** Open the system settings pane that grants folder access. */
+export const openFolderPrivacySettings = () => invoke<void>("open_folder_privacy_settings");
 
 /** One plugin or instrument file the scan found. */
 export interface FoundItem {
@@ -313,6 +326,8 @@ export interface LocalScanProgress {
   done: number;
   total: number;
   current: string | null;
+  /** Set while listing `current` has not answered for a while. */
+  waiting?: ScanWait | null;
 }
 
 export const LOCAL_SCAN_PROGRESS_EVENT = "local_content_scan_progress";

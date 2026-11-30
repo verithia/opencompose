@@ -145,6 +145,16 @@ export function FoldersPage() {
     }
   };
 
+  /** Folder access is granted in the system settings; Scan again then reads it. */
+  const openPrivacy = async () => {
+    setRevealError(null);
+    try {
+      await api.openFolderPrivacySettings();
+    } catch (error) {
+      setRevealError(i18n.t("folders.privacyFailed", { error: String(error) }));
+    }
+  };
+
   /**
    * Arrow keys, Home and End move between the tabs and select the one they
    * land on, so the tab list is a single Tab stop as a tab list is expected
@@ -320,6 +330,22 @@ export function FoldersPage() {
                     <span class="preferences-folder-unreadable">
                       {i18n.t("folders.details.unreadable", { count: count(row().folder.unreadable ?? 0) })}
                     </span>
+                  </Show>
+                  <Show when={(row().folder.refused ?? 0) > 0}>
+                    <span class="preferences-folder-refused">
+                      {i18n.t(row().folder.refused_area ? "folders.details.refusedGuarded" : "folders.details.refused", {
+                        count: count(row().folder.refused ?? 0),
+                      })}
+                    </span>
+                    <Show when={row().folder.refused_area}>
+                      <button
+                        type="button"
+                        class="toolbar-btn text-btn preferences-folder-privacy"
+                        onClick={() => void openPrivacy()}
+                      >
+                        {i18n.t("folders.details.openPrivacy")}
+                      </button>
+                    </Show>
                   </Show>
                 </dd>
               </dl>
