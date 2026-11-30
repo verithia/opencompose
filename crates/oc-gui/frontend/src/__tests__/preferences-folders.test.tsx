@@ -262,6 +262,7 @@ describe("the Folders preferences page", () => {
           refused: 1, refused_area: "documents",
         },
         { path: "/Users/me/Music/Locked", origin: "standard", exists: true, count: 0, refused: 2 },
+        { path: "/Users/me/Music/Shared", origin: "standard", exists: true, count: 0, refused: 1 },
       ],
     });
     const original = invokeMock.getMockImplementation()!;
@@ -270,7 +271,7 @@ describe("the Folders preferences page", () => {
     await openFolders();
     fireEvent.click(screen.getByTitle("/Users/me/Documents/SoundFonts"));
     expect(details()).toHaveTextContent(
-      "macOS denied access to 1 folders. Allow OpenCompose in Privacy & Security › Files and Folders, then scan again.",
+      "macOS denied access to one folder. Allow OpenCompose in Privacy & Security › Files and Folders, then scan again.",
     );
     fireEvent.click(within(details()).getByRole("button", { name: "Open Privacy settings" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_folder_privacy_settings"));
@@ -279,12 +280,15 @@ describe("the Folders preferences page", () => {
     fireEvent.click(screen.getByTitle("/Users/me/Music/Locked"));
     expect(details()).toHaveTextContent("2 folders could not be opened");
     expect(within(details()).queryByRole("button", { name: "Open Privacy settings" })).toBeNull();
+    fireEvent.click(screen.getByTitle("/Users/me/Music/Shared"));
+    expect(details()).toHaveTextContent("One folder could not be opened");
   });
 
   it("says how many of a folder's directories did not answer in time", async () => {
     current = summary({
       sounds: [
         { path: "/Users/me/Music/SoundFonts", origin: "standard", exists: true, count: 1, unreadable: 2 },
+        { path: "/Users/me/Music/Slow", origin: "standard", exists: true, count: 0, unreadable: 1 },
         LIBRARY,
       ],
     });
@@ -292,6 +296,8 @@ describe("the Folders preferences page", () => {
     fireEvent.click(screen.getByTitle("/Users/me/Music/SoundFonts"));
     expect(details()).toHaveTextContent("Instruments 1 · Samples 5");
     expect(within(details()).getByText("2 folders did not answer in time")).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("/Users/me/Music/Slow"));
+    expect(within(details()).getByText("One folder did not answer in time")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTitle("/Volumes/Studio/Fonts"));
     expect(details()).not.toHaveTextContent("did not answer in time");
