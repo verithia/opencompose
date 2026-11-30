@@ -254,6 +254,55 @@ describe("the Folders preferences page", () => {
     expect(within(group("plugins", "standard")).getByTitle("/Library/Audio/Plug-Ins/VST3")).toBeInTheDocument();
   });
 
+  it("points a refused guarded folder at the privacy settings", async () => {
+    current = summary({
+      sounds: [
+        {
+          path: "/Users/me/Documents/SoundFonts", origin: "standard", exists: true, count: 0,
+          refused: 1, refused_area: "documents",
+        },
+        { path: "/Users/me/Music/Locked", origin: "standard", exists: true, count: 0, refused: 2 },
+        { path: "/Users/me/Music/Shared", origin: "standard", exists: true, count: 0, refused: 1 },
+      ],
+    });
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) =>
+      command === "open_folder_privacy_settings" ? undefined : original(command, ...args));
+    await openFolders();
+    fireEvent.click(screen.getByTitle("/Users/me/Documents/SoundFonts"));
+    expect(details()).toHaveTextContent(
+      "macOS denied access to one folder. Allow OpenCompose in Privacy & Security › Files and Folders, then scan again.",
+    );
+    fireEvent.click(within(details()).getByRole("button", { name: "Open Privacy settings" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_folder_privacy_settings"));
+
+    // A refusal outside a guarded location is not a privacy setting.
+    fireEvent.click(screen.getByTitle("/Users/me/Music/Locked"));
+    expect(details()).toHaveTextContent("2 folders could not be opened");
+    expect(within(details()).queryByRole("button", { name: "Open Privacy settings" })).toBeNull();
+    fireEvent.click(screen.getByTitle("/Users/me/Music/Shared"));
+    expect(details()).toHaveTextContent("One folder could not be opened");
+  });
+
+  it("says how many of a folder's directories did not answer in time", async () => {
+    current = summary({
+      sounds: [
+        { path: "/Users/me/Music/SoundFonts", origin: "standard", exists: true, count: 1, unreadable: 2 },
+        { path: "/Users/me/Music/Slow", origin: "standard", exists: true, count: 0, unreadable: 1 },
+        LIBRARY,
+      ],
+    });
+    await openFolders();
+    fireEvent.click(screen.getByTitle("/Users/me/Music/SoundFonts"));
+    expect(details()).toHaveTextContent("Instruments 1 · Samples 5");
+    expect(within(details()).getByText("2 folders did not answer in time")).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("/Users/me/Music/Slow"));
+    expect(within(details()).getByText("One folder did not answer in time")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTitle("/Volumes/Studio/Fonts"));
+    expect(details()).not.toHaveTextContent("did not answer in time");
+  });
+
   it("shows the selected folder's full path, source and contents, and reveals it", async () => {
     const original = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
@@ -347,6 +396,45 @@ describe("the Folders preferences page", () => {
     expect(document.querySelector(".preferences-folders-totals")!.textContent).toContain("Plugins 12");
   });
 
+  it("keeps the folders manageable while a scan is stuck on a folder", async () => {
+    // The first-run scan stalls inside the operating system and never answers;
+    // so would any recount, since it walks the same folders.
+    const stalled = () => new Promise<never>(() => {});
+    const listed = summary();
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, ...args: unknown[]) => {
+      if (command === "local_content_scan" || command === "local_content_summary") return stalled();
+      if (command === "local_content_listing") return Promise.resolve(listed);
+      if (command === "sound_folder_remove") {
+        return Promise.resolve(summary({ sounds: [listed.instruments.folders[0]] }));
+      }
+      if (command === "plugin_folder_add") {
+        return Promise.resolve(summary({
+          plugins: [...listed.plugins.folders, { path: "/Volumes/More/Plugins", origin: "user", exists: true, count: 0 }],
+        }));
+      }
+      return original(command, ...args);
+    });
+    void localScan.start();
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("local_content_scan", { rescan: false }));
+    await openFolders();
+
+    // The folders the settings name are listed although no walk has finished.
+    const remove = within(block("sounds")).getByRole("button", { name: "Stop searching /Volumes/Studio/Fonts" });
+    expect(remove).toBeEnabled();
+    fireEvent.click(remove);
+    await waitFor(() => expect(within(block("sounds")).queryByTitle("/Volumes/Studio/Fonts")).toBeNull());
+
+    // Adding answers at once too; the follow-up scan runs in the background.
+    openDialogMock.mockResolvedValueOnce("/Volumes/More/Plugins");
+    const add = within(block("plugins")).getByRole("button", { name: "Add plugin folder…" });
+    fireEvent.click(add);
+    await waitFor(() => expect(within(block("plugins")).getByTitle("/Volumes/More/Plugins")).toBeInTheDocument());
+    await waitFor(() => expect(add).toBeEnabled());
+    expect(localScan.running()).toBe(true);
+    expect(within(group("plugins", "user")).getByRole("button", { name: "Stop searching /Volumes/More/Plugins" })).toBeEnabled();
+  });
+
   it("rescans every plugin and shows the scan's progress while it runs", async () => {
     let emit!: (payload: LocalScanProgress) => void;
     listenMock.mockImplementation(async (event: string, handler: (event: { payload: LocalScanProgress }) => void) => {
@@ -377,6 +465,53 @@ describe("the Folders preferences page", () => {
     await waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull());
     expect(again).toBeEnabled();
     expect(document.querySelector(".preferences-folders-totals")!.textContent).toContain("Plugins 9");
+  });
+
+  it("names the directory being read and keeps the sounds bar moving", async () => {
+    let emit!: (payload: LocalScanProgress) => void;
+    listenMock.mockImplementation(async (event: string, handler: (event: { payload: LocalScanProgress }) => void) => {
+      if (event === "local_content_scan_progress") emit = (payload) => handler({ payload });
+      return () => {};
+    });
+    let finish!: (value: LocalContentSummary) => void;
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, ...args: unknown[]) =>
+      command === "local_content_scan"
+        ? new Promise((resolve) => { finish = resolve; })
+        : original(command, ...args));
+    await openFolders();
+    fireEvent.click(screen.getByRole("button", { name: "Scan again" }));
+    await waitFor(() => expect(emit).toBeDefined());
+
+    // A walk reports every directory it starts, so a scan waiting on one folder
+    // says which folder it waits on.
+    emit({ phase: "sounds", done: 4, total: 21, current: "/Users/qa/Documents/MuseScore4/SoundFonts" });
+    const bar = screen.getByRole("progressbar", { name: "Sounds" });
+    await waitFor(() =>
+      expect(screen.getByText("Searching /Users/qa/Documents/MuseScore4/SoundFonts · 5 of 21")).toBeInTheDocument(),
+    );
+    expect(bar.querySelector(".onboarding-progress-bar")).toHaveClass("busy");
+
+    // The read has waited: macOS is asking the user, so the line says so.
+    emit({
+      phase: "sounds", done: 4, total: 21, current: "/Users/qa/Documents/MuseScore4/SoundFonts",
+      waiting: { reason: "permission", area: "documents" },
+    });
+    await waitFor(() =>
+      expect(screen.getByText(
+        "Waiting for your permission to read Documents. Answer the macOS prompt to continue.",
+      )).toBeInTheDocument(),
+    );
+    emit({ phase: "sounds", done: 5, total: 21, current: "/Volumes/Cloud/Kits", waiting: { reason: "slow" } });
+    await waitFor(() => expect(screen.getByText("Waiting for /Volumes/Cloud/Kits to answer…")).toBeInTheDocument());
+    // The answer arrives and the walk reads on.
+    emit({ phase: "sounds", done: 5, total: 21, current: "/Volumes/Cloud/Kits/Drums", waiting: null });
+    await waitFor(() =>
+      expect(screen.getByText("Searching /Volumes/Cloud/Kits/Drums · 6 of 21")).toBeInTheDocument(),
+    );
+
+    finish(summary());
+    await waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull());
   });
 });
 

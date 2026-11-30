@@ -3,6 +3,7 @@ import type { BarBeat, Effect, Project, ProjectSnapshot } from "../types/project
 import { createProjectClock } from "../utils/projectClock";
 import * as api from "./api";
 import type { AbSnapshot, AuditionSnapshot, TransportSnapshot } from "./api";
+import type { SettledTransport } from "../types/transport";
 import { pollAutomationReadouts } from "./automationReadout";
 import { pollAutomationWrites } from "./automationWrite";
 import { log } from "./log";
@@ -146,11 +147,39 @@ export function createPlaybackStore(
   }
 
   function holdPlayhead(state: TransportSnapshot): TransportSnapshot {
-    if (!previewAnchor) return state;
+    if (!previewAnchor) return currentRendition(state);
     return {
       ...state,
       position_beats: previewAnchor.beats,
       position_seconds: previewAnchor.seconds,
+    };
+  }
+
+  // The worker publishes the extent of the rendition it holds, and it reaches
+  // a new one only after the document has moved on: a file opened, a draft
+  // applied, or a track preview handed back. Until a snapshot shows the
+  // worker ready for the current arrangement, its extent and cursor may
+  // describe the previous document or the solo preview, so the arrangement
+  // the snapshot announced stands in for them.
+  let arrangementSeconds = 0;
+  let renditionBehind = true;
+
+  function currentRendition(state: TransportSnapshot): TransportSnapshot {
+    if (!renditionBehind) return state;
+    if (!state.warming && !state.starting && state.duration_seconds > 0) {
+      renditionBehind = false;
+      return state;
+    }
+    if (state.position_seconds <= arrangementSeconds) {
+      return { ...state, duration_seconds: arrangementSeconds };
+    }
+    // The worker clamps its cursor to the new end the same way once it loads.
+    const clock = transportClock();
+    return {
+      ...state,
+      duration_seconds: arrangementSeconds,
+      position_seconds: arrangementSeconds,
+      position_beats: clock ? clock.quarterAtSeconds(arrangementSeconds) : state.position_beats,
     };
   }
 
@@ -159,7 +188,13 @@ export function createPlaybackStore(
     const epoch = playbackEpoch;
     let pollCount = 0;
     let consecutiveStoppedPolls = 0;
+    // One request at a time: while a plug-in start holds the app's main
+    // thread, requests cannot be answered, and a queue of them would only be
+    // answered all at once afterwards.
+    let requesting = false;
     transportPollId = setInterval(async () => {
+      if (requesting) return;
+      requesting = true;
       try {
         const raw = await api.getTransportState();
         if (raw.project) applyWithUndo(raw.project);
@@ -208,6 +243,8 @@ export function createPlaybackStore(
         }
       } catch (_) {
         // ignore poll errors
+      } finally {
+        requesting = false;
       }
     }, 50); // 20Hz update rate
     startCursorRaf();
@@ -279,6 +316,7 @@ export function createPlaybackStore(
         if (epoch !== playbackEpoch) return;
       }
 
+      state = currentRendition(state);
       setTransport(state);
       // Re-anchor interpolation to actual backend state
       lastPollTime = performance.now();
@@ -948,6 +986,8 @@ export function createPlaybackStore(
     previewAnchor = null;
     setPreviewCursorBeats(null);
     stopTransportPoll();
+    // The worker still holds the solo rendition and its extent.
+    renditionBehind = true;
     try {
       await api.transportPause();
       if (epoch !== playbackEpoch) return;
@@ -1169,11 +1209,45 @@ export function createPlaybackStore(
     setCursorActive(false);
   }
 
+  let settledGeneration: number | null = null;
+
   function adoptArrangementDuration(duration: number | undefined) {
     if (typeof duration !== "number") return;
+    if (duration !== arrangementSeconds) renditionBehind = true;
+    arrangementSeconds = duration;
     if (previewAnchor) previewAnchor.duration = duration;
     // Arrangement length arrives with the snapshot, so no render probe is needed.
     setTransport(current => ({ ...current, duration_seconds: duration }));
+  }
+
+  /**
+   * Show the transport an edit settled. The arrangement now ends before the
+   * old cursor, so the backend paused at the new end within the edit; its
+   * reply is the transport the user hears, and a poll that is late cannot
+   * bring the old cursor or the old load back.
+   */
+  function adoptSettledTransport(settled: SettledTransport) {
+    // Later snapshots repeat the settle while the cursor rests there.
+    if (settled.generation === settledGeneration) return;
+    settledGeneration = settled.generation;
+    // A Play still in flight reached the backend after this edit, so its
+    // reply, not this one, says what the transport does.
+    if (previewAnchor || playPending) return;
+    ++playbackEpoch;
+    setLoading(false);
+    stopTransportPoll();
+    releasePlayheadHold();
+    setTransport(current => ({
+      ...current,
+      playing: false,
+      position_seconds: settled.position_seconds,
+      position_beats: settled.position_beats,
+      duration_seconds: arrangementSeconds,
+      build: settled.build,
+    }));
+    lastPollTime = performance.now();
+    lastPollBeats = settled.position_beats;
+    setSmoothPositionBeats(settled.position_beats);
   }
 
   return {
@@ -1228,5 +1302,6 @@ export function createPlaybackStore(
     endPlaybackForProjectReplacement,
     resetPosition,
     adoptArrangementDuration,
+    adoptSettledTransport,
   };
 }

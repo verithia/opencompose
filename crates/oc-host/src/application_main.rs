@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, ThreadId};
 
+mod control_turns;
 #[cfg(target_os = "macos")]
 mod native_events;
 
@@ -31,6 +32,8 @@ struct ExecutorInner {
     pending: Mutex<Vec<Weak<PendingTask>>>,
     deferred_retirements: Mutex<Vec<Arc<PendingTask>>>,
     services: Mutex<Vec<Weak<dyn MainService>>>,
+    /// Paces plug-in preparation on the GUI runtime; see `control_turns`.
+    turns: Option<Arc<control_turns::ControlTurns>>,
 }
 
 /// The audited executable/runtime bootstrap that owns the event loop.
@@ -455,6 +458,8 @@ impl ApplicationMainExecutor {
                 pending: Mutex::new(Vec::new()),
                 deferred_retirements: Mutex::new(Vec::new()),
                 services: Mutex::new(Vec::new()),
+                turns: (runtime == Some(MainRuntime::Gui))
+                    .then(|| control_turns::ControlTurns::new(control_turns::CONTROL_TURN_GAP)),
             }),
         }
     }
@@ -484,6 +489,12 @@ impl ApplicationMainExecutor {
     pub fn accepts_preparation(&self) -> bool {
         self.inner.control_open.load(Ordering::Acquire)
             && !self.inner.failed.load(Ordering::Acquire)
+    }
+
+    /// Whether the runtime can still deliver work at all; a shutdown still
+    /// delivers, so queued requests can refuse themselves on the main thread.
+    fn accepts_dispatch(&self) -> bool {
+        !self.inner.failed.load(Ordering::Acquire)
     }
 
     pub fn is_current(&self) -> bool {
@@ -614,7 +625,22 @@ impl ApplicationMainExecutor {
                 let _ = sender.send(result);
             }
         });
-        if let Err((error, task)) = self.dispatch(task) {
+        let task = match &self.inner.turns {
+            Some(turns) if !self.is_current() && self.accepts_dispatch() => {
+                match turns.submit(self, task) {
+                    Ok(control_turns::Admission::Now(task)) => Some(task),
+                    Ok(control_turns::Admission::Queued) => None,
+                    Err((error, task)) => {
+                        drop(task);
+                        return Err(error);
+                    }
+                }
+            }
+            _ => Some(task),
+        };
+        if let Some(task) = task
+            && let Err((error, task)) = self.dispatch(task)
+        {
             drop(task);
             return Err(error);
         }

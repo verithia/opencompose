@@ -436,6 +436,19 @@
   to { transform: translateX(310%); }
 }
 
+/* One directory's listing can wait on the system for minutes, so the filled
+   part of the bar carries a moving light while a read is outstanding. */
+.onboarding-progress-bar.busy {
+  background-image: linear-gradient(90deg, var(--accent), var(--accent-cool) 40%, var(--accent) 80%, var(--accent));
+  background-size: 220% 100%;
+  animation: onboarding-progress-sheen 1.6s linear infinite;
+}
+
+@keyframes onboarding-progress-sheen {
+  from { background-position: 0% 0; }
+  to { background-position: -120% 0; }
+}
+
 .onboarding-actions {
   display: flex;
   align-items: center;
@@ -506,7 +519,8 @@
   .onboarding-splash-lockup,
   .onboarding-backdrop,
   .onboarding-splash-ring,
-  .onboarding-progress-bar.indeterminate { animation: none; }
+  .onboarding-progress-bar.indeterminate,
+  .onboarding-progress-bar.busy { animation: none; }
 }
 
 .onboarding-sound {
@@ -863,6 +877,13 @@
 }
 
 .onboarding-scan-phase.done .onboarding-scan-status { color: var(--text-secondary); }
+
+/* An instruction to the user is read whole, so it wraps instead of clipping. */
+.onboarding-scan-status.asking {
+  color: var(--text-primary);
+  text-overflow: clip;
+  white-space: normal;
+}
 
 .onboarding-local-grid {
   display: grid;

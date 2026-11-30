@@ -331,6 +331,221 @@ describe("transport polling", () => {
     expect(store.transport().duration_seconds).toBe(210.3);
   });
 
+  describe("while the worker prepares another rendition", () => {
+    /** Replies from a worker that has not reached the current document yet. */
+    const behind = (extra: Record<string, unknown>) => ({ ...TRANSPORT_PLAYING(), starting: true, ...extra });
+
+    it("a cold Play shows the opened arrangement, not the previous one or zero", async () => {
+      await store.stop();
+      let ready = false;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "open_file") return { ...makeSnapshot({ name: "Long" }), duration_seconds: 118.5, file_path: "/tmp/long.ocp" };
+        if (cmd === "transport_play" || cmd === "get_transport_state") {
+          return ready
+            ? { ...TRANSPORT_PLAYING(), position_seconds: 0.4, duration_seconds: 120.5 }
+            : behind({ duration_seconds: 54 });
+        }
+        return TRANSPORT_STOPPED();
+      });
+      await store.openFile("/tmp/long.ocp");
+      await store.play();
+      expect(store.transport().duration_seconds).toBe(118.5);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(store.transport().duration_seconds).toBe(118.5);
+      ready = true;
+      await vi.advanceTimersByTimeAsync(100);
+      // Once the worker holds this document, its own extent applies.
+      expect(store.transport().duration_seconds).toBe(120.5);
+      await store.stop();
+    });
+
+    it("leaving a track preview for the arrangement never shows the preview's length", async () => {
+      await store.stop();
+      let mode: "preview" | "behind" | "ready" = "preview";
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "get_project") return { ...makeSnapshot(), duration_seconds: 52 };
+        if (cmd === "preview_track") return { ...TRANSPORT_PLAYING(), duration_seconds: 34 };
+        if (cmd === "transport_play") mode = mode === "ready" ? "ready" : "behind";
+        if (cmd === "transport_play" || cmd === "get_transport_state") {
+          if (mode === "preview") return { ...TRANSPORT_PLAYING(), duration_seconds: 34 };
+          return mode === "behind"
+            ? behind({ position_seconds: 22.2, duration_seconds: 34 })
+            : { ...TRANSPORT_PLAYING(), position_seconds: 22.4, duration_seconds: 54 };
+        }
+        return { ...TRANSPORT_STOPPED(), position_seconds: 22.2, duration_seconds: 34 };
+      });
+      await store.initProject();
+      await store.previewTrack(0);
+      expect(store.transport().duration_seconds).toBe(34);
+      await store.play();
+      expect(store.previewTrackIndex()).toBeNull();
+      expect(store.transport().duration_seconds).toBe(52);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(store.transport().duration_seconds).toBe(52);
+      mode = "ready";
+      await vi.advanceTimersByTimeAsync(100);
+      expect(store.transport().duration_seconds).toBe(54);
+      await store.stop();
+    });
+
+    it("a draft that settles the cursor shows the backend's parked transport", async () => {
+      await store.stop();
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "get_project") return { ...makeSnapshot(), duration_seconds: 54 };
+        if (cmd === "update_dsl") {
+          return {
+            ...makeSnapshot(),
+            duration_seconds: 1,
+            settled_transport: { generation: 1, position_seconds: 1, position_beats: 128 / 60, build: null },
+          };
+        }
+        if (cmd === "transport_play") return { ...TRANSPORT_PLAYING(), position_seconds: 1.8, duration_seconds: 54 };
+        if (cmd === "transport_pause") return { ...TRANSPORT_STOPPED(), position_seconds: 1.8, duration_seconds: 54 };
+        return { ...TRANSPORT_STOPPED(), position_seconds: 1.8, duration_seconds: 54 };
+      });
+      await store.initProject();
+      await store.play();
+      await vi.advanceTimersByTimeAsync(100);
+      await store.pause();
+      await store.updateDsl("@project\n  tempo: 120\n");
+      const shown = store.transport();
+      expect(shown.playing).toBe(false);
+      expect(shown.duration_seconds).toBe(1);
+      expect(shown.position_seconds).toBe(1);
+      expect(shown.position_beats).toBeCloseTo(128 / 60, 6);
+    });
+
+    it("a draft without a settled cursor leaves the cursor to the backend", async () => {
+      await store.stop();
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "get_project") return { ...makeSnapshot(), duration_seconds: 54 };
+        if (cmd === "update_dsl") return { ...makeSnapshot(), duration_seconds: 30 };
+        if (cmd === "transport_play") return { ...TRANSPORT_PLAYING(), position_seconds: 1.8, duration_seconds: 54 };
+        if (cmd === "transport_pause") return { ...TRANSPORT_STOPPED(), position_seconds: 1.8, duration_seconds: 54 };
+        return { ...TRANSPORT_STOPPED(), position_seconds: 1.8, duration_seconds: 54 };
+      });
+      await store.initProject();
+      await store.play();
+      await vi.advanceTimersByTimeAsync(100);
+      await store.pause();
+      await store.updateDsl("@project\n  tempo: 120\n");
+      expect(store.transport().duration_seconds).toBe(30);
+      expect(store.transport().position_seconds).toBe(1.8);
+    });
+
+    it("an empty draft applied during a load parks the cursor and drops the old count at once", async () => {
+      await store.stop();
+      const loading = { generation: 4, stage: "background", label: "", done: 43, total: 54, progress: 800 };
+      let polls = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "get_project") return { ...makeSnapshot(), duration_seconds: 118 };
+        if (cmd === "update_dsl") {
+          return {
+            ...makeSnapshot({ tracks: [] }),
+            duration_seconds: 0,
+            settled_transport: { generation: 7, position_seconds: 0, position_beats: 0, build: null },
+          };
+        }
+        if (cmd === "transport_play") {
+          return { ...TRANSPORT_PLAYING(), position_seconds: 41.2, duration_seconds: 118.5, build: loading };
+        }
+        if (cmd === "get_transport_state") {
+          // The backend's main thread is busy: polls after the edit do not answer.
+          if (++polls > 2) return await new Promise(() => {});
+          return { ...TRANSPORT_PLAYING(), position_seconds: 42.1, duration_seconds: 118.5, build: loading };
+        }
+        return TRANSPORT_STOPPED();
+      });
+      await store.initProject();
+      await store.play();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(store.transport().position_seconds).toBe(42.1);
+      await store.updateDsl("@project\n  tempo: 120\n");
+      const shown = store.transport();
+      expect(shown.playing).toBe(false);
+      expect(shown.position_seconds).toBe(0);
+      expect(shown.duration_seconds).toBe(0);
+      expect(shown.build).toBeNull();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(store.transport().position_seconds).toBe(0);
+      expect(store.transport().playing).toBe(false);
+    });
+
+    it("a Play still in flight outranks a settle the backend made before it", async () => {
+      await store.stop();
+      let finish!: (value: unknown) => void;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "get_project") return { ...makeSnapshot(), duration_seconds: 54 };
+        if (cmd === "update_dsl") {
+          return {
+            ...makeSnapshot(),
+            duration_seconds: 1,
+            settled_transport: { generation: 11, position_seconds: 1, position_beats: 2, build: null },
+          };
+        }
+        if (cmd === "transport_play") return await new Promise(resolve => { finish = resolve; });
+        if (cmd === "get_transport_state") return { ...TRANSPORT_PLAYING(), position_seconds: 1.1, duration_seconds: 3 };
+        return TRANSPORT_STOPPED();
+      });
+      await store.initProject();
+      const pressed = store.play();
+      await vi.advanceTimersByTimeAsync(0);
+      await store.updateDsl("@project\n  tempo: 120\n");
+      finish({ ...TRANSPORT_PLAYING(), position_seconds: 1, duration_seconds: 3 });
+      await pressed;
+      expect(store.transport().playing).toBe(true);
+      await store.stop();
+    });
+
+    it("a settle repeated by a later snapshot is applied once", async () => {
+      await store.stop();
+      const settled = { generation: 9, position_seconds: 1, position_beats: 2, build: null };
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "get_project") return { ...makeSnapshot(), duration_seconds: 54 };
+        if (cmd === "update_dsl") return { ...makeSnapshot(), duration_seconds: 1, settled_transport: settled };
+        if (cmd === "transport_seek") return { ...TRANSPORT_STOPPED(), position_seconds: 0.5, position_beats: 1, duration_seconds: 1 };
+        return { ...TRANSPORT_STOPPED(), position_seconds: 1.8, duration_seconds: 54 };
+      });
+      await store.initProject();
+      await store.updateDsl("@project\n  tempo: 120\n");
+      expect(store.transport().position_seconds).toBe(1);
+      await store.seek(1);
+      expect(store.transport().position_seconds).toBe(0.5);
+      // A snapshot taken before the seek reached the backend still names the settle.
+      await store.updateDsl("@project\n  tempo: 120\n");
+      expect(store.transport().position_seconds).toBe(0.5);
+    });
+
+    it("an applied draft shows its own extent and cursor while the old one still plays", async () => {
+      await store.stop();
+      let worker: Record<string, unknown> = { ...TRANSPORT_PLAYING(), position_seconds: 20, position_beats: 40, duration_seconds: 120.5 };
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "get_project") return { ...makeSnapshot(), duration_seconds: 118.5 };
+        if (cmd === "update_dsl") return { ...makeSnapshot({ tracks: [] }), duration_seconds: 0 };
+        if (cmd === "transport_play" || cmd === "get_transport_state") return { ...worker };
+        return TRANSPORT_STOPPED();
+      });
+      await store.initProject();
+      await store.play();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(store.transport().duration_seconds).toBe(120.5);
+      // The worker keeps playing the previous rendition until it loads the draft.
+      worker = { ...worker, warming: true };
+      await store.updateDsl("@project\n  tempo: 120\n");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(store.transport().duration_seconds).toBe(0);
+      expect(store.transport().position_seconds).toBe(0);
+      expect(store.transport().position_beats).toBe(0);
+      // The worker's rendition keeps a ring-out past the written end; the
+      // backend parked the cursor at the written end.
+      worker = { ...TRANSPORT_STOPPED(), position_seconds: 0, position_beats: 0, duration_seconds: 2 };
+      await vi.advanceTimersByTimeAsync(100);
+      expect(store.transport().duration_seconds).toBe(2);
+      expect(store.transport().position_seconds).toBe(0);
+      await store.stop();
+    });
+  });
+
   it("Stop wins over a late timeline start reply", async () => {
     let finish!: (value: ReturnType<typeof TRANSPORT_PLAYING>) => void;
     invokeMock.mockImplementation(async cmd => {

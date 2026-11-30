@@ -181,7 +181,10 @@
 /* Project name: centred, the only place it appears. */
 .status-project {
   justify-self: center;
-  max-width: 46vw;
+  /* The name is centred in its own track and clipped there. A width from the
+     window alone would let the box grow past the track and lie over the
+     transport state beside it, so the track's own width caps it too. */
+  max-width: min(46vw, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -195,6 +198,14 @@
 .status-project .dirty-indicator {
   margin-left: 4px;
   color: var(--text-accent);
+}
+
+/* On a narrow bar the right track keeps its content whole, so the name yields
+   room before the transport state on the left has to. */
+@container status-bar (max-width: 720px) {
+  .status-project {
+    max-width: min(20cqi, 100%);
+  }
 }
 
 /* ── Frameless window chrome (Windows/Linux) ── */

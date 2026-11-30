@@ -82,8 +82,20 @@ export default function App() {
   const [quitBusy, setQuitBusy] = createSignal(false);
   // Where the request came from: a window close leaves the window, a quit
   // leaves the process.
-  /** What the render thread is preparing, polled independently of playback. */
-  const [buildProgress, setBuildProgress] = createSignal<BuildSnapshot | null>(null);
+  /**
+   * What the render thread is preparing. Two polls report it: the dedicated
+   * one, which runs at all times, and the transport poll during playback. The
+   * newest answer from either wins, so a report the transport carried before
+   * a pause cannot come back after the dedicated poll has seen the load end.
+   */
+  const [buildReport, setBuildProgress] = createSignal<BuildSnapshot | null>(null);
+  // A report on its way while an edit replaced the document describes the
+  // replaced load; the edit's reply names the generation the current one has.
+  const buildProgress = createMemo(() => {
+    const report = buildReport();
+    if (!report || typeof report.generation !== "number") return report;
+    return report.generation >= store.buildFloor() ? report : null;
+  });
   /** The project name the operator is editing; the webview has no prompt. */
   const [renameProject, setRenameProject] = createSignal<string | null>(null);
   let buildPollFastUntil = 0;
@@ -112,8 +124,14 @@ export default function App() {
     const privateSeconds = store.auditionPositionSeconds();
     if (privateSeconds !== null) return privateSeconds;
     const displayedBeat = store.previewCursorBeats();
-    if (displayedBeat === null) return store.transport().position_seconds;
-    return projectClock(store.project.properties).secondsAt(displayedBeat);
+    if (displayedBeat !== null) return projectClock(store.project.properties).secondsAt(displayedBeat);
+    const transport = store.transport();
+    if (!transport.playing) return transport.position_seconds;
+    // The time follows the playhead, which runs on between two polls and
+    // while a plug-in start keeps the app from answering one.
+    const seconds = projectClock(store.project.properties).secondsAt(store.smoothPositionBeats());
+    const end = transport.duration_seconds > 0 ? transport.duration_seconds : Infinity;
+    return Math.min(Math.max(0, seconds), end);
   });
 
   const transportLabel = createMemo(() => {
@@ -173,6 +191,13 @@ export default function App() {
       buildPollStopped = true;
       if (buildPollTimer !== undefined) window.clearTimeout(buildPollTimer);
     });
+    // Each transport snapshot is a fresh object, while local transport edits
+    // (an optimistic Play, a seek, a new document) copy the previous one: only
+    // a snapshot the backend just sent changes this reference. The effect still
+    // runs on every transport change, so an unchanged reference is skipped.
+    createEffect(on(() => store.transport().build, (build, previous) => {
+      if (build !== previous) setBuildProgress(build ?? null);
+    }, { defer: true }));
     // Any document revision may start a build; ask quickly afterwards.
     createEffect(on(() => store.projectRevision, () => {
       buildPollFastUntil = performance.now() + 8000;
@@ -505,12 +530,14 @@ export default function App() {
 
           {/* Status bar */}
           <div class="status-bar">
+            {/* The transport state owns a grid track: whatever else crowds the
+                bar, it never shrinks. */}
+            <span class="status-chip strong status-state">{transportLabel()}</span>
             <div class="status-left">
               <Show when={store.error()}>
                 <span class="status-error selectable">{store.error()}</span>
               </Show>
               <Show when={!store.error()}>
-                <span class="status-chip strong">{transportLabel()}</span>
                 <span class="status-chip">{store.project.tracks.length} {i18n.t("status.tracks")}</span>
                 <span class="status-chip">{store.project.buses.length} {i18n.t("status.buses")}</span>
                 <span class="status-chip">{statusKey()}</span>
@@ -583,10 +610,12 @@ export default function App() {
                 {" / "}
                 {formatTime(store.transport().duration_seconds)}
               </span>
-              <Show when={store.loading()}>
+              {/* While instruments load, the loading chip already says why
+                  playback waits; a second chip would only take its room. */}
+              <Show when={store.loading() && !buildProgress()}>
                 <span class="status-chip loading">{i18n.t("status.rendering")}</span>
               </Show>
-              <BuildProgressChip build={buildProgress() ?? store.transport().build} />
+              <BuildProgressChip build={buildProgress()} />
             </div>
           </div>
         </div>

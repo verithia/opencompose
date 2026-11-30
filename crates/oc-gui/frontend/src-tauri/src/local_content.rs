@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -16,6 +17,9 @@ use tauri::Emitter;
 
 use crate::content_library::{self, ContentLibrary};
 use crate::soundfont_store::{self, RootOrigin, SearchRoot};
+
+mod sound_walk;
+use sound_walk::{WalkEvent, walk_sounds};
 
 /// Emitted while [`local_content_scan`] runs.
 pub const PROGRESS_EVENT: &str = "local_content_scan_progress";
@@ -63,6 +67,13 @@ pub struct SearchedFolder {
     pub count: usize,
     /// The content-library id that removes a user sound folder.
     pub library_id: Option<String>,
+    /// Directories under this folder that did not answer in time.
+    pub unreadable: usize,
+    /// Directories under this folder the operating system refused to list.
+    pub refused: usize,
+    /// The guarded location of the first refusal, which names the setting
+    /// that lifts it.
+    pub refused_area: Option<crate::folder_access::GuardedArea>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -122,12 +133,33 @@ pub struct ScanProgressEvent {
     pub done: usize,
     pub total: usize,
     pub current: Option<String>,
+    /// Set while listing `current` has not answered for a while.
+    pub waiting: Option<ScanWait>,
+}
+
+/// Why a scan is waiting on one directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "reason")]
+pub enum ScanWait {
+    /// The folder lies where the system asks the user first: the read goes on
+    /// once the prompt is answered.
+    Permission {
+        area: crate::folder_access::GuardedArea,
+    },
+    /// Anything else that holds a read, such as a provider fetching the folder.
+    Slow,
 }
 
 /// Format labels in the order the summary lists them.
 const PLUGIN_FORMATS: [&str; 5] = ["vst3", "clap", "au", "lv2", "vst2"];
 const INSTRUMENT_FORMATS: [&str; 4] = ["sf2", "sf3", "sfz", "sampler_asset"];
 const SAMPLE_EXTENSIONS: [&str; 6] = ["wav", "aif", "aiff", "flac", "ogg", "mp3"];
+
+fn extension_of(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+}
 
 /// Whether `path` names an audio sample the sound walk counts.
 pub(crate) fn is_sample_file(path: &Path) -> bool {
@@ -209,6 +241,9 @@ fn plugin_summary(
             exists: path.is_dir(),
             count,
             library_id: None,
+            unreadable: 0,
+            refused: 0,
+            refused_area: None,
         });
     }
 
@@ -310,6 +345,17 @@ struct SoundRoot {
 }
 
 fn sound_roots(instrument_roots: Vec<SearchRoot>, samples: Vec<PathBuf>) -> Vec<SoundRoot> {
+    // `SoundFonts` and `soundfonts` are one folder on a case-insensitive
+    // disk, so existing folders are compared by their canonical path.
+    sound_roots_by(instrument_roots, samples, canonical)
+}
+
+/// The sound folders in walk order, each once by `identity`.
+fn sound_roots_by(
+    instrument_roots: Vec<SearchRoot>,
+    samples: Vec<PathBuf>,
+    identity: impl Fn(PathBuf) -> PathBuf,
+) -> Vec<SoundRoot> {
     let mut roots: Vec<SoundRoot> = Vec::new();
     let instrument = instrument_roots
         .into_iter()
@@ -336,79 +382,13 @@ fn sound_roots(instrument_roots: Vec<SearchRoot>, samples: Vec<PathBuf>) -> Vec<
         origin: FolderOrigin::Convention,
         library_id: None,
     });
-    // `SoundFonts` and `soundfonts` are one folder on a case-insensitive
-    // disk, so existing folders are compared by their canonical path.
     let mut seen = HashSet::new();
     for root in instrument.chain(samples) {
-        if seen.insert(canonical(root.path.clone())) {
+        if seen.insert(identity(root.path.clone())) {
             roots.push(root);
         }
     }
     roots
-}
-
-/// What one sound folder holds.
-#[derive(Debug, Default)]
-struct WalkResult {
-    instruments: Vec<(PathBuf, &'static str)>,
-    samples: Vec<PathBuf>,
-}
-
-fn extension_of(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-}
-
-/// Walk one folder for instrument files and samples. Symlinks and hidden
-/// folders are skipped, and the walk stops after [`MAX_WALK_ENTRIES`]
-/// entries, so one huge library cannot stall the scan.
-fn walk_sounds(root: &Path) -> WalkResult {
-    walk_sounds_within(root, MAX_WALK_ENTRIES)
-}
-
-fn walk_sounds_within(root: &Path, max_entries: usize) -> WalkResult {
-    let mut result = WalkResult::default();
-    let mut remaining = max_entries;
-    let mut pending = vec![(root.to_path_buf(), 0usize)];
-    while let Some((directory, depth)) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if remaining == 0 {
-                return result;
-            }
-            remaining -= 1;
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if kind.is_dir() {
-                let hidden = entry.file_name().to_string_lossy().starts_with('.');
-                if !hidden && depth + 1 < MAX_WALK_DEPTH {
-                    pending.push((path, depth + 1));
-                }
-                continue;
-            }
-            if !kind.is_file() {
-                continue;
-            }
-            let Some(extension) = extension_of(&path) else {
-                continue;
-            };
-            match extension.as_str() {
-                "sf2" | "sf3" if soundfont_store::has_soundfont_header(&path) => {
-                    let format = if extension == "sf2" { "sf2" } else { "sf3" };
-                    result.instruments.push((path, format));
-                }
-                "sfz" => result.instruments.push((path, "sfz")),
-                other if SAMPLE_EXTENSIONS.contains(&other) => result.samples.push(path),
-                _ => {}
-            }
-        }
-    }
-    result
 }
 
 fn canonical(path: PathBuf) -> PathBuf {
@@ -427,13 +407,27 @@ fn sound_summaries(
     let mut instrument_folders = Vec::with_capacity(roots.len());
     let mut sample_folders = Vec::with_capacity(roots.len());
     for (index, root) in roots.iter().enumerate() {
-        progress(ScanProgressEvent {
-            phase: ScanPhase::Sounds,
-            done: index,
-            total: roots.len(),
-            current: Some(root.path.display().to_string()),
+        // Each directory names itself as it starts, so a scan that waits on one
+        // folder still shows which folder it is waiting on.
+        let mut walked = walk_sounds(&root.path, &|event| {
+            let (directory, waiting) = match event {
+                WalkEvent::Reading(directory) => (directory, None),
+                WalkEvent::Waiting(directory) => (
+                    directory,
+                    Some(
+                        crate::folder_access::guarded_area(directory)
+                            .map_or(ScanWait::Slow, |area| ScanWait::Permission { area }),
+                    ),
+                ),
+            };
+            progress(ScanProgressEvent {
+                phase: ScanPhase::Sounds,
+                done: index,
+                total: roots.len(),
+                current: Some(directory.display().to_string()),
+                waiting,
+            });
         });
-        let mut walked = walk_sounds(&root.path);
         if let Some(id) = &root.library_id
             && let Some(library) = libraries.iter().find(|library| &library.id == id)
         {
@@ -448,9 +442,12 @@ fn sound_summaries(
         let folder = |count| SearchedFolder {
             path: root.path.display().to_string(),
             origin: root.origin,
-            exists: root.path.exists(),
+            exists: !walked.missing,
             count,
             library_id: root.library_id.clone(),
+            unreadable: walked.unreadable,
+            refused: walked.refused,
+            refused_area: walked.refused_area,
         };
         instrument_folders.push(folder(walked.instruments.len()));
         sample_folders.push(folder(walked.samples.len()));
@@ -464,6 +461,7 @@ fn sound_summaries(
         done: roots.len(),
         total: roots.len(),
         current: None,
+        waiting: None,
     });
 
     let items: Vec<FoundItem> = instruments
@@ -512,7 +510,7 @@ pub fn summary_with(progress: &dyn Fn(ScanProgressEvent)) -> LocalContentSummary
         sample_folders(),
     );
     let (instruments, samples) = sound_summaries(&roots, &libraries(), progress);
-    LocalContentSummary {
+    let summary = LocalContentSummary {
         plugins: plugin_summary(
             &oc_host::plugin_search_folders(),
             oc_host::published_plugins(),
@@ -520,6 +518,109 @@ pub fn summary_with(progress: &dyn Fn(ScanProgressEvent)) -> LocalContentSummary
         instruments,
         samples,
         scanning: crate::plugin_inventory::refreshing(),
+    };
+    *LAST_SUMMARY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(summary.clone());
+    summary
+}
+
+/// The result of the last walk that finished, for [`listing`].
+static LAST_SUMMARY: Mutex<Option<LocalContentSummary>> = Mutex::new(None);
+
+/// The searched folders as the settings name them now, with what the last
+/// finished walk counted in each. No searched folder is opened.
+///
+/// A walk can stall inside the operating system, on an unreachable volume or
+/// a folder the system is still asking permission for, and every walk stalls
+/// on the same folder. Adding or removing a folder, which is how the user
+/// gets out of that, therefore answers from the settings alone, and the page
+/// recounts in the background.
+pub fn listing() -> LocalContentSummary {
+    let last = LAST_SUMMARY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    listing_from(
+        last.as_ref(),
+        &oc_host::plugin_search_folders(),
+        &sound_roots_by(
+            soundfont_store::search_roots(&soundfont_store::dir()),
+            sample_folders(),
+            |path| path,
+        ),
+        crate::plugin_inventory::refreshing(),
+    )
+}
+
+fn listing_from(
+    last: Option<&LocalContentSummary>,
+    plugin_folders: &[oc_host::PluginFolder],
+    sound_roots: &[SoundRoot],
+    scanning: bool,
+) -> LocalContentSummary {
+    // A folder nobody has counted yet is shown as present and empty; the
+    // walk that follows the change fills it in.
+    let fresh = |path: String, origin: FolderOrigin, library_id: Option<String>| SearchedFolder {
+        path,
+        origin,
+        exists: true,
+        count: 0,
+        library_id,
+        unreadable: 0,
+        refused: 0,
+        refused_area: None,
+    };
+    let counted = |folders: Option<&Vec<SearchedFolder>>, path: &str| {
+        folders.and_then(|folders| folders.iter().find(|folder| folder.path == path).cloned())
+    };
+    let plugin_folders = plugin_folders
+        .iter()
+        .map(|folder| {
+            let origin = folder.origin.into();
+            counted(last.map(|last| &last.plugins.folders), &folder.path)
+                .map(|known| SearchedFolder { origin, ..known })
+                .unwrap_or_else(|| fresh(folder.path.clone(), origin, None))
+        })
+        .collect();
+    let mut instrument_folders = Vec::new();
+    let mut sample_folders = Vec::new();
+    for root in sound_roots {
+        let path = root.path.display().to_string();
+        let known = counted(last.map(|last| &last.instruments.folders), &path)
+            .zip(counted(last.map(|last| &last.samples.folders), &path));
+        match known {
+            Some((instruments, samples)) => {
+                instrument_folders.push(instruments);
+                sample_folders.push(samples);
+            }
+            // A walk lists each folder once by its canonical path; without
+            // opening the folder, only one the user just added is known new.
+            None if last.is_some() && root.library_id.is_none() => {}
+            None => {
+                instrument_folders.push(fresh(path.clone(), root.origin, root.library_id.clone()));
+                sample_folders.push(fresh(path, root.origin, root.library_id.clone()));
+            }
+        }
+    }
+    let content = |last: Option<&ContentSummary>, folders| match last {
+        Some(last) => ContentSummary {
+            folders,
+            ..last.clone()
+        },
+        None => ContentSummary {
+            total: 0,
+            formats: Vec::new(),
+            folders,
+            items: Vec::new(),
+            truncated: false,
+        },
+    };
+    LocalContentSummary {
+        plugins: content(last.map(|last| &last.plugins), plugin_folders),
+        instruments: content(last.map(|last| &last.instruments), instrument_folders),
+        samples: content(last.map(|last| &last.samples), sample_folders),
+        scanning,
     }
 }
 
@@ -541,7 +642,7 @@ pub(crate) fn sample_search_roots() -> Vec<PathBuf> {
 
 /// The audio files under one sound folder, with the summary's walk bounds.
 pub(crate) fn sample_files(root: &Path) -> Vec<PathBuf> {
-    walk_sounds(root).samples
+    walk_sounds(root, &|_| {}).samples
 }
 
 fn plugin_progress(progress: Option<oc_host::scanner::ScanProgress>) -> ScanProgressEvent {
@@ -551,6 +652,7 @@ fn plugin_progress(progress: Option<oc_host::scanner::ScanProgress>) -> ScanProg
         done: progress.done,
         total: progress.total,
         current: progress.current,
+        waiting: None,
     }
 }
 
@@ -591,6 +693,12 @@ async fn blocking<T: Send + 'static>(
 #[tauri::command]
 pub async fn local_content_summary() -> Result<LocalContentSummary, String> {
     blocking(|| Ok(summary())).await
+}
+
+/// The searched folders without opening them; see [`listing`].
+#[tauri::command]
+pub async fn local_content_listing() -> Result<LocalContentSummary, String> {
+    blocking(|| Ok(listing())).await
 }
 
 /// Scan plugins and sounds, emitting [`PROGRESS_EVENT`] while it runs.
@@ -672,13 +780,15 @@ impl From<content_library::LibraryError> for FolderChangeError {
     }
 }
 
-/// Run one folder change off the main thread and recount afterwards.
+/// Run one folder change off the main thread and answer with the folders it
+/// leaves; the caller recounts them. See [`listing`] for why it does not wait
+/// for a walk.
 async fn folder_change<E: Into<FolderChangeError>>(
     change: impl FnOnce() -> Result<(), E> + Send + 'static,
 ) -> Result<LocalContentSummary, FolderChangeError> {
     tauri::async_runtime::spawn_blocking(move || {
         change().map_err(Into::into)?;
-        Ok(summary())
+        Ok(listing())
     })
     .await
     .map_err(|error| FolderChangeError {
@@ -915,7 +1025,7 @@ mod tests {
 
         let heard = Mutex::new(Vec::new());
         let (instruments, samples) = sound_summaries(&roots, &[library], &|event| {
-            heard.lock().unwrap().push((event.done, event.total));
+            heard.lock().unwrap().push(event);
         });
 
         assert_eq!(instruments.total, 4);
@@ -936,9 +1046,24 @@ mod tests {
         assert_eq!(instruments.folders[1].library_id.as_deref(), Some("lib-1"));
         assert_eq!(instruments.folders[1].origin, FolderOrigin::User);
         assert_eq!(instruments.folders[2].origin, FolderOrigin::Convention);
+        // Every directory names itself while its own root is being walked, so
+        // the scan can show which folder it waits on.
+        let heard = heard.into_inner().unwrap();
+        let names: Vec<&str> = heard
+            .iter()
+            .filter_map(|event| event.current.as_deref())
+            .collect();
+        assert_eq!(names.first().copied(), Some(fonts.to_str().unwrap()));
+        assert!(names.contains(&fonts.join("Strings").display().to_string().as_str()));
+        assert!(names.contains(&packs.join("Kit").display().to_string().as_str()));
+        assert!(
+            heard.windows(2).all(|pair| pair[0].done <= pair[1].done),
+            "the roots are walked in order"
+        );
+        let last = heard.last().unwrap();
         assert_eq!(
-            heard.into_inner().unwrap(),
-            vec![(0, 3), (1, 3), (2, 3), (3, 3)]
+            (last.done, last.total, last.current.as_deref()),
+            (3, 3, None)
         );
     }
 
@@ -991,13 +1116,99 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_sound_folder_costs_a_bounded_walk() {
-        let scratch = Scratch::new("bounded");
-        let root = scratch.dir("Big");
-        for index in 0..40 {
-            scratch.file(&format!("Big/{index}.wav"), b"");
-        }
-        assert_eq!(walk_sounds_within(&root, 25).samples.len(), 25);
+    fn a_listing_names_the_configured_folders_without_opening_them() {
+        // Nothing under this root exists: a listing that opened a folder
+        // would find it missing.
+        let root = Path::new("/nonexistent-local-content-listing");
+        let plugins = [
+            folder(&root.join("VST3"), oc_host::FolderOrigin::Standard),
+            folder(&root.join("Mine"), oc_host::FolderOrigin::User),
+        ];
+        let sound = |path: &str, origin, library_id: Option<&str>| SoundRoot {
+            path: root.join(path),
+            origin,
+            library_id: library_id.map(str::to_string),
+        };
+        let roots = [
+            sound("SoundFonts", FolderOrigin::Standard, None),
+            sound("Drums", FolderOrigin::User, Some("lib-drums")),
+        ];
+
+        // Before any walk finished, every folder is listed as present and
+        // not yet counted.
+        let first = listing_from(None, &plugins, &roots, true);
+        assert!(first.scanning);
+        assert_eq!(first.plugins.folders.len(), 2);
+        assert_eq!(first.plugins.folders[1].origin, FolderOrigin::User);
+        let listed: Vec<(&str, bool, usize)> = first
+            .instruments
+            .folders
+            .iter()
+            .map(|folder| (folder.path.as_str(), folder.exists, folder.count))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("/nonexistent-local-content-listing/SoundFonts", true, 0),
+                ("/nonexistent-local-content-listing/Drums", true, 0)
+            ]
+        );
+        assert_eq!(first.samples.folders.len(), 2);
+        assert_eq!(first.instruments.total, 0);
+
+        // After a walk, its counts stay with their folders. The user removed
+        // the drums library and added a pads library; a standard folder the
+        // walk merged into another one stays merged.
+        let mut walked = first.clone();
+        walked.plugins.folders[0].count = 7;
+        walked.plugins.total = 7;
+        walked.instruments.folders[0].count = 3;
+        walked.instruments.total = 3;
+        walked.samples.folders[1].count = 40;
+        walked.samples.total = 40;
+        let roots = [
+            sound("SoundFonts", FolderOrigin::Standard, None),
+            sound("soundfonts", FolderOrigin::Standard, None),
+            sound("Pads", FolderOrigin::User, Some("lib-pads")),
+        ];
+        let next = listing_from(Some(&walked), &plugins[..1], &roots, false);
+        assert_eq!(next.plugins.folders.len(), 1);
+        assert_eq!(next.plugins.folders[0].count, 7);
+        assert_eq!(next.plugins.total, 7);
+        let listed: Vec<(&str, usize, Option<&str>)> = next
+            .instruments
+            .folders
+            .iter()
+            .map(|folder| {
+                (
+                    folder.path.as_str(),
+                    folder.count,
+                    folder.library_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("/nonexistent-local-content-listing/SoundFonts", 3, None),
+                (
+                    "/nonexistent-local-content-listing/Pads",
+                    0,
+                    Some("lib-pads")
+                )
+            ]
+        );
+        // The two lists stay aligned folder by folder.
+        let paths = |summary: &ContentSummary| -> Vec<String> {
+            summary
+                .folders
+                .iter()
+                .map(|folder| folder.path.clone())
+                .collect()
+        };
+        assert_eq!(paths(&next.instruments), paths(&next.samples));
+        // Totals are the last walk's until the recount.
+        assert_eq!(next.instruments.total, 3);
     }
 
     #[test]
@@ -1009,6 +1220,7 @@ mod tests {
                 done: 0,
                 total: 0,
                 current: None,
+                waiting: None,
             }
         );
         let event = plugin_progress(Some(oc_host::scanner::ScanProgress {

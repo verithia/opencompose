@@ -274,6 +274,27 @@ const fitsCard = (page: import("@playwright/test").Page, selectors: string) =>
     return found;
   }, selectors);
 
+describe("first-run scan progress bar", () => {
+  it("carries a moving light while a directory read is outstanding", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 200 } });
+    const animated = async () => {
+      await page.setContent(`<!doctype html><html data-theme="graphite"><head>
+        <meta charset="utf-8"><style>${stylesheet}</style></head>
+        <body><div class="onboarding-progress"><span class="onboarding-progress-bar busy"></span></div></body></html>`);
+      return page.evaluate(() =>
+        getComputedStyle(document.querySelector(".onboarding-progress-bar")!).animationName);
+    };
+    try {
+      // A listing call can last minutes; the bar must show it is alive.
+      expect(await animated()).toBe("onboarding-progress-sheen");
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      expect(await animated()).toBe("none");
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 describe("first-run scan page layout", () => {
   for (const locale of ["en", "zh-Hans"] as const) {
     it(`${locale}: progress shows both phases`, async () => {
@@ -293,6 +314,37 @@ describe("first-run scan page layout", () => {
       await screen.findByText(i18n.t("onboarding.scan.readingPlugin", { name: "Wavetable Synth.vst3", done: "17", total: "41" }));
       await shoot(fixture.container, "graphite", `progress-${locale}`, (page) =>
         fitsCard(page, ".onboarding-scan-phase, .onboarding-scan-add"));
+    });
+  }
+
+  for (const locale of ["en", "zh-Hans", "ja"] as const) {
+    it(`${locale}: the permission request is shown whole`, async () => {
+      i18n.setLocale(locale);
+      let emit!: (payload: LocalScanProgress) => void;
+      listenMock.mockImplementation(async (event: string, handler: (event: { payload: LocalScanProgress }) => void) => {
+        if (event === "local_content_scan_progress") {
+          emit = (payload) => handler({ payload });
+        }
+        return () => {};
+      });
+      answer("macos-aarch64", new Promise<LocalContentSummary>(() => {}));
+      const fixture = render(() => <Onboarding onDone={() => {}} />);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await screen.findByRole("progressbar", { name: i18n.t("onboarding.scan.plugins") });
+      emit({ phase: "plugins", done: 41, total: 41, current: null });
+      emit({
+        phase: "sounds", done: 4, total: 21, current: "/Users/qa/Documents/MuseScore4/SoundFonts",
+        waiting: { reason: "permission", area: "volume" },
+      });
+      await screen.findByText(i18n.t("onboarding.scan.waitingVolume"));
+      await shoot(fixture.container, "graphite", `asking-${locale}`, async (page) => [
+        ...await fitsCard(page, ".onboarding-scan-phase, .onboarding-scan-status"),
+        ...await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".onboarding-scan-status.asking")]
+          .filter((status) => status.scrollWidth > status.clientWidth + 1 || status.scrollHeight > status.clientHeight + 1)
+          .map((status) => `clipped: ${status.textContent}`)),
+        ...await page.evaluate(() => document.querySelectorAll(".onboarding-scan-status.asking").length === 1
+          ? [] : ["the request is not marked"]),
+      ]);
     });
   }
 

@@ -408,7 +408,8 @@ pub fn devices_catalog() -> serde_json::Value {
 }
 
 /// Current gain-reduction and level meters for every graph node.
-#[tauri::command]
+// Off the main thread: see `crate::status_polls`.
+#[tauri::command(async)]
 pub fn meter_snapshot(state: State<AppState>) -> crate::meters::MeterSnapshot {
     meter_snapshot_for_state(&state)
 }

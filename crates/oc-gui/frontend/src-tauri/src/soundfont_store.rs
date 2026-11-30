@@ -7,10 +7,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::directory_reader::{DIRECTORY_BUDGET, DirectoryReader, Wait};
 use crate::plugin_store::{self, DownloadMismatch, PackEntry, PackLicense};
 
 /// Schema written into `<dir>/index.json`. Unknown versions are refused.
@@ -531,79 +533,117 @@ pub fn has_soundfont_header(path: &Path) -> bool {
         && &header[8..] == b"sfbk"
 }
 
+/// What discovery learns from one path, read on the discovery reader.
+enum Discovered {
+    /// A directory and, when it may still be descended into, its entries.
+    Directory(Vec<PathBuf>),
+    Font(DiscoveredSoundfont),
+    Nothing,
+}
+
+/// Look at one path. `limit` caps the entries a directory contributes; zero
+/// means the directory is as deep as discovery goes and is not listed.
+fn discover_path(path: &Path, limit: usize) -> Discovered {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return Discovered::Nothing;
+    };
+    if metadata.file_type().is_symlink() {
+        return Discovered::Nothing;
+    }
+    if metadata.is_dir() {
+        if limit == 0 {
+            return Discovered::Directory(Vec::new());
+        }
+        let Ok(entries) = fs::read_dir(path) else {
+            return Discovered::Nothing;
+        };
+        // Bound allocation as well as traversal, including directory entries we skip.
+        let children = entries
+            .take(limit)
+            .flatten()
+            .filter(|entry| {
+                !matches!(
+                    entry.file_name().to_str(),
+                    Some(".git" | "node_modules" | "target" | ".venv")
+                )
+            })
+            .map(|entry| entry.path())
+            .collect();
+        return Discovered::Directory(children);
+    }
+    if !metadata.is_file() {
+        return Discovered::Nothing;
+    }
+    let format = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(format.as_str(), "sf2" | "sf3") || !has_soundfont_header(path) {
+        return Discovered::Nothing;
+    }
+    let Ok(path) = path.canonicalize() else {
+        return Discovered::Nothing;
+    };
+    Discovered::Font(DiscoveredSoundfont {
+        name: path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        path: path.display().to_string(),
+        format,
+        bytes: metadata.len(),
+    })
+}
+
 fn discover_roots(
     roots: &[PathBuf],
     max_entries: usize,
     max_depth: usize,
 ) -> Vec<DiscoveredSoundfont> {
+    let mut reader = DirectoryReader::new("soundfont-discovery", Arc::new(discover_path));
+    discover_with(&mut reader, roots, max_entries, max_depth, DIRECTORY_BUDGET)
+}
+
+/// Discovery reads through a [`DirectoryReader`]: a folder the system holds
+/// for a consent prompt is read once the user answers, and one nobody
+/// answers for costs that folder after `budget`, not the whole list.
+fn discover_with(
+    reader: &mut DirectoryReader<Discovered>,
+    roots: &[PathBuf],
+    max_entries: usize,
+    max_depth: usize,
+    budget: std::time::Duration,
+) -> Vec<DiscoveredSoundfont> {
     let mut remaining = max_entries;
     let mut pending: std::collections::VecDeque<_> =
         roots.iter().cloned().map(|root| (root, 0)).collect();
     let mut files = std::collections::BTreeMap::new();
+    let wait = Wait {
+        budget,
+        notice_after: budget,
+        notice: &|| {},
+    };
     while let Some((path, depth)) = pending.pop_front() {
         if remaining == 0 {
             break;
         }
         remaining -= 1;
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
+        let limit = if depth >= max_depth {
+            0
+        } else {
+            remaining.saturating_sub(pending.len())
         };
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        if metadata.is_dir() {
-            if depth >= max_depth {
-                continue;
+        match reader.list(&path, limit, &wait) {
+            Some(Discovered::Directory(children)) => {
+                pending.extend(children.into_iter().map(|child| (child, depth + 1)));
             }
-            let Ok(entries) = fs::read_dir(&path) else {
-                continue;
-            };
-            // Bound allocation as well as traversal, including directory entries we skip.
-            for entry in entries
-                .take(remaining.saturating_sub(pending.len()))
-                .flatten()
-            {
-                let child = entry.path();
-                if matches!(
-                    entry.file_name().to_str(),
-                    Some(".git" | "node_modules" | "target" | ".venv")
-                ) {
-                    continue;
-                }
-                pending.push_back((child, depth + 1));
+            Some(Discovered::Font(font)) => {
+                files.insert(PathBuf::from(&font.path), font);
             }
-            continue;
+            Some(Discovered::Nothing) | None => {}
         }
-        if !metadata.is_file() {
-            continue;
-        }
-        let format = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !matches!(format.as_str(), "sf2" | "sf3") {
-            continue;
-        }
-        if !has_soundfont_header(&path) {
-            continue;
-        }
-        let Ok(path) = path.canonicalize() else {
-            continue;
-        };
-        files.insert(
-            path.clone(),
-            DiscoveredSoundfont {
-                name: path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                path: path.display().to_string(),
-                format,
-                bytes: metadata.len(),
-            },
-        );
     }
     files.into_values().collect()
 }
@@ -1005,6 +1045,34 @@ mod tests {
             discover_roots(std::slice::from_ref(&temp.0), 100, 8).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_folder_that_never_answers_costs_discovery_only_that_folder() {
+        let temp = TempDir::new("discovery-held");
+        let held = temp.0.join("Documents");
+        fs::create_dir_all(&held).unwrap();
+        fs::write(held.join("hidden.sf2"), b"RIFF\0\0\0\0sfbk").unwrap();
+        fs::write(temp.0.join("found.sf2"), b"RIFF\0\0\0\0sfbk").unwrap();
+        let stuck = held.clone();
+        // The system holds this folder's read, as it does while a consent
+        // prompt waits; the rest of the list still arrives.
+        let read = Arc::new(move |path: &Path, limit: usize| {
+            if path == stuck {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            discover_path(path, limit)
+        });
+        let mut reader = DirectoryReader::new("discovery-test", read);
+        let found = discover_with(
+            &mut reader,
+            std::slice::from_ref(&temp.0),
+            100,
+            6,
+            std::time::Duration::from_millis(50),
+        );
+        let names: Vec<_> = found.iter().map(|font| font.name.as_str()).collect();
+        assert_eq!(names, vec!["found"]);
     }
 
     #[cfg(unix)]

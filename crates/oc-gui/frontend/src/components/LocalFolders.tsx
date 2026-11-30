@@ -8,7 +8,7 @@ import { For, Show, createSignal } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { i18n, type I18nKey } from "../stores/i18n";
 import * as api from "../stores/api";
-import type { FolderErrorCode, LocalContentSummary, LocalScanProgress, SearchedFolder } from "../stores/api";
+import type { FolderErrorCode, GuardedArea, LocalContentSummary, LocalScanProgress, SearchedFolder } from "../stores/api";
 import { localScan } from "../stores/localScan";
 import { PlugIcon, WaveIcon } from "./icons";
 
@@ -113,11 +113,7 @@ export function useFolderEditing(options: { busy: () => boolean; onBusy: (busy: 
     options.onBusy(true);
     setMessage(null);
     try {
-      localScan.update(
-        row.kind === "plugins"
-          ? await api.pluginFolderRemove(row.folder.path)
-          : await api.soundFolderRemove(row.folder.library_id ?? ""),
-      );
+      await localScan.removeFolder(row.kind, row.folder);
     } catch (cause) {
       setMessage(i18n.t("folders.removeFailed", { error: folderErrorText(cause) }));
     } finally {
@@ -134,6 +130,14 @@ function percent(progress: LocalScanProgress | null): number | null {
 }
 
 /** The plugin step, then the sound step, with a bar and a status line each. */
+/** The sentence a scan shows while macOS asks the user about a folder. */
+const WAITING_FOR_PERMISSION: Record<GuardedArea, I18nKey> = {
+  documents: "onboarding.scan.waitingDocuments",
+  desktop: "onboarding.scan.waitingDesktop",
+  downloads: "onboarding.scan.waitingDownloads",
+  volume: "onboarding.scan.waitingVolume",
+};
+
 export function ScanPhases() {
   const progress = localScan.progress;
 
@@ -148,12 +152,24 @@ export function ScanPhases() {
     if (!state || state.total === 0) {
       return i18n.t(phase === "plugins" ? "onboarding.scan.findingPlugins" : "onboarding.scan.findingSounds");
     }
+    // A read the system holds: say whose turn it is, not just which folder.
+    const waiting = state.waiting;
+    if (waiting?.reason === "permission") return i18n.t(WAITING_FOR_PERMISSION[waiting.area]);
+    if (waiting?.reason === "slow") return i18n.t("onboarding.scan.waitingSlow", { name: state.current ?? "" });
     return i18n.t(phase === "plugins" ? "onboarding.scan.readingPlugin" : "onboarding.scan.searchingFolder", {
       name: state.current ?? "",
       done: count(Math.min(state.done + (phase === "sounds" ? 1 : 0), state.total)),
       total: count(state.total),
     });
   };
+
+  /** The scan waits on the user's answer to a system prompt. */
+  const asking = (phase: FolderKind) =>
+    !phaseDone(phase) && progress()[phase]?.waiting?.reason === "permission";
+
+  /** A listing call in flight can last minutes; the bar shows it is alive. */
+  const busy = (phase: FolderKind) =>
+    !phaseDone(phase) && phase === "sounds" && progress().sounds?.current != null;
 
   return (
     <ul class="onboarding-scan-phases" aria-live="polite">
@@ -183,11 +199,18 @@ export function ScanPhases() {
                 >
                   <span
                     class="onboarding-progress-bar"
-                    classList={{ indeterminate: value() === null && localScan.running() }}
+                    classList={{
+                      indeterminate: value() === null && localScan.running(),
+                      busy: busy(phase),
+                    }}
                     style={{ width: value() === null ? undefined : `${value()}%` }}
                   />
                 </div>
-                <p class="onboarding-scan-status" title={progress()[phase]?.current ?? undefined}>
+                <p
+                  class="onboarding-scan-status"
+                  classList={{ asking: asking(phase) }}
+                  title={progress()[phase]?.current ?? undefined}
+                >
                   {phaseText(phase)}
                 </p>
               </div>

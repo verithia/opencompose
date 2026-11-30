@@ -73,12 +73,7 @@ export function splitPath(path: string): { name: string; parent: string } {
 const rowKey = (row: FolderRow) => `${row.kind}:${row.folder.path}`;
 const groupId = (kind: FolderKind, key: GroupKey) => `${kind}:${key ?? "other"}`;
 
-/**
- * Keep the scrolling page's bottom scroll padding equal to the sticky details
- * strip's height. Keyboard focus and `scrollIntoView` honour scroll padding,
- * so a row reached with Tab stops above the strip instead of behind it. The
- * strip grows and shrinks with the selected folder, so its size is watched.
- */
+/** Keep focused rows visible above the details strip on every webview. */
 export function reserveBelow(strip: HTMLElement): () => void {
   const scroller = strip.closest<HTMLElement>(".preferences-page");
   if (!scroller) return () => {};
@@ -88,7 +83,27 @@ export function reserveBelow(strip: HTMLElement): () => void {
   apply();
   const observer = typeof ResizeObserver === "function" ? new ResizeObserver(apply) : undefined;
   observer?.observe(strip);
+
+  // Some WebKit builds ignore scroll padding when the browser reveals focus.
+  // Check after that native scroll and correct only the amount under the strip.
+  let frame = 0;
+  const revealFocus = ({ target }: FocusEvent) => {
+    if (!(target instanceof HTMLElement) || !target.closest(".preferences-folder-panel")) return;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      if (strip.ownerDocument.activeElement !== target) return;
+      const viewport = scroller.getBoundingClientRect();
+      const visibleBottom = Math.min(strip.getBoundingClientRect().top, viewport.bottom);
+      const overlap = target.getBoundingClientRect().bottom - visibleBottom;
+      if (overlap > 0 && viewport.height > 0) {
+        scroller.scrollTop += Math.ceil(overlap * scroller.offsetHeight / viewport.height);
+      }
+    });
+  };
+  scroller.addEventListener("focusin", revealFocus);
   return () => {
+    scroller.removeEventListener("focusin", revealFocus);
+    cancelAnimationFrame(frame);
     observer?.disconnect();
     scroller.style.removeProperty("--folder-details-height");
   };
@@ -127,6 +142,16 @@ export function FoldersPage() {
       await api.revealPath(path);
     } catch (error) {
       setRevealError(i18n.t("folders.revealFailed", { error: String(error) }));
+    }
+  };
+
+  /** Folder access is granted in the system settings; Scan again then reads it. */
+  const openPrivacy = async () => {
+    setRevealError(null);
+    try {
+      await api.openFolderPrivacySettings();
+    } catch (error) {
+      setRevealError(i18n.t("folders.privacyFailed", { error: String(error) }));
     }
   };
 
@@ -299,7 +324,34 @@ export function FoldersPage() {
                   </Show>
                 </dd>
                 <dt>{i18n.t("folders.details.contents")}</dt>
-                <dd>{row().folder.exists ? row().counts : i18n.t("folders.notFound")}</dd>
+                <dd>
+                  {row().folder.exists ? row().counts : i18n.t("folders.notFound")}
+                  <Show when={(row().folder.unreadable ?? 0) > 0}>
+                    <span class="preferences-folder-unreadable">
+                      {(row().folder.unreadable ?? 0) === 1
+                        ? i18n.t("folders.details.unreadableOne")
+                        : i18n.t("folders.details.unreadable", { count: count(row().folder.unreadable ?? 0) })}
+                    </span>
+                  </Show>
+                  <Show when={(row().folder.refused ?? 0) > 0}>
+                    <span class="preferences-folder-refused">
+                      {(row().folder.refused ?? 0) === 1
+                        ? i18n.t(row().folder.refused_area ? "folders.details.refusedGuardedOne" : "folders.details.refusedOne")
+                        : i18n.t(row().folder.refused_area ? "folders.details.refusedGuarded" : "folders.details.refused", {
+                          count: count(row().folder.refused ?? 0),
+                        })}
+                    </span>
+                    <Show when={row().folder.refused_area}>
+                      <button
+                        type="button"
+                        class="toolbar-btn text-btn preferences-folder-privacy"
+                        onClick={() => void openPrivacy()}
+                      >
+                        {i18n.t("folders.details.openPrivacy")}
+                      </button>
+                    </Show>
+                  </Show>
+                </dd>
               </dl>
               <button
                 type="button"

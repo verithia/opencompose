@@ -1,12 +1,40 @@
 import type { ProjectSnapshot } from "./project";
 
 /** Chunks of a project rebuild, as the render thread reports them. */
+/**
+ * Where an edit parked the transport: the arrangement now ends before the
+ * old cursor, so the backend paused at the new end within the edit itself.
+ */
+export interface SettledTransport {
+  /** Counts settles; a later snapshot still carrying this one repeats it. */
+  generation: number;
+  position_seconds: number;
+  position_beats: number;
+  /** The build report at reply time; the previous document's load is gone. */
+  build: BuildSnapshot | null;
+}
+
 export interface BuildSnapshot {
-  stage: "idle" | "reading" | "instruments" | "arrangement" | "effects" | "soundfont";
+  /** Identifies one load through both foreground and background preparation. */
+  generation?: number;
+  stage:
+    | "idle"
+    | "reading"
+    | "instruments"
+    | "arrangement"
+    | "effects"
+    | "soundfont"
+    | "background"
+    | "waiting";
   /** The instrument being prepared, empty outside the per-instrument stage. */
   label: string;
   done: number;
   total: number;
+  /**
+   * How much of the whole load is done, in thousandths, weighted by what each
+   * item costs to prepare. Absent or null until the load knows its work.
+   */
+  progress?: number | null;
 }
 
 export interface AuditionSnapshot {

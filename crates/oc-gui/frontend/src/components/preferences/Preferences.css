@@ -655,5 +655,8 @@
 .preferences-folder-details-origin { color: var(--text-primary); }
 .preferences-folder-details-hint { display: block; }
 .preferences-folder-reveal { flex: 0 0 auto; }
+.preferences-folder-unreadable,
+.preferences-folder-refused { display: block; color: var(--warning, #d9a441); }
+.preferences-folder-privacy { margin-top: 2px; }
 
 .preferences-folders-scan .onboarding-scan-phases { margin: 0; padding: 0; }

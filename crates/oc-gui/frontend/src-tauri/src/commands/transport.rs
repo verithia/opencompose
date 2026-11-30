@@ -830,12 +830,14 @@ pub fn set_punch_region(
 /// The status chip polls this while a build runs: `get_transport_state` only
 /// covers playback, and a structural edit made while stopped still rebuilds
 /// every instrument.
-#[tauri::command]
+// Off the main thread: see `crate::status_polls`.
+#[tauri::command(async)]
 pub fn project_build_progress() -> Option<crate::build_progress::BuildSnapshot> {
     crate::build_progress::snapshot()
 }
 
-#[tauri::command]
+// Off the main thread: see `crate::status_polls`.
+#[tauri::command(async)]
 pub fn get_transport_state(state: State<AppState>) -> Result<TransportSnapshot, String> {
     transport_state_inner(state.inner())
 }
