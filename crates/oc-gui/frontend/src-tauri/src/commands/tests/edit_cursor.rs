@@ -82,10 +82,16 @@ fn a_shorter_arrangement_pauses_a_playing_cursor_at_its_written_end() {
         .expect("the reply carries the moved cursor");
     assert!((settled.position_seconds - 4.0).abs() < 1e-3, "{settled:?}");
     assert!((settled.position_beats - 8.0).abs() < 1e-3, "{settled:?}");
-    assert_eq!(
-        settled.build, None,
-        "the replaced document's load is not reported"
-    );
+    // The new document's load may already have begun by reply time, and
+    // other tests in this process load documents too; what never appears is
+    // a load the edit retired.
+    if let Some(build) = &settled.build {
+        assert!(
+            build.generation > reply.build_generation,
+            "the replaced document's load is not reported: {build:?} at floor {}",
+            reply.build_generation
+        );
+    }
 
     assert_eq!(
         state.lock_inner().audio.playback_state,
