@@ -66,7 +66,11 @@ pub fn search_paths() -> Vec<PathBuf> {
 /// Every VST2 bundle or library file under the search paths.
 pub fn discover_bundles() -> Vec<PathBuf> {
     let mut found = Vec::new();
+    let gate = crate::folder_access::gate();
     for directory in search_paths() {
+        if !gate.is_open(&directory) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
         };

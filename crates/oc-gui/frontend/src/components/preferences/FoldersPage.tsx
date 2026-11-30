@@ -9,6 +9,7 @@
  * settings are shown read-only: they change where they are set, not here.
  */
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { listen } from "@tauri-apps/api/event";
 import { i18n, type I18nKey } from "../../stores/i18n";
 import * as api from "../../stores/api";
 import type { FolderOrigin } from "../../stores/api";
@@ -71,6 +72,10 @@ export function splitPath(path: string): { name: string; parent: string } {
 }
 
 const rowKey = (row: FolderRow) => `${row.kind}:${row.folder.path}`;
+
+/** A folder macOS keeps closed: still asking the user, or refused with nothing read. */
+const needsAccess = (row: FolderRow) =>
+  !!row.folder.asking || (!!row.folder.refused_area && row.folder.count === 0);
 const groupId = (kind: FolderKind, key: GroupKey) => `${kind}:${key ?? "other"}`;
 
 /** Keep focused rows visible above the details strip on every webview. */
@@ -128,6 +133,16 @@ export function FoldersPage() {
 
   onMount(() => {
     void localScan.load();
+    // An answer at the macOS prompt opens or closes a folder without a scan.
+    let stop: (() => void) | undefined;
+    let disposed = false;
+    void listen(api.FOLDER_ACCESS_EVENT, () => void localScan.load())
+      .then((unlisten) => (disposed ? unlisten() : (stop = unlisten)))
+      .catch(() => {});
+    onCleanup(() => {
+      disposed = true;
+      stop?.();
+    });
   });
 
   const toggleGroup = (id: string) => {
@@ -208,7 +223,12 @@ export function FoldersPage() {
           when={row.folder.exists}
           fallback={<span class="preferences-size preferences-folder-missing">{i18n.t("folders.notFound")}</span>}
         >
-          <span class="preferences-size">{row.counts}</span>
+          <Show
+            when={!needsAccess(row)}
+            fallback={<span class="preferences-size preferences-folder-access">{i18n.t("folders.needsAccess")}</span>}
+          >
+            <span class="preferences-size">{row.counts}</span>
+          </Show>
         </Show>
         <Show when={row.folder.origin === "user"}>
           <button
@@ -325,7 +345,19 @@ export function FoldersPage() {
                 </dd>
                 <dt>{i18n.t("folders.details.contents")}</dt>
                 <dd>
-                  {row().folder.exists ? row().counts : i18n.t("folders.notFound")}
+                  <Show
+                    when={row().folder.asking}
+                    fallback={row().folder.exists ? row().counts : i18n.t("folders.notFound")}
+                  >
+                    <span class="preferences-folder-refused">{i18n.t("folders.details.asking")}</span>
+                    <button
+                      type="button"
+                      class="toolbar-btn text-btn preferences-folder-privacy"
+                      onClick={() => void openPrivacy()}
+                    >
+                      {i18n.t("folders.details.openPrivacy")}
+                    </button>
+                  </Show>
                   <Show when={(row().folder.unreadable ?? 0) > 0}>
                     <span class="preferences-folder-unreadable">
                       {(row().folder.unreadable ?? 0) === 1

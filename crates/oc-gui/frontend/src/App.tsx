@@ -24,6 +24,7 @@ import { midiStore } from "./stores/midiLive";
 import { Brand } from "./components/Brand";
 import { WindowResizeEdges } from "./components/WindowControls";
 import { BuildProgressChip } from "./components/BuildProgressChip";
+import { PluginAccessChip } from "./components/PluginAccessChip";
 import { Toolbar } from "./components/Toolbar";
 import { Timeline } from "./components/Timeline";
 import { Mixer } from "./components/Mixer";
@@ -538,6 +539,9 @@ export default function App() {
                 <span class="status-error selectable">{store.error()}</span>
               </Show>
               <Show when={!store.error()}>
+                {/* Missing plugins outrank the counters: the notice leads and
+                    gives up characters, the counters past the edge go first. */}
+                <PluginAccessChip />
                 <span class="status-chip">{store.project.tracks.length} {i18n.t("status.tracks")}</span>
                 <span class="status-chip">{store.project.buses.length} {i18n.t("status.buses")}</span>
                 <span class="status-chip">{statusKey()}</span>

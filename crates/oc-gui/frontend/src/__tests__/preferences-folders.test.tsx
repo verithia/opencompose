@@ -284,6 +284,38 @@ describe("the Folders preferences page", () => {
     expect(details()).toHaveTextContent("One folder could not be opened");
   });
 
+  it("marks a plugin folder macOS is still asking about and recounts when the user answers", async () => {
+    const asking: SearchedFolder = {
+      path: "/Users/me/Documents/VST3", origin: "user", exists: true, count: 0, asking: "documents",
+    };
+    current = summary({ plugins: [asking, USER_PLUGINS] });
+    const handlers = new Map<string, () => void>();
+    listenMock.mockImplementation(async (name: string, handler: () => void) => {
+      handlers.set(name, handler);
+      return () => {};
+    });
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) =>
+      command === "open_folder_privacy_settings" ? undefined : original(command, ...args));
+    await openFolders();
+
+    expect(within(row(asking.path)).getByText("Needs access")).toBeInTheDocument();
+    expect(within(row(USER_PLUGINS.path)).queryByText("Needs access")).toBeNull();
+    fireEvent.click(screen.getByTitle(asking.path));
+    expect(details()).toHaveTextContent(
+      "macOS is asking whether OpenCompose may read this folder. Its plugins are left out until you allow it",
+    );
+    fireEvent.click(within(details()).getByRole("button", { name: "Open Privacy settings" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_folder_privacy_settings"));
+
+    // The user allows it: the page recounts without a scan.
+    current = summary({ plugins: [{ ...asking, asking: null, count: 3 }, USER_PLUGINS] });
+    await waitFor(() => expect(handlers.has("folder_access_changed")).toBe(true));
+    handlers.get("folder_access_changed")!();
+    await waitFor(() => expect(within(row(asking.path)).queryByText("Needs access")).toBeNull());
+    expect(details()).not.toHaveTextContent("macOS is asking");
+  });
+
   it("says how many of a folder's directories did not answer in time", async () => {
     current = summary({
       sounds: [

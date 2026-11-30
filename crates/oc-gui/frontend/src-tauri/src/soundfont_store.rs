@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::directory_reader::{DIRECTORY_BUDGET, DirectoryReader, Wait};
 use crate::plugin_store::{self, DownloadMismatch, PackEntry, PackLicense};
+use oc_host::folder_access::{DIRECTORY_BUDGET, DirectoryReader, Wait};
 
 /// Schema written into `<dir>/index.json`. Unknown versions are refused.
 pub const REGISTRY_SCHEMA: &str = "opencompose.soundfonts.v1";
