@@ -86,7 +86,7 @@ pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
         parameter_target_stamp: inner.undo.parameter_target_stamp().cloned(),
         restored_from: None,
         settled_transport: inner.audio.settled_transport(&inner.project),
-        build_generation: crate::build_progress::generation(),
+        build_generation: inner.audio.build_floor(),
     }
 }
 

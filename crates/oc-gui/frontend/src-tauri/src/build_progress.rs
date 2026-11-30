@@ -227,16 +227,21 @@ pub fn scope(total: usize) -> BuildScope {
 /// makes the load in flight describe a document the user no longer sees, and
 /// the worker may take a while to reach the new one; until its own scope
 /// begins, the panel shows no progress rather than the old load's.
-pub fn retire() {
-    retire_in(shared());
+///
+/// Returns the retiring generation: every report about the loads it ended
+/// carries a smaller one, however late it reaches the panel.
+pub fn retire() -> u64 {
+    retire_in(shared())
 }
 
-fn retire_in(report: &Mutex<BuildProgress>) {
+fn retire_in(report: &Mutex<BuildProgress>) -> u64 {
     let mut state = report.lock().unwrap_or_else(|poison| poison.into_inner());
+    let generation = state.generation.wrapping_add(1);
     *state = BuildProgress {
-        generation: state.generation.wrapping_add(1),
+        generation,
         ..BuildProgress::default()
     };
+    generation
 }
 
 /// Route SoundFont preparation reports into the current foreground build.
@@ -252,11 +257,8 @@ pub fn install_engine_reports() {
     })));
 }
 
-/// The generation a report must reach to describe the current document.
-///
-/// Every queued document retires the load in flight by moving past its
-/// generation, so a report from before that point, however late it arrives,
-/// carries a smaller number than this.
+/// The newest generation any load or retirement has taken.
+#[cfg(test)]
 pub fn generation() -> u64 {
     shared()
         .lock()

@@ -196,6 +196,9 @@ pub struct AudioState {
     settled_frame: Option<u64>,
     /// How many times an edit has settled the cursor.
     settles: u64,
+    /// The build generation the last document handed over retired; reports
+    /// below it describe a document this one replaced.
+    build_floor: u64,
     /// Newest FX-chain document waiting for the render thread. A drag replaces
     /// it, so one patch is in flight instead of one per input event.
     pending_chain: Option<Box<Project>>,
@@ -503,6 +506,7 @@ impl AudioState {
             arrangement_seconds: None,
             settled_frame: None,
             settles: 0,
+            build_floor: 0,
             pending_chain: None,
             #[cfg(test)]
             simulate_output: false,
@@ -740,6 +744,11 @@ impl AudioState {
     /// Set the startup policy before this state can open a playback device.
     pub(crate) fn set_automatic_preload(&mut self, enabled: bool) {
         self.automatic_preload = enabled;
+    }
+
+    /// The oldest build report that describes the current document.
+    pub(crate) fn build_floor(&self) -> u64 {
+        self.build_floor
     }
 
     pub(crate) fn automatic_preload_allowed(&self) -> bool {
@@ -2747,7 +2756,7 @@ impl AudioState {
     /// describes the document being replaced, so its progress stops being
     /// reported now rather than when the worker reaches the new one.
     fn queue_project_load(&mut self, command: RenderCommand) {
-        crate::build_progress::retire();
+        self.build_floor = crate::build_progress::retire();
         self.render_thread
             .as_ref()
             .expect("a project load needs the playback worker")

@@ -37,6 +37,7 @@ fn an_edit_reply_names_a_build_floor_past_the_load_it_replaced() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+    // At least the generation of the load that is playing.
     let replaced = crate::build_progress::generation();
 
     let reply = {

@@ -62,7 +62,7 @@ impl AudioState {
             self.settled_frame = self.pending_seek_frame;
             self.settles = self.settles.wrapping_add(1);
             // The load in flight describes the document the edit replaced.
-            crate::build_progress::retire();
+            self.build_floor = crate::build_progress::retire();
         }
     }
 
