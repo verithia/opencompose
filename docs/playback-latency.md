@@ -81,8 +81,10 @@ even when nothing structural changed.
   `status` while the transport pauses instead of spinning. A `Play` resume flag
   lets the worker keep the intact lookahead instead of seeking (and reloading)
   when only cursor drift separates the UI and worker positions.
-- VST3 projects preload in the background; only CLAP projects with live
-  editor state still defer to `play()`.
+- VST3 projects preload in the background. A stopped or paused CLAP project
+  with live editor state defers its load to `play()`, which captures that
+  state. An edit to a playing CLAP project reloads from the cursor with the
+  state its instruments were started with.
 
 ## Instruments that load behind the playhead
 
