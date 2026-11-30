@@ -61,6 +61,7 @@ mod sound_pack_store;
 mod soundfont_store;
 mod startup;
 mod state;
+mod status_polls;
 mod tool_registry;
 mod window_guard;
 mod workspaces;
