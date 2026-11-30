@@ -110,7 +110,9 @@ fn a_side_that_defers_loading_silences_the_previous_graph() {
     let playback = inner.audio.render_thread.as_ref().unwrap().playback.clone();
     let before = playback.play_cursor_frames.load(Ordering::Acquire);
     let base = inner.dsl_source.clone();
-    // An unused hosted preset takes the deferred path without loading a plug-in.
+    // A headless instance does not load edits on its own, so the side waits
+    // for Play.
+    inner.audio.set_automatic_preload(false);
     let opened = begin_inner(
         &mut inner,
         "@preset alternate\n  source: clap\n  plugin: \"test.deferred\"\n".into(),

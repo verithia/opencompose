@@ -236,8 +236,8 @@ pub fn cancel_inner(inner: &mut AppStateInner) -> Result<ProjectSnapshot, String
 fn install_preview_side(inner: &mut AppStateInner, project: oc_dsl::ast::Project, dsl: String) {
     inner.audio.mark_dirty();
     super::project::install_document(inner, project, dsl);
-    // Some hosted sources defer loading until Play can capture plug-in state.
-    // Park the cursor so the previous side cannot keep sounding under this one.
+    // A side the worker does not take now (a headless instance loads only on
+    // Play) is parked, so the previous side cannot keep sounding under it.
     if inner.audio.render_dirty && inner.audio.playback_state == PlaybackState::Playing {
         inner.audio.pause();
     }

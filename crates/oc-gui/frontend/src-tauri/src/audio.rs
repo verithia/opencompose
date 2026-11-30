@@ -196,9 +196,19 @@ pub struct AudioState {
     settled_frame: Option<u64>,
     /// How many times an edit has settled the cursor.
     settles: u64,
+    /// The CLAP instrument state the worker's document carries; see
+    /// [`live_clap`].
+    clap_states: std::collections::BTreeMap<String, String>,
+    /// A live edit reloaded the worker with `clap_states` instead of a fresh
+    /// capture, so the next Play compares its capture with them.
+    clap_states_unconfirmed: bool,
     /// The build generation the last document handed over retired; reports
     /// below it describe a document this one replaced.
     build_floor: u64,
+    /// The last document handed to the worker, for tests that check what a
+    /// load carried.
+    #[cfg(test)]
+    last_queued: Option<Project>,
     /// Newest FX-chain document waiting for the render thread. A drag replaces
     /// it, so one patch is in flight instead of one per input event.
     pending_chain: Option<Box<Project>>,
@@ -506,7 +516,11 @@ impl AudioState {
             arrangement_seconds: None,
             settled_frame: None,
             settles: 0,
+            clap_states: std::collections::BTreeMap::new(),
+            clap_states_unconfirmed: false,
             build_floor: 0,
+            #[cfg(test)]
+            last_queued: None,
             pending_chain: None,
             #[cfg(test)]
             simulate_output: false,
@@ -1643,8 +1657,13 @@ impl AudioState {
             .unwrap()
             .playback
             .has_played_out();
+        // The editor-side instruments moved on since a live edit reloaded the
+        // worker with the earlier capture. Even a load still in flight holds
+        // that earlier state, so it is replaced rather than waited for.
+        let captured = live_clap::clap_states(project);
+        let stale_state = self.clap_states_unconfirmed && captured != self.clap_states;
         let load_in_flight = self.load_queued && !loaded;
-        let did_render = !load_in_flight && self.render_dirty;
+        let did_render = (!load_in_flight && self.render_dirty) || stale_state;
         if did_render {
             self.queue_project_load(RenderCommand::ProjectChanged {
                 root: self.resource_root.clone(),
@@ -1652,6 +1671,10 @@ impl AudioState {
                 soundfont_path,
                 warm: false,
             });
+            self.clap_states = captured;
+            self.clap_states_unconfirmed = false;
+        } else if captured == self.clap_states {
+            self.clap_states_unconfirmed = false;
         }
 
         let before_applied = self
@@ -2660,21 +2683,23 @@ impl AudioState {
         // before the early returns below: those skip rebuilding audio, not the
         // clock the transport wraps on.
         self.retime_loop_on(&project.properties);
-        let playback = self.project_for_playback(project);
+        let mut playback = self.project_for_playback(project);
+        // CLAP instrument state is captured from the editor-side instances by
+        // Play, outside the document lock. Stopped or paused, the next Play
+        // loads the edit with a fresh capture. While playing, the edit is heard
+        // now, with the state the playing instruments were started with.
+        let live_clap = live_clap::hosts_clap(&playback);
+        if live_clap {
+            if self.playback_state != PlaybackState::Playing || self.render_thread.is_none() {
+                return;
+            }
+            live_clap::carry_clap_states(&mut playback, &self.clap_states);
+        }
         // The predicates below resolve the presets themselves, so building the
         // block sources here would only be thrown away. Building them used to
         // cost most of an open; the render thread builds what it needs when it
         // receives the project.
         let project = &playback;
-        // CLAP editor state is captured from the live instance by play(); a worker
-        // snapshot would race it. VST3 state lives in the preset params.
-        if project
-            .presets
-            .iter()
-            .any(|p| p.source.as_deref() == Some("clap"))
-        {
-            return;
-        }
         // Plugin/native projects use the authoritative cached renderer in play().
         // Do not create an unrelated SoundFont streaming job on every edit.
         if project_needs_plugin_aware_render(project) && !supports_block_sources(project) {
@@ -2748,6 +2773,9 @@ impl AudioState {
             }
         };
         self.queue_project_load(command);
+        if live_clap {
+            self.clap_states_unconfirmed = true;
+        }
         #[cfg(test)]
         crate::profile_phase("preload_dispatch", phase);
     }
@@ -2757,6 +2785,12 @@ impl AudioState {
     /// reported now rather than when the worker reaches the new one.
     fn queue_project_load(&mut self, command: RenderCommand) {
         self.build_floor = crate::build_progress::retire();
+        #[cfg(test)]
+        if let RenderCommand::ProjectChanged { project, .. }
+        | RenderCommand::SavedRackMacro { project, .. } = &command
+        {
+            self.last_queued = Some((**project).clone());
+        }
         self.render_thread
             .as_ref()
             .expect("a project load needs the playback worker")
@@ -4832,6 +4866,7 @@ fn default_soundfont_in(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
 
 mod edit_cursor;
 pub use edit_cursor::SettledTransport;
+mod live_clap;
 
 #[cfg(test)]
 mod tests;

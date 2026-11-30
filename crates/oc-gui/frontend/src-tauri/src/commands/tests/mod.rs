@@ -22,6 +22,7 @@ mod groups;
 mod hit_velocity;
 mod host;
 mod latency;
+mod live_clap_edit;
 mod locks;
 mod markers;
 mod meters;
