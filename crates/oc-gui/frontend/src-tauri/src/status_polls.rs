@@ -1,15 +1,16 @@
-//! Status polls answer while the main thread is busy.
+//! Status polls do not add to the main thread's work.
 //!
-//! A command without `async` runs where the webview delivers it, which on
-//! macOS is the main thread. Hosted plug-ins are created, polled and destroyed
-//! there too, and a plug-in can take a second or more to initialise. While it
-//! does, a status poll queued behind it cannot answer, and the panel keeps
-//! showing the cursor, meters and load count from before the wait: after an
-//! Apply, the old document's cursor under the new one.
+//! On macOS every request from the webview enters the application on the
+//! main thread, where hosted plug-ins are also created, polled and destroyed.
+//! No request is answered while a plug-in start holds that thread; the host
+//! paces starts one per turn of the main loop (`oc_host::application_main`),
+//! so requests are answered between two starts, and the panel's playhead runs
+//! on its own clock meanwhile.
 //!
-//! The commands the panel polls many times a second only read shared state
-//! under the document lock, so they run on the async runtime instead. Their
-//! answers do not depend on which thread produces them.
+//! A command without `async` would also run its body on the main thread. The
+//! commands the panel polls many times a second only read shared state under
+//! the document lock, so they run on the async runtime and hand the main
+//! thread back as soon as the request has entered.
 
 #[cfg(test)]
 mod tests {
