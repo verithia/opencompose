@@ -145,7 +145,9 @@ impl Plugin {
     }
 }
 
-/// Standard LV2 directories, plus `LV2_PATH` entries in front.
+/// Standard LV2 directories, plus `LV2_PATH` entries in front. A folder the
+/// system guards is left out until the user allows it; see
+/// [`crate::folder_access`].
 pub fn search_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
@@ -204,6 +206,8 @@ pub fn search_paths() -> Vec<PathBuf> {
             push(PathBuf::from(local).join("LV2"));
         }
     }
+    let gate = crate::folder_access::gate();
+    paths.retain(|path| gate.is_open(path));
     paths
 }
 

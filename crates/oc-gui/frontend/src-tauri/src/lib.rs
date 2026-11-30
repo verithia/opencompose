@@ -18,7 +18,6 @@ mod content_library;
 mod device_catalog;
 mod device_presets;
 mod diagnostics;
-mod directory_reader;
 pub use diagnostics::profile_log_dir;
 mod edit_history;
 mod editor_helper;
@@ -230,6 +229,8 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             build_progress::install_engine_reports();
             // Serve the stored plugin inventory before the first panel asks;
             // a moved key refreshes it off the UI thread.
+            // Answers about guarded folders are heard before the first read.
+            folder_access::watch(app.handle().clone());
             plugin_inventory::start(app.handle().clone(), mode);
             agent_api::spawn(app.handle().clone());
             autosave::spawn(app.handle().clone());
@@ -614,6 +615,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::list_sampler_assets,
             content_library::list_content_libraries,
             folder_access::open_folder_privacy_settings,
+            folder_access::blocked_plugin_folders,
             local_content::local_content_summary,
             local_content::local_content_listing,
             local_content::local_content_scan,

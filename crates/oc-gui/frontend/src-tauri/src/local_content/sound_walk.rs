@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{MAX_WALK_DEPTH, MAX_WALK_ENTRIES, SAMPLE_EXTENSIONS, extension_of};
-use crate::directory_reader::{DIRECTORY_BUDGET, DirectoryReader, WAIT_NOTICE, Wait};
 use crate::folder_access::{self, GuardedArea};
 use crate::soundfont_store;
+use oc_host::folder_access::{DIRECTORY_BUDGET, DirectoryReader, WAIT_NOTICE, Wait};
 
 /// What one sound folder holds.
 #[derive(Debug, Default)]

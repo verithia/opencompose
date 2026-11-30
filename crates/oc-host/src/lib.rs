@@ -100,6 +100,7 @@ pub mod conformance;
 pub mod editor_host;
 pub mod editor_monitor;
 mod ffi_guard;
+pub mod folder_access;
 pub mod host_app;
 pub mod host_message;
 pub mod known_folders;
@@ -294,11 +295,17 @@ pub enum PluginCategory {
     Other,
 }
 
-/// Every folder searched for plugins: the platform's standard locations, then
-/// the folders the user added.
+/// Every folder searched for plugins that may be read now: the platform's
+/// standard locations, then the folders the user added. A folder the system
+/// guards is left out until the user allows it; see [`folder_access`].
 pub fn plugin_search_paths() -> Vec<String> {
-    plugin_search_folders()
+    open_paths(plugin_search_folders(), folder_access::gate())
+}
+
+fn open_paths(folders: Vec<PluginFolder>, gate: &folder_access::Gate) -> Vec<String> {
+    folders
         .into_iter()
+        .filter(|folder| gate.is_open(std::path::Path::new(&folder.path)))
         .map(|folder| folder.path)
         .collect()
 }
@@ -326,7 +333,8 @@ pub struct PluginFolder {
     pub origin: FolderOrigin,
 }
 
-/// [`plugin_search_paths`] with each folder's origin. A folder reached more
+/// Every searched plugin folder with its origin, whether or not it may be read
+/// now; [`plugin_search_paths`] is the readable part. A folder reached more
 /// than one way is listed once, under its first origin: standard, then the
 /// extra locations of [`known_folders`], then the user's own.
 pub fn plugin_search_folders() -> Vec<PluginFolder> {
@@ -1218,6 +1226,55 @@ mod tests {
             )],
             super::PluginFormat::Vst3,
         ));
+    }
+
+    /// A guarded folder nobody has allowed yet is not searched, and asking
+    /// about it does not hold the caller.
+    #[test]
+    fn plugin_search_skips_a_guarded_folder_until_it_is_allowed() {
+        use super::folder_access::{Gate, GuardedArea};
+        use std::path::Path;
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let (allow, answer) = mpsc::channel::<()>();
+        let answer = Mutex::new(answer);
+        let gate = Gate::new(
+            Box::new(|folder: &Path| {
+                folder
+                    .starts_with("/qa/Documents")
+                    .then_some(GuardedArea::Documents)
+            }),
+            Arc::new(move |_: &Path| {
+                let _ = answer.lock().unwrap().recv();
+                Ok(())
+            }),
+        );
+        let folders = || {
+            ["/Library/Audio/Plug-Ins/VST3", "/qa/Documents/VST3"]
+                .map(|path| super::PluginFolder {
+                    path: path.to_string(),
+                    origin: super::FolderOrigin::User,
+                })
+                .to_vec()
+        };
+        assert_eq!(
+            super::open_paths(folders(), &gate),
+            vec!["/Library/Audio/Plug-Ins/VST3".to_string()]
+        );
+        allow.send(()).unwrap();
+        let wait = super::folder_access::Wait {
+            budget: std::time::Duration::from_secs(5),
+            notice_after: std::time::Duration::from_secs(5),
+            notice: &|| {},
+        };
+        gate.wait(Path::new("/qa/Documents/VST3"), &wait);
+        assert_eq!(
+            super::open_paths(folders(), &gate),
+            vec![
+                "/Library/Audio/Plug-Ins/VST3".to_string(),
+                "/qa/Documents/VST3".to_string()
+            ]
+        );
     }
 
     #[test]

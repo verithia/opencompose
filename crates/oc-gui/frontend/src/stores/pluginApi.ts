@@ -278,6 +278,9 @@ export interface SearchedFolder {
   refused?: number;
   /** Where the first refusal lies, when the system asks the user for it. */
   refused_area?: GuardedArea | null;
+  /** The system is still asking the user about this folder, which lies in
+   * this location; it is skipped until they answer. */
+  asking?: GuardedArea | null;
 }
 
 /** A location whose first read asks the user (macOS only). */
@@ -288,6 +291,24 @@ export type ScanWait = { reason: "permission"; area: GuardedArea } | { reason: "
 
 /** Open the system settings pane that grants folder access. */
 export const openFolderPrivacySettings = () => invoke<void>("open_folder_privacy_settings");
+
+/** Whether a guarded folder may be read now. */
+export type FolderAccess =
+  | { state: "open" }
+  | { state: "asking"; area: GuardedArea }
+  | { state: "refused"; area: GuardedArea };
+
+/** A plugin folder left out of the inventory until the user allows it. */
+export interface BlockedFolder {
+  path: string;
+  access: Exclude<FolderAccess, { state: "open" }>;
+}
+
+/** Emitted when the user answers for a guarded folder. */
+export const FOLDER_ACCESS_EVENT = "folder_access_changed";
+
+/** The plugin folders a guarded location keeps out of the inventory now. */
+export const blockedPluginFolders = () => invoke<BlockedFolder[]>("blocked_plugin_folders");
 
 /** One plugin or instrument file the scan found. */
 export interface FoundItem {

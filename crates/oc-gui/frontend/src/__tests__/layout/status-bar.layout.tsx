@@ -6,6 +6,8 @@
  * keep their whole text there: the stage and count are what tell the user the
  * load is moving, and a chip squeezed to a sliver hides them. The transport
  * state leading the bar stays whole as well, through a cold Play included.
+ * A plugin folder macOS keeps closed adds a notice to the left side; it gives
+ * way inside that side instead of pushing into the project name.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { render } from "@solidjs/testing-library";
@@ -57,6 +59,9 @@ beforeAll(async () => {
     if (cmd === "transport_play") return new Promise(() => {});
     if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
     if (cmd === "history_page" || cmd === "list_recoveries" || cmd === "scan_plugins") return [];
+    if (cmd === "blocked_plugin_folders") {
+      return [{ path: "/Users/qa/Documents/VST3", access: { state: "asking", area: "documents" } }];
+    }
     return {
       ...makeSnapshot({
         name: "QA Dark Sidebar",
@@ -70,6 +75,11 @@ beforeAll(async () => {
   const { container } = render(() => <App />);
   panelStore.setSidebarWidth(320);
   panelStore.openSidebar("dsl");
+  const noticeDeadline = Date.now() + 3000;
+  while (!container.querySelector(".plugin-access-notice")) {
+    if (Date.now() > noticeDeadline) throw new Error("the folder access notice never rendered");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
   for (const [name, next] of Object.entries(BUILDS)) {
     build = next;
     const deadline = Date.now() + 3000;
@@ -129,6 +139,11 @@ async function measure(engine: string, body: string, viewport: { width: number; 
       const name = document.querySelector<HTMLElement>(".build-progress-name");
       const project = document.querySelector(".status-project")!.getBoundingClientRect();
       const barWidth = Math.round(bar.width);
+      const noticeElement = document.querySelector<HTMLElement>(".plugin-access-notice")!;
+      const notice = noticeElement.getBoundingClientRect();
+      const noticeStyle = getComputedStyle(noticeElement);
+      const noticeFrame = ["paddingLeft", "paddingRight", "borderLeftWidth", "borderRightWidth"]
+        .reduce((sum, side) => sum + parseFloat(noticeStyle[side as "paddingLeft"]), 0) + 1;
       return {
         // The transport state leads the left side and must survive the squeeze.
         state: {
@@ -137,6 +152,10 @@ async function measure(engine: string, body: string, viewport: { width: number; 
           insideBar: stateBox.left >= bar.left - 0.5 && stateBox.right <= left.left + 0.5,
         },
         overlap: right.left < left.right - 0.5,
+        // A left side narrower than the notice's own padding shows none of it;
+        // otherwise the notice narrows to fit the side.
+        noticeInsideLeft: left.width < noticeFrame
+          || (notice.left >= left.left - 0.5 && notice.right <= left.right + 0.5),
         barWidth,
         // A box wider than its own track spills over its neighbours even when
         // its text is clipped to the box.
@@ -198,6 +217,7 @@ describe("status bar while a project loads", () => {
         insideBar: true,
       });
       expect(found.overlap).toBe(false);
+      expect(found.noticeInsideLeft, JSON.stringify(found)).toBe(true);
       expect(found.project, JSON.stringify(found.project)).toMatchObject({ overlapsState: false, insideBar: true });
       // The long preset name is the one that shows it was cut, unless the
       // bar is too narrow for any of it and the stage and count stand alone.

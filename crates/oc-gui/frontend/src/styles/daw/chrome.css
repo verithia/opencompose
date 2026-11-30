@@ -185,6 +185,18 @@
   text-align: center;
 }
 
+/* A plugin folder macOS keeps closed: the notice leads the left side and gives
+   up characters as it narrows; its title carries the whole instruction. */
+.status-left .status-chip.plugin-access-notice {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--warning, #d9a441);
+  border-color: rgba(217, 164, 65, 0.35);
+  cursor: pointer;
+}
+
 .status-chip.bounce-report {
   max-width: 460px;
   overflow: hidden;
