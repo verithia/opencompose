@@ -6,6 +6,7 @@ mod ai_config;
 mod automation;
 mod automation_clips;
 mod bounce;
+mod build_floor;
 mod bypass;
 mod content_programs;
 mod control_links;

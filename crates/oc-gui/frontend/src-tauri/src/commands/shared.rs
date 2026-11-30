@@ -43,6 +43,11 @@ pub struct ProjectSnapshot {
     /// it, because the arrangement now ends before the old cursor.
     #[serde(default)]
     pub settled_transport: Option<crate::audio::SettledTransport>,
+    /// The oldest build report that still describes this document. A load
+    /// the edit replaced reports a smaller generation, even in a reply that
+    /// was already on its way.
+    #[serde(default)]
+    pub build_generation: u64,
 }
 
 /// Check the observed target authority under the same lock as membership minting.
@@ -81,6 +86,7 @@ pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
         parameter_target_stamp: inner.undo.parameter_target_stamp().cloned(),
         restored_from: None,
         settled_transport: inner.audio.settled_transport(&inner.project),
+        build_generation: crate::build_progress::generation(),
     }
 }
 

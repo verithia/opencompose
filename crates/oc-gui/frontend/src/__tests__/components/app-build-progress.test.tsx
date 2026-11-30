@@ -112,4 +112,32 @@ describe("build progress while stopped", () => {
     await waitFor(() => expect(store.transport().duration_seconds).toBe(12));
     expect(chip()).toBeNull();
   });
+
+  it("drops a late report about the load an edit replaced, and shows the next load", async () => {
+    // Runs last: the floor it raises stays with the store module.
+    const replaced = { stage: "background", label: "", done: 27, total: 54, generation: 105, progress: 500 };
+    const next = { stage: "instruments", label: "", done: 0, total: 2, generation: 107, progress: 0 };
+    let report: typeof replaced | null = replaced;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "take_startup_project") return null;
+      if (cmd === "scan_plugins") return [];
+      // Replies that were queued behind the main thread keep the old load.
+      if (cmd === "project_build_progress") return report;
+      if (cmd === "transport_play" || cmd === "get_transport_state") return { ...TRANSPORT_PLAYING(), build: report };
+      if (cmd === "update_dsl") return { ...makeSnapshot({ name: "Empty" }), revision: 2_000, build_generation: 106 };
+      return makeSnapshot();
+    });
+    const view = render(() => <App />);
+    const chip = () => view.container.querySelector(".status-chip.build-progress");
+    await store.play();
+    await waitFor(() => expect(chip()).toBeTruthy());
+
+    await store.updateDsl('@project "Empty"\n  tempo: 120\n');
+    expect(chip()).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(chip()).toBeNull();
+
+    report = next;
+    await waitFor(() => expect(chip()).toBeTruthy());
+  });
 });

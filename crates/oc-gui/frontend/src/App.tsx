@@ -88,7 +88,14 @@ export default function App() {
    * newest answer from either wins, so a report the transport carried before
    * a pause cannot come back after the dedicated poll has seen the load end.
    */
-  const [buildProgress, setBuildProgress] = createSignal<BuildSnapshot | null>(null);
+  const [buildReport, setBuildProgress] = createSignal<BuildSnapshot | null>(null);
+  // A report on its way while an edit replaced the document describes the
+  // replaced load; the edit's reply names the generation the current one has.
+  const buildProgress = createMemo(() => {
+    const report = buildReport();
+    if (!report || typeof report.generation !== "number") return report;
+    return report.generation >= store.buildFloor() ? report : null;
+  });
   /** The project name the operator is editing; the webview has no prompt. */
   const [renameProject, setRenameProject] = createSignal<string | null>(null);
   let buildPollFastUntil = 0;

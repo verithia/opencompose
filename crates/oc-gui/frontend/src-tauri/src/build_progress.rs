@@ -252,6 +252,18 @@ pub fn install_engine_reports() {
     })));
 }
 
+/// The generation a report must reach to describe the current document.
+///
+/// Every queued document retires the load in flight by moving past its
+/// generation, so a report from before that point, however late it arrives,
+/// carries a smaller number than this.
+pub fn generation() -> u64 {
+    shared()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .generation
+}
+
 /// What the render thread is doing now; `None` once the build is finished.
 pub fn snapshot() -> Option<BuildSnapshot> {
     let snapshot = shared()

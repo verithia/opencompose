@@ -52,6 +52,7 @@ const [filePath, setFilePath] = createSignal<string | null>(null);
 const [dirty, setDirty] = createSignal(false);
 const [loading, setLoading] = createSignal(false);
 const [error, setError] = createSignal<string | null>(null);
+const [buildFloor, setBuildFloor] = createSignal(0);
 
 /** A lock refusal is typed; every other failure keeps the backend's text. */
 function projectError(value: unknown): string {
@@ -339,6 +340,11 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
   clampTrackPicks(snap.project.tracks.length);
   adoptArrangementDuration(snap.duration_seconds);
   if (snap.settled_transport) adoptSettledTransport(snap.settled_transport);
+  // The backend's generation only grows, so a reply that lost a race cannot
+  // lower the floor.
+  if (typeof snap.build_generation === "number") {
+    setBuildFloor(floor => Math.max(floor, snap.build_generation!));
+  }
   // Update window title
   updateWindowTitle(snap.project.name, snap.file_path, snap.dirty);
   return true;
@@ -1733,6 +1739,7 @@ export const store = {
   parameterRequestOwner,
   parameterTargetStamp,
   get projectRevision() { return appliedRevision; },
+  buildFloor,
   dirty,
   loading,
   audition,
