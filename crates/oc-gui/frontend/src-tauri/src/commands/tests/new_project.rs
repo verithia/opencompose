@@ -135,7 +135,11 @@ fn a_new_project_at_a_path_is_named_and_written_before_the_listing() {
     );
     assert!(!snapshot.dirty, "a freshly written project is not dirty");
     let written = std::fs::read_to_string(&target).unwrap();
-    assert!(written.starts_with("@ocp \"0.6.0\""));
+    let header = format!("@ocp \"{}\"", oc_dsl::DSL_VERSION);
+    assert!(
+        written.starts_with(&header),
+        "the file names another format version:\n{written}"
+    );
     assert!(
         written.contains("Quiet Morning"),
         "the file was written with another name:\n{written}"

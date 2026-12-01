@@ -98,7 +98,12 @@ fn an_added_version_regenerates_the_source() {
     let (state, path) = open_from(&dir, "old.ocp", VERSIONLESS);
 
     let inner = state.lock_inner();
-    assert!(inner.dsl_source.starts_with("@ocp \"0.6.0\""));
+    let header = format!("@ocp \"{}\"", oc_dsl::DSL_VERSION);
+    assert!(
+        inner.dsl_source.starts_with(&header),
+        "a versionless file was stamped with another format version:\n{}",
+        inner.dsl_source
+    );
     assert_eq!(oc_dsl::parse(&inner.dsl_source).unwrap(), inner.project);
     drop(inner);
 

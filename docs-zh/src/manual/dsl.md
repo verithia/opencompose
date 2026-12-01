@@ -5,7 +5,7 @@ OpenCompose 工程是一个扩展名为 `.ocp` 的 UTF-8 文本文件。语法�
 ## 文件结构 {#file-shape}
 
 ```ocp
-@ocp "0.6.0"                 // optional version line
+@ocp "0.1.0"                 // optional version line
 
 @project "Song title"        // required, properties follow
   tempo: 120
@@ -23,7 +23,7 @@ OpenCompose 工程是一个扩展名为 `.ocp` 的 UTF-8 文本文件。语法�
 
 名称可以是裸标识符，也可以是带引号的字符串。轨道、总线和预设的名称就是它们的路由标识。
 
-版本行可以省略，新工程写 `0.6.0`。为 `0.2.0` 写的文件无需修改即可加载。之后每个版本引入一项语法：`0.3.0` 引入 `@vocal_tune`，`0.4.0` 引入它的自动字段 `snap`、`reference`、`cap` 和 `window`，`0.5.0` 引入音符时间偏移，`0.6.0` 引入 `@vocal_harmony`。
+版本行可以省略。新工程写 `0.1.0`，格式尚未发布，它是唯一的版本：语法仍可能改变，所以文件不会因为写下的版本号被拒绝，已有的版本行在保存时保持不变。
 
 ## 时间与位置 {#time-and-positions}
 
@@ -716,7 +716,7 @@ effects:
 ## 完整示例 {#a-complete-example}
 
 ```ocp
-@ocp "0.4.0"
+@ocp "0.1.0"
 
 @project "Manual Example"
   tempo: 120

@@ -69,9 +69,15 @@ pub mod validator;
 /// preset with this plugin so every render path resolves them uniformly.
 pub const DRUMKIT_PLUGIN_ID: &str = "builtin.drumkit";
 
-/// Version written to newly created projects and reported by application diagnostics.
-/// The parser preserves version headers already present in older documents.
-pub const DSL_VERSION: &str = "0.6.0";
+/// Version written to newly created projects and reported by application
+/// diagnostics.
+///
+/// There is one version because the format has not been released: `0.1.0` is
+/// what every document is stamped with until the grammar stops changing
+/// between builds. The parser preserves the header a document already carries
+/// and never refuses a document for the version it names, so a file from an
+/// older build opens and is saved with its own header intact.
+pub const DSL_VERSION: &str = "0.1.0";
 
 /// Parse an OpenCompose DSL source string into a Project AST.
 ///

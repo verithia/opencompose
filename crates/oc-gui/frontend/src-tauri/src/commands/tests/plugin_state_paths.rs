@@ -13,7 +13,7 @@ fn plugin_panel_restores_state_relative_to_its_saved_project() {
     chunk.extend_from_slice(&0.0f32.to_le_bytes());
     std::fs::write(states.join("saved.bank"), chunk).unwrap();
     let project = oc_dsl::parse(
-        r#"@ocp "0.6.0"
+        r#"@ocp "0.1.0"
 @project "Saved state"
   tempo: 120
   time_signature: 4/4
