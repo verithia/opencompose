@@ -14,7 +14,11 @@ so the transition belongs to the song rather than filling every gap with FX.
 Keep the source. Isolate a short vowel, drum tail or texture and print a
 bounded pass with enough release. Inspect which inserts and returns are
 included. For a reverb swell, capture the intended wet tail, not an unnoticed
-dry double. Confirm the available reverse and clip controls before editing.
+dry double. Use `audio_clip_set_playback` with `reverse: true` to play a clip's
+slice backwards without printing another file; the slice is still whatever the
+offset and loop select, so the clip's first audible moment becomes the end of
+that slice. Reverse is a direction, not a re-anchor: nothing else about the clip
+moves.
 Read resample-a-playable-instrument for print routing and retained paths.
 
 ## Place the arrival, then the start
