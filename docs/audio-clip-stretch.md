@@ -32,12 +32,16 @@ Semantics:
 
 - **Varispeed** (`mode: varispeed`) links playback speed and pitch. At
   `stretch: 2`, the sample plays at half speed, one octave lower. At
-  `stretch: 0.5`, it plays twice as fast, one octave higher. Varispeed
-  uses band-limited resampling and requires zero independent pitch and
-  formant shift, formant preservation off, and an empty warp list. In the
-  Clip Playback panel choose **Varispeed (tape)**. Alt-drag the right edge to
-  change placement length and rate together, or set a speed in the panel
-  and keep the existing placement. Fit to clip also works with varispeed.
+  `stretch: 0.5`, it plays twice as fast, one octave higher. It resamples in
+  sections: one section for the whole clip, or one per warp interval, each
+  resampled to the length its anchors ask for, so anchors keep their timing at
+  any speed. `pitch:` transposes on top of the tape step, and
+  `preserve_formants:` cancels each section's own tape shift so the voice keeps
+  its size while the pitch follows. A compensation the formant shifter cannot
+  reach is refused rather than clamped. In the Clip Playback panel clear
+  **Keep Pitch** to choose it. Alt-drag the right edge changes placement length
+  and rate together, the speed field changes the rate and keeps the range, and
+  **Fit cropped audio** stretches the selected crop to fill the range.
 
 - **1.0 is a bit-exact bypass.** The decoded/resampled buffer is used as-is;
   no variant is baked, cached or allocated. `mode: off` forces the same bypass
