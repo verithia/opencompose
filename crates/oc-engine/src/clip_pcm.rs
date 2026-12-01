@@ -15,6 +15,80 @@ pub(crate) enum ClipPcm {
     Spooled(Arc<Spool>),
 }
 
+/// The source interval one clip reads, and the direction it reads it.
+///
+/// `offset` and `loop_frames` are the document's trim and loop selections in
+/// processed frames. `frames` is how many destination frames the clip writes
+/// after the media-end clip, which is also the length of a single pass, so the
+/// three together bound every read. `reverse` plays the same frames backwards:
+/// the direction never changes which frames a listener hears, only their order.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct PcmPlacement {
+    pub(crate) offset: usize,
+    pub(crate) loop_frames: usize,
+    pub(crate) frames: usize,
+    pub(crate) reverse: bool,
+}
+
+/// One contiguous read of a placement, in playback order.
+pub(crate) struct PlacementBlock<'a> {
+    samples: &'a [f32],
+    reversed: bool,
+}
+
+impl<'a> PlacementBlock<'a> {
+    /// Interleaved stereo frames in playback order, so index zero is the first
+    /// frame the listener hears from this block in either direction.
+    pub(crate) fn frames(&self) -> impl Iterator<Item = &'a [f32; 2]> + '_ {
+        let (frames, _) = self.samples.as_chunks::<2>();
+        (0..frames.len()).map(move |index| {
+            let index = if self.reversed {
+                frames.len() - 1 - index
+            } else {
+                index
+            };
+            &frames[index]
+        })
+    }
+}
+
+impl PcmPlacement {
+    /// Frames one pass over the source covers: the loop region when the clip
+    /// repeats, otherwise the whole clip.
+    fn slice_frames(&self) -> usize {
+        if self.loop_frames > 0 {
+            self.loop_frames
+        } else {
+            self.frames
+        }
+    }
+
+    /// Source window a span of `count` destination frames reads.
+    ///
+    /// `position` is the span's first frame after the trim and the channel
+    /// delay, measured in the placement's logical order, which runs from the
+    /// clip's head towards its tail: `offset` is logical zero. The result is in
+    /// source order, signed because a channel delay reads before the media and
+    /// a reversed placement mirrors the window about the end of the pass.
+    ///
+    /// `None` means the pass itself reaches past the declared slice, which a
+    /// stale offset or a shortened media file can produce.
+    fn source_window(&self, position: usize, count: usize) -> Option<std::ops::Range<i64>> {
+        let limit = self.offset.checked_add(self.slice_frames())?;
+        if position.checked_add(count)? > limit {
+            return None;
+        }
+        let logical = position as i64 - self.offset as i64;
+        let count = count as i64;
+        let start = if self.reverse {
+            limit as i64 - logical - count
+        } else {
+            self.offset as i64 + logical
+        };
+        Some(start..start + count)
+    }
+}
+
 pub(crate) struct Spool {
     file: Mutex<File>,
     frames: usize,
@@ -914,31 +988,74 @@ impl ClipPcm {
 
     pub(crate) fn visit_placement(
         &self,
-        offset: usize,
-        loop_frames: usize,
+        placement: PcmPlacement,
         range: std::ops::Range<usize>,
         delay: usize,
-        mut visit: impl FnMut(usize, &[f32]),
+        mut visit: impl FnMut(usize, PlacementBlock<'_>),
     ) -> Result<(), String> {
-        let mut visit_span = |frame, source: usize, count: usize| {
-            let silence = delay.saturating_sub(source).min(count);
-            if silence == count {
-                return Ok(());
-            }
-            self.visit(
-                source + silence - delay,
-                count - silence,
-                |start, samples| visit(frame + silence + start, samples),
+        let outside = || {
+            format!(
+                "Clip placement reads {} frames at offset {} of {} available",
+                placement.frames,
+                placement.offset,
+                self.frames()
             )
         };
-        if loop_frames == 0 {
-            return visit_span(range.start, offset + range.start, range.len());
+        let media = self.frames();
+        let mut visit_span = |frame, position: usize, count: usize| {
+            // A channel delay reads the placement's earlier frames, and holds
+            // silence until the placement reaches the delayed position.
+            let position = placement.offset + position;
+            let silence = delay.saturating_sub(position).min(count);
+            let count = count - silence;
+            if count == 0 {
+                return Ok(());
+            }
+            let window = placement
+                .source_window(position + silence - delay, count)
+                .ok_or_else(outside)?;
+            let declared = placement
+                .offset
+                .checked_add(placement.slice_frames())
+                .ok_or_else(outside)?;
+            if declared > media {
+                return Err(outside());
+            }
+            // The delay may pull the window past either edge of the media, and
+            // the frames that leaves out stay silent: at the head of the span
+            // when it plays forward, at the tail when it plays backwards.
+            let start = window.start.max(0);
+            let end = window.end.min(media as i64);
+            if end <= start {
+                return Ok(());
+            }
+            self.visit(start as usize, (end - start) as usize, |offset, samples| {
+                // A spool hands back forward file blocks. The block's distance
+                // from the end of the span becomes its distance from the start
+                // when the placement plays backwards.
+                let source = start + offset as i64;
+                let first = if placement.reverse {
+                    window.end - source - (samples.len() / 2) as i64
+                } else {
+                    source - window.start
+                };
+                visit(
+                    frame + silence + first.max(0) as usize,
+                    PlacementBlock {
+                        samples,
+                        reversed: placement.reverse,
+                    },
+                );
+            })
+        };
+        if placement.loop_frames == 0 {
+            return visit_span(range.start, range.start, range.len());
         }
         let mut frame = range.start;
         while frame < range.end {
-            let within_loop = frame % loop_frames;
-            let count = (loop_frames - within_loop).min(range.end - frame);
-            visit_span(frame, offset + within_loop, count)?;
+            let within_loop = frame % placement.loop_frames;
+            let count = (placement.loop_frames - within_loop).min(range.end - frame);
+            visit_span(frame, within_loop, count)?;
             frame += count;
         }
         Ok(())
@@ -1376,5 +1493,158 @@ mod tests {
         let mut failed = PcmBuilder::new(Some((&invalid, 0, &scratch)));
         assert!(failed.append(&[0.0; 2]).is_err());
         assert_eq!(scratch.used(), 0);
+    }
+
+    /// A stereo ramp whose frame value names its own source index.
+    fn ramp(frames: usize) -> ClipPcm {
+        let samples = (0..frames)
+            .flat_map(|frame| [frame as f32, -(frame as f32)])
+            .collect();
+        ClipPcm::Resident(Arc::new(samples))
+    }
+
+    /// Destination-order frames a placement produces, with the channel delay
+    /// applied to `channel` the way the lane mixer applies it.
+    fn placed(
+        pcm: &ClipPcm,
+        placement: PcmPlacement,
+        range: std::ops::Range<usize>,
+        delay: usize,
+    ) -> Vec<[f32; 2]> {
+        let mut out = vec![[0.0_f32; 2]; range.len()];
+        pcm.visit_placement(placement, range.clone(), delay, |start, block| {
+            for (index, frame) in block.frames().enumerate() {
+                let destination = start - range.start + index;
+                out[destination][0] = frame[0];
+                out[destination][1] = frame[1];
+            }
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_reversed_placement_plays_the_same_slice_in_the_other_direction() {
+        let pcm = ramp(100);
+        let forward = PcmPlacement {
+            offset: 10,
+            loop_frames: 0,
+            frames: 20,
+            reverse: false,
+        };
+        let reverse = PcmPlacement {
+            reverse: true,
+            ..forward
+        };
+        let played = placed(&pcm, forward, 0..20, 0);
+        assert_eq!(played.first().unwrap()[0], 10.0);
+        assert_eq!(played.last().unwrap()[0], 29.0);
+        let mut mirrored = placed(&pcm, reverse, 0..20, 0);
+        mirrored.reverse();
+        assert_eq!(mirrored, played);
+        assert!(
+            placed(&pcm, reverse, 0..20, 0)
+                .iter()
+                .all(|frame| (10.0..30.0).contains(&frame[0])),
+            "a reversed placement reads only the frames a forward one reads"
+        );
+    }
+
+    #[test]
+    fn a_reversed_loop_turns_each_pass_over_its_own_slice() {
+        let pcm = ramp(100);
+        let placement = PcmPlacement {
+            offset: 5,
+            loop_frames: 8,
+            frames: 24,
+            reverse: true,
+        };
+        let played = placed(&pcm, placement, 0..24, 0);
+        let pass: Vec<_> = played[..8].iter().map(|frame| frame[0]).collect();
+        assert_eq!(pass, [12.0, 11.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0]);
+        assert_eq!(played[8..16], played[..8], "every pass repeats the slice");
+        assert_eq!(played[16..24], played[..8]);
+    }
+
+    #[test]
+    fn a_channel_delay_reads_earlier_media_forward_and_flips_when_reversed() {
+        let pcm = ramp(100);
+        let placement = PcmPlacement {
+            offset: 40,
+            loop_frames: 0,
+            frames: 24,
+            reverse: false,
+        };
+        let delayed = placed(&pcm, placement, 0..24, 48);
+        let values: Vec<_> = delayed.iter().map(|frame| frame[0]).collect();
+        assert_eq!(values[..8], [0.0; 8], "silence before the media starts");
+        assert_eq!(
+            values[8..],
+            (0..16).map(|frame| frame as f32).collect::<Vec<_>>()[..]
+        );
+        let reverse = PcmPlacement {
+            reverse: true,
+            ..placement
+        };
+        let values: Vec<_> = placed(&pcm, reverse, 0..24, 48)
+            .iter()
+            .map(|frame| frame[0])
+            .collect();
+        // Reversing the media reverses the sign of a timing offset, so the
+        // same read now lands past the end of the pass and is clipped by the
+        // media: the head of the span stays silent and the media tail plays.
+        assert_eq!(values[..12], [0.0; 12]);
+        assert_eq!(
+            values[12..],
+            (88..100)
+                .rev()
+                .map(|frame| frame as f32)
+                .collect::<Vec<_>>()[..]
+        );
+    }
+
+    #[test]
+    fn a_placement_that_reads_past_the_media_is_refused() {
+        let pcm = ramp(100);
+        let placement = PcmPlacement {
+            offset: 90,
+            loop_frames: 0,
+            frames: 20,
+            reverse: false,
+        };
+        let error = pcm
+            .visit_placement(placement, 0..20, 0, |_, _| {})
+            .unwrap_err();
+        assert!(error.contains("Clip placement reads"), "{error}");
+        let stale = PcmPlacement {
+            reverse: true,
+            ..placement
+        };
+        assert!(
+            pcm.visit_placement(stale, 0..20, 0, |_, _| {}).is_err(),
+            "a stale offset must fail to read, never wrap"
+        );
+    }
+
+    #[test]
+    fn a_reversed_spooled_placement_assembles_multi_block_reads() {
+        let frames = 5_000;
+        let data: Vec<[f32; 2]> = (0..frames)
+            .map(|frame| [frame as f32, -(frame as f32)])
+            .collect();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(bytemuck::cast_slice(&data)).unwrap();
+        let pcm = ClipPcm::file_backing(file, data.len(), 0, None, None);
+        let placement = PcmPlacement {
+            offset: 12,
+            loop_frames: 3_200,
+            frames: 5_300,
+            reverse: true,
+        };
+        let played = placed(&pcm, placement, 0..1_400, 0);
+        for (destination, frame) in played.iter().enumerate() {
+            let within = destination % 3_200;
+            assert_eq!(frame[0], (12 + 3_200 - 1 - within) as f32, "{destination}");
+        }
     }
 }

@@ -1472,6 +1472,7 @@ mod tests {
                 fade_out_seconds: 0.0,
                 fade_curves: Default::default(),
                 invert: false,
+                reverse: false,
                 crossfade_seconds: 0.0,
                 stretch: 1.0,
                 stretch_mode: crate::ast::StretchMode::Musical,

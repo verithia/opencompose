@@ -1152,6 +1152,7 @@ fn parse_audio_clip(pair: Pair) -> Result<AudioClip, ParseError> {
     let mut fade_out_seconds = 0.0;
     let mut fade_curves = AudioFadeCurves::default();
     let mut invert = false;
+    let mut reverse = false;
     let mut crossfade_seconds = 0.0;
     let mut stretch = 1.0;
     let mut stretch_mode = StretchMode::Musical;
@@ -1254,6 +1255,9 @@ fn parse_audio_clip(pair: Pair) -> Result<AudioClip, ParseError> {
                         *destination =
                             Some(std::array::from_fn(|_| parse_number(args.next().unwrap())));
                     }
+                    Rule::audio_clip_reverse_prop => {
+                        reverse = content.into_inner().next().unwrap().as_str() == "true";
+                    }
                     Rule::audio_clip_invert_prop => {
                         invert = content.into_inner().next().unwrap().as_str() == "true";
                     }
@@ -1324,6 +1328,7 @@ fn parse_audio_clip(pair: Pair) -> Result<AudioClip, ParseError> {
         fade_out_seconds,
         fade_curves,
         invert,
+        reverse,
         crossfade_seconds,
         stretch,
         stretch_mode,

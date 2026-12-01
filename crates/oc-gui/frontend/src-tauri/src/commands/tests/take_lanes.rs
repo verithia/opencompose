@@ -23,6 +23,7 @@ fn take_clip(take: u32) -> AudioClip {
         fade_out_seconds: 0.0,
         fade_curves: Default::default(),
         invert: false,
+        reverse: false,
         crossfade_seconds: 0.0,
         stretch: 1.0,
         stretch_mode: oc_dsl::ast::StretchMode::default(),

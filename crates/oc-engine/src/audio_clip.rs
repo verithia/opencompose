@@ -1022,6 +1022,79 @@ mod tests {
     }
 
     #[test]
+    fn a_reversed_clip_plays_its_own_slice_backwards() {
+        use super::mix_into_track;
+
+        const RATE: u32 = 48_000;
+        const FRAMES: usize = 28_000;
+
+        let directory = tempfile::tempdir().unwrap();
+        let media: Vec<f32> = (0..FRAMES).map(|frame| frame as f32 / 100_000.0).collect();
+        let mut wav = hound::WavWriter::create(
+            directory.path().join("hit.wav"),
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: RATE,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for &sample in &media {
+            wav.write_sample(sample).unwrap();
+            wav.write_sample(sample).unwrap();
+        }
+        wav.finalize().unwrap();
+
+        let mix = |block: &str, mixed_frames: usize| {
+            let project = oc_dsl::parse(&format!(
+                "@project \"Test\"\n  tempo: 120\n\
+                 @audio_clip hit [1:1 - 2:1] | track: tape\n  file: \"hit.wav\"\n  \
+                 offset: 0.25s{block}\n\
+                 @track tape | instrument: audio/clip\n"
+            ))
+            .unwrap();
+            oc_dsl::validate(&project).unwrap();
+            let mut mixed = vec![0.0_f32; mixed_frames * 2];
+            mix_into_track(
+                &mut mixed,
+                &project,
+                project.audio_clip(0).unwrap(),
+                RATE,
+                Some(directory.path()),
+            )
+            .unwrap();
+            mixed
+                .chunks_exact(2)
+                .map(|pair| pair[0])
+                .collect::<Vec<_>>()
+        };
+        // A single pass covers the rest of the media after the trim; a loop
+        // repeats its own shorter slice.
+        for (loop_prop, pass_frames) in [("", FRAMES - 12_000), ("\n  loop: 0.1s", 4_800)] {
+            let forward = mix(loop_prop, pass_frames);
+            let reverse = mix(&format!("{loop_prop}\n  reverse: true"), pass_frames);
+            for frame in 0..pass_frames {
+                let within = frame % pass_frames;
+                assert_eq!(forward[frame], media[12_000 + within], "frame {frame}");
+                assert_eq!(
+                    reverse[frame],
+                    media[12_000 + pass_frames - 1 - within],
+                    "frame {frame}"
+                );
+            }
+            let mut heard = forward.clone();
+            let mut mirrored = reverse.clone();
+            heard.sort_by(f32::total_cmp);
+            mirrored.sort_by(f32::total_cmp);
+            assert!(
+                heard == mirrored,
+                "reversing a clip must not change which frames it plays"
+            );
+        }
+    }
+
+    #[test]
     fn stereo_offset_precedes_trim_loop_and_clip_fade_even_after_seek() {
         use super::mix_into_track;
 

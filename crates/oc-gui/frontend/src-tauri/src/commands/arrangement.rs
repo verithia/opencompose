@@ -1609,6 +1609,7 @@ fn split_audio_clip_at(
             fade_out: clip.fade_curves.fade_out,
         },
         invert: clip.invert,
+        reverse: clip.reverse,
         crossfade_seconds: 0.0,
         stretch: clip.stretch,
         stretch_mode: clip.stretch_mode,

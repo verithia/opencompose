@@ -831,6 +831,13 @@ pub struct AudioClip {
     /// Reverse the clip's polarity at mix time.
     #[serde(default)]
     pub invert: bool,
+    /// Play the clip's source slice backwards.
+    ///
+    /// The slice is the region `offset_seconds` and `loop_seconds` already
+    /// select, so the flag changes the direction a listener hears and never
+    /// which frames of the media are heard.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reverse: bool,
     /// Equal-power crossfade length at the clip head and tail; zero disables.
     #[serde(default)]
     pub crossfade_seconds: f64,

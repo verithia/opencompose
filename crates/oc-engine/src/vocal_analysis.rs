@@ -40,6 +40,8 @@ pub struct VocalAnalysisKey {
     /// Length of the analysed window in mono frames.
     pub length_frames: u64,
     stereo_offset: [usize; 2],
+    /// The clip plays its window backwards, which changes every analysed frame.
+    reverse: bool,
     pub detector: DetectorParams,
 }
 
@@ -51,6 +53,7 @@ impl VocalAnalysisKey {
             offset_frames: 0,
             length_frames: 0,
             stereo_offset: [0; 2],
+            reverse: false,
             detector,
         }
     }
@@ -67,6 +70,7 @@ impl VocalAnalysisKey {
             offset_frames,
             length_frames,
             stereo_offset: [0; 2],
+            reverse: false,
             detector,
         }
     }
@@ -85,6 +89,9 @@ impl VocalAnalysisKey {
             use std::fmt::Write;
             let [left, right] = self.stereo_offset;
             let _ = write!(stamp, "|stereo_offset={left},{right}");
+        }
+        if self.reverse {
+            stamp.push_str("|reverse");
         }
         stamp
     }
@@ -195,13 +202,20 @@ pub fn clip_stereo_playback(
         DetectorParams::default(),
     );
     key.stereo_offset = audio_clip::stereo_offset_frames(clip, target_rate)?;
-    if key.stereo_offset == [0; 2] {
+    key.reverse = clip.reverse;
+    if key.stereo_offset == [0; 2] && !clip.reverse {
         return Ok((key, playback.window(offset..offset + frames)?));
     }
+    let placement = crate::clip_pcm::PcmPlacement {
+        offset,
+        loop_frames: 0,
+        frames,
+        reverse: clip.reverse,
+    };
     let mut window = vec![0.0; frames * 2];
     for (channel, delay) in key.stereo_offset.into_iter().enumerate() {
-        playback.visit_placement(offset, 0, 0..frames, delay, |start, samples| {
-            for (index, sample) in samples.chunks_exact(2).enumerate() {
+        playback.visit_placement(placement, 0..frames, delay, |start, block| {
+            for (index, sample) in block.frames().enumerate() {
                 window[(start + index) * 2 + channel] = sample[channel];
             }
         })?;
