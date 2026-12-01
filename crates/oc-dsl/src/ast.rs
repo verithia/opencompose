@@ -681,6 +681,10 @@ fn default_stretch_ratio() -> f64 {
 /// Largest transposition either way, in semitones.
 pub const MAX_PITCH_SEMITONES: f64 = 24.0;
 
+/// Largest formant displacement either way, in semitones, including the
+/// compensation a clip asks for when it preserves formants while its pitch moves.
+pub const MAX_FORMANT_SEMITONES: f64 = 12.0;
+
 /// One point of a clip's optional gain envelope. `position` is normalised to
 /// the clip length (0 = head, 1 = tail); `gain_db` is relative to the clip's
 /// static `gain_db` (0 dB leaves it unchanged).
@@ -888,16 +892,6 @@ pub struct AudioClip {
     /// Domain in which consecutive gain envelope points interpolate.
     #[serde(default, skip_serializing_if = "ClipGainInterpolation::is_decibels")]
     pub gain_envelope_interpolation: ClipGainInterpolation,
-}
-
-impl AudioClip {
-    /// Whether pitch, formant and warp settings leave varispeed controls free.
-    pub fn varispeed_controls_compatible(&self) -> bool {
-        self.pitch == 0.0
-            && self.formant == 0.0
-            && !self.preserve_formants
-            && self.warp_markers.is_empty()
-    }
 }
 
 // ============================================================================

@@ -194,6 +194,42 @@ fn validation_rejects_non_positive_or_non_finite_stretch() {
 }
 
 #[test]
+fn varispeed_carries_the_controls_it_used_to_refuse() {
+    // Varispeed is tape speed; asking it for an independent transposition, a
+    // formant setting or warp anchors is a request the engine can serve, so the
+    // document may express it.
+    let mut project = parse(SOURCE).unwrap();
+    let clip = project.audio_clip_mut(0).unwrap();
+    clip.stretch_mode = StretchMode::Varispeed;
+    clip.stretch = 0.7;
+    clip.pitch = 12.0;
+    clip.formant = 3.0;
+    clip.preserve_formants = true;
+    clip.warp_markers = vec![oc_dsl::ast::AudioWarpMarker {
+        source_seconds: 0.5,
+        target_seconds: 1.0,
+    }];
+    oc_dsl::validate(&project).unwrap();
+    assert_eq!(round_trip(&project).audio_clip(0).unwrap().pitch, 12.0);
+}
+
+#[test]
+fn formant_shift_is_bounded_by_the_single_limit() {
+    let limit = oc_dsl::ast::MAX_FORMANT_SEMITONES;
+    let mut project = parse(SOURCE).unwrap();
+    project.audio_clip_mut(0).unwrap().formant = limit;
+    oc_dsl::validate(&project).unwrap();
+
+    project.audio_clip_mut(0).unwrap().formant = limit + 0.5;
+    let errors = oc_dsl::validate(&project).unwrap_err();
+    let messages = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert!(
+        messages.iter().any(|message| message.contains("formant")),
+        "{messages:?}"
+    );
+}
+
+#[test]
 fn validation_rejects_unknown_track_and_duplicate_names() {
     let mut project = parse(SOURCE).unwrap();
     project.audio_clip_mut(0).unwrap().track = "missing".into();
