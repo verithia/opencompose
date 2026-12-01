@@ -200,6 +200,7 @@ describe("lane block context menus", () => {
       "Inspect clip",
       "Preview clip",
       "Speed and pitch…",
+      "Reverse playback",
       "Add gain envelope",
       "Clip content",
       "Delete",

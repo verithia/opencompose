@@ -778,6 +778,15 @@ function audioMenu(ref: ClipRef): ContextMenuItem[] {
       onSelect: () => gainEnvelopeWindow.open(index, "playback"),
     },
     {
+      label: i18n.t(clip.reverse ? "clipPlayback.forward" : "clipPlayback.reverse"),
+      onSelect: () => {
+        if (!targetsClip()) return;
+        void store.setAudioClipPlayback(index, { reverse: !clip.reverse }, revision).then(error => {
+          if (error && targetsClip()) store.setError(error);
+        });
+      },
+    },
+    {
       type: "slider",
       label: i18n.t("menu.clip.gain"),
       value: clip.gain_db,

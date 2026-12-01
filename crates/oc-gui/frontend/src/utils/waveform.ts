@@ -126,8 +126,12 @@ export function waveformColumns(
       : [[startFrame + column * span, startFrame + (column + 1) * span]];
     let low = Infinity;
     let high = -Infinity;
-    for (const [firstFrame, lastFrame] of ranges) {
-      if (firstFrame >= mediaFrames) continue;
+    for (const [from, to] of ranges) {
+      // A reversed clip asks for its ranges back to front, and one that runs
+      // past the start of the media has nothing to draw.
+      const firstFrame = Math.min(from, to);
+      const lastFrame = Math.max(from, to);
+      if (firstFrame >= mediaFrames || (firstFrame < 0 && lastFrame <= 0)) continue;
       const first = Math.max(0, Math.floor(firstFrame / level.bucket_frames));
       const last = Math.min(buckets, Math.max(first + 1, Math.ceil(lastFrame / level.bucket_frames)));
       for (let bucket = first; bucket < last; bucket++) {

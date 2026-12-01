@@ -1531,8 +1531,11 @@ async function setPictureClock(clock: Parameters<typeof api.setPictureClock>[0],
 async function setAudioClipPlayback(
   clipIndex: number, playback: api.AudioClipPlayback, expectedRevision = appliedRevision,
 ) {
+  const owner = presetRequestOwner();
   try {
-    applyWithUndo(await api.setAudioClipPlayback(clipIndex, playback, expectedRevision));
+    const snapshot = await api.setAudioClipPlayback(clipIndex, playback, expectedRevision);
+    // A project opened while this edit was in flight owns the document now.
+    if (owner()) applyWithUndo(snapshot);
     return null;
   } catch (error) {
     return String(error);

@@ -254,6 +254,32 @@ describe("audio clip block", () => {
     });
   });
 
+  it("mirrors warp anchors and changes an earlier target in the drag direction", async () => {
+    const snapshot = audioSnapshot();
+    const clip = snapshot.project.properties.audio_clips![0];
+    clip.reverse = true;
+    clip.warp_markers = [
+      { source_seconds: 0.005, target_seconds: 0.75 },
+      { source_seconds: 0.01, target_seconds: 1.5 },
+    ];
+    const { block } = await mountClip(0, snapshot);
+    await waitFor(() => expect(block.querySelectorAll(".audio-clip-warp-marker")).toHaveLength(2));
+    const [first, last] = block.querySelectorAll<HTMLElement>(".audio-clip-warp-marker");
+    const x = parseFloat(first.style.left);
+    expect(x).toBeGreaterThan(parseFloat(last.style.left));
+    expect(last.style.cursor).toBe("default");
+    fireEvent.pointerDown(first, { button: 0, pointerId: 1, clientX: x, clientY: 34 });
+    fireEvent.pointerMove(document, { pointerId: 1, clientX: x + 24, clientY: 34 });
+    expect(parseFloat(first.style.left)).toBeGreaterThan(x);
+    fireEvent.pointerUp(document, { pointerId: 1, clientX: x + 24, clientY: 34 });
+    const edit = getLastCallArgs("set_audio_clip_playback") as {
+      playback: { warp_markers: NonNullable<typeof clip.warp_markers> };
+    };
+    expect(edit.playback.warp_markers[0].source_seconds).toBe(0.005);
+    expect(edit.playback.warp_markers[0].target_seconds).toBeLessThan(0.75);
+    expect(edit.playback.warp_markers[1]).toEqual(clip.warp_markers[1]);
+  });
+
   it("submits the revision from pointer-down if the project changes during a warp drag", async () => {
     const snapshot = audioSnapshot();
     snapshot.revision = 10;

@@ -178,27 +178,54 @@ describe("gain envelope window", () => {
     await waitFor(() => expect(getLastCallArgs("set_audio_clip_playback")).toMatchObject({
       clipIndex: 0,
       playback: {
-        stretch: 0.5, pitch: -3.5, stretch_mode: "musical", tempo_follow: false,
+        stretch: 0.5, pitch: -3.5, stretch_mode: "musical", tempo_follow: undefined,
         formant: 2, preserve_formants: true,
         warp_markers: [{ source_seconds: 0.25, target_seconds: 0.5 }],
       },
     }));
   });
 
-  it("submits linked tape speed and clears independent processing", async () => {
+  it("sends the tempo follow flag only when the checkbox changed", async () => {
+    await mount();
+    gainEnvelopeWindow.open(0, "playback");
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(getLastCallArgs("set_audio_clip_playback")).toBeDefined());
+    const first = getLastCallArgs("set_audio_clip_playback")!.playback as Record<string, unknown>;
+    expect(first.tempo_follow).toBeUndefined();
+    expect(first.stretch).toBe(1);
+    const follow = screen.getByRole("checkbox", { name: "Fit entire source to clip" }) as HTMLInputElement;
+    fireEvent.click(follow);
+    await waitFor(() => expect(follow.checked).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect((getLastCallArgs("set_audio_clip_playback")!.playback as Record<string, unknown>).tempo_follow).toBe(true));
+    const second = getLastCallArgs("set_audio_clip_playback")!.playback as Record<string, unknown>;
+    expect(second.stretch).toBeUndefined();
+  });
+
+  it("fits the cropped audio instead of restating the speed", async () => {
+    await mount();
+    gainEnvelopeWindow.open(0, "playback");
+    fireEvent.click(screen.getByRole("button", { name: "Fit cropped audio to clip" }));
+    await waitFor(() => expect(getLastCallArgs("set_audio_clip_playback")).toMatchObject({
+      playback: { fit_crop: true, stretch: undefined },
+    }));
+  });
+
+  it("keeps pitch and warp anchors editable in varispeed", async () => {
     await mount();
     gainEnvelopeWindow.open(0, "playback");
     fireEvent.input(screen.getByLabelText("Pitch (semitones)"), { target: { value: "3" } });
     fireEvent.click(screen.getByRole("button", { name: "Add marker" }));
-    fireEvent.change(screen.getByLabelText("Processing"), { target: { value: "varispeed" } });
-    expect(screen.queryByLabelText("Pitch (semitones)")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Add marker" })).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Keep Pitch" }));
+    // Tape speed changes the pitch; the pitch field transposes on top of it.
+    expect(screen.getByLabelText("Pitch (semitones)")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add marker" })).toBeTruthy();
     fireEvent.input(screen.getByLabelText("Speed (×)"), { target: { value: "0.5" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
     await waitFor(() => expect(getLastCallArgs("set_audio_clip_playback")).toMatchObject({
       playback: {
-        stretch_mode: "varispeed", stretch: 2, pitch: 0, formant: 0,
-        preserve_formants: false, warp_markers: [], tempo_follow: false,
+        stretch_mode: "varispeed", stretch: 2, pitch: 3,
+        warp_markers: [{ source_seconds: 0.25, target_seconds: 0.25 }],
       },
     }));
   });

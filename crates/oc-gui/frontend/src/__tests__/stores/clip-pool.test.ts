@@ -186,6 +186,7 @@ describe("clip menu", () => {
       "Inspect clip",
       "Preview clip",
       "Speed and pitch…",
+      "Reverse playback",
       "Clip gain",
       "Add gain envelope",
       "Clip content",
