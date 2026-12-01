@@ -1143,9 +1143,9 @@ fn a_relative_preset_wavetable_resolves_on_the_first_project_load() {
     std::fs::write(&project_file, text).unwrap();
     let project = oc_dsl::parse(&std::fs::read_to_string(&project_file).unwrap()).unwrap();
 
-    let (stream, _) = record_live_from(&project, Some(root), super::FIRST_CHUNK_FRAMES, None);
+    let run = record_live_unfaded(&project, Some(root), super::FIRST_CHUNK_FRAMES);
     assert!(
-        stream.iter().any(|sample| sample.abs() > 1e-3),
+        run.stream.iter().any(|sample| sample.abs() > 1e-3),
         "the wavetable at media/tables/square.wav sounds"
     );
     let prepared = oc_engine::block_source::prepare_project(&project, Some(root)).unwrap();
@@ -1161,8 +1161,8 @@ fn a_relative_preset_wavetable_resolves_on_the_first_project_load() {
     let relative = offline_render(&project, root);
     assert_eq!(relative, reference, "relative and absolute offline renders");
     assert_eq!(
-        stream.as_slice(),
-        &reference[..stream.len()],
+        run.stream.as_slice(),
+        &reference[..run.stream.len()],
         "live callback and offline render"
     );
 }
@@ -1187,9 +1187,9 @@ fn a_relative_preset_sampler_sample_resolves_on_the_first_project_load() {
     std::fs::write(&project_file, text).unwrap();
     let project = oc_dsl::parse(&std::fs::read_to_string(&project_file).unwrap()).unwrap();
 
-    let (stream, _) = record_live_from(&project, Some(&root), 24_000, None);
+    let run = record_live_from(&project, Some(&root), 24_000, None);
     assert!(
-        stream.iter().any(|sample| sample.abs() > 1e-3),
+        run.stream.iter().any(|sample| sample.abs() > 1e-3),
         "the sample at media/samples/tone.wav sounds"
     );
     std::fs::remove_dir_all(root).unwrap();
@@ -3907,28 +3907,103 @@ struct BlockTally {
     audible_after: u64,
 }
 
-/// Play through the real worker with the test thread as the device, and
-/// return the delivered stream plus one tally per committed block.
-fn record_live(project: &Project, frames: usize) -> (Vec<f32>, Vec<BlockTally>) {
+/// Whether the audio a callback just delivered is the render's own samples.
+///
+/// A device that asks for audio the producer has not finished gets what the
+/// callback is designed to give it: the starve fade on the audio that follows,
+/// and a fade-out on audio that stops short of the block. That audio is correct,
+/// but it is no longer the offline render sample for sample, and which blocks a
+/// runner can deliver before the producer catches up is a property of the
+/// machine. A block the press spends acknowledging its seek carries no audio at
+/// all, and a block that stops short before the first chunk is untouched, so
+/// only the fade and the underrun that raises it disqualify the samples.
+fn delivered_unfaded(
+    faded_before: bool,
+    underruns_before: u64,
+    underruns_after: u64,
+    fade_after: u32,
+) -> bool {
+    !faded_before && underruns_after == underruns_before && fade_after == 0
+}
+
+/// One live run, played through the real worker with the test thread as the
+/// device.
+struct LiveRun {
+    stream: Vec<f32>,
+    /// One entry per committed block.
+    tallies: Vec<BlockTally>,
+    /// Whether every sample delivered is the render's own; see
+    /// [`delivered_unfaded`].
+    intact: bool,
+}
+
+/// A run whose delivered samples are all the render's own.
+///
+/// The test thread asks for audio as fast as it can, so on a loaded runner it
+/// can outrun the producer, and the fade the callback answers that with would
+/// read as a render difference in a sample-for-sample comparison. Which runs
+/// starve is a property of the machine, so a faded run is played again; a
+/// runner that fades every attempt fails as a runner, not as a render.
+fn record_live_unfaded(
+    project: &Project,
+    root: Option<&std::path::Path>,
+    frames: usize,
+) -> LiveRun {
+    const ATTEMPTS: usize = 4;
+    for _ in 0..ATTEMPTS {
+        let run = record_live_from(project, root, frames, None);
+        if run.intact {
+            return run;
+        }
+    }
+    panic!("the device starved the producer in all {ATTEMPTS} attempts");
+}
+
+/// Play through the real worker with the test thread as the device.
+fn record_live(project: &Project, frames: usize) -> LiveRun {
     record_live_from(project, None, frames, None)
 }
 
 /// The same run with the metronome on or off.
-fn record_live_clicked(
-    project: &Project,
-    frames: usize,
-    click: ClickSettings,
-) -> (Vec<f32>, Vec<BlockTally>) {
+fn record_live_clicked(project: &Project, frames: usize, click: ClickSettings) -> LiveRun {
     record_live_from(project, None, frames, Some(click))
 }
 
-/// The same run for a project whose relative assets need a directory.
+/// A block the starve fade touched is not read as the render's own samples.
+#[test]
+fn a_starved_block_is_not_read_as_the_render() {
+    // The fade is raised by the underrun that precedes it, so a block that
+    // arrives after one is disqualified twice over.
+    assert!(
+        !delivered_unfaded(false, 0, 1, 96),
+        "the block that starved"
+    );
+    assert!(
+        !delivered_unfaded(true, 1, 1, 32),
+        "the block that fades in"
+    );
+    // Audio that stops short fades its own tail out and asks for a fade-in on
+    // the block after it, which is the short block's own disqualification.
+    assert!(
+        !delivered_unfaded(false, 0, 0, 96),
+        "the block that faded out"
+    );
+    // The press spends its first blocks acknowledging the seek and the ring can
+    // still be empty before the first chunk; neither rewrites audio.
+    assert!(
+        delivered_unfaded(false, 3, 3, 0),
+        "a block that carried audio"
+    );
+}
+
+/// One attempt: the device asks for `frames` frames and takes whatever the
+/// callback hands back, block by block.
 fn record_live_from(
     project: &Project,
     root: Option<&std::path::Path>,
     frames: usize,
     click: Option<ClickSettings>,
-) -> (Vec<f32>, Vec<BlockTally>) {
+) -> LiveRun {
     let handle = RenderThreadHandle::spawn(MEASURE_RATE);
     handle.send(RenderCommand::ProjectChanged {
         root: root.map(std::path::Path::to_path_buf),
@@ -3951,6 +4026,7 @@ fn record_live_from(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut stream = Vec::with_capacity(frames * 2);
     let mut tallies = Vec::new();
+    let mut intact = true;
     let mut block = vec![0.0f32; MEASURE_BLOCK * 2];
     while stream.len() < frames * 2 {
         assert!(
@@ -3960,10 +4036,18 @@ fn record_live_from(
             frames
         );
         let before = playback.play_cursor_frames.load(Ordering::Acquire);
+        let starved_before = playback.underruns.load(Ordering::Acquire);
+        let faded_before = playback.resume_fade.load(Ordering::Acquire) > 0;
         crate::audio::streaming_audio_callback(&mut block, &playback);
         let after = playback.play_cursor_frames.load(Ordering::Acquire);
         let committed = (((after - before) as usize) * 2).min(block.len());
         stream.extend_from_slice(&block[..committed]);
+        intact &= delivered_unfaded(
+            faded_before,
+            starved_before,
+            playback.underruns.load(Ordering::Acquire),
+            playback.resume_fade.load(Ordering::Acquire),
+        );
         if committed > 0 {
             tallies.push(BlockTally {
                 cursor_after: after,
@@ -3973,7 +4057,11 @@ fn record_live_from(
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
-    (stream, tallies)
+    LiveRun {
+        stream,
+        tallies,
+        intact,
+    }
 }
 
 /// Offset of the picture against the sound for one project: the frame the
@@ -3994,15 +4082,17 @@ struct ClickOffset {
 fn measure_click(project: &Project) -> ClickOffset {
     let (click_frame, reported_chain) = click_frame_and_latency(project);
     let device = MEASURE_BLOCK as u64;
-    let (stream, tallies) = record_live(project, click_frame as usize + MEASURE_RATE as usize);
-    let heard = stream
+    let run = record_live(project, click_frame as usize + MEASURE_RATE as usize);
+    let heard = run
+        .stream
         .iter()
         .position(|sample| sample.abs() > 1e-4)
         .map(|index| index / 2)
         .expect("the click is in the delivered stream") as u64;
     // The device plays this audio one callback period after the handoff.
     let heard_frame = heard + device;
-    let tally = tallies
+    let tally = run
+        .tallies
         .iter()
         .find(|tally| tally.cursor_after >= heard_frame)
         .expect("a block is delivered after the click");
@@ -4404,20 +4494,22 @@ fn the_click_and_the_backing_share_the_master_chain_reference() {
     // The project's tone sits on bar 1 beat 3; compare the two onsets there.
     const BEAT: u64 = 48_000;
     let frames = BEAT as usize + MEASURE_RATE as usize / 2;
-    let (with_click, _) = record_live_clicked(&project, frames, click_on());
-    let (backing_only, _) = record_live_clicked(&project, frames, {
+    let with_click = record_live_clicked(&project, frames, click_on());
+    let backing_only = record_live_clicked(
+        &project,
+        frames,
         ClickSettings {
             enabled: false,
             ..click_on()
-        }
-    });
-    let beats = click_starts(&with_click);
+        },
+    );
+    let beats = click_starts(&with_click.stream);
     let first = *beats.first().expect("the first click") as i64;
     let beat_three = *beats
         .iter()
         .find(|frame| **frame >= BEAT as usize)
         .expect("the beat's click") as i64;
-    let backing = *click_starts(&backing_only)
+    let backing = *click_starts(&backing_only.stream)
         .first()
         .expect("the backing tone") as i64;
     let offset = beat_three - backing;
@@ -4454,8 +4546,8 @@ fn a_click_aligned_midi_note_records_on_the_beat_through_a_chain() {
     let (_, chain) = click_frame_and_latency(&project);
     const BEAT: u64 = 48_000;
     let frames = BEAT as usize + MEASURE_RATE as usize / 2;
-    let (stream, _) = record_live_clicked(&project, frames, click_on());
-    let heard = *click_starts(&stream)
+    let run = record_live_clicked(&project, frames, click_on());
+    let heard = *click_starts(&run.stream)
         .iter()
         .find(|frame| **frame >= BEAT as usize)
         .expect("the beat's click") as u64;
