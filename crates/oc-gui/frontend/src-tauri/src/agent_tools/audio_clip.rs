@@ -223,8 +223,14 @@ impl From<ClipStretchMode> for oc_dsl::ast::StretchMode {
 #[serde(deny_unknown_fields)]
 /// Arguments for this agent tool.
 pub struct AudioClipPlaybackArgs {
-    #[schemars(description = "Duration multiplier from 0.25 to 4; 0.5 is twice as fast")]
+    #[schemars(
+        description = "Duration multiplier from 0.25 to 4; 0.5 is twice as fast. Keeps the clip range and the media it starts on"
+    )]
     pub stretch: Option<f64>,
+    #[schemars(
+        description = "Playback speed from 0.25 to 4; 2 plays twice as fast. The clip range follows the media it shows"
+    )]
+    pub speed: Option<f64>,
     #[schemars(description = "Pitch in semitones from -24 to 24; fractional values are supported")]
     pub pitch: Option<f64>,
     #[schemars(description = "Independent formant shift in semitones, from -12 to 12")]
@@ -235,10 +241,18 @@ pub struct AudioClipPlaybackArgs {
         description = "Play the original media while retaining stretch, pitch, formants, and warp settings"
     )]
     pub bypass_processing: Option<bool>,
+    #[schemars(
+        description = "Play the source slice that offset and loop select backwards; the slice itself does not move"
+    )]
+    pub reverse: Option<bool>,
     #[schemars(with = "Option<WarpMarkersSchema>")]
     pub warp_markers: Option<Vec<oc_dsl::ast::AudioWarpMarker>>,
     #[schemars(with = "Option<BarBeatSchema>")]
     pub stretch_to: Option<oc_dsl::ast::BarBeat>,
+    #[schemars(
+        description = "Stretch the region the source offset and loop select so it fills the clip range, or ends at stretch_to when given"
+    )]
+    pub fit_crop: Option<bool>,
     #[schemars(with = "Option<StretchModeSchema>")]
     pub stretch_mode: Option<ClipStretchMode>,
     #[schemars(
@@ -251,12 +265,15 @@ impl From<AudioClipPlaybackArgs> for crate::commands::AudioClipPlayback {
     fn from(args: AudioClipPlaybackArgs) -> Self {
         Self {
             stretch: args.stretch,
+            speed: args.speed,
             pitch: args.pitch,
             formant: args.formant,
             preserve_formants: args.preserve_formants,
             bypass_processing: args.bypass_processing,
+            reverse: args.reverse,
             warp_markers: args.warp_markers,
             stretch_to: args.stretch_to,
+            fit_crop: args.fit_crop,
             stretch_mode: args.stretch_mode.map(Into::into),
             tempo_follow: args.tempo_follow,
         }
@@ -281,7 +298,7 @@ impl JsonSchema for PlaybackSchema {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Change an audio clip's speed, pitch, formants, or warp anchors in one undoable edit. Get clip_index and expected_revision from audio_clips_list. Omitted fields keep their current values. Set stretch_to to resize and scale the clip together, like Alt-dragging its right edge. Supply stretch or stretch_to, never both. Varispeed links pitch to speed like tape. Clear pitch, formant, preserve_formants and warp_markers when switching to varispeed. Other edits keep the timeline range fixed. Stretch is output duration divided by source duration; explicit tempo_follow=true instead fits the whole source to the clip range and clears its source offset and loop. Do not supply stretch together with tempo_follow=true; a processing mode is required. Unrelated edits that omit tempo_follow preserve existing trim/loop settings. Pitch and formant are in semitones. Set preserve_formants to compensate for pitch-induced formant movement. Compare the same window with audition_range.
+/// Change an audio clip's speed, direction, pitch, formants, or warp anchors in one undoable edit. Get clip_index and expected_revision from audio_clips_list. Omitted fields keep their current values. Resize with at most one of stretch, speed, stretch_to and fit_crop (fit_crop may name its end with stretch_to). Set stretch_to to resize and scale the clip together, like Alt-dragging its right edge. Varispeed links pitch to speed like tape; pitch then transposes on top, and preserve_formants keeps the voice's size at any speed. Other edits keep the timeline range fixed. Stretch is output duration divided by source duration; explicit tempo_follow=true instead fits the whole source to the clip range and clears its source offset and loop. Do not supply stretch, speed or fit_crop together with tempo_follow=true; a processing mode is required. Unrelated edits that omit tempo_follow preserve existing trim/loop settings. Pitch and formant are in semitones. Set preserve_formants to compensate for pitch-induced formant movement. Compare the same window with audition_range.
 pub struct AudioClipSetPlaybackArgs {
     #[schemars(with = "i64")]
     #[schemars(description = "Zero-based clip index from audio_clips_list")]

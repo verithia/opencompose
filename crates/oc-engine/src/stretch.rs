@@ -14,6 +14,13 @@ pub const ALGO_VERSION: u32 = 9;
 pub const MIN_RATIO: f64 = 0.25;
 /// Largest accepted stretch ratio.
 pub const MAX_RATIO: f64 = 4.0;
+/// Slowest accepted playback speed: the reciprocal of [`MAX_RATIO`].
+///
+/// Speed is how fast the media plays and the ratio is how long the output lasts,
+/// so one is the other's reciprocal and the bounds mirror each other.
+pub const MIN_SPEED: f64 = 1.0 / MAX_RATIO;
+/// Fastest accepted playback speed: the reciprocal of [`MIN_RATIO`].
+pub const MAX_SPEED: f64 = 1.0 / MIN_RATIO;
 
 /// Effective processing for one clip: the ratio, the algorithm and the pitch step.
 #[derive(Debug, Clone, PartialEq)]

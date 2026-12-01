@@ -8,6 +8,7 @@ mod automation_clips;
 mod bounce;
 mod build_floor;
 mod bypass;
+mod clip_playback;
 mod content_programs;
 mod control_links;
 mod core;

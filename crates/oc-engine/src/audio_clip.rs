@@ -14,6 +14,8 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+pub mod resize;
+
 /// Decoded stereo PCM at its native rate. Shared so cached entries are cloned cheaply.
 pub struct DecodedAudio {
     pub sample_rate: u32,
