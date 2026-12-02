@@ -312,13 +312,15 @@ mod tests {
         let root = scratch.dir("Library");
         scratch.file("Library/Held/Piano.wav", b"");
         let held = root.join("Held");
-        let waited_on = held.clone();
-        // The system holds the read the way a consent prompt does, then the
-        // user answers within the budget.
-        let mut reader = reader_with(move |directory, limit| {
-            if directory == held {
-                std::thread::sleep(Duration::from_millis(150));
-            }
+        // Every read is held, the way a consent prompt holds each folder it is
+        // asked about. A notice is decided by a wall clock, and a busy machine
+        // can only make a read answer later than the fixture asked, never
+        // earlier, so holding both reads past the notice announces both folders
+        // every time. Holding one of them would leave the other's notice to the
+        // scheduler: an unheld read of a two-entry folder occasionally misses a
+        // 20 ms notice on a loaded runner and reports a wait that never happened.
+        let mut reader = reader_with(|directory, limit| {
+            std::thread::sleep(Duration::from_millis(150));
             list_directory(directory, limit)
         });
         let events = Mutex::new(Vec::new());
@@ -332,7 +334,7 @@ mod tests {
                 }
             },
         );
-        assert_eq!(events.into_inner().unwrap(), vec![waited_on]);
+        assert_eq!(events.into_inner().unwrap(), vec![root.clone(), held]);
         assert_eq!(walked.samples.len(), 1);
         assert_eq!(walked.unreadable, 0);
     }
