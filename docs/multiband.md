@@ -224,7 +224,7 @@ so another track's level can duck one band while the others keep their in-band
 behaviour:
 
 ```ocp
-@ocp "0.4.0"
+@ocp "0.1.0"
 
 @project "Keyed band"
   tempo: 120

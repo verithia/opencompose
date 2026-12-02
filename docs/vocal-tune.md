@@ -14,11 +14,9 @@ can read instead.
 `@vocal_harmony` adds a second voice to a tuned clip: the same bake, shifted by
 a diatonic interval inside the clip's scale. See **Harmony voices** below.
 
-The block requires DSL `0.3.0`, the automatic fields `0.4.0`, the timing
-fields `0.5.0` and `@vocal_harmony` `0.6.0`. The bake applies every vibrato
-mode. Projects written for `0.2.0` parse and render unchanged, a
-block that declares `snap: off` keeps the pre-1.5 behaviour, and a block with
-no timing field takes the pre-1.6 bake path bit for bit.
+The bake applies every vibrato mode. `snap: off` keeps the targets you chose:
+only a stored `tgt=` moves a note. A note without a timing field keeps the
+timing it has in the phrase.
 
 - `crates/oc-dsl/src/ast.rs` — `VocalTune`, `VocalTuneNote`, `VocalTarget`,
   `VocalSnapPolicy`, `VocalHarmony`.

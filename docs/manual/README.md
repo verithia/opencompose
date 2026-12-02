@@ -7,9 +7,10 @@ render it with the command line or play it in the desktop app.
 
 ## What you work with
 
-The DSL is the `.ocp` project format, currently version 0.6.0. It is plain text
-that you can read and diff in version control, and it does not depend on one
-engine. See [The .ocp file](dsl.md).
+The DSL is the `.ocp` project format, currently version 0.1.0 — the only
+version, because the format is unreleased and its grammar can still change
+between builds. It is plain text that you can read and diff in version control,
+and it does not depend on one engine. See [The .ocp file](dsl.md).
 
 The `ocp` CLI parses, validates, formats, exports and renders a project. It
 also analyses audio and converts MIDI. See [Command line](cli.md).

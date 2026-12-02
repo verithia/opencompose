@@ -1862,6 +1862,17 @@ mod tests {
     }
 
     #[test]
+    fn a_document_naming_an_unknown_version_keeps_its_header() {
+        let source = "@ocp \"0.9.0\"\n@project \"Later\"\n  tempo: 120\n  time_signature: 4/4\n@track keys | instrument: piano/acoustic_grand\n";
+        let project = parser::parse(source).unwrap();
+        assert_eq!(project.ocp_version.as_deref(), Some("0.9.0"));
+
+        let output = serialize(&project);
+        assert!(output.starts_with("@ocp \"0.9.0\"\n"), "{output}");
+        assert_eq!(parser::parse(&output).unwrap(), project);
+    }
+
+    #[test]
     fn audio_clip_polarity_reverse_and_crossfade_round_trip() {
         let source = "@project\n  tempo: 120\n@audio_clip take [1:1 - 2:1] | track: tape\n  file: \"take.wav\"\n  invert: true\n  reverse: true\n  crossfade: 10ms\n@track tape | instrument: audio/clip\n";
         let project = parser::parse(source).unwrap();

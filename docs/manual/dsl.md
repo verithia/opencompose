@@ -7,7 +7,7 @@ you write; the grammar file describes how it is parsed.
 ## File shape
 
 ```ocp
-@ocp "0.6.0"                 // optional version line
+@ocp "0.1.0"                 // optional version line
 
 @project "Song title"        // required, properties follow
   tempo: 120
@@ -34,10 +34,10 @@ named definition, which you place on a track with `clip:`.
 Names are bare identifiers or quoted strings. Track, bus and preset names are
 the routing identity.
 
-The version line is optional, and new projects write `0.6.0`. Files written for
-`0.2.0` load unchanged. Each later version introduces one construct: `0.3.0`
-brings `@vocal_tune`, `0.4.0` its automatic `snap`, `reference`, `cap` and
-`window` fields, `0.5.0` note timing, and `0.6.0` `@vocal_harmony`.
+The version line is optional. New projects write `0.1.0`, and it is the only
+version while the format is unreleased: the grammar can still change, so a file
+is never refused for the version it names, and a file that already carries a
+header keeps it when you save.
 
 ## Time and positions
 
@@ -1060,7 +1060,7 @@ phrases, patterns or clips; the validator refuses the combination.
 ## A complete example
 
 ```ocp
-@ocp "0.4.0"
+@ocp "0.1.0"
 
 @project "Manual Example"
   tempo: 120
