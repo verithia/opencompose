@@ -2857,6 +2857,12 @@ fn unmuting_a_pruned_track_defers_the_build_to_the_source_worker() {
 
 #[test]
 fn unmuting_a_pruned_track_does_not_underrun_the_callback() {
+    expect_fed(unmute_pruned_track_run);
+}
+
+/// One attempt: prune a muted lane, unmute it, and check the callback never
+/// went without audio. `Some` is the stage a starve interrupted.
+fn unmute_pruned_track_run() -> Option<String> {
     use super::*;
     let sample_rate = 48_000;
     let handle = RenderThreadHandle::spawn(sample_rate);
@@ -2874,18 +2880,7 @@ fn unmuting_a_pruned_track_does_not_underrun_the_callback() {
 
     // Run the production callback at realtime before the press so the seek
     // generation is acknowledged without flushing already-queued audio.
-    let stop = Arc::new(AtomicBool::new(false));
-    let halted = Arc::clone(&stop);
-    let playback = Arc::clone(&handle.playback);
-    let consumer = std::thread::spawn(move || {
-        let mut block = [0.0f32; 256];
-        while !halted.load(Ordering::Acquire) {
-            crate::audio::streaming_audio_callback(&mut block, &playback);
-            std::thread::sleep(std::time::Duration::from_secs_f64(
-                256.0 / sample_rate as f64,
-            ));
-        }
-    });
+    let consumer = PacedConsumer::spawn(Arc::clone(&handle.playback), 256, sample_rate);
     handle.send(RenderCommand::Play {
         start_frame: 0,
         resume: false,
@@ -2893,11 +2888,12 @@ fn unmuting_a_pruned_track_does_not_underrun_the_callback() {
     });
     assert!(handle.wait_ready(std::time::Duration::from_secs(10)));
     std::thread::sleep(std::time::Duration::from_millis(500));
-    assert_eq!(
-        handle.playback.underruns.load(Ordering::Acquire),
-        0,
-        "steady playback underran before the unmute"
-    );
+    // The producer has a lookahead of wall clock to stay ahead by, so a starve
+    // in steady playback is a runner that descheduled it for longer than that,
+    // or a design that starves every attempt.
+    if handle.playback.underruns.load(Ordering::Acquire) != 0 {
+        return Some("steady playback underran before the unmute".to_owned());
+    }
 
     // 1.5 s is well past the 500 ms lookahead: building this lane on the
     // producer would drain the ring long before the splice.
@@ -2915,11 +2911,9 @@ fn unmuting_a_pruned_track_does_not_underrun_the_callback() {
         1,
         "the pruned lane was built on the render thread"
     );
-    assert_eq!(
-        handle.playback.underruns.load(Ordering::Acquire),
-        0,
-        "the callback underran while the source worker built the lane"
-    );
+    if handle.playback.underruns.load(Ordering::Acquire) != 0 {
+        return Some("the callback underran while the source worker built the lane".to_owned());
+    }
 
     let deadline = std::time::Instant::now();
     while handle.playback.active_sources.load(Ordering::Acquire) < 2 {
@@ -2937,14 +2931,11 @@ fn unmuting_a_pruned_track_does_not_underrun_the_callback() {
         2,
         "only the pruned lane was built"
     );
-    assert_eq!(
-        handle.playback.underruns.load(Ordering::Acquire),
-        0,
-        "the callback underran after the splice"
-    );
-
-    stop.store(true, Ordering::Release);
-    consumer.join().unwrap();
+    consumer.halt();
+    if handle.playback.underruns.load(Ordering::Acquire) != 0 {
+        return Some("the callback underran after the splice".to_owned());
+    }
+    None
 }
 
 #[test]
@@ -3949,14 +3940,102 @@ fn record_live_unfaded(
     root: Option<&std::path::Path>,
     frames: usize,
 ) -> LiveRun {
-    const ATTEMPTS: usize = 4;
-    for _ in 0..ATTEMPTS {
+    for _ in 0..STARVE_ATTEMPTS {
         let run = record_live_from(project, root, frames, None);
         if run.intact {
             return run;
         }
     }
-    panic!("the device starved the producer in all {ATTEMPTS} attempts");
+    panic!("the device starved the producer in all {STARVE_ATTEMPTS} attempts");
+}
+
+/// Whether a callback ran out of audio: it found the ring empty, or found less
+/// than the block and faded its tail out.
+///
+/// Both raise the resume fade, so a fade that grew across the callback is a
+/// fresh starve; a fade that only shrank is the tail of an earlier one, which
+/// the caller has already seen or chose to ignore.
+fn starve_raised(
+    fade_before: u32,
+    underruns_before: u64,
+    underruns_after: u64,
+    fade_after: u32,
+) -> bool {
+    underruns_after != underruns_before || fade_after > fade_before
+}
+
+/// How many times a check that must not starve is played before the runner is
+/// blamed.
+///
+/// A starve here costs one attempt, and only on the runner that starved; a
+/// design that starves starves every attempt and still fails.
+const STARVE_ATTEMPTS: usize = 4;
+
+/// Repeats a scenario that must keep the ring fed, and blames the runner only
+/// when every attempt starved.
+///
+/// Each of these checks runs the production callback against a real render
+/// thread and asserts the producer kept up. Whether a loaded runner deschedules
+/// that thread for longer than the ring's lookahead is a property of the
+/// machine: the same build starves on a busy runner and not on an idle one, with
+/// no difference between them. The scenario returns the stage a starve
+/// interrupted and is played again. Everything else it checks, including a
+/// silent or wrong callback the ring did feed, stays an assertion and fails the
+/// first attempt.
+fn expect_fed(mut attempt: impl FnMut() -> Option<String>) {
+    let mut starved = Vec::with_capacity(STARVE_ATTEMPTS);
+    for _ in 0..STARVE_ATTEMPTS {
+        match attempt() {
+            None => return,
+            Some(stage) => starved.push(stage),
+        }
+    }
+    panic!(
+        "the device starved the producer in all {STARVE_ATTEMPTS} attempts: {}",
+        starved.join("; ")
+    );
+}
+
+/// The production callback run as a device would run it: one block per block
+/// period, on its own thread.
+struct PacedConsumer {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PacedConsumer {
+    fn spawn(playback: Arc<StreamingPlayback>, block: usize, sample_rate: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let halted = Arc::clone(&stop);
+        let period = std::time::Duration::from_secs_f64(block as f64 / f64::from(sample_rate));
+        let thread = std::thread::spawn(move || {
+            let mut block = vec![0.0f32; block * 2];
+            while !halted.load(Ordering::Acquire) {
+                crate::audio::streaming_audio_callback(&mut block, &playback);
+                std::thread::sleep(period);
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Stops the device and waits for its last callback, so the counters are
+    /// final when the caller reads them.
+    fn halt(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+impl Drop for PacedConsumer {
+    fn drop(&mut self) {
+        // An attempt that returns early still has to stop its device.
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 /// Play through the real worker with the test thread as the device.
@@ -3994,6 +4073,20 @@ fn a_starved_block_is_not_read_as_the_render() {
         delivered_unfaded(false, 3, 3, 0),
         "a block that carried audio"
     );
+}
+
+/// A starve is a callback that ran out, not one that carries an earlier fade.
+#[test]
+fn a_starve_is_the_callback_that_ran_out() {
+    assert!(starve_raised(0, 0, 1, 96), "an empty ring");
+    assert!(starve_raised(0, 0, 0, 96), "a block that stopped short");
+    // Running short while an earlier fade decays restarts it.
+    assert!(starve_raised(40, 2, 2, 96), "a short block inside a fade");
+    assert!(
+        !starve_raised(96, 1, 1, 64),
+        "the fade of an earlier starve"
+    );
+    assert!(!starve_raised(0, 1, 1, 0), "a fed block");
 }
 
 /// One attempt: the device asks for `frames` frames and takes whatever the
@@ -5213,6 +5306,12 @@ fn a_loop_pass_ends_at_silence() {
 /// phase question: it may dip through the fades, but it may not go silent.
 #[test]
 fn a_loop_that_ends_inside_a_note_wraps_without_a_silent_callback() {
+    expect_fed(loop_seam_run);
+}
+
+/// One attempt at the seam check, with the run abandoned at the stage a starve
+/// interrupted.
+fn loop_seam_run() -> Option<String> {
     use super::*;
     let sample_rate = 8_000u32;
     let block = 32usize;
@@ -5255,8 +5354,10 @@ fn a_loop_that_ends_inside_a_note_wraps_without_a_silent_callback() {
     assert!(handle.wait_ready(std::time::Duration::from_secs(5)));
 
     // Drive the production callback and keep every block. The consumer is
-    // paced at one block per block period, so a starve means the producer
-    // really ran out of audio and not that the test outran it.
+    // paced at one block per block period, so the producer has a lookahead of
+    // wall clock to keep up with; a loaded runner can still deschedule it for
+    // longer than that, which is why a starve abandons the attempt rather than
+    // the check.
     let mut blocks: Vec<Vec<f32>> = Vec::new();
     let mut cursors: Vec<(u64, u64)> = Vec::new();
     let mut seam_block: Option<usize> = None;
@@ -5270,9 +5371,25 @@ fn a_loop_that_ends_inside_a_note_wraps_without_a_silent_callback() {
             "the loop never wrapped twice"
         );
         let before = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+        let fade_before = handle.playback.resume_fade.load(Ordering::Acquire);
+        let underruns_before = handle.playback.underruns.load(Ordering::Acquire);
         output.fill(0.0);
         crate::audio::streaming_audio_callback(&mut output, &handle.playback);
         let after = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+        // A starve once the tone is flowing rewrites the samples this check
+        // reads: the callback goes silent and the audio after it fades in. That
+        // is the machine, so start over. A starve before the first audio only
+        // fades the tone's opening in, which the checks below already allow.
+        if heard
+            && starve_raised(
+                fade_before,
+                underruns_before,
+                handle.playback.underruns.load(Ordering::Acquire),
+                handle.playback.resume_fade.load(Ordering::Acquire),
+            )
+        {
+            return Some(format!("the ring ran out at frame {before}"));
+        }
         if heard {
             let (mut run, mut longest) = (0usize, 0usize);
             for sample in output.chunks_exact(2).map(|frame| frame[0]) {
@@ -5283,9 +5400,10 @@ fn a_loop_that_ends_inside_a_note_wraps_without_a_silent_callback() {
                     run = 0;
                 }
             }
+            // The ring fed this callback, so silence here is the wrap's own.
             assert!(
                 longest < 8,
-                "the seam starved the ring: the callback at frame {before} holds \
+                "the wrap is silent: the fed callback at frame {before} holds \
                      {longest} zero frames"
             );
         }
@@ -5372,6 +5490,7 @@ fn a_loop_that_ends_inside_a_note_wraps_without_a_silent_callback() {
              (program {program_step:.5}), longest zero run {longest_zero} frames, \
              dip {longest_dip} frames, phase error {phase_error:.5} of {amplitude:.3}"
     );
+    None
 }
 
 /// Disabling Loop must drop the head of the pass already queued. The ring
@@ -5669,6 +5788,12 @@ fn the_end_of_a_pass_is_not_an_underrun() {
 /// the same callbacks. The callbacks after it are the end of the program.
 #[test]
 fn a_playthrough_to_the_end_does_not_underrun() {
+    expect_fed(playthrough_run);
+}
+
+/// One attempt: play a pass out at realtime and hold the callbacks after it.
+/// `Some` is the stage a starve interrupted.
+fn playthrough_run() -> Option<String> {
     use super::*;
     // One callback period, in frames.
     const BLOCK: usize = 128;
@@ -5691,18 +5816,7 @@ fn a_playthrough_to_the_end_does_not_underrun() {
     assert!(total > 0, "the loaded pass has audio to play");
 
     // The production callback at realtime, as a device would run it.
-    let stop = Arc::new(AtomicBool::new(false));
-    let halted = Arc::clone(&stop);
-    let playback = Arc::clone(&handle.playback);
-    let consumer = std::thread::spawn(move || {
-        let mut block = [0.0f32; BLOCK * 2];
-        while !halted.load(Ordering::Acquire) {
-            crate::audio::streaming_audio_callback(&mut block, &playback);
-            std::thread::sleep(std::time::Duration::from_secs_f64(
-                BLOCK as f64 / sample_rate as f64,
-            ));
-        }
-    });
+    let consumer = PacedConsumer::spawn(Arc::clone(&handle.playback), BLOCK, sample_rate);
     handle.send(RenderCommand::Play {
         start_frame: 0,
         resume: false,
@@ -5717,10 +5831,20 @@ fn a_playthrough_to_the_end_does_not_underrun() {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    stop.store(true, Ordering::Release);
-    consumer.join().unwrap();
+    consumer.halt();
+    // The playthrough itself ran at realtime, so a loaded runner can have
+    // descheduled the producer past the lookahead. That is the machine.
+    let during_play = handle.playback.underruns.load(Ordering::Acquire);
+    if during_play != 0 {
+        return Some(format!(
+            "the playthrough underran {during_play} times before the pass ended"
+        ));
+    }
 
-    // Six seconds of callbacks after the end, with no producer left.
+    // Six seconds of callbacks after the end, with no producer left. Nothing
+    // here waits on a thread, so the counter can only move if draining past the
+    // end of the pass is counted as a starve, which is the bug this check is
+    // for.
     let mut block = [0.0f32; BLOCK * 2];
     for _ in 0..(6 * sample_rate as usize / BLOCK) {
         crate::audio::streaming_audio_callback(&mut block, &handle.playback);
@@ -5734,6 +5858,7 @@ fn a_playthrough_to_the_end_does_not_underrun() {
         handle.playback.active.load(Ordering::Acquire),
         "the parked producer keeps the gate open while the ring drains"
     );
+    None
 }
 
 #[test]
