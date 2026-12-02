@@ -215,6 +215,8 @@ export interface AudioClip {
   stretch_mode?: "off" | "percussive" | "musical" | "varispeed";
   tempo_follow?: boolean;
   bypass_processing?: boolean;
+  /** Play the slice the offset and loop select backwards. */
+  reverse?: boolean;
   /** Semitone transposition, fractional allowed; 0 leaves the media alone. */
   pitch?: number;
   formant?: number;

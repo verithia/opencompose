@@ -350,6 +350,9 @@ fn serialize_audio_clip(clip: &AudioClip, out: &mut String) {
     if clip.invert {
         out.push_str("  invert: true\n");
     }
+    if clip.reverse {
+        out.push_str("  reverse: true\n");
+    }
     if clip.crossfade_seconds != 0.0 {
         out.push_str(&format!(
             "  crossfade: {}s\n",
@@ -1859,14 +1862,16 @@ mod tests {
     }
 
     #[test]
-    fn audio_clip_polarity_and_crossfade_round_trip() {
-        let source = "@project\n  tempo: 120\n@audio_clip take [1:1 - 2:1] | track: tape\n  file: \"take.wav\"\n  invert: true\n  crossfade: 10ms\n@track tape | instrument: audio/clip\n";
+    fn audio_clip_polarity_reverse_and_crossfade_round_trip() {
+        let source = "@project\n  tempo: 120\n@audio_clip take [1:1 - 2:1] | track: tape\n  file: \"take.wav\"\n  invert: true\n  reverse: true\n  crossfade: 10ms\n@track tape | instrument: audio/clip\n";
         let project = parser::parse(source).unwrap();
         let clip = project.audio_clip(0).unwrap();
         assert!(clip.invert);
+        assert!(clip.reverse);
         assert_eq!(clip.crossfade_seconds, 0.010);
         let output = serialize(&project);
         assert!(output.contains("  invert: true"), "{output}");
+        assert!(output.contains("  reverse: true"), "{output}");
         assert!(output.contains("  crossfade: 0.01s"), "{output}");
         assert_eq!(parser::parse(&output).unwrap(), project);
 
@@ -1890,6 +1895,7 @@ mod tests {
         .unwrap();
         let plain_output = serialize(&plain);
         assert!(!plain_output.contains("invert:"), "{plain_output}");
+        assert!(!plain_output.contains("reverse:"), "{plain_output}");
         assert!(!plain_output.contains("crossfade:"), "{plain_output}");
     }
 

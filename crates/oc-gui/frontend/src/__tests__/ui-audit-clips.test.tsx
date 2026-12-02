@@ -348,6 +348,7 @@ describe("audio clip menu", () => {
       i18n.t("clip.info.inspect"),
       i18n.t("menu.clip.preview"),
       i18n.t("clipPlayback.open"),
+      i18n.t("clipPlayback.reverse"),
       i18n.t("menu.clip.addGainEnvelope"),
       i18n.t("menu.clip.groupContent"),
       i18n.t("menu.clip.resetSlip"),

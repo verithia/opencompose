@@ -49,7 +49,7 @@ track's mix, sends, mute/solo state and effect chain apply unchanged, exactly as
 for a note-driven track.
 
 ```ocp
-@ocp "0.2.0"
+@ocp "0.1.0"
 @project "Radio edit"
   tempo: 120
 
@@ -90,10 +90,11 @@ for a note-driven track.
 | `fade_out:` | linear fade to silence, in seconds | `0` |
 | `fade_in_curve:` / `fade_out_curve:` | optional `bezier(x1, y1, x2, y2)` controls for the fade's progress. Each coordinate is between 0 and 1. Fade-in rises along the curve and fade-out falls by its mirror in amplitude | linear |
 | `invert:` | reverse polarity at mix time | `false` |
+| `reverse:` | play the slice `offset` and `loop` select backwards; it moves nothing else about the clip | `false` |
 | `crossfade:` | equal-power fade at the head and tail, in seconds | `0` |
 | `stretch:` | time-stretch factor; `1.0` is a bit-exact bypass | `1.0` |
-| `mode:` | `off`, `percussive` or `musical` | `musical` |
-| `tempo_follow:` | derive `stretch` from the range and the media length | `false` |
+| `mode:` | `off`, `percussive`, `musical` or `varispeed` | `musical` |
+| `tempo_follow:` | derive `stretch` from the range and the media length; drops `offset` and `loop` | `false` |
 | `pitch:` | transposition in semitones, fractional allowed (`24` = +2 octaves) | `0` |
 | `take_group:` | identifier shared by the passes of one loop-record session | absent |
 | `take:` | one-based pass number inside `take_group` | absent |
@@ -110,7 +111,8 @@ Rules enforced by `oc_dsl::validate`:
 - a loop is at least 100 ms, ends inside the media, and is shorter than the
   clip; the engine enforces the same three rules at validate/render time;
 - `stretch` is finite and positive; the engine additionally refuses ratios
-  outside `0.25..=4.0` at validate/render time;
+  outside `0.25..=4.0` at validate/render time, and speeds outside the same
+  mirrored range when a caller names a speed instead of a ratio;
 - `pitch` is finite and within `-24..=+24`; the engine refuses anything wider
   with the clip name, and refuses any non-zero pitch on `mode: off`;
 - `take_group` is non-empty and `take` starts at 1;
@@ -217,6 +219,38 @@ time. Add further `warp:` lines in increasing source and target order. The
 origin is implicit and both coordinates precede any clip offset. The chosen
 stretch mode processes each segment and the explicit ratio applies after the
 last anchor. Turn off tempo follow before setting anchors.
+
+### Direction
+
+`reverse: true` plays the slice that `offset:` and `loop:` already select
+backwards. It is a direction, not a re-anchor: nothing else about the clip
+moves, so the clip's first audible moment is the end of that slice, and its
+last is the beginning. A reversed loop repeats backwards from the same seam.
+Turning it off plays exactly what played before it was turned on.
+
+### Speed, length and fit
+
+Four edits change how fast a clip plays, and they differ in what they keep:
+
+| Edit | Keeps | Moves |
+|---|---|---|
+| `stretch:` | the range and every position in it | the speed of the media inside it |
+| `speed:` | the source frames it shows | the range, to the length that media takes |
+| `stretch_to:` | the source frames it shows | the range, to the named end |
+| `fit_crop: true` | the crop `offset:` and `loop:` select | the ratio and the range, so the crop fills it |
+
+A stated ratio keeps the slot and the media moves underneath it, so the author's
+offset, loop and warp targets stay put and different source frames land under
+them. The other three keep the same source frames: positions in the processed
+media scale with the ratio, and the fades, being lengths of the placement,
+scale with the placement. Lengths of the media that matter here are the media
+left after `offset:` clipped to the placement, or `loop:` when set, because a
+loop repeats instead of running out. `fit_crop` alone fills the range it already
+has; adding `stretch_to:` names a different end for it.
+
+Supply at most one of these per edit. A speed outside `0.25..=4.0`, or a ratio
+outside `0.25..=4.0`, is refused rather than clamped, and a bypassed clip
+refuses every resize except restating the ratio it already has.
 
 ## 4. Playback
 
@@ -364,10 +398,10 @@ plays the clip exactly once.
 ### Remaining gaps
 
 - **Clip editing**: the selected clip's stretch handle changes its length
-  and playback speed together. The Speed and pitch tab sets speed, pitch,
-  formant shift, preservation, and warp markers. See `docs/audio-clip-stretch.md`
-  for supported ranges and processing modes.
-- **Resampler**: reverse playback is unavailable.
+  and playback speed together. The Speed and pitch tab sets speed, direction,
+  pitch, formant shift, preservation, and warp anchors, and can fit the clip's
+  cropped region to its range. See `docs/audio-clip-stretch.md` for supported
+  ranges and processing modes.
 - **Codecs**: Opus/AAC are not compiled in; no video-container audio.
 - **Caching**: decoded media is cached by absolute path + mtime + size, see
   section 8; stretched variants have their own derived key and budget

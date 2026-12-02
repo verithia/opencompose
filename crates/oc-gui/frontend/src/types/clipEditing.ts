@@ -37,6 +37,9 @@ export interface ConsolidateResult {
 }
 /** The part of an audio clip's gain/fade envelope a gesture changed. */
 export interface AudioClipPlayback {
+  speed?: number;
+  fit_crop?: boolean;
+  reverse?: boolean;
   formant?: number;
   preserve_formants?: boolean;
   warp_markers?: AudioWarpMarker[];

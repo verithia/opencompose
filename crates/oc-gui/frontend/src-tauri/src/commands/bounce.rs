@@ -676,6 +676,7 @@ fn bounce_clip(name: &str, track: &str, file: &str, from: BarBeat, to: BarBeat) 
         fade_out_seconds: 0.0,
         fade_curves: Default::default(),
         invert: false,
+        reverse: false,
         crossfade_seconds: 0.0,
         stretch: 1.0,
         stretch_mode: ast::StretchMode::default(),

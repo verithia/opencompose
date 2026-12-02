@@ -1154,12 +1154,6 @@ fn validate_audio_clip(
             value: clip.pitch.to_string(),
         });
     }
-    if clip.stretch_mode == StretchMode::Varispeed && !clip.varispeed_controls_compatible() {
-        errors.push(ValidationError::InvalidValue {
-            field: format!("audio clip '{}'.mode", clip.name),
-            value: "varispeed requires zero independent pitch and formant shifts, no formant preservation, and no warp markers".into(),
-        });
-    }
     if !clip.warp_markers.is_empty() {
         let mut source = 0.0;
         let mut target = 0.0;
@@ -1182,16 +1176,26 @@ fn validate_audio_clip(
             });
         }
     }
+    // A varispeed clip compensates the tape shift of each section, which depends
+    // on the media length and is bounded when the plan is built; only the stated
+    // displacement can be checked here. Every other mode compensates for its own
+    // pitch step, which is the clip's pitch.
     let correction = clip.formant
-        - if clip.preserve_formants {
+        - if clip.preserve_formants && clip.stretch_mode != StretchMode::Varispeed {
             clip.pitch
         } else {
             0.0
         };
-    if !clip.formant.is_finite() || clip.formant.abs() > 12.0 || correction.abs() > 12.0 {
+    if !clip.formant.is_finite()
+        || clip.formant.abs() > MAX_FORMANT_SEMITONES
+        || correction.abs() > MAX_FORMANT_SEMITONES
+    {
         errors.push(ValidationError::InvalidValue {
             field: format!("audio clip '{}'.formant", clip.name),
-            value: "formant shift and pitch compensation must each be within ±12 semitones".into(),
+            value: format!(
+                "formant shift and pitch compensation must each be within \
+                 ±{MAX_FORMANT_SEMITONES} semitones"
+            ),
         });
     }
     if clip.stretch_mode == StretchMode::Off && clip.formant != 0.0 {

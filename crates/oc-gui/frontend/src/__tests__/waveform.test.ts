@@ -111,6 +111,13 @@ describe("per-pixel columns", () => {
     expect(Array.from(max)).toEqual([0.5, 0, 1, 0.75]);
   });
 
+  it("reads descending source ranges and leaves the reversed tail silent after EOF", () => {
+    const buckets = level(2, [0, -1, 0.5, -0.25], [0.5, 0, 1, 0.75]);
+    const { min, max } = waveformColumns(buckets, -2, 8, 5, (start, end) => [[8 - 10 * start, 8 - 10 * end]]);
+    expect(Array.from(min)).toEqual([-0.25, 0.5, -1, 0, 0]);
+    expect(Array.from(max)).toEqual([0.75, 1, 0, 0.5, 0]);
+  });
+
   it("combines only the tail and head of the offset loop when a column crosses the seam", () => {
     const buckets = level(1, [0, -0.5, -1, -0.25], [0, 0.5, 1, 0.25]);
     const { min, max } = waveformColumns(buckets, 1, 6, 1, () =>

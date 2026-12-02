@@ -540,6 +540,9 @@ fn hash_audio_clip(hash: &mut u64, clip: &oc_dsl::ast::AudioClip, root: Option<&
         }
     }
     hash_u64(hash, u64::from(clip.invert));
+    if clip.reverse {
+        hash_bytes(hash, b"reverse-clip-playback");
+    }
     if !clip.gain_envelope_interpolation.is_decibels() {
         hash_bytes(hash, b"clip-envelope-linear-amplitude");
     }
@@ -612,6 +615,22 @@ mod tests {
 
     fn fingerprint(project: &Project, root: Option<&std::path::Path>) -> u64 {
         track_clip_fingerprint(project, &project.tracks[0], 48_000, root)
+    }
+
+    #[test]
+    fn a_reversed_clip_is_a_different_render() {
+        let plain = project("");
+        let reversed = project("  reverse: true\n");
+        assert_ne!(
+            fingerprint(&plain, None),
+            fingerprint(&reversed, None),
+            "reversing a clip must not reuse the forward render"
+        );
+        assert_eq!(
+            fingerprint(&reversed, Some(std::path::Path::new(""))),
+            fingerprint(&reversed, None),
+            "the direction is part of the document, not of the media path"
+        );
     }
 
     #[test]

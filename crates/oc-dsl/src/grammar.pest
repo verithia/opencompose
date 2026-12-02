@@ -162,6 +162,7 @@ audio_clip_content = {
     audio_clip_fade_in_curve_prop |
     audio_clip_fade_out_curve_prop |
     audio_clip_invert_prop |
+    audio_clip_reverse_prop |
     audio_clip_crossfade_prop |
     audio_clip_stretch_prop |
     audio_clip_stretch_mode_prop |
@@ -197,6 +198,7 @@ audio_clip_fade_in_curve_prop = { "fade_in_curve:" ~ audio_clip_bezier }
 audio_clip_fade_out_curve_prop = { "fade_out_curve:" ~ audio_clip_bezier }
 audio_clip_bezier = { "bezier" ~ "(" ~ signed_number ~ "," ~ signed_number ~ "," ~ signed_number ~ "," ~ signed_number ~ ")" }
 audio_clip_invert_prop    = { "invert:" ~ boolean }
+audio_clip_reverse_prop   = { "reverse:" ~ boolean }
 audio_clip_crossfade_prop = { "crossfade:" ~ time_value }
 audio_clip_stretch_prop  = { "stretch:" ~ number }
 audio_clip_stretch_mode_prop = { "mode:" ~ audio_clip_stretch_mode }

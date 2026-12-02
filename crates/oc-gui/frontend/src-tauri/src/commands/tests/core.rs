@@ -1148,6 +1148,7 @@ fn audio_clip_project() -> crate::state::AppStateInner {
             fade_out_seconds: 0.2,
             fade_curves: Default::default(),
             invert: false,
+            reverse: false,
             crossfade_seconds: 0.0,
             stretch: 1.0,
             stretch_mode: ast::StretchMode::Musical,
@@ -3043,7 +3044,7 @@ fn decode_state_hex(hex: &str) -> Vec<u8> {
 
 /// Six seconds of a stereo ramp: frame `f` reads `f × 1e-6`, so a rendered
 /// sample names the source frame it came from.
-fn write_slip_media(path: &Path, seconds: f64) {
+pub(super) fn write_slip_media(path: &Path, seconds: f64) {
     const RATE: u32 = 48_000;
     let frames = (f64::from(RATE) * seconds).round() as usize;
     let mut writer = hound::WavWriter::create(
@@ -3065,7 +3066,7 @@ fn write_slip_media(path: &Path, seconds: f64) {
 }
 
 /// Two bars of a six-second file: two seconds of media are hidden at the tail.
-fn audio_clip_slip_project() -> (TempDir, crate::state::AppStateInner) {
+pub(super) fn audio_clip_slip_project() -> (TempDir, crate::state::AppStateInner) {
     let dir = TempDir::new("clip-slip");
     std::fs::create_dir_all(dir.path().join("media")).unwrap();
     write_slip_media(&dir.path().join("media/hit.wav"), 6.0);
@@ -3383,7 +3384,8 @@ fn audio_clip_playback_varispeed_applies_one_resize_and_persists() {
             ..Default::default()
         },
         AudioClipPlayback {
-            pitch: Some(1.0),
+            speed: Some(2.0),
+            stretch_to: Some(end),
             stretch_mode: Some(ast::StretchMode::Varispeed),
             ..Default::default()
         },

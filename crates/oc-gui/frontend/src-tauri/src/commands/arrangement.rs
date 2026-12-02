@@ -1609,6 +1609,7 @@ fn split_audio_clip_at(
             fade_out: clip.fade_curves.fade_out,
         },
         invert: clip.invert,
+        reverse: clip.reverse,
         crossfade_seconds: 0.0,
         stretch: clip.stretch,
         stretch_mode: clip.stretch_mode,
@@ -2042,18 +2043,72 @@ pub const SLIP_NOTHING_TO_SLIP: &str = "Nothing to slip: this clip already shows
 pub const SLIP_NOTHING_TO_SLIP_PATTERN: &str =
     "Nothing to slip: this clip already shows the whole pattern.";
 
+/// One playback edit as the GUI and the agent tool send it. Omitted fields keep
+/// their values; at most one of `stretch`, `speed`, `stretch_to` and
+/// `fit_crop` resizes the clip, which [`ResizeIntent`] enforces.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioClipPlayback {
     pub stretch: Option<f64>,
+    pub speed: Option<f64>,
     pub pitch: Option<f64>,
     pub formant: Option<f64>,
     pub preserve_formants: Option<bool>,
     pub bypass_processing: Option<bool>,
+    pub reverse: Option<bool>,
     pub warp_markers: Option<Vec<ast::AudioWarpMarker>>,
     pub stretch_to: Option<ast::BarBeat>,
+    /// Stretch the region the offset and loop select into the placement, or
+    /// into `stretch_to` when it is given.
+    pub fit_crop: Option<bool>,
     pub stretch_mode: Option<oc_dsl::ast::StretchMode>,
     pub tempo_follow: Option<bool>,
+}
+
+/// The single resize a playback edit asks for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ResizeIntent {
+    Keep,
+    Ratio(f64),
+    Speed(f64),
+    End(ast::BarBeat),
+    Fit(Option<ast::BarBeat>),
+}
+
+impl TryFrom<&AudioClipPlayback> for ResizeIntent {
+    type Error = String;
+
+    fn try_from(playback: &AudioClipPlayback) -> Result<Self, String> {
+        let fit_crop = playback.fit_crop == Some(true);
+        let intent = match (
+            playback.stretch,
+            playback.speed,
+            playback.stretch_to,
+            fit_crop,
+        ) {
+            (None, None, None, false) => Self::Keep,
+            (Some(ratio), None, None, false) => Self::Ratio(ratio),
+            (None, Some(speed), None, false) => Self::Speed(speed),
+            (None, None, Some(end), false) => Self::End(end),
+            (None, None, end, true) => Self::Fit(end),
+            _ => {
+                return Err(
+                    "Choose one of a duration ratio, a speed, a stretch end, or fit cropped audio."
+                        .into(),
+                );
+            }
+        };
+        // Fitting the whole source derives the ratio from the placement, so it
+        // can take a new end but not a ratio of its own.
+        if playback.tempo_follow == Some(true) && !matches!(intent, Self::Keep | Self::End(_)) {
+            return Err(
+                "Choose a duration ratio, a speed or fit cropped audio, or fit the whole source \
+                 to the clip, not both."
+                    .into(),
+            );
+        }
+        Ok(intent)
+    }
 }
 
 #[tauri::command]
@@ -2111,32 +2166,24 @@ impl ClipPlaybackEdit {
         clip_index: usize,
         playback: AudioClipPlayback,
     ) -> Result<Self, String> {
-        if playback.stretch.is_some() && playback.stretch_to.is_some() {
-            return Err("Choose a duration ratio or a stretch end, not both.".into());
-        }
-        let fit_source = playback.tempo_follow == Some(true);
-        if fit_source && playback.stretch.is_some() {
-            return Err(
-                "Choose a duration ratio or fit the whole source to the clip, not both.".into(),
-            );
-        }
+        let intent = ResizeIntent::try_from(&playback)?;
         let original = self
             .project
             .audio_clip(clip_index)
             .ok_or_else(|| format!("Audio clip {clip_index} out of range"))?;
-        let previous_markers = original.warp_markers.clone();
+        let root = self.file_path.as_deref().and_then(std::path::Path::parent);
         let mut clip = original.clone();
-        clip.stretch = playback.stretch.unwrap_or(clip.stretch);
         clip.pitch = playback.pitch.unwrap_or(clip.pitch);
         clip.formant = playback.formant.unwrap_or(clip.formant);
         clip.preserve_formants = playback.preserve_formants.unwrap_or(clip.preserve_formants);
         clip.bypass_processing = playback.bypass_processing.unwrap_or(clip.bypass_processing);
+        clip.reverse = playback.reverse.unwrap_or(clip.reverse);
         clip.stretch_mode = playback.stretch_mode.unwrap_or(clip.stretch_mode);
         clip.tempo_follow = playback.tempo_follow.unwrap_or(clip.tempo_follow);
         if let Some(markers) = playback.warp_markers {
             clip.warp_markers = markers;
         }
-        if fit_source {
+        if playback.tempo_follow == Some(true) {
             if clip.stretch_mode == ast::StretchMode::Off {
                 return Err("Fit source to clip length requires a processing mode.".into());
             }
@@ -2145,52 +2192,24 @@ impl ClipPlaybackEdit {
             clip.offset_seconds = 0.0;
             clip.loop_seconds = 0.0;
         }
-        if let Some(end) = playback.stretch_to {
-            let clock = ProjectClock::new(&self.project.properties)?;
-            let seconds = |at| clock.seconds_at_quarter(clock.quarter_notes_at(&at)?);
-            let (start_seconds, old_end_seconds) = clock.audio_clip_range_seconds(&clip)?;
-            let old_duration = old_end_seconds - start_seconds;
-            let duration = seconds(end)? - start_seconds;
-            if duration <= 0.0 || old_duration <= 0.0 {
-                return Err("Stretch needs an end after the clip start.".into());
-            }
-            let factor = duration / old_duration;
-            if clip.stretch_mode == ast::StretchMode::Off {
-                clip.stretch_mode = ast::StretchMode::Musical;
-                clip.stretch = 1.0;
-                clip.tempo_follow = false;
-            }
-            if !clip.tempo_follow {
-                clip.stretch *= factor;
-            }
-            for marker in &mut clip.warp_markers {
-                marker.target_seconds *= factor;
-            }
-            clip.offset_seconds *= factor;
-            clip.loop_seconds *= factor;
-            clip.fade_in_seconds *= factor;
-            clip.fade_out_seconds *= factor;
-            clip.crossfade_seconds *= factor;
-            clip.time_range.end = end;
-            clip.placement.end_offset_seconds = 0.0;
+        if let ResizeIntent::End(_) = intent
+            && clip.stretch_mode == ast::StretchMode::Off
+        {
+            // Dragging the end of an unprocessed clip asks for it to stretch.
+            clip.stretch_mode = ast::StretchMode::Musical;
+            clip.stretch = 1.0;
+            clip.tempo_follow = false;
         }
+        self.resize(&mut clip, intent, root)?;
         if &clip == original {
             return Ok(self);
         }
-        use oc_engine::stretch::{MAX_RATIO, MIN_RATIO};
-        if (playback.stretch.is_some() || playback.stretch_to.is_some())
-            && !(MIN_RATIO..=MAX_RATIO).contains(&clip.stretch)
-        {
-            return Err(format!(
-                "Clip duration ratio must be between {MIN_RATIO} and {MAX_RATIO}."
-            ));
-        }
+        let label = playback_label(original, &clip, intent);
 
         *self.project.audio_clip_mut(clip_index).unwrap() = clip;
         oc_dsl::validate(&self.project)
             .map_err(|errors| format!("Invalid clip playback: {errors:?}"))?;
         let clip = self.project.audio_clip(clip_index).unwrap();
-        let root = self.file_path.as_deref().and_then(std::path::Path::parent);
         // Validate the retained processing even while the renderer uses raw media.
         let mut configured = clip.clone();
         configured.bypass_processing = false;
@@ -2203,14 +2222,62 @@ impl ClipPlaybackEdit {
                 return Err(LOOP_PAST_MEDIA.into());
             }
         }
-        self.label = Some(if playback.stretch_to.is_some() {
-            "stretch audio clip"
-        } else if clip.warp_markers != previous_markers {
-            "edit audio warp markers"
-        } else {
-            "clip speed and pitch"
-        });
+        self.label = Some(label);
         Ok(self)
+    }
+
+    /// Apply a resize to the edited clip, moving its end when the length changes.
+    fn resize(
+        &self,
+        clip: &mut ast::AudioClip,
+        intent: ResizeIntent,
+        root: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        use oc_engine::audio_clip::resize::{self, Geometry, Resize};
+        let clock = ProjectClock::new(&self.project.properties)?;
+        let seconds_at = |at: &ast::BarBeat| clock.seconds_at_quarter(clock.quarter_notes_at(at)?);
+        match intent {
+            ResizeIntent::Keep => return Ok(()),
+            // Restating the ratio a clip already has is not a resize, so it
+            // stays possible while processing is bypassed.
+            ResizeIntent::Ratio(ratio) if ratio == clip.stretch && !clip.tempo_follow => {
+                return Ok(());
+            }
+            _ => {}
+        }
+        let (start, _) = clock.audio_clip_range_seconds(clip)?;
+        let now = Geometry::of(&self.project, clip, root)?;
+        let resize = match intent {
+            ResizeIntent::Keep => return Ok(()),
+            ResizeIntent::Ratio(ratio) => Resize::Ratio(ratio),
+            ResizeIntent::Speed(speed) => Resize::Speed(speed),
+            ResizeIntent::End(end) => Resize::Length(seconds_at(&end)? - start),
+            ResizeIntent::Fit(end) => Resize::Fit(match end {
+                Some(end) => seconds_at(&end)? - start,
+                None => now.length,
+            }),
+        };
+        let resized = resize::plan(clip, now, resize)?;
+        *clip = resized.clip;
+        if resized.length == now.length {
+            return Ok(());
+        }
+        match intent {
+            // A written end lands exactly on its position.
+            ResizeIntent::End(end) | ResizeIntent::Fit(Some(end)) => {
+                clip.time_range.end = end;
+                clip.placement.end_offset_seconds = 0.0;
+            }
+            // A derived end rests on the next position the document can write,
+            // with the remainder in the placement's fine offset.
+            _ => {
+                let end = start + resized.length;
+                clip.time_range.end =
+                    super::bounce::covering_position(&clock, clock.quarter_at_seconds(end)?)?;
+                clip.placement.end_offset_seconds = end - seconds_at(&clip.time_range.end)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn commit(self, inner: &mut crate::state::AppStateInner) -> Result<(), String> {
@@ -2227,6 +2294,27 @@ impl ClipPlaybackEdit {
             resync_with_undo(inner, old, UndoEdit::new(label, UndoScope::Project))?;
         }
         Ok(())
+    }
+}
+
+/// The undo label for one playback edit, named after what it changed most.
+fn playback_label(
+    original: &ast::AudioClip,
+    clip: &ast::AudioClip,
+    intent: ResizeIntent,
+) -> &'static str {
+    match intent {
+        ResizeIntent::Fit(_) => "fit cropped audio",
+        ResizeIntent::End(_) | ResizeIntent::Speed(_) => "stretch audio clip",
+        ResizeIntent::Ratio(_) | ResizeIntent::Keep => {
+            if clip.warp_markers != original.warp_markers {
+                "edit audio warp markers"
+            } else if clip.reverse != original.reverse && clip.stretch == original.stretch {
+                "reverse audio clip"
+            } else {
+                "clip speed and pitch"
+            }
+        }
     }
 }
 

@@ -273,7 +273,10 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
   };
   const markerPositions = () => displayedWarpMarkers().flatMap((marker, index) => {
     const range = preview();
-    const elapsed = (marker.target_seconds - range.offsetSeconds) * stretchPreview();
+    // An anchor is a position in the processed media, so a reversed clip shows
+    // it as far from the end as it plays from the start.
+    const target = props.clip.reverse ? contentSeconds() - marker.target_seconds : marker.target_seconds;
+    const elapsed = (target - range.offsetSeconds) * stretchPreview();
     if (elapsed <= 0 || elapsed >= durationSeconds()) return [];
     const absolute = clock().secondsAt(range.startQuarter) + elapsed;
     return [{ index, x: (clock().quarterAtSeconds(absolute) - range.startQuarter) * props.pxPerBeat }];
@@ -490,17 +493,27 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
     event.preventDefault();
     event.stopPropagation();
     props.onSelect(props.index);
+    const original = warpMarkers();
+    const reverse = props.clip.reverse;
+    // A reversed clip's last anchor sits where the fixed tail after it ends, so
+    // dragging it would move the tail instead. Playback edits its target.
+    if (reverse && index === original.length - 1) return;
     const clipIndex = props.index;
     const revision = store.projectRevision;
-    const original = warpMarkers();
     const marker = original[index];
     const offset = props.clip.offset_seconds;
+    // Positions on screen run the other way in reverse, so a pointer position
+    // maps to the anchor the media really stores.
+    const length = reverse ? contentSeconds() : 0;
+    const mapTime = (seconds: number) => reverse ? length - seconds : seconds;
     const startSeconds = clock().secondsAt(startQuarter());
-    const markerQuarter = clock().quarterAtSeconds(startSeconds + marker.target_seconds - offset);
+    const markerQuarter = clock().quarterAtSeconds(startSeconds + mapTime(marker.target_seconds) - offset);
     const startClientX = event.clientX;
     const grabOffset = props.beatFromClientX(startClientX) - markerQuarter;
-    const low = Math.max(offset + 0.001, (original[index - 1]?.target_seconds ?? 0) + 0.001);
-    const high = Math.min(offset + clipDurationSeconds() - 0.001, (original[index + 1]?.target_seconds ?? Infinity) - 0.001);
+    const first = mapTime(offset);
+    const last = mapTime(offset + clipDurationSeconds());
+    const low = Math.max(Math.min(first, last) + 0.001, (original[index - 1]?.target_seconds ?? 0) + 0.001);
+    const high = Math.min(Math.max(first, last) - 0.001, (original[index + 1]?.target_seconds ?? Infinity) - 0.001);
     if (high <= low) return;
     stopDrag = beginPointerDrag({
       element: event.currentTarget as HTMLElement,
@@ -512,7 +525,7 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
           return;
         }
         const quarter = snapBlockQuarter(Math.max(0, props.beatFromClientX(x) - grabOffset), gridDivision());
-        setWarpPreview({ index, target: clamp(offset + clock().secondsAt(quarter) - startSeconds, low, high) });
+        setWarpPreview({ index, target: clamp(mapTime(offset + clock().secondsAt(quarter) - startSeconds), low, high) });
       },
       onEnd: (committed) => {
         const current = warpPreview();
@@ -800,6 +813,9 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
       <div class="clip-label-chip">
         <span class="phrase-block-name">{props.clip.name || basename(props.clip.file)}</span>
         <span class="clip-meta">
+          <Show when={props.clip.reverse}>
+            <span aria-label={i18n.t("clipPlayback.reverse")}>↶ </span>
+          </Show>
           {preview().offsetSeconds > 0
             ? i18n.t("clip.slipChip", { value: formatClipSeconds(preview().offsetSeconds) }) + " "
             : ""}
@@ -838,7 +854,10 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
       />
       <Index each={markerPositions()}>
         {(marker) => (
-          <span class="audio-clip-warp-marker" style={{ left: `${marker().x}px` }}
+          <span class="audio-clip-warp-marker" style={{
+            left: `${marker().x}px`,
+            cursor: props.clip.reverse && marker().index === warpMarkers().length - 1 ? "default" : undefined,
+          }}
             title={i18n.t("clipPlayback.warp")}
             onPointerDown={(event) => beginWarpDrag(event, marker().index)} />
         )}

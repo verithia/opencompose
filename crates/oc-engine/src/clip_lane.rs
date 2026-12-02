@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use oc_dsl::ast::{AudioClip, Project};
 
-use crate::clip_pcm::{ClipCancellation, ClipPcm, ClipPreparationError, PlaybackPin};
+use crate::clip_pcm::{ClipCancellation, ClipPcm, ClipPreparationError, PcmPlacement, PlaybackPin};
 use crate::derived_cache::{DerivedCache, StretchKey};
 use crate::media_cache::{MediaCache, MediaKey};
 use crate::stretch;
@@ -24,10 +24,8 @@ pub struct ClipLane {
     /// Absolute start frame and playable length at the project rate.
     start: u64,
     frames: usize,
-    /// Source frame skipped from the project-rate media.
-    offset: usize,
-    /// Frames repeated by the loop region; zero plays the media once.
-    loop_frames: usize,
+    /// Trim, loop and direction of the read over the project-rate media.
+    placement: PcmPlacement,
     stereo_offset: [usize; 2],
     gain: f32,
     fades: crate::audio_clip::ClipFades,
@@ -81,8 +79,12 @@ impl ClipLane {
             track,
             start,
             frames: playable as usize,
-            offset,
-            loop_frames,
+            placement: PcmPlacement {
+                offset,
+                loop_frames,
+                frames: playable as usize,
+                reverse: clip.reverse,
+            },
             stereo_offset: crate::audio_clip::stereo_offset_frames(clip, sample_rate)?,
             gain: 10.0_f32.powf(clip.gain_db as f32 / 20.0) * if clip.invert { -1.0 } else { 1.0 },
             fades: crate::audio_clip::ClipFades::new(clip, sample_rate),
@@ -101,8 +103,7 @@ impl ClipLane {
             track,
             start: 0,
             frames: 0,
-            offset: 0,
-            loop_frames: 0,
+            placement: PcmPlacement::default(),
             stereo_offset: [0; 2],
             gain: 1.0,
             fades: Default::default(),
@@ -152,8 +153,8 @@ impl ClipLane {
         if self.stereo_offset == [0; 2] {
             return self
                 .samples
-                .visit_placement(self.offset, self.loop_frames, range, 0, |start, samples| {
-                    for (index, sample) in samples.chunks_exact(2).enumerate() {
+                .visit_placement(self.placement, range, 0, |start, block| {
+                    for (index, sample) in block.frames().enumerate() {
                         let frame = start + index;
                         let gain = envelope(frame);
                         let target = destination(frame);
@@ -165,19 +166,12 @@ impl ClipLane {
         }
         for (channel, delay) in self.stereo_offset.into_iter().enumerate() {
             self.samples
-                .visit_placement(
-                    self.offset,
-                    self.loop_frames,
-                    range.clone(),
-                    delay,
-                    |start, samples| {
-                        for (index, sample) in samples.chunks_exact(2).enumerate() {
-                            let frame = start + index;
-                            output[destination(frame) + channel] +=
-                                sample[channel] * envelope(frame);
-                        }
-                    },
-                )
+                .visit_placement(self.placement, range.clone(), delay, |start, block| {
+                    for (index, sample) in block.frames().enumerate() {
+                        let frame = start + index;
+                        output[destination(frame) + channel] += sample[channel] * envelope(frame);
+                    }
+                })
                 .map_err(error)?;
         }
         Ok(())

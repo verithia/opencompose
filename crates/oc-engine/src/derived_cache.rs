@@ -49,6 +49,9 @@ pub struct StretchKey {
     pub pitch_rate: u32,
     pub resample_step: u8,
     pub formant_bits: u32,
+    /// A linked plan that cancels the tape shift of each section bakes other
+    /// samples than one that leaves the formants where the speed puts them.
+    pub preserve_formants: bool,
     pub warp: Vec<(usize, usize)>,
     pub algo_version: u32,
 }
@@ -70,6 +73,7 @@ impl StretchKey {
             pitch_rate: 0,
             resample_step: ResampleQuality::PRESERVED.step(),
             formant_bits: 0,
+            preserve_formants: false,
             warp: Vec::new(),
             algo_version,
         }
@@ -90,6 +94,7 @@ impl StretchKey {
         )
         .with_pitch_rate(plan.pitch_rate)
         .with_formants(plan.formant_cents)
+        .with_preserve_formants(plan.preserve_formants)
         .with_warp(&plan.warp);
         key.resample_step = quality.step();
         key
@@ -104,6 +109,12 @@ impl StretchKey {
     /// Add a formant shift to the key.
     pub fn with_formants(mut self, cents: f32) -> Self {
         self.formant_bits = cents.to_bits();
+        self
+    }
+
+    /// Record that the plan cancels its sections' tape shift.
+    pub fn with_preserve_formants(mut self, preserve: bool) -> Self {
+        self.preserve_formants = preserve;
         self
     }
 
@@ -132,6 +143,9 @@ impl StretchKey {
         }
         if self.formant_bits != 0 {
             stamp.push_str(&format!("|f{:08x}", self.formant_bits));
+        }
+        if self.preserve_formants {
+            stamp.push_str("|lf");
         }
         for (source, target) in &self.warp {
             stamp.push_str(&format!("|w{source}:{target}"));
@@ -868,6 +882,37 @@ mod tests {
 
     fn bake(frames: usize) -> Vec<f32> {
         vec![0.25; frames * 2]
+    }
+
+    #[test]
+    fn a_linked_plan_that_preserves_formants_bakes_under_its_own_key() {
+        use crate::stretch::StretchPlan;
+
+        let media = MediaKey {
+            path: PathBuf::from("/tmp/take.wav"),
+            mtime: (1_700_000_000, 7),
+            size: 4096,
+        };
+        let mut moved = StretchPlan::stretched(0.7, StretchMode::Varispeed);
+        moved.pitch_rate = 44_100;
+        let mut kept = moved.clone();
+        kept.preserve_formants = true;
+
+        let moved_key = StretchKey::for_plan(&media, 48_000, &moved, ResampleQuality::PRESERVED);
+        let kept_key = StretchKey::for_plan(&media, 48_000, &kept, ResampleQuality::PRESERVED);
+        assert_ne!(
+            moved_key.stamp(),
+            kept_key.stamp(),
+            "the two bakes differ, so one entry cannot serve both"
+        );
+        assert_ne!(moved_key.file_name(), kept_key.file_name());
+        // Everything else about the request is the same entry.
+        let mut same = kept.clone();
+        same.preserve_formants = true;
+        assert_eq!(
+            kept_key.stamp(),
+            StretchKey::for_plan(&media, 48_000, &same, ResampleQuality::PRESERVED).stamp()
+        );
     }
 
     #[test]

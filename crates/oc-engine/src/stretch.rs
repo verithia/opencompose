@@ -6,12 +6,21 @@ use oc_dsl::ast::{AudioClip, MAX_PITCH_SEMITONES, Project, StretchMode};
 use crate::clip_pcm::ClipCancellation;
 use crate::resample::ResampleQuality;
 
+mod linked;
+
 /// Bumped whenever the stretch DSP changes, so old derived entries are ignored.
-pub const ALGO_VERSION: u32 = 8;
+pub const ALGO_VERSION: u32 = 9;
 /// Accepted ratios. Outside this range the render refuses instead of allocating.
 pub const MIN_RATIO: f64 = 0.25;
 /// Largest accepted stretch ratio.
 pub const MAX_RATIO: f64 = 4.0;
+/// Slowest accepted playback speed: the reciprocal of [`MAX_RATIO`].
+///
+/// Speed is how fast the media plays and the ratio is how long the output lasts,
+/// so one is the other's reciprocal and the bounds mirror each other.
+pub const MIN_SPEED: f64 = 1.0 / MAX_RATIO;
+/// Fastest accepted playback speed: the reciprocal of [`MIN_RATIO`].
+pub const MAX_SPEED: f64 = 1.0 / MIN_RATIO;
 
 /// Effective processing for one clip: the ratio, the algorithm and the pitch step.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +36,9 @@ pub struct StretchPlan {
     /// Actual pitch multiplier of the resample step; 1.0 without a transposition.
     pub pitch_ratio: f64,
     pub formant_cents: f32,
+    /// Whether each varispeed section cancels the formant movement of its own
+    /// tape speed, so the voice keeps its size while the pitch follows.
+    pub preserve_formants: bool,
     /// Cumulative boundaries after pitch resampling, paired with output frames.
     pub warp: Vec<(usize, usize)>,
 }
@@ -40,6 +52,7 @@ impl StretchPlan {
             pitch_rate: 0,
             pitch_ratio: 1.0,
             formant_cents: 0.0,
+            preserve_formants: false,
             warp: Vec::new(),
         }
     }
@@ -53,13 +66,22 @@ impl StretchPlan {
     pub fn is_bypass(&self) -> bool {
         self.warp.is_empty()
             && self.formant_cents == 0.0
+            && !self.preserve_formants
             && self.pitch_rate == 0
             && (self.ratio == 1.0 || self.mode == StretchMode::Off)
     }
 
+    /// Whether the plan plays like tape, so its sections are resampled.
+    pub fn is_linked(&self) -> bool {
+        self.mode == StretchMode::Varispeed
+    }
+
     /// Frames the stretcher sees: the media after the playback-speed resample.
+    ///
+    /// A varispeed plan reads the media itself in every section, so neither the
+    /// pitch step nor the warp boundaries convert its frames.
     pub fn pitched_frames(&self, media_frames: usize, target_rate: u32) -> usize {
-        if self.pitch_rate == 0 {
+        if self.pitch_rate == 0 || self.is_linked() {
             return media_frames;
         }
         crate::resample::converted_frames(media_frames, target_rate, self.pitch_rate)
@@ -121,20 +143,15 @@ impl StretchPlan {
         const BLOCK_FRAMES: usize = 48_000 * 4;
         const OVERLAP_FRAMES: usize = 1024;
 
-        if self.mode == StretchMode::Varispeed && samples.frames() > 0 {
-            let (input, output) = varispeed_rates(samples.frames(), self.ratio)?;
-            for start in (0..output as usize).step_by(BLOCK_FRAMES) {
-                let end = (start + BLOCK_FRAMES).min(output as usize);
-                emit(&crate::resample::resample_pcm_window(
-                    samples,
-                    input,
-                    output,
-                    quality,
-                    start..end,
-                    cancellation,
-                )?)?;
-            }
-            return Ok(());
+        if self.is_linked() {
+            return self.bake_varispeed(
+                samples.frames(),
+                target_rate,
+                quality,
+                cancellation,
+                |range| samples.window(range),
+                emit,
+            );
         }
 
         let pitch_rate = if self.pitch_rate == 0 {
@@ -245,8 +262,28 @@ impl StretchPlan {
         cancellation: ClipCancellation<'_>,
     ) -> Result<Vec<f32>, String> {
         cancellation.check()?;
-        if self.mode == StretchMode::Varispeed {
-            return resample_varispeed(samples, self.ratio, quality, cancellation);
+        if self.is_linked() {
+            if self.pitch_rate == 0
+                && self.formant_cents == 0.0
+                && !self.preserve_formants
+                && self.warp.is_empty()
+            {
+                return resample_varispeed(samples, self.ratio, quality, cancellation);
+            }
+            let frames = samples.len() / 2;
+            let mut output = Vec::with_capacity(self.output_frames(frames, target_rate) * 2);
+            self.bake_varispeed(
+                frames,
+                target_rate,
+                quality,
+                cancellation,
+                |range| Ok(samples[range.start * 2..range.end * 2].to_vec()),
+                |block| {
+                    output.extend_from_slice(block);
+                    Ok(())
+                },
+            )?;
+            return Ok(output);
         }
         let mut output = if self.pitch_rate == 0 {
             self.stretch_samples(samples, cancellation)?
@@ -285,12 +322,6 @@ pub fn resolve(
     sample_rate: u32,
     media_frames: usize,
 ) -> Result<StretchPlan, String> {
-    if clip.stretch_mode == StretchMode::Varispeed && !clip.varispeed_controls_compatible() {
-        return Err(format!(
-            "audio clip '{}': varispeed links pitch to speed and requires independent pitch, formant processing and warp markers to be cleared",
-            clip.name
-        ));
-    }
     if !clip.pitch.is_finite() || clip.pitch.abs() > MAX_PITCH_SEMITONES {
         return Err(format!(
             "audio clip '{}': pitch {} is outside -{MAX_PITCH_SEMITONES}..={MAX_PITCH_SEMITONES} \
@@ -329,26 +360,37 @@ pub fn resolve(
         clip.stretch
     };
     let (pitch_rate, pitch_ratio) = pitch_step(sample_rate, clip.pitch);
-    let ratio = stretch * pitch_ratio;
+    // A varispeed plan's pitch step is not part of its ratio: the ratio is the
+    // tape speed, and the pitch step is applied section by section afterwards.
+    let linked = clip.stretch_mode == StretchMode::Varispeed;
+    let ratio = if linked {
+        stretch
+    } else {
+        stretch * pitch_ratio
+    };
     if !ratio.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&ratio) {
         return Err(format!(
             "audio clip '{}': stretch ratio {ratio:.4} is outside {MIN_RATIO}..={MAX_RATIO}",
             clip.name
         ));
     }
+    // A linked plan compensates each section's own tape shift, so only the
+    // clip's stated displacement is bounded here; the sections are checked once
+    // the plan knows its lengths. Any other plan corrects for its pitch step,
+    // which is the same for every frame.
     let correction = clip.formant
-        - if clip.preserve_formants {
+        - if clip.preserve_formants && !linked {
             12.0 * pitch_ratio.log2()
         } else {
             0.0
         };
     let formant_cents = (correction * 100.0) as f32;
-    if !formant_cents.is_finite()
-        || formant_cents.abs() > oc_dsp::vocal_shift::MAX_FORMANT_CENTS + 0.1
-    {
+    let formant_limit = oc_dsp::vocal_shift::MAX_FORMANT_CENTS + 0.1;
+    if !formant_cents.is_finite() || formant_cents.abs() > formant_limit {
         return Err(format!(
-            "audio clip '{}': formant correction must be within ±12 semitones",
-            clip.name
+            "audio clip '{}': formant correction must be within ±{} semitones",
+            clip.name,
+            oc_dsl::ast::MAX_FORMANT_SEMITONES
         ));
     }
     let mut plan = StretchPlan {
@@ -357,12 +399,17 @@ pub fn resolve(
         pitch_rate,
         pitch_ratio,
         formant_cents,
+        preserve_formants: linked && clip.preserve_formants,
         warp: Vec::new(),
     };
     if !clip.warp_markers.is_empty() {
         plan.warp = warp_boundaries(clip, &plan, sample_rate, media_frames)?;
     }
-    if pitch_rate == 0 && ratio == 1.0 && formant_cents == 0.0 && plan.warp.is_empty() {
+    if linked {
+        plan.validate_formants(media_frames)
+            .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
+    }
+    if plan.is_bypass() {
         return Ok(StretchPlan::bypass());
     }
     Ok(plan)
@@ -390,14 +437,23 @@ fn warp_boundaries(
     let error = |detail: &str| format!("audio clip '{}': {detail}", clip.name);
     let rate = f64::from(sample_rate);
     let input_end = plan.pitched_frames(media_frames, sample_rate);
+    // A linked plan's boundaries are in media frames, so its pitch step must not
+    // divide them: the step happens inside each section, after this split.
+    let boundary_pitch_ratio = if plan.is_linked() {
+        1.0
+    } else {
+        plan.pitch_ratio
+    };
     let mut boundaries = Vec::with_capacity(clip.warp_markers.len() + 1);
     let (mut from, mut out_from) = (0, 0);
     for marker in &clip.warp_markers {
         if marker.source_seconds > media_frames as f64 / rate + 0.5 / rate {
             return Err(error("warp marker exceeds the source length"));
         }
+        // A linked plan's boundaries are in media frames, so its pitch step must not
+        // divide them: the step happens inside each section, after this split.
         let to =
-            ((marker.source_seconds * rate / plan.pitch_ratio).round() as usize).min(input_end);
+            ((marker.source_seconds * rate / boundary_pitch_ratio).round() as usize).min(input_end);
         let out_to = (marker.target_seconds * rate).round() as usize;
         if to <= from || out_to <= out_from {
             return Err(error("warp anchors must be at least one frame apart"));
@@ -830,6 +886,169 @@ mod tests {
             mode.as_str()
         );
         oc_dsl::parse(&text).unwrap()
+    }
+
+    /// Magnitude of the component at `hz`, windowed so a neighbouring tone
+    /// does not leak into the answer.
+    fn level(samples: &[f32], rate: u32, hz: f64) -> f64 {
+        let frames = samples.len() / 2;
+        let (mut re, mut im) = (0.0, 0.0);
+        for frame in 0..frames {
+            let phase = std::f64::consts::TAU * hz * frame as f64 / f64::from(rate);
+            let window = 0.5 - 0.5 * (std::f64::consts::TAU * frame as f64 / frames as f64).cos();
+            let sample = f64::from(samples[frame * 2]) * window;
+            re += sample * phase.cos();
+            im += sample * phase.sin();
+        }
+        (re * re + im * im).sqrt()
+    }
+
+    /// A harmonic series shaped by one band, the way a voice has a formant.
+    /// Two sine tones cannot show a formant shift: an envelope moves the level
+    /// of the harmonics under it, it does not move a tone on its own.
+    fn voiced_source(rate: u32, frames: usize, formant_hz: f64) -> Vec<f32> {
+        let mut source = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let time = frame as f64 / f64::from(rate);
+            let mut sample = 0.0;
+            for harmonic in 1..=60 {
+                let hz = 100.0 * f64::from(harmonic);
+                let envelope = (-((hz - formant_hz) / 500.0).powi(2)).exp();
+                sample += envelope * (std::f64::consts::TAU * hz * time).sin();
+            }
+            let sample = (sample * 0.1) as f32;
+            source.extend_from_slice(&[sample, sample]);
+        }
+        source
+    }
+
+    /// Energy-weighted mean frequency: where the loudest bands sit.
+    fn centroid(samples: &[f32], rate: u32) -> f64 {
+        let (mut weighted, mut total) = (0.0, 0.0);
+        let mut hz = 100.0;
+        while hz <= 12_000.0 {
+            let energy = level(samples, rate, hz);
+            weighted += hz * energy;
+            total += energy;
+            hz += 100.0;
+        }
+        weighted / total
+    }
+
+    #[test]
+    fn varispeed_formants_hold_while_the_pitch_follows_the_speed() {
+        let rate = 48_000;
+        let frames = 48_000;
+        let source = voiced_source(rate, frames, 3_000.0);
+        let render = |preserve: bool| {
+            let mut project = make_project(120.0, 0.7, StretchMode::Varispeed, false);
+            project.audio_clip_mut(0).unwrap().preserve_formants = preserve;
+            let plan = resolve(&project, project.audio_clip(0).unwrap(), rate, frames).unwrap();
+            let baked = plan
+                .bake(&source, rate, ResampleQuality::DEFAULT_RENDER)
+                .unwrap();
+            (plan, baked)
+        };
+
+        let (kept_plan, kept) = render(true);
+        let (moved_plan, moved) = render(false);
+        assert!(kept_plan.preserve_formants);
+        assert!(!moved_plan.preserve_formants);
+        // Tape speed is length: seven tenths of the media, whichever formant
+        // setting applies.
+        assert_eq!(kept.len(), 33_600 * 2);
+        assert_eq!(moved.len(), 33_600 * 2);
+
+        let (kept_band, moved_band) = (centroid(&kept, rate), centroid(&moved, rate));
+        eprintln!("DEBUG kept {kept_band:.0} moved {moved_band:.0}");
+        // The speed alone takes the 3 kHz band to 3 / 0.7 = 4.3 kHz.
+        assert!(
+            (4_000.0..4_600.0).contains(&moved_band),
+            "the tape shift moves the band up: {moved_band:.0} Hz"
+        );
+        // Preserving formants cancels that movement and leaves the band near
+        // where the voice put it.
+        assert!(
+            (2_700.0..3_600.0).contains(&kept_band),
+            "the band stays where the voice left it: {kept_band:.0} Hz"
+        );
+    }
+
+    #[test]
+    fn a_speed_past_the_formant_limit_is_refused_before_it_allocates() {
+        let rate = 48_000;
+        let frames = 48_000;
+        let mut project = make_project(120.0, 4.0, StretchMode::Varispeed, false);
+        project.audio_clip_mut(0).unwrap().preserve_formants = true;
+        let error = resolve(&project, project.audio_clip(0).unwrap(), rate, frames).unwrap_err();
+        assert!(
+            error.contains("±12 semitones"),
+            "the refusal names the limit: {error}"
+        );
+
+        // The same speed keeps the formants where the tape puts them when the
+        // clip does not ask for compensation.
+        project.audio_clip_mut(0).unwrap().preserve_formants = false;
+        resolve(&project, project.audio_clip(0).unwrap(), rate, frames).unwrap();
+    }
+
+    #[test]
+    fn the_formant_limit_is_the_shift_the_effect_can_reach() {
+        assert_eq!(
+            oc_dsl::ast::MAX_FORMANT_SEMITONES as f32 * 100.0,
+            oc_dsp::vocal_shift::MAX_FORMANT_CENTS
+        );
+    }
+
+    #[test]
+    fn varispeed_keeps_warp_timing_and_adds_manual_pitch() {
+        let rate = 48_000;
+        let frames = 48_000;
+        let source: Vec<_> = (0..frames)
+            .flat_map(|frame| {
+                let signal =
+                    (std::f64::consts::TAU * 440.0 * frame as f64 / f64::from(rate)).sin() as f32;
+                [signal, signal]
+            })
+            .collect();
+        let mut project = make_project(120.0, 1.0, StretchMode::Varispeed, false);
+        let clip = project.audio_clip_mut(0).unwrap();
+        clip.pitch = 12.0;
+        clip.warp_markers.push(oc_dsl::ast::AudioWarpMarker {
+            source_seconds: 0.5,
+            target_seconds: 1.0,
+        });
+        oc_dsl::validate(&project).unwrap();
+        let plan = resolve(&project, project.audio_clip(0).unwrap(), rate, frames).unwrap();
+        assert_eq!(plan.warp[0], (24_000, 48_000));
+        let rendered = plan
+            .bake(&source, rate, ResampleQuality::DEFAULT_RENDER)
+            .unwrap();
+        assert_eq!(rendered.len(), 72_000 * 2);
+        let measure = |start: usize| {
+            (start..start + 12_000)
+                .filter(|&frame| rendered[2 * frame] <= 0.0 && rendered[2 * frame + 2] > 0.0)
+                .count()
+        };
+        assert!(measure(12_000).abs_diff(110) <= 2);
+        assert!(measure(54_000).abs_diff(220) <= 2);
+
+        // Streaming and one-shot baking are the same audio, so a cached bake can
+        // stand in for a playback one.
+        let pcm = crate::clip_pcm::ClipPcm::Resident(std::sync::Arc::new(source));
+        let mut streamed = Vec::new();
+        plan.bake_blocks(
+            &pcm,
+            rate,
+            ResampleQuality::DEFAULT_RENDER,
+            Default::default(),
+            |block| {
+                streamed.extend_from_slice(block);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(rendered, streamed);
     }
 
     #[test]

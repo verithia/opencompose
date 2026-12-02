@@ -227,10 +227,10 @@
     "name": "audio_clip_set_placement"
   },
   {
-    "description": "Change an audio clip's speed, pitch, formants, or warp anchors in one undoable edit. Get clip_index and expected_revision from audio_clips_list. Omitted fields keep their current values. Set stretch_to to resize and scale the clip together, like Alt-dragging its right edge. Supply stretch or stretch_to, never both. Varispeed links pitch to speed like tape. Clear pitch, formant, preserve_formants and warp_markers when switching to varispeed. Other edits keep the timeline range fixed. Stretch is output duration divided by source duration; explicit tempo_follow=true instead fits the whole source to the clip range and clears its source offset and loop. Do not supply stretch together with tempo_follow=true; a processing mode is required. Unrelated edits that omit tempo_follow preserve existing trim/loop settings. Pitch and formant are in semitones. Set preserve_formants to compensate for pitch-induced formant movement. Compare the same window with audition_range.",
+    "description": "Change an audio clip's speed, direction, pitch, formants, or warp anchors in one undoable edit. Get clip_index and expected_revision from audio_clips_list. Omitted fields keep their current values. Resize with at most one of stretch, speed, stretch_to and fit_crop (fit_crop may name its end with stretch_to). Set stretch_to to resize and scale the clip together, like Alt-dragging its right edge. Varispeed links pitch to speed like tape; pitch then transposes on top, and preserve_formants keeps the voice's size at any speed. Other edits keep the timeline range fixed. Stretch is output duration divided by source duration; explicit tempo_follow=true instead fits the whole source to the clip range and clears its source offset and loop. Do not supply stretch, speed or fit_crop together with tempo_follow=true; a processing mode is required. Unrelated edits that omit tempo_follow preserve existing trim/loop settings. Pitch and formant are in semitones. Set preserve_formants to compensate for pitch-induced formant movement. Compare the same window with audition_range.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Change an audio clip's speed, pitch, formants, or warp anchors in one undoable edit. Get clip_index and expected_revision from audio_clips_list. Omitted fields keep their current values. Set stretch_to to resize and scale the clip together, like Alt-dragging its right edge. Supply stretch or stretch_to, never both. Varispeed links pitch to speed like tape. Clear pitch, formant, preserve_formants and warp_markers when switching to varispeed. Other edits keep the timeline range fixed. Stretch is output duration divided by source duration; explicit tempo_follow=true instead fits the whole source to the clip range and clears its source offset and loop. Do not supply stretch together with tempo_follow=true; a processing mode is required. Unrelated edits that omit tempo_follow preserve existing trim/loop settings. Pitch and formant are in semitones. Set preserve_formants to compensate for pitch-induced formant movement. Compare the same window with audition_range.",
+      "description": "Change an audio clip's speed, direction, pitch, formants, or warp anchors in one undoable edit. Get clip_index and expected_revision from audio_clips_list. Omitted fields keep their current values. Resize with at most one of stretch, speed, stretch_to and fit_crop (fit_crop may name its end with stretch_to). Set stretch_to to resize and scale the clip together, like Alt-dragging its right edge. Varispeed links pitch to speed like tape; pitch then transposes on top, and preserve_formants keeps the voice's size at any speed. Other edits keep the timeline range fixed. Stretch is output duration divided by source duration; explicit tempo_follow=true instead fits the whole source to the clip range and clears its source offset and loop. Do not supply stretch, speed or fit_crop together with tempo_follow=true; a processing mode is required. Unrelated edits that omit tempo_follow preserve existing trim/loop settings. Pitch and formant are in semitones. Set preserve_formants to compensate for pitch-induced formant movement. Compare the same window with audition_range.",
       "properties": {
         "clip_index": {
           "description": "Zero-based clip index from audio_clips_list",
@@ -248,6 +248,10 @@
               "description": "Play the original media while retaining stretch, pitch, formants, and warp settings",
               "type": "boolean"
             },
+            "fit_crop": {
+              "description": "Stretch the region the source offset and loop select so it fills the clip range, or ends at stretch_to when given",
+              "type": "boolean"
+            },
             "formant": {
               "description": "Independent formant shift in semitones, from -12 to 12",
               "type": "number"
@@ -260,8 +264,16 @@
               "description": "Compensate for the formant movement caused by pitch",
               "type": "boolean"
             },
+            "reverse": {
+              "description": "Play the source slice that offset and loop select backwards; the slice itself does not move",
+              "type": "boolean"
+            },
+            "speed": {
+              "description": "Playback speed from 0.25 to 4; 2 plays twice as fast. The clip range follows the media it shows",
+              "type": "number"
+            },
             "stretch": {
-              "description": "Duration multiplier from 0.25 to 4; 0.5 is twice as fast",
+              "description": "Duration multiplier from 0.25 to 4; 0.5 is twice as fast. Keeps the clip range and the media it starts on",
               "type": "number"
             },
             "stretch_mode": {

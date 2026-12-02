@@ -29,9 +29,11 @@ export function AudioClipPlaybackTab(props: { clip: AudioClip; index: number }) 
   };
   const [mode, setMode] = createSignal<StretchMode>("musical");
   const varispeed = () => mode() === "varispeed";
-  const independentControls = () => mode() !== "off" && !varispeed();
+  /// A processing mode is what makes speed, pitch and anchors mean anything.
+  const processing = () => mode() !== "off";
   const [follow, setFollow] = createSignal(false);
   const [bypassed, setBypassed] = createSignal(false);
+  const [reverse, setReverse] = createSignal(false);
   const [snapping, setSnapping] = createSignal(false);
   const [snapMessage, setSnapMessage] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal(false);
@@ -47,6 +49,7 @@ export function AudioClipPlaybackTab(props: { clip: AudioClip; index: number }) 
     setMode(clip.stretch_mode ?? "musical");
     setFollow(clip.tempo_follow ?? false);
     setBypassed(clip.bypass_processing ?? false);
+    setReverse(clip.reverse ?? false);
     setError(null);
     setSnapMessage(null);
   });
@@ -85,17 +88,26 @@ export function AudioClipPlaybackTab(props: { clip: AudioClip; index: number }) 
   const apply = async (event: SubmitEvent) => {
     event.preventDefault();
     if (busy() || snapping()) return;
+    // One edit resizes the clip one way: the button that submitted decides
+    // between fitting the crop and setting the speed the field shows.
+    const fitCrop = (event.submitter as HTMLButtonElement | null)?.value === "fit-crop";
+    const editable = processing() && !follow() && !bypassed();
+    const followChanged = processing() && follow() !== Boolean(props.clip.tempo_follow);
     setBusy(true);
     setError(null);
     const result = await store.setAudioClipPlayback(props.index, {
-      stretch: mode() !== "off" && !follow() ? 1 / Number(speed()) : undefined,
-      pitch: independentControls() ? Number(pitch()) : 0,
-      formant: independentControls() ? Number(formant()) : 0,
-      preserve_formants: independentControls() && preserve(),
-      warp_markers: independentControls() ? markers() : [],
+      fit_crop: fitCrop || undefined,
+      stretch: editable && !fitCrop ? 1 / Number(speed()) : undefined,
+      pitch: processing() ? Number(pitch()) : 0,
+      formant: processing() ? Number(formant()) : 0,
+      preserve_formants: processing() && preserve(),
+      warp_markers: processing() ? markers() : [],
       stretch_mode: mode(),
       bypass_processing: bypassed(),
-      tempo_follow: mode() !== "off" && follow(),
+      reverse: reverse(),
+      // Only a toggle says anything about following the tempo; resending the
+      // current state would retime a clip the rest of this edit left alone.
+      tempo_follow: processing() ? (followChanged ? follow() : undefined) : false,
     });
     setError(result);
     setBusy(false);
@@ -127,57 +139,68 @@ export function AudioClipPlaybackTab(props: { clip: AudioClip; index: number }) 
         />
       </details>
       <p class="gain-env-hint">{i18n.t("clipPlayback.hint")}</p>
+      <label class="gain-env-playback-check">
+        <input type="checkbox" checked={reverse()} onChange={(event) => setReverse(event.currentTarget.checked)} />
+        {i18n.t("clipPlayback.reverse")}
+      </label>
+      <label>
+        {i18n.t("clipPlayback.speed")}
+        <input type="number" min="0.25" max="4" step="any" required
+          value={speed()} disabled={follow() || !processing() || bypassed()}
+          onInput={(event) => setSpeed(event.currentTarget.value)} />
+      </label>
+      <label class="gain-env-playback-check">
+        <input type="checkbox" checked={!varispeed()} disabled={!processing()}
+          onChange={(event) => setMode(event.currentTarget.checked ? "musical" : "varispeed")} />
+        {i18n.t("clipPlayback.keepPitch")}
+      </label>
       <label>
         {i18n.t("clipPlayback.mode")}
         <select value={mode()} onChange={(event) => setMode(event.currentTarget.value as StretchMode)}>
           <option value="musical">{i18n.t("clipPlayback.musical")}</option>
           <option value="percussive">{i18n.t("clipPlayback.percussive")}</option>
-          <option value="varispeed">{i18n.t("clipPlayback.varispeed")}</option>
+          <Show when={varispeed()}>
+            <option value="varispeed">{i18n.t("clipPlayback.varispeed")}</option>
+          </Show>
           <Show when={mode() === "off"}>
             <option value="off">{i18n.t("clipPlayback.off")}</option>
           </Show>
         </select>
       </label>
-      <Show when={mode() !== "off"}>
+      <Show when={processing()}>
         <label class="gain-env-playback-check">
           <input type="checkbox" checked={bypassed()} onChange={(event) => setBypassed(event.currentTarget.checked)} />
           {i18n.t("clipPlayback.bypass")}
         </label>
       </Show>
       <label class="gain-env-playback-check">
-        <input type="checkbox" checked={follow() && mode() !== "off"} disabled={mode() === "off" || (!varispeed() && markers().length > 0)}
+        <input type="checkbox" checked={follow() && processing()} disabled={!processing() || markers().length > 0}
           onChange={(event) => setFollow(event.currentTarget.checked)} />
         {i18n.t("clipPlayback.fit")}
-      </label>
-      <label>
-        {i18n.t("clipPlayback.speed")}
-        <input type="number" min="0.25" max="4" step="any" required
-          value={speed()} disabled={follow() || mode() === "off"}
-          onInput={(event) => setSpeed(event.currentTarget.value)} />
       </label>
       <Show when={varispeed()}>
         <p class="gain-env-hint">{i18n.t("clipPlayback.varispeedHint")}</p>
       </Show>
-      <Show when={!varispeed()}>
+      <Show when={processing()}>
         <label>
           {i18n.t("clipPlayback.pitch")}
           <input type="number" min="-24" max="24" step="any" required
-            value={mode() === "off" ? "0" : pitch()} disabled={mode() === "off"}
+            value={pitch()} disabled={!processing()}
             onInput={(event) => setPitch(event.currentTarget.value)} />
         </label>
         <label class="gain-env-playback-check">
-          <input type="checkbox" checked={preserve() && mode() !== "off"} disabled={mode() === "off"}
+          <input type="checkbox" checked={preserve() && processing()} disabled={!processing()}
             onChange={(event) => setPreserve(event.currentTarget.checked)} />
           {i18n.t("clipPlayback.preserve")}
         </label>
         <label>
           {i18n.t("clipPlayback.formant")}
           <input type="number" min="-12" max="12" step="any" required
-            value={mode() === "off" ? "0" : formant()} disabled={mode() === "off"}
+            value={formant()} disabled={!processing()}
             onInput={(event) => setFormant(event.currentTarget.value)} />
         </label>
         <p class="gain-env-hint">{i18n.t("clipPlayback.formants")}</p>
-        <fieldset disabled={mode() === "off" || follow()} class="gain-env-warp">
+        <fieldset disabled={!processing() || follow()} class="gain-env-warp">
           <legend>{i18n.t("clipPlayback.warp")}</legend>
           <p class="gain-env-hint">{i18n.t(follow() ? "clipPlayback.disableFitForWarp" : "clipPlayback.warpHint")}</p>
           <Index each={markers()}>
@@ -209,7 +232,11 @@ export function AudioClipPlaybackTab(props: { clip: AudioClip; index: number }) 
         </fieldset>
       </Show>
       <Show when={error()}>{(message) => <p role="alert">{message()}</p>}</Show>
-      <div><button class="gain-env-add" type="submit" disabled={busy() || snapping()}>{i18n.t("clipPlayback.apply")}</button></div>
+      <div>
+        <button class="gain-env-add" type="submit" disabled={busy() || snapping()}>{i18n.t("clipPlayback.apply")}</button>
+        <button class="gain-env-add" type="submit" value="fit-crop"
+          disabled={busy() || snapping() || !processing() || bypassed() || follow()}>{i18n.t("clipPlayback.fitTrim")}</button>
+      </div>
     </form>
   );
 }
