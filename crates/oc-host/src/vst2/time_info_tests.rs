@@ -32,12 +32,12 @@ fn time_info_busy_and_invalid_publication_fail_closed_without_waiting() {
     assert!(unavailable.snapshot().is_none());
     let clock = publisher::<2>();
     assert_eq!(clock.snapshot().unwrap().sample_rate, 48_000.0);
-    let permit = try_permit(&clock.writing).unwrap();
+    let publishing = clock.access.publish().unwrap();
     assert!(clock.snapshot().is_none());
     // SAFETY: No returned record is read; this exercises optional busy refusal.
     assert!(unsafe { clock.callback_pointer() }.is_null());
     assert!(!clock.publish(slice(1)));
-    drop(permit);
+    drop(publishing);
     assert!(
         clock.snapshot().is_none(),
         "failed update must not serve a previous slice"
@@ -48,6 +48,61 @@ fn time_info_busy_and_invalid_publication_fail_closed_without_waiting() {
     invalid.sample_rate = 0.0;
     assert!(!clock.publish(invalid));
     assert!(clock.snapshot().is_none());
+}
+
+#[test]
+fn time_info_readers_share_the_slice_and_the_publisher_refuses_beside_them() {
+    let clock = publisher::<2>();
+    assert!(clock.publish(slice(5)));
+    // One thread is inside a read when another asks: both are owed the slice.
+    let reading = clock.access.read().unwrap();
+    assert_eq!(
+        clock.snapshot().map(|value| value.sample_pos),
+        Some(5.0),
+        "a second reader is refused while the first reads"
+    );
+    // SAFETY: Main owns and reads its callback record before the next request.
+    let pointer = unsafe { clock.callback_pointer() };
+    assert!(!pointer.is_null(), "a callback is refused beside a reader");
+    // The publisher does not wait for the reader: it refuses, and the refusal
+    // withdraws the previous slice as any failed update does.
+    assert!(!clock.publish(slice(6)));
+    drop(reading);
+    assert!(clock.snapshot().is_none());
+    assert!(clock.publish(slice(7)));
+    assert_eq!(clock.snapshot().unwrap().sample_pos, 7.0);
+    // Every reader has left, so the publisher holds the record alone again.
+    let publishing = clock.access.publish().unwrap();
+    assert!(clock.access.read().is_none());
+    drop(publishing);
+    // The reader the publisher turned away left no count behind, or no later
+    // publish could take the record.
+    assert!(clock.publish(slice(8)));
+    assert_eq!(clock.snapshot().unwrap().sample_pos, 8.0);
+}
+
+#[test]
+fn time_info_concurrent_readers_never_refuse_without_a_publisher() {
+    const READS: usize = 200_000;
+    let clock = Arc::new(publisher::<4>());
+    let refused = Arc::new(AtomicUsize::new(0));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let clock = clock.clone();
+            let refused = refused.clone();
+            std::thread::spawn(move || {
+                for _ in 0..READS {
+                    if clock.snapshot().is_none() {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        })
+        .collect();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    assert_eq!(refused.load(Ordering::Relaxed), 0);
 }
 
 #[test]

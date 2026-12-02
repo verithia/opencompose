@@ -4,10 +4,13 @@
 //! processing slice never overwrites a pointer previously returned to a helper
 //! thread. Slots are retained for the instance lifetime, with no callback-time
 //! allocation or eviction; exhaustion makes the optional GET_TIME reply NULL.
+//! Callback threads read the published slice side by side, so a reply is NULL
+//! only for exhaustion, a publish in progress or an unpublished slice, never
+//! because another thread asked at the same moment.
 
 use super::abi::VstTimeInfo;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 struct Slot {
     owner: AtomicU64,
@@ -16,17 +19,77 @@ struct Slot {
 }
 
 pub(super) struct TimeInfoPublisher<const THREADS: usize = 64> {
-    writing: AtomicBool,
+    access: RecordAccess,
     available: AtomicBool,
     current: UnsafeCell<VstTimeInfo>,
     slots: [Slot; THREADS],
 }
 
-// SAFETY: The shared current record is accessed only with the exclusive atomic
-// permit. Output records are written only by their owning native thread while
+// SAFETY: The shared current record is written only under the publisher's
+// exclusive access and read only under shared reader access, and the two never
+// overlap. Output records are written only by their owning native thread while
 // its slot permit is held; the unsafe callback API limits borrowed reads to that
 // thread and excludes reads overlapping its next request. No slot is evicted.
 unsafe impl<const THREADS: usize> Sync for TimeInfoPublisher<THREADS> {}
+
+/// Who holds the shared current record: any number of readers, or the
+/// publisher alone.
+///
+/// Several native threads can ask for the time at once, and each is owed the
+/// published slice, so readers never exclude one another. A reader and the
+/// publisher do exclude each other, and whichever finds the other there refuses
+/// rather than waits: the audio thread must not wait on a plugin's helper
+/// thread, and a callback must not wait on the audio thread.
+///
+/// The low bits count the readers inside and [`PUBLISHING`] marks the
+/// publisher. A reader that meets the publisher backs its count out again, so
+/// the count only ever holds threads that are inside a single read and stays
+/// far below the marker bit.
+struct RecordAccess(AtomicU32);
+
+const PUBLISHING: u32 = 1 << 31;
+
+/// Shared reader access to the current record, returned on drop.
+struct Reading<'a>(&'a AtomicU32);
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Exclusive publisher access to the current record, returned on drop.
+struct Publishing<'a>(&'a AtomicU32);
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        // Subtracted rather than cleared: a reader that met the marker may
+        // still be backing its own count out.
+        self.0.fetch_sub(PUBLISHING, Ordering::Release);
+    }
+}
+
+impl RecordAccess {
+    const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// Join the readers, or refuse while the publisher writes.
+    fn read(&self) -> Option<Reading<'_>> {
+        let before = self.0.fetch_add(1, Ordering::Acquire);
+        if before & PUBLISHING != 0 {
+            self.0.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        Some(Reading(&self.0))
+    }
+
+    /// Take the record alone, or refuse while anyone else holds it.
+    fn publish(&self) -> Option<Publishing<'_>> {
+        self.0
+            .compare_exchange(0, PUBLISHING, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Publishing(&self.0))
+    }
+}
 
 struct Permit<'a>(&'a AtomicBool);
 impl Drop for Permit<'_> {
@@ -48,7 +111,7 @@ impl<const THREADS: usize> TimeInfoPublisher<THREADS> {
             ..VstTimeInfo::default()
         };
         Self {
-            writing: AtomicBool::new(false),
+            access: RecordAccess::new(),
             available: AtomicBool::new(sample_rate != 0),
             current: UnsafeCell::new(initial),
             slots: std::array::from_fn(|_| Slot {
@@ -68,11 +131,11 @@ impl<const THREADS: usize> TimeInfoPublisher<THREADS> {
         {
             return false;
         }
-        let Some(_permit) = try_permit(&self.writing) else {
+        let Some(_publishing) = self.access.publish() else {
             return false;
         };
-        // SAFETY: This permit exclusively excludes both readers and publishers
-        // of the current record; output slots are independent allocations.
+        // SAFETY: Exclusive access excludes every reader and any other
+        // publisher of the current record; output slots are independent.
         unsafe { self.current.get().write(value) };
         self.available.store(true, Ordering::Release);
         true
@@ -82,8 +145,9 @@ impl<const THREADS: usize> TimeInfoPublisher<THREADS> {
         if !self.available.load(Ordering::Acquire) {
             return None;
         }
-        let _permit = try_permit(&self.writing)?;
-        // SAFETY: The exclusive permit prevents any concurrent current write.
+        let _reading = self.access.read()?;
+        // SAFETY: Reader access excludes the publisher, the only writer of the
+        // current record; other readers only read it.
         let value = unsafe { self.current.get().read() };
         self.available.load(Ordering::Acquire).then_some(value)
     }
