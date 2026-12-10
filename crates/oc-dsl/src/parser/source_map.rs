@@ -82,7 +82,12 @@ impl<'a> Recorder<'a> {
                 Rule::automation_normalization_prop => Some(ProjectField::AutomationNormalization),
                 Rule::picture_clock_prop => Some(ProjectField::PictureClock),
                 Rule::project_point_line => {
-                    let value = property.clone().into_inner().nth(1);
+                    let value = property.clone().into_inner().find(|child| {
+                        matches!(
+                            child.as_rule(),
+                            Rule::time_signature | Rule::key_signature | Rule::tempo_point_value
+                        )
+                    });
                     let field = match value.map(|value| value.as_rule()) {
                         Some(Rule::time_signature) => ProjectField::TimeSignatureMap,
                         Some(Rule::key_signature) => ProjectField::KeyMap,

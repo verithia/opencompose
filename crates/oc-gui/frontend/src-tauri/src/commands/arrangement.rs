@@ -1340,13 +1340,12 @@ pub(crate) fn trim_audio_clip_edge_inner(
         clip.loop_seconds = loop_seconds;
         clip.fade_in_seconds = fade_in_seconds;
         clip.fade_out_seconds = fade_out_seconds;
+        let source_start = offset.max(0.0);
         clip.gain_envelope = trim_gain_envelope(
             &clip.gain_envelope,
             clip.gain_envelope_interpolation,
-            old_start_seconds,
-            old_end_seconds,
-            start_seconds,
-            end_seconds,
+            source_start,
+            source_start + clip_seconds,
         );
         clip.time_range = ast::TimeRange { start, end };
         clip.placement = placement;
@@ -1361,52 +1360,51 @@ pub(crate) fn trim_audio_clip_edge_inner(
     Ok(())
 }
 
-/// Remap a relative envelope when the clip's time range is trimmed or extended.
+/// Trim a source-time envelope to a new source window.
 ///
-/// Normalised positions follow the old clip inside the new one; the new head
-/// and tail hold the edge values, so an extension adds a flat lead-in or tail
-/// instead of stretching the curve.
+/// Existing interior points keep their original-file seconds; the new head
+/// and tail carry the evaluated edge values so an extension adds a flat
+/// lead-in or tail instead of stretching the curve.
 fn trim_gain_envelope(
     points: &[GainEnvelopePoint],
     interpolation: ast::ClipGainInterpolation,
-    old_start: f64,
-    old_end: f64,
     new_start: f64,
     new_end: f64,
 ) -> Vec<GainEnvelopePoint> {
     if points.is_empty() {
         return Vec::new();
     }
-    let old_span = old_end - old_start;
-    let new_span = new_end - new_start;
-    if old_span <= 1e-9 || new_span <= 1e-9 {
+    if new_end <= new_start + 1e-9 {
         return points.to_vec();
     }
-    let scale = old_span / new_span;
-    let offset = (old_start - new_start) / new_span;
-    let value_at_new = |position: f64| {
-        let old_position = (position - offset) / scale;
-        envelope_gain_at(points, old_position, interpolation)
-    };
-    let mut next: Vec<GainEnvelopePoint> = vec![GainEnvelopePoint {
+    slice_gain_envelope(points, interpolation, new_start, new_end)
+}
+
+/// Keep an envelope's shape inside one source-time window with fresh edges.
+fn slice_gain_envelope(
+    points: &[GainEnvelopePoint],
+    interpolation: ast::ClipGainInterpolation,
+    start: f64,
+    end: f64,
+) -> Vec<GainEnvelopePoint> {
+    let mut next = vec![GainEnvelopePoint {
         authored_position: None,
-        position: 0.0,
-        gain_db: value_at_new(0.0),
+        position: start,
+        gain_db: envelope_gain_at(points, start, interpolation),
     }];
     for point in points {
-        let position = offset + point.position * scale;
-        if position > 1e-9 && position < 1.0 - 1e-9 {
+        if point.position > start + 1e-9 && point.position < end - 1e-9 {
             next.push(GainEnvelopePoint {
                 authored_position: None,
-                position,
+                position: point.position,
                 gain_db: point.gain_db,
             });
         }
     }
     next.push(GainEnvelopePoint {
         authored_position: None,
-        position: 1.0,
-        gain_db: value_at_new(1.0),
+        position: end,
+        gain_db: envelope_gain_at(points, end, interpolation),
     });
     next.sort_by(|left, right| {
         left.position
@@ -1416,7 +1414,7 @@ fn trim_gain_envelope(
     next
 }
 
-/// Gain of a relative envelope at a normalised clip position.
+/// Gain of an envelope at original-file seconds.
 fn envelope_gain_at(
     points: &[GainEnvelopePoint],
     position: f64,
@@ -1444,50 +1442,25 @@ fn envelope_gain_at(
     points.last().map_or(0.0, |point| point.gain_db)
 }
 
-/// Split a relative envelope at `ratio`, remapping both halves back to 0..1.
+/// Split a source-time envelope into the two halves' source windows.
 ///
 /// Each half gains an endpoint at the seam, so the two clips keep the same
 /// curve when they are played back to back.
 fn split_gain_envelope(
     points: &[GainEnvelopePoint],
-    ratio: f64,
     interpolation: ast::ClipGainInterpolation,
+    left_start: f64,
+    left_end: f64,
+    right_start: f64,
+    right_end: f64,
 ) -> (Vec<GainEnvelopePoint>, Vec<GainEnvelopePoint>) {
     if points.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let ratio = ratio.clamp(1e-6, 1.0 - 1e-6);
-    let seam = envelope_gain_at(points, ratio, interpolation);
-    let mut left: Vec<GainEnvelopePoint> = points
-        .iter()
-        .filter(|point| point.position < ratio)
-        .map(|point| GainEnvelopePoint {
-            authored_position: None,
-            position: (point.position / ratio).clamp(0.0, 1.0),
-            gain_db: point.gain_db,
-        })
-        .collect();
-    left.push(GainEnvelopePoint {
-        authored_position: None,
-        position: 1.0,
-        gain_db: seam,
-    });
-    let mut right: Vec<GainEnvelopePoint> = vec![GainEnvelopePoint {
-        authored_position: None,
-        position: 0.0,
-        gain_db: seam,
-    }];
-    right.extend(
-        points
-            .iter()
-            .filter(|point| point.position > ratio)
-            .map(|point| GainEnvelopePoint {
-                authored_position: None,
-                position: ((point.position - ratio) / (1.0 - ratio)).clamp(0.0, 1.0),
-                gain_db: point.gain_db,
-            }),
-    );
-    (left, right)
+    (
+        slice_gain_envelope(points, interpolation, left_start, left_end),
+        slice_gain_envelope(points, interpolation, right_start, right_end),
+    )
 }
 
 pub(crate) fn split_audio_clip_inner(
@@ -1600,15 +1573,13 @@ fn split_audio_clip_at(
             }
         }
     }
-    let split_ratio = if left_seconds + right_seconds > 1e-9 {
-        left_seconds / (left_seconds + right_seconds)
-    } else {
-        0.5
-    };
     let (left_envelope, right_envelope) = split_gain_envelope(
         &clip.gain_envelope,
-        split_ratio,
         clip.gain_envelope_interpolation,
+        clip.offset_seconds,
+        clip.offset_seconds + left_seconds,
+        right_offset,
+        right_offset + right_seconds,
     );
     let name = unique_audio_clip_name(project, &clip.name);
     let second = ast::AudioClip {

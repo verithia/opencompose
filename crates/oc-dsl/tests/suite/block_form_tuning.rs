@@ -173,3 +173,10 @@ fn harmony_level_alias_and_indented_properties_round_trip_to_vol() {
         "{alias_text}"
     );
 }
+
+#[test]
+fn tune_point_lines_refuse_a_space_after_the_at_sign() {
+    let (line, col, _) = syntax_error("@project\n@vocal_tune lead | clip: vox\n  @ 0.480s A3\n");
+    assert_eq!(line, 3);
+    assert!(col > 1);
+}

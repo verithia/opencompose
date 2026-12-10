@@ -467,7 +467,7 @@ fn step_points_use_exact_authored_frames_and_same_frame_order() {
 
     let mut mapped = p.clone();
     mapped = oc_dsl::parse(
-        &oc_dsl::serialize(&mapped).replace("tempo: 120", "tempo: 120\n  @1:1+1/8q 60"),
+        &oc_dsl::serialize(&mapped).replace("tempo: 120", "tempo: 120\n    @1:1+1/8q 60"),
     )
     .unwrap();
     let clock = oc_dsl::timing::ProjectClock::new(&mapped.properties).unwrap();

@@ -171,7 +171,7 @@ fn kit_lowering_shares_the_actual_preset_index_without_name_search() {
 
 #[test]
 fn effective_property_spans_follow_parser_assignment_and_preserve_versions() {
-    let source = "@ocp \"0.2.0\"\n@project\n  tempo: 90\n  tempo: 130\n@master\n  effects:\n    - reverb: mix=20%\n@master\n";
+    let source = "@ocp \"0.2.0\"\n@project\n  tempo: 130\n@master\n  effects:\n    - reverb: mix=20%\n@master\n";
     let document = parse_document(source, SourceLimits::default()).unwrap();
     assert_eq!(document.project().properties.tempo, 130.0);
     assert_eq!(
@@ -273,7 +273,7 @@ fn source_and_each_sidecar_budget_refuse_without_publishing_a_snapshot() {
 
 #[test]
 fn root_references_keep_appended_routes_and_vocal_selector_identity() {
-    let source = "@project\n@track t\n@bus b\n  routes: [first, second]\n  routes: [third]\n@group g | members: [one, two]\n@vocal_tune vt | track: t\n@vocal_harmony vh | clip: absent\n@control_source envelope | from: track(t), attack: 5ms, release: 100ms\n";
+    let source = "@project\n@track t\n@bus b\n  routes: [first, second, third]\n@group g | members: [one, two]\n@vocal_tune vt | track: t\n@vocal_harmony vh | clip: absent\n@control_source envelope | from: track(t), attack: 5ms, release: 100ms\n";
     let document = parse_document(source, SourceLimits::default()).unwrap();
     assert_eq!(
         document.project().buses[0].routes,
@@ -615,7 +615,7 @@ fn root_reference_diagnostics_follow_pattern_control_and_relocated_audio_occurre
         "@pattern \"p😀\" | preset: absent, instrument: synth/lead",
         "  events:",
         "    @0 D4 q",
-        "@control_source \"env😀\" | from: track(ignored), from: track(absent), attack: 5ms, release: 100ms",
+        "@control_source \"env😀\" | from: track(absent), attack: 5ms, release: 100ms",
         "@control_source \"env😀\" | from: track(absent), attack: 5ms, release: 100ms",
         "@audio_clip same [1:1 - 2:1] | track: b",
         "  file: \"a.wav\"",

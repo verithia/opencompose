@@ -11,8 +11,8 @@ const CANONICAL: &str = r#"@project "Clips"
 
 @audio_clip vox [1:1 - 5:1] | track: tape, file: "media/vox.wav", playlist_lane: 2, offset: 0.25s, stereo_offset: 0.002s, loop: 2s, gain: -3dB, fade_in: 0.005s, fade_out: 1.5s, invert: true, reverse: true, crossfade: 0.01s, gain_envelope_interpolation: linear_amplitude, stretch: 1.25, mode: percussive, bypass_processing: true, tempo_follow: true, pitch: -2st, preserve_formants: true, take_group: "verse", take: 1
   gain_envelope:
-    @0s -3dB
-    @2s 0dB
+    @0.25s -3dB
+    @8.25s 0dB
 
 @track tape | instrument: audio/clip
 "#;
@@ -76,8 +76,14 @@ fn audio_clip_header_and_gain_envelope_round_trip_in_canonical_form() {
         text.lines().any(|line| line == header),
         "missing canonical header:\n{text}"
     );
-    assert!(text.lines().any(|line| line.trim() == "@0s -3dB"), "{text}");
-    assert!(text.lines().any(|line| line.trim() == "@2s 0dB"), "{text}");
+    assert!(
+        text.lines().any(|line| line.trim() == "@0.25s -3dB"),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|line| line.trim() == "@8.25s 0dB"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -120,6 +126,18 @@ fn audio_clip_pitch_requires_st_with_a_located_hint() {
 }
 
 #[test]
+fn gain_envelope_refuses_musical_positions_and_spaced_at_signs() {
+    for source in [
+        "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope:\n    @1:2 0dB\n",
+        "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope:\n    @ 0s 0dB\n",
+    ] {
+        let (line, col, _) = syntax_error(source);
+        assert_eq!(line, 4);
+        assert!(col > 1);
+    }
+}
+
+#[test]
 fn removed_gain_envelope_comma_list_is_refused() {
     let (line, col, message) = syntax_error(
         "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope: 0:-3dB, 0.5:-1dB\n",
@@ -159,4 +177,33 @@ fn muted_audio_clip_state_round_trips_through_generated_text() {
     let reopened = parse(&text).expect("serialized muted clip parses");
     assert!(reopened.audio_clip(0).expect("clip").muted);
     assert_eq!(serialize(&reopened), text);
+}
+
+#[test]
+fn pitch_cent_hint_and_nonfinite_values_are_refused() {
+    let (line, col, message) = syntax_error(
+        "@project\n@audio_clip bad [1:1 - 2:1] | track: tape, file: \"a.wav\", pitch: 15ct\n",
+    );
+    assert_eq!(line, 2);
+    assert!(col > 1);
+    assert!(message.contains("0.15st"), "{message}");
+
+    let (line, col, message) = syntax_error(
+        "@project\n@audio_clip bad [1:1 - 2:1] | track: tape, file: \"a.wav\", pitch: infst\n",
+    );
+    assert_eq!(line, 2);
+    assert!(col > 1);
+    assert!(message.contains("finite"), "{message}");
+}
+
+#[test]
+fn duplicate_audio_clip_properties_are_refused() {
+    for source in [
+        "@project\n@audio_clip a [1:1 - 2:1] | track: tape, file: \"a.wav\"\n  file: \"b.wav\"\n",
+        "@project\n@audio_clip a [1:1 - 2:1] | track: tape, gain: -3dB, gain: -6dB\n",
+    ] {
+        let (line, col, _) = syntax_error(source);
+        assert!(line >= 2);
+        assert!(col > 1);
+    }
 }

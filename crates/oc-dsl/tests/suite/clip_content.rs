@@ -174,7 +174,11 @@ fn a_audio_clip_loop_round_trips() {
     assert!((clip.offset_seconds - 0.5).abs() < 1e-9);
     assert!((clip.loop_seconds - 1.5).abs() < 1e-9);
     let formatted = serialize(&project);
-    assert!(formatted.contains("loop: 1.5s"), "{formatted}");
+    assert!(
+        formatted.lines().any(|line| line
+            == "@audio_clip hit [1:1 - 5:1] | track: tape, file: \"media/hit.wav\", offset: 0.5s, loop: 1.5s"),
+        "{formatted}"
+    );
     let reopened = parse(&formatted).expect("serialized loop re-parses");
     assert_eq!(reopened, project);
     assert_eq!(serialize(&reopened), formatted);

@@ -19,7 +19,7 @@ const CANONICAL: &str = r#"@project "Presets"
   create_from: file("presets/Soft Pluck.vstpreset")
 
 @kit studio_kit | max_voices: 32
-  pad kick | note: C2, gain: -2dB
+  pad kick | note: 36, gain: -2dB
   layer kick | low: 1, high: 127, sample: "samples/kick.wav"
 "#;
 
@@ -195,8 +195,8 @@ fn preset_scalar_properties_accept_header_and_indented_forms_in_canonical_order(
 
 #[test]
 fn kit_header_and_indented_max_voices_are_equivalent() {
-    let header_form = "@project\n@kit kit | max_voices: 32\n  pad kick | note: C2, gain: -2dB\n";
-    let indented_form = "@project\n@kit kit\n  max_voices: 32\n  pad kick | note: C2, gain: -2dB\n";
+    let header_form = "@project\n@kit kit | max_voices: 32\n  pad kick | note: 36, gain: -2dB\n";
+    let indented_form = "@project\n@kit kit\n  max_voices: 32\n  pad kick | note: 36, gain: -2dB\n";
     let (from_header, header_text) = semantic_round_trip(header_form);
     let (from_indented, indented_text) = semantic_round_trip(indented_form);
     assert_eq!(from_indented, from_header);
@@ -206,5 +206,37 @@ fn kit_header_and_indented_max_voices_are_equivalent() {
             .lines()
             .any(|line| line == "@kit kit | max_voices: 32"),
         "{header_text}"
+    );
+}
+
+fn preset_syntax_error(source: &str) -> (usize, usize, String) {
+    match parse(source).expect_err("source must be refused") {
+        oc_dsl::error::ParseError::Syntax { line, col, message } => (line, col, message),
+        other => panic!("expected a located syntax error, got {other}"),
+    }
+}
+
+#[test]
+fn preset_space_separated_properties_and_duplicates_are_refused() {
+    for source in [
+        "@project\n@preset p | source: builtin plugin: \"builtin.open_synth\"\n",
+        "@project\n@preset p | source: builtin, source: soundfont\n",
+        "@project\n@preset p | source: builtin\n  state: \"a\"\n  state: \"b\"\n",
+        "@project\n@preset p | source: builtin, source: soundfont\n",
+    ] {
+        let (line, col, _) = preset_syntax_error(source);
+        assert!(line >= 2, "{source} -> {line}:{col}");
+        assert!(col > 1);
+    }
+}
+
+#[test]
+fn unquoted_preset_plugin_reports_its_own_syntax_not_the_effect_hint() {
+    let (line, col, message) = preset_syntax_error("@project\n@preset p\n  plugin: vst3.Foo\n");
+    assert_eq!(line, 3);
+    assert!(col > 1);
+    assert!(
+        !message.contains("hosted effects are written"),
+        "preset plugin must not get the hosted-effect hint: {message}"
     );
 }

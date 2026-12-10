@@ -1248,7 +1248,7 @@ fn validate_audio_clip(
             value,
         });
     }
-    validate_gain_envelope(clip, errors);
+    validate_gain_envelope(clip, properties, errors);
     if clip.take == Some(0) {
         errors.push(ValidationError::InvalidValue {
             field: format!("audio clip '{}'.take", clip.name),
@@ -1257,9 +1257,14 @@ fn validate_audio_clip(
     }
 }
 
-/// A gain envelope is either absent or a ramp that spans the whole clip: two
-/// points at least, from the head to the tail, in strictly increasing order.
-fn validate_gain_envelope(clip: &AudioClip, errors: &mut Vec<ValidationError>) {
+/// A gain envelope is either absent or a ramp that spans the clip source
+/// window in original-file seconds: two points at least, from the source head
+/// to the source tail, in strictly increasing order.
+fn validate_gain_envelope(
+    clip: &AudioClip,
+    properties: &ProjectProperties,
+    errors: &mut Vec<ValidationError>,
+) {
     if clip.gain_envelope.is_empty() {
         return;
     }
@@ -1274,15 +1279,27 @@ fn validate_gain_envelope(clip: &AudioClip, errors: &mut Vec<ValidationError>) {
         refuse(errors, "an envelope needs at least two points".to_string());
         return;
     }
+    let bounds = crate::timing::ProjectClock::new(properties)
+        .and_then(|clock| clock.audio_clip_range_seconds(clip))
+        .ok()
+        .map(|(start, end)| {
+            let source_start = clip.offset_seconds;
+            (source_start, source_start + (end - start))
+        });
     let positions: Vec<f64> = clip.gain_envelope.iter().map(|p| p.position).collect();
-    if positions[0] != 0.0 || positions[positions.len() - 1] != 1.0 {
-        refuse(
-            errors,
-            "the first position must be 0 and the last 1".to_string(),
-        );
+    if let Some((source_start, source_end)) = bounds {
+        let tolerance = 1e-9 * source_end.abs().max(1.0);
+        if (positions[0] - source_start).abs() > tolerance
+            || (positions[positions.len() - 1] - source_end).abs() > tolerance
+        {
+            refuse(
+                errors,
+                format!("the first position must be {source_start}s and the last {source_end}s"),
+            );
+        }
     }
     for point in &clip.gain_envelope {
-        if !point.position.is_finite() || !(0.0..=1.0).contains(&point.position) {
+        if !point.position.is_finite() || point.position < 0.0 {
             refuse(errors, format!("position {}", point.position));
         }
         if !point.gain_db.is_finite() {
@@ -4375,8 +4392,8 @@ mod tests {
             )
         };
         let accepted = [
-            "  gain_envelope:\n    @0s 0dB\n    @1s 0dB\n",
-            "  gain_envelope:\n    @0s 0dB\n    @0.5s -6dB\n    @1s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @4s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @2s -6dB\n    @4s 0dB\n",
         ];
         for envelope in accepted {
             let project = crate::parse(&with_envelope(envelope)).unwrap();
@@ -4384,11 +4401,11 @@ mod tests {
         }
         let refused = [
             "  gain_envelope:\n    @0s 0dB\n",
-            "  gain_envelope:\n    @0s 0dB\n    @0.4s -6dB\n",
-            "  gain_envelope:\n    @0.5s -6dB\n    @1s 0dB\n",
-            "  gain_envelope:\n    @0s 0dB\n    @1.5s -6dB\n",
-            "  gain_envelope:\n    @0s 0dB\n    @0.5s -6dB\n    @0.5s 0dB\n    @1s 0dB\n",
-            "  gain_envelope:\n    @0s 0dB\n    @0.75s 0dB\n    @0.25s -6dB\n    @1s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @1.6s -6dB\n",
+            "  gain_envelope:\n    @2s -6dB\n    @4s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @6s -6dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @2s -6dB\n    @2s 0dB\n    @4s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @3s 0dB\n    @1s -6dB\n    @4s 0dB\n",
         ];
         for envelope in refused {
             let project = crate::parse(&with_envelope(envelope)).unwrap();
@@ -4405,7 +4422,7 @@ mod tests {
             );
         }
         let mut empty = crate::parse(&with_envelope(
-            "  gain_envelope:\n    @0s 0dB\n    @1s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @4s 0dB\n",
         ))
         .unwrap();
         empty.audio_clip_mut(0).unwrap().gain_envelope.clear();

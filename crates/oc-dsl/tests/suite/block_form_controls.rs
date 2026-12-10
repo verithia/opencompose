@@ -142,3 +142,32 @@ fn legacy_target_row_and_space_only_link_properties_are_refused() {
         assert!(col > 1, "{row}: {line}:{col} {message}");
     }
 }
+
+#[test]
+fn control_link_rows_require_track_param_and_formula_once() {
+    for row in [
+        "-> formula: linear",
+        "-> track: Lead, formula: linear",
+        "-> track: Lead, param: cutoff",
+        "-> track: Lead, param: cutoff, formula: linear, track: Lead2",
+        "-> track: Lead, param: cutoff, formula: linear, formula: inverted",
+    ] {
+        let source = format!("@project\n@control_link l\n  from: cc(74)\n  {row}\n");
+        let (line, col, message) = syntax_error(&source);
+        assert!(line >= 4, "{row} -> {line}:{col} {message}");
+        assert!(col > 1);
+    }
+}
+
+#[test]
+fn duplicate_control_properties_are_refused() {
+    for source in [
+        "@project\n@control_link l\n  from: cc(74)\n  from: cc(1)\n",
+        "@project\n@control_source s | from: track(t), from: track(u), attack: 5ms, release: 10ms\n",
+    ] {
+        let (line, col, message) = syntax_error(source);
+        assert!(line >= 2, "{source} -> {line}:{col}");
+        assert!(col > 1);
+        assert!(message.contains("duplicate property"), "{message}");
+    }
+}

@@ -79,10 +79,11 @@ fn track_properties_accept_indented_equivalents() {
 }
 
 #[test]
-fn track_body_color_and_mute_migrate_to_the_track_header() {
+fn track_body_color_and_mute_have_one_track_home_and_mix_refuses_them() {
     let body_form = r##"@project "Trax"
 @track lead | instrument: synth/lead
-  mix: | color: "#ff0000", mute
+  color: "#ff0000"
+  mute
 "##;
     let (migrated, text) = semantic_round_trip(body_form);
     assert_eq!(
@@ -96,6 +97,15 @@ fn track_body_color_and_mute_migrate_to_the_track_header() {
         "{text}"
     );
     assert!(!text.contains("mix:"), "{text}");
+
+    for source in [
+        "@project\n@track lead | instrument: synth/lead\n  mix: | color: \"#ff0000\"\n",
+        "@project\n@track lead | instrument: synth/lead\n  mix: | mute\n",
+    ] {
+        let (line, col, _) = syntax_error(source);
+        assert_eq!(line, 3);
+        assert!(col > 1);
+    }
 }
 
 #[test]
@@ -147,11 +157,19 @@ fn track_mix_subblock_uses_colon_properties_and_does_not_swallow_neighbors() {
     );
 
     let inline_small = "@project \"Mix\"\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB, pan: 0.1, output: main_bus\n  effects:\n    - eq: low_shelf=-3dB\n  engine_params: {filter.cutoff: 1400Hz}\n";
-    let indented_small = "@project \"Mix\"\n@track lead | instrument: synth/lead\n  mix:\n    vol: -3dB\n    pan: 0.1\n    output: main_bus\n  effects:\n    - eq: low_shelf=-3dB\n  engine_params: {filter.cutoff: 1400Hz}\n";
     let (from_inline, inline_text) = semantic_round_trip(inline_small);
-    let (from_indented, indented_text) = semantic_round_trip(indented_small);
-    assert_eq!(from_indented, from_inline);
-    assert_eq!(indented_text, inline_text);
+    assert_eq!(from_inline.tracks[0].mix.pan, 0.1);
+    assert!(inline_text.contains("mix: | vol: -3dB, pan: 0.1, output: main_bus"));
+
+    for source in [
+        "@project\n@track lead | instrument: synth/lead\n  mix:\n    vol: -3dB\n",
+        "@project\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB pan: 0.1\n",
+        "@project\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB mute\n",
+    ] {
+        let (line, col, _) = syntax_error(source);
+        assert_eq!(line, 3);
+        assert!(col > 1);
+    }
 }
 
 #[test]
@@ -333,4 +351,18 @@ fn named_and_anonymous_placements_stay_distinct_and_group_membership_is_explicit
         text.lines().any(|line| line == "@group g | members: [c1]"),
         "{text}"
     );
+}
+
+#[test]
+fn same_line_header_properties_and_duplicate_track_keys_are_refused() {
+    for source in [
+        "@project\n@track lead | instrument: synth/lead color: \"#fff\"\n",
+        "@project\n@track lead | instrument: synth/lead, channel: 3, ch: 4\n",
+        "@project\n@track lead | instrument: synth/lead\n  instrument: synth/bass\n",
+        "@project\n@phrase p [1:1 - 2:1] | ch: 1 playlist_lane: 2\n",
+    ] {
+        let (line, col, _) = syntax_error(source);
+        assert!(line >= 2, "{source} -> {line}:{col}");
+        assert!(col > 1);
+    }
 }

@@ -137,3 +137,26 @@ fn invalid_marker_positions_are_located_errors() {
     assert!(message.contains("beat 5"), "{message}");
     assert!(message.contains("4/4"), "{message}");
 }
+
+#[test]
+fn marker_positions_touch_the_at_sign() {
+    let (line, col, _) = syntax_error("@project\n@marker drop @ 17:1\n");
+    assert_eq!(line, 2);
+    assert!(col > 1);
+}
+
+#[test]
+fn duplicate_section_properties_are_refused() {
+    for source in [
+        "@project\n@section s [1:1 - 9:1] | label: \"A\", label: \"B\"\n",
+        "@project\n@section s [1:1 - 9:1]\n  flags: pizzicato\n  flags: arco\n",
+    ] {
+        let (line, col, message) = syntax_error(source);
+        assert!(line >= 2);
+        assert!(col > 1);
+        assert!(
+            message.contains("duplicate property") || message.contains("one `flags:` line"),
+            "{message}"
+        );
+    }
+}

@@ -138,11 +138,12 @@ pub(crate) fn serialize_position_maps(properties: &ProjectProperties) -> String 
 fn write_position_lines(properties: &ProjectProperties, out: &mut String) {
     out.push_str(&format!("  tempo: {}\n", format_number(properties.tempo)));
     for point in &properties.tempo_map {
-        out.push_str(&format!(
-            "    @{} {}\n",
-            format_position(&point.position, PositionContext::Project, Some(properties)),
-            format_number(point.bpm)
-        ));
+        let mut position =
+            format_position(&point.position, PositionContext::Project, Some(properties));
+        if point.offset_quarters != 0.0 && point.offset_quarters.is_finite() {
+            position = appended_quarter_offset(&position, point.offset_quarters);
+        }
+        out.push_str(&format!("    @{} {}\n", position, format_number(point.bpm)));
     }
     out.push_str(&format!(
         "  time_signature: {}/{}\n",
@@ -158,6 +159,10 @@ fn write_position_lines(properties: &ProjectProperties, out: &mut String) {
     }
     if let Some(key) = &properties.key {
         out.push_str(&format!("  key: {}\n", format_key(key)));
+    } else if !properties.key_map.is_empty() {
+        out.push_str("  key:\n");
+    }
+    if properties.key.is_some() || !properties.key_map.is_empty() {
         for point in &properties.key_map {
             out.push_str(&format!(
                 "    @{} {}\n",
@@ -165,6 +170,17 @@ fn write_position_lines(properties: &ProjectProperties, out: &mut String) {
                 format_key(&point.key)
             ));
         }
+    }
+}
+
+fn appended_quarter_offset(position: &str, offset: f64) -> String {
+    let bare = position
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.');
+    if bare {
+        format!("{position}q+{}q", format_number(offset))
+    } else {
+        format!("{position}+{}q", format_number(offset))
     }
 }
 
@@ -866,15 +882,7 @@ fn serialize_kit(preset: &PresetDef, out: &mut String) {
             "choke", "voice",
         ] {
             if let Some(value) = kit_field(&preset.params, &format!("pad.{pad}.{field}")) {
-                if field == "note" {
-                    if let Some(midi) = value.as_f64() {
-                        fields.push(format!("note: {}", format_midi(midi.round() as u8)));
-                    } else {
-                        fields.push(format!("note: {}", format_param_value(value)));
-                    }
-                } else {
-                    fields.push(format!("{field}: {}", format_param_value(value)));
-                }
+                fields.push(format!("{field}: {}", format_param_value(value)));
             }
         }
         out.push_str(&format!("  pad {pad}"));
@@ -2225,7 +2233,7 @@ mod tests {
 
     #[test]
     fn master_volume_roundtrips_and_unity_is_omitted() {
-        let text = "@project\n@master\n  volume: -6dB\n  loudness: -14dB\n";
+        let text = "@project\n@master\n  volume: -6dB\n  loudness: -14LUFS\n";
         let original = parser::parse(text).unwrap();
         let serialized = serialize(&original);
         assert!(serialized.contains("vol: -6dB"), "{serialized}");
@@ -2856,7 +2864,7 @@ mod tests {
     const KIT_SOURCE: &str = "@project\n  tempo: 120\n  time_signature: 4/4\n\
 @kit basic\n\
   max_voices: 32\n\
-  pad kick | note: C2, gain: -2dB, pan: 0, tune: 0, cents: 0, decay: 0.4s, release: 0.02s, reverse: false, one_shot: true, choke: 1\n\
+  pad kick | note: 36, gain: -2dB, pan: 0, tune: 0, cents: 0, decay: 0.4s, release: 0.02s, reverse: false, one_shot: true, choke: 1\n\
   pad snare | note: 38\n\
   pad hat_closed | note: 42, choke: 2\n\
   layer kick | low: 1, high: 127, sample: \"samples/kick.wav\", gain: 0dB\n\
@@ -2883,7 +2891,7 @@ mod tests {
 
         let text = serialize(&project);
         assert!(text.contains("@kit basic"), "{text}");
-        assert!(text.contains("pad kick | note: C2"), "{text}");
+        assert!(text.contains("pad kick | note: 36"), "{text}");
         assert!(
             text.contains("layer snare | low: 1, high: 63, sample: \"samples/snare_soft_b.wav\""),
             "{text}"
@@ -3664,7 +3672,7 @@ mod tests {
         assert!(!old.muted);
     }
     #[test]
-    fn authored_point_positions_follow_numeric_changes_and_round_trip_programmatically() {
+    fn authored_point_positions_follow_numeric_changes() {
         let source = "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope:\n    @0s -3dB\n    @2s 0dB\n@vocal_tune lead | clip: vox\n  @0.480s A3 amount=100%\n@track tape | instrument: audio/clip\n";
         let mut project = parser::parse(source).unwrap();
         project.audio_clip_mut(0).unwrap().gain_envelope[1].position = 1.0;
@@ -3675,13 +3683,17 @@ mod tests {
         assert!(!text.contains("@2s 0dB"), "{text}");
         assert!(!text.contains("@0.480s"), "{text}");
         let reopened = parser::parse(&text).unwrap();
+        let reopened_points = &reopened.audio_clip(0).unwrap().gain_envelope;
+        assert_eq!(reopened_points.len(), 2);
+        assert_eq!(reopened_points[0].position, 0.0);
+        assert_eq!(reopened_points[0].gain_db, -3.0);
+        assert_eq!(reopened_points[1].position, 1.0);
+        assert_eq!(reopened_points[1].gain_db, 0.0);
+        let reopened_note = &reopened.properties.vocal_tunes[0].notes[0];
+        assert!((reopened_note.at - 1.5).abs() < 1e-12);
         assert_eq!(
-            reopened.audio_clip(0).unwrap().gain_envelope,
-            project.audio_clip(0).unwrap().gain_envelope
-        );
-        assert_eq!(
-            reopened.properties.vocal_tunes,
-            project.properties.vocal_tunes
+            reopened_note.target,
+            project.properties.vocal_tunes[0].notes[0].target
         );
 
         let mut programmatic = parser::parse("@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n@track tape | instrument: audio/clip\n").unwrap();
@@ -3692,12 +3704,18 @@ mod tests {
                 authored_position: None,
             },
             crate::ast::GainEnvelopePoint {
-                position: 1.0,
+                position: 4.0,
                 gain_db: -6.0,
                 authored_position: None,
             },
         ];
-        let roundtripped = parser::parse(&serialize(&programmatic)).unwrap();
-        assert_eq!(roundtripped, programmatic);
+        let first = serialize(&programmatic);
+        assert!(first.contains("@0s 0dB\n    @4s -6dB"), "{first}");
+        let reopened = parser::parse(&first).unwrap();
+        assert_eq!(serialize(&reopened), first);
+        let points = &reopened.audio_clip(0).unwrap().gain_envelope;
+        assert_eq!(points[0].position, 0.0);
+        assert_eq!(points[1].position, 4.0);
+        assert_eq!(points[1].gain_db, -6.0);
     }
 }

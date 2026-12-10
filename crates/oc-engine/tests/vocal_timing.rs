@@ -455,7 +455,7 @@ fn a_moved_note_lands_within_five_ms_and_keeps_its_pitch() {
         let measured = timing.measured.expect("measured");
         let position = measured.audible_start_s;
         let residual_ms = (position - input_onset - move_ms / 1000.0) * 1000.0;
-        // The note is stored with `tgt=+100ct` too, so this proves a note can
+        // The note is stored with a `+100ct` target too, so this proves a note can
         // be retuned and moved at once.
         let retuned = 220.0 * 2f64.powf(100.0 / 1_200.0);
         let pitch = cents(measured_f0(&baked, position + 0.15, retuned), retuned);

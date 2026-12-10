@@ -29,8 +29,10 @@ pub struct ClipLane {
     stereo_offset: [usize; 2],
     gain: f32,
     fades: crate::audio_clip::ClipFades,
-    /// Optional point envelope over the clip length.
+    /// Optional point envelope in original-file seconds.
     points: crate::audio_clip::ClipGainEnvelope,
+    /// Project sample rate used to map output frames back to source seconds.
+    sample_rate: u32,
     /// Project-rate interleaved stereo owned for the whole project load.
     samples: ClipPcm,
     playback_pin: Option<Arc<PlaybackPin>>,
@@ -89,6 +91,7 @@ impl ClipLane {
             gain: 10.0_f32.powf(clip.gain_db as f32 / 20.0) * if clip.invert { -1.0 } else { 1.0 },
             fades: crate::audio_clip::ClipFades::new(clip, sample_rate),
             points: crate::audio_clip::ClipGainEnvelope::new(clip),
+            sample_rate,
             samples,
             playback_pin: None,
             media: Some(media),
@@ -108,6 +111,7 @@ impl ClipLane {
             gain: 1.0,
             fades: Default::default(),
             points: Default::default(),
+            sample_rate: 1,
             samples: ClipPcm::Resident(Arc::new(Vec::new())),
             playback_pin: None,
             media: None,
@@ -145,8 +149,33 @@ impl ClipLane {
             return Ok(());
         }
         let range = (first - self.start) as usize..(last - self.start) as usize;
+        let placement = self.placement;
+        let sample_rate = self.sample_rate;
         let envelope = |frame| {
-            crate::audio_clip::clip_gain(self.gain, self.fades, frame, self.frames, &self.points)
+            let logical = if placement.loop_frames > 0 {
+                frame % placement.loop_frames
+            } else {
+                frame
+            };
+            let slice = if placement.loop_frames > 0 {
+                placement.loop_frames
+            } else {
+                placement.frames
+            };
+            let source_frame = if placement.reverse {
+                placement.offset + slice.saturating_sub(1 + logical)
+            } else {
+                placement.offset + logical
+            };
+            let source_seconds = source_frame as f64 / f64::from(sample_rate);
+            crate::audio_clip::clip_gain(
+                self.gain,
+                self.fades,
+                frame,
+                self.frames,
+                &self.points,
+                source_seconds,
+            )
         };
         let destination = |frame| ((self.start + frame as u64 - chunk_start) as usize) * 2;
         let error = |error| format!("Audio clip '{}': {error}", self.name);

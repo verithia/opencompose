@@ -92,8 +92,13 @@ fn muted_and_unmuted_objects_stay_distinct_and_solo_is_not_serialized() {
     assert!(muted.tracks[0].mix.mute);
     assert!(!plain.tracks[0].mix.mute);
     assert_ne!(muted.tracks[0].mix, plain.tracks[0].mix);
-    assert!(muted_text.contains("mute"), "{muted_text}");
-    assert!(!plain_text.contains("mute"), "{plain_text}");
+    assert!(
+        muted_text
+            .lines()
+            .any(|line| line == "@track lead | instrument: synth/lead, mute"),
+        "{muted_text}"
+    );
+    assert!(!plain_text.contains(", mute"), "{plain_text}");
     let mut soloed = plain.clone();
     soloed.tracks[0].mix.solo = true;
     soloed.buses.clear();

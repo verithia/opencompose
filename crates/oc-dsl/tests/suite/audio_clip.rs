@@ -41,12 +41,11 @@ fn audio_clip_round_trips_through_parse_and_format() {
     assert_eq!(intro.time_range.end, oc_dsl::ast::BarBeat::new(5, 1, 0));
 
     let formatted = serialize(&project);
-    assert!(formatted.contains("@audio_clip intro [1:1 - 5:1] | track: tape"));
-    assert!(formatted.contains("file: \"media/intro.wav\""));
-    assert!(formatted.contains("offset: 0.25s"));
-    assert!(formatted.contains("gain: -3dB"));
-    assert!(formatted.contains("fade_in: 0.005s"));
-    assert!(formatted.contains("fade_out: 1.5s"));
+    assert!(
+        formatted.lines().any(|line| line
+            == "@audio_clip intro [1:1 - 5:1] | track: tape, file: \"media/intro.wav\", offset: 0.25s, gain: -3dB, fade_in: 0.005s, fade_out: 1.5s"),
+        "{formatted}"
+    );
     assert_eq!(round_trip(&project), project);
     assert_eq!(serialize(&round_trip(&project)), formatted);
 }
@@ -114,10 +113,16 @@ fn stretch_parameters_round_trip() {
     assert!(follow.tempo_follow);
 
     let formatted = serialize(&project);
-    assert!(formatted.contains("stretch: 1.25"), "{formatted}");
-    assert!(formatted.contains("mode: percussive"), "{formatted}");
-    assert!(formatted.contains("mode: off"), "{formatted}");
-    assert!(formatted.contains("tempo_follow: true"), "{formatted}");
+    assert!(
+        formatted.lines().any(|line| line
+            == "@audio_clip fast [1:1 - 5:1] | track: tape, file: \"media/intro.wav\", stretch: 1.25, mode: percussive"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.lines().any(|line| line
+            == "@audio_clip follow [9:1 - 10:1] | track: tape, file: \"media/outro.flac\", mode: off, tempo_follow: true"),
+        "{formatted}"
+    );
     assert_eq!(round_trip(&project), project);
     assert_eq!(serialize(&round_trip(&project)), formatted);
 }
@@ -134,11 +139,10 @@ fn take_fields_round_trip_and_are_omitted_when_unset() {
 @project "Takes"
   tempo: 120
 
-@audio_clip take2 [1:1 - 3:1] | track: tape
+@audio_clip take2 [1:1 - 3:1] | track: tape, mute
   file: "media/take-vox-2.wav"
   take_group: "vox take 42"
   take: 2
-  muted: true
 
 @track tape | instrument: audio/clip
 "#;
@@ -149,11 +153,10 @@ fn take_fields_round_trip_and_are_omitted_when_unset() {
     assert!(clip.muted);
     let formatted = serialize(&project);
     assert!(
-        formatted.contains("take_group: \"vox take 42\""),
+        formatted.lines().any(|line| line
+            == "@audio_clip take2 [1:1 - 3:1] | track: tape, file: \"media/take-vox-2.wav\", take_group: \"vox take 42\", take: 2, mute"),
         "{formatted}"
     );
-    assert!(formatted.contains("take: 2"), "{formatted}");
-    assert!(formatted.contains("mute"), "{formatted}");
     assert!(!formatted.contains("muted:"), "{formatted}");
     assert_eq!(round_trip(&project), project);
     assert_eq!(serialize(&round_trip(&project)), formatted);
@@ -178,6 +181,16 @@ fn take_fields_are_json_compatible_in_both_directions() {
     assert!(json.contains("\"take_group\":\"vox take 7\""), "{json}");
     let restored: Project = serde_json::from_str(&json).unwrap();
     assert_eq!(restored, with_takes);
+}
+
+#[test]
+fn old_muted_property_is_refused() {
+    let source = "@project\n@audio_clip take2 [1:1 - 3:1] | track: tape\n  file: \"a.wav\"\n  muted: true\n@track tape | instrument: audio/clip\n";
+    let error = parse(source)
+        .expect_err("muted: is a removed spelling")
+        .to_string();
+    assert!(error.contains("line 4"), "{error}");
+    assert!(error.contains("mute"), "{error}");
 }
 
 #[test]

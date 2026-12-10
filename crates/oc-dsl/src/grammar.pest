@@ -40,6 +40,9 @@ project_header = {
     project_property*
 }
 
+// An `@` position marker touches its operand (SPEC §4.1).
+at_sign = @{ "@" ~ !(" " | "\t" | "\r" | "\n" | "/") }
+
 project_property_list = { project_header_property ~ ("," ~ project_header_property)* }
 
 project_header_property = _{
@@ -62,9 +65,13 @@ project_property = {
     project_point_line
 }
 
-project_point_line = { "@" ~ position_expr ~ project_point_value }
+project_point_line = { at_sign ~ !project_block_keyword ~ position_expr ~ project_point_value }
+project_block_keyword = _{
+    ("project" | "audio_clip" | "vocal_tune" | "vocal_harmony" | "control_source" | "control_link" | "kit" | "preset" | "pattern" | "track" | "bus" | "master" | "section" | "marker" | "group") ~
+    !(ASCII_ALPHANUMERIC | "_")
+}
 project_point_value = _{ time_signature | key_signature | tempo_point_value }
-tempo_point_value = ${ number ~ unit_gap ~ ("bpm" ~ unit_end)? }
+tempo_point_value = ${ number ~ unit_gap ~ (("bpm" ~ unit_end) | unit_end) }
 
 picture_clock_prop = { "picture_clock:" ~ "{" ~ "rate:" ~ string_literal ~ "," ~ "origin:" ~ string_literal ~ "}" }
 
@@ -73,7 +80,7 @@ playlist_row_name = { integer ~ "=" ~ string_literal }
 
 tempo_prop     = { "tempo:" ~ tempo_point_value }
 time_sig_prop  = { "time_signature:" ~ time_signature }
-key_prop       = { "key:" ~ key_signature }
+key_prop       = { "key:" ~ key_signature? }
 swing_prop     = { "swing:" ~ percentage }
 swing_subdivision_prop = { "swing_subdivision:" ~ swing_subdivision_value }
 swing_subdivision_value = @{ "8th" | "16th" }
@@ -172,7 +179,6 @@ audio_clip_prop = _{
     audio_clip_preserve_formants_prop |
     audio_clip_take_group_prop |
     audio_clip_take_prop |
-    audio_clip_muted_prop |
     audio_clip_mute_flag
 }
 
@@ -195,7 +201,7 @@ audio_clip_stereo_offset_prop = { "stereo_offset:" ~ signed_time_value }
 audio_clip_loop_prop     = { "loop:" ~ time_value }
 audio_clip_gain_prop     = { "gain:" ~ db_value }
 audio_clip_gain_envelope_prop = { "gain_envelope:" ~ gain_envelope_point_line+ }
-gain_envelope_point_line = { "@" ~ source_time_expr ~ db_value }
+gain_envelope_point_line = { at_sign ~ source_time_expr ~ db_value }
 audio_clip_gain_interpolation_prop = { "gain_envelope_interpolation:" ~ audio_clip_gain_interpolation }
 audio_clip_gain_interpolation = { "decibels" | "linear_amplitude" }
 audio_clip_fade_in_prop  = { "fade_in:" ~ time_value }
@@ -217,7 +223,6 @@ audio_clip_formant_prop = { "formant:" ~ signed_number }
 audio_clip_preserve_formants_prop = { "preserve_formants:" ~ boolean }
 audio_clip_take_group_prop = { "take_group:" ~ string_literal }
 audio_clip_take_prop     = { "take:" ~ integer }
-audio_clip_muted_prop    = { "muted:" ~ boolean }
 audio_clip_mute_flag     = @{ "mute" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 audio_clip_stretch_mode = @{ "off" | "percussive" | "musical" | "varispeed" }
@@ -256,7 +261,7 @@ control_release_prop = { "release" ~ ":" ~ time_value }
 
 control_lfo_prop = { "lfo" ~ ":" ~ control_lfo }
 control_lfo = { "none" | control_lfo_shape ~ control_lfo_rate? }
-control_lfo_rate = { "@" ~ freq_value }
+control_lfo_rate = { at_sign ~ freq_value }
 control_lfo_shape = @{ "sine" | "triangle" | "square" | "saw" }
 
 control_lfo_depth_prop = { "lfo_depth" ~ ":" ~ number }
@@ -357,7 +362,7 @@ vocal_tune_vibrato_prop = { "vibrato:" ~ vocal_tune_vibrato_value }
 vocal_tune_vibrato_value = @{ "preserve" | "flatten" | "scale" }
 
 vocal_tune_point_line = {
-    "@" ~ source_time_expr ~ vocal_note_target? ~ vocal_note_attr*
+    at_sign ~ source_time_expr ~ vocal_note_target? ~ vocal_note_attr*
 }
 
 vocal_note_target = @{
@@ -593,7 +598,7 @@ track_content = {
 stray_pedal_line = { note_position ~ "pedal" ~ pedal_state }
 
 performance_block = { "performance:" ~ "{" ~ performance_event* ~ "}" }
-performance_event = { "@" ~ number ~ "ch" ~ integer ~ identifier ~ signed_integer ~ signed_integer? ~ ";" }
+performance_event = { at_sign ~ number ~ "ch" ~ integer ~ identifier ~ signed_integer ~ signed_integer? ~ ";" }
 
 // === Instrument Path ===
 
@@ -607,7 +612,7 @@ instrument_path = @{
 // === Mix ===
 
 mix_line = {
-    "mix:" ~ ("|" ~ mix_property_list)? ~ mix_property*
+    "mix:" ~ "|" ~ mix_property_list
 }
 
 mix_property_list = {
@@ -620,9 +625,7 @@ mix_property = {
     pan_prop |
     pan_law_prop |
     send_prop |
-    track_mute_flag |
     display_name_prop |
-    color_prop |
     solo_safe_prop |
     polarity_prop |
     pdc_prop |
@@ -782,7 +785,7 @@ hs = _{ " " | "\t" }
 
 grace_prefix = { "@grace" }
 
-note_position = { "@" ~ position_expr }
+note_position = { at_sign ~ position_expr }
 
 // A chord sounds its pitches together: one duration, dynamic and modifier set
 // for every member. The token is bounded to one line so a missing `]` cannot
@@ -1145,7 +1148,7 @@ master_content = {
 }
 
 loudness_prop = { "loudness:" ~ loudness_value }
-loudness_value = ${ signed_number ~ unit_gap ~ ("LUFS" | "Lufs" | "lufs" | "dB") ~ unit_end }
+loudness_value = ${ signed_number ~ unit_gap ~ "LUFS" ~ unit_end }
 
 gain_automation_line = {
     "gain_automation:" ~ gain_interpolation ~ gain_ppq? ~ time_range ~ automation_playlist_lane? ~ automation_discontinuities? ~ automation_value_mapping? ~ "{" ~ automation_points ~ "}"
@@ -1173,7 +1176,7 @@ sound_flag_value = @{
 }
 
 // === Marker (a named point on the timeline) ===
-marker_block = { "@marker" ~ name ~ "@" ~ position_expr }
+marker_block = { "@marker" ~ name ~ at_sign ~ position_expr }
 
 // === Clip Group (clips that move and select as one unit) ===
 // Members are clip identifiers; `[start - end]` spans stay on the clips.
@@ -1199,11 +1202,9 @@ param_key = @{ identifier ~ ("." ~ (ASCII_ALPHANUMERIC | "_")+)* }
 
 // === Primitive Value Types ===
 
-time_signature = { integer ~ "/" ~ integer }
+time_signature = ${ integer ~ "/" ~ integer ~ !(ASCII_ALPHANUMERIC | "_") }
 
-key_signature = {
-    note_name ~ accidental? ~ key_mode
-}
+key_signature = ${ note_name ~ accidental? ~ unit_gap ~ key_mode ~ !(ASCII_ALPHANUMERIC | "_") }
 
 key_mode = @{ "major" | "minor" | "maj" | "min" }
 

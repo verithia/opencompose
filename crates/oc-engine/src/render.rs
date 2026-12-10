@@ -2719,7 +2719,7 @@ mod tests {
     fn loudness_target_reaches_target_and_reports_gain() {
         let sample_rate = 48_000;
         let mut samples = sine_mix(sample_rate, 5, 0.1);
-        let project = oc_dsl::parse("@project\n@master\n  loudness: -14dB\n").unwrap();
+        let project = oc_dsl::parse("@project\n@master\n  loudness: -14LUFS\n").unwrap();
         let report = super::normalise_loudness(&project, &mut samples, sample_rate)
             .unwrap()
             .unwrap();
@@ -2739,7 +2739,7 @@ mod tests {
     fn loudness_target_limiter_holds_ceiling_and_trims_the_residual() {
         let sample_rate = 48_000;
         let mut samples = transient_mix(sample_rate, 5);
-        let project = oc_dsl::parse("@project\n@master\n  loudness: -12dB\n").unwrap();
+        let project = oc_dsl::parse("@project\n@master\n  loudness: -12LUFS\n").unwrap();
         let report = super::normalise_loudness(&project, &mut samples, sample_rate)
             .unwrap()
             .unwrap();
@@ -2771,7 +2771,7 @@ mod tests {
         let sample_rate = 48_000;
         let mut first = transient_mix(sample_rate, 3);
         let mut second = first.clone();
-        let project = oc_dsl::parse("@project\n@master\n  loudness: -12dB\n").unwrap();
+        let project = oc_dsl::parse("@project\n@master\n  loudness: -12LUFS\n").unwrap();
         let first_report = super::normalise_loudness(&project, &mut first, sample_rate)
             .unwrap()
             .unwrap();

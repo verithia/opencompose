@@ -360,3 +360,96 @@ fn project_header_and_point_line_source_spans_stay_accurate() {
         name_range.start.character + "\"Ferry 😀\"".encode_utf16().count() as u32
     );
 }
+
+#[test]
+fn map_lines_do_not_swallow_top_level_blocks_named_like_keys() {
+    let preset = "@project\n  tempo: 120\n@preset Cmaj7_pad | source: builtin\n  plugin: \"builtin.open_synth\"\n";
+    let project = parse(preset).expect("preset named like a key signature parses");
+    assert_eq!(project.presets[0].name, "Cmaj7_pad");
+
+    let bus = "@project\n  key: C major\n@bus Dminor_x\n  routes: [master]\n";
+    let project = parse(bus).expect("bus named like a key signature parses");
+    assert_eq!(project.buses[0].name, "Dminor_x");
+}
+
+#[test]
+fn change_lines_must_directly_follow_their_start_value_or_siblings() {
+    for source in [
+        "@project\n  tempo: 120\n  swing: 50%\n    @17:1 100\n",
+        "@project\n  time_signature: 4/4\n  export: {container: wav}\n    @29:1 7/8\n",
+        "@project\n  key: D minor\n  swing: 50%\n    @17:1 F major\n",
+    ] {
+        let (line, col, message) = syntax_error(source);
+        assert_eq!(line, 4, "{source} -> {line}:{col} {message}");
+        assert!(col > 1);
+        assert!(message.contains("directly follow"), "{message}");
+    }
+}
+
+#[test]
+fn duplicate_project_properties_are_refused_in_header_and_body() {
+    for source in [
+        "@project | tempo: 120\n  tempo: 130\n",
+        "@project\n  swing: 40%\n  swing: 50%\n",
+        "@project | swing: 40% tempo: 120\n",
+    ] {
+        let (line, col, message) = syntax_error(source);
+        assert!(line >= 1, "{source} -> {col}:{message}");
+        assert!(col > 1);
+        assert!(
+            message.contains("duplicate property")
+                || message.contains("line")
+                || message.contains("comma"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn key_map_without_a_base_key_round_trips() {
+    let source = "@project\n  tempo: 120\n  key:\n    @17:1 F major\n";
+    let project = parse(source).expect("bare key point block parses");
+    assert!(project.properties.key.is_none());
+    assert_eq!(project.properties.key_map.len(), 1);
+    let text = serialize(&project);
+    assert!(
+        text.lines().any(|line| line == "  key:")
+            && text.lines().any(|line| line.trim() == "@17:1 F major"),
+        "{text}"
+    );
+    let reopened = parse(&text).expect("serialized bare key map parses");
+    assert_eq!(reopened, project);
+    assert_eq!(serialize(&reopened), text);
+}
+
+#[test]
+fn tempo_point_offset_quarters_is_not_dropped() {
+    let source = "@project\n  tempo: 120\n    @1:1 100\n";
+    let mut project = parse(source).expect("project parses");
+    project.properties.tempo_map[0].offset_quarters = 0.125;
+    let original_quarter = project.properties.tempo_map[0]
+        .position
+        .resolve_musical_exact(Some(&project.properties))
+        .unwrap()
+        .to_f64()
+        + project.properties.tempo_map[0].offset_quarters;
+    let text = serialize(&project);
+    assert!(text.contains("@1:1+0.125q 100"), "{text}");
+    let reopened = parse(&text).expect("serialized tempo residual parses");
+    let point = &reopened.properties.tempo_map[0];
+    let reopened_quarter = point
+        .position
+        .resolve_musical_exact(Some(&reopened.properties))
+        .unwrap()
+        .to_f64()
+        + point.offset_quarters;
+    assert!((reopened_quarter - original_quarter).abs() < 1e-12);
+    assert_eq!(serialize(&reopened), text);
+}
+
+#[test]
+fn project_point_lines_refuse_a_space_after_the_at_sign() {
+    let (line, col, _) = syntax_error("@project\n  tempo: 120\n    @ 17:1 100\n");
+    assert_eq!(line, 3);
+    assert!(col > 1);
+}

@@ -8,6 +8,8 @@
 //! 3. Add `parse_xxx` function here
 //! 4. Wire it into the parent parse function
 
+use std::collections::HashSet;
+
 use pest::Parser;
 use pest_derive::Parser;
 
@@ -61,6 +63,354 @@ impl ParseEnv {
     fn base_tempo(&self) -> crate::units::Rational {
         self.tempo_at_quarter(0.0)
     }
+}
+
+fn mark_once(
+    seen: &mut HashSet<&'static str>,
+    pair: &Pair,
+    key: &'static str,
+) -> Result<(), ParseError> {
+    if !seen.insert(key) {
+        let (line, col) = pair.line_col();
+        return Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!("duplicate property `{key}`; write each key once"),
+        });
+    }
+    Ok(())
+}
+
+fn source_line_col(source: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(source.len());
+    let before = &source[..offset];
+    let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let col = source[line_start..offset].chars().count() + 1;
+    (line, col)
+}
+
+fn pair_token_end(source: &str, pair: &Pair) -> usize {
+    let span = pair.as_span();
+    let text = source
+        .get(span.start()..span.end())
+        .unwrap_or(span.as_str());
+    let trimmed = text.trim_end_matches(char::is_whitespace);
+    span.start() + trimmed.len()
+}
+
+fn ensure_line_after(source: &str, end: usize, message: &str) -> Result<(), ParseError> {
+    let end = end.min(source.len());
+    let rest = &source[end..];
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty()
+        || trimmed.starts_with('\n')
+        || trimmed.starts_with('\r')
+        || trimmed.starts_with("//")
+    {
+        return Ok(());
+    }
+    let offset = end + (rest.len() - trimmed.len());
+    let (line, col) = source_line_col(source, offset);
+    Err(ParseError::Syntax {
+        line,
+        col,
+        message: message.to_string(),
+    })
+}
+
+fn ensure_gap_newline(
+    source: &str,
+    left_end: usize,
+    right_start: usize,
+    message: &str,
+) -> Result<(), ParseError> {
+    let gap = source.get(left_end..right_start).unwrap_or("");
+    if gap.contains('\n') || gap.contains('\r') {
+        return Ok(());
+    }
+    let (line, col) = source_line_col(source, right_start);
+    Err(ParseError::Syntax {
+        line,
+        col,
+        message: message.to_string(),
+    })
+}
+
+fn is_line_end_property_list(rule: Rule) -> bool {
+    matches!(
+        rule,
+        Rule::project_property_list
+            | Rule::track_prop_list
+            | Rule::pattern_inline_props
+            | Rule::preset_prop_list
+            | Rule::kit_prop_list
+            | Rule::bus_prop_list
+            | Rule::master_prop_list
+            | Rule::section_prop_list
+            | Rule::audio_clip_prop_list
+            | Rule::vocal_tune_prop_list
+            | Rule::vocal_harmony_prop_list
+            | Rule::control_source_props
+            | Rule::phrase_prop_list
+            | Rule::group_members_prop
+            | Rule::control_link_target_body
+            | Rule::mix_property_list
+    )
+}
+
+fn validate_line_layout(pair: &Pair, source: &str) -> Result<(), ParseError> {
+    let rule = pair.as_rule();
+    if is_line_end_property_list(rule) || rule == Rule::control_link_source {
+        ensure_line_after(
+            source,
+            pair_token_end(source, pair),
+            "properties on one line must be separated by commas; write the next item on a new line",
+        )?;
+    }
+    let children: Vec<Pair> = pair
+        .clone()
+        .into_inner()
+        .filter(|child| child.as_rule() != Rule::EOI)
+        .collect();
+    match rule {
+        Rule::project => {
+            for pair in children.windows(2) {
+                ensure_gap_newline(
+                    source,
+                    pair_token_end(source, &pair[0]),
+                    pair[1].as_span().start(),
+                    "top-level blocks start on their own line",
+                )?;
+            }
+        }
+        Rule::project_header => {
+            let mut header_end = pair.as_span().start() + "@project".len();
+            for child in &children {
+                match child.as_rule() {
+                    Rule::string_literal => header_end = pair_token_end(source, child),
+                    Rule::project_property_list => header_end = pair_token_end(source, child),
+                    Rule::project_property => {
+                        ensure_gap_newline(
+                            source,
+                            header_end,
+                            child.as_span().start(),
+                            "project properties start on their own line",
+                        )?;
+                        header_end = pair_token_end(source, child);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Rule::track_block => {
+            let mut previous_end = None;
+            for child in &children {
+                match child.as_rule() {
+                    Rule::track_header => previous_end = Some(pair_token_end(source, child)),
+                    Rule::track_content => {
+                        if let Some(end) = previous_end {
+                            ensure_gap_newline(
+                                source,
+                                end,
+                                child.as_span().start(),
+                                "track content starts on its own line",
+                            )?;
+                        }
+                        previous_end = Some(pair_token_end(source, child));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Rule::bus_block => {
+            let mut previous_end = None;
+            for child in &children {
+                match child.as_rule() {
+                    Rule::bus_header => previous_end = Some(pair_token_end(source, child)),
+                    Rule::bus_content => {
+                        if let Some(end) = previous_end {
+                            ensure_gap_newline(
+                                source,
+                                end,
+                                child.as_span().start(),
+                                "bus content starts on its own line",
+                            )?;
+                        }
+                        previous_end = Some(pair_token_end(source, child));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Rule::master_block => {
+            let mut previous_end = pair.as_span().start() + "@master".len();
+            for child in &children {
+                match child.as_rule() {
+                    Rule::master_prop_list => previous_end = pair_token_end(source, child),
+                    Rule::master_content => {
+                        ensure_gap_newline(
+                            source,
+                            previous_end,
+                            child.as_span().start(),
+                            "master content starts on its own line",
+                        )?;
+                        previous_end = pair_token_end(source, child);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Rule::preset_block => check_block_body_lines(
+            source,
+            &children,
+            pair.as_span().start() + "@preset".len(),
+            |rule| rule == Rule::preset_content,
+            "preset content starts on its own line",
+        )?,
+        Rule::kit_block => check_block_body_lines(
+            source,
+            &children,
+            pair.as_span().start() + "@kit".len(),
+            |rule| rule == Rule::kit_content,
+            "kit content starts on its own line",
+        )?,
+        Rule::audio_clip_block => check_block_body_lines(
+            source,
+            &children,
+            pair.as_span().start() + "@audio_clip".len(),
+            |rule| rule == Rule::audio_clip_content,
+            "audio clip content starts on its own line",
+        )?,
+        Rule::vocal_tune_block => check_block_body_lines(
+            source,
+            &children,
+            pair.as_span().start() + "@vocal_tune".len(),
+            |rule| rule == Rule::vocal_tune_body_item,
+            "vocal tune content starts on its own line",
+        )?,
+        Rule::vocal_harmony_block => check_block_body_lines(
+            source,
+            &children,
+            pair.as_span().start() + "@vocal_harmony".len(),
+            |rule| rule == Rule::vocal_harmony_body_item,
+            "vocal harmony content starts on its own line",
+        )?,
+        Rule::section_block => check_block_body_lines(
+            source,
+            &children,
+            pair.as_span().start() + "@section".len(),
+            |rule| {
+                matches!(
+                    rule,
+                    Rule::repeat_line | Rule::label_line | Rule::flags_line
+                )
+            },
+            "section content starts on its own line",
+        )?,
+        Rule::control_source_block => check_block_body_lines(
+            source,
+            &children,
+            pair.as_span().start() + "@control_source".len(),
+            |rule| rule == Rule::control_source_prop,
+            "control source properties start on their own line",
+        )?,
+        Rule::control_link_block => check_block_body_lines(
+            source,
+            &children,
+            pair.as_span().start() + "@control_link".len(),
+            |rule| rule == Rule::control_link_content,
+            "control link rows start on their own line",
+        )?,
+        Rule::pattern_def_block => check_block_body_lines(
+            source,
+            &children,
+            pair.as_span().start() + "@pattern".len(),
+            |rule| rule == Rule::pattern_def_content,
+            "pattern content starts on its own line",
+        )?,
+        Rule::phrase_block => {
+            let mut previous_end = None;
+            let mut previous_body = None;
+            for child in &children {
+                match child.as_rule() {
+                    Rule::phrase_header => previous_end = Some(pair_token_end(source, child)),
+                    Rule::phrase_prop | Rule::phrase_event => {
+                        if let Some(end) = previous_end {
+                            let allow_same_line = child.as_rule() == Rule::phrase_event
+                                && previous_body == Some(Rule::phrase_event);
+                            if !allow_same_line {
+                                ensure_gap_newline(
+                                    source,
+                                    end,
+                                    child.as_span().start(),
+                                    "phrase content starts on its own line",
+                                )?;
+                            }
+                        }
+                        previous_body = Some(child.as_rule());
+                        previous_end = Some(pair_token_end(source, child));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Rule::pattern_block => {
+            let mut previous_end = None;
+            for child in &children {
+                match child.as_rule() {
+                    Rule::pattern_header => previous_end = Some(pair_token_end(source, child)),
+                    Rule::pattern_event => {
+                        if let Some(end) = previous_end {
+                            ensure_gap_newline(
+                                source,
+                                end,
+                                child.as_span().start(),
+                                "pattern hits start on their own line",
+                            )?;
+                        }
+                        previous_end = Some(pair_token_end(source, child));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Rule::audio_clip_gain_envelope_prop => {
+            let mut previous_end = pair.as_span().start() + "gain_envelope:".len();
+            for child in &children {
+                if child.as_rule() == Rule::gain_envelope_point_line {
+                    ensure_gap_newline(
+                        source,
+                        previous_end,
+                        child.as_span().start(),
+                        "envelope points start on their own line",
+                    )?;
+                    previous_end = pair_token_end(source, child);
+                }
+            }
+        }
+        _ => {}
+    }
+    for child in &children {
+        validate_line_layout(child, source)?;
+    }
+    Ok(())
+}
+
+fn check_block_body_lines(
+    source: &str,
+    children: &[Pair],
+    mut header_end: usize,
+    is_body: impl Fn(Rule) -> bool,
+    message: &str,
+) -> Result<(), ParseError> {
+    for child in children {
+        if is_body(child.as_rule()) {
+            ensure_gap_newline(source, header_end, child.as_span().start(), message)?;
+        }
+        header_end = pair_token_end(source, child);
+    }
+    Ok(())
 }
 
 fn located_position_error(
@@ -141,7 +491,7 @@ pub fn parse(source: &str) -> Result<Project, ParseError> {
     let pairs = OcpParser::parse(Rule::project, source).map_err(|error| refuse(source, &error))?;
 
     let project_pair = pairs.into_iter().next().unwrap();
-    parse_project_with_map(project_pair, None, None)
+    parse_project_with_map(project_pair, None, None, source)
 }
 
 /// Parse a project and return its non-fatal authoring warnings alongside it.
@@ -149,7 +499,7 @@ pub fn parse_with_warnings(source: &str) -> Result<(Project, Vec<ParseWarning>),
     let pairs = OcpParser::parse(Rule::project, source).map_err(|error| refuse(source, &error))?;
     let project_pair = pairs.into_iter().next().unwrap();
     let sink = WarningSink::default();
-    let project = parse_project_with_map(project_pair, None, Some(sink.clone()))?;
+    let project = parse_project_with_map(project_pair, None, Some(sink.clone()), source)?;
     Ok((project, finish_warnings(source, take_warnings(&sink))))
 }
 
@@ -160,7 +510,7 @@ pub fn parse_with_authoring_warnings(
     let pairs = OcpParser::parse(Rule::project, source).map_err(|error| refuse(source, &error))?;
     let project_pair = pairs.into_iter().next().unwrap();
     let sink = WarningSink::default();
-    let project = parse_project_with_map(project_pair, None, Some(sink.clone()))?;
+    let project = parse_project_with_map(project_pair, None, Some(sink.clone()), source)?;
     Ok((
         project,
         finish_strict_warnings(source, take_warnings(&sink)),
@@ -177,7 +527,7 @@ pub fn parse_document(
     let pair = pairs.into_iter().next().unwrap();
     source_map::check_tree(pair.clone(), limits)?;
     let sink = WarningSink::default();
-    let project = parse_project_with_map(pair, Some(&mut recorder), Some(sink.clone()))?;
+    let project = parse_project_with_map(pair, Some(&mut recorder), Some(sink.clone()), source)?;
     Ok(crate::source_map::ParsedDocument::new(
         project,
         source,
@@ -288,14 +638,37 @@ fn refuse(source: &str, error: &pest::error::Error<Rule>) -> ParseError {
             message,
         };
     }
-    if let Some(text) = source.split(['\n', '\r']).nth(line.saturating_sub(1))
-        && (text.contains("- plugin:") || text.trim_start().starts_with("plugin:"))
-    {
-        return ParseError::Syntax {
-            line,
-            col,
-            message: "hosted effects are written `plugin(\"id\")`, not `plugin:\"id\"`".into(),
-        };
+    if let Some(text) = source.split(['\n', '\r']).nth(line.saturating_sub(1)) {
+        if text.trim_start().starts_with("- plugin:") {
+            return ParseError::Syntax {
+                line,
+                col,
+                message: "hosted effects are written `plugin(\"id\")`, not `plugin:\"id\"`".into(),
+            };
+        }
+        if let Some(offset) = text.find("loudness:") {
+            let rest = &text[offset + "loudness:".len()..];
+            if rest.trim_end().ends_with("dB") {
+                let unit_col = text[..offset + "loudness:".len() + rest.rfind("dB").unwrap_or(0)]
+                    .chars()
+                    .count()
+                    + 1;
+                let value = rest.trim();
+                let number = value.trim_end_matches("dB").trim();
+                return ParseError::Syntax {
+                    line,
+                    col: unit_col,
+                    message: format!("loudness uses `LUFS`, not dB; write `{number}LUFS`"),
+                };
+            }
+        }
+        if text.trim_start().starts_with("muted:") {
+            return ParseError::Syntax {
+                line,
+                col: text.len() - text.trim_start().len() + 1,
+                message: "audio clips use the `mute` flag, not `muted:`".into(),
+            };
+        }
     }
     let message = misplaced_block_content(source, line, col)
         .unwrap_or_else(|| error.variant.message().to_string());
@@ -603,10 +976,19 @@ fn unwrap_project_property(pair: Pair) -> Pair {
 }
 
 fn project_point_parts(pair: Pair) -> (Pair, Pair) {
-    let mut inner = pair.into_inner();
-    let position = inner.next().expect("point position");
-    let value = inner.next().expect("point value");
-    (position, value)
+    let mut position = None;
+    let mut value = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::at_sign => {}
+            Rule::position_expr => position = Some(child),
+            _ => value = Some(child),
+        }
+    }
+    (
+        position.expect("point position"),
+        value.expect("point value"),
+    )
 }
 
 fn explain_point_value_mismatch(anchor: ProjectAnchor, value: &Pair) -> String {
@@ -634,7 +1016,9 @@ fn parse_project_with_map(
     pair: Pair,
     mut recorder: Option<&mut source_map::Recorder<'_>>,
     sink: Option<WarningSink>,
+    source: &str,
 ) -> Result<Project, ParseError> {
+    validate_line_layout(&pair, source)?;
     let mut name = None;
     let mut ocp_version = None;
     let mut properties = ProjectProperties::default();
@@ -688,6 +1072,28 @@ fn parse_project_with_map(
                         _ => {}
                     }
                 }
+                let mut project_seen = HashSet::new();
+                for property in &property_pairs {
+                    let key = match property.as_rule() {
+                        Rule::tempo_prop => Some("tempo"),
+                        Rule::time_sig_prop => Some("time_signature"),
+                        Rule::key_prop => Some("key"),
+                        Rule::swing_prop => Some("swing"),
+                        Rule::swing_subdivision_prop => Some("swing_subdivision"),
+                        Rule::solo_mode_prop => Some("solo_mode"),
+                        Rule::mpe_prop => Some("mpe"),
+                        Rule::export_prop => Some("export"),
+                        Rule::live_resample_prop => Some("live_resample"),
+                        Rule::automation_normalization_prop => Some("automation_normalization"),
+                        Rule::picture_clock_prop => Some("picture_clock"),
+                        Rule::playlist_rows_prop => Some("playlist_rows"),
+                        Rule::project_point_line => None,
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        mark_once(&mut project_seen, property, key)?;
+                    }
+                }
                 // Meter properties feed every other position expression, so
                 // resolve the base meter and meter change lines first.
                 let mut meter_anchor = None;
@@ -709,7 +1115,7 @@ fn parse_project_with_map(
                                 return Err(ParseError::Syntax {
                                     line,
                                     col,
-                                    message: "a position line must follow tempo:, time_signature: or key:"
+                                    message: "a position line must directly follow its tempo:, time_signature: or key: start value or siblings"
                                         .into(),
                                 });
                             };
@@ -736,7 +1142,7 @@ fn parse_project_with_map(
                                 denominator: ts.denominator,
                             });
                         }
-                        _ => {}
+                        _ => meter_anchor = None,
                     }
                 }
                 let mut anchor = None;
@@ -767,7 +1173,7 @@ fn parse_project_with_map(
                                 return Err(ParseError::Syntax {
                                     line,
                                     col,
-                                    message: "a position line must follow tempo:, time_signature: or key:"
+                                    message: "a position line must directly follow its tempo:, time_signature: or key: start value or siblings"
                                         .into(),
                                 });
                             };
@@ -837,6 +1243,7 @@ fn parse_project_with_map(
                             }
                         }
                         _ => {
+                            anchor = None;
                             parse_project_property(
                                 property.clone(),
                                 &mut properties,
@@ -1005,8 +1412,9 @@ fn parse_project_property(
             props.time_signature = parse_time_signature(ts);
         }
         Rule::key_prop => {
-            let ks = inner.into_inner().next().unwrap();
-            props.key = Some(parse_key_signature(ks));
+            if let Some(ks) = inner.into_inner().next() {
+                props.key = Some(parse_key_signature(ks));
+            }
         }
         Rule::swing_subdivision_prop => {
             let value = inner
@@ -1209,7 +1617,25 @@ struct TrackDraft {
     output_pair: Option<u16>,
 }
 
-fn apply_track_prop(prop: Pair, draft: &mut TrackDraft) -> Result<(), ParseError> {
+fn apply_track_prop(
+    prop: Pair,
+    draft: &mut TrackDraft,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
+    let key = match prop.as_rule() {
+        Rule::instrument_prop => Some("instrument"),
+        Rule::preset_ref_prop => Some("preset"),
+        Rule::engine_prop => Some("engine"),
+        Rule::ch_prop | Rule::channel_prop => Some("channel"),
+        Rule::output_port_prop => Some("port"),
+        Rule::output_pair_prop => Some("pair"),
+        Rule::color_prop => Some("color"),
+        Rule::track_mute_flag => Some("mute"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        mark_once(seen, &prop, key)?;
+    }
     match prop.as_rule() {
         Rule::instrument_prop => {
             let path = prop.into_inner().next().unwrap();
@@ -1275,6 +1701,7 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
         output_port: None,
         output_pair: None,
     };
+    let mut seen = HashSet::new();
     let mut effects = Vec::new();
     let mut phrases = Vec::new();
     let mut patterns = Vec::new();
@@ -1294,10 +1721,10 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
                         Rule::identifier | Rule::string_literal => draft.name = name_of(h),
                         Rule::track_prop_list => {
                             for prop in h.into_inner() {
-                                apply_track_prop(prop, &mut draft)?;
+                                apply_track_prop(prop, &mut draft, &mut seen)?;
                             }
                         }
-                        Rule::track_prop => apply_track_prop(h, &mut draft)?,
+                        Rule::track_prop => apply_track_prop(h, &mut draft, &mut seen)?,
                         _ => {}
                     }
                 }
@@ -1313,8 +1740,11 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
                         }
                         let mut events = Vec::new();
                         for event in content.into_inner() {
-                            let fields: Vec<_> =
-                                event.into_inner().map(|p| p.as_str().to_string()).collect();
+                            let fields: Vec<_> = event
+                                .into_inner()
+                                .filter(|p| p.as_rule() != Rule::at_sign)
+                                .map(|p| p.as_str().to_string())
+                                .collect();
                             events.push(
                                 crate::performance::parse_event_fields(&fields).map_err(failure)?,
                             );
@@ -1323,8 +1753,14 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
                         timeline.validate().map_err(failure)?;
                         performance = Some(timeline);
                     }
-                    Rule::mix_line => parse_mix_line(content, &mut draft.mix)?,
-                    Rule::effects_block => effects = parse_effects_block(content)?,
+                    Rule::mix_line => {
+                        mark_once(&mut seen, &content, "mix")?;
+                        parse_mix_line(content, &mut draft.mix, &mut seen)?;
+                    }
+                    Rule::effects_block => {
+                        mark_once(&mut seen, &content, "effects")?;
+                        effects = parse_effects_block(content)?;
+                    }
                     Rule::route_line => input_routes.push(parse_route_line(content)?),
                     Rule::phrase_block => phrases.push(parse_phrase(content, env)?),
                     Rule::pattern_block => patterns.push(parse_pattern(content, env)?),
@@ -1337,6 +1773,7 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
                         gain_automation.push(parse_gain_automation(content, env)?)
                     }
                     Rule::engine_params_line => {
+                        mark_once(&mut seen, &content, "engine_params")?;
                         engine_params = Some(parse_key_value_list(content)?);
                     }
                     Rule::stray_pedal_line => return Err(pedal_outside_phrase(content)),
@@ -1348,7 +1785,9 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
                     | Rule::output_port_prop
                     | Rule::output_pair_prop
                     | Rule::color_prop
-                    | Rule::track_mute_flag => apply_track_prop(content, &mut draft)?,
+                    | Rule::track_mute_flag => {
+                        apply_track_prop(content, &mut draft, &mut seen)?;
+                    }
                     _ => {}
                 }
             }
@@ -1425,7 +1864,28 @@ struct PresetDraft {
     state: Option<String>,
 }
 
-fn apply_preset_prop(prop: Pair, draft: &mut PresetDraft) -> Result<(), ParseError> {
+fn apply_preset_prop(
+    prop: Pair,
+    draft: &mut PresetDraft,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
+    let key = match prop.as_rule() {
+        Rule::preset_source_prop => Some("source"),
+        Rule::preset_plugin_prop => Some("plugin"),
+        Rule::preset_program_prop => Some("program"),
+        Rule::preset_patch_prop => Some("patch"),
+        Rule::preset_file_prop => Some("file"),
+        Rule::preset_root_note_prop => Some("root_note"),
+        Rule::preset_extends_prop => Some("extends"),
+        Rule::preset_params_line => Some("params"),
+        Rule::preset_create_from_prop => Some("create_from"),
+        Rule::preset_state_prop => Some("state"),
+        Rule::effects_block => Some("effects"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        mark_once(seen, &prop, key)?;
+    }
     match prop.as_rule() {
         Rule::preset_source_prop => {
             draft.source = Some(prop.into_inner().next().unwrap().as_str().to_string());
@@ -1499,17 +1959,18 @@ fn parse_preset_def(pair: Pair) -> Result<PresetDef, ParseError> {
         state: None,
     };
 
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => draft.name = name_of(inner),
             Rule::preset_prop_list => {
                 for prop in inner.into_inner() {
-                    apply_preset_prop(prop, &mut draft)?;
+                    apply_preset_prop(prop, &mut draft, &mut seen)?;
                 }
             }
             Rule::preset_content => {
                 let content = inner.into_inner().next().unwrap();
-                apply_preset_prop(content, &mut draft)?;
+                apply_preset_prop(content, &mut draft, &mut seen)?;
             }
             _ => {}
         }
@@ -1540,12 +2001,14 @@ fn parse_kit_def(pair: Pair) -> Result<PresetDef, ParseError> {
     let mut pads: Vec<(String, Vec<(String, ParamValue)>)> = Vec::new();
     let mut layers: Vec<(String, Vec<(String, ParamValue)>)> = Vec::new();
 
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
             Rule::kit_prop_list => {
                 for prop in inner.into_inner() {
                     if prop.as_rule() == Rule::kit_max_voices_prop {
+                        mark_once(&mut seen, &prop, "max_voices")?;
                         let value = prop.into_inner().next().unwrap();
                         max_voices = value.as_str().parse::<u32>().ok();
                     }
@@ -1555,6 +2018,7 @@ fn parse_kit_def(pair: Pair) -> Result<PresetDef, ParseError> {
                 let content = inner.into_inner().next().unwrap();
                 match content.as_rule() {
                     Rule::kit_max_voices_prop => {
+                        mark_once(&mut seen, &content, "max_voices")?;
                         let value = content.into_inner().next().unwrap();
                         max_voices = value.as_str().parse::<u32>().ok();
                     }
@@ -1780,11 +2244,19 @@ fn parse_note_text(text: &str) -> Option<u8> {
     (0..=127).contains(&midi).then_some(midi as u8)
 }
 
-fn source_position_seconds(position: &Position) -> f64 {
+fn source_position_seconds(position: &Position, pair: &Pair) -> Result<f64, ParseError> {
     position
         .time_terms()
         .map(|time| time.to_f64())
-        .unwrap_or(0.0)
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| {
+            let (line, col) = pair.line_col();
+            ParseError::Syntax {
+                line,
+                col,
+                message: "source-time positions take seconds or milliseconds only".into(),
+            }
+        })
 }
 
 fn parse_pitch_offset_token(pair: Pair) -> Result<f64, ParseError> {
@@ -1800,7 +2272,15 @@ fn parse_pitch_offset_token(pair: Pair) -> Result<f64, ParseError> {
         None => (raw, ""),
     };
     let Some(st_text) = primary.strip_suffix("st") else {
-        let suggestion = format!("{}st", raw.trim_end_matches("ct"));
+        let suggestion = if let Some(cents) = raw
+            .strip_suffix("ct")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+        {
+            format!("{}st", format_pitch_number(cents / 100.0))
+        } else {
+            format!("{}st", raw.trim_end_matches("ct"))
+        };
         return Err(ParseError::Syntax {
             line,
             col,
@@ -1817,6 +2297,13 @@ fn parse_pitch_offset_token(pair: Pair) -> Result<f64, ParseError> {
                 "invalid pitch offset `{raw}`: expected semitones like `-2st` or `-2st+15ct`"
             ),
         })?;
+    if !semitones.is_finite() {
+        return Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!("pitch offset `{raw}` must be finite"),
+        });
+    }
     if !rest.is_empty() {
         let Some(ct_text) = rest.strip_suffix("ct") else {
             return Err(ParseError::Syntax {
@@ -1835,9 +2322,34 @@ fn parse_pitch_offset_token(pair: Pair) -> Result<f64, ParseError> {
                 col,
                 message: format!("invalid cents term `{rest}` in pitch offset `{raw}`"),
             })?;
+        if !cents.is_finite() {
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: format!("pitch offset `{raw}` must be finite"),
+            });
+        }
         semitones += cents / 100.0;
     }
+    if !semitones.is_finite() {
+        return Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!("pitch offset `{raw}` must be finite"),
+        });
+    }
     Ok(semitones)
+}
+
+fn format_pitch_number(value: f64) -> String {
+    let mut text = format!("{value:.6}");
+    while text.contains('.') && text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text == "-0" { "0".into() } else { text }
 }
 
 struct AudioClipDraft {
@@ -1875,7 +2387,44 @@ fn apply_audio_clip_prop(
     prop: Pair,
     draft: &mut AudioClipDraft,
     env: &ParseEnv,
+    seen: &mut HashSet<&'static str>,
 ) -> Result<(), ParseError> {
+    let key = match prop.as_rule() {
+        Rule::audio_clip_track_prop => Some("track"),
+        Rule::audio_clip_file_prop => Some("file"),
+        Rule::playlist_lane_prop => Some("playlist_lane"),
+        Rule::audio_clip_placement_start_prop => Some("placement_start"),
+        Rule::audio_clip_placement_start_quantization_prop => Some("placement_start_quantization"),
+        Rule::audio_clip_placement_end_prop => Some("placement_end"),
+        Rule::audio_clip_offset_prop => Some("offset"),
+        Rule::audio_clip_stereo_offset_prop => Some("stereo_offset"),
+        Rule::audio_clip_loop_prop => Some("loop"),
+        Rule::audio_clip_gain_prop => Some("gain"),
+        Rule::audio_clip_gain_interpolation_prop => Some("gain_envelope_interpolation"),
+        Rule::audio_clip_fade_in_prop => Some("fade_in"),
+        Rule::audio_clip_fade_out_prop => Some("fade_out"),
+        Rule::audio_clip_fade_in_curve_prop => Some("fade_in_curve"),
+        Rule::audio_clip_fade_out_curve_prop => Some("fade_out_curve"),
+        Rule::audio_clip_invert_prop => Some("invert"),
+        Rule::audio_clip_reverse_prop => Some("reverse"),
+        Rule::audio_clip_crossfade_prop => Some("crossfade"),
+        Rule::audio_clip_stretch_prop => Some("stretch"),
+        Rule::audio_clip_stretch_mode_prop => Some("mode"),
+        Rule::audio_clip_bypass_processing_prop => Some("bypass_processing"),
+        Rule::audio_clip_tempo_follow_prop => Some("tempo_follow"),
+        Rule::audio_clip_pitch_prop => Some("pitch"),
+        Rule::audio_clip_formant_prop => Some("formant"),
+        Rule::audio_clip_preserve_formants_prop => Some("preserve_formants"),
+        Rule::audio_clip_take_group_prop => Some("take_group"),
+        Rule::audio_clip_take_prop => Some("take"),
+        Rule::audio_clip_mute_flag => Some("mute"),
+        Rule::audio_clip_gain_envelope_prop => Some("gain_envelope"),
+        Rule::audio_clip_warp_prop => None,
+        _ => None,
+    };
+    if let Some(key) = key {
+        mark_once(seen, &prop, key)?;
+    }
     match prop.as_rule() {
         Rule::audio_clip_track_prop => {
             draft.track = prop.into_inner().next().map(name_of).unwrap_or_default();
@@ -1978,9 +2527,6 @@ fn apply_audio_clip_prop(
         Rule::audio_clip_take_prop => {
             draft.take = prop.into_inner().next().unwrap().as_str().parse().ok();
         }
-        Rule::audio_clip_muted_prop => {
-            draft.muted = prop.into_inner().next().unwrap().as_str() == "true";
-        }
         Rule::audio_clip_mute_flag => {
             draft.muted = true;
         }
@@ -1990,15 +2536,23 @@ fn apply_audio_clip_prop(
                 if point.as_rule() != Rule::gain_envelope_point_line {
                     continue;
                 }
-                let mut parts = point.into_inner();
-                let position_pair = parts.next().unwrap();
-                let gain_pair = parts.next().unwrap();
+                let mut position_pair = None;
+                let mut gain_pair = None;
+                for child in point.into_inner() {
+                    match child.as_rule() {
+                        Rule::source_time_expr => position_pair = Some(child),
+                        Rule::db_value => gain_pair = Some(child),
+                        _ => {}
+                    }
+                }
+                let position_pair = position_pair.expect("envelope point position");
+                let gain_pair = gain_pair.expect("envelope point gain");
                 let position = parse_position_expr_pair(
                     &position_pair,
                     PositionContext::SourceTime,
                     Some(env),
                 )?;
-                let seconds = source_position_seconds(&position);
+                let seconds = source_position_seconds(&position, &position_pair)?;
                 draft.gain_envelope.push(GainEnvelopePoint {
                     position: seconds,
                     gain_db: parse_db_value(gain_pair),
@@ -2054,18 +2608,19 @@ fn parse_audio_clip(pair: Pair, env: &ParseEnv) -> Result<AudioClip, ParseError>
         gain_envelope_interpolation: ClipGainInterpolation::Decibels,
     };
 
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => draft.name = name_of(inner),
             Rule::time_range => time_range = parse_time_range_pair(inner, env)?,
             Rule::audio_clip_prop_list => {
                 for prop in inner.into_inner() {
-                    apply_audio_clip_prop(prop, &mut draft, env)?;
+                    apply_audio_clip_prop(prop, &mut draft, env, &mut seen)?;
                 }
             }
             Rule::audio_clip_content => {
                 let content = inner.into_inner().next().unwrap();
-                apply_audio_clip_prop(content, &mut draft, env)?;
+                apply_audio_clip_prop(content, &mut draft, env, &mut seen)?;
             }
             _ => {}
         }
@@ -2134,15 +2689,18 @@ fn parse_control_source(pair: Pair) -> Result<ControlSource, ParseError> {
         curve: None,
     };
 
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
             Rule::control_source_props => {
                 for prop in inner.into_inner() {
-                    apply_control_source_prop(prop, &mut draft)?;
+                    apply_control_source_prop(prop, &mut draft, &mut seen)?;
                 }
             }
-            Rule::control_source_prop => apply_control_source_prop(inner, &mut draft)?,
+            Rule::control_source_prop => {
+                apply_control_source_prop(inner, &mut draft, &mut seen)?;
+            }
             _ => {}
         }
     }
@@ -2172,8 +2730,27 @@ fn parse_control_source(pair: Pair) -> Result<ControlSource, ParseError> {
     })
 }
 
-fn apply_control_source_prop(prop: Pair, draft: &mut ControlSourceDraft) -> Result<(), ParseError> {
+fn apply_control_source_prop(
+    prop: Pair,
+    draft: &mut ControlSourceDraft,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
     let field = prop.into_inner().next().expect("control source prop");
+    let key = match field.as_rule() {
+        Rule::control_from_prop => Some("from"),
+        Rule::control_attack_prop => Some("attack"),
+        Rule::control_release_prop => Some("release"),
+        Rule::control_lfo_prop => Some("lfo"),
+        Rule::control_lfo_depth_prop => Some("lfo_depth"),
+        Rule::control_formula_prop => Some("formula"),
+        Rule::control_scale_prop => Some("scale"),
+        Rule::control_offset_prop => Some("offset"),
+        Rule::control_curve_prop => Some("curve"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        mark_once(seen, &field, key)?;
+    }
     match field.as_rule() {
         Rule::control_from_prop => {
             let tap = field.clone().into_inner().next().expect("control tap");
@@ -2250,7 +2827,11 @@ fn parse_control_lfo(pair: Pair) -> Result<Option<ControlLfo>, ParseError> {
                 });
             }
             Rule::control_lfo_rate => {
-                rate_hz = parse_freq_value(inner.into_inner().next().unwrap());
+                let freq = inner
+                    .into_inner()
+                    .find(|pair| pair.as_rule() != Rule::at_sign)
+                    .expect("lfo rate frequency");
+                rate_hz = parse_freq_value(freq);
             }
             _ => {}
         }
@@ -2277,7 +2858,39 @@ const VOCAL_TUNE_FIELDS: &str = "clip, track, scale, snap, reference, cap, windo
 const VOCAL_NOTE_FIELDS: &str = "amount, retune, formant, start, length, vibrato or bypass";
 const VOCAL_HARMONY_FIELDS: &str = "clip, track, interval, vol, pan (or level)";
 
-fn apply_vocal_tune_prop(prop: Pair, tune: &mut VocalTune) -> Result<(), ParseError> {
+fn apply_vocal_tune_prop(
+    prop: Pair,
+    tune: &mut VocalTune,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
+    let selector_key = if prop.as_rule() == Rule::vocal_tune_selector_prop {
+        prop.clone()
+            .into_inner()
+            .next()
+            .and_then(|key| match key.as_str() {
+                "clip" => Some("clip"),
+                "track" => Some("track"),
+                _ => None,
+            })
+    } else {
+        None
+    };
+    let key = selector_key.or(match prop.as_rule() {
+        Rule::vocal_tune_scale_prop => Some("scale"),
+        Rule::vocal_tune_snap_prop => Some("snap"),
+        Rule::vocal_tune_reference_prop => Some("reference"),
+        Rule::vocal_tune_cap_prop => Some("cap"),
+        Rule::vocal_tune_window_prop => Some("window"),
+        Rule::vocal_tune_max_move_prop => Some("max_move"),
+        Rule::vocal_tune_amount_prop => Some("amount"),
+        Rule::vocal_tune_retune_prop => Some("retune"),
+        Rule::vocal_tune_formant_prop => Some("formant"),
+        Rule::vocal_tune_vibrato_prop => Some("vibrato"),
+        _ => None,
+    });
+    if let Some(key) = key {
+        mark_once(seen, &prop, key)?;
+    }
     match prop.as_rule() {
         Rule::vocal_tune_selector_prop => {
             let mut fields = prop.into_inner();
@@ -2356,12 +2969,13 @@ fn apply_vocal_tune_prop(prop: Pair, tune: &mut VocalTune) -> Result<(), ParseEr
 
 fn parse_vocal_tune(pair: Pair, env: &ParseEnv) -> Result<VocalTune, ParseError> {
     let mut tune = VocalTune::default();
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => tune.name = name_of(inner),
             Rule::vocal_tune_prop_list => {
                 for prop in inner.into_inner() {
-                    apply_vocal_tune_prop(prop, &mut tune)?;
+                    apply_vocal_tune_prop(prop, &mut tune, &mut seen)?;
                 }
             }
             Rule::vocal_tune_body_item => {
@@ -2369,7 +2983,7 @@ fn parse_vocal_tune(pair: Pair, env: &ParseEnv) -> Result<VocalTune, ParseError>
                 if item.as_rule() == Rule::vocal_tune_point_line {
                     tune.notes.push(parse_vocal_tune_point_line(item, env)?);
                 } else {
-                    apply_vocal_tune_prop(item, &mut tune)?;
+                    apply_vocal_tune_prop(item, &mut tune, &mut seen)?;
                 }
             }
             _ => {}
@@ -2379,11 +2993,24 @@ fn parse_vocal_tune(pair: Pair, env: &ParseEnv) -> Result<VocalTune, ParseError>
 }
 
 fn parse_vocal_tune_point_line(point: Pair, env: &ParseEnv) -> Result<VocalTuneNote, ParseError> {
+    let (point_line, point_col) = point.line_col();
     let mut parts = point.into_inner();
-    let position_pair = parts.next().unwrap();
+    let position_pair = loop {
+        match parts.next() {
+            Some(pair) if pair.as_rule() == Rule::at_sign => continue,
+            Some(pair) => break pair,
+            None => {
+                return Err(ParseError::Syntax {
+                    line: point_line,
+                    col: point_col,
+                    message: "tune point needs a source-time position".into(),
+                });
+            }
+        }
+    };
     let position =
         parse_position_expr_pair(&position_pair, PositionContext::SourceTime, Some(env))?;
-    let at = source_position_seconds(&position);
+    let at = source_position_seconds(&position, &position_pair)?;
     let mut note = VocalTuneNote {
         at,
         authored_position: Some(Box::new(position)),
@@ -2495,17 +3122,18 @@ fn parse_vocal_tune_point_line(point: Pair, env: &ParseEnv) -> Result<VocalTuneN
 /// Parse one `@vocal_harmony` block: a selector plus interval, vol and pan.
 fn parse_vocal_harmony(pair: Pair) -> Result<VocalHarmony, ParseError> {
     let mut harmony = VocalHarmony::default();
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => harmony.name = name_of(inner),
             Rule::vocal_harmony_prop_list => {
                 for prop in inner.into_inner() {
-                    apply_vocal_harmony_prop(prop, &mut harmony)?;
+                    apply_vocal_harmony_prop(prop, &mut harmony, &mut seen)?;
                 }
             }
             Rule::vocal_harmony_body_item => {
                 let item = inner.into_inner().next().unwrap();
-                apply_vocal_harmony_prop(item, &mut harmony)?;
+                apply_vocal_harmony_prop(item, &mut harmony, &mut seen)?;
             }
             _ => {}
         }
@@ -2513,7 +3141,32 @@ fn parse_vocal_harmony(pair: Pair) -> Result<VocalHarmony, ParseError> {
     Ok(harmony)
 }
 
-fn apply_vocal_harmony_prop(prop: Pair, harmony: &mut VocalHarmony) -> Result<(), ParseError> {
+fn apply_vocal_harmony_prop(
+    prop: Pair,
+    harmony: &mut VocalHarmony,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
+    let selector_key = if prop.as_rule() == Rule::vocal_tune_selector_prop {
+        prop.clone()
+            .into_inner()
+            .next()
+            .and_then(|key| match key.as_str() {
+                "clip" => Some("clip"),
+                "track" => Some("track"),
+                _ => None,
+            })
+    } else {
+        None
+    };
+    let key = selector_key.or(match prop.as_rule() {
+        Rule::vocal_harmony_interval_prop => Some("interval"),
+        Rule::vocal_harmony_vol_prop | Rule::vocal_harmony_level_prop => Some("volume"),
+        Rule::vocal_harmony_pan_prop => Some("pan"),
+        _ => None,
+    });
+    if let Some(key) = key {
+        mark_once(seen, &prop, key)?;
+    }
     match prop.as_rule() {
         Rule::vocal_tune_selector_prop => {
             let mut fields = prop.into_inner();
@@ -2587,7 +3240,7 @@ fn parse_bool_token(text: &str) -> Option<bool> {
     }
 }
 
-/// Decode one `tgt=` token. The token's shape selects the target kind, so a
+/// Decode one tune-target token. The token's shape selects the target kind, so a
 /// signed cents value is a relative offset and an unsigned one is absolute.
 fn parse_vocal_target(text: &str) -> Result<VocalTarget, &'static str> {
     const EXPECTED: &str = "a pitch like A3, an offset like +2st, a cents target like 5700ct or +25ct, or a degree like 5@4";
@@ -2678,27 +3331,53 @@ fn parse_route_line(pair: Pair) -> Result<InputRoute, ParseError> {
     })
 }
 
-fn parse_mix_line(pair: Pair, mix: &mut MixState) -> Result<(), ParseError> {
+fn parse_mix_line(
+    pair: Pair,
+    mix: &mut MixState,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
     for child in pair.into_inner() {
         match child.as_rule() {
             Rule::mix_property_list => {
                 for prop in child.into_inner() {
-                    apply_mix_property(prop, mix)?;
+                    apply_mix_property(prop, mix, seen)?;
                 }
             }
-            Rule::mix_property => apply_mix_property(child, mix)?,
+            Rule::mix_property => apply_mix_property(child, mix, seen)?,
             _ => {}
         }
     }
     Ok(())
 }
 
-fn apply_mix_property(prop: Pair, mix: &mut MixState) -> Result<(), ParseError> {
+fn apply_mix_property(
+    prop: Pair,
+    mix: &mut MixState,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
     let inner = if prop.as_rule() == Rule::mix_property {
         prop.into_inner().next().unwrap()
     } else {
         prop
     };
+    let key = match inner.as_rule() {
+        Rule::vol_prop => Some("volume"),
+        Rule::output_prop => Some("output"),
+        Rule::pan_prop => Some("pan"),
+        Rule::pan_law_prop => Some("pan_law"),
+        Rule::send_prop => None,
+        Rule::display_name_prop => Some("display_name"),
+        Rule::solo_safe_prop => Some("solo_safe"),
+        Rule::polarity_prop => Some("polarity"),
+        Rule::pdc_prop => Some("pdc"),
+        Rule::latency_prop => Some("latency"),
+        Rule::smart_disable_prop => Some("smart_disable"),
+        Rule::control_prop => Some("control"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        mark_once(seen, &inner, key)?;
+    }
     match inner.as_rule() {
         Rule::vol_prop => {
             let db = inner.into_inner().next().unwrap();
@@ -2774,16 +3453,9 @@ fn apply_mix_property(prop: Pair, mix: &mut MixState) -> Result<(), ParseError> 
                 pan,
             });
         }
-        Rule::track_mute_flag => {
-            mix.mute = true;
-        }
         Rule::display_name_prop => {
             let value = inner.into_inner().next().unwrap();
             mix.overrides.display_name = Some(parse_string_literal(value));
-        }
-        Rule::color_prop => {
-            let value = inner.into_inner().next().unwrap();
-            mix.overrides.color = Some(parse_string_literal(value));
         }
         Rule::solo_safe_prop => {
             let val = inner.into_inner().next().unwrap();
@@ -2967,24 +3639,14 @@ fn parse_effect_entry(pair: Pair) -> Result<Effect, ParseError> {
                     }
                     None => {
                         let raw = type_pair.as_str();
-                        if let Some(rest) = raw.strip_prefix("plugin:") {
-                            let id = if rest.starts_with('"') {
-                                serde_json::from_str::<String>(rest)
-                                    .unwrap_or_else(|_| rest.to_string())
-                            } else {
-                                rest.to_string()
-                            };
-                            EffectType::Plugin(id)
-                        } else {
-                            EffectType::builtin_from_name(raw).ok_or_else(|| {
-                                let (line, col) = type_pair.line_col();
-                                ParseError::Syntax {
-                                    line,
-                                    col,
-                                    message: format!("unknown effect type: {raw}"),
-                                }
-                            })?
-                        }
+                        EffectType::builtin_from_name(raw).ok_or_else(|| {
+                            let (line, col) = type_pair.line_col();
+                            ParseError::Syntax {
+                                line,
+                                col,
+                                message: format!("unknown effect type: {raw}"),
+                            }
+                        })?
                     }
                 });
             }
@@ -3097,12 +3759,21 @@ fn apply_phrase_prop(
     prop: Pair,
     channel: &mut Option<u8>,
     playlist_lane: &mut Option<std::num::NonZeroU16>,
+    seen: &mut HashSet<&'static str>,
 ) -> Result<(), ParseError> {
     let inner = if prop.as_rule() == Rule::phrase_prop {
         prop.into_inner().next().unwrap()
     } else {
         prop
     };
+    let key = match inner.as_rule() {
+        Rule::ch_prop | Rule::channel_prop => Some("channel"),
+        Rule::playlist_lane_prop => Some("playlist_lane"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        mark_once(seen, &inner, key)?;
+    }
     match inner.as_rule() {
         Rule::ch_prop | Rule::channel_prop => {
             let (line, col) = inner.line_col();
@@ -3134,6 +3805,7 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
     let mut playlist_lane = None;
     let mut previous_end_position = None;
     let mut placement_bpm = env.base_tempo();
+    let mut seen = HashSet::new();
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
@@ -3153,18 +3825,23 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
                         }
                         Rule::phrase_prop_list => {
                             for prop in h.into_inner() {
-                                apply_phrase_prop(prop, &mut channel, &mut playlist_lane)?;
+                                apply_phrase_prop(
+                                    prop,
+                                    &mut channel,
+                                    &mut playlist_lane,
+                                    &mut seen,
+                                )?;
                             }
                         }
                         Rule::phrase_prop => {
-                            apply_phrase_prop(h, &mut channel, &mut playlist_lane)?;
+                            apply_phrase_prop(h, &mut channel, &mut playlist_lane, &mut seen)?;
                         }
                         _ => {}
                     }
                 }
             }
             Rule::phrase_prop => {
-                apply_phrase_prop(inner, &mut channel, &mut playlist_lane)?;
+                apply_phrase_prop(inner, &mut channel, &mut playlist_lane, &mut seen)?;
             }
             Rule::phrase_event => {
                 // Only a malformed comma needs the previous event's end line;
@@ -4311,11 +4988,31 @@ fn parse_control_link(pair: Pair) -> Result<ControlLink, ParseError> {
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
-            Rule::control_link_source => source = Some(parse_control_link_source(inner)?),
+            Rule::control_link_source => {
+                if source.is_some() {
+                    let (line, col) = inner.line_col();
+                    return Err(ParseError::Syntax {
+                        line,
+                        col,
+                        message: "duplicate property `from`; write each key once".into(),
+                    });
+                }
+                source = Some(parse_control_link_source(inner)?);
+            }
             Rule::control_link_content => {
                 let item = inner.into_inner().next().unwrap();
                 match item.as_rule() {
-                    Rule::control_link_source => source = Some(parse_control_link_source(item)?),
+                    Rule::control_link_source => {
+                        if source.is_some() {
+                            let (line, col) = item.line_col();
+                            return Err(ParseError::Syntax {
+                                line,
+                                col,
+                                message: "duplicate property `from`; write each key once".into(),
+                            });
+                        }
+                        source = Some(parse_control_link_source(item)?);
+                    }
                     Rule::control_link_target => targets.push(parse_control_link_target(item)?),
                     _ => {}
                 }
@@ -4402,12 +5099,25 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
     let mut formula = LinkFormula::Linear;
     let mut value_mapping = None;
     let mut smoothing_ms = 0u32;
+    let mut seen = HashSet::new();
     for item in body.into_inner() {
         let inner = if item.as_rule() == Rule::control_link_target_item {
             item.into_inner().next().unwrap()
         } else {
             item
         };
+        let key = match inner.as_rule() {
+            Rule::control_link_track_prop => Some("track"),
+            Rule::control_link_param_prop => Some("param"),
+            Rule::control_link_formula_prop => Some("formula"),
+            Rule::automation_value_mapping => Some("mapping"),
+            Rule::control_link_smoothing => Some("smoothing"),
+            _ => None,
+        };
+        if let Some(key) = key {
+            mark_once(&mut seen, &inner, key)?;
+        }
+        let item_line = inner.line_col();
         match inner.as_rule() {
             Rule::control_link_track_prop => {
                 track = inner.into_inner().next().map(name_of).unwrap_or_default();
@@ -4422,10 +5132,13 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
             }
             Rule::control_link_formula_prop => {
                 let value = inner.into_inner().next().expect("formula value");
-                formula = value
-                    .as_str()
-                    .parse::<LinkFormula>()
-                    .map_err(|message| ParseError::Syntax { line, col, message })?;
+                formula = value.as_str().parse::<LinkFormula>().map_err(|message| {
+                    ParseError::Syntax {
+                        line: item_line.0,
+                        col: item_line.1,
+                        message,
+                    }
+                })?;
             }
             Rule::automation_value_mapping => {
                 value_mapping = Some(parse_automation_mapping(inner));
@@ -4435,14 +5148,21 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
                     .into_inner()
                     .next()
                     .ok_or_else(|| ParseError::Syntax {
-                        line,
-                        col,
+                        line: item_line.0,
+                        col: item_line.1,
                         message: "empty smoothing time".into(),
                     })?;
                 smoothing_ms = (parse_time_value(value) * 1000.0).round().max(0.0) as u32;
             }
             _ => {}
         }
+    }
+    if !seen.contains("track") || !seen.contains("param") || !seen.contains("formula") {
+        return Err(ParseError::Syntax {
+            line,
+            col,
+            message: "a @control_link row needs `track:`, `param:` and `formula:`".into(),
+        });
     }
     Ok(ControlLinkTarget {
         track,
@@ -4606,7 +5326,22 @@ struct BusDraft {
     input_routes: Vec<InputRoute>,
 }
 
-fn apply_bus_prop(prop: Pair, draft: &mut BusDraft, env: &ParseEnv) -> Result<(), ParseError> {
+fn apply_bus_prop(
+    prop: Pair,
+    draft: &mut BusDraft,
+    env: &ParseEnv,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
+    let key = match prop.as_rule() {
+        Rule::vol_prop => Some("volume"),
+        Rule::routes_line => Some("routes"),
+        Rule::track_mute_flag => Some("mute"),
+        Rule::effects_block => Some("effects"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        mark_once(seen, &prop, key)?;
+    }
     match prop.as_rule() {
         Rule::vol_prop => {
             draft.volume_db = parse_db_value(prop.into_inner().next().unwrap());
@@ -4653,6 +5388,7 @@ fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
         input_routes: Vec::new(),
     };
 
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::bus_header => {
@@ -4661,7 +5397,7 @@ fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
                         Rule::identifier | Rule::string_literal => draft.name = name_of(h),
                         Rule::bus_prop_list => {
                             for prop in h.into_inner() {
-                                apply_bus_prop(prop, &mut draft, env)?;
+                                apply_bus_prop(prop, &mut draft, env, &mut seen)?;
                             }
                         }
                         _ => {}
@@ -4670,7 +5406,7 @@ fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
             }
             Rule::bus_content => {
                 let content = inner.into_inner().next().unwrap();
-                apply_bus_prop(content, &mut draft, env)?;
+                apply_bus_prop(content, &mut draft, env, &mut seen)?;
             }
             _ => {}
         }
@@ -4690,7 +5426,21 @@ fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
     })
 }
 
-fn apply_master_prop(prop: Pair, draft: &mut Master, env: &ParseEnv) -> Result<(), ParseError> {
+fn apply_master_prop(
+    prop: Pair,
+    draft: &mut Master,
+    env: &ParseEnv,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
+    let key = match prop.as_rule() {
+        Rule::vol_prop | Rule::volume_prop => Some("volume"),
+        Rule::loudness_prop => Some("loudness"),
+        Rule::effects_block => Some("effects"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        mark_once(seen, &prop, key)?;
+    }
     match prop.as_rule() {
         Rule::vol_prop | Rule::volume_prop => {
             draft.volume_db = parse_db_value(prop.into_inner().next().unwrap());
@@ -4698,13 +5448,7 @@ fn apply_master_prop(prop: Pair, draft: &mut Master, env: &ParseEnv) -> Result<(
         Rule::loudness_prop => {
             let value = prop.into_inner().next().unwrap();
             let raw = value.as_str().trim();
-            let number = raw
-                .strip_suffix("LUFS")
-                .or_else(|| raw.strip_suffix("Lufs"))
-                .or_else(|| raw.strip_suffix("lufs"))
-                .or_else(|| raw.strip_suffix("dB"))
-                .unwrap_or(raw)
-                .trim();
+            let number = raw.strip_suffix("LUFS").unwrap_or(raw).trim();
             let (line, col) = value.line_col();
             draft.loudness_target =
                 Some(number.parse::<f64>().map_err(|_| ParseError::Syntax {
@@ -4736,16 +5480,17 @@ fn parse_master(pair: Pair, env: &ParseEnv) -> Result<Master, ParseError> {
         input_routes: Vec::new(),
     };
 
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::master_prop_list => {
                 for prop in inner.into_inner() {
-                    apply_master_prop(prop, &mut master, env)?;
+                    apply_master_prop(prop, &mut master, env, &mut seen)?;
                 }
             }
             Rule::master_content => {
                 let content = inner.into_inner().next().unwrap();
-                apply_master_prop(content, &mut master, env)?;
+                apply_master_prop(content, &mut master, env, &mut seen)?;
             }
             _ => {}
         }
@@ -4787,7 +5532,28 @@ fn parse_group(pair: Pair) -> ClipGroup {
     ClipGroup { id, members }
 }
 
-fn apply_section_prop(prop: Pair, section: &mut Section) -> Result<(), ParseError> {
+fn apply_section_prop(
+    prop: Pair,
+    section: &mut Section,
+    seen: &mut HashSet<&'static str>,
+) -> Result<(), ParseError> {
+    let key = match prop.as_rule() {
+        Rule::repeat_line => Some("repeat"),
+        Rule::label_line => Some("label"),
+        Rule::flags_line => Some("flags"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        if key == "flags" && seen.contains(&key) {
+            let (line, col) = prop.line_col();
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: "a section carries one `flags:` line".into(),
+            });
+        }
+        mark_once(seen, &prop, key)?;
+    }
     match prop.as_rule() {
         Rule::repeat_line => {
             let num = prop.into_inner().next().unwrap();
@@ -4798,14 +5564,6 @@ fn apply_section_prop(prop: Pair, section: &mut Section) -> Result<(), ParseErro
             section.label = Some(parse_string_literal(s));
         }
         Rule::flags_line => {
-            if section.flags.is_some() {
-                let (line, col) = prop.line_col();
-                return Err(ParseError::Syntax {
-                    line,
-                    col,
-                    message: "a section carries one `flags:` line".into(),
-                });
-            }
             let value = prop.into_inner().next().unwrap();
             section.flags = Some(parse_sound_flag(value)?);
         }
@@ -4828,17 +5586,18 @@ fn parse_section(pair: Pair, env: &ParseEnv) -> Result<Section, ParseError> {
         flags: None,
     };
 
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
             Rule::time_range => time_range = parse_time_range_pair(inner, env)?,
             Rule::section_prop_list => {
                 for prop in inner.into_inner() {
-                    apply_section_prop(prop, &mut section)?;
+                    apply_section_prop(prop, &mut section, &mut seen)?;
                 }
             }
             Rule::repeat_line | Rule::label_line | Rule::flags_line => {
-                apply_section_prop(inner, &mut section)?;
+                apply_section_prop(inner, &mut section, &mut seen)?;
             }
             _ => {}
         }
@@ -4870,10 +5629,19 @@ fn parse_sound_flag(pair: Pair) -> Result<Articulation, ParseError> {
 /// Parse a `key_value_list` pair's direct children (pad/layer inline props).
 fn parse_key_value_pairs(pair: Pair) -> Result<Vec<(String, ParamValue)>, ParseError> {
     let mut result = Vec::new();
+    let mut seen = HashSet::new();
     for kv in pair.into_inner() {
         if kv.as_rule() == Rule::key_value_pair {
+            let (line, col) = kv.line_col();
             let mut parts = kv.into_inner();
             let key = parts.next().unwrap().as_str().to_string();
+            if !seen.insert(key.clone()) {
+                return Err(ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!("duplicate property `{key}`; write each key once"),
+                });
+            }
             let val = parse_param_value(parts.next().unwrap());
             result.push((key, val));
         }
@@ -4883,13 +5651,21 @@ fn parse_key_value_pairs(pair: Pair) -> Result<Vec<(String, ParamValue)>, ParseE
 
 fn parse_key_value_list(pair: Pair) -> Result<Vec<(String, ParamValue)>, ParseError> {
     let mut result = Vec::new();
-
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
         if inner.as_rule() == Rule::key_value_list {
             for kv in inner.into_inner() {
                 if kv.as_rule() == Rule::key_value_pair {
+                    let (line, col) = kv.line_col();
                     let mut parts = kv.into_inner();
                     let key = parts.next().unwrap().as_str().to_string();
+                    if !seen.insert(key.clone()) {
+                        return Err(ParseError::Syntax {
+                            line,
+                            col,
+                            message: format!("duplicate property `{key}`; write each key once"),
+                        });
+                    }
                     let val = parse_param_value(parts.next().unwrap());
                     result.push((key, val));
                 }
@@ -5212,12 +5988,26 @@ fn apply_pattern_inline_prop(
     prop: Pair,
     draft: &mut PatternInlineDraft,
     pattern_name: &str,
+    seen: &mut HashSet<&'static str>,
 ) -> Result<(), ParseError> {
     let p = if prop.as_rule() == Rule::pattern_inline_prop {
         prop.into_inner().next().unwrap()
     } else {
         prop
     };
+    let key = match p.as_rule() {
+        Rule::instrument_prop => Some("instrument"),
+        Rule::preset_ref_prop => Some("preset"),
+        Rule::engine_prop => Some("engine"),
+        Rule::pattern_transpose_prop => Some("transpose"),
+        Rule::pattern_swing_prop => Some("swing"),
+        Rule::pattern_bars_prop => Some("bars"),
+        Rule::pattern_color_prop => Some("color"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        mark_once(seen, &p, key)?;
+    }
     match p.as_rule() {
         Rule::instrument_prop => {
             let path = p.into_inner().next().unwrap();
@@ -5306,25 +6096,27 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
     let mut hits = Vec::new();
     let effects = Vec::new();
     let placement_bpm = env.base_tempo();
+    let mut seen = HashSet::new();
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
             Rule::pattern_inline_props => {
                 for prop in inner.into_inner() {
-                    apply_pattern_inline_prop(prop, &mut draft, &name)?;
+                    apply_pattern_inline_prop(prop, &mut draft, &name, &mut seen)?;
                 }
             }
             Rule::pattern_inline_prop => {
-                apply_pattern_inline_prop(inner, &mut draft, &name)?;
+                apply_pattern_inline_prop(inner, &mut draft, &name, &mut seen)?;
             }
             Rule::pattern_def_content => {
                 let content = inner.into_inner().next().unwrap();
                 match content.as_rule() {
                     Rule::pattern_inline_prop => {
-                        apply_pattern_inline_prop(content, &mut draft, &name)?;
+                        apply_pattern_inline_prop(content, &mut draft, &name, &mut seen)?;
                     }
                     Rule::events_block => {
+                        mark_once(&mut seen, &content, "events")?;
                         let mut items = Vec::new();
                         let mut previous_end_position = None;
                         for evt in content.into_inner() {
@@ -5367,6 +6159,7 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
                         check_gliss_successors(&events, &positions, "pattern")?;
                     }
                     Rule::hits_block => {
+                        mark_once(&mut seen, &content, "hits")?;
                         for evt in content.into_inner() {
                             if evt.as_rule() == Rule::hit_entry {
                                 let h = evt.into_inner().next().unwrap();
@@ -5975,7 +6768,7 @@ mod tests {
 
 @master
   volume: -6dB
-  loudness: -14dB
+  loudness: -14LUFS
   effects:
     - limiter: ceiling=-0.3dB
 "#;

@@ -558,17 +558,17 @@ RULES:
 DSL QUICK REFERENCE:
   @track name | instrument: category/name
   @track name | preset: preset_name
-    mix: vol=-3dB, pan=0, send(reverb=25%)
-    @phrase name [start_bar:beat:sub - end_bar:beat:sub]
+    mix: | vol: -3dB, pan: 0, send(reverb: 25%)
+    @phrase name [start_bar:beat - end_bar:beat]
       C4 q mf articulation=legato
       rest h
-    @pattern name [start_bar:beat:sub], x4
+    @pattern name [start_bar:beat - end_bar:beat], x4
       kick 1:0 f
       snare 2:0 f
   @preset name
     source: soundfont
     program: 0
-  @audio_clip name [start_bar:beat:sub - end_bar:beat:sub] | track: track_name
+  @audio_clip name [start_bar:beat - end_bar:beat] | track: track_name
     file: "media.wav"
     offset: 0s
     gain: -3dB

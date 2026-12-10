@@ -338,7 +338,7 @@ fn root_reference_lsp_locations_use_actual_pattern_and_effective_control_tokens(
         "@pattern \"p😀\" | preset: absent, instrument: synth/lead",
         "  events:",
         "    @0 C4 q",
-        "@control_source \"env😀\" | from: track(ignored), from: track(absent), attack: 5ms, release: 100ms",
+        "@control_source \"env😀\" | from: track(absent), attack: 5ms, release: 100ms",
     ];
     for separator in ["\n", "\r", "\r\n"] {
         let source = lines.join(separator);

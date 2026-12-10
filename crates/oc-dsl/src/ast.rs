@@ -704,24 +704,18 @@ pub const MAX_PITCH_SEMITONES: f64 = 24.0;
 /// compensation a clip asks for when it preserves formants while its pitch moves.
 pub const MAX_FORMANT_SEMITONES: f64 = 12.0;
 
-/// One point of a clip's optional gain envelope. `position` is normalised to
-/// the clip length (0 = head, 1 = tail); `gain_db` is relative to the clip's
-/// static `gain_db` (0 dB leaves it unchanged).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One point of a clip's optional gain envelope. `position` is in
+/// original-file seconds; `gain_db` is relative to the clip's static `gain_db`
+/// (0 dB leaves it unchanged).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct GainEnvelopePoint {
+    /// Position in original-file seconds.
     pub position: f64,
     pub gain_db: f64,
     /// Authored source-time position when the point was parsed from text.
-    /// `position` keeps the numeric value for existing engine and GUI readers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_position: Option<Box<Position>>,
-}
-
-impl PartialEq for GainEnvelopePoint {
-    fn eq(&self, other: &Self) -> bool {
-        self.position == other.position && self.gain_db == other.gain_db
-    }
 }
 
 /// Interpolation between the decibel-valued points of an audio clip envelope.
@@ -1361,7 +1355,7 @@ pub enum VocalSnapPolicy {
     Scale,
     /// The reference clip where a note corresponds, the scale elsewhere.
     Reference,
-    /// No automatic target: only stored `tgt=` decisions move a note.
+    /// No automatic target: only stored tune targets move a note.
     Off,
 }
 
@@ -1408,7 +1402,7 @@ pub enum VocalTarget {
 }
 
 /// One stored per-note override. Times are clip-local seconds.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct VocalTuneNote {
     /// Stable anchor: the detected onset this override was authored against.
@@ -1437,20 +1431,6 @@ pub struct VocalTuneNote {
     /// Leave this note alone, including the block defaults.
     #[serde(default)]
     pub bypass: bool,
-}
-
-impl PartialEq for VocalTuneNote {
-    fn eq(&self, other: &Self) -> bool {
-        self.at == other.at
-            && self.target == other.target
-            && self.amount == other.amount
-            && self.retune_seconds == other.retune_seconds
-            && self.formant_cents == other.formant_cents
-            && self.start_seconds == other.start_seconds
-            && self.length == other.length
-            && self.vibrato == other.vibrato
-            && self.bypass == other.bypass
-    }
 }
 
 /// One harmony voice derived from a tuned audio clip.

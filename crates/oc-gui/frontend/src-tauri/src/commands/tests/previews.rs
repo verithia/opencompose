@@ -920,7 +920,7 @@ fn a_loudness_target_changes_the_export_but_not_the_preview() {
   performance: { @2 ch0 note_on 72 90; @4 ch0 note_off 72 0; }
 
 @master
-  loudness: -23dB
+  loudness: -23LUFS
   effects:
     - reverb: decay=0.8s, predelay=10ms, damping=0.5, mix=50%
 "#;

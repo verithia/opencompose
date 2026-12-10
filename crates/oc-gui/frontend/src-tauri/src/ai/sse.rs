@@ -140,8 +140,8 @@ mod tests {
             frames.push((frame.event, frame.data));
             Ok(())
         };
-        let stream =
-            ": keepalive\r\nevent: alpha\r\ndata: one\r\ndata: two\r\n\r\ndata: three\r\n\r\n";
+        let stream = ": keepalive\r\nevent: alpha\r\ndata: one\r\ndata: two\r\n\r\n\
+                      data: three\n\n";
         for chunk in stream.as_bytes().chunks(3) {
             decoder.push(chunk, &mut collect).unwrap();
         }

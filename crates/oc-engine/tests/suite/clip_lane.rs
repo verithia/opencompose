@@ -290,7 +290,7 @@ fn a_muted_clip_renders_like_an_absent_clip() {
     let root = temp_dir("muted");
     ramp_media(&root);
     let project = clip_project(
-        "  file: \"ramp.wav\"\n  offset: 0.05s\n  gain: -6dB\n  fade_in: 0.01s\n  muted: true",
+        "  file: \"ramp.wav\"\n  offset: 0.05s\n  gain: -6dB\n  fade_in: 0.01s\n  mute",
     );
     let cache = MediaCache::new(None, 64 * 1024 * 1024, 0);
     let lanes = lanes(&cache, &root, &project);

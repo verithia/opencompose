@@ -1004,22 +1004,25 @@ mod tests {
             ),
             (
                 "track:lead.phrase:main",
-                "@phrase main\n C4 q mf\nmix: vol=-6dB\n",
+                "@phrase main\n C4 q mf\nmix: | vol: -6dB\n",
             ),
             (
                 "track:lead.phrase:main",
                 "@phrase main\n C4 q mf\n@track extra | instrument: synth/lead_saw\n",
             ),
             ("track:lead.phrase:main", "@phrase other\n C4 q mf\n"),
-            ("track:lead.mix", "mix: vol=-6dB\n@phrase extra\n D4 q mf\n"),
-            ("track:lead.mix", "mix: vol=-6dB\n@bus extra\n"),
+            (
+                "track:lead.mix",
+                "mix: | vol: -6dB\n@phrase extra\n D4 q mf\n",
+            ),
+            ("track:lead.mix", "mix: | vol: -6dB\n@bus extra\n"),
             (
                 "track:lead.effects",
-                "effects:\n - reverb: room=20%\nmix: vol=-6dB\n",
+                "effects:\n - reverb: room=20%\nmix: | vol: -6dB\n",
             ),
             (
                 "track:lead.automation",
-                "automation: brightness {1:1=0%, 2:1=100%}\nmix: vol=-6dB\n",
+                "automation: brightness {1:1=0%, 2:1=100%}\nmix: | vol: -6dB\n",
             ),
         ] {
             assert!(

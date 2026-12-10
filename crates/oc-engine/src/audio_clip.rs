@@ -732,7 +732,13 @@ fn mix_window(
     let last = buffer_end.saturating_sub(start).min(frames as u64) as usize;
     for frame in first..last {
         let destination = (start + frame as u64 - buffer_start) as usize * 2;
-        let envelope = clip_gain(gain, fades, frame, frames, &points);
+        let logical = if loop_frames > 0 {
+            frame % loop_frames
+        } else {
+            frame
+        };
+        let source_seconds = (offset + logical) as f64 / f64::from(sample_rate);
+        let envelope = clip_gain(gain, fades, frame, frames, &points, source_seconds);
         let source = offset
             + if loop_frames > 0 {
                 frame % loop_frames
@@ -833,6 +839,7 @@ pub(crate) fn clip_gain(
     frame: usize,
     frames: usize,
     points: &ClipGainEnvelope,
+    source_seconds: f64,
 ) -> f32 {
     let mut envelope = gain;
     if frame < fades.fade_in {
@@ -865,7 +872,7 @@ pub(crate) fn clip_gain(
             envelope *= (phase * std::f32::consts::FRAC_PI_2).sin();
         }
     }
-    envelope * points.factor(frame, frames)
+    envelope * points.factor(source_seconds)
 }
 
 /// Clip envelope prepared in its interpolation domain before mixing samples.
@@ -888,23 +895,23 @@ impl ClipGainEnvelope {
         }
     }
 
-    fn factor(&self, frame: usize, frames: usize) -> f32 {
+    /// Evaluate the envelope at original-file seconds.
+    fn factor(&self, source_seconds: f64) -> f32 {
         let Some(first) = self.points.first() else {
             return 1.0;
         };
-        let position = frame as f64 / frames.max(1) as f64;
-        let value = if position <= first.0 {
+        let value = if source_seconds <= first.0 {
             first.1
         } else {
             let last = self.points.last().unwrap_or(first);
             self.points
                 .windows(2)
-                .find(|pair| position <= pair[1].0)
+                .find(|pair| source_seconds <= pair[1].0)
                 .map_or(last.1, |pair| {
                     let (left, right) = (pair[0], pair[1]);
                     let span = right.0 - left.0;
                     let blend = if span > 0.0 {
-                        (position - left.0) / span
+                        (source_seconds - left.0) / span
                     } else {
                         1.0
                     };
@@ -1010,7 +1017,7 @@ mod tests {
         assert_eq!(oc_dsl::parse(&serialized).unwrap(), project);
         let clip = project.audio_clip(0).unwrap();
         let fades = ClipFades::new(clip, 1_000);
-        let gain = |frame| clip_gain(1.0, fades, frame, 100, &Default::default());
+        let gain = |frame| clip_gain(1.0, fades, frame, 100, &Default::default(), 0.0);
         assert_eq!(gain(0), 0.0);
         assert!((gain(5) - 0.25).abs() < 1e-6);
         assert_eq!(gain(12), 1.0);
@@ -1470,7 +1477,7 @@ mod tests {
 
     #[test]
     fn a_gain_envelope_renders_quieter_in_the_middle_than_at_the_ends() {
-        let mixed = render_envelope(Some("    @0s 0dB\n    @0.5s -6dB\n    @1s 0dB\n"), "");
+        let mixed = render_envelope(Some("    @0s 0dB\n    @1s -6dB\n    @2s 0dB\n"), "");
         let frames = mixed.len() / 2;
         let head = mixed[0];
         let middle = mixed[(frames / 2) * 2];
@@ -1488,13 +1495,39 @@ mod tests {
 
     #[test]
     fn linear_amplitude_gain_envelope_renders_a_linear_ramp() {
-        let points = Some("    @0s -24.082399653118497dB\n    @1s 0dB\n");
+        let points = Some("    @0s -24.082399653118497dB\n    @2s 0dB\n");
         let linear = render_envelope(points, "  gain_envelope_interpolation: linear_amplitude\n");
         let decibels = render_envelope(points, "");
         let midpoint = linear.len() / 2;
         assert!((linear[0] - 0.03125).abs() < 1e-6);
         assert!((linear[midpoint] - 0.265625).abs() < 1e-6);
         assert!((decibels[midpoint] - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gain_envelope_points_are_original_file_seconds() {
+        let text = "@project \"Envelope seconds\"\n  tempo: 120\n@audio_clip clip [1:1 - 3:1] | track: tape\n  file: \"clip.wav\"\n  gain_envelope:\n    @0s 0dB\n    @1s -60dB\n    @4s 0dB\n@track tape | instrument: audio/clip\n";
+        let project = oc_dsl::parse(text).unwrap();
+        oc_dsl::validate(&project).unwrap();
+        let clip = project.audio_clip(0).unwrap();
+        let (start, length) = range_frames(&project, clip, RATE).unwrap();
+        let frames = length as usize;
+        assert_eq!(frames, (RATE as usize) * 4);
+        let media = vec![0.5_f32; frames * 2];
+        let mut mixed = vec![0.0_f32; (start as usize + frames) * 2];
+        mix_window((0, &mut mixed), &project, clip, RATE, &media, 0, None).unwrap();
+        let begin = start as usize * 2;
+        let at = |seconds: f64| {
+            let frame = (seconds * f64::from(RATE)).round() as usize;
+            mixed[begin + frame.min(frames - 1) * 2]
+        };
+        assert!(at(0.0).abs() > 0.4, "head {}", at(0.0));
+        assert!(
+            at(1.0).abs() < 0.002,
+            "@1s should attenuate the four-second file at one second, got {}",
+            at(1.0)
+        );
+        assert!(at(4.0).abs() > 0.4, "tail {}", at(4.0));
     }
 
     #[test]
@@ -1511,7 +1544,8 @@ mod tests {
                 super::ClipFades::default(),
                 123,
                 1000,
-                &Default::default()
+                &Default::default(),
+                0.0,
             )
             .to_bits()
                 == 1.0_f32.to_bits(),

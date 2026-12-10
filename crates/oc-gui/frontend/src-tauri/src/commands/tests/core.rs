@@ -1243,12 +1243,12 @@ fn audio_clip_trim_remaps_the_gain_envelope() {
         },
         ast::GainEnvelopePoint {
             authored_position: None,
-            position: 0.5,
+            position: 2.0,
             gain_db: -6.0,
         },
         ast::GainEnvelopePoint {
             authored_position: None,
-            position: 1.0,
+            position: 4.0,
             gain_db: 0.0,
         },
     ];
@@ -1261,9 +1261,9 @@ fn audio_clip_trim_remaps_the_gain_envelope() {
     .unwrap();
     let clip = inner.project.audio_clip(0).unwrap();
     assert_eq!(clip.gain_envelope.len(), 2);
-    assert_eq!(clip.gain_envelope[0].position, 0.0);
+    assert!((clip.gain_envelope[0].position - 2.0).abs() < 1e-9);
     assert!((clip.gain_envelope[0].gain_db + 6.0).abs() < 1e-9);
-    assert_eq!(clip.gain_envelope[1].position, 1.0);
+    assert!((clip.gain_envelope[1].position - 4.0).abs() < 1e-9);
     assert!(clip.gain_envelope[1].gain_db.abs() < 1e-9);
 }
 
@@ -1281,7 +1281,7 @@ fn audio_clip_linear_amplitude_envelope_survives_move_trim_and_split() {
         },
         ast::GainEnvelopePoint {
             authored_position: None,
-            position: 1.0,
+            position: 4.0,
             gain_db: 0.0,
         },
     ];
@@ -1360,17 +1360,17 @@ fn audio_clip_split_remaps_the_gain_envelope() {
         },
         ast::GainEnvelopePoint {
             authored_position: None,
-            position: 0.25,
+            position: 1.0,
             gain_db: -6.0,
         },
         ast::GainEnvelopePoint {
             authored_position: None,
-            position: 0.75,
+            position: 3.0,
             gain_db: 3.0,
         },
         ast::GainEnvelopePoint {
             authored_position: None,
-            position: 1.0,
+            position: 4.0,
             gain_db: 0.0,
         },
     ];
@@ -1378,16 +1378,16 @@ fn audio_clip_split_remaps_the_gain_envelope() {
     let clips = inner.project.audio_clips();
     assert_eq!(clips[0].gain_envelope.len(), 3);
     assert_eq!(clips[0].gain_envelope[0].position, 0.0);
-    assert!((clips[0].gain_envelope[1].position - 0.5).abs() < 1e-9);
+    assert!((clips[0].gain_envelope[1].position - 1.0).abs() < 1e-9);
     assert!((clips[0].gain_envelope[1].gain_db + 6.0).abs() < 1e-9);
-    assert_eq!(clips[0].gain_envelope[2].position, 1.0);
+    assert!((clips[0].gain_envelope[2].position - 2.0).abs() < 1e-9);
     assert!((clips[0].gain_envelope[2].gain_db + 1.5).abs() < 1e-9);
     assert_eq!(clips[1].gain_envelope.len(), 3);
-    assert_eq!(clips[1].gain_envelope[0].position, 0.0);
+    assert!((clips[1].gain_envelope[0].position - 2.0).abs() < 1e-9);
     assert!((clips[1].gain_envelope[0].gain_db + 1.5).abs() < 1e-9);
-    assert!((clips[1].gain_envelope[1].position - 0.5).abs() < 1e-9);
+    assert!((clips[1].gain_envelope[1].position - 3.0).abs() < 1e-9);
     assert!((clips[1].gain_envelope[1].gain_db - 3.0).abs() < 1e-9);
-    assert_eq!(clips[1].gain_envelope[2].position, 1.0);
+    assert!((clips[1].gain_envelope[2].position - 4.0).abs() < 1e-9);
 }
 
 #[test]
@@ -1870,7 +1870,7 @@ fn point(position: f64, gain_db: f64) -> oc_dsl::ast::GainEnvelopePoint {
 #[test]
 fn audio_clip_envelope_full_writes_crossfade_and_points() {
     let (_dir, mut inner) = audio_clip_project_with_media();
-    let points = vec![point(0.0, 0.0), point(0.5, -80.0), point(1.0, 0.0)];
+    let points = vec![point(0.0, 0.0), point(2.0, -80.0), point(4.0, 0.0)];
     set_audio_clip_envelope_full(&mut inner, 0, None, None, None, Some(0.25), Some(points))
         .unwrap();
     let clip = inner.project.audio_clip(0).unwrap();
@@ -1880,7 +1880,7 @@ fn audio_clip_envelope_full_writes_crossfade_and_points() {
     assert!(
         inner
             .dsl_source
-            .contains("gain_envelope:\n    @0s 0dB\n    @0.5s -60dB\n    @1s 0dB"),
+            .contains("gain_envelope:\n    @0s 0dB\n    @2s -60dB\n    @4s 0dB"),
         "{}",
         inner.dsl_source
     );
@@ -1904,7 +1904,7 @@ fn audio_clip_envelope_full_writes_crossfade_and_points() {
         None,
         None,
         None,
-        Some(vec![point(0.0, 0.0), point(1.0, -6.0)]),
+        Some(vec![point(0.0, 0.0), point(4.0, -6.0)]),
     )
     .unwrap();
     assert_eq!(inner.undo.undo_entries()[0].tag, "gain envelope");
@@ -1932,7 +1932,7 @@ fn audio_clip_envelope_full_rejects_a_bad_envelope_position() {
         None,
         None,
         None,
-        Some(vec![point(0.0, 0.0), point(0.5, -6.0)]),
+        Some(vec![point(0.0, 0.0), point(2.0, -6.0)]),
     )
     .unwrap_err();
     assert!(error.contains("gain_envelope"), "{error}");
@@ -1946,7 +1946,7 @@ fn audio_clip_envelope_full_rejects_a_bad_envelope_position() {
         None,
         None,
         None,
-        Some(vec![point(f64::NAN, 0.0), point(1.0, 0.0)]),
+        Some(vec![point(f64::NAN, 0.0), point(4.0, 0.0)]),
     )
     .unwrap_err();
     assert!(error.contains("finite"), "{error}");

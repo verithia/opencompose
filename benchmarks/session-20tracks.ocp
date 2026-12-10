@@ -1084,7 +1084,7 @@
 
 @master
   volume: -1dB
-  loudness: -14dB
+  loudness: -14LUFS
   effects:
     - compression: threshold=-10dB, ratio=2.5:1, attack=8ms, release=140ms, knee=6dB, makeup=1.5dB, mix=100%
     - limiter: ceiling=-1dB, release=100ms, lookahead=8ms, true_peak=true, oversampling=4x
