@@ -253,7 +253,7 @@ fn validation_rejects_invalid_media_parameters() {
     project.audio_clip_mut(1).unwrap().file = "/absolute/path.wav".into();
     project.audio_clip_mut(1).unwrap().gain_db = f64::NAN;
     project.audio_clip_mut(1).unwrap().time_range.end =
-        project.audio_clip(1).unwrap().time_range.start;
+        project.audio_clip(1).unwrap().time_range.start.clone();
     let errors = oc_dsl::validate(&project).unwrap_err();
     let messages = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
     assert!(

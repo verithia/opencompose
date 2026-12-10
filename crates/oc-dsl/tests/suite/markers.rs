@@ -25,7 +25,7 @@ const MARKED: &str = r#"@project "Marked"
 
 @marker verse at 9:1
 
-@marker "Verse 2" at 9:1:2
+@marker "Verse 2" at 9:1+8th
 
 @track pad | instrument: synth/pad
   @phrase held [1:1 - 9:1]
@@ -43,8 +43,8 @@ fn a_marker_project_round_trips_and_keeps_its_text() {
     );
     assert_eq!(project.markers[1].name, "Verse 2");
     assert_eq!(
-        project.markers[1].position,
-        oc_dsl::ast::BarBeat::new(9, 1, 2)
+        project.markers[1].position.canonical_project_text(None),
+        "9:1+8th"
     );
 
     let serialized = oc_dsl::serialize(&project);
@@ -83,8 +83,16 @@ fn an_invalid_marker_position_is_refused_with_a_sentence() {
         "{text}"
     );
 
-    let past_beat =
-        oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1:5\n").expect("parses");
+    let third = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1:5\n")
+        .expect_err("a third component is refused");
+    assert!(
+        third.to_string().contains("no third component")
+            && third.to_string().contains("1:1+5*16th"),
+        "{third}"
+    );
+    let mut past_beat = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1\n")
+        .expect("legacy AST position parses");
+    past_beat.markers[0].position = oc_dsl::ast::BarBeat::new(1, 1, 5);
     let errors = oc_dsl::validate(&past_beat).expect_err("subdivision 5 must be refused");
     let text = errors
         .iter()

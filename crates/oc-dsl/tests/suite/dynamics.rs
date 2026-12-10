@@ -44,7 +44,7 @@ fn a_hairpin_survives_fmt_and_shows_its_expansion() {
     let text = oc_dsl::serialize(&project);
     assert!(text.contains("@2 cresc"), "{text}");
     assert!(
-        text.contains("// gain_automation: linear [1:3 - 2:1] {1:3=1, 1:4:3=8.46281}"),
+        text.contains("// gain_automation: linear [1:3 - 2:1] {1:3=1, 1:4+3*16th=8.46281}"),
         "the formatted text names the clip it will write:\n{text}"
     );
     let reopened = oc_dsl::parse(&text).expect("formatted hairpin project re-parses");
@@ -314,7 +314,7 @@ fn a_pattern_mark_expands_once_per_placement() {
     let starts: Vec<_> = expanded.tracks[0]
         .gain_automation
         .iter()
-        .map(|clip| clip.time_range.start)
+        .map(|clip| clip.time_range.start.clone())
         .collect();
     assert_eq!(
         starts,
@@ -357,7 +357,7 @@ fn a_loop_seam_cuts_each_pattern_ramp_at_its_own_repetition() {
     let spans: Vec<_> = expanded.tracks[0]
         .gain_automation
         .iter()
-        .map(|clip| (clip.time_range.start, clip.time_range.end))
+        .map(|clip| (clip.time_range.start.clone(), clip.time_range.end.clone()))
         .collect();
     assert_eq!(
         spans,

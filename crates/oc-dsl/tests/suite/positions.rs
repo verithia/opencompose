@@ -1,0 +1,360 @@
+//! Positions, units and durations: the four authored forms, exact values,
+//! context rules, bounded refusals and round-trip stability.
+
+use oc_dsl::ast::ProjectProperties;
+use oc_dsl::error::ParseError;
+use oc_dsl::position::{self, Position, PositionContext};
+use oc_dsl::units::{ExactDecimal, Rational};
+
+fn note_project(body: &str) -> String {
+    format!(
+        "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 9:1]\n{body}"
+    )
+}
+
+fn tempo_project(tempo: u32, position: &str) -> String {
+    format!(
+        "@project\n  tempo: {tempo}\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 9:1]\n    @{position} D4 q\n"
+    )
+}
+
+fn syntax_error(source: &str) -> (usize, usize, String) {
+    match oc_dsl::parse(source).expect_err("source must be refused") {
+        ParseError::Syntax { line, col, message } => (line, col, message),
+        other => panic!("expected a located syntax error, got {other}"),
+    }
+}
+
+#[test]
+fn the_four_position_forms_evaluate_and_round_trip_exactly() {
+    let source = note_project(
+        "    @5 D4 q\n    @5q E4 q\n    @5q+3*8th F4 8th\n    @16/3q G4 q\n    @w/3 A4 q\n",
+    );
+    let project = oc_dsl::parse(&source).expect("all four forms parse in clip content");
+    let events = &project.tracks[0].phrases[0].events;
+    assert_eq!(events.len(), 5);
+    let exact = |index: usize| {
+        events[index]
+            .position
+            .as_ref()
+            .expect("explicit position retained")
+            .exact()
+            .expect("exact position")
+            .musical
+    };
+    assert_eq!(exact(0), Rational::from_i128(5));
+    assert_eq!(exact(1), Rational::from_i128(5));
+    assert_eq!(exact(2), Rational::new(13, 2).unwrap(), "6.5 quarters");
+    assert_eq!(exact(3), Rational::new(16, 3).unwrap());
+    assert_eq!(exact(4), Rational::new(4, 3).unwrap());
+    assert!((events[2].start_beat - 6.5).abs() < 1e-12);
+    assert!((events[3].start_beat - 16.0 / 3.0).abs() < 1e-12);
+    assert!((events[4].start_beat - 4.0 / 3.0).abs() < 1e-12);
+
+    let text = oc_dsl::serialize(&project);
+    for authored in ["@5 ", "@5q ", "@5q+3*8th ", "@16/3q ", "@w/3 "] {
+        assert!(text.contains(authored), "missing {authored:?} in:\n{text}");
+    }
+    let reopened = oc_dsl::parse(&text).expect("serialized positions parse");
+    assert_eq!(reopened, project);
+    assert_eq!(
+        oc_dsl::serialize(&reopened),
+        text,
+        "formatting is byte-stable"
+    );
+}
+
+#[test]
+fn bar_beat_uses_the_project_meter_in_4_4_and_6_8() {
+    let marker = |meter: &str, position: &str| {
+        let source = format!(
+            "@project\n  tempo: 120\n  time_signature: {meter}\n@marker point at {position}\n"
+        );
+        let project = oc_dsl::parse(&source).expect("marker position parses");
+        project.markers[0]
+            .position
+            .resolve_musical_exact(Some(&project.properties))
+            .expect("anchor resolves")
+    };
+    assert_eq!(marker("4/4", "1:2"), Rational::from_i128(1));
+    assert_eq!(marker("6/8", "1:2"), Rational::new(1, 2).unwrap());
+    assert_eq!(marker("4/4", "17:3+8th"), Rational::new(133, 2).unwrap());
+    assert_eq!(marker("6/8", "17:3+8th"), Rational::new(99, 2).unwrap());
+    assert_eq!(marker("4/4", "17:1-16th"), Rational::new(255, 4).unwrap());
+    assert_eq!(marker("6/8", "17:1-16th"), Rational::new(191, 4).unwrap());
+
+    let third = syntax_error("@project\n@marker bad at 1:2:3\n").2;
+    assert!(third.contains("1:2+3*16th"), "{third}");
+    let decimal = syntax_error("@project\n@marker bad at 1:2.5\n").2;
+    assert!(decimal.contains("1:2+8th"), "{decimal}");
+}
+
+#[test]
+fn bar_beat_is_refused_inside_clip_content_with_a_metered_hint() {
+    let source = "@project\n  tempo: 120\n  time_signature: 6/8\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @2:1 C4 q\n";
+    let (line, col, message) = syntax_error(source);
+    assert_eq!(line, 6, "line is located: {message}");
+    assert!(col >= 6, "column points at the position: {col}");
+    assert!(message.contains("bar:beat is project time"), "{message}");
+    assert!(message.contains("@3"), "6/8 bar 2 is quarter 3: {message}");
+
+    let four = tempo_project(120, "2:1");
+    let (_, _, message) = syntax_error(&four);
+    assert!(message.contains("@4"), "4/4 bar 2 is quarter 4: {message}");
+}
+
+#[test]
+fn rejected_forms_carry_their_located_hints() {
+    let cases = [
+        ("5+8th", "5q+8th"),
+        ("5q+1/8", "5q+8th"),
+        ("1/4", "16th"),
+        ("1/4", "1/4q"),
+        ("(5+1/3)q", "16/3q"),
+        ("1:2:3", "1:2+3*16th"),
+        ("1:2.5", "1:2+8th"),
+        ("q3:2", "duration slot"),
+        ("q~8th", "duration slot"),
+        ("1/0", "division by zero"),
+        ("1/129q", "128"),
+        ("10000001q", "1000000"),
+        ("1q+1q+1q+1q+1q+1q+1q+1q+1q", "at most 8 terms"),
+        ("1q-2q", "negative"),
+        ("3db", "dB"),
+        ("96bpm", "96"),
+    ];
+    for (form, hint) in cases {
+        let source = note_project(&format!("    @{form} D4 q\n"));
+        let (line, col, message) = syntax_error(&source);
+        assert_eq!(line, 5, "{form}: wrong line in {message}");
+        assert!(col > 4, "{form}: column is located at {col}");
+        assert!(
+            message.contains(hint),
+            "{form}: message {message:?} does not carry hint {hint:?}"
+        );
+    }
+    let overflow = syntax_error(&note_project(
+        "    @999999999999999999999999999999999999999q D4 q\n",
+    ));
+    assert!(overflow.0 == 5 && overflow.1 > 4, "{overflow:?}");
+}
+
+#[test]
+fn legacy_unreadable_rational_form_canonicalizes_to_a_unit_term() {
+    let project = oc_dsl::parse(&note_project("    @3/8th D4 q\n")).expect("legacy form parses");
+    let event = &project.tracks[0].phrases[0].events[0];
+    assert_eq!(
+        event.position.as_ref().unwrap().exact().unwrap().musical,
+        Rational::new(3, 16).unwrap()
+    );
+    let text = oc_dsl::serialize(&project);
+    assert!(text.contains("@3/16q "), "formatter writes 3/16q:\n{text}");
+    let reopened = oc_dsl::parse(&text).expect("rewritten form parses");
+    assert_eq!(reopened, project);
+    assert_eq!(oc_dsl::serialize(&reopened), text);
+}
+
+#[test]
+fn clip_time_terms_keep_seconds_across_placement_tempos() {
+    let fast = oc_dsl::parse(&tempo_project(120, "4q+20ms")).expect("120bpm clip parses");
+    let slow = oc_dsl::parse(&tempo_project(60, "4q+20ms")).expect("60bpm clip parses");
+    let fast_event = &fast.tracks[0].phrases[0].events[0];
+    let slow_event = &slow.tracks[0].phrases[0].events[0];
+    assert!((fast_event.start_beat - 4.04).abs() < 1e-12);
+    assert!((slow_event.start_beat - 4.02).abs() < 1e-12);
+    let fast_position = fast_event.position.as_ref().unwrap();
+    let slow_position = slow_event.position.as_ref().unwrap();
+    assert_eq!(
+        fast_position.time_terms().unwrap().to_plain_string(),
+        "0.02"
+    );
+    assert_eq!(
+        slow_position.time_terms().unwrap().to_plain_string(),
+        "0.02"
+    );
+    assert_eq!(
+        fast_position
+            .resolve_clip_seconds(None, Rational::from_i128(120))
+            .unwrap(),
+        Rational::new(202, 100).unwrap()
+    );
+    assert_eq!(
+        slow_position
+            .resolve_clip_seconds(None, Rational::from_i128(60))
+            .unwrap(),
+        Rational::new(402, 100).unwrap()
+    );
+
+    let placement = "@project\n  tempo: 120\n@section intro [1:1 - 1:1+250ms]\n";
+    let project = oc_dsl::parse(placement).expect("placement range with time parses");
+    let section = &project.sections[0];
+    let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    assert!((clock.quarter_notes_at(&section.time_range.end).unwrap() - 0.5).abs() < 1e-12);
+    assert_eq!(section.time_range.end.authored_text(), Some("1:1+250ms"));
+    let text = oc_dsl::serialize(&project);
+    assert!(text.contains("[1:1 - 1:1+250ms]"), "{text}");
+    let reopened = oc_dsl::parse(&text).unwrap();
+    assert_eq!(reopened, project);
+    assert_eq!(oc_dsl::serialize(&reopened), text);
+}
+
+#[test]
+fn ranges_resolve_and_refuse_spaces_inside_expressions() {
+    let source = "@project\n  tempo: 120\n@section whole [17:1-8th - 18:1]\n";
+    let project = oc_dsl::parse(source).expect("range with inner minus parses");
+    let range = &project.sections[0].time_range;
+    assert_eq!(
+        range
+            .start
+            .resolve_musical_exact(Some(&project.properties))
+            .unwrap(),
+        Rational::new(127, 2).unwrap()
+    );
+    assert_eq!(
+        range
+            .end
+            .resolve_musical_exact(Some(&project.properties))
+            .unwrap(),
+        Rational::from_i128(68)
+    );
+    let text = oc_dsl::serialize(&project);
+    assert!(text.contains("[17:1-8th - 18:1]"), "{text}");
+    assert_eq!(
+        oc_dsl::parse(&text).unwrap().sections[0]
+            .time_range
+            .start
+            .resolve_musical_exact(Some(&project.properties))
+            .unwrap(),
+        Rational::new(127, 2).unwrap()
+    );
+    for bad in [
+        "[17:1 - 8th - 18:1]",
+        "[17:1 -8th - 18:1]",
+        "[17:1+ 8th - 18:1]",
+    ] {
+        let source = format!("@project\n@section bad {bad}\n");
+        let (_, _, message) = syntax_error(&source);
+        assert!(message.contains("contains no spaces"), "{bad}: {message}");
+    }
+}
+
+#[test]
+fn source_time_context_takes_seconds_only() {
+    let seconds = position::parse_source_time("2.5s").expect("seconds source time");
+    assert_eq!(seconds.time_terms().unwrap().to_plain_string(), "2.5");
+    let millis = position::parse_source_time("250ms").expect("milliseconds source time");
+    assert_eq!(millis.time_terms().unwrap().to_plain_string(), "0.25");
+    for refused in ["1q", "1:1", "2.5", "-1s", "32th", "5+8th"] {
+        let error = position::parse_source_time(refused).expect_err(refused);
+        let message = error.to_string();
+        assert!(!message.is_empty(), "{refused}");
+    }
+}
+
+#[test]
+fn duration_slot_accepts_the_shared_vocabulary_and_refuses_bare_integers() {
+    let source = note_project(
+        "    D4 12th\n    D4 q3:2\n    D4 q~8th\n    D4 w/3\n    D4 3*8th\n    D4 1/4\n    D4 2w\n    D4 3/8th\n",
+    );
+    let project = oc_dsl::parse(&source).expect("duration vocabulary parses");
+    let events = &project.tracks[0].phrases[0].events;
+    let quarters: Vec<Rational> = events
+        .iter()
+        .map(|event| event.duration.exact_quarters())
+        .collect();
+    assert_eq!(quarters[0], Rational::new(1, 3).unwrap());
+    assert_eq!(quarters[1], Rational::new(2, 3).unwrap());
+    assert_eq!(quarters[2], Rational::new(3, 2).unwrap());
+    assert_eq!(quarters[3], Rational::new(4, 3).unwrap());
+    assert_eq!(quarters[4], Rational::new(3, 2).unwrap());
+    assert_eq!(quarters[5], Rational::from_i128(1));
+    assert_eq!(quarters[6], Rational::from_i128(8));
+    assert_eq!(quarters[7], Rational::new(3, 16).unwrap());
+    let text = oc_dsl::serialize(&project);
+    assert!(
+        text.contains("12th") && text.contains("w/3") && text.contains("3/16q"),
+        "{text}"
+    );
+    let reopened = oc_dsl::parse(&text).expect("serialized durations parse");
+    assert_eq!(reopened, project);
+    assert_eq!(oc_dsl::serialize(&reopened), text);
+
+    let (line, col, message) = syntax_error(&note_project("    D4 1\n"));
+    assert_eq!(line, 5);
+    assert!(col > 6);
+    assert!(message.contains("write `w` or `4q`"), "{message}");
+    let thirty = syntax_error(&note_project("    D4 32th\n")).2;
+    assert!(thirty.contains("32nd"), "{thirty}");
+    let reversed = syntax_error(&note_project("    D4 q/0\n")).2;
+    assert!(reversed.contains("division by zero"), "{reversed}");
+    let bound = syntax_error(&note_project("    D4 1/129\n")).2;
+    assert!(bound.contains("128"), "{bound}");
+}
+
+#[test]
+fn near_miss_units_outside_positions_are_located_errors() {
+    let (line, _, message) = syntax_error("@project\n  tempo: 96bpm\n");
+    assert_eq!(line, 2);
+    assert!(message.contains("write `96`"), "{message}");
+
+    let (line, _, message) =
+        syntax_error("@project\n@track t | instrument: synth/pad\n  mix: vol=-3db\n");
+    assert_eq!(line, 3);
+    assert!(message.contains("dB"), "{message}");
+
+    let (line, _, message) = syntax_error(
+        "@project\n@track t | instrument: synth/pad\n  effects:\n    - eq: high_cut=12khz\n",
+    );
+    assert_eq!(line, 4);
+    assert!(message.contains("12kHz"), "{message}");
+}
+
+#[test]
+fn serializer_canonical_forms_for_generated_values() {
+    let properties = ProjectProperties::default();
+    assert_eq!(
+        Position::from_quarters(Rational::new(21, 4).unwrap()).canonical_clip_text(),
+        "5.25"
+    );
+    assert_eq!(
+        Position::from_quarters(Rational::new(16, 3).unwrap()).canonical_clip_text(),
+        "16/3q"
+    );
+    assert_eq!(
+        Position::from_quarters(Rational::new(267, 4).unwrap())
+            .canonical_project_text(Some(&properties)),
+        "17:3+3*16th"
+    );
+    assert_eq!(
+        Position::from_quarters(Rational::new(97, 3).unwrap())
+            .canonical_project_text(Some(&properties)),
+        "9:1+12th"
+    );
+    assert_eq!(
+        Position::from_seconds(ExactDecimal::parse_decimal("2.5").unwrap())
+            .canonical_text(PositionContext::SourceTime, None),
+        "2.5s"
+    );
+    assert_eq!(
+        Position::from_seconds(ExactDecimal::new(250, 3).unwrap())
+            .canonical_text(PositionContext::SourceTime, None),
+        "250ms"
+    );
+}
+
+#[test]
+fn resolved_bar_beat_conversion_stays_available() {
+    let properties = ProjectProperties::default();
+    let legacy = Position::new(9, 1, 2);
+    assert_eq!(
+        legacy.to_resolved_bar_beat(Some(&properties)).unwrap(),
+        Position::new(9, 1, 2)
+    );
+    let on_grid = Position::from_quarters(Rational::from_i128(4));
+    assert_eq!(
+        on_grid.to_resolved_bar_beat(Some(&properties)).unwrap(),
+        Position::new(2, 1, 0)
+    );
+    let off_grid = Position::from_quarters(Rational::new(1, 3).unwrap());
+    assert!(off_grid.to_resolved_bar_beat(Some(&properties)).is_err());
+}

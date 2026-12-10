@@ -174,7 +174,7 @@ const CANONICAL: &[(&str, usize, u64)] = &[
     ("au_dls_piano.ocp", 336, 0x8dc4_daba_c700_82df),
     ("demo_ballad.ocp", 1871, 0x9ce9_a0cd_e3aa_9d42),
     ("demo_electronic.ocp", 2575, 0xc1ee_bdf6_ee31_c0e5),
-    ("demo_full_featured.ocp", 11867, 0x87b3_9995_f8f9_64c7),
+    ("demo_full_featured.ocp", 11870, 0x1e33_e7df_a600_4845),
     ("demo_orchestral.ocp", 3985, 0x1d3f_1ad1_af08_46cb),
     ("demo_presets.ocp", 1821, 0x566c_0f41_c393_5ff5),
     ("dynamic_eq.ocp", 1230, 0xa4da_0621_87d2_0beb),
@@ -308,7 +308,7 @@ const THREE_STORES: &str = r#"@ocp "0.2.0"
 
 @track lead | instrument: synth/virtual_analog
   automation: delay.mix {1:1=18%, 3:1=32%}
-  @phrase line [1:1:0 - 2:1:0]
+  @phrase line [1:1 - 2:1]
     C4 q mf
     E4 q mf
     G4 h mf
