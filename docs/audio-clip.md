@@ -59,18 +59,17 @@ for a note-driven track.
   loop: 2s
   gain: -3dB
   gain_envelope:
-    @0s 0dB
-    @0.5s -6dB
-    @1s 0dB
+    @0.25s 0dB
+    @4.25s -6dB
+    @8.25s 0dB
   fade_in: 5ms
   fade_out: 1.5s
   pitch: -2st
 
-@audio_clip take2 [1:1 - 3:1] | track: tape
+@audio_clip take2 [1:1 - 3:1] | track: tape, mute
   file: "media/take-vox-2.wav"
   take_group: "vox take 1720000000000"
   take: 2
-  muted: true
 
 @track tape | instrument: audio/clip
   mix: | vol: -6dB, output: stems
@@ -87,7 +86,7 @@ for a note-driven track.
 | `stereo_offset:` | signed delay on one media channel before source trim, looping and fades; positive delays left, negative delays right. It fills the shifted start with silence without extending the media | `0` |
 | `loop:` | seconds of media the clip repeats from `offset`; shorter than the clip | `0` |
 | `gain:` | clip gain in dB (same unit as `mix: vol`) | `0 dB` |
-| `gain_envelope:` | comma-separated `position:gain` points, normalised to the clip; relative to `gain:` | absent |
+| `gain_envelope:` | source-time `@<seconds> <gain>` points in original-file seconds, relative to `gain:` | absent |
 | `gain_envelope_interpolation:` | `decibels` or `linear_amplitude` between the gain envelope points | `decibels` |
 | `fade_in:` | linear fade from silence, in seconds | `0` |
 | `fade_out:` | linear fade to silence, in seconds | `0` |
@@ -101,13 +100,14 @@ for a note-driven track.
 | `pitch:` | transposition in semitones, fractional allowed (`24` = +2 octaves) | `0` |
 | `take_group:` | identifier shared by the passes of one loop-record session | absent |
 | `take:` | one-based pass number inside `take_group` | absent |
-| `muted:` | keep the clip in the document but contribute no audio | `false` |
+| `mute` | flag that keeps the clip in the document but contributes no audio | absent |
 
 Rules enforced by `oc_dsl::validate`:
 
 - names are unique; the destination track must exist;
-- `gain_envelope` is either absent or has at least two points, starting at
-  `0` and ending at `1`, with strictly ascending positions and finite gains;
+- `gain_envelope` is either absent or has at least two source-time points,
+  starting at the clip source start and ending at its source end, with strictly
+  ascending positions in original-file seconds and finite gains;
 - `file` is non-empty and relative to the project (absolute paths are rejected
   in DSL documents; the engine API still accepts them);
 - offset, loop, fades and crossfade are finite and non-negative, gain is finite;
@@ -141,7 +141,7 @@ the comp workflow are in `docs/comping.md`.
 
 ### Muted takes
 
-`muted: true` removes a clip from the mix without removing it from the
+The `mute` flag removes a clip from the mix without removing it from the
 document. The engine treats it exactly like a clip that is not there: it does
 not decode the media, does not reserve stretched-media memory, does not extend
 the render length, and does not fail validation when the file is missing. The
@@ -152,8 +152,7 @@ Take recording writes every pass into the same `take_group`. When the transport
 stops, the newest pass is unmuted and every earlier pass is muted, so the track
 sounds like the last pass until a comp chooses another. A muted take stays in
 the DSL so the performance is never lost; the GUI take rows show the mute state
-and offer session-only solo, which changes the live render without writing
-`muted:`.
+and offer session-only solo, which changes the live render without writing a `mute` flag.
 
 ## 2. Decoding
 
@@ -294,7 +293,7 @@ back from panel state. An absolute `file:` is used as written and needs no
 directory; a relative one with no directory is refused. Preset assets follow the
 same rule; Presets in the DSL manual lists the fields it covers.
 
-A file that is not on disk is refused rather than skipped (a `muted:` clip is
+A file that is not on disk is refused rather than skipped (a muted `mute` clip is
 the exception, section 1). Validation and render errors always name the clip
 and the resolved path:
 

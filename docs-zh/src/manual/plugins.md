@@ -102,7 +102,7 @@ REAPER 的资源文件夹在 Windows 上是 `%APPDATA%\REAPER`，在 macOS 上�
 - AU：类型、子类型和制造商代码（`aumu:dls:appl`），参见 [AudioUnit hosting](../../au-hosting.html)（英文）；
 - LV2：插件 URI（`https://…` 或 `urn:…`）。
 
-在轨道的效果器列表中，在 id 前面加上格式前缀（`clap.`、`vst3.`、`vst2.`、`au.` 或 `lv2.`）可以把查找限定在该格式，例如 `- plugin:"vst2.vst2:surge_xt"` 或 `- plugin:"lv2.http://example.org/lv2/gain"`。不加前缀时，id 可以匹配任何格式的插件。完整语法见 [.ocp 文件](dsl.md)。
+在轨道的效果器列表中，在 id 前面加上格式前缀（`clap.`、`vst3.`、`vst2.`、`au.` 或 `lv2.`）可以把查找限定在该格式，例如 `- plugin("vst2.vst2:surge_xt")` 或 `- plugin("lv2.http://example.org/lv2/gain")`。不加前缀时，id 可以匹配任何格式的插件。完整语法见 [.ocp 文件](dsl.md)。
 
 ## 加载和保存 Kontakt 状态 {#load-and-save-kontakt-state}
 

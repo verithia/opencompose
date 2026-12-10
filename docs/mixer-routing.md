@@ -149,9 +149,9 @@ drive the bus effects harder (a saturator or a compressor input) and bring the
 level back down at the bus return fader. The validator and the GUI reject a
 send above +12 dB, so the worst case is +12 dB per send.
 
-On a track, `mix: pan_law=balance` uses stereo balance even when the two
+On a track, `mix: | pan_law: balance` uses stereo balance even when the two
 channels hold identical samples. At center both channels stay at unity gain.
-Aligned stem import sets this for stereo WAVs. The default, `pan_law=auto`,
+Aligned stem import sets this for stereo WAVs. The default, `pan_law: auto`,
 detects the channel width of the post-insert audio.
 
 ## Per-send pan
@@ -330,17 +330,16 @@ defensive fallback. Checked builds fail closed.
 
 | Key | Values | Default |
 | --- | --- | --- |
-| `send(bus=<level>)` | percentage, linear number, or dB up to +12 dB | post-fader |
-| `send(bus=<level>, pre)` | `pre` or explicit `post` | `post` |
-| `send(bus=<level>, pan=<x>)` | signed number, `-1.0`…`1.0` | `0` (unity) |
-| `send(<owner>.outN->bus=<level>)` | plugin auxiliary output, `N >= 2` | channel tap |
-| `polarity=` | `invert`, `normal`, `true`, `false` | `normal` |
-| `display_name=` | quoted string, 1-64 chars | track name |
-| `color=` | quoted CSS colour, 1-64 chars | strip palette |
-| `solo_safe=` | `true` / `false` | `false` |
-| bus `mix: vol=<dB>` | −120…+24 dB | `0` dB |
-| bus `mix: mute=true` | boolean | `false` |
-| bus `mix: solo=true` | boolean | `false` |
+| `send(bus: <level>)` | percentage, linear number, or dB up to +12 dB | post-fader |
+| `send(bus: <level>, pre)` | `pre` or explicit `post` | `post` |
+| `send(bus: <level>, pan: <x>)` | signed number, `-1.0`…`1.0` | `0` (unity) |
+| `send(<owner>.outN->bus: <level>)` | plugin auxiliary output, `N >= 2` | channel tap |
+| `polarity:` | `invert`, `normal`, `true`, `false` | `normal` |
+| `display_name:` | quoted string, 1-64 chars | track name |
+| `color:` | quoted CSS colour, 1-64 chars | strip palette |
+| `solo_safe:` | `true` / `false` | `false` |
+| bus header `vol:` | −120…+24 dB | `0` dB |
+| bus header `mute` | flag | absent |
 
 Every key is optional. A v0.2 file without them parses to the legacy state:
 post-fader sends, no send pan, unity bus return, no mute or solo, no polarity
@@ -507,7 +506,7 @@ and `AudioGraph::validate_latency_compensation()` passes it to a validator as a
 typed error. The destination's own reference absorbs the difference, so the
 master mix stays sample-aligned in either case.
 
-On each channel, `mix: pdc=on | off | when_recording` selects the policy:
+On each channel, `mix: | pdc: on | off | when_recording` selects the policy:
 
 | Policy | Behaviour |
 | --- | --- |
@@ -522,7 +521,7 @@ reference.
 
 ### Manual latency offset
 
-`mix: latency=<samples>` declares extra output latency for a track, as a signed
+`mix: | latency: <samples>` declares extra output latency for a track, as a signed
 number of samples. It is added to the track's reported latency:
 
 ```

@@ -50,9 +50,7 @@ OpenCompose 工程是一个扩展名为 `.ocp` 的 UTF-8 文本文件。语法�
 | `key:` | `key: Bb minor` | 调号（`major`/`minor` 或 `maj`/`min`） |
 | `swing:` | `swing: 55%` | 工程摇摆；50 % 为平直，不写也是平直 |
 | `swing_subdivision:` | `8th` 或 `16th` | 摇摆作用的网格；不写为 `8th` |
-| `tempo_map:` | `tempo_map: 9:1 = 90` | 在指定位置改变速度（也可在时间线的速度轨道中编辑） |
-| `time_sig_map:` | `time_sig_map: 17:1 = 3/4` | 在小节起点改变拍号（也可在时间线的速度轨道中编辑） |
-| `key_map:` | `key_map: 17:1 = Db major` | 转调 |
+| 变化点 | `tempo:` 下的 `@9:1 90`，`time_signature:` 下的 `@17:1 3/4`，`key:` 下的 `@17:1 Db major` | 在指定位置改变速度、拍号或调号（也可在时间线的速度轨道中编辑） |
 | `playlist_rows:` | `playlist_rows: 2 = "Drums" 8 = "Synth layer"` | 播放列表某个编号行的标题；不会重命名混音轨道 |
 | `mpe:` | `mpe: {lower: 2-7, bend_range: 48}` | MPE 分区布局 |
 | `export:` | `export: {container: wav, wav: {depth: i24, dither: true}}` | 导出容器、各容器的选项以及导出采样率；旧的扁平写法 `export: {format: i24, dither: true}` 仍可加载（见[导出格式](../export-format.md)） |
@@ -473,7 +471,7 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
   params: {gain: 0.5}
 ```
 
-在效果链中用 `lv2.` 前缀引用 LV2 效果器插件：`- plugin:"lv2.http://example.org/lv2/gain": gain=0.5`。LV2 控制输入成为预设参数，以端口符号命名。插件包通过 `LV2_PATH` 和平台的 LV2 目录查找，插件的二进制只在工程用到时才加载。宿主支持立体声音频、控制端口、MIDI atom 输入和 `state:interface`，拒绝需要 worker、options、log 或 UI 扩展的插件。
+在效果链中用 `lv2.` 前缀引用 LV2 效果器插件：`- plugin("lv2.http://example.org/lv2/gain"): gain=0.5`。LV2 控制输入成为预设参数，以端口符号命名。插件包通过 `LV2_PATH` 和平台的 LV2 目录查找，插件的二进制只在工程用到时才加载。宿主支持立体声音频、控制端口、MIDI atom 输入和 `state:interface`，拒绝需要 worker、options、log 或 UI 扩展的插件。
 
 在 macOS 上，AudioUnit 预设使用 `source: au`，并给出显示名称（`Apple: DLSMusicDevice`）、四字符代码（`aumu:dls:appl`）或 `.component` 路径。
 
@@ -533,10 +531,10 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 |---|---|---|
 | `vol=` | dB，`-120`…`+24` | 0 dB |
 | `pan=` | `-1.0`…`1.0` | 0 |
-| `send(bus=level)` | `%`、数字或 dB，最高 +12 dB | 无 |
-| `send(bus=level, pre)` | `pre` 或 `post` | 推子后 |
-| `send(bus=level, pan=x)` | `-1.0`…`1.0` | 0 |
-| `send(owner.outN->bus=level)` | 插件辅助输出，N ≥ 2 | 不适用 |
+| `send(bus: level)` | `%`、数字或 dB，最高 +12 dB | 无 |
+| `send(bus: level, pre)` | `pre` 或 `post` | 推子后 |
+| `send(bus: level, pan: x)` | `-1.0`…`1.0` | 0 |
+| `send(owner.outN->bus: level)` | 插件辅助输出，N ≥ 2 | 不适用 |
 | `mute=` / `solo=` | 布尔值 | false |
 | `output=` | 总线名称（独占的主路由） | master |
 | `polarity=` | `invert`、`normal`、`true`、`false` | normal |
@@ -562,16 +560,16 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 
 @master
   volume: -1dB
-  loudness: -14dB
+  loudness: -14LUFS
   effects:
     - limiter: ceiling=-0.8dB
 ```
 
-总线接受 `mix:`（`vol`、`mute`、`solo`）、`routes:` 和 `effects:`。`routes:` 指向其他总线或 `master`，校验器会拒绝环路。
+总线接受 `vol:`、`mute` 旗标、`routes:` 和 `effects:`。`routes:` 指向其他总线或 `master`，校验器会拒绝环路。独奏是临时预览状态，不会写进 DSL。
 
 轨道的发送与其主路由并行。发送到总线不会让轨道离开主输出。
 
-`@master` 接受 `volume:`、`loudness:`（LUFS 目标，−80 到 0）、`effects:` 和 `gain_automation:`。
+`@master` 接受 `vol:`（别名 `volume:`）、`loudness:`（LUFS 目标，−80 到 0）、`effects:` 和 `gain_automation:`。
 
 ## 效果器 {#effects}
 
@@ -585,7 +583,7 @@ effects:
   - limiter: ceiling=-0.8dB
 ```
 
-值可以带单位后缀 `dB`、`%`、`Hz`、`ct`、`ms` 和 `s`。比率写作 `3:1`，布尔值为 `true` 或 `false`。设备未定义的参数名会导致渲染错误，绝不会被悄悄忽略，所以请照抄[内置设备](devices.md)中的名称。已退役的写法 `reverb: type=hall` 和 `eq: high_shelf=…` 仍可通过兼容层加载，并给出警告（见 [DSL 兼容性](../../dsl-compat.html)（英文））。它们不是当前的控制。外部效果器写作 `- plugin:"org.example.fx": mix=50%`。
+值可以带单位后缀 `dB`、`%`、`Hz`、`ct`、`ms` 和 `s`。比率写作 `3:1`，布尔值为 `true` 或 `false`。设备未定义的参数名会导致渲染错误，绝不会被悄悄忽略，所以请照抄[内置设备](devices.md)中的名称。已退役的写法 `reverb: type=hall` 和 `eq: high_shelf=…` 仍可通过兼容层加载，并给出警告（见 [DSL 兼容性](../../dsl-compat.html)（英文））。它们不是当前的控制。外部效果器写作 `- plugin("org.example.fx"): mix=50%`。
 
 在任意条目上写 `bypass=true` 会把该设备移出效果链。被旁通的设备不处理任何信号、不报告延迟、不增加尾音，所以渲染结果与删除该条目后的工程逐位相同。`bypass` 是效果器条目的字段，不属于设备自身的控制，因此它适用于所有内置设备和托管插件，任何设备都不能定义同名参数。序列化器把它写在设备参数之后。`bypass=false` 是默认值，从不写出，所以没有旁通任何设备的工程序列化后不含该字段。旧的 `dynamic_eq: bypass=…` 参数按同一字段读取。
 
@@ -600,10 +598,10 @@ effects:
   file: "media/intro.flac"       // relative to the .ocp file
   offset: 250ms                  // trim from the start
   gain: -3dB
-  gain_envelope: // relative to gain, position 0..1
-    @0s 0dB
-    @0.5s -6dB
-    @1s 0dB
+  gain_envelope: // relative to gain, original-file seconds
+    @0.25s 0dB
+    @4.25s -6dB
+    @8.25s 0dB
   fade_in: 5ms
   fade_out: 1.5s
   crossfade: 10ms
@@ -612,11 +610,10 @@ effects:
   tempo_follow: false            // derive the ratio from the range instead
   pitch: -2st                      // semitones, fractional allowed, -24..=+24
 
-@audio_clip take2 [1:1 - 3:1] | track: tape
+@audio_clip take2 [1:1 - 3:1] | track: tape, mute
   file: "media/take-vox-2.wav"
   take_group: "vox take 1720000000000"  // shared by every pass of one session
   take: 2                              // one-based pass number
-  muted: true                          // keep it, but play nothing
 
 @track tape | instrument: audio/clip
   mix: | vol: -6dB
@@ -628,7 +625,7 @@ effects:
 | `playlist_lane:` | 从 1 开始的音频播放列表行号；不改变混音轨道 | 无 |
 | `offset:` | 从（伸缩后的）媒体开头裁掉的秒数 | 0 |
 | `gain:` | 片段增益，单位 dB | 0 |
-| `gain_envelope:` | 可选的 `position:gain` 点，按片段归一化并相对于 `gain:`；第一个位置为 0，最后一个为 1 | 无 |
+| `gain_envelope:` | 可选的原文件时间点（秒），相对于 `gain:`；第一个点在片段源起点，最后一个点在源终点 | 无 |
 | `fade_in:` / `fade_out:` | 线性淡入淡出，单位秒 | 0 |
 | `crossfade:` | 片段首尾的等功率淡变，单位秒 | 0 |
 | `stretch:` | 时间伸缩系数，`1.0` 时未处理的音频保持不变；允许范围 `0.25`–`4.0` | 1.0 |
@@ -640,7 +637,7 @@ effects:
 | `warp:` | 可重复的源到目标锚点，例如 `warp: 0.5s -> 0.65s` | 无 |
 | `take_group:` | 同一次循环录音中各遍共用的标识符 | 无 |
 | `take:` | `take_group` 内从 1 开始的遍次号 | 无 |
-| `muted:` | 保留片段及其媒体，但不输出音频；引擎像对待不存在的片段一样跳过它 | false |
+| `mute` | 保留片段及其媒体但不输出音频的旗标；引擎像对待不存在的片段一样跳过它 | 无 |
 
 启用伸缩时，`offset` 以输出时间计量。开启 `tempo_follow` 时，速度变化会改变伸缩比。
 
@@ -675,24 +672,21 @@ effects:
 | `max_move:` | 无 | 单个音符校正量的上限。 |
 | `vibrato:` | `preserve` | `preserve` 保留演唱者的颤音，`flatten` 把音符固定在测得的中位音高，`scale` 保留测得深度的一半。单个音符可以用 `vibrato=preserve\|flatten\|scale` 覆盖。 |
 
-`at` 是做出该决定时所依据的检测起点。`tgt` 接受音名（`A3`）、绝对音分（`5700ct`）、半音或音分偏移（`+2st`、`-25ct`），或音阶级数加八度（`5@4`）。`ocp vocal apply` 解析这些决定并烘焙片段。所有 amount 都为 `0%` 时，烘焙结果逐采样一致。见[人声修音](../../vocal-tune.html)（英文）。
+点行开头的 `@` 源时间位置是做出该决定时所依据的检测起点；目标紧跟在位置之后，接受音名（`A3`）、绝对音分（`5700ct`）、半音或音分偏移（`+2st`、`-25ct`），或音阶级数加八度（`5@4`）。`ocp vocal apply` 解析这些决定并烘焙片段。所有 amount 都为 `0%` 时，烘焙结果逐采样一致。见[人声修音](../../vocal-tune.html)（英文）。
 
 ## 人声和声 {#vocal-harmony}
 
 `@vocal_harmony` 从修过音的音频片段派生出第二个声部。这个声部是片段按自然音程移调后的副本，加到片段所在的轨道上。主唱保持不变。
 
 ```ocp
-@vocal_harmony third | clip: lead
-  interval: 2         // diatonic steps above the lead note
-  level: -6dB         // voice level relative to the lead
-  pan: -0.3           // -1 left to 1 right
+@vocal_harmony third | clip: lead, interval: 2, vol: -6dB, pan: -0.3
 ```
 
 | 键 | 默认 | 含义 |
 |---|---|---|
 | `clip:` / `track:` | 无 | 源片段，或恰好只有一个片段的轨道。两者必须且只能写一个。 |
 | `interval:` | `2` | 在片段音阶内高于主唱音符的音级数；负数表示声部在下方。没有音阶时按半音计数。 |
-| `level:` | `-6dB` | 声部电平，单位 dB，相对于主唱在相同音符上的 RMS。 |
+| `vol:`（别名 `level:`） | `-6dB` | 声部电平，单位 dB，相对于主唱在相同音符上的 RMS。 |
 | `pan:` | `0` | 声部的立体声位置，`-1` 到 `1`。 |
 
 `interval` 按音阶级数计数。C 上方三度是 E，D 上方三度是 F。音阶依次取自片段自己的 `@vocal_tune` 块、该音符处的调号映射、工程调号。整个工程都没有音阶时，按半音计数，渲染会给出警告。会让某个音符移动超过 ±12 半音的音程会被拒绝，报错信息会指出该音符。见[人声修音](../../vocal-tune.html)（英文）。
@@ -792,7 +786,7 @@ effects:
 
 @master
   volume: -1dB
-  loudness: -14dB
+  loudness: -14LUFS
   gain_automation: linear [1:1 - 9:1] {1:1=1, 8:1=0.9}
   effects:
     - eq: low_freq=40Hz, low_gain=-1dB

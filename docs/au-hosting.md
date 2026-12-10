@@ -74,7 +74,7 @@ name with case and punctuation ignored, so the unit's `Dry/Wet Mix` is written
   `GetTransportState2`). The callbacks report quarter-note beats (PPQ), BPM,
   the signature in force, the measure downbeat in quarter notes and the frames
   to the next notated beat, so tempo- and meter-synced units follow authored
-  `tempo_map` / `time_sig_map` points. Each render call covers one constant
+  tempo and meter change position lines. Each render call covers one constant
   clock context; the engine splits blocks at every authored change first (see
   [Mapped time seen by plugins](arrangement.md#mapped-time-seen-by-plugins)).
 - A unit that rejects the host-callback property still renders: the engine

@@ -69,9 +69,7 @@ four-bar phrase in 4/4 is `[1:1 - 5:1]`; `[1:1 - 4:4]` stops one beat short.
 | `key:` | `key: Bb minor` | key signature (`major`/`minor` or `maj`/`min`) |
 | `swing:` | `swing: 55%` | project swing; 50 % is straight, absent is straight |
 | `swing_subdivision:` | `8th` or `16th` | grid swing moves; absent is `8th` |
-| `tempo_map:` | `tempo_map: 9:1 = 90` | tempo change at a written position (also editable in the timeline tempo lane) |
-| `time_sig_map:` | `time_sig_map: 17:1 = 3/4` | meter change at a bar start (also editable in the timeline tempo lane) |
-| `key_map:` | `key_map: 17:1 = Db major` | key change |
+| change point | `@9:1 90` under `tempo:`, `@17:1 3/4` under `time_signature:`, `@17:1 Db major` under `key:` | tempo, meter or key change at a written position (also editable in the timeline tempo lane) |
 | `playlist_rows:` | `playlist_rows: 2 = "Drums" 8 = "Synth layer"` | caption of a numbered playlist row; it does not rename a mixer track |
 | `mpe:` | `mpe: {lower: 2-7, bend_range: 48}` | MPE zone layout |
 | `export:` | `export: {container: wav, wav: {depth: i24, dither: true}}` | export container, its per-container options and the sample rate for exports; the older flat `export: {format: i24, dither: true}` still loads (see [export format](../export-format.md)) |
@@ -79,7 +77,7 @@ four-bar phrase in 4/4 is `[1:1 - 5:1]`; `[1:1 - 4:4]` stops one beat short.
 | `live_resample:` | `live_resample: 3` | resampling quality rung for the streaming preview: `0` fastest to `7` best |
 | `automation_normalization:` | `automation_normalization: 2` | stored synth automation table: supported values are 1 and 2; absent means version 1, and unsupported versions are refused before rendering |
 
-The map properties take one entry per line in the same block. `export:` also
+Change points are position lines under their start value: the tempo changes under `tempo:`, the meter changes under `time_signature:` and the key changes under `key:`. Each point goes on its own line without `=`. `export:` also
 accepts `resample: 0…7`, the rung the offline render uses, and one
 per-container block: `wav: {depth, dither}`, `flac: {depth, level}` or
 `mp3: {bitrate, vbr_quality}`.
@@ -727,7 +725,7 @@ by name and does not fall back to the track's instrument.
 ```
 
 In an effect chain, address an LV2 effect plugin with the `lv2.` prefix:
-`- plugin:"lv2.http://example.org/lv2/gain": gain=0.5`. LV2 control inputs
+`- plugin("lv2.http://example.org/lv2/gain"): gain=0.5`. LV2 control inputs
 become preset parameters named by their port symbol. Bundles are found through
 `LV2_PATH` and the platform LV2 directories, and a plugin's binary loads only
 when a project uses it. The host supports stereo audio, control ports, MIDI
@@ -820,10 +818,10 @@ the instrument. The SoundFont player reads `dynamic_layers: off` from it (see
 |---|---|---|
 | `vol=` | dB, `-120`…`+24` | 0 dB |
 | `pan=` | `-1.0`…`1.0` | 0 |
-| `send(bus=level)` | `%`, number or dB, up to +12 dB | none |
-| `send(bus=level, pre)` | `pre` or `post` | post-fader |
-| `send(bus=level, pan=x)` | `-1.0`…`1.0` | 0 |
-| `send(owner.outN->bus=level)` | plugin auxiliary output, N ≥ 2 | n/a |
+| `send(bus: level)` | `%`, number or dB, up to +12 dB | none |
+| `send(bus: level, pre)` | `pre` or `post` | post-fader |
+| `send(bus: level, pan: x)` | `-1.0`…`1.0` | 0 |
+| `send(owner.outN->bus: level)` | plugin auxiliary output, N ≥ 2 | n/a |
 | `mute=` / `solo=` | boolean | false |
 | `output=` | bus name (exclusive main route) | master |
 | `polarity=` | `invert`, `normal`, `true`, `false` | normal |
@@ -851,19 +849,20 @@ angle. A value outside `-1.0`…`1.0` fails validation and is not clamped.
   routes: [hall]            // bus to bus
 
 @master
-  volume: -1dB
-  loudness: -14dB
+  vol: -1dB
+  loudness: -14LUFS
   effects:
     - limiter: ceiling=-0.8dB
 ```
 
-A bus takes `mix:` (`vol`, `mute`, `solo`), `routes:` and `effects:`.
+A bus takes `vol:`, the `mute` flag, `routes:` and `effects:`.
 `routes:` names other buses or `master`, and the validator rejects cycles.
+Solo is transient preview state and is not serialized in the DSL.
 
 A track's sends run in parallel with its main route. Sending to a bus does not
 take the track out of the master.
 
-`@master` takes `volume:`, `loudness:` (a LUFS target from −80 to 0),
+`@master` takes `vol:` (`volume:` is an alias), `loudness:` (a LUFS target from −80 to 0),
 `effects:` and `gain_automation:`.
 
 ## Effects
@@ -886,7 +885,7 @@ does not define is a render error and is never silently ignored, so copy the
 names from [Built-in devices](devices.md). The retired forms `reverb: type=hall`
 and `eq: high_shelf=…` still load through the compatibility layer with a
 warning (see [DSL compatibility](../dsl-compat.md)). They are not current
-controls. External effects use `- plugin:"org.example.fx": mix=50%`.
+controls. External effects use `- plugin("org.example.fx"): mix=50%`.
 
 `bypass=true` on any entry takes that device out of the chain. A bypassed
 device processes nothing, reports no latency and adds no tail, so the render is
@@ -915,10 +914,10 @@ name in the same place share one block; choose a part to edit its notes.
   file: "media/intro.flac"       // relative to the .ocp file
   offset: 250ms                  // trim from the start
   gain: -3dB
-  gain_envelope: // relative to gain, position 0..1
-    @0s 0dB
-    @0.5s -6dB
-    @1s 0dB
+  gain_envelope: // relative to gain, original-file seconds
+    @0.25s 0dB
+    @4.25s -6dB
+    @8.25s 0dB
   fade_in: 5ms
   fade_out: 1.5s
   crossfade: 10ms
@@ -927,11 +926,10 @@ name in the same place share one block; choose a part to edit its notes.
   tempo_follow: false            // derive the ratio from the range instead
   pitch: -2st                      // semitones, fractional allowed, -24..=+24
 
-@audio_clip take2 [1:1 - 3:1] | track: tape
+@audio_clip take2 [1:1 - 3:1] | track: tape, mute
   file: "media/take-vox-2.wav"
   take_group: "vox take 1720000000000"  // shared by every pass of one session
   take: 2                              // one-based pass number
-  muted: true                          // keep it, but play nothing
 
 @track tape | instrument: audio/clip
   mix: | vol: -6dB
@@ -943,7 +941,7 @@ name in the same place share one block; choose a part to edit its notes.
 | `playlist_lane:` | one-based audio playlist row; does not change the mixer track | absent |
 | `offset:` | seconds trimmed from the start of the (stretched) media | 0 |
 | `gain:` | clip gain in dB | 0 |
-| `gain_envelope:` | optional `position:gain` points, normalised to the clip and relative to `gain:`; first position 0, last 1 | absent |
+| `gain_envelope:` | optional source-time points in original-file seconds, relative to `gain:`; first at the clip source start, last at its source end | absent |
 | `fade_in:` / `fade_out:` | linear fades in seconds | 0 |
 | `crossfade:` | equal-power fade at the head and tail, in seconds | 0 |
 | `stretch:` | time-stretch factor, `1.0` leaves unprocessed audio unchanged; allowed range `0.25`–`4.0` | 1.0 |
@@ -955,7 +953,7 @@ name in the same place share one block; choose a part to edit its notes.
 | `warp:` | repeated source-to-target anchors, for example `warp: 0.5s -> 0.65s` | none |
 | `take_group:` | identifier shared by the passes of one loop-record session | absent |
 | `take:` | one-based pass number inside `take_group` | absent |
-| `muted:` | keeps the clip and its media but contributes no audio; the engine skips it like an absent clip | false |
+| `mute` | flag that keeps the clip and its media but contributes no audio; the engine skips it like an absent clip | absent |
 
 While stretch is active, `offset` is measured in output time. With
 `tempo_follow`, a tempo change changes the ratio.
@@ -1136,7 +1134,7 @@ phrases, patterns or clips; the validator refuses the combination.
 
 @master
   volume: -1dB
-  loudness: -14dB
+  loudness: -14LUFS
   gain_automation: linear [1:1 - 9:1] {1:1=1, 8:1=0.9}
   effects:
     - eq: low_freq=40Hz, low_gain=-1dB

@@ -15,7 +15,7 @@ can read instead.
 a diatonic interval inside the clip's scale. See **Harmony voices** below.
 
 The bake applies every vibrato mode. `snap: off` keeps the targets you chose:
-only a stored `tgt=` moves a note. A note without a timing field keeps the
+only a stored target in a tune point moves a note. A note without a timing field keeps the
 timing it has in the phrase.
 
 - `crates/oc-dsl/src/ast.rs` — `VocalTune`, `VocalTuneNote`, `VocalTarget`,
@@ -69,7 +69,7 @@ required and one clip can have one block.
 | `retune` | `25ms` | Glide into and out of a note's shift. |
 | `formant` | `0ct` | Formant shift in cents, independent of the pitch. Positive raises the formants. Clamped to ±300; `0ct` bypasses the envelope pass. |
 | `vibrato` | `preserve` | `preserve` keeps the performer's vibrato, `flatten` holds the note at its measured median, `scale` keeps half its measured depth. The depth comes from the analysis frames; see **Vibrato editing**. |
-| `notes` | empty | Sparse overrides, one line each, ordered by `at`. |
+| point lines | empty | Sparse overrides, one line each, ordered by source time. |
 
 `snap: reference` requires `reference:`; `snap: scale` with `reference:` is an
 error rather than a silently ignored line; `snap: off` may keep a `reference:`
@@ -80,8 +80,8 @@ Per-note items:
 
 | Item | Meaning |
 |---|---|
-| `at=2.013s` | **Required.** The detected onset this decision was authored against. Accepts `123ms` or `1.5s`. |
-| `tgt=...` | Target pitch (below). Without it the note follows the automatic policy. |
+| `@2.013s` | **Required.** The detected onset this decision was authored against, in original-file time. Accepts seconds or milliseconds. |
+| positional target | Target pitch after the time (below). Without it the note follows the automatic policy. |
 | `amount=60%` | Overrides the block default for this note. |
 | `retune=25ms` | Overrides the block default glide. |
 | `formant=-150ct` | Overrides the block default formant shift (same ±300 clamp). |
@@ -94,11 +94,11 @@ Targets are written in the note's own terms:
 
 | Form | Example | Meaning |
 |---|---|---|
-| Pitch name | `tgt=A3`, `tgt=F#4`, `tgt=Bb2` | Absolute pitch. Octave numbers are MIDI's: C4 = middle C = MIDI 60. |
-| Absolute cents | `tgt=5700ct` | Pitch in cents from MIDI 0: C-1 = 0, A4 = 6900. Unsigned on purpose. |
-| Semitone offset | `tgt=+2st`, `tgt=-12st` | Transpose the detected pitch by semitones. |
-| Cent offset | `tgt=+25ct`, `tgt=-25ct` | Transpose the detected pitch by cents. The sign distinguishes it from absolute cents. |
-| Scale degree | `tgt=5@4` | One-based degree `5` in the tonic's octave `4`. `1@4` in A major is A4; `3@4` is C#5. |
+| Pitch name | `A3`, `F#4`, `Bb2` | Absolute pitch. Octave numbers are MIDI's: C4 = middle C = MIDI 60. |
+| Absolute cents | `5700ct` | Pitch in cents from MIDI 0: C-1 = 0, A4 = 6900. Unsigned on purpose. |
+| Semitone offset | `+2st`, `-12st` | Transpose the detected pitch by semitones. |
+| Cent offset | `+25ct`, `-25ct` | Transpose the detected pitch by cents. The sign distinguishes it from absolute cents. |
+| Scale degree | `5@4` | One-based degree `5` in the tonic's octave `4`. `1@4` in A major is A4; `3@4` is C#5. |
 
 Scale degrees use the key's mode: major is `0 2 4 5 7 9 11` semitones above
 the tonic, minor is natural minor `0 2 3 5 7 8 10`. The octave belongs to the
@@ -193,7 +193,7 @@ Every detected note gets exactly one of these, top to bottom:
 |---|---|---|
 | 1 | `bypass=true` on the matching override | `bypassed` |
 | 2 | Analysis confidence below `0.5` | `low-confidence` |
-| 3 | Stored `tgt=` | `shift` / `pass-through` |
+| 3 | Stored target | `shift` / `pass-through` |
 | 4 | Reference note covering the take note (only under `snap: reference`) | `snapped` / `in-tune` |
 | 5 | Scale snap, when a key is active | `snapped` / `in-tune` / `capped` |
 | 6 | No key at all | `no-key` |
@@ -220,7 +220,7 @@ Reported outcomes are `shift`, `pass-through`, `no-target`, `snapped`,
 ## Automatic targets
 
 A block out of `snap: off` proposes a target for every detected note that has
-no stored `tgt=`. `snap: auto` (the default) means "reference if `reference:` is
+no stored target. `snap: auto` (the default) means "reference if `reference:` is
 set, else the scale"; `snap: scale` and `snap: reference` name one source
 explicitly. The pass runs only when the block amount is above zero, so an
 `amount: 0%` block proposes no pitch target. A vibrato mode is independent of
@@ -261,7 +261,7 @@ fixed and each rule has its own test:
 6. **Pitch.** Remaining ties go to the lower pitch, which makes the pass
    deterministic.
 
-The *next* note's contribution is its provisional target: a stored `tgt=` when
+The *next* note's contribution is its provisional target: a stored target when
 it has one, else its own nearest scale pitch. That keeps the pass a single
 deterministic sweep — there is no global optimisation, no lookahead over later
 decisions and no dependence on iteration order.
@@ -449,7 +449,7 @@ rows, `tests/vocal_snap.rs` for the automatic ones):
 
 | Take | Gate | Measured |
 |---|---|---|
-| One note, `tgt=+100ct` | f0 error p95 ≤ 2 ct | **p95 0.004 ct** |
+| One note, `+100ct` | f0 error p95 ≤ 2 ct | **p95 0.004 ct** |
 | C major, eight notes each −40 ct | each ≤ 5 ct | **worst 0.047 ct** |
 | ±25 ct / 6 Hz vibrato through a +100 ct shift | depth within ±10 % | **24.53 → 24.56 ct (+0.1 %)** |
 | Same tone, grain-rate sidebands | ≤ −55 dBc | **−89.1 dBc** (window floor) |
@@ -631,7 +631,7 @@ with the detector or with the time pass:
 |---|---|---|
 | Time pass alone: one note moved +30 ms / −30 ms | onset ≤ 5 ms, pitch ≤ 2 ct | **residual +0.23 / +0.21 ms**, pitch **−0.003 ct**, seam **0.999×** |
 | Time pass alone: stretch +40 ms / shrink −40 ms | length ≤ 3 ms, pitch ≤ 2 ct | **−0.77 / −1.35 ms** audible, pitch **≤ 0.004 ct** |
-| Pipeline: one note moved +30 ms / −30 ms with `tgt=+100ct` | onset ≤ 5 ms, retuned pitch kept | **residual +0.00 / +0.00 ms**, pitch **−0.002 ct** |
+| Pipeline: one note moved +30 ms / −30 ms with `+100ct` | onset ≤ 5 ms, retuned pitch kept | **residual +0.00 / +0.00 ms**, pitch **−0.002 ct** |
 | The same through `ocp vocal apply` (detector span, `start=30ms length=1.05`) | onset ≤ 5 ms | **+2.77 ms** residual (the note sits at the edge of the first grain), length span error **0.00 ms** |
 | Five notes 10–40 ms off a 0.5 s grid, quantised by `start=` | every onset ≤ 5 ms, no note doubled or dropped | **+0.02 / +0.00 / +0.02 / +1.00 / +0.02 ms**; five audible regions; pitch ≤ **0.002 ct** |
 | Pipeline: stretch +40 ms and shrink −40 ms | length ≤ 3 ms, pitch ≤ 2 ct, take length unchanged | span error **0.00 ms**, audible content-scaling error **−0.51 / −0.06 ms**, take length identical |
@@ -826,7 +826,7 @@ so a 3 minute take is roughly 2.4 s plus analysis.
 Cache writes there are best effort; a read-only cache directory makes the
 render slower, never wrong.
 
-A block with no `notes:` at all is a valid, fully automatic block: the scale
+A block with no tune point lines at all is a valid, fully automatic block: the scale
 or the reference supplies every target, and the bake moves the whole take. A
 vibrato mode edits every detected note the block covers, including a block with
 `snap: off` and no stored targets.

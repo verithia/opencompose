@@ -263,7 +263,7 @@ row and one row per take:
 - `M` mutes or unmutes every segment of that take as one document edit with one
   undo entry;
 - `S` auditions that take against the live render only. Solo is session state
-  like the mixer's audition: it never writes `muted:` and an export never hears
+  like the mixer's audition: it never writes a `mute` flag and an export never hears
   it. A second press clears it.
 
 Dragging across a take row selects that take for the dragged range. The drag
