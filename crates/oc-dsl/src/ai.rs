@@ -13,6 +13,7 @@
 use crate::ast::*;
 use crate::ops;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 // ============================================================================
@@ -138,11 +139,70 @@ pub struct ValidationResult {
     pub errors: Vec<String>,
     /// The parsed DSL (if valid).
     pub parsed_dsl: Option<String>,
+    /// Authoring warnings introduced by this edit, reported once.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Validate that the model's output is parseable DSL.
 pub fn validate_edit(edit: &AiEdit, project: &Project) -> ValidationResult {
     validate_edit_in(edit, project, None)
+}
+
+fn authoring_warning_key(warning: &crate::warning::ParseWarning) -> String {
+    let kind = match warning.kind {
+        crate::warning::ParseWarningKind::UnitDenominator => "unit-denominator",
+        crate::warning::ParseWarningKind::DecimalCoefficient => "decimal-coefficient",
+        crate::warning::ParseWarningKind::BareDecimal => "bare-decimal",
+    };
+    format!("{kind}|{}", warning.hint)
+}
+
+fn authoring_warning_message(source: &str, warning: &crate::warning::ParseWarning) -> String {
+    let offset = warning.span.start().min(source.len());
+    let before = &source[..offset];
+    let line = before.matches('\n').count() + 1;
+    let col = before
+        .rsplit('\n')
+        .next()
+        .map_or(1, |text| text.chars().count() + 1);
+    format!("line {line}, column {col}: {}", warning.hint)
+}
+
+fn collect_authoring_warnings(source: &str) -> Vec<(String, String)> {
+    match crate::parse_with_warnings(source) {
+        Ok((_, warnings)) => warnings
+            .into_iter()
+            .map(|warning| {
+                (
+                    authoring_warning_key(&warning),
+                    authoring_warning_message(source, &warning),
+                )
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Authoring warnings a candidate result adds compared with the base project.
+pub fn introduced_authoring_warnings(base: &Project, candidate: &Project) -> Vec<String> {
+    let before = crate::serialize(base);
+    let after = crate::serialize(candidate);
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (key, _) in collect_authoring_warnings(&before) {
+        *counts.entry(key).or_default() += 1;
+    }
+    let mut warnings = Vec::new();
+    for (key, message) in collect_authoring_warnings(&after) {
+        if let Some(count) = counts.get_mut(&key)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        warnings.push(message);
+    }
+    warnings
 }
 
 /// Validate a replacement: it must parse into the addressed subtree, every local
@@ -158,6 +218,7 @@ pub fn validate_edit_in(edit: &AiEdit, project: &Project, root: Option<&Path>) -
                 valid: false,
                 errors: vec![e.to_string()],
                 parsed_dsl: None,
+                warnings: Vec::new(),
             };
         }
     };
@@ -171,17 +232,20 @@ pub fn validate_edit_in(edit: &AiEdit, project: &Project, root: Option<&Path>) -
         })
         .unwrap_or_default();
     errors.extend(introduced_errors_located(project, &candidate, &locations));
+    let warnings = introduced_authoring_warnings(project, &candidate);
     if errors.is_empty() {
         ValidationResult {
             valid: true,
             errors,
             parsed_dsl: Some(edit.new_dsl.clone()),
+            warnings,
         }
     } else {
         ValidationResult {
             valid: false,
             errors,
             parsed_dsl: None,
+            warnings,
         }
     }
 }
@@ -724,5 +788,32 @@ mod tests {
         };
         let check = validate_edit(&edit, &sloppy);
         assert!(check.valid, "{:?}", check.errors);
+    }
+
+    #[test]
+    fn authoring_warnings_are_reported_once_for_new_edits() {
+        let project = crate::parse(
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    C4 q\n",
+        )
+        .unwrap();
+        let edit = AiEdit {
+            new_dsl: "@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @1/129q C4 q\n".into(),
+            target_path: "track:t".into(),
+            explanation: None,
+        };
+        let check = validate_edit(&edit, &project);
+        assert!(check.valid, "{:?}", check.errors);
+        assert_eq!(check.warnings.len(), 1, "{:?}", check.warnings);
+        assert!(check.warnings[0].contains("a/bq"), "{:?}", check.warnings);
+        let mut applied = project;
+        apply_edit(&mut applied, &edit).unwrap();
+        let unrelated = AiEdit {
+            new_dsl: "tempo: 132".into(),
+            target_path: "project.properties".into(),
+            explanation: None,
+        };
+        let check = validate_edit(&unrelated, &applied);
+        assert!(check.valid, "{:?}", check.errors);
+        assert!(check.warnings.is_empty(), "{:?}", check.warnings);
     }
 }

@@ -11,12 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{ProjectProperties, TimeSignature};
 use crate::units::{
-    ExactDecimal, LengthValue, MAX_COEFFICIENT, MAX_DENOMINATOR, MAX_POSITION_TERMS, Rational,
-    UnitError, UnitKind, canonical_ordinal, dotted, near_miss_suggestion, parse_unit,
+    ExactDecimal, LengthValue, MAX_COEFFICIENT, MAX_DENOMINATOR, MAX_PARSE_DENOMINATOR,
+    MAX_POSITION_TERMS, Rational, UnitError, UnitKind, canonical_ordinal, dotted,
+    near_miss_suggestion, parse_unit,
 };
+use crate::warning::{ParseWarning, ParseWarningKind, WarningHit, finish_warnings};
 
 const MAX_DECIMAL_PLACES: u32 = 4;
 const DECIMAL_MUSICAL_HINT: &str = "write `a/bq` or a time term";
+const UNIT_DENOMINATOR_HINT: &str = "write a denominator up to 128, `a/bq`, or a time term";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -175,6 +178,23 @@ impl Position {
                 anchored: true,
                 has_musical: true,
                 has_time: false,
+            })),
+            authored: None,
+        }
+    }
+
+    /// An exact project bar/beat anchor plus an elapsed-time offset.
+    pub fn anchored_time_offset(bar: u32, beat: u32, time: ExactDecimal) -> Self {
+        Self {
+            bar,
+            beat,
+            subdivision: 0,
+            exact: Some(Box::new(PositionExact {
+                musical: Rational::zero(),
+                time,
+                anchored: true,
+                has_musical: true,
+                has_time: true,
             })),
             authored: None,
         }
@@ -877,41 +897,48 @@ fn decimal_scale(text: &str) -> Option<u32> {
     Some(fraction.len() as u32)
 }
 
-fn decimal_excess_offset(text: &str) -> Option<usize> {
-    let dot = text.find('.')?;
-    let digits = &text[dot + 1..];
-    if digits.len() <= MAX_DECIMAL_PLACES as usize {
-        None
-    } else {
-        Some(dot + 1 + MAX_DECIMAL_PLACES as usize)
-    }
-}
-
-fn validate_decimal_musical(
-    coefficient: Rational,
-    text: &str,
-    offset: usize,
-) -> Result<(), PositionError> {
-    let Some(places) = decimal_scale(text) else {
-        return Ok(());
-    };
-    if places > MAX_DECIMAL_PLACES {
+fn check_hard_bounds(value: Rational, offset: usize) -> Result<(), PositionError> {
+    if value.numerator().abs() > MAX_COEFFICIENT {
         return Err(PositionError::new(
             offset,
-            format!(
-                "a decimal musical coefficient takes at most {MAX_DECIMAL_PLACES} decimal places; {DECIMAL_MUSICAL_HINT}"
-            ),
+            format!("coefficients are limited to {MAX_COEFFICIENT}"),
         ));
     }
-    if coefficient.denominator() > MAX_DENOMINATOR {
+    if value.denominator() > MAX_PARSE_DENOMINATOR {
         return Err(PositionError::new(
             offset,
-            format!(
-                "a decimal musical coefficient must reduce to a denominator up to {MAX_DENOMINATOR}; {DECIMAL_MUSICAL_HINT}"
-            ),
+            format!("denominators are limited to {MAX_PARSE_DENOMINATOR}"),
         ));
     }
     Ok(())
+}
+
+fn warn_decimal_coefficient(
+    coefficient: Rational,
+    text: &str,
+    start: usize,
+    end: usize,
+    kind: ParseWarningKind,
+    warnings: &mut Vec<WarningHit>,
+) {
+    let places = decimal_scale(text).unwrap_or(0);
+    if places > MAX_DECIMAL_PLACES || coefficient.denominator() > MAX_DENOMINATOR {
+        warnings.push(WarningHit::new(
+            start,
+            end.saturating_sub(start),
+            kind,
+            DECIMAL_MUSICAL_HINT,
+        ));
+    }
+}
+
+fn warn_unit_denominator(start: usize, end: usize, warnings: &mut Vec<WarningHit>) {
+    warnings.push(WarningHit::new(
+        start,
+        end.saturating_sub(start),
+        ParseWarningKind::UnitDenominator,
+        UNIT_DENOMINATOR_HINT,
+    ));
 }
 
 fn validate_anchor_bounds(
@@ -973,6 +1000,7 @@ fn parse_position_terms(
     context: PositionContext,
     properties: Option<&ProjectProperties>,
     anchor: Option<(u32, u32)>,
+    warnings: &mut Vec<WarningHit>,
 ) -> Result<ParsedExpression, PositionError> {
     let mut cursor = start;
     let mut musical = Rational::zero();
@@ -1015,7 +1043,7 @@ fn parse_position_terms(
                 format!("a position has at most {MAX_POSITION_TERMS} terms"),
             ));
         }
-        let term = parse_one_term(text, cursor, context)?;
+        let term = parse_one_term(text, cursor, context, warnings)?;
         if let Some(normalized) = &term.normalized {
             normalized_edits.push((term.start, term.end, normalized.clone()));
         }
@@ -1097,6 +1125,7 @@ fn parse_one_term(
     text: &str,
     start: usize,
     context: PositionContext,
+    warnings: &mut Vec<WarningHit>,
 ) -> Result<ParsedTerm, PositionError> {
     let bytes = text.as_bytes();
     let cursor = start;
@@ -1177,10 +1206,10 @@ fn parse_one_term(
                     "a denominator must be a positive whole number",
                 ));
             }
-            if den.numerator() > MAX_DENOMINATOR {
+            if den.numerator() > MAX_PARSE_DENOMINATOR {
                 return Err(PositionError::new(
                     den_cursor,
-                    format!("denominators are limited to {MAX_DENOMINATOR}"),
+                    format!("denominators are limited to {MAX_PARSE_DENOMINATOR}"),
                 ));
             }
             if after_den == text.len() || matches!(bytes[after_den], b'+' | b'-') {
@@ -1227,16 +1256,14 @@ fn parse_one_term(
             if den_decimal || den.numerator() > MAX_COEFFICIENT {
                 return Err(PositionError::new(
                     den_cursor,
-                    format!("coefficient is limited to {MAX_COEFFICIENT}"),
+                    format!("coefficients are limited to {MAX_COEFFICIENT}"),
                 ));
             }
             let coefficient = Rational::new(number.numerator(), den.numerator())
                 .map_err(|error| PositionError::new(start, error.message))?;
-            if coefficient.numerator().abs() > MAX_COEFFICIENT {
-                return Err(PositionError::new(
-                    start,
-                    format!("coefficient is limited to {MAX_COEFFICIENT}"),
-                ));
+            check_hard_bounds(coefficient, start)?;
+            if coefficient.numerator().abs() == 1 && coefficient.denominator() > MAX_DENOMINATOR {
+                warn_unit_denominator(start, end, warnings);
             }
             let value = apply_unit_coefficient(unit, coefficient, dots, &raw_unit, cursor)?;
             let normalized = if canonical_unit != raw_unit || value.normalize_rewrite.is_some() {
@@ -1304,16 +1331,18 @@ fn parse_one_term(
                 return validate_term_context(term, start, context, None);
             }
             // Coefficient directly before a unit: `2w`, `1.5s`.
-            if number.numerator().abs() > MAX_COEFFICIENT {
-                return Err(PositionError::new(
-                    start,
-                    format!("coefficient is limited to {MAX_COEFFICIENT}"),
-                ));
-            }
+            check_hard_bounds(number, cursor)?;
             let (unit, end, _unit_text, dots, canonical_unit, raw_unit) =
                 parse_unit_and_modifiers(text, suffix_start)?;
             if decimal && matches!(unit, UnitKind::Musical(_)) {
-                validate_decimal_musical(number, &text[cursor..after_number], cursor)?;
+                warn_decimal_coefficient(
+                    number,
+                    &text[cursor..after_number],
+                    start,
+                    end,
+                    ParseWarningKind::DecimalCoefficient,
+                    warnings,
+                );
             }
             let value = apply_unit_coefficient(unit, number, dots, &raw_unit, cursor)?;
             let normalized = if canonical_unit != raw_unit || value.normalize_rewrite.is_some() {
@@ -1389,11 +1418,14 @@ fn parse_one_term(
                     "a divisor must be a positive whole number",
                 ));
             }
-            if divisor.numerator() > MAX_DENOMINATOR {
+            if divisor.numerator() > MAX_PARSE_DENOMINATOR {
                 return Err(PositionError::new(
                     divisor_start,
-                    format!("denominators are limited to {MAX_DENOMINATOR}"),
+                    format!("denominators are limited to {MAX_PARSE_DENOMINATOR}"),
                 ));
+            }
+            if divisor.numerator() > MAX_DENOMINATOR {
+                warn_unit_denominator(start, after_divisor, warnings);
             }
             if after_divisor < bytes.len() && bytes[after_divisor] == b'/' {
                 return Err(PositionError::new(
@@ -1818,6 +1850,27 @@ pub fn parse_position(
     context: PositionContext,
     properties: Option<&ProjectProperties>,
 ) -> Result<Position, PositionError> {
+    let mut warnings = Vec::new();
+    parse_position_inner(input, context, properties, &mut warnings)
+}
+
+/// Parse one position and return its non-fatal authoring warnings.
+pub fn parse_position_with_warnings(
+    input: &str,
+    context: PositionContext,
+    properties: Option<&ProjectProperties>,
+) -> Result<(Position, Vec<ParseWarning>), PositionError> {
+    let mut warnings = Vec::new();
+    let position = parse_position_inner(input, context, properties, &mut warnings)?;
+    Ok((position, finish_warnings(input, warnings)))
+}
+
+pub(crate) fn parse_position_inner(
+    input: &str,
+    context: PositionContext,
+    properties: Option<&ProjectProperties>,
+    warnings: &mut Vec<WarningHit>,
+) -> Result<Position, PositionError> {
     if input.is_empty() {
         return Err(PositionError::new(0, "expected a position"));
     }
@@ -1902,6 +1955,7 @@ pub fn parse_position(
                 PositionContext::Project,
                 properties,
                 Some((bar, beat)),
+                warnings,
             )?;
             (
                 parsed.musical,
@@ -1973,14 +2027,6 @@ pub fn parse_position(
     if leading_digits > 0 {
         let (number, after, decimal) = scan_number(input, 0)?;
         if after == input.len() {
-            if decimal && let Some(excess) = decimal_excess_offset(&input[..after]) {
-                return Err(PositionError::new(
-                    excess,
-                    format!(
-                        "a bare position takes at most {MAX_DECIMAL_PLACES} decimal places; {DECIMAL_MUSICAL_HINT}"
-                    ),
-                ));
-            }
             if context == PositionContext::SourceTime {
                 return Err(PositionError::new(
                     0,
@@ -1992,6 +2038,17 @@ pub fn parse_position(
             }
             if number.is_negative() {
                 return Err(PositionError::new(0, "a position must not be negative"));
+            }
+            check_hard_bounds(number, 0)?;
+            if decimal {
+                warn_decimal_coefficient(
+                    number,
+                    &input[..after],
+                    0,
+                    after,
+                    ParseWarningKind::BareDecimal,
+                    warnings,
+                );
             }
             return Ok(Position {
                 bar: 1,
@@ -2066,7 +2123,7 @@ pub fn parse_position(
         ));
     }
 
-    let parsed = parse_position_terms(input, 0, context, properties, None)?;
+    let parsed = parse_position_terms(input, 0, context, properties, None, warnings)?;
     let (musical, time, has_musical, has_time, authored) = (
         parsed.musical,
         parsed.time,
@@ -2230,6 +2287,25 @@ pub fn parse_position_range(
     body: &str,
     properties: Option<&ProjectProperties>,
 ) -> Result<(Position, Position), PositionError> {
+    let mut warnings = Vec::new();
+    parse_position_range_inner(body, properties, &mut warnings)
+}
+
+/// Parse a position range and return its non-fatal authoring warnings.
+pub fn parse_position_range_with_warnings(
+    body: &str,
+    properties: Option<&ProjectProperties>,
+) -> Result<((Position, Position), Vec<ParseWarning>), PositionError> {
+    let mut warnings = Vec::new();
+    let range = parse_position_range_inner(body, properties, &mut warnings)?;
+    Ok((range, finish_warnings(body, warnings)))
+}
+
+pub(crate) fn parse_position_range_inner(
+    body: &str,
+    properties: Option<&ProjectProperties>,
+    warnings: &mut Vec<WarningHit>,
+) -> Result<(Position, Position), PositionError> {
     if body.is_empty() {
         return Err(PositionError::new(0, "expected a range"));
     }
@@ -2283,19 +2359,33 @@ pub fn parse_position_range(
             "a position expression contains no spaces; a range separates its ends with ` - `",
         ));
     }
-    let start =
-        parse_position(start_text, PositionContext::Project, properties).map_err(|error| {
-            PositionError {
-                offset: error.offset,
-                message: error.message,
-            }
-        })?;
-    let end = parse_position(end_text, PositionContext::Project, properties).map_err(|error| {
-        PositionError {
-            offset: end_offset + error.offset,
-            message: error.message,
-        }
+    let mut start_warnings = Vec::new();
+    let start = parse_position_inner(
+        start_text,
+        PositionContext::Project,
+        properties,
+        &mut start_warnings,
+    )
+    .map_err(|error| PositionError {
+        offset: error.offset,
+        message: error.message,
     })?;
+    warnings.extend(start_warnings);
+    let mut end_warnings = Vec::new();
+    let end = parse_position_inner(
+        end_text,
+        PositionContext::Project,
+        properties,
+        &mut end_warnings,
+    )
+    .map_err(|error| PositionError {
+        offset: end_offset + error.offset,
+        message: error.message,
+    })?;
+    for mut hit in end_warnings {
+        hit.offset += end_offset;
+        warnings.push(hit);
+    }
     Ok((start, end))
 }
 
@@ -2307,6 +2397,23 @@ pub fn parse_source_time(input: &str) -> Result<Position, PositionError> {
 /// Parse a duration in the event duration slot, including whole-note fractions,
 /// tuplets and ties. Position expressions reject those two modifiers.
 pub fn parse_event_duration(token: &str) -> Result<LengthValue, PositionError> {
+    let mut warnings = Vec::new();
+    parse_event_duration_inner(token, &mut warnings)
+}
+
+/// Parse an event duration and return its non-fatal authoring warnings.
+pub fn parse_event_duration_with_warnings(
+    token: &str,
+) -> Result<(LengthValue, Vec<ParseWarning>), PositionError> {
+    let mut warnings = Vec::new();
+    let length = parse_event_duration_inner(token, &mut warnings)?;
+    Ok((length, finish_warnings(token, warnings)))
+}
+
+pub(crate) fn parse_event_duration_inner(
+    token: &str,
+    warnings: &mut Vec<WarningHit>,
+) -> Result<LengthValue, PositionError> {
     let mut cursor = 0_usize;
     let mut total = Rational::zero();
     let mut authored = token.to_string();
@@ -2343,11 +2450,20 @@ pub fn parse_event_duration(token: &str) -> Result<LengthValue, PositionError> {
                 if denominator.is_zero() {
                     return Err(PositionError::new(after_num + 1, "division by zero"));
                 }
-                if denominator.numerator() > MAX_DENOMINATOR {
+                if denominator.numerator() > MAX_PARSE_DENOMINATOR {
                     return Err(PositionError::new(
                         after_num + 1,
-                        format!("denominators are limited to {MAX_DENOMINATOR}"),
+                        format!("denominators are limited to {MAX_PARSE_DENOMINATOR}"),
                     ));
+                }
+                if numerator.numerator().abs() > MAX_COEFFICIENT {
+                    return Err(PositionError::new(
+                        start,
+                        format!("coefficients are limited to {MAX_COEFFICIENT}"),
+                    ));
+                }
+                if denominator.numerator() > MAX_DENOMINATOR {
+                    warn_unit_denominator(start, token.len(), warnings);
                 }
                 let whole_fraction = numerator
                     .checked_div(denominator)
@@ -2368,7 +2484,7 @@ pub fn parse_event_duration(token: &str) -> Result<LengthValue, PositionError> {
                 ));
             }
         }
-        let term = parse_duration_atom(token, cursor)?;
+        let term = parse_duration_atom(token, cursor, warnings)?;
         if let Some(normalized) = &term.normalized {
             edits.push((term.start, term.end, normalized.clone()));
         }
@@ -2401,9 +2517,14 @@ struct DurationAtom {
     end: usize,
 }
 
-fn parse_duration_atom(token: &str, start: usize) -> Result<DurationAtom, PositionError> {
+fn parse_duration_atom(
+    token: &str,
+    start: usize,
+    warnings: &mut Vec<WarningHit>,
+) -> Result<DurationAtom, PositionError> {
     let bytes = token.as_bytes();
     let mut cursor = start;
+    let mut unit_denominator_warning: Option<(usize, usize)> = None;
     // Legacy unreadable `3/8th` rewrite also applies to durations.
     if let Some(legacy) = parse_legacy_divided_ordinal(token, start)? {
         let normalized = format_term_canonical(legacy.term.musical);
@@ -2443,10 +2564,10 @@ fn parse_duration_atom(token: &str, start: usize) -> Result<DurationAtom, Positi
                     "a denominator must be a positive whole number",
                 ));
             }
-            if den.numerator() > MAX_DENOMINATOR {
+            if den.numerator() > MAX_PARSE_DENOMINATOR {
                 return Err(PositionError::new(
                     den_cursor,
-                    format!("denominators are limited to {MAX_DENOMINATOR}"),
+                    format!("denominators are limited to {MAX_PARSE_DENOMINATOR}"),
                 ));
             }
             if bytes.get(after_den).is_some_and(u8::is_ascii_digit) {
@@ -2462,11 +2583,9 @@ fn parse_duration_atom(token: &str, start: usize) -> Result<DurationAtom, Positi
             }
             coefficient = Rational::new(number.numerator(), den.numerator())
                 .map_err(|error| PositionError::new(cursor, error.message))?;
-            if coefficient.numerator().abs() > MAX_COEFFICIENT {
-                return Err(PositionError::new(
-                    cursor,
-                    format!("coefficient is limited to {MAX_COEFFICIENT}"),
-                ));
+            check_hard_bounds(coefficient, cursor)?;
+            if coefficient.numerator().abs() == 1 && coefficient.denominator() > MAX_DENOMINATOR {
+                unit_denominator_warning = Some((start, after_den));
             }
             cursor = after_den;
         } else if after < bytes.len() && bytes[after].is_ascii_alphabetic() {
@@ -2482,14 +2601,9 @@ fn parse_duration_atom(token: &str, start: usize) -> Result<DurationAtom, Positi
                 cursor = start;
             } else {
                 coefficient = number;
+                check_hard_bounds(number, start)?;
                 if decimal {
                     decimal_coefficient = Some((number, start, after));
-                }
-                if coefficient.numerator() > MAX_COEFFICIENT {
-                    return Err(PositionError::new(
-                        start,
-                        format!("coefficient is limited to {MAX_COEFFICIENT}"),
-                    ));
                 }
                 cursor = after;
             }
@@ -2542,13 +2656,16 @@ fn parse_duration_atom(token: &str, start: usize) -> Result<DurationAtom, Positi
             if divisor == 0 {
                 return Err(PositionError::new(divisor_start, "division by zero"));
             }
-            if divisor > MAX_DENOMINATOR {
+            if divisor > MAX_PARSE_DENOMINATOR {
                 return Err(PositionError::new(
                     divisor_start,
-                    format!("denominators are limited to {MAX_DENOMINATOR}"),
+                    format!("denominators are limited to {MAX_PARSE_DENOMINATOR}"),
                 ));
             }
             let end = divisor_start + digits;
+            if divisor > MAX_DENOMINATOR {
+                warn_unit_denominator(start, end, warnings);
+            }
             let quotient = value
                 .checked_mul(coefficient)
                 .and_then(|value| value.checked_div(Rational::from_i128(divisor)))
@@ -2574,9 +2691,7 @@ fn parse_duration_atom(token: &str, start: usize) -> Result<DurationAtom, Positi
             "event durations use musical units only; write time in positions, fades or offsets",
         ));
     };
-    if let Some((number, coeff_start, coeff_end)) = decimal_coefficient {
-        validate_decimal_musical(number, &token[coeff_start..coeff_end], coeff_start)?;
-    }
+    let decimal_warning = decimal_coefficient;
     let base = unit_value
         .checked_mul(coefficient)
         .and_then(|value| dotted(value, dots))
@@ -2663,6 +2778,19 @@ fn parse_duration_atom(token: &str, start: usize) -> Result<DurationAtom, Positi
                 }
             }
         }
+    }
+    if let Some((coeff_start, coeff_end)) = unit_denominator_warning {
+        warn_unit_denominator(start, coeff_end.max(coeff_start), warnings);
+    }
+    if let Some((number, coeff_start, coeff_end)) = decimal_warning {
+        warn_decimal_coefficient(
+            number,
+            &token[coeff_start..coeff_end],
+            start,
+            end,
+            ParseWarningKind::DecimalCoefficient,
+            warnings,
+        );
     }
     Ok(DurationAtom {
         quarters,
@@ -2771,15 +2899,19 @@ mod tests {
             assert_eq!(duration.authored.as_deref(), Some(canonical));
         }
         for input in ["0.005q", "0.00001q", "1.2345q"] {
-            let error = parse_position(input, PositionContext::Project, None)
-                .expect_err(input)
-                .to_string();
-            assert!(error.contains("a/bq"), "{input}: {error}");
+            let (_, warnings) = parse_position_with_warnings(input, PositionContext::Project, None)
+                .unwrap_or_else(|error| panic!("{input}: {error}"));
+            assert_eq!(warnings.len(), 1, "{input}: {warnings:?}");
+            assert!(warnings[0].hint.contains("a/bq"), "{input}: {warnings:?}");
         }
-        let bare = parse_position("1.23456", PositionContext::Project, None)
-            .expect_err("more than four decimal places")
+        let (_, warnings) = parse_position_with_warnings("1.23456", PositionContext::Project, None)
+            .expect("lone decimal parses with warning");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, ParseWarningKind::BareDecimal);
+        let hard = parse_position("1/1000001q", PositionContext::Project, None)
+            .expect_err("hard denominator limit")
             .to_string();
-        assert!(bare.contains("at most 4 decimal places"), "{bare}");
+        assert!(hard.contains("1000000"), "{hard}");
         assert_eq!(
             parse_position("0.25q", PositionContext::Project, None)
                 .unwrap()
@@ -2830,8 +2962,13 @@ mod tests {
             parse_event_duration("1.5q").unwrap().quarters,
             Rational::new(3, 2).unwrap()
         );
-        assert!(parse_event_duration("0.005q").is_err());
-        assert!(parse_event_duration("1.23456q").is_err());
+        let (length, warnings) = parse_event_duration_with_warnings("0.005q").unwrap();
+        assert_eq!(length.quarters, Rational::new(1, 200).unwrap());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].hint.contains("a/bq"));
+        let (length, warnings) = parse_event_duration_with_warnings("1.23456q").unwrap();
+        assert_eq!(length.quarters, Rational::new(3858, 3125).unwrap());
+        assert_eq!(warnings.len(), 1);
         let db = parse_position("3db", PositionContext::Project, None)
             .unwrap_err()
             .to_string();
@@ -2848,7 +2985,7 @@ mod tests {
         for input in [
             "1q/0q",
             "0/0q",
-            "1/129q",
+            "1/1000001q",
             "10000001q",
             "q+q+q+q+q+q+q+q+q",
             "1:1+1q+1q+1q+1q+1q+1q+1q+1q+1q",
@@ -2858,7 +2995,15 @@ mod tests {
                 "{input} should be refused"
             );
         }
-        assert!(parse_event_duration("1/129").is_err());
+        assert!(parse_position("1/129q", PositionContext::Project, None).is_ok());
+        let (_, warnings) =
+            parse_position_with_warnings("1/129q", PositionContext::Project, None).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, ParseWarningKind::UnitDenominator);
+        assert!(parse_event_duration("1/129").is_ok());
+        let (length, warnings) = parse_event_duration_with_warnings("1/129").unwrap();
+        assert_eq!(length.quarters, Rational::new(4, 129).unwrap());
+        assert_eq!(warnings.len(), 1);
         assert!(parse_event_duration("10000001q").is_err());
         assert_eq!(
             parse_event_duration("3/8th").unwrap().quarters,

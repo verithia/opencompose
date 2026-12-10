@@ -314,12 +314,14 @@ pub struct ParsedDocument {
     project: Project,
     source: String,
     map: SourceMap,
+    warnings: Vec<crate::warning::ParseWarning>,
 }
 impl ParsedDocument {
     pub(crate) fn new(
         project: Project,
         source: &str,
         map: SourceMap,
+        warnings: Vec<crate::warning::ParseWarning>,
     ) -> Result<Self, SourceMapError> {
         let mut owned = String::new();
         owned
@@ -330,7 +332,12 @@ impl ParsedDocument {
             project,
             source: owned,
             map,
+            warnings,
         })
+    }
+    /// Non-fatal authoring warnings located in this document.
+    pub fn warnings(&self) -> &[crate::warning::ParseWarning] {
+        &self.warnings
     }
     /// Validate this exact AST while retaining check-emitted location subjects.
     pub fn validation_diagnostics(&self) -> Vec<crate::diagnostics::ValidationDiagnostic> {

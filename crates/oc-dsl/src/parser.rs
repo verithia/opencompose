@@ -13,7 +13,8 @@ use pest_derive::Parser;
 
 use crate::ast::*;
 use crate::error::ParseError;
-use crate::position::{Position, PositionContext, parse_position};
+use crate::position::{Position, PositionContext, parse_position_inner};
+use crate::warning::{ParseWarning, WarningSink, finish_warnings, record_relative, take_warnings};
 
 #[derive(Parser)]
 #[grammar = "grammar.pest"]
@@ -27,17 +28,23 @@ type Pair<'a> = pest::iterators::Pair<'a, Rule>;
 #[derive(Clone, Default)]
 struct ParseEnv {
     properties: ProjectProperties,
+    warnings: WarningSink,
 }
 
 impl ParseEnv {
-    fn new(properties: &ProjectProperties) -> Self {
+    fn with_warnings(properties: &ProjectProperties, warnings: WarningSink) -> Self {
         Self {
             properties: properties.clone(),
+            warnings,
         }
     }
 
     fn properties(&self) -> Option<&ProjectProperties> {
         Some(&self.properties)
+    }
+
+    fn record(&self, base: usize, hits: Vec<crate::warning::WarningHit>) {
+        record_relative(&self.warnings, base, hits);
     }
 
     fn tempo_at_quarter(&self, quarter: f64) -> crate::units::Rational {
@@ -75,39 +82,47 @@ fn parse_position_expr_pair(
 ) -> Result<Position, ParseError> {
     let (line, col) = pair.line_col();
     let text = pair.as_str();
-    parse_position(text, context, env.and_then(ParseEnv::properties))
-        .map_err(|error| located_position_error(line, col, text, error))
+    let mut hits = Vec::new();
+    let position =
+        parse_position_inner(text, context, env.and_then(ParseEnv::properties), &mut hits)
+            .map_err(|error| located_position_error(line, col, text, error))?;
+    if let Some(env) = env {
+        env.record(pair.as_span().start(), hits);
+    }
+    Ok(position)
 }
 
 fn parse_note_position_pair(pair: &Pair, env: &ParseEnv) -> Result<Position, ParseError> {
     let (line, col) = pair.line_col();
     let text = pair.as_str();
     let expr = text.strip_prefix('@').unwrap_or(text);
-    parse_position(expr, PositionContext::Clip, env.properties())
-        .map_err(|error| located_position_error(line, col + 1, expr, error))
+    let mut hits = Vec::new();
+    let position = parse_position_inner(expr, PositionContext::Clip, env.properties(), &mut hits)
+        .map_err(|error| located_position_error(line, col + 1, expr, error))?;
+    let base = pair.as_span().start() + usize::from(text.starts_with('@'));
+    env.record(base, hits);
+    Ok(position)
 }
 
-fn parse_time_range(
-    pair: &Pair,
-    properties: Option<&ProjectProperties>,
-) -> Result<TimeRange, ParseError> {
+fn parse_time_range(pair: &Pair, env: &ParseEnv) -> Result<TimeRange, ParseError> {
     let (line, col) = pair.line_col();
     let raw = pair.as_str();
     let body = raw
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(raw);
-    let body_col = col + usize::from(raw.starts_with('['));
-    let (start, end) = crate::position::parse_position_range(body, properties)
-        .map_err(|error| located_position_error(line, body_col, body, error))?;
+    let bracket = usize::from(raw.starts_with('['));
+    let body_col = col + bracket;
+    let mut hits = Vec::new();
+    let (start, end) =
+        crate::position::parse_position_range_inner(body, env.properties(), &mut hits)
+            .map_err(|error| located_position_error(line, body_col, body, error))?;
+    env.record(pair.as_span().start() + bracket, hits);
     Ok(TimeRange { start, end })
 }
 
-fn parse_time_range_pair(
-    pair: Pair,
-    properties: Option<&ProjectProperties>,
-) -> Result<TimeRange, ParseError> {
-    parse_time_range(&pair, properties)
+fn parse_time_range_pair(pair: Pair, env: &ParseEnv) -> Result<TimeRange, ParseError> {
+    parse_time_range(&pair, env)
 }
 
 /// Whether a complete parameter key can be written without escaping in DSL.
@@ -123,7 +138,16 @@ pub fn parse(source: &str) -> Result<Project, ParseError> {
     let pairs = OcpParser::parse(Rule::project, source).map_err(|error| refuse(source, &error))?;
 
     let project_pair = pairs.into_iter().next().unwrap();
-    parse_project(project_pair)
+    parse_project_with_map(project_pair, None, None)
+}
+
+/// Parse a project and return its non-fatal authoring warnings alongside it.
+pub fn parse_with_warnings(source: &str) -> Result<(Project, Vec<ParseWarning>), ParseError> {
+    let pairs = OcpParser::parse(Rule::project, source).map_err(|error| refuse(source, &error))?;
+    let project_pair = pairs.into_iter().next().unwrap();
+    let sink = WarningSink::default();
+    let project = parse_project_with_map(project_pair, None, Some(sink.clone()))?;
+    Ok((project, finish_warnings(source, take_warnings(&sink))))
 }
 
 /// Parse an immutable source snapshot with bounded, occurrence-specific locations.
@@ -135,11 +159,14 @@ pub fn parse_document(
     let pairs = OcpParser::parse(Rule::project, source).map_err(|error| refuse(source, &error))?;
     let pair = pairs.into_iter().next().unwrap();
     source_map::check_tree(pair.clone(), limits)?;
-    let project = parse_project_with_map(pair, Some(&mut recorder))?;
+    let sink = WarningSink::default();
+    let project = parse_project_with_map(pair, Some(&mut recorder), Some(sink.clone()))?;
+    let warnings = finish_warnings(source, take_warnings(&sink));
     Ok(crate::source_map::ParsedDocument::new(
         project,
         source,
         recorder.finish()?,
+        warnings,
     )?)
 }
 
@@ -532,18 +559,16 @@ fn is_inline_drum_pattern(text: &str, col: usize) -> bool {
 // Top-level
 // ============================================================================
 
-fn parse_project(pair: Pair) -> Result<Project, ParseError> {
-    parse_project_with_map(pair, None)
-}
-
 fn parse_project_with_map(
     pair: Pair,
     mut recorder: Option<&mut source_map::Recorder<'_>>,
+    sink: Option<WarningSink>,
 ) -> Result<Project, ParseError> {
     let mut name = None;
     let mut ocp_version = None;
     let mut properties = ProjectProperties::default();
-    let mut env = ParseEnv::default();
+    let warning_sink = sink.unwrap_or_default();
+    let mut env = ParseEnv::with_warnings(&properties, warning_sink.clone());
     let mut tracks = Vec::new();
     let mut buses = Vec::new();
     let mut master = None;
@@ -579,12 +604,12 @@ fn parse_project_with_map(
                             name = Some(parse_string_literal(h));
                         }
                         Rule::project_property => {
-                            parse_project_property(h, &mut properties)?;
+                            parse_project_property(h, &mut properties, &warning_sink)?;
                         }
                         _ => {}
                     }
                 }
-                env = ParseEnv::new(&properties);
+                env = ParseEnv::with_warnings(&properties, warning_sink.clone());
             }
             Rule::top_level_block => {
                 let block = inner.into_inner().next().unwrap();
@@ -690,7 +715,11 @@ fn parse_project_with_map(
     Ok(project)
 }
 
-fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(), ParseError> {
+fn parse_project_property(
+    pair: Pair,
+    props: &mut ProjectProperties,
+    warnings: &WarningSink,
+) -> Result<(), ParseError> {
     let inner = pair.into_inner().next().unwrap();
     match inner.as_rule() {
         Rule::picture_clock_prop => {
@@ -892,7 +921,7 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
                 if pt.as_rule() == Rule::tempo_map_point {
                     let mut parts = pt.into_inner();
                     let pos = {
-                        let snapshot = ParseEnv::new(props);
+                        let snapshot = ParseEnv::with_warnings(props, warnings.clone());
                         parse_position_expr_pair(
                             &parts.next().unwrap(),
                             PositionContext::Project,
@@ -927,7 +956,7 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
                 if pt.as_rule() == Rule::time_sig_map_point {
                     let mut parts = pt.into_inner();
                     let pos = {
-                        let snapshot = ParseEnv::new(props);
+                        let snapshot = ParseEnv::with_warnings(props, warnings.clone());
                         parse_position_expr_pair(
                             &parts.next().unwrap(),
                             PositionContext::Project,
@@ -964,7 +993,7 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
                 if pt.as_rule() == Rule::key_map_point {
                     let mut parts = pt.into_inner();
                     let pos = {
-                        let snapshot = ParseEnv::new(props);
+                        let snapshot = ParseEnv::with_warnings(props, warnings.clone());
                         parse_position_expr_pair(
                             &parts.next().unwrap(),
                             PositionContext::Project,
@@ -1507,7 +1536,7 @@ fn parse_audio_clip(pair: Pair, env: &ParseEnv) -> Result<AudioClip, ParseError>
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
-            Rule::time_range => time_range = parse_time_range_pair(inner, env.properties())?,
+            Rule::time_range => time_range = parse_time_range_pair(inner, env)?,
             Rule::audio_clip_track_prop => {
                 track = inner.into_inner().next().map(name_of).unwrap_or_default();
             }
@@ -2600,7 +2629,7 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
                     match h.as_rule() {
                         Rule::identifier | Rule::string_literal => name = name_of(h),
                         Rule::time_range => {
-                            let range = parse_time_range_pair(h, env.properties())?;
+                            let range = parse_time_range_pair(h, env)?;
                             let start_quarter = range
                                 .start
                                 .resolve_musical_exact(env.properties())
@@ -2635,7 +2664,7 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
                     Rule::rest_event => {
                         let position = evt.line_col();
                         items.push(ParsedNote::Single(
-                            Box::new(parse_rest_event(evt)?),
+                            Box::new(parse_rest_event(evt, env)?),
                             position,
                         ));
                     }
@@ -2860,7 +2889,7 @@ fn parse_note_line(
                         });
                     }
                 }
-                members.push(parse_note_member(inner)?);
+                members.push(parse_note_member(inner, env)?);
             }
             _ => {}
         }
@@ -2950,7 +2979,7 @@ struct NoteMember {
     col: usize,
 }
 
-fn parse_note_member(pair: Pair) -> Result<NoteMember, ParseError> {
+fn parse_note_member(pair: Pair, env: &ParseEnv) -> Result<NoteMember, ParseError> {
     let (line, col) = pair.line_col();
     let mut pitches = None;
     let mut duration = None;
@@ -2971,7 +3000,7 @@ fn parse_note_member(pair: Pair) -> Result<NoteMember, ParseError> {
                     _ => {}
                 }
             }
-            Rule::duration => duration = Some(parse_duration(inner)?),
+            Rule::duration => duration = Some(parse_duration(inner, env)?),
             Rule::dynamics => dynamics = Some(parse_dynamics(inner)?),
             Rule::note_modifier => {
                 let modifier = inner.into_inner().next().unwrap();
@@ -3215,9 +3244,9 @@ fn parse_chord(pair: Pair) -> Result<Vec<Pitch>, ParseError> {
     Ok(pitches)
 }
 
-fn parse_rest_event(pair: Pair) -> Result<NoteEvent, ParseError> {
+fn parse_rest_event(pair: Pair, env: &ParseEnv) -> Result<NoteEvent, ParseError> {
     let dur_pair = pair.into_inner().next().unwrap();
-    let duration = parse_duration(dur_pair)?;
+    let duration = parse_duration(dur_pair, env)?;
 
     // A rest is a note event with a special "rest" representation
     // We use C0 as a sentinel pitch for rests
@@ -3268,11 +3297,13 @@ fn format_pitch_text(pitch: &Pitch) -> String {
 // Duration
 // ============================================================================
 
-fn parse_duration(pair: Pair) -> Result<Duration, ParseError> {
+fn parse_duration(pair: Pair, env: &ParseEnv) -> Result<Duration, ParseError> {
     let (line, col) = pair.line_col();
     let text = pair.as_str();
-    let length = crate::position::parse_event_duration(text)
+    let mut hits = Vec::new();
+    let length = crate::position::parse_event_duration_inner(text, &mut hits)
         .map_err(|error| located_position_error(line, col, text, error))?;
+    env.record(pair.as_span().start(), hits);
     if let Some(legacy) = length
         .authored
         .as_deref()
@@ -3503,9 +3534,7 @@ fn parse_pattern(pair: Pair, env: &ParseEnv) -> Result<Pattern, ParseError> {
                 for h in inner.into_inner() {
                     match h.as_rule() {
                         Rule::identifier | Rule::string_literal => name = name_of(h),
-                        Rule::time_range => {
-                            time_range = Some(parse_time_range_pair(h, env.properties())?)
-                        }
+                        Rule::time_range => time_range = Some(parse_time_range_pair(h, env)?),
                         Rule::repeat_count => {
                             // atomic rule: "x4" → strip "x" prefix, parse number
                             let s = h.as_str();
@@ -3638,7 +3667,7 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
         match inner.as_rule() {
             Rule::automation_target => param = inner.as_str().to_string(),
             Rule::automation_time_range => {
-                time_range = Some(parse_time_range(&inner, env.properties())?);
+                time_range = Some(parse_time_range(&inner, env)?);
             }
             Rule::automation_playlist_lane => parse_playlist_lane(inner, &mut playlist_lane)?,
             Rule::automation_muted => muted = true,
@@ -4002,7 +4031,7 @@ fn parse_gain_automation(pair: Pair, env: &ParseEnv) -> Result<GainAutomation, P
     } else {
         oc_device_schema::automation_curves::DEFAULT_GAIN_PPQ
     };
-    let time_range = parse_time_range(&range, env.properties())?;
+    let time_range = parse_time_range(&range, env)?;
     let mut playlist_lane = None;
     let mut value_mapping = None;
     let mut preserve_discontinuities = false;
@@ -4205,7 +4234,7 @@ fn parse_section(pair: Pair, env: &ParseEnv) -> Result<Section, ParseError> {
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
-            Rule::time_range => time_range = parse_time_range_pair(inner, env.properties())?,
+            Rule::time_range => time_range = parse_time_range_pair(inner, env)?,
             Rule::section_content => {
                 let content = inner.into_inner().next().unwrap();
                 match content.as_rule() {
@@ -4698,7 +4727,7 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
                                     Rule::rest_event => {
                                         let position = ev.line_col();
                                         items.push(ParsedNote::Single(
-                                            Box::new(parse_rest_event(ev)?),
+                                            Box::new(parse_rest_event(ev, env)?),
                                             position,
                                         ));
                                     }
@@ -4802,7 +4831,7 @@ fn parse_clip(pair: Pair, env: &ParseEnv) -> Result<Clip, ParseError> {
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => pattern_name = name_of(inner),
-            Rule::time_range => time_range = parse_time_range_pair(inner, env.properties())?,
+            Rule::time_range => time_range = parse_time_range_pair(inner, env)?,
             Rule::clip_offset_prop => offset_quarters = parse_beat_value(inner),
             Rule::clip_loop_prop => loop_quarters = parse_beat_value(inner),
             Rule::clip_id_prop => {
@@ -5111,7 +5140,7 @@ mod tests {
                 .unwrap()
                 .next()
                 .unwrap();
-            let dur = parse_duration(pair).unwrap();
+            let dur = parse_duration(pair, &ParseEnv::default()).unwrap();
             assert_eq!(dur.base, base, "base mismatch for {}", input);
             assert_eq!(dur.dots, dots, "dots mismatch for {}", input);
             assert_eq!(dur.triplet, triplet, "triplet mismatch for {}", input);
@@ -5904,7 +5933,7 @@ mod tests {
 
     #[test]
     fn effect_parameter_lanes_round_trip_on_track_bus_and_master() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n    - plugin:\"vst3.test.fake\"\n  automation: compression.threshold {1:1=-24dB, 2:1=-6dB}\n  automation: fx2.Gain [ppq=96] {1:1=0.25, 1:1+1/48q=0.75}\n\n@bus b\n  routes: [master]\n  effects:\n    - eq: mid_freq=1kHz\n  automation: eq.mid_freq {1:1=1000Hz, 3:1=4000Hz}\n\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1=-3dB, 3:1=-1dB}\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n    - plugin:\"vst3.test.fake\"\n  automation: compression.threshold {1:1=-24dB, 2:1=-6dB}\n  automation: fx2.Gain [ppq=480] {1:1=0.25, 1:1+1/240q=0.75}\n\n@bus b\n  routes: [master]\n  effects:\n    - eq: mid_freq=1kHz\n  automation: eq.mid_freq {1:1=1000Hz, 3:1=4000Hz}\n\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1=-3dB, 3:1=-1dB}\n";
         let project = crate::parse(source).unwrap();
         assert_eq!(
             project.tracks[0].automation_lane(0).unwrap().param,
@@ -5914,7 +5943,7 @@ mod tests {
             project.tracks[0].automation_lane(1).unwrap().param,
             "fx2.Gain"
         );
-        assert_eq!(project.tracks[0].automation_lane(1).unwrap().ppq, 96);
+        assert_eq!(project.tracks[0].automation_lane(1).unwrap().ppq, 480);
         assert_eq!(project.buses[0].automation[0].param, "eq.mid_freq");
         assert_eq!(
             project.master.as_ref().unwrap().automation[0].param,
@@ -5923,7 +5952,7 @@ mod tests {
 
         let text = super::super::serializer::serialize(&project);
         assert!(text.contains("automation: compression.threshold"), "{text}");
-        assert!(text.contains("automation: fx2.Gain [ppq=96]"), "{text}");
+        assert!(text.contains("automation: fx2.Gain [ppq=480]"), "{text}");
         assert!(text.contains("automation: eq.mid_freq"), "{text}");
         assert!(text.contains("automation: limiter.ceiling"), "{text}");
         let reparsed = crate::parse(&text).unwrap();

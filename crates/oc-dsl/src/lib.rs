@@ -45,7 +45,8 @@ pub mod diagnostics;
 pub mod diff;
 pub mod dynamics;
 pub mod source_map;
-pub use parser::parse_document;
+pub use parser::{parse_document, parse_with_warnings};
+pub use warning::{ParseWarning, ParseWarningKind};
 mod effect;
 pub mod error;
 pub mod formula;
@@ -66,6 +67,7 @@ pub mod timecode;
 pub mod timing;
 pub mod units;
 pub mod validator;
+pub mod warning;
 
 /// Builtin plugin id for the drum-kit instrument. `@kit` blocks lower to a
 /// preset with this plugin so every render path resolves them uniformly.

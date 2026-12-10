@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 pub const MAX_POSITION_TERMS: usize = 8;
 /// Largest authored coefficient, integer part or rational numerator.
 pub const MAX_COEFFICIENT: i128 = 1_000_000;
-/// Largest authored rational denominator and ordinal unit denominator.
+/// Authoring denominator limit for unit fractions and divisors.
 pub const MAX_DENOMINATOR: i128 = 128;
+/// Hard work bound for any authored rational denominator.
+pub const MAX_PARSE_DENOMINATOR: i128 = 1_000_000;
 
 #[derive(Clone, PartialEq, Eq)]
 /// Why a unit or exact value could not be read.
@@ -210,6 +212,62 @@ impl Rational {
     /// Convert to `f64` at the scheduling boundary.
     pub fn to_f64(self) -> f64 {
         self.num as f64 / self.den as f64
+    }
+
+    /// Best rational approximation with denominator at most `max_den` via
+    /// continued fractions. Used to keep generated float positions bounded.
+    pub fn limit_denominator(self, max_den: i128) -> Option<Self> {
+        if max_den <= 0 {
+            return None;
+        }
+        if self.den <= max_den {
+            return Some(self);
+        }
+        let negative = self.num < 0;
+        let target = if negative {
+            self.checked_neg().ok()?
+        } else {
+            self
+        };
+        let mut p0 = 0_i128;
+        let mut q0 = 1_i128;
+        let mut p1 = 1_i128;
+        let mut q1 = 0_i128;
+        let mut n = target.num;
+        let mut d = target.den;
+        while d != 0 {
+            let a = n / d;
+            let q2 = q0.checked_add(a.checked_mul(q1)?)?;
+            if q2 > max_den {
+                break;
+            }
+            let p2 = p0.checked_add(a.checked_mul(p1)?)?;
+            p0 = p1;
+            q0 = q1;
+            p1 = p2;
+            q1 = q2;
+            let rest = n.checked_sub(a.checked_mul(d)?)?;
+            n = d;
+            d = rest;
+        }
+        if q1 == 0 {
+            return None;
+        }
+        let k = max_den.checked_sub(q0)? / q1;
+        let bound1 = Self::new(
+            p0.checked_add(k.checked_mul(p1)?)?,
+            q0.checked_add(k.checked_mul(q1)?)?,
+        )
+        .ok()?;
+        let bound2 = Self::new(p1, q1).ok()?;
+        let diff1 = bound1.checked_sub(target).ok()?.abs().ok()?;
+        let diff2 = bound2.checked_sub(target).ok()?.abs().ok()?;
+        let chosen = if diff2 <= diff1 { bound2 } else { bound1 };
+        Some(if negative {
+            chosen.checked_neg().ok()?
+        } else {
+            chosen
+        })
     }
 
     /// Parse a plain decimal (`5`, `1.25`) into an exact rational.
