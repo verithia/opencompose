@@ -407,6 +407,49 @@ fn old_third_component_text_is_gone_from_position_messages_and_timing() {
 }
 
 #[test]
+fn anchor_bounds_follow_the_meter_map_at_that_bar() {
+    let base = "@project\n  tempo: 120\n  time_signature: 4/4\n  time_sig_map:\n    3:1 = 7/8\n";
+
+    let accepted = oc_dsl::parse(&format!("{base}@marker seven_eight at 3:7\n"))
+        .expect("bar 3 follows the mapped 7/8 meter");
+    assert_eq!(
+        accepted.markers[0]
+            .position
+            .resolve_musical_exact(Some(&accepted.properties))
+            .unwrap(),
+        Rational::from_i128(11)
+    );
+    let accepted_earlier = oc_dsl::parse(&format!("{base}@marker earlier at 2:4\n"))
+        .expect("bar 2 still follows the base 4/4 meter");
+    assert_eq!(
+        accepted_earlier.markers[0]
+            .position
+            .resolve_musical_exact(Some(&accepted_earlier.properties))
+            .unwrap(),
+        Rational::from_i128(7)
+    );
+
+    let (line, _, message) = syntax_error(&format!("{base}@marker bad at 3:8\n"));
+    assert_eq!(line, 6, "{message}");
+    assert!(
+        message.contains("beat 8") && message.contains("7/8") && message.contains("at bar 3"),
+        "{message}"
+    );
+    let (line, _, message) = syntax_error(&format!("{base}@marker earlier_bad at 2:5\n"));
+    assert_eq!(line, 6, "{message}");
+    assert!(
+        message.contains("beat 5") && message.contains("4/4") && message.contains("at bar 2"),
+        "{message}"
+    );
+    let (line, _, message) = syntax_error(&format!("{base}@marker after_bad at 3:0\n"));
+    assert_eq!(line, 6, "{message}");
+    assert!(
+        message.contains("beat 0") && message.contains("7/8"),
+        "{message}"
+    );
+}
+
+#[test]
 fn clip_time_terms_keep_seconds_across_placement_tempos() {
     let fast = oc_dsl::parse(&tempo_project(120, "4q+20ms")).expect("120bpm clip parses");
     let slow = oc_dsl::parse(&tempo_project(60, "4q+20ms")).expect("60bpm clip parses");
