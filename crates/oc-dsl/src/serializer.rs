@@ -1761,15 +1761,24 @@ fn format_position(
 /// Note events canonicalize plain decimal spellings (`0.0` -> `0`) while
 /// preserving authored unit-bearing forms such as `5q` or `16/3q`.
 fn format_note_position(position: &Position) -> String {
-    if let Some(authored) = position.authored_text()
-        && !authored
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
-        return authored.to_string();
-    }
     let mut canonical = position.clone();
     canonical.authored = None;
+    if let Some(authored) = position.authored_text() {
+        if !authored
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        {
+            return authored.to_string();
+        }
+        let shortened = canonical.canonical_text(PositionContext::Clip, None);
+        if shortened
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        {
+            return shortened;
+        }
+        return authored.to_string();
+    }
     canonical.canonical_text(PositionContext::Clip, None)
 }
 
@@ -1806,7 +1815,9 @@ fn format_automation_position(
 
 fn format_clip_f64(beat: f64) -> String {
     if beat.is_finite()
-        && let Ok(rational) = crate::units::Rational::parse_decimal(&format!("{beat}"))
+        && beat >= 0.0
+        && let Ok(decimal) = crate::units::Rational::parse_decimal(&format!("{beat}"))
+        && let Some(rational) = decimal.limit_denominator(1_000_000)
     {
         return Position::from_quarters(rational).canonical_text(PositionContext::Clip, None);
     }
@@ -2516,8 +2527,7 @@ mod tests {
         let ast = parser::parse(source).unwrap();
         assert!(crate::validator::validate(&ast).is_ok());
         assert_eq!(parser::parse(&serialize(&ast)).unwrap(), ast);
-        let overlap =
-            format!("{source}  gain_automation: step [1:1+1/48q - 1:2] {{1:1+1/48q=1}}\n");
+        let overlap = format!("{source}  gain_automation: step [1:1+1/4q - 1:2] {{1:1+1/4q=1}}\n");
         assert!(crate::validator::validate(&parser::parse(&overlap).unwrap()).is_err());
         for resolution in ["0", "96001", "99999999999999999999999"] {
             assert!(

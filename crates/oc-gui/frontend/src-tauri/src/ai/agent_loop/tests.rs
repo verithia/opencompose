@@ -374,6 +374,7 @@ impl Host for Fake {
                 track_count: 1,
             },
             changes,
+            warnings: Vec::new(),
         })
     }
 

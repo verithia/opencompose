@@ -329,3 +329,39 @@ async fn document_owner_rejected_newer_text_keeps_version_admission_without_stal
         &(Some(3), Vec::new())
     );
 }
+
+#[tokio::test]
+async fn authoring_warnings_surface_only_when_an_edit_introduces_them() {
+    let (service, _socket) = LspService::new(Backend::new);
+    let backend = service.inner();
+    let base = "@project\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @1/129q C4 q\n";
+    let opened = open(backend, 1);
+    let diagnostics = analyze(backend, &opened, base);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Some(DiagnosticSeverity::WARNING)),
+        "opening does not report existing authoring limits: {diagnostics:?}"
+    );
+    let with_new = "@project\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @1/129q C4 q\n    @0.005q D4 q\n";
+    let changed = change(backend, 2);
+    let diagnostics = analyze(backend, &changed, with_new);
+    let warnings: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::WARNING))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{diagnostics:?}");
+    assert!(
+        warnings[0].message.contains("a/bq"),
+        "{}",
+        warnings[0].message
+    );
+    let unchanged = change(backend, 3);
+    let diagnostics = analyze(backend, &unchanged, with_new);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Some(DiagnosticSeverity::WARNING)),
+        "an unchanged warning is not sent again: {diagnostics:?}"
+    );
+}

@@ -1,10 +1,11 @@
 //! Positions, units and durations: the four authored forms, exact values,
 //! context rules, bounded refusals and round-trip stability.
 
-use oc_dsl::ast::ProjectProperties;
+use oc_dsl::ast::{AutomationLane, AutomationPoint, Curve, ProjectProperties, TempoPoint};
 use oc_dsl::error::ParseError;
 use oc_dsl::position::{self, Position, PositionContext};
 use oc_dsl::units::{ExactDecimal, Rational};
+use oc_dsl::{ParseWarningKind, parse_with_warnings};
 
 fn note_project(body: &str) -> String {
     format!(
@@ -190,7 +191,7 @@ fn rejected_forms_carry_their_located_hints() {
         ("q3:2", "duration slot"),
         ("q~8th", "duration slot"),
         ("1/0", "division by zero"),
-        ("1/129q", "128"),
+        ("1/1000001q", "1000000"),
         ("10000001q", "1000000"),
         ("1q+1q+1q+1q+1q+1q+1q+1q+1q", "at most 8 terms"),
         ("1q-2q", "negative"),
@@ -293,10 +294,11 @@ fn general_th_ordinals_accept_and_rewrite_idempotently() {
 
 #[test]
 fn decimal_musical_coefficients_follow_syn_32() {
-    let source = note_project(
+    let clean = note_project(
         "    @1.5q D4 q\n    @0.25q E4 q\n    @5.25 F4 q\n    D4 1.5q\n    @0.00001s G4 q\n    @0.125q A4 q\n",
     );
-    let project = oc_dsl::parse(&source).expect("valid decimal forms parse");
+    let (project, warnings) = parse_with_warnings(&clean).expect("valid decimal forms parse");
+    assert!(warnings.is_empty(), "clean forms warn: {warnings:?}");
     let events = &project.tracks[0].phrases[0].events;
     let exact = |index: usize| {
         events[index]
@@ -333,20 +335,72 @@ fn decimal_musical_coefficients_follow_syn_32() {
     assert_eq!(reopened, project);
     assert_eq!(oc_dsl::serialize(&reopened), text);
 
-    for bad in ["0.005q", "0.00001q", "1.2345q", "0.06250q"] {
-        let (line, col, message) = syntax_error(&note_project(&format!("    @{bad} D4 q\n")));
-        assert_eq!(line, 5);
-        assert!(col > 4, "{bad}: {col}");
+    for (bad, value, kind) in [
+        (
+            "@0.005q",
+            Rational::new(1, 200).unwrap(),
+            ParseWarningKind::DecimalCoefficient,
+        ),
+        (
+            "@0.00001q",
+            Rational::new(1, 100000).unwrap(),
+            ParseWarningKind::DecimalCoefficient,
+        ),
+        (
+            "@1.2345q",
+            Rational::new(2469, 2000).unwrap(),
+            ParseWarningKind::DecimalCoefficient,
+        ),
+        (
+            "@1.23456",
+            Rational::new(3858, 3125).unwrap(),
+            ParseWarningKind::BareDecimal,
+        ),
+        (
+            "@1/129q",
+            Rational::new(1, 129).unwrap(),
+            ParseWarningKind::UnitDenominator,
+        ),
+    ] {
+        let source = note_project(&format!("    {bad} D4 q\n"));
+        let (project, warnings) = parse_with_warnings(&source).expect("authoring form parses");
+        assert_eq!(warnings.len(), 1, "{bad}: {warnings:?}");
+        let warning = &warnings[0];
+        assert_eq!(warning.kind, kind, "{bad}");
         assert!(
-            message.contains("a/bq") && message.contains("time term"),
-            "{bad}: {message}"
+            warning.hint.contains("a/bq") && warning.hint.contains("time term"),
+            "{bad}: {:?}",
+            warning.hint
         );
+        assert_eq!(
+            warning.span.text(&source),
+            Some(bad.trim_start_matches('@'))
+        );
+        assert_eq!(
+            project.tracks[0].phrases[0].events[0]
+                .position
+                .as_ref()
+                .unwrap()
+                .exact()
+                .unwrap()
+                .musical,
+            value,
+            "{bad} parses exactly"
+        );
+        // Plain parse keeps its signature and does not fail on authoring limits.
+        oc_dsl::parse(&source).expect("plain parse accepts authoring form");
     }
-    let bare = syntax_error(&note_project("    @1.23456 D4 q\n"));
-    assert_eq!(bare.0, 5);
-    assert!(bare.2.contains("at most 4 decimal places"), "{}", bare.2);
+    let hard = syntax_error(&note_project("    @1/1000001q D4 q\n"));
+    assert_eq!(hard.0, 5);
+    assert!(hard.1 > 4);
+    assert!(
+        hard.2.contains("denominators are limited to 1000000"),
+        "{}",
+        hard.2
+    );
+
     let bare_unbounded = oc_dsl::parse(&note_project("    @0.005 D4 q\n"))
-        .expect("lone bare decimal has no denominator bound");
+        .expect("lone bare decimal parses despite the authoring warning");
     assert_eq!(
         bare_unbounded.tracks[0].phrases[0].events[0]
             .position
@@ -369,11 +423,122 @@ fn decimal_musical_coefficients_follow_syn_32() {
             .to_plain_string(),
         "0.00000001"
     );
-    let duration_bad = syntax_error(&note_project("    D4 0.005q\n"));
-    assert_eq!(duration_bad.0, 5);
-    assert!(duration_bad.2.contains("a/bq"), "{}", duration_bad.2);
-    let duration_long = syntax_error(&note_project("    D4 1.23456q\n"));
-    assert!(duration_long.2.contains("a/bq"), "{}", duration_long.2);
+    let (duration, warnings) = parse_with_warnings(&note_project("    D4 0.005q\n"))
+        .expect("decimal duration parses with warning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].kind, ParseWarningKind::DecimalCoefficient);
+    assert!(warnings[0].hint.contains("a/bq"));
+    assert_eq!(
+        duration.tracks[0].phrases[0].events[0]
+            .duration
+            .exact_quarters(),
+        Rational::new(1, 200).unwrap()
+    );
+}
+
+#[test]
+fn generated_positions_and_automation_clips_round_trip_cleanly() {
+    let source = note_project("    D4 q\n    E4 q\n    F4 q\n");
+    let mut project = oc_dsl::parse(&source).unwrap();
+    let note_487 = Position::from_quarters(Rational::new(487, 997).unwrap());
+    let note_41 = Position::from_quarters(Rational::new(41, 160).unwrap());
+    {
+        let events = &mut project.tracks[0].phrases[0].events;
+        events[0].start_beat = Rational::new(487, 997).unwrap().to_f64();
+        events[0].explicit_position = true;
+        events[0].position = Some(Box::new(note_487));
+        events[1].start_beat = Rational::new(41, 160).unwrap().to_f64();
+        events[1].explicit_position = true;
+        events[1].position = Some(Box::new(note_41));
+        events[2].start_beat = 0.123456789;
+        events[2].explicit_position = true;
+        events[2].position = None;
+    }
+    project.properties.tempo_map.push(TempoPoint {
+        position: Position::anchored_quarters(1, 3, Rational::new(41, 160).unwrap()),
+        offset_quarters: 0.0,
+        bpm: 90.0,
+    });
+    let mut lane = AutomationLane {
+        param: "gain.factor".into(),
+        ppq: 0,
+        ..Default::default()
+    };
+    lane.time_range = Some(oc_dsl::ast::TimeRange {
+        start: Position::from_seconds(ExactDecimal::parse_decimal("1.25").unwrap()),
+        end: Position::anchored_time_offset(1, 2, ExactDecimal::parse_decimal("0.01").unwrap()),
+    });
+    lane.points.push(AutomationPoint {
+        position: Position::from_seconds(ExactDecimal::parse_decimal("0.5").unwrap()),
+        value: oc_dsl::ast::ParamValue::Number(0.5),
+        curve: Curve::Linear,
+        tension: None,
+        curvature: None,
+    });
+    project.tracks[0].set_automation_lanes(vec![lane]);
+    let text = oc_dsl::serialize(&project);
+    for expected in [
+        "@487/997q",
+        "@41/160q",
+        "1:3+41/160q",
+        "1.25s",
+        "1:2+10ms",
+        "500ms",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(!text.contains("4884653961885657"), "{text}");
+    assert!(!text.contains("0.123456789"), "{text}");
+    let (reopened, warnings) = parse_with_warnings(&text).expect("generated text reopens");
+    assert!(warnings.is_empty(), "generated text warned: {warnings:?}");
+    assert_eq!(
+        oc_dsl::serialize(&reopened),
+        text,
+        "second format is byte-stable"
+    );
+    let events = &reopened.tracks[0].phrases[0].events;
+    assert_eq!(events[0].start_beat, 487.0 / 997.0);
+    assert_eq!(events[1].start_beat, 41.0 / 160.0);
+    assert!((events[2].start_beat - 0.123456789).abs() <= 1e-6);
+    let tempo = &reopened.properties.tempo_map[0];
+    assert_eq!(
+        tempo
+            .position
+            .resolve_musical_exact(Some(&reopened.properties))
+            .unwrap(),
+        Rational::new(2 * 160 + 41, 160).unwrap()
+    );
+    assert_eq!(tempo.bpm, 90.0);
+    let lane = reopened.tracks[0].automation().next().unwrap();
+    let range = lane.time_range.as_ref().unwrap();
+    assert_eq!(range.start.time_terms().unwrap().to_plain_string(), "1.25");
+    assert_eq!(range.end.time_terms().unwrap().to_plain_string(), "0.01");
+    assert_eq!(range.end.bar, 1);
+    assert_eq!(range.end.beat, 2);
+    assert_eq!(
+        lane.points[0]
+            .position
+            .time_terms()
+            .unwrap()
+            .to_plain_string(),
+        "0.5"
+    );
+}
+
+#[test]
+fn parse_warnings_are_located_and_only_authoring_limits_warn() {
+    let source = note_project("    @0.005q D4 q\n    @1.23456 E4 q\n    @1/129q F4 q\n");
+    let (project, warnings) = parse_with_warnings(&source).unwrap();
+    assert_eq!(project.tracks[0].phrases[0].events.len(), 3);
+    assert_eq!(warnings.len(), 3);
+    for warning in &warnings {
+        assert!(!warning.span.text(&source).unwrap().is_empty());
+        assert!(!warning.hint.is_empty());
+    }
+    assert_eq!(warnings[0].kind, ParseWarningKind::DecimalCoefficient);
+    assert_eq!(warnings[1].kind, ParseWarningKind::BareDecimal);
+    assert_eq!(warnings[2].kind, ParseWarningKind::UnitDenominator);
+    assert_eq!(warnings[2].span.text(&source), Some("1/129q"));
 }
 
 #[test]
@@ -601,8 +766,16 @@ fn duration_slot_accepts_the_shared_vocabulary_and_refuses_bare_integers() {
     assert!(oc_dsl::serialize(&thirty).contains("D4 32nd"));
     let reversed = syntax_error(&note_project("    D4 q/0\n")).2;
     assert!(reversed.contains("division by zero"), "{reversed}");
-    let bound = syntax_error(&note_project("    D4 1/129\n")).2;
-    assert!(bound.contains("128"), "{bound}");
+    let (bound_project, bound_warnings) = parse_with_warnings(&note_project("    D4 1/129\n"))
+        .expect("authoring denominator warns instead of refusing");
+    assert_eq!(
+        bound_project.tracks[0].phrases[0].events[0]
+            .duration
+            .exact_quarters(),
+        Rational::new(4, 129).unwrap()
+    );
+    assert_eq!(bound_warnings.len(), 1);
+    assert_eq!(bound_warnings[0].kind, ParseWarningKind::UnitDenominator);
 }
 
 #[test]

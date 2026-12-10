@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn anchors_at_the_same_sample_keep_the_last_authored_value() {
-        let project = project("[1:1 - 1:2] [ppq=96000] {1:1=0, 1:1+0.001ms=1, 1:2=0}");
+        let project = project("[1:1 - 1:2] [ppq=96000] {1:1=0, 1:1+1/96000q=1, 1:2=0}");
         let mut events = Vec::new();
         prepare(&project, "Gain", &mut events).unwrap();
         assert_eq!(events[0].time_samples, 0);

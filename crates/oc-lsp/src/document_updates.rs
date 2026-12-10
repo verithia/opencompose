@@ -15,6 +15,7 @@ struct Slot {
     update: Arc<()>,
     version: DocumentVersion,
     needs_clear: bool,
+    warnings: Vec<diagnostics::WarningSignature>,
 }
 #[derive(Default)]
 pub(crate) struct Documents {
@@ -27,12 +28,15 @@ pub(crate) struct UpdateLease {
     incarnation: Arc<()>,
     update: Arc<()>,
     version: DocumentVersion,
+    is_change: bool,
+    previous_warnings: Vec<diagnostics::WarningSignature>,
 }
 impl Documents {
     /// Admit an open or changed document and return the lease that owns its
     /// published state. A change at or below the stored version is refused, and
     /// the cached diagnostics are dropped so no request serves the old text.
     pub fn admit(&mut self, uri: &str, admission: Admission) -> Option<UpdateLease> {
+        let is_change = matches!(admission, Admission::Change(_));
         let slot = match admission {
             Admission::Open(version) => {
                 self.slots.insert(
@@ -42,6 +46,7 @@ impl Documents {
                         update: Arc::new(()),
                         version,
                         needs_clear: true,
+                        warnings: Vec::new(),
                     },
                 );
                 self.slots.get_mut(uri)?
@@ -61,6 +66,12 @@ impl Documents {
             incarnation: slot.incarnation.clone(),
             update: slot.update.clone(),
             version: slot.version,
+            is_change,
+            previous_warnings: if is_change {
+                slot.warnings.clone()
+            } else {
+                Vec::new()
+            },
         };
         // Hover/completion must not serve the previous text while this admitted
         // change is analyzed or rejected by the source-size owner.
@@ -113,12 +124,38 @@ impl Backend {
         source: &str,
         limits: oc_dsl::source_map::SourceLimits,
     ) -> Option<Vec<Diagnostic>> {
-        let diagnostics::DocumentAnalysis { cache, errors } =
-            diagnostics::analyze_with_limits(source, limits);
-        let protocol = errors.iter().map(protocol_diagnostic).collect();
+        let diagnostics::DocumentAnalysis {
+            cache,
+            errors,
+            warnings,
+        } = diagnostics::analyze_with_limits(source, limits);
+        let mut protocol: Vec<Diagnostic> = errors.iter().map(protocol_diagnostic).collect();
+        if lease.is_change {
+            let mut previous: std::collections::HashMap<diagnostics::WarningSignature, usize> =
+                std::collections::HashMap::new();
+            for signature in &lease.previous_warnings {
+                *previous.entry(signature.clone()).or_default() += 1;
+            }
+            for warning in &warnings {
+                if let Some(count) = previous.get_mut(&warning.signature)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    continue;
+                }
+                protocol.push(protocol_diagnostic(&warning.info));
+            }
+        }
+        let new_signatures = warnings
+            .iter()
+            .map(|warning| warning.signature.clone())
+            .collect::<Vec<_>>();
         let mut documents = lock_documents(&self.documents);
         if !documents.current(lease) {
             return None;
+        }
+        if let Some(slot) = documents.slots.get_mut(&lease.uri) {
+            slot.warnings = new_signatures;
         }
         match cache {
             diagnostics::CacheAdmission::Admitted { source, project } => {

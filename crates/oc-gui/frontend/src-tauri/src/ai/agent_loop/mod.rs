@@ -125,6 +125,7 @@ pub struct Document {
 pub struct Edited {
     pub document: Document,
     pub changes: Option<oc_dsl::change::ChangeSet>,
+    pub warnings: Vec<String>,
 }
 
 /// One dispatched tool call: the payload the model reads, and the typed edit
@@ -1259,12 +1260,19 @@ impl<H: Host> Turn<'_, H> {
         }
         self.mark_started(call).await?;
         match self.host.apply_edit(path, dsl, &self.expected).await {
-            Ok(Edited { document, changes }) => {
+            Ok(Edited {
+                document,
+                changes,
+                warnings,
+            }) => {
                 self.expected = document.dsl.clone();
-                let result = json!({
+                let mut result = json!({
                     "status": "applied", "applied": true, "path": path,
                     "revision": document.revision, "track_count": document.track_count,
                 });
+                if !warnings.is_empty() {
+                    result["warnings"] = json!(warnings);
+                }
                 Ok((result, changes, false, false))
             }
             Err(error) => Ok((json!({ "error": error }), None, true, false)),

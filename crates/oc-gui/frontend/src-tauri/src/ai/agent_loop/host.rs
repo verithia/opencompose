@@ -635,7 +635,7 @@ impl Host for AppHost {
     async fn apply_edit(&self, path: &str, dsl: &str, expected: &str) -> Result<Edited, String> {
         let (path, dsl, expected) = (path.to_owned(), dsl.to_owned(), expected.to_owned());
         let owner = self.owner.clone();
-        let (snapshot, changes) = self
+        let (snapshot, changes, warnings) = self
             .blocking(move |app| {
                 let _acting =
                     crate::edit_history::act_as(crate::edit_history::Author::from_caller(&owner));
@@ -645,7 +645,8 @@ impl Host for AppHost {
                 let snapshot =
                     crate::commands::apply_edit_to_project(&mut inner, dsl, path, expected)?;
                 let changes = crate::agent_api::describe_edit(&before, &inner.project);
-                Ok::<_, String>((snapshot, changes))
+                let warnings = oc_dsl::ai::introduced_authoring_warnings(&before, &inner.project);
+                Ok::<_, String>((snapshot, changes, warnings))
             })
             .await??;
         self.publish();
@@ -656,6 +657,7 @@ impl Host for AppHost {
                 track_count: snapshot.track_count,
             },
             changes,
+            warnings,
         })
     }
 
