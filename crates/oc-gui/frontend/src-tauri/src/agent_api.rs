@@ -8093,7 +8093,12 @@ providers:
             let inner = state.lock_inner();
             assert_eq!(inner.project.properties.tempo_map.len(), 2);
             assert_eq!(inner.project.properties.tempo_map[0].position.bar, 9);
-            assert!(inner.dsl_source.contains(""), "{}", inner.dsl_source);
+            assert!(inner.dsl_source.contains("@9:1 90"), "{}", inner.dsl_source);
+            assert!(
+                inner.dsl_source.contains("@13:1 140"),
+                "{}",
+                inner.dsl_source
+            );
             assert_eq!(
                 inner
                     .undo
@@ -8159,7 +8164,11 @@ providers:
         {
             let inner = state.lock_inner();
             assert_eq!(inner.project.properties.time_sig_map.len(), 1);
-            assert!(inner.dsl_source.contains(""));
+            assert!(
+                inner.dsl_source.contains("@5:1 3/4"),
+                "{}",
+                inner.dsl_source
+            );
             assert_eq!(
                 inner
                     .undo
