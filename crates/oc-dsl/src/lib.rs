@@ -45,7 +45,7 @@ pub mod diagnostics;
 pub mod diff;
 pub mod dynamics;
 pub mod source_map;
-pub use parser::{parse_document, parse_with_warnings};
+pub use parser::{parse_document, parse_with_authoring_warnings, parse_with_warnings};
 pub use warning::{ParseWarning, ParseWarningKind};
 mod effect;
 pub mod error;

@@ -478,13 +478,20 @@ fn validate_inner(project: &Project, emissions: &mut Emissions) -> Vec<Validatio
                 field: format!("marker '{}'.position", marker.name),
                 value: format!("{display} uses 0; bars and beats are 1-based"),
             });
-        } else if position.subdivision >= 4 {
+        } else if position.subdivision >= 4 && position.exact.is_none() {
             errors.push(ValidationError::InvalidValue {
                 field: format!("marker '{}'.position", marker.name),
                 value: format!(
                     "{display} is outside its notated beat; write the remainder as a unit term"
                 ),
             });
+        } else if position.exact.is_some() {
+            validate_exact_position(
+                position,
+                &format!("marker '{}'.position", marker.name),
+                Some(&project.properties),
+                &mut errors,
+            );
         }
         emissions.attribute(
             start,
@@ -707,15 +714,36 @@ fn validate_project_properties(properties: &ProjectProperties, errors: &mut Vec<
         });
     }
     for point in &properties.tempo_map {
-        validate_bar_beat(&point.position, "tempo_map.position", errors);
+        validate_bar_beat(
+            &point.position,
+            "tempo_map.position",
+            Some(properties),
+            errors,
+        );
         validate_finite_range("tempo_map.bpm", point.bpm, 1.0, 400.0, errors);
     }
     for point in &properties.time_sig_map {
-        validate_bar_beat(&point.position, "time_sig_map.position", errors);
+        validate_bar_beat(
+            &point.position,
+            "time_sig_map.position",
+            Some(properties),
+            errors,
+        );
+        if !crate::position::ExactMeterMap::is_bar_start(&point.position) {
+            errors.push(ValidationError::InvalidValue {
+                field: "time_sig_map.position".into(),
+                value: "meter changes must start at a bar boundary".into(),
+            });
+        }
         validate_time_signature(point.numerator, point.denominator, "time_sig_map", errors);
     }
     for point in &properties.key_map {
-        validate_bar_beat(&point.position, "key_map.position", errors);
+        validate_bar_beat(
+            &point.position,
+            "key_map.position",
+            Some(properties),
+            errors,
+        );
     }
     if let Some(mpe) = &properties.mpe {
         if let Some(range) = mpe.lower {
@@ -2362,7 +2390,7 @@ fn validate_automation_lanes<'a>(
                     });
                 }
             } else {
-                validate_bar_beat(&point.position, &field, errors);
+                validate_bar_beat(&point.position, &field, Some(properties), errors);
             }
             validate_param_value(&field, &point.value, errors);
             if let Some(curvature) = point.curvature
@@ -2417,8 +2445,8 @@ fn validate_automation_spans(
     let text = |range: Option<TimeRange>| match range {
         Some(range) => format!(
             "[{} - {}]",
-            crate::serializer::format_bar_beat(&range.start),
-            crate::serializer::format_bar_beat(&range.end)
+            range.start.canonical_project_text(Some(properties)),
+            range.end.canonical_project_text(Some(properties))
         ),
         None => "over the whole timeline".to_string(),
     };
@@ -2698,7 +2726,7 @@ fn validate_gain_automation(
                     value: "compact exponential gain points require interpolation=Segments".into(),
                 });
             }
-            validate_bar_beat(&p.position, owner, errors);
+            validate_bar_beat(&p.position, owner, Some(properties), errors);
             let position = beat(&p.position);
             // A point on the range end is the last interpolated value, not an
             // out-of-range position, so it stays legal.
@@ -3937,8 +3965,12 @@ fn validate_time_range_with(
     properties: Option<&ProjectProperties>,
     errors: &mut Vec<ValidationError>,
 ) {
-    validate_bar_beat(&range.start, &format!("{owner}.start"), errors);
-    validate_bar_beat(&range.end, &format!("{owner}.end"), errors);
+    let before = errors.len();
+    validate_bar_beat(&range.start, &format!("{owner}.start"), properties, errors);
+    validate_bar_beat(&range.end, &format!("{owner}.end"), properties, errors);
+    if errors.len() > before {
+        return;
+    }
     let reverse = if range.start.exact.is_none() && range.end.exact.is_none() {
         bar_beat_order(&range.end) <= bar_beat_order(&range.start)
     } else if range.start.time_terms().is_some() || range.end.time_terms().is_some() {
@@ -3969,15 +4001,72 @@ fn validate_time_range_with(
     }
 }
 
-fn validate_bar_beat(position: &BarBeat, field: &str, errors: &mut Vec<ValidationError>) {
+fn validate_bar_beat(
+    position: &BarBeat,
+    field: &str,
+    properties: Option<&ProjectProperties>,
+    errors: &mut Vec<ValidationError>,
+) {
     if position.bar == 0 || position.beat == 0 {
         errors.push(ValidationError::InvalidValue {
             field: field.to_string(),
             value: format!(
                 "{} uses 0; bars and beats are 1-based",
-                position.canonical_project_text(None)
+                position.canonical_project_text(properties)
             ),
         });
+        return;
+    }
+    if position.exact.is_some() {
+        validate_exact_position(position, field, properties, errors);
+    }
+}
+
+fn validate_exact_position(
+    position: &BarBeat,
+    field: &str,
+    properties: Option<&ProjectProperties>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let Some(exact) = position.exact() else {
+        return;
+    };
+    if exact.has_time {
+        let Some(properties) = properties else {
+            return;
+        };
+        let clock = match crate::timing::ProjectClock::new(properties) {
+            Ok(clock) => clock,
+            Err(value) => {
+                errors.push(ValidationError::InvalidValue {
+                    field: field.to_string(),
+                    value,
+                });
+                return;
+            }
+        };
+        if let Err(value) = clock.quarter_notes_at(position) {
+            errors.push(ValidationError::InvalidValue {
+                field: field.to_string(),
+                value,
+            });
+        }
+        return;
+    }
+    match position.resolve_musical_exact(properties) {
+        Ok(quarter) if quarter.is_negative() => {
+            errors.push(ValidationError::InvalidValue {
+                field: field.to_string(),
+                value: "position must not be negative".into(),
+            });
+        }
+        Ok(_) => {}
+        Err(message) => {
+            errors.push(ValidationError::InvalidValue {
+                field: field.to_string(),
+                value: message,
+            });
+        }
     }
 }
 

@@ -15,7 +15,15 @@ struct Slot {
     update: Arc<()>,
     version: DocumentVersion,
     needs_clear: bool,
+    /// Warnings of the current analyzed source (published or awaiting publish).
     warnings: Vec<diagnostics::WarningSignature>,
+    /// Warnings of the last source whose diagnostics were actually published.
+    published_warnings: Vec<diagnostics::WarningSignature>,
+    /// A change was analyzed but its publication has not completed yet.
+    unpublished_change: bool,
+    /// Whether the current analyzed source parsed, so publication advances the
+    /// warning baseline.
+    pending_parse_ok: bool,
 }
 #[derive(Default)]
 pub(crate) struct Documents {
@@ -47,6 +55,9 @@ impl Documents {
                         version,
                         needs_clear: true,
                         warnings: Vec::new(),
+                        published_warnings: Vec::new(),
+                        unpublished_change: false,
+                        pending_parse_ok: false,
                     },
                 );
                 self.slots.get_mut(uri)?
@@ -68,7 +79,11 @@ impl Documents {
             version: slot.version,
             is_change,
             previous_warnings: if is_change {
-                slot.warnings.clone()
+                if slot.unpublished_change {
+                    slot.published_warnings.clone()
+                } else {
+                    slot.warnings.clone()
+                }
             } else {
                 Vec::new()
             },
@@ -150,12 +165,28 @@ impl Backend {
             .iter()
             .map(|warning| warning.signature.clone())
             .collect::<Vec<_>>();
+        let parsed = matches!(
+            &cache,
+            diagnostics::CacheAdmission::Admitted {
+                project: Some(_),
+                ..
+            }
+        );
         let mut documents = lock_documents(&self.documents);
         if !documents.current(lease) {
             return None;
         }
         if let Some(slot) = documents.slots.get_mut(&lease.uri) {
-            slot.warnings = new_signatures;
+            slot.pending_parse_ok = parsed;
+            if parsed {
+                slot.warnings = new_signatures;
+                if lease.is_change {
+                    slot.unpublished_change = true;
+                } else {
+                    slot.published_warnings = slot.warnings.clone();
+                    slot.unpublished_change = false;
+                }
+            }
         }
         match cache {
             diagnostics::CacheAdmission::Admitted { source, project } => {
@@ -210,6 +241,14 @@ impl Backend {
             .await;
         // No cache mutation follows publication: a delayed sender cannot
         // recreate a closed document or replace a newer committed snapshot.
+        let mut documents = lock_documents(&self.documents);
+        if documents.current(&lease)
+            && let Some(slot) = documents.slots.get_mut(&lease.uri)
+            && slot.pending_parse_ok
+        {
+            slot.published_warnings = slot.warnings.clone();
+            slot.unpublished_change = false;
+        }
     }
     pub(crate) async fn publish_closed(&self, uri: &str, publisher: &impl Publisher) {
         let Ok(parsed) = uri.parse::<Url>() else {

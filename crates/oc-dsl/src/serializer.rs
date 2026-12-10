@@ -9,15 +9,36 @@ use crate::position::{ExactMeterMap, Position, PositionContext};
 // Public helpers for ops module (serialize individual nodes)
 /// Append a track and its phrases to DSL text.
 pub fn serialize_track_to(track: &Track, out: &mut String) {
-    serialize_track(track, None, out);
+    serialize_track_to_with(track, None, out);
+}
+pub(crate) fn serialize_track_to_with(
+    track: &Track,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_track(track, properties, out);
 }
 /// Append a phrase to DSL text.
 pub fn serialize_phrase_to(phrase: &Phrase, out: &mut String) {
-    serialize_phrase(phrase, None, out);
+    serialize_phrase_to_with(phrase, None, out);
+}
+pub(crate) fn serialize_phrase_to_with(
+    phrase: &Phrase,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_phrase(phrase, properties, out);
 }
 /// Append a pattern instance to DSL text.
 pub fn serialize_pattern_to(pattern: &Pattern, out: &mut String) {
-    serialize_pattern(pattern, None, out);
+    serialize_pattern_to_with(pattern, None, out);
+}
+pub(crate) fn serialize_pattern_to_with(
+    pattern: &Pattern,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_pattern(pattern, properties, out);
 }
 /// Append a named pattern definition to DSL text.
 pub fn serialize_pattern_def_to(pat: &PatternDef, out: &mut String) {
@@ -25,11 +46,25 @@ pub fn serialize_pattern_def_to(pat: &PatternDef, out: &mut String) {
 }
 /// Append a bus to DSL text.
 pub fn serialize_bus_to(bus: &Bus, out: &mut String) {
-    serialize_bus(bus, None, out);
+    serialize_bus_to_with(bus, None, out);
+}
+pub(crate) fn serialize_bus_to_with(
+    bus: &Bus,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_bus(bus, properties, out);
 }
 /// Append the master strip to DSL text.
 pub fn serialize_master_to(master: &Master, out: &mut String) {
-    serialize_master(master, None, out);
+    serialize_master_to_with(master, None, out);
+}
+pub(crate) fn serialize_master_to_with(
+    master: &Master,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_master(master, properties, out);
 }
 /// Append a preset definition to DSL text.
 pub fn serialize_preset_to(preset: &PresetDef, out: &mut String) {
@@ -39,9 +74,23 @@ pub fn serialize_preset_to(preset: &PresetDef, out: &mut String) {
 pub fn serialize_section(section: &Section, out: &mut String) {
     serialize_section_inner(section, None, out);
 }
+pub(crate) fn serialize_section_with(
+    section: &Section,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_section_inner(section, properties, out);
+}
 /// Append a timeline marker to DSL text.
 pub fn serialize_marker_to(marker: &Marker, out: &mut String) {
     serialize_marker_with(marker, None, out);
+}
+pub(crate) fn serialize_marker_to_with(
+    marker: &Marker,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_marker_with(marker, properties, out);
 }
 
 fn serialize_marker_with(
@@ -57,11 +106,68 @@ fn serialize_marker_with(
 }
 /// Append an automation lane to DSL text.
 pub fn serialize_automation_to(lane: &AutomationLane, out: &mut String) {
-    serialize_automation(lane, None, out);
+    serialize_automation_to_with(lane, None, out);
+}
+pub(crate) fn serialize_automation_to_with(
+    lane: &AutomationLane,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_automation(lane, properties, out);
 }
 /// Append an effect chain to DSL text.
 pub fn serialize_effects_to(effects: &[Effect], out: &mut String) {
     serialize_effects(effects, out);
+}
+
+/// Project header carrying only the properties that position expressions
+/// depend on: tempo, meter, meter map and tempo map.
+pub(crate) fn serialize_position_header(properties: &ProjectProperties) -> String {
+    let mut out = String::from("@project\n");
+    out.push_str(&format!(
+        "  tempo: {}\n  time_signature: {}/{}\n",
+        format_number(properties.tempo),
+        properties.time_signature.numerator,
+        properties.time_signature.denominator
+    ));
+    write_position_maps(properties, &mut out);
+    out.push('\n');
+    out
+}
+
+pub(crate) fn serialize_position_maps(properties: &ProjectProperties) -> String {
+    let mut out = String::new();
+    write_position_maps(properties, &mut out);
+    out
+}
+
+fn write_position_maps(properties: &ProjectProperties, out: &mut String) {
+    if !properties.time_sig_map.is_empty() {
+        out.push_str("  time_sig_map:\n");
+        for point in &properties.time_sig_map {
+            out.push_str(&format!(
+                "    {} = {}/{}\n",
+                format_position(&point.position, PositionContext::Project, Some(properties)),
+                point.numerator,
+                point.denominator
+            ));
+        }
+    }
+    if !properties.tempo_map.is_empty() {
+        out.push_str("  tempo_map:\n");
+        for point in &properties.tempo_map {
+            out.push_str(&format!(
+                "    {}{} = {} bpm\n",
+                format_position(&point.position, PositionContext::Project, Some(properties)),
+                if point.offset_quarters == 0.0 {
+                    String::new()
+                } else {
+                    format!(" + {}q", point.offset_quarters)
+                },
+                format_number(point.bpm)
+            ));
+        }
+    }
 }
 
 /// Serialize a Project AST to OpenCompose DSL text
@@ -1095,6 +1201,20 @@ fn serialize_pedal_events(pedals: &[PedalEvent], out: &mut String) {
     }
 }
 
+fn note_position_matches(event: &NoteEvent, position: &Position) -> bool {
+    if position.time_terms().is_some() {
+        return true;
+    }
+    match position.resolve_clip_quarters(None, crate::units::Rational::from_i128(120)) {
+        Ok(quarters) => {
+            let expected = quarters.to_f64();
+            let tolerance = 1e-9 * event.start_beat.abs().max(1.0);
+            (expected - event.start_beat).abs() <= tolerance
+        }
+        Err(_) => false,
+    }
+}
+
 fn serialize_note_events(events: &[NoteEvent], out: &mut String) {
     let mut sequential_beat = 0.0;
     let mut index = 0;
@@ -1117,9 +1237,16 @@ fn serialize_note_events(events: &[NoteEvent], out: &mut String) {
         if event.grace {
             out.push_str("@grace ");
         }
-        if let Some(position) = &event.position {
+        let position = event
+            .position
+            .as_deref()
+            .filter(|position| note_position_matches(event, position));
+        if let Some(position) = position {
             out.push_str(&format!("@{} ", format_note_position(position)));
-        } else if event.explicit_position || (event.start_beat - sequential_beat).abs() > 0.001 {
+        } else if event.position.is_some()
+            || event.explicit_position
+            || (event.start_beat - sequential_beat).abs() > 0.001
+        {
             out.push_str(&format!("@{} ", format_clip_f64(event.start_beat)));
         }
 
@@ -1744,12 +1871,6 @@ fn format_effect_type(e: &EffectType) -> String {
     }
 }
 
-/// Canonical position text shared with validation messages. Callers with
-/// project properties pass them through [`format_position`].
-pub(crate) fn format_bar_beat(bb: &BarBeat) -> String {
-    format_position(bb, PositionContext::Project, None)
-}
-
 fn format_position(
     position: &Position,
     context: PositionContext,
@@ -1758,24 +1879,32 @@ fn format_position(
     position.canonical_text(context, properties)
 }
 
-/// Note events canonicalize plain decimal spellings (`0.0` -> `0`) while
-/// preserving authored unit-bearing forms such as `5q` or `16/3q`.
+/// Note events canonicalize clean plain decimal spellings (`0.0` -> `0`) while
+/// preserving authored unit-bearing forms and warned decimal spellings.
 fn format_note_position(position: &Position) -> String {
     let mut canonical = position.clone();
     canonical.authored = None;
     if let Some(authored) = position.authored_text() {
-        if !authored
+        let decimal_spelling = authored
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        {
+            .all(|byte| byte.is_ascii_digit() || byte == b'.');
+        if !decimal_spelling {
             return authored.to_string();
         }
-        let shortened = canonical.canonical_text(PositionContext::Clip, None);
-        if shortened
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        {
-            return shortened;
+        let places = authored
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len());
+        let denominator = position
+            .exact()
+            .map_or(1, |exact| exact.musical.denominator());
+        if places <= 4 && denominator <= crate::units::MAX_DENOMINATOR {
+            let shortened = canonical.canonical_text(PositionContext::Clip, None);
+            if shortened
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+            {
+                return shortened;
+            }
         }
         return authored.to_string();
     }
@@ -1816,8 +1945,8 @@ fn format_automation_position(
 fn format_clip_f64(beat: f64) -> String {
     if beat.is_finite()
         && beat >= 0.0
-        && let Ok(decimal) = crate::units::Rational::parse_decimal(&format!("{beat}"))
-        && let Some(rational) = decimal.limit_denominator(1_000_000)
+        && let Some(rational) =
+            crate::units::Rational::from_f64_bounded(beat, crate::units::MAX_PARSE_DENOMINATOR)
     {
         return Position::from_quarters(rational).canonical_text(PositionContext::Clip, None);
     }
@@ -2398,7 +2527,7 @@ mod tests {
         let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1 - 4:4] x4\n    kick 1:0 ff\n";
         let ast = parser::parse(source).expect("Failed to parse");
         let output = serialize(&ast);
-        // Note: format_bar_beat drops ":0" when subdivision is 0
+        // A zero subdivision is omitted from project positions.
         assert!(
             output.contains("[1:1 - 4:4]"),
             "pattern time_range should have both start and end:\n{}",

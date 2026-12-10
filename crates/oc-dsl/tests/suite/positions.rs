@@ -128,6 +128,10 @@ fn bar_beat_is_refused_inside_clip_content_with_a_metered_hint() {
             "{bad} is invalid and must not get a clip hint: {message}"
         );
     }
+    let (_, _, message) = syntax_error(&tempo_project(120, "1:2+250ms"));
+    assert!(message.contains("@1q+250ms"), "{message}");
+    let (_, _, message) = syntax_error(&tempo_project(120, "1:1+250ms"));
+    assert!(message.contains("@250ms"), "{message}");
 }
 
 #[test]
@@ -352,6 +356,11 @@ fn decimal_musical_coefficients_follow_syn_32() {
             ParseWarningKind::DecimalCoefficient,
         ),
         (
+            "@100.12345q",
+            Rational::new(2_002_469, 20_000).unwrap(),
+            ParseWarningKind::DecimalCoefficient,
+        ),
+        (
             "@1.23456",
             Rational::new(3858, 3125).unwrap(),
             ParseWarningKind::BareDecimal,
@@ -397,6 +406,12 @@ fn decimal_musical_coefficients_follow_syn_32() {
         hard.2.contains("denominators are limited to 1000000"),
         "{}",
         hard.2
+    );
+    let large = syntax_error(&note_project("    @1000000.1q D4 q\n"));
+    assert!(
+        large.2.contains("coefficients are limited to 1000000"),
+        "{}",
+        large.2
     );
 
     let bare_unbounded = oc_dsl::parse(&note_project("    @0.005 D4 q\n"))
@@ -539,6 +554,32 @@ fn parse_warnings_are_located_and_only_authoring_limits_warn() {
     assert_eq!(warnings[1].kind, ParseWarningKind::BareDecimal);
     assert_eq!(warnings[2].kind, ParseWarningKind::UnitDenominator);
     assert_eq!(warnings[2].span.text(&source), Some("1/129q"));
+    let (_, range_warnings) = position::parse_position_range_with_warnings("1/129q", None).unwrap();
+    assert_eq!(range_warnings.len(), 1);
+}
+
+#[test]
+fn serializer_bounds_tiny_floats_and_keeps_authoring_warning_spellings() {
+    let mut project = oc_dsl::parse(&note_project("    D4 q\n")).unwrap();
+    let event = &mut project.tracks[0].phrases[0].events[0];
+    event.position = None;
+    event.explicit_position = true;
+    event.start_beat = 1e-20;
+    let text = oc_dsl::serialize(&project);
+    assert!(text.contains("    @0 D4 q"), "{text}");
+    let (reopened, warnings) = parse_with_warnings(&text).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reopened.tracks[0].phrases[0].events[0].start_beat, 0.0);
+
+    let warned = oc_dsl::parse(&note_project("    @5.25000 D4 q\n")).unwrap();
+    let warned_text = oc_dsl::serialize(&warned);
+    assert!(warned_text.contains("@5.25000 "), "{warned_text}");
+    let (_, warnings) = parse_with_warnings(&warned_text).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].kind, ParseWarningKind::BareDecimal);
+
+    let zero = oc_dsl::parse(&note_project("    @0.0 D4 q\n")).unwrap();
+    assert!(oc_dsl::serialize(&zero).contains("@0 "));
 }
 
 #[test]
@@ -844,4 +885,137 @@ fn resolved_bar_beat_conversion_stays_available() {
     );
     let off_grid = Position::from_quarters(Rational::new(1, 3).unwrap());
     assert!(off_grid.to_resolved_bar_beat(Some(&properties)).is_err());
+}
+
+#[test]
+fn malformed_effect_values_ending_in_a_sign_do_not_panic() {
+    for value in ["-", "+", "1+", "1-"] {
+        let source = format!(
+            "@project\n@track t | instrument: synth/keys\n  effects:\n    - gain: factor={value}\n"
+        );
+        let _ = oc_dsl::parse(&source);
+    }
+}
+
+#[test]
+fn unit_division_preserves_duration_coefficients_dots_and_positions() {
+    let source =
+        note_project("    @q./3 A4 q\n    D4 2q/2\n    E4 w./3\n    F4 32th/2\n    G4 1/129q/2\n");
+    let (project, warnings) = parse_with_warnings(&source).unwrap();
+    let events = &project.tracks[0].phrases[0].events;
+    assert_eq!(
+        events[0]
+            .position
+            .as_ref()
+            .unwrap()
+            .exact()
+            .unwrap()
+            .musical,
+        Rational::new(1, 2).unwrap()
+    );
+    assert_eq!(
+        events[1].duration.exact_quarters(),
+        Rational::new(1, 1).unwrap()
+    );
+    assert_eq!(
+        events[2].duration.exact_quarters(),
+        Rational::new(2, 1).unwrap()
+    );
+    assert_eq!(
+        events[3].duration.exact_quarters(),
+        Rational::new(1, 16).unwrap()
+    );
+    assert_eq!(
+        events[4].duration.exact_quarters(),
+        Rational::new(1, 258).unwrap()
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].kind, ParseWarningKind::UnitDenominator);
+    let text = oc_dsl::serialize(&project);
+    assert!(text.contains("@q./3 A4"), "{text}");
+    assert!(text.contains("2q/2"), "{text}");
+    assert!(text.contains("w./3"), "{text}");
+    assert!(text.contains("32nd/2"), "{text}");
+    assert!(text.contains("1/129q/2"), "{text}");
+    let (reopened, reopened_warnings) = parse_with_warnings(&text).unwrap();
+    assert_eq!(reopened, project);
+    assert_eq!(reopened_warnings.len(), 1);
+}
+
+#[test]
+fn header_property_order_does_not_reject_widened_meter_positions() {
+    let source = "@project\n  time_signature: 3/4\n  tempo_map:\n    3:4 = 90 bpm\n  time_sig_map:\n    2:1 = 4/4\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 4:1]\n    C4 q\n";
+    let project = oc_dsl::parse(source).expect("tempo map resolves against the full meter map");
+    assert_eq!(project.properties.tempo_map[0].position.bar, 3);
+    let text = oc_dsl::serialize(&project);
+    let reopened = oc_dsl::parse(&text).unwrap();
+    assert_eq!(reopened, project);
+    assert_eq!(oc_dsl::serialize(&reopened), text);
+}
+
+#[test]
+fn meter_changes_must_stay_on_bar_boundaries() {
+    for bad in ["1:1+8th", "4q"] {
+        let source = format!(
+            "@project\n  time_sig_map:\n    {bad} = 3/4\n@track t | instrument: piano/acoustic_grand\n"
+        );
+        let project = oc_dsl::parse(&source).unwrap();
+        assert!(
+            oc_dsl::timing::ProjectClock::new(&project.properties).is_err(),
+            "{bad}"
+        );
+        let errors = oc_dsl::validator::validate(&project).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| format!("{error:?}").contains("bar boundary")),
+            "{bad}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn serializer_uses_new_start_beat_when_an_exact_position_is_stale() {
+    let mut project = oc_dsl::parse(&note_project("    @1.5 D4 q\n")).unwrap();
+    project.tracks[0].phrases[0].events[0].start_beat = 3.0;
+    let text = oc_dsl::serialize(&project);
+    assert!(text.contains("    @3 D4 q"), "{text}");
+    let reopened = oc_dsl::parse(&text).unwrap();
+    assert_eq!(reopened.tracks[0].phrases[0].events[0].start_beat, 3.0);
+}
+
+#[test]
+fn mixed_time_positions_use_the_clock_and_placement_tempo() {
+    let project = oc_dsl::parse(
+        "@project\n  tempo: 120\n  time_signature: 4/4\n  tempo_map:\n    2:1 = 60 bpm\n@track t | instrument: piano/acoustic_grand\n  @phrase p [2:1 - 3:1]\n    @1q-750ms C4 q\n",
+    )
+    .unwrap();
+    let event = &project.tracks[0].phrases[0].events[0];
+    assert!(
+        (event.start_beat - 0.25).abs() < 1e-9,
+        "{}",
+        event.start_beat
+    );
+    let negative_musical = oc_dsl::position::parse_position(
+        "-1q+5s",
+        oc_dsl::position::PositionContext::Project,
+        None,
+    )
+    .unwrap();
+    let clock =
+        oc_dsl::timing::ProjectClock::new(&oc_dsl::ast::ProjectProperties::default()).unwrap();
+    assert_eq!(clock.quarter_notes_at(&negative_musical).unwrap(), 9.0);
+    assert!(clock.quarter_notes_at_ppq(&negative_musical, 0).is_err());
+}
+
+#[test]
+fn automation_clip_ranges_need_both_ends() {
+    let single = "@project\n@track t | instrument: synth/keys\n  effects:\n    - gain: factor=1\n  automation: gain.factor [3:1] {3:1=1}\n";
+    let error = oc_dsl::parse(single).unwrap_err();
+    assert!(
+        error.to_string().contains("both a start and an end"),
+        "{error}"
+    );
+    let pair = "@project\n@track t | instrument: synth/keys\n  effects:\n    - gain: factor=1\n  automation: gain.factor [3:1 - 4:1] {3:1=1}\n";
+    oc_dsl::parse(pair).expect("two-ended automation clip parses");
 }

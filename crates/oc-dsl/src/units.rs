@@ -47,15 +47,48 @@ impl fmt::Display for UnitError {
 
 impl std::error::Error for UnitError {}
 
-fn gcd(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
+fn gcd(a: i128, b: i128) -> u128 {
+    let mut a = a.unsigned_abs();
+    let mut b = b.unsigned_abs();
     while b != 0 {
         let rest = a % b;
         a = b;
         b = rest;
     }
     a
+}
+
+fn cmp_positive_fraction(
+    mut a_num: u128,
+    mut a_den: u128,
+    mut b_num: u128,
+    mut b_den: u128,
+) -> std::cmp::Ordering {
+    let mut reverse = false;
+    loop {
+        let a_quotient = a_num / a_den;
+        let b_quotient = b_num / b_den;
+        if a_quotient != b_quotient {
+            let order = a_quotient.cmp(&b_quotient);
+            return if reverse { order.reverse() } else { order };
+        }
+        let a_rest = a_num % a_den;
+        let b_rest = b_num % b_den;
+        let order = match (a_rest == 0, b_rest == 0) {
+            (true, true) => return std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => {
+                a_num = a_den;
+                a_den = a_rest;
+                b_num = b_den;
+                b_den = b_rest;
+                reverse = !reverse;
+                continue;
+            }
+        };
+        return if reverse { order.reverse() } else { order };
+    }
 }
 
 fn pow10(scale: u32) -> Option<i128> {
@@ -98,14 +131,22 @@ impl PartialOrd for Rational {
 
 impl Ord for Rational {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let left = self.num.checked_mul(other.den);
-        let right = other.num.checked_mul(self.den);
-        match (left, right) {
-            (Some(left), Some(right)) => left.cmp(&right),
-            _ => self
-                .to_f64()
-                .partial_cmp(&other.to_f64())
-                .unwrap_or(std::cmp::Ordering::Equal),
+        match (self.num < 0, other.num < 0) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => cmp_positive_fraction(
+                self.num.unsigned_abs(),
+                self.den.unsigned_abs(),
+                other.num.unsigned_abs(),
+                other.den.unsigned_abs(),
+            ),
+            (true, true) => cmp_positive_fraction(
+                self.num.unsigned_abs(),
+                self.den.unsigned_abs(),
+                other.num.unsigned_abs(),
+                other.den.unsigned_abs(),
+            )
+            .reverse(),
         }
     }
 }
@@ -123,7 +164,7 @@ impl Rational {
             den = den.checked_neg().ok_or_else(overflow_value)?;
         }
         let divisor = gcd(num, den);
-        let divisor = if divisor == 0 { 1 } else { divisor };
+        let divisor = if divisor == 0 { 1 } else { divisor as i128 };
         Ok(Self {
             num: num / divisor,
             den: den / divisor,
@@ -212,6 +253,31 @@ impl Rational {
     /// Convert to `f64` at the scheduling boundary.
     pub fn to_f64(self) -> f64 {
         self.num as f64 / self.den as f64
+    }
+
+    /// Nearest bounded rational for a finite `f64` (denominator <= `max_den`).
+    ///
+    /// Uses the float's decimal spelling only as the input to the continued
+    /// fraction, then discards the decimal expansion in favor of the nearest
+    /// rational with denominator <= `max_den`.
+    pub fn from_f64_bounded(value: f64, max_den: i128) -> Option<Self> {
+        if !value.is_finite() || max_den <= 0 {
+            return None;
+        }
+        let negative = value.is_sign_negative();
+        let magnitude = value.abs();
+        if magnitude == 0.0 {
+            return Some(Self::zero());
+        }
+        let decimal = Self::parse_decimal(&format!("{magnitude}"))
+            .or_else(|_| Self::parse_decimal(&format!("{magnitude:.18}")))
+            .ok()?;
+        let bounded = decimal.limit_denominator(max_den)?;
+        Some(if negative {
+            bounded.checked_neg().ok()?
+        } else {
+            bounded
+        })
     }
 
     /// Best rational approximation with denominator at most `max_den` via
@@ -583,7 +649,9 @@ pub fn parse_unit(token: &str) -> Result<UnitKind, UnitError> {
             return Ok(UnitKind::Musical(quarters));
         }
     }
-    if let Some(suggestion) = near_miss_suggestion(token) {
+    if let Some(suggestion) = near_miss_suggestion(token)
+        && suggestion != token
+    {
         return Err(UnitError::new(format!(
             "unknown unit `{token}`; write `{suggestion}`"
         )));
@@ -659,5 +727,36 @@ mod tests {
         let millis = ExactDecimal::new(250, 3).unwrap();
         let total = seconds.checked_add(millis).unwrap();
         assert_eq!(total.to_plain_string(), "1.75");
+    }
+
+    #[test]
+    fn bounded_float_approximation_and_self_suggestion_guard() {
+        assert_eq!(
+            Rational::from_f64_bounded(487.0 / 997.0, 1_000_000),
+            Some(Rational::new(487, 997).unwrap())
+        );
+        assert_eq!(
+            Rational::from_f64_bounded(123.0 / 480.0, 1_000_000),
+            Some(Rational::new(41, 160).unwrap())
+        );
+        assert_eq!(
+            Rational::from_f64_bounded(0.123456789, 1_000_000),
+            Some(Rational::new(10, 81).unwrap())
+        );
+        assert_eq!(
+            Rational::from_f64_bounded(1e-20, 1_000_000),
+            Some(Rational::zero())
+        );
+        assert_eq!(Rational::from_f64_bounded(f64::NAN, 1_000_000), None);
+        assert_eq!(Rational::from_f64_bounded(f64::INFINITY, 1_000_000), None);
+        let error = parse_unit("Hz").unwrap_err().to_string();
+        assert_eq!(error, "unknown unit `Hz`");
+        assert!(Rational::new(1, 3).unwrap() < Rational::new(2, 5).unwrap());
+        let most_negative = Rational::new(i128::MIN, 1).unwrap();
+        assert!(most_negative < Rational::zero());
+        assert_eq!(
+            Rational::new(i128::MIN, 2).unwrap().numerator(),
+            i128::MIN / 2
+        );
     }
 }

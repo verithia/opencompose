@@ -14,7 +14,10 @@ use pest_derive::Parser;
 use crate::ast::*;
 use crate::error::ParseError;
 use crate::position::{Position, PositionContext, parse_position_inner};
-use crate::warning::{ParseWarning, WarningSink, finish_warnings, record_relative, take_warnings};
+use crate::warning::{
+    ParseWarning, WarningSink, finish_strict_warnings, finish_warnings, record_relative,
+    take_warnings,
+};
 
 #[derive(Parser)]
 #[grammar = "grammar.pest"]
@@ -150,6 +153,20 @@ pub fn parse_with_warnings(source: &str) -> Result<(Project, Vec<ParseWarning>),
     Ok((project, finish_warnings(source, take_warnings(&sink))))
 }
 
+/// Parse a project with the full handwritten authoring-limit warning set.
+pub fn parse_with_authoring_warnings(
+    source: &str,
+) -> Result<(Project, Vec<ParseWarning>), ParseError> {
+    let pairs = OcpParser::parse(Rule::project, source).map_err(|error| refuse(source, &error))?;
+    let project_pair = pairs.into_iter().next().unwrap();
+    let sink = WarningSink::default();
+    let project = parse_project_with_map(project_pair, None, Some(sink.clone()))?;
+    Ok((
+        project,
+        finish_strict_warnings(source, take_warnings(&sink)),
+    ))
+}
+
 /// Parse an immutable source snapshot with bounded, occurrence-specific locations.
 pub fn parse_document(
     source: &str,
@@ -161,12 +178,11 @@ pub fn parse_document(
     source_map::check_tree(pair.clone(), limits)?;
     let sink = WarningSink::default();
     let project = parse_project_with_map(pair, Some(&mut recorder), Some(sink.clone()))?;
-    let warnings = finish_warnings(source, take_warnings(&sink));
     Ok(crate::source_map::ParsedDocument::new(
         project,
         source,
         recorder.finish()?,
-        warnings,
+        take_warnings(&sink),
     )?)
 }
 
@@ -598,16 +614,37 @@ fn parse_project_with_map(
                 if let Some(map) = recorder.as_deref_mut() {
                     map.project_header(&inner);
                 }
+                let mut property_pairs = Vec::new();
                 for h in inner.into_inner() {
                     match h.as_rule() {
                         Rule::string_literal => {
                             name = Some(parse_string_literal(h));
                         }
-                        Rule::project_property => {
-                            parse_project_property(h, &mut properties, &warning_sink)?;
-                        }
+                        Rule::project_property => property_pairs.push(h),
                         _ => {}
                     }
+                }
+                // Meter properties feed every other position expression, so
+                // resolve them first regardless of header order.
+                for wanted in [Rule::time_sig_prop, Rule::time_sig_map_prop] {
+                    for property in &property_pairs {
+                        if project_property_rule(property) == wanted {
+                            parse_project_property(
+                                property.clone(),
+                                &mut properties,
+                                &warning_sink,
+                            )?;
+                        }
+                    }
+                }
+                for property in &property_pairs {
+                    if matches!(
+                        project_property_rule(property),
+                        Rule::time_sig_prop | Rule::time_sig_map_prop
+                    ) {
+                        continue;
+                    }
+                    parse_project_property(property.clone(), &mut properties, &warning_sink)?;
                 }
                 env = ParseEnv::with_warnings(&properties, warning_sink.clone());
             }
@@ -713,6 +750,13 @@ fn parse_project_with_map(
         }
     }
     Ok(project)
+}
+
+fn project_property_rule(pair: &Pair) -> Rule {
+    pair.clone()
+        .into_inner()
+        .next()
+        .map_or(Rule::EOI, |inner| inner.as_rule())
 }
 
 fn parse_project_property(
@@ -2422,7 +2466,10 @@ fn reject_value_near_miss(raw: &str, line: usize, col: usize) -> Result<(), Pars
             index += 1;
         }
         if index == digits {
-            if bytes[index].is_ascii_alphabetic() {
+            let Some(&byte) = bytes.get(index) else {
+                break;
+            };
+            if byte.is_ascii_alphabetic() {
                 let word_start = index;
                 while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
                     index += 1;
@@ -3314,24 +3361,14 @@ fn parse_duration(pair: Pair, env: &ParseEnv) -> Result<Duration, ParseError> {
     }
     // A non-legacy vocabulary form keeps its exact rational and authored
     // spelling; `to_beats` converts at the scheduling boundary.
-    let mut base = BaseDuration::Quarter;
-    if let Some((candidate, _)) = longest_base_duration(text)
-        && candidate_value_matches(text, length.quarters)
-    {
-        base = candidate;
-    }
     Ok(Duration {
-        base,
+        base: BaseDuration::Quarter,
         dots: 0,
         triplet: false,
         tuplet: None,
         ties: Vec::new(),
         exact: Some(Box::new(length)),
     })
-}
-
-fn candidate_value_matches(_text: &str, _quarters: crate::units::Rational) -> bool {
-    false
 }
 
 fn longest_base_duration(text: &str) -> Option<(BaseDuration, usize)> {
@@ -3667,6 +3704,15 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
         match inner.as_rule() {
             Rule::automation_target => param = inner.as_str().to_string(),
             Rule::automation_time_range => {
+                if !inner.as_str().contains(" - ") {
+                    let (line, col) = inner.line_col();
+                    return Err(ParseError::Syntax {
+                        line,
+                        col,
+                        message: "an automation range needs both a start and an end with ` - `"
+                            .into(),
+                    });
+                }
                 time_range = Some(parse_time_range(&inner, env)?);
             }
             Rule::automation_playlist_lane => parse_playlist_lane(inner, &mut playlist_lane)?,

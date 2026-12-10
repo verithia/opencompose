@@ -356,6 +356,10 @@ async fn authoring_warnings_surface_only_when_an_edit_introduces_them() {
         "{}",
         warnings[0].message
     );
+    let publisher = GatedPublisher::new(usize::MAX);
+    backend
+        .publish_document(changed, diagnostics, &publisher)
+        .await;
     let unchanged = change(backend, 3);
     let diagnostics = analyze(backend, &unchanged, with_new);
     assert!(
@@ -363,5 +367,38 @@ async fn authoring_warnings_surface_only_when_an_edit_introduces_them() {
             .iter()
             .all(|diagnostic| diagnostic.severity != Some(DiagnosticSeverity::WARNING)),
         "an unchanged warning is not sent again: {diagnostics:?}"
+    );
+}
+
+#[tokio::test]
+async fn warning_baseline_survives_a_syntax_error() {
+    let (service, _socket) = LspService::new(Backend::new);
+    let backend = service.inner();
+    let publisher = GatedPublisher::new(usize::MAX);
+    let warned = "@project\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @1/129q C4 q\n";
+    let opened = open(backend, 1);
+    backend
+        .run_update(opened, warned, Default::default(), &publisher)
+        .await;
+    let broken = change(backend, 2);
+    backend
+        .run_update(
+            broken,
+            "@project\n  tempo: [",
+            Default::default(),
+            &publisher,
+        )
+        .await;
+    let fixed = change(backend, 3);
+    backend
+        .run_update(fixed, warned, Default::default(), &publisher)
+        .await;
+    let last = publisher.delivered().last().cloned().unwrap();
+    assert_eq!(last.0, Some(3));
+    assert!(
+        last.1
+            .iter()
+            .all(|message| !message.starts_with("Authoring limit")),
+        "the pre-existing warning is not reintroduced after a syntax error: {last:?}"
     );
 }

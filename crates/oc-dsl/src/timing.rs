@@ -181,9 +181,7 @@ impl ProjectClock {
                 numerator: point.numerator,
                 denominator: point.denominator,
             };
-            if point.position.bar == 0
-                || point.position.beat != 1
-                || point.position.subdivision != 0
+            if !ExactMeterMap::is_bar_start(&point.position)
                 || !valid_meter(signature)
                 || previous_bar.is_some_and(|bar| point.position.bar <= bar)
             {
@@ -269,7 +267,7 @@ impl ProjectClock {
                 exact.musical
             };
             if exact.has_time {
-                let base_seconds = self.seconds_at_quarter(musical.to_f64())?;
+                let base_seconds = self.seconds_at_musical_quarter(musical.to_f64())?;
                 let total_seconds = base_seconds + exact.time.to_f64();
                 if !total_seconds.is_finite() || total_seconds < 0.0 {
                     return Err("position must be finite and nonnegative".into());
@@ -322,6 +320,9 @@ impl ProjectClock {
     /// Gain automation's explicit PPQ counts quarter-note ticks, unlike the
     /// ordinary BarBeat subdivision which divides a notated beat into four.
     pub fn quarter_notes_at_ppq(&self, position: &BarBeat, ppq: u32) -> Result<f64, String> {
+        if !valid_ppq(ppq) {
+            return Err("PPQ subdivision must lie inside its notated beat".into());
+        }
         if position.exact().is_some() {
             return self.quarter_notes_at(position);
         }
@@ -403,6 +404,18 @@ impl ProjectClock {
         let m = &self.meters[self.meters.partition_point(|m| m.quarter <= quarter) - 1];
         let ticks = ((quarter - m.quarter) * f64::from(m.signature.denominator)).floor();
         self.bar_beat_at_quarter(m.quarter + ticks / f64::from(m.signature.denominator))
+    }
+
+    fn seconds_at_musical_quarter(&self, quarter: f64) -> Result<f64, String> {
+        if quarter >= 0.0 {
+            return self.seconds_at_quarter(quarter);
+        }
+        let segment = &self.tempos[0];
+        let seconds = segment.seconds + (quarter - segment.quarter) * 60.0 / segment.bpm;
+        if !seconds.is_finite() {
+            return Err("seconds must be finite".into());
+        }
+        Ok(seconds)
     }
 
     /// Seconds at a quarter-note position.

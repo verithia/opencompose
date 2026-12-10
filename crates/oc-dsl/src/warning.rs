@@ -31,6 +31,9 @@ pub(crate) struct WarningHit {
     pub length: usize,
     pub kind: ParseWarningKind,
     pub hint: &'static str,
+    /// Generated exact `a/bq` terms may use wide denominators; only a
+    /// handwritten edit treats those as an authoring-limit warning.
+    pub manual_only: bool,
 }
 
 impl WarningHit {
@@ -45,7 +48,13 @@ impl WarningHit {
             length,
             kind,
             hint,
+            manual_only: false,
         }
+    }
+
+    pub(crate) fn manual_only(mut self) -> Self {
+        self.manual_only = true;
+        self
     }
 }
 
@@ -67,7 +76,22 @@ pub(crate) fn take_warnings(sink: &WarningSink) -> Vec<WarningHit> {
 }
 
 pub(crate) fn finish_warnings(source: &str, hits: Vec<WarningHit>) -> Vec<ParseWarning> {
+    finish_warnings_with(source, hits, false)
+}
+
+pub(crate) fn finish_strict_warnings(source: &str, hits: Vec<WarningHit>) -> Vec<ParseWarning> {
+    finish_warnings_with(source, hits, true)
+}
+
+fn finish_warnings_with(
+    source: &str,
+    hits: Vec<WarningHit>,
+    include_manual_only: bool,
+) -> Vec<ParseWarning> {
+    let mut hits = hits;
+    hits.sort_by_key(|hit| hit.offset);
     hits.into_iter()
+        .filter(|hit| include_manual_only || !hit.manual_only)
         .filter_map(|hit| {
             let start = hit.offset.min(source.len());
             let end = start.saturating_add(hit.length).min(source.len());

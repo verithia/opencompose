@@ -49,6 +49,8 @@ struct World {
     hold_compaction: bool,
     /// Why a modifying call cannot run on the open project.
     binding_refusal: Option<String>,
+    /// Authoring warnings the next edit reports once.
+    warning_once: Option<String>,
 }
 
 struct Fake {
@@ -367,6 +369,7 @@ impl Host for Fake {
             (Ok(before), Ok(after)) => crate::agent_api::describe_edit(&before, &after),
             _ => None,
         };
+        let warnings = world.warning_once.take().into_iter().collect();
         Ok(Edited {
             document: Document {
                 dsl: world.dsl.clone(),
@@ -374,7 +377,7 @@ impl Host for Fake {
                 track_count: 1,
             },
             changes,
-            warnings: Vec::new(),
+            warnings,
         })
     }
 
@@ -1570,4 +1573,18 @@ fn cancellation_during_compaction_stops_before_another_provider_round() {
     assert!(outcome.stop.is_some_and(|stop| stop.cancelled));
     assert!(fake.world().sent.is_empty());
     assert_eq!(fake.saved(), before);
+}
+
+#[test]
+fn an_edit_result_carries_new_authoring_warnings_once() {
+    let new = "@project \"S\"\n  tempo: 132\n";
+    let args = json!({"path": "project", "new_dsl": new}).to_string();
+    let edit = json!({"role":"assistant","content":null,"tool_calls":[
+        {"id":"e","type":"function","function":{"name":"edit_subtree","arguments": args}}
+    ]});
+    let fake = Fake::new(vec![edit]);
+    fake.world().dsl = "@project \"S\"\n  tempo: 100\n".into();
+    fake.world().warning_once = Some("use an a/bq term".into());
+    block_on(fake.run(SessionPermission::Write));
+    assert_eq!(fake.results()[0].1["warnings"], json!(["use an a/bq term"]));
 }

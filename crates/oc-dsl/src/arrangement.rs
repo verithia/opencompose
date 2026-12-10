@@ -424,7 +424,7 @@ fn expand_phrases(
                 }
                 None => {
                     for event in &mut copy.events {
-                        event.start_beat += shift.delta;
+                        event.set_start_beat(event.start_beat + shift.delta);
                     }
                     for pedal in &mut copy.pedals {
                         pedal.beat += shift.delta;

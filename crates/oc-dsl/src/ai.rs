@@ -149,13 +149,14 @@ pub fn validate_edit(edit: &AiEdit, project: &Project) -> ValidationResult {
     validate_edit_in(edit, project, None)
 }
 
-fn authoring_warning_key(warning: &crate::warning::ParseWarning) -> String {
+fn authoring_warning_key(source: &str, warning: &crate::warning::ParseWarning) -> String {
     let kind = match warning.kind {
         crate::warning::ParseWarningKind::UnitDenominator => "unit-denominator",
         crate::warning::ParseWarningKind::DecimalCoefficient => "decimal-coefficient",
         crate::warning::ParseWarningKind::BareDecimal => "bare-decimal",
     };
-    format!("{kind}|{}", warning.hint)
+    let snippet = warning.span.text(source).unwrap_or("");
+    format!("{kind}\u{1f}{}\u{1f}{snippet}", warning.hint)
 }
 
 fn authoring_warning_message(source: &str, warning: &crate::warning::ParseWarning) -> String {
@@ -170,12 +171,12 @@ fn authoring_warning_message(source: &str, warning: &crate::warning::ParseWarnin
 }
 
 fn collect_authoring_warnings(source: &str) -> Vec<(String, String)> {
-    match crate::parse_with_warnings(source) {
+    match crate::parse_with_authoring_warnings(source) {
         Ok((_, warnings)) => warnings
             .into_iter()
             .map(|warning| {
                 (
-                    authoring_warning_key(&warning),
+                    authoring_warning_key(source, &warning),
                     authoring_warning_message(source, &warning),
                 )
             })
@@ -815,5 +816,42 @@ mod tests {
         let check = validate_edit(&unrelated, &applied);
         assert!(check.valid, "{:?}", check.errors);
         assert!(check.warnings.is_empty(), "{:?}", check.warnings);
+        let replaced = AiEdit {
+            new_dsl: "@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @200/129q C4 q\n".into(),
+            target_path: "track:t".into(),
+            explanation: None,
+        };
+        let check = validate_edit(&replaced, &applied);
+        assert!(check.valid, "{:?}", check.errors);
+        assert_eq!(check.warnings.len(), 1, "{:?}", check.warnings);
+    }
+    #[test]
+    fn edit_fragments_use_the_project_meter_and_tempo_maps() {
+        let project = crate::parse(
+            "@project\n  tempo: 120\n  time_signature: 4/4\n  time_sig_map:\n    2:1 = 7/8\n  tempo_map:\n    2:1 = 60 bpm\n@track t | instrument: piano/acoustic_grand\n",
+        )
+        .unwrap();
+        let edit = AiEdit {
+            new_dsl: "@track t | instrument: piano/acoustic_grand\n  automation: gain.factor {3:7=0.5}\n  @phrase p [2:1 - 3:1]\n    @500ms C4 q\n".into(),
+            target_path: "track:t".into(),
+            explanation: None,
+        };
+        let candidate = candidate_project(&edit, &project).unwrap();
+        let track = &candidate.tracks[0];
+        let lane = track.automation().next().expect("automation lane");
+        assert_eq!(lane.points[0].position.bar, 3);
+        assert_eq!(lane.points[0].position.beat, 7);
+        let event = &track.phrases[0].events[0];
+        assert_eq!(event.start_beat, 0.5);
+        assert_eq!(
+            event
+                .position
+                .as_ref()
+                .unwrap()
+                .time_terms()
+                .unwrap()
+                .to_plain_string(),
+            "0.5"
+        );
     }
 }

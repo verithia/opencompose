@@ -2051,6 +2051,15 @@ pub struct NoteEvent {
     pub modifiers: Vec<(String, ParamValue)>,
 }
 
+impl NoteEvent {
+    /// Move the note to a new start quarter and drop an authored position that
+    /// would otherwise still describe the old start.
+    pub fn set_start_beat(&mut self, start_beat: f64) {
+        self.start_beat = start_beat;
+        self.position = None;
+    }
+}
+
 /// Scientific pitch: note name + accidental + octave
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]

@@ -202,6 +202,7 @@ fn extract_node(
             if let Some(key) = &project.properties.key {
                 out.push_str(&format!("key: {:?} {:?}\n", key.root, key.mode));
             }
+            out.push_str(&serializer::serialize_position_maps(&project.properties));
             Ok((out, vec![]))
         }
         PathSegment::Track(track_ref) => {
@@ -209,10 +210,10 @@ fn extract_node(
             if segments.len() == 1 {
                 // Serialize just this track
                 let mut out = String::new();
-                serializer::serialize_track_to(track, &mut out);
+                serializer::serialize_track_to_with(track, Some(&project.properties), &mut out);
                 Ok((out, vec![idx]))
             } else {
-                extract_track_child(track, idx, &segments[1..])
+                extract_track_child(project, idx, track, &segments[1..])
             }
         }
         PathSegment::Pattern(item_ref) => {
@@ -239,7 +240,7 @@ fn extract_node(
                 return extract_effect_child(&bus.effects, &segments[1..], vec![]);
             }
             let mut out = String::new();
-            serializer::serialize_bus_to(bus, &mut out);
+            serializer::serialize_bus_to_with(bus, Some(&project.properties), &mut out);
             Ok((out, vec![]))
         }
         PathSegment::Master => {
@@ -254,7 +255,7 @@ fn extract_node(
                 return extract_effect_child(&master.effects, &segments[1..], vec![]);
             }
             let mut out = String::new();
-            serializer::serialize_master_to(master, &mut out);
+            serializer::serialize_master_to_with(master, Some(&project.properties), &mut out);
             Ok((out, vec![]))
         }
         PathSegment::Preset(name) => {
@@ -274,7 +275,7 @@ fn extract_node(
             let mut out = String::new();
             for section in &project.sections {
                 let mut s = String::new();
-                serializer::serialize_section(section, &mut s);
+                serializer::serialize_section_with(section, Some(&project.properties), &mut s);
                 out.push_str(&s);
                 out.push('\n');
             }
@@ -283,13 +284,21 @@ fn extract_node(
         PathSegment::Section(item_ref) => {
             let index = resolve_section_idx(project, item_ref)?;
             let mut out = String::new();
-            serializer::serialize_section(&project.sections[index], &mut out);
+            serializer::serialize_section_with(
+                &project.sections[index],
+                Some(&project.properties),
+                &mut out,
+            );
             Ok((out, vec![]))
         }
         PathSegment::Marker(item_ref) => {
             let index = resolve_marker_idx(project, item_ref)?;
             let mut out = String::new();
-            serializer::serialize_marker_to(&project.markers[index], &mut out);
+            serializer::serialize_marker_to_with(
+                &project.markers[index],
+                Some(&project.properties),
+                &mut out,
+            );
             Ok((out, vec![]))
         }
         _ => Err("Invalid top-level path segment".to_string()),
@@ -297,21 +306,22 @@ fn extract_node(
 }
 
 fn extract_track_child(
-    track: &Track,
+    project: &Project,
     track_idx: usize,
+    track: &Track,
     segments: &[PathSegment],
 ) -> Result<(String, Vec<usize>), String> {
     match &segments[0] {
         PathSegment::Phrase(item_ref) => {
             let phrase = resolve_phrase(track, item_ref)?;
             let mut out = String::new();
-            serializer::serialize_phrase_to(phrase, &mut out);
+            serializer::serialize_phrase_to_with(phrase, Some(&project.properties), &mut out);
             Ok((out, vec![track_idx]))
         }
         PathSegment::Pattern(item_ref) => {
             let pattern = resolve_pattern(track, item_ref)?;
             let mut out = String::new();
-            serializer::serialize_pattern_to(pattern, &mut out);
+            serializer::serialize_pattern_to_with(pattern, Some(&project.properties), &mut out);
             Ok((out, vec![track_idx]))
         }
         PathSegment::Mix => {
@@ -368,7 +378,7 @@ fn extract_track_child(
         PathSegment::Automation => {
             let mut out = String::new();
             for lane in track.automation() {
-                serializer::serialize_automation_to(lane, &mut out);
+                serializer::serialize_automation_to_with(lane, Some(&project.properties), &mut out);
             }
             Ok((out, vec![track_idx]))
         }
@@ -413,12 +423,7 @@ fn parse_single_root(
     owner: crate::source_map::SourceOwner,
 ) -> Result<Project, String> {
     use crate::source_map::{SourceLimits, SourcePart, SourceSubject};
-    let prefix = format!(
-        "@project\n  tempo: {}\n  time_signature: {}/{}\n\n",
-        project.properties.tempo,
-        project.properties.time_signature.numerator,
-        project.properties.time_signature.denominator,
-    );
+    let prefix = serializer::serialize_position_header(&project.properties);
     let source = format!("{prefix}{fragment}");
     let document = parser::parse_document(&source, SourceLimits::default())
         .map_err(|error| format!("Parse error: {error}"))?;
@@ -509,10 +514,8 @@ fn replace_node(
         }
         PathSegment::Sections => {
             let wrapper = format!(
-                "@project\n  tempo: {}\n  time_signature: {}/{}\n\n{}",
-                project.properties.tempo,
-                project.properties.time_signature.numerator,
-                project.properties.time_signature.denominator,
+                "{}{}",
+                serializer::serialize_position_header(&project.properties),
                 new_dsl
             );
             let parsed = parser::parse(&wrapper).map_err(|e| format!("Parse error: {}", e))?;

@@ -112,7 +112,7 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                 })
                 .collect();
             let warnings = document
-                .warnings()
+                .authoring_warnings()
                 .iter()
                 .map(|warning| {
                     let snippet = warning

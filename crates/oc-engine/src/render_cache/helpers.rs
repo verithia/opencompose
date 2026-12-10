@@ -473,6 +473,28 @@ fn hash_source_preset(hash: &mut u64, project: &Project, name: Option<&str>) {
 /// A replaced file at the same path must invalidate the track, and a missing
 /// file is an identity of its own so the entry is invalidated instead of
 /// serving the audio the file used to hold.
+fn hash_position(hash: &mut u64, position: &oc_dsl::ast::BarBeat) {
+    hash_u64(hash, u64::from(position.bar));
+    hash_u64(hash, u64::from(position.beat));
+    hash_u64(hash, u64::from(position.subdivision));
+    match position.exact() {
+        None => hash_u64(hash, 0),
+        Some(exact) => {
+            hash_u64(hash, 1);
+            hash_u64(
+                hash,
+                u64::from(exact.anchored)
+                    | (u64::from(exact.has_musical) << 1)
+                    | (u64::from(exact.has_time) << 2),
+            );
+            hash_u64(hash, exact.musical.numerator() as u64);
+            hash_u64(hash, exact.musical.denominator() as u64);
+            hash_u64(hash, exact.time.mantissa() as u64);
+            hash_u64(hash, u64::from(exact.time.scale()));
+        }
+    }
+}
+
 fn hash_audio_clip(hash: &mut u64, clip: &oc_dsl::ast::AudioClip, root: Option<&std::path::Path>) {
     hash_bytes(hash, clip.name.as_bytes());
     hash_bytes(hash, clip.file.as_bytes());
@@ -488,9 +510,7 @@ fn hash_audio_clip(hash: &mut u64, clip: &oc_dsl::ast::AudioClip, root: Option<&
         hash_u64(hash, 1);
     }
     for beat in [&clip.time_range.start, &clip.time_range.end] {
-        hash_u64(hash, u64::from(beat.bar));
-        hash_u64(hash, u64::from(beat.beat));
-        hash_u64(hash, u64::from(beat.subdivision));
+        hash_position(hash, beat);
     }
     hash_u64(hash, clip.placement.start_quantization as u64);
     for value in [
@@ -731,6 +751,34 @@ mod tests {
         assert_ne!(
             zero_print, tuned_print,
             "editing a decision did not invalidate"
+        );
+    }
+    #[test]
+    fn exact_and_elapsed_range_positions_change_the_cache_identity() {
+        let mut plain = project("");
+        let base = fingerprint(&plain, None);
+        let clip = plain
+            .tracks
+            .iter_mut()
+            .flat_map(|track| track.clips.iter_mut())
+            .find_map(|clip| clip.as_audio().cloned())
+            .expect("audio clip");
+        let mut exact_clip = clip.clone();
+        exact_clip.time_range.start = oc_dsl::position::Position::anchored_time_offset(
+            1,
+            1,
+            oc_dsl::units::ExactDecimal::new(250, 3).unwrap(),
+        );
+        plain
+            .tracks
+            .iter_mut()
+            .flat_map(|track| track.clips.iter_mut())
+            .filter_map(|clip| clip.as_audio_mut())
+            .for_each(|audio| audio.time_range = exact_clip.time_range.clone());
+        assert_ne!(
+            base,
+            fingerprint(&plain, None),
+            "a time-term range must invalidate the cached render"
         );
     }
 }
