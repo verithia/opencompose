@@ -9,7 +9,7 @@ fn drum_hihat_articulations_map_to_gm_notes() {
   time_signature: 4/4
 
 @track drums | instrument: drums/acoustic_kit
-  @pattern beat [1:1:0 - 1:2:0]
+  @pattern beat [1:1 - 1:2]
 hihat 1:0 mf articulation=closed
 hihat 1:1 mf articulation=half_open
 hihat 1:2 mf articulation=open
@@ -41,7 +41,7 @@ fn preset_profile_overrides_drum_notes() {
   params: {drum_kick_note: 24, drum_hihat_open_note: 26}
 
 @track drums | instrument: drums/acoustic_kit, preset: custom_kit
-  @pattern beat [1:1:0 - 1:2:0]
+  @pattern beat [1:1 - 1:2]
 kick 1:0 mf
 hihat 1:1 mf articulation=open
 "#;
@@ -73,7 +73,7 @@ fn preset_profile_chokes_drum_group_before_next_hit() {
   params: {drum_hihat_open_choke_group: "hihat", drum_hihat_closed_choke_group: "hihat"}
 
 @track drums | instrument: drums/acoustic_kit, preset: custom_kit
-  @pattern beat [1:1:0 - 1:2:0]
+  @pattern beat [1:1 - 1:2]
 hihat 1:0 mf articulation=open
 hihat 1:1 mf articulation=closed
 "#;
@@ -122,7 +122,7 @@ fn preset_profile_chokes_drum_group_in_time_order() {
   params: {drum_hihat_open_choke_group: "hihat", drum_hihat_closed_choke_group: "hihat"}
 
 @track drums | instrument: drums/acoustic_kit, preset: custom_kit
-  @pattern beat [1:1:0 - 1:2:0]
+  @pattern beat [1:1 - 1:2]
 hihat 1:1 mf articulation=closed
 hihat 1:0 mf articulation=open
 "#;
@@ -155,7 +155,7 @@ fn preset_profile_delays_drum_choke_release() {
   params: {drum_hihat_open_choke_group: "hihat", drum_hihat_closed_choke_group: "hihat", choke_hihat_release_ms: 25}
 
 @track drums | instrument: drums/acoustic_kit, preset: custom_kit
-  @pattern beat [1:1:0 - 1:2:0]
+  @pattern beat [1:1 - 1:2]
 hihat 1:0 mf articulation=open
 hihat 1:1 mf articulation=closed
 "#;

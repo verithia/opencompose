@@ -22,7 +22,7 @@ fn preset(filter_env: bool) -> String {
 
 fn project(events: &str, filter_env: bool, moving_filter: bool) -> Project {
     let lane = if moving_filter {
-        "  automation: pluginparam_66696c7465722e6375746f6666 {1:1:0=0.15, 2:1:0=0.85}\n"
+        "  automation: pluginparam_66696c7465722e6375746f6666 {1:1=0.15, 2:1=0.85}\n"
     } else {
         ""
     };
@@ -33,7 +33,7 @@ fn project(events: &str, filter_env: bool, moving_filter: bool) -> Project {
   time_signature: 4/4
 
 {}@track keys | preset: chord_tone, instrument: synth/pad
-{lane}  @phrase chord [2:1:0 - 3:1:0]
+{lane}  @phrase chord [2:1 - 3:1]
 {events}"#,
         preset(filter_env)
     );

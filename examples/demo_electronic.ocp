@@ -11,7 +11,7 @@
 @track lead | instrument: synth/lead_saw
   mix: vol=-4dB, pan=0.1, send(plate_reverb=20%), send(stereo_delay=35%)
 
-  @phrase drop [1:1:0 - 5:1:0]
+  @phrase drop [1:1 - 5:1]
     F4  8th  f   articulation=staccato
     rest 8th
     Ab4 8th  f   articulation=staccato
@@ -30,12 +30,12 @@
 
   // The lane name is the patch parameter `filter.cutoff` in the interpreter's
   // `pluginparam_` encoding: the name bytes in hex.
-  automation: pluginparam_66696c7465722e6375746f6666 {1:1:0=20%, 2:1:0=60%, 3:1:0=90%, 4:1:0=50%}
+  automation: pluginparam_66696c7465722e6375746f6666 {1:1=20%, 2:1=60%, 3:1=90%, 4:1=50%}
 
 @track bass | instrument: synth/bass_sub
   mix: vol=-2dB, pan=0
 
-  @phrase drop [1:1:0 - 5:1:0]
+  @phrase drop [1:1 - 5:1]
     F1  8th  ff  articulation=staccato
     rest 8th
     F1  8th  f
@@ -59,7 +59,7 @@
 @track pad | instrument: synth/pad_warm
   mix: vol=-12dB, pan=0, send(plate_reverb=50%)
 
-  @phrase drop [1:1:0 - 5:1:0]
+  @phrase drop [1:1 - 5:1]
     F3  w   mp  articulation=sustained
     |
     Ab3 w   mp
@@ -68,12 +68,12 @@
     |
     Ab3 w   mp  expression={dynamics: mf->mp}
 
-  automation: brightness {1:1:0=30%, 2:1:0=40%, 3:1:0=70%, 4:1:0=45%}
+  automation: brightness {1:1=30%, 2:1=40%, 3:1=70%, 4:1=45%}
 
 @track drums | instrument: drums/electronic
   mix: vol=0dB, pan=0
 
-  @pattern main_beat [1:1:0 - 2:1:0] x4
+  @pattern main_beat [1:1 - 2:1] x4
     kick    1:0  ff
     hihat   1:0  mp  articulation=closed
     hihat   1:2  mp  articulation=closed
@@ -88,7 +88,7 @@
     hihat   4:0  mf  articulation=open
     hihat   4:2  mp  articulation=closed
 
-  @pattern fill [4:1:0 - 5:1:0]
+  @pattern fill [4:1 - 5:1]
     snare   3:0  f
     snare   3:1  mf
     snare   3:2  f

@@ -310,7 +310,7 @@ fn probe_buffer_at(
 /// patch's level.
 fn probe_project(preset: &PresetDef, untrimmed: bool) -> Result<Project, String> {
     let mut probe = oc_dsl::parse(
-        "@project\n@track probe | instrument: synth/lead_square\n  @phrase figure [1:1:0 - 2:1:0]\n",
+        "@project\n@track probe | instrument: synth/lead_square\n  @phrase figure [1:1 - 2:1]\n",
     )
     .map_err(|error| error.to_string())?;
     probe.properties.tempo = 140.0;
@@ -351,9 +351,11 @@ fn figure_events(semitones: i16) -> Vec<NoteEvent> {
         .map(|(index, &(note, velocity))| NoteEvent {
             start_beat: index as f64 * STEP_QUARTERS,
             explicit_position: false,
+            position: None,
             pitch: Pitch::from_midi((i32::from(note) + i32::from(semitones)).clamp(0, 127) as u8)
                 .expect("audition transposition is clamped to seven-bit MIDI"),
             duration: Duration {
+                exact: None,
                 base: BaseDuration::Eighth,
                 dots: 0,
                 triplet: false,
@@ -661,7 +663,7 @@ mod tests {
     #[test]
     fn the_shared_parameter_path_carries_the_trim() {
         let project = oc_dsl::parse(
-            "@project\n@preset p\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {osc.a.level: 0.9, output.gain: 1.0}\n@track t | preset: p, instrument: synth/lead_saw\n  @phrase n [1:1:0 - 2:1:0]\n    C4 q\n",
+            "@project\n@preset p\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {osc.a.level: 0.9, output.gain: 1.0}\n@track t | preset: p, instrument: synth/lead_saw\n  @phrase n [1:1 - 2:1]\n    C4 q\n",
         )
         .expect("the fixture parses");
         let params = crate::preset::builtin_track_params(
@@ -690,7 +692,7 @@ mod tests {
     #[test]
     fn a_pinned_trim_is_left_alone() {
         let project = oc_dsl::parse(
-            "@project\n@preset p\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {osc.a.level: 0.9, output.loudness_trim_db: 0}\n@track t | preset: p, instrument: synth/lead_saw\n  @phrase n [1:1:0 - 2:1:0]\n    C4 q\n",
+            "@project\n@preset p\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {osc.a.level: 0.9, output.loudness_trim_db: 0}\n@track t | preset: p, instrument: synth/lead_saw\n  @phrase n [1:1 - 2:1]\n    C4 q\n",
         )
         .expect("the fixture parses");
         let params = crate::preset::builtin_track_params(

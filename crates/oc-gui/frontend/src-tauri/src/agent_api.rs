@@ -5569,7 +5569,7 @@ providers:
 
     #[test]
     fn preset_params_accept_every_shape_its_description_promises() {
-        const PROJECT: &str = "@project \"Params\"\n  tempo: 120\n@preset tone\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {amp.decay: 0.2s}\n@track lead | preset: tone, instrument: synth/lead\n  @phrase riff [1:1:0 - 2:1:0]\n    C4 q mf\n";
+        const PROJECT: &str = "@project \"Params\"\n  tempo: 120\n@preset tone\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {amp.decay: 0.2s}\n@track lead | preset: tone, instrument: synth/lead\n  @phrase riff [1:1 - 2:1]\n    C4 q mf\n";
         // An object, an array of pairs, and the JSON string a model produces
         // when it serializes the object itself.
         let shapes = [
@@ -5709,7 +5709,7 @@ providers:
     #[test]
     fn an_invalid_validation_is_not_an_ok_tool_response() {
         let state = panel_state(
-            "@project \"Panel\"\n  tempo: 120\n@track lead | instrument: synth/lead_square\n  @phrase riff [1:1:0 - 2:1:0]\n    C4 q mf\n",
+            "@project \"Panel\"\n  tempo: 120\n@track lead | instrument: synth/lead_square\n  @phrase riff [1:1 - 2:1]\n    C4 q mf\n",
         );
         let invalid = {
             let inner = state.lock_inner();
@@ -5784,7 +5784,7 @@ providers:
     #[test]
     fn an_invalid_validation_carries_the_joined_errors_as_a_top_level_error() {
         let state = panel_state(
-            "@project \"Panel\"\n  tempo: 120\n@track lead | instrument: synth/lead_square\n  @phrase riff [1:1:0 - 2:1:0]\n    C4 q mf\n",
+            "@project \"Panel\"\n  tempo: 120\n@track lead | instrument: synth/lead_square\n  @phrase riff [1:1 - 2:1]\n    C4 q mf\n",
         );
         // Bare words are not a track: a parse failure, not a path failure.
         let invalid = {
@@ -5875,7 +5875,7 @@ providers:
     #[test]
     fn a_parse_refusal_names_writing_notes_through_the_validation_envelope() {
         let state = panel_state(
-            "@project \"Panel\"\n  tempo: 120\n@track reference | instrument: synth/lead\n  @phrase riff [1:1:0 - 2:1:0]\n    C4 q mf\n",
+            "@project \"Panel\"\n  tempo: 120\n@track reference | instrument: synth/lead\n  @phrase riff [1:1 - 2:1]\n    C4 q mf\n",
         );
         // The wrapper `oc_dsl::ops` adds is four lines, so the bad pitch sits at
         // line 8, column 5, exactly where the live model hit it.
@@ -5883,7 +5883,7 @@ providers:
             let inner = state.lock_inner();
             validation_value(commands::validate_edit_in_project(
                 &inner,
-                "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  @phrase test [1:1:0 - 5:1:0]\n    H4 q mf\n".into(),
+                "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  @phrase test [1:1 - 5:1]\n    H4 q mf\n".into(),
                 "track:reference".into(),
             ))
         };
@@ -6462,7 +6462,7 @@ providers:
     #[test]
     fn panel_range_render_analyze_and_compare_round_trip() {
         let state = panel_state(
-            "@project \"Panel test\"\n  tempo: 120\n@preset tone\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@track lead | preset: tone, instrument: synth/lead\n  @phrase riff [1:1:0 - 3:1:0]\n    C4 q mf\n",
+            "@project \"Panel test\"\n  tempo: 120\n@preset tone\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@track lead | preset: tone, instrument: synth/lead\n  @phrase riff [1:1 - 3:1]\n    C4 q mf\n",
         );
         for name in [
             "render_range",
@@ -7186,7 +7186,7 @@ providers:
         std::fs::write(
             &project,
             "@project \"Grid\"\n  tempo: 90\n  time_signature: 3/4\n\n\
-             @track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 2:1:0]\n    C4 q mf\n",
+             @track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    C4 q mf\n",
         )
         .unwrap();
         let value = analyze_notes_tool(&json!({
@@ -7212,7 +7212,7 @@ providers:
         let state = panel_state(
             "@project \"Grid render\"\n  tempo: 90\n  time_signature: 3/4\n\
              @preset tone\n  source: builtin\n  plugin: \"builtin.open_synth\"\n\
-             @track lead | preset: tone, instrument: synth/lead\n  @phrase riff [1:1:0 - 3:1:0]\n    C4 q mf\n",
+             @track lead | preset: tone, instrument: synth/lead\n  @phrase riff [1:1 - 3:1]\n    C4 q mf\n",
         );
         let dir = temp_dir("notes-grid-render");
         let wav = dir.join("range.wav");
@@ -7929,11 +7929,11 @@ providers:
   params: {frequency: 220, amplitude: 0.2, waveform: 0}
 
 @track lead | preset: lead, instrument: synth/lead_square
-  @phrase riff [1:1:0 - 3:1:0]
+  @phrase riff [1:1 - 3:1]
     C4 q mf
 
 @track pad | preset: pad, instrument: synth/pad
-  @phrase bed [1:1:0 - 3:1:0]
+  @phrase bed [1:1 - 3:1]
     C3 w mp
 "#;
 

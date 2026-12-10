@@ -52,6 +52,7 @@ pub(crate) fn editor_duration(beats: f64) -> Result<Duration, String> {
         ties.push(ast::BaseDuration::Quarter);
     }
     Ok(Duration {
+        exact: None,
         base: ast::BaseDuration::Quarter,
         dots: 0,
         triplet: false,
@@ -122,7 +123,7 @@ pub fn add_note(
             .tracks
             .get(track_index)
             .and_then(|track| track.phrases.get(phrase_index))
-            .and_then(|phrase| phrase.time_range)
+            .and_then(|phrase| phrase.time_range.clone())
     {
         let clock = ProjectClock::new(&inner.project.properties)?;
         let span = clock.quarter_notes_at(&range.end)? - clock.quarter_notes_at(&range.start)?;
@@ -153,6 +154,7 @@ pub fn add_note(
 
     let event = placed_note(note, beat, start_beat.is_some(), || {
         Ok(NoteEvent {
+            position: None,
             start_beat: beat,
             explicit_position: start_beat.is_some(),
             pitch: Pitch {
@@ -164,6 +166,7 @@ pub fn add_note(
                 editor_duration(beats)?
             } else {
                 Duration {
+                    exact: None,
                     base: parse_base_duration(&base_duration)?,
                     dots: 0,
                     triplet: false,
@@ -223,6 +226,8 @@ pub fn extend_phrase_range(
         .ok_or_else(|| format!("Phrase {} out of range", phrase_index))?;
     if let Some(ref mut tr) = phrase.time_range {
         tr.end = ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: end_bar,
             beat: end_beat,
             subdivision: end_sub,
@@ -258,11 +263,15 @@ pub fn add_phrase(
         name: phrase_name,
         time_range: Some(ast::TimeRange {
             start: ast::BarBeat {
+                exact: None,
+                authored: None,
                 bar: start_bar,
                 beat: start_beat,
                 subdivision: start_sub,
             },
             end: ast::BarBeat {
+                exact: None,
+                authored: None,
                 bar: start_bar + 2,
                 beat: start_beat,
                 subdivision: start_sub,
@@ -302,6 +311,8 @@ pub fn insert_phrase(
         &clock,
         &range,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,
@@ -342,6 +353,8 @@ pub fn insert_inline_pattern(
         &clock,
         &range,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,
@@ -940,6 +953,7 @@ pub fn set_note_duration(
         editor_duration(beats)?
     } else {
         Duration {
+            exact: None,
             base: parse_base_duration(&base_duration)?,
             dots,
             triplet,
@@ -1222,6 +1236,7 @@ pub(crate) fn add_pattern_note_at(
     let start = start_beat.max(0.0);
     let event = placed_note(note, start, true, || {
         Ok(NoteEvent {
+            position: None,
             start_beat: start,
             explicit_position: true,
             pitch: Pitch {
@@ -1233,6 +1248,7 @@ pub(crate) fn add_pattern_note_at(
                 editor_duration(beats)?
             } else {
                 Duration {
+                    exact: None,
                     base: parse_base_duration(base_duration)?,
                     dots: 0,
                     triplet: false,
@@ -1553,6 +1569,7 @@ pub fn set_pattern_note_duration(
         editor_duration(beats)?
     } else {
         Duration {
+            exact: None,
             base: parse_base_duration(&base_duration)?,
             dots,
             triplet,

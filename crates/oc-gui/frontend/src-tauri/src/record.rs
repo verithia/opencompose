@@ -212,16 +212,16 @@ impl RecordSession {
         let punch_skip = capture_frames(punch_start);
         let write_cap = clip_end_frame.map(|end| capture_frames(end).saturating_sub(punch_skip));
         let clip_start_beat = match punch {
-            Some(punch) if punch_start > plan.start_frame => punch.start_beat,
-            _ => plan.start_beat,
+            Some(punch) if punch_start > plan.start_frame => punch.start_beat.clone(),
+            _ => plan.start_beat.clone(),
         };
         let clip_end_beat = match (clip_end_frame, punch) {
             (Some(end), Some(punch))
                 if end <= punch.end_frame && pass_end.is_none_or(|pass| end < pass) =>
             {
-                Some(punch.end_beat)
+                Some(punch.end_beat.clone())
             }
-            (Some(_), _) => plan.end_beat,
+            (Some(_), _) => plan.end_beat.clone(),
             (None, _) => None,
         };
         // The file always starts at the clip position, so the head drops the
@@ -492,8 +492,8 @@ fn take_clip(project: &ast::Project, take: &FinishedTake) -> Result<ast::AudioCl
         return Err("The take is empty.".into());
     }
     let clip_seconds = take_seconds;
-    let end = match take.clip_end_beat {
-        Some(end) if clock.quarter_notes_at(&end)? > start_quarter + 1e-9 => end,
+    let end = match &take.clip_end_beat {
+        Some(end) if clock.quarter_notes_at(end)? > start_quarter + 1e-9 => end.clone(),
         _ => {
             let end_quarter = clock.quarter_at_seconds(start_seconds + clip_seconds)?;
             let mut end = ceil_bar_beat(&clock, end_quarter)?;
@@ -516,7 +516,7 @@ fn take_clip(project: &ast::Project, take: &FinishedTake) -> Result<ast::AudioCl
         playlist_lane: None,
         file: take.media.clone(),
         time_range: ast::TimeRange {
-            start: take.clip_start_beat,
+            start: take.clip_start_beat.clone(),
             end,
         },
         // The file starts at the clip position, so there is no media offset.

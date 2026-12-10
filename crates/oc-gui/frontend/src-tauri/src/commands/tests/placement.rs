@@ -145,8 +145,15 @@ fn audio_clip_placement_split_preserves_pcm_at_the_live_render_rate() {
 fn audio_clip_placement_trim_same_anchor_clears_only_the_explicit_edge() {
     let (_dir, state) = fixture();
     let mut inner = state.lock_inner();
-    let range = inner.project.audio_clip(0).unwrap().time_range;
-    trim_audio_clip_edge_inner(&mut inner, 0, range.start, range.end, Some("end")).unwrap();
+    let range = &inner.project.audio_clip(0).unwrap().time_range.clone();
+    trim_audio_clip_edge_inner(
+        &mut inner,
+        0,
+        range.start.clone(),
+        range.end.clone(),
+        Some("end"),
+    )
+    .unwrap();
     let clip = inner.project.audio_clip(0).unwrap();
     assert_eq!(clip.placement.start_offset_seconds, 0.001);
     assert_eq!(clip.placement.end_offset_seconds, 0.0);
@@ -177,7 +184,7 @@ fn audio_clip_placement_short_clip_can_move_with_shared_musical_anchors() {
     let (_dir, state) = fixture();
     let mut inner = state.lock_inner();
     let clip = inner.project.audio_clip_mut(0).unwrap();
-    clip.time_range.end = clip.time_range.start;
+    clip.time_range.end = clip.time_range.start.clone();
     clip.placement.end_offset_seconds = 0.003;
     move_audio_clip_inner(&mut inner, 0, BarBeat::new(2, 1, 0), None).unwrap();
     let clip = inner.project.audio_clip(0).unwrap();

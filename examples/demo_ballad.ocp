@@ -11,7 +11,7 @@
 @track piano | instrument: piano/acoustic_grand
   mix: vol=-3dB, pan=0, send(hall_reverb=25%)
 
-  @phrase intro [1:1:0 - 5:1:0]
+  @phrase intro [1:1 - 5:1]
     A3  q   mp
     C4  q   mp  articulation=legato
     E4  h   mf  expression={dynamics: mp->mf}
@@ -26,7 +26,7 @@
     |
     rest w
 
-  @phrase verse [5:1:0 - 12:4:0]
+  @phrase verse [5:1 - 12:4]
     A3  8th mp
     C4  8th mp
     E4  q   mf  articulation=legato
@@ -47,7 +47,7 @@
 @track cello | instrument: strings/cello
   mix: vol=-6dB, pan=-0.15, send(hall_reverb=40%)
 
-  @phrase intro [1:1:0 - 5:1:0]
+  @phrase intro [1:1 - 5:1]
     A2  w   p   articulation=sustained
     |
     F2  h   p   articulation=legato
@@ -57,7 +57,7 @@
     |
     A2  w   pp  expression={dynamics: pp->ppp}
 
-  @phrase verse [5:1:0 - 12:4:0]
+  @phrase verse [5:1 - 12:4]
     A2  h   mp  articulation=legato
     C3  h   mp
     |
@@ -71,7 +71,7 @@
 @track strings_pad | instrument: strings/section
   mix: vol=-10dB, pan=0, send(hall_reverb=60%)
 
-  @phrase verse_bg [5:1:0 - 12:4:0]
+  @phrase verse_bg [5:1 - 12:4]
     A3  w   pp  articulation=sustained
     |
     D4  w   pp  articulation=sustained

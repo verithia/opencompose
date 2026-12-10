@@ -120,7 +120,9 @@ fn an_append_lands_after_the_track_content_and_undoes_as_one_entry() {
     let track = &inner.project.tracks[0];
     assert_eq!(track.pattern_clips().count(), 1, "the existing clip stays");
     let phrase = track.phrases.first().expect("one appended phrase");
-    let range = phrase.time_range.expect("the appended phrase has a range");
+    let range =
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(&phrase.time_range.clone())
+            .expect("the appended phrase has a range");
     assert_eq!(range.start, ast::BarBeat::new(5, 1, 0));
     assert_eq!(
         oc_dsl::timing::ProjectClock::new(&inner.project.properties)
@@ -161,7 +163,11 @@ fn a_new_track_import_keeps_its_placement_and_one_undo_entry() {
     assert_eq!(result.project.tracks.len(), 2, "a new track is created");
     let added = &result.project.tracks[1];
     assert_eq!(
-        added.phrases[0].time_range.expect("a phrase").start,
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(
+            &added.phrases[0].time_range.clone()
+        )
+        .expect("a phrase")
+        .start,
         ast::BarBeat::new(1, 1, 0),
         "a normal import still starts at 1:1"
     );

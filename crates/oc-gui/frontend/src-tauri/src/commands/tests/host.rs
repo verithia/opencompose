@@ -716,8 +716,18 @@ fn move_phrase_between_tracks_keeps_duration_and_events() {
     assert_eq!(project.tracks[1].phrases.len(), 1);
     let moved = &project.tracks[1].phrases[0];
     assert_eq!(moved.name, "melody");
-    assert_eq!(moved.time_range.unwrap().start, ast::BarBeat::new(2, 3, 2));
-    assert_eq!(moved.time_range.unwrap().end, ast::BarBeat::new(4, 3, 2));
+    assert_eq!(
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(&moved.time_range.clone())
+            .unwrap()
+            .start,
+        ast::BarBeat::new(2, 3, 2)
+    );
+    assert_eq!(
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(&moved.time_range.clone())
+            .unwrap()
+            .end,
+        ast::BarBeat::new(4, 3, 2)
+    );
 }
 
 #[test]
@@ -778,8 +788,18 @@ fn move_inline_pattern_between_tracks_keeps_repeat_and_hits() {
     let moved = &project.tracks[1].patterns[0];
     assert_eq!(moved.repeat, 4);
     assert_eq!(moved.hits.len(), 1);
-    assert_eq!(moved.time_range.unwrap().start, ast::BarBeat::new(1, 3, 0));
-    assert_eq!(moved.time_range.unwrap().end, ast::BarBeat::new(2, 3, 0));
+    assert_eq!(
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(&moved.time_range.clone())
+            .unwrap()
+            .start,
+        ast::BarBeat::new(1, 3, 0)
+    );
+    assert_eq!(
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(&moved.time_range.clone())
+            .unwrap()
+            .end,
+        ast::BarBeat::new(2, 3, 0)
+    );
 }
 
 #[test]
@@ -811,11 +831,15 @@ fn test_clip_move_normalizes_bar_beat() {
         pattern: "p".to_string(),
         time_range: ast::TimeRange {
             start: ast::BarBeat {
+                exact: None,
+                authored: None,
                 bar: 1,
                 beat: 1,
                 subdivision: 0,
             },
             end: ast::BarBeat {
+                exact: None,
+                authored: None,
                 bar: 3,
                 beat: 3,
                 subdivision: 0,
@@ -837,8 +861,8 @@ fn test_clip_move_normalizes_bar_beat() {
 
     let track = &mut inner.project.tracks[0];
     let clip = track.pattern_clip_mut(0).expect("the clip exists");
-    let old_start = clip.time_range.start;
-    let old_end = clip.time_range.end;
+    let old_start = clip.time_range.start.clone();
+    let old_end = clip.time_range.end.clone();
     let bar_delta = start_bar as i32 - old_start.bar as i32;
     let beat_delta = start_beat as i32 - old_start.beat as i32;
     let sub_delta = start_sub as i32 - old_start.subdivision as i32;
@@ -897,7 +921,7 @@ fn effect_parameter_edits_use_the_device_schema() {
 #[test]
 fn effect_lane_edits_set_smoothing_and_point_curves() {
     let mut project = oc_dsl::parse(
-        "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB\n  automation: compression.threshold {1:1:0=-24dB, 2:1:0=-6dB}\n",
+        "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB\n  automation: compression.threshold {1:1=-24dB, 2:1=-6dB}\n",
     )
     .unwrap();
     assert!(
@@ -973,7 +997,7 @@ fn effect_lane_edits_set_smoothing_and_point_curves() {
 #[test]
 fn lane_mode_toggle_changes_only_the_mode() {
     let mut project = oc_dsl::parse(
-        "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB\n  automation: compression.threshold {1:1:0=-24dB curve=stairs, 2:1:0=-6dB}\n",
+        "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB\n  automation: compression.threshold {1:1=-24dB curve=stairs, 2:1=-6dB}\n",
     )
     .unwrap();
     let lfo = ast::LaneLfo {
@@ -1171,7 +1195,7 @@ fn review_preview_latency() {
   plugin: "builtin.open_synth"
   params: {synth_version: 2, osc.a.waveform: 4, osc.a.wavetable_position: 0.58, osc.a.level: 0.58, osc.b.waveform: 0, osc.b.level: 0.32, osc.b.semitones: 12, noise.level: 0.035, unison.detune: 14ct, unison.width: 0.78, filter.cutoff: 4200Hz, filter.resonance: 0.2, amp.attack: 0.72s, amp.decay: 1.4s, amp.sustain: 0.78, amp.release: 3.2s, lfo.sync: true, lfo.division: 4, mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.2, quality.oversampling: 2, output.gain: 0.18}
 @track lead | instrument: synth/virtual_analog, preset: heavy_pad
-  @phrase note [1:1:0 - 2:1:0]
+  @phrase note [1:1 - 2:1]
     C4 h mf
 "#;
     let path = std::env::var_os("OCP_PREVIEW_PROJECT").map(PathBuf::from);

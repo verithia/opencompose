@@ -244,7 +244,7 @@ fn small_project() -> Project {
   source: builtin
   plugin: "builtin.open_synth"
 @track lead | preset: lead, instrument: synth/lead_square
-  @phrase a [1:1:0 - 16:1:0]
+  @phrase a [1:1 - 16:1]
     C4 q mf
     E4 q mf
     G4 q mf
@@ -262,10 +262,10 @@ fn small_project() -> Project {
     G4 q mf
     C5 q mf
 @track pad | preset: pad, instrument: synth/pad
-  @phrase a [1:1:0 - 16:1:0]
+  @phrase a [1:1 - 16:1]
     C3 w mp
 @track bass | preset: bass, instrument: synth/bass
-  @phrase a [1:1:0 - 16:1:0]
+  @phrase a [1:1 - 16:1]
     C2 h mf
 "#,
     )
@@ -302,7 +302,7 @@ fn pattern_project() -> Project {
     C4 q mf
     E4 q mf
 @track synth | preset: native, instrument: synth/lead_square
-  clip: hook [1:1:0 - 4:1:0]
+  clip: hook [1:1 - 4:1]
 "#,
     )
     .unwrap()
@@ -318,7 +318,7 @@ fn backward_seek_lanes(source: &str, instrument: &str) -> Project {
     for (index, name) in ["one", "two", "three", "four"].iter().enumerate() {
         let notes = format!("    C{} w mf\n", 3 + index).repeat(8);
         text.push_str(&format!(
-            "@track {name} | preset: voice, instrument: {instrument}\n  @phrase a [1:1:0 - 9:1:0]\n{notes}"
+            "@track {name} | preset: voice, instrument: {instrument}\n  @phrase a [1:1 - 9:1]\n{notes}"
         ));
     }
     oc_dsl::parse(&text).unwrap()
@@ -522,11 +522,15 @@ fn path_clip_preview() -> FirstBlockSnapshot {
     let mut audio = test_audio(None);
     let spec = audio.audio_io.spec();
     let start = oc_dsl::ast::BarBeat {
+        exact: None,
+        authored: None,
         bar: 1,
         beat: 1,
         subdivision: 0,
     };
     let end = oc_dsl::ast::BarBeat {
+        exact: None,
+        authored: None,
         bar: 3,
         beat: 1,
         subdivision: 0,
@@ -932,7 +936,7 @@ fn a_ten_minute_project_starts_without_computing_its_timeline() {
   events:
     C4 w mf
 @track lead | preset: tone, instrument: synth/lead_square
-  clip: bed [1:1:0 - 300:1:0]
+  clip: bed [1:1 - 300:1]
 "#,
     )
     .unwrap();

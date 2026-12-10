@@ -572,9 +572,9 @@ fn crossfade_project(crossfade: &str) -> Project {
         r#"@project "Comp crossfade"
   tempo: 375
   time_signature: 16/16
-@audio_clip left [1:1:0 - 1:3:0] | track: tape
+@audio_clip left [1:1 - 1:3] | track: tape
   file: "left.wav"
-{crossfade}@audio_clip right [1:2:3 - 1:4:0] | track: tape
+{crossfade}@audio_clip right [1:2+3*16th - 1:4] | track: tape
   file: "right.wav"
 {crossfade}@track tape | instrument: audio/clip
 "#

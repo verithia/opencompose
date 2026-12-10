@@ -1438,7 +1438,7 @@ pub(crate) fn upsert_effect_lane_point(
         return Err(MUTED_LANE.into());
     }
     let point = ast::AutomationPoint {
-        position,
+        position: position.clone(),
         value,
         curve: ast::Curve::Linear,
         tension: None,

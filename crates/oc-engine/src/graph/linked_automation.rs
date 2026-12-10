@@ -370,7 +370,7 @@ mod tests {
 @track feeder | instrument: audio/clip
   effects:
     - gain: factor=1
-  automation: fx1.factor [ppq=48000] {1:1:0=0.25, 1:1:240=0.75}
+  automation: fx1.factor [ppq=48000] {1:1=0.25, 1:1+0.005q=0.75}
 @track left | instrument: audio/clip
   mix: pan_law=balance
   effects:
@@ -624,7 +624,7 @@ mod tests {
     #[test]
     fn source_and_destination_smoothing_compose_in_parameter_units() {
         let authored = SOURCE
-            .replace("1:1:0=0.25", "1:1:0=0.25 curve=stairs")
+            .replace("1:1=0.25", "1:1=0.25 curve=stairs")
             .replace("[ppq=48000]", "[ppq=48000] smoothing=2ms")
             .replace("formula: linear", "formula: exponential smoothing: 4ms");
         let project = oc_dsl::parse(&authored).unwrap();

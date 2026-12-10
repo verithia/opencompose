@@ -31,13 +31,13 @@
       "id": "inline-phrase",
       "title": "Inline phrases (notes directly in tracks)",
       "wrap": "@project \"Example\"",
-      "fragment": "@track piano | instrument: piano/acoustic_grand\n  mix: vol=-4dB, pan=0\n  @phrase intro [1:1:0 - 8:4:0]\n    C4  q   mf\n    E4  q   mf  articulation=legato\n    G4  h   f\n    rest q"
+      "fragment": "@track piano | instrument: piano/acoustic_grand\n  mix: vol=-4dB, pan=0\n  @phrase intro [1:1 - 8:4]\n    C4  q   mf\n    E4  q   mf  articulation=legato\n    G4  h   f\n    rest q"
     },
     {
       "id": "chords",
       "title": "Several notes at once (one position, comma list)",
       "wrap": "@project \"Example\"\n@track piano | instrument: piano/acoustic_grand",
-      "fragment": "@phrase chords [9:1:0 - 11:1:0]\n  @0.0 G4 q mf, G5 q mf\n  @1.0 C4 q. mf, E4 q. mf, G4 q. mf\n  @2.0 [D4 F4 A4] h mp, C5 q pp",
+      "fragment": "@phrase chords [9:1 - 11:1]\n  @0.0 G4 q mf, G5 q mf\n  @1.0 C4 q. mf, E4 q. mf, G4 q. mf\n  @2.0 [D4 F4 A4] h mp, C5 q pp",
       "note": "Each member keeps its own duration, dynamics and modifiers; the line advances once, by its longest member. `@N` is an absolute beat position inside the phrase; without it the line follows the previous one."
     },
     {

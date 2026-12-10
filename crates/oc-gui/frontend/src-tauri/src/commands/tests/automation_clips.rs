@@ -13,14 +13,14 @@ use oc_dsl::ast;
 const LANE: &str = "gain.factor";
 
 /// Two clips on one target: `[1:1 - 3:1]` and `[5:1 - 7:1]`.
-const TWO_CLIPS: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1:0 - 3:1:0] {1:1:0=1, 1:3:0=0.5}\n  automation: gain.factor [5:1:0 - 7:1:0] {5:1:0=0.2, 5:3:0=0.8}\n";
+const TWO_CLIPS: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 3:1] {1:1=1, 1:3=0.5}\n  automation: gain.factor [5:1 - 7:1] {5:1=0.2, 5:3=0.8}\n";
 
 /// One clip whose curve reaches 0.25 at beat 2 of bar 2, so a seam in between
 /// carries a value that is neither point's.
-const ONE_CLIP: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1:0 - 3:1:0] {1:1:0=1, 2:2:0=0.25}\n";
+const ONE_CLIP: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 3:1] {1:1=1, 2:2=0.25}\n";
 
 /// A lane with no span; every clip gesture must refuse it.
-const WHOLE: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1, 1:3:0=0.5}\n";
+const WHOLE: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1, 1:3=0.5}\n";
 
 fn state(source: &str) -> AppStateInner {
     let mut inner = test_state();
@@ -34,7 +34,9 @@ fn lanes(inner: &AppStateInner) -> Vec<&ast::AutomationLane> {
 }
 
 fn span(lane: &ast::AutomationLane) -> (ast::BarBeat, ast::BarBeat) {
-    let range = lane.time_range.expect("the lane is a clip");
+    let range =
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(&lane.time_range.clone())
+            .expect("the lane is a clip");
     (range.start, range.end)
 }
 
@@ -252,7 +254,7 @@ fn duplicate_picks_a_free_slot_and_keeps_point_values() {
 fn duplicate_refuses_when_the_window_has_no_room() {
     // A whole-timeline lane leaves no free position on its target.
     let mut inner = state(
-        "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1:0 - 2:1:0] {1:1:0=1}\n  automation: gain.factor {1:1:0=0.5}\n",
+        "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 2:1] {1:1=1}\n  automation: gain.factor {1:1=0.5}\n",
     );
     let error = duplicate_automation_clip_inner(
         &mut inner,
@@ -273,7 +275,7 @@ fn duplicate_gives_up_when_the_window_has_no_room() {
     // The next lane covers everything past the clip, so the free slot the
     // search walks to sits beyond the 64-bar window it states.
     let mut inner = state(
-        "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1:0 - 2:1:0] {1:1:0=1}\n  automation: gain.factor [2:1:0 - 66:1:0] {2:1:0=0.5}\n",
+        "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 2:1] {1:1=1}\n  automation: gain.factor [2:1 - 66:1] {2:1=0.5}\n",
     );
     let error = duplicate_automation_clip_inner(
         &mut inner,
@@ -373,7 +375,7 @@ fn a_split_outside_the_clip_or_on_its_edge_is_refused() {
 fn a_split_closer_than_one_grid_step_is_refused() {
     // A 6/8 bar notates a 32nd, so a seam can sit inside one block step.
     let mut inner = state(
-        "@project \"auto\"\n  tempo: 120\n  time_signature: 6/8\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1:0 - 3:1:0] {1:1:0=1, 2:1:0=0.25}\n",
+        "@project \"auto\"\n  tempo: 120\n  time_signature: 6/8\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 3:1] {1:1=1, 2:1=0.25}\n",
     );
     let error = split_automation_clip_inner(
         &mut inner,
@@ -454,7 +456,7 @@ fn every_clip_gesture_refuses_a_whole_timeline_lane() {
 fn a_tick_grid_lane_refuses_clip_gestures() {
     // `[ppq=N]` reads the lane's positions in ticks, not on the project grid.
     let mut inner = state(
-        "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1:0 - 3:1:0] [ppq=960] {1:1:0=1}\n",
+        "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 3:1] [ppq=960] {1:1=1}\n",
     );
     let error = move_automation_clip_inner(
         &mut inner,
@@ -471,7 +473,7 @@ fn a_tick_grid_lane_refuses_clip_gestures() {
 #[test]
 fn a_gesture_on_a_bus_lane_uses_the_same_owner_key() {
     let mut inner = state(
-        "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@bus b\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1:0 - 3:1:0] {1:1:0=1}\n",
+        "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@bus b\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 3:1] {1:1=1}\n",
     );
     move_automation_clip_inner(
         &mut inner,

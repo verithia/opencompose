@@ -34,7 +34,7 @@
 
 @track bass | preset: surge_xt_bass, instrument: bass/electric_bass
   mix: vol=-7dB, pan=0
-  @phrase bassline [1:1:0 - 5:1:0]
+  @phrase bassline [1:1 - 5:1]
     @0.0 D2 8th f
     rest 8th
     @1.0 D2 8th mf
@@ -62,7 +62,7 @@
 
 @track lead | preset: surge_xt_lead, instrument: piano/acoustic_grand
   mix: vol=-10dB, pan=0.18
-  @phrase hook [1:1:0 - 5:1:0]
+  @phrase hook [1:1 - 5:1]
     @0.0 D5 8th f articulation=staccato
     @0.5 F5 8th f articulation=staccato
     @1.0 A5 q ff
@@ -91,7 +91,7 @@
 
 @track modular_pad | preset: cardinal_synth, instrument: synth/pad
   mix: vol=-16dB, pan=-0.12
-  @phrase pad [1:1:0 - 5:1:0]
+  @phrase pad [1:1 - 5:1]
     @0.0 D3 w mp articulation=sustained
     @0.0 A3 w mp articulation=sustained
     |

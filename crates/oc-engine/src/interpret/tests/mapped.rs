@@ -191,7 +191,7 @@ fn test_interpret_simple() {
   time_signature: 4/4
 
 @track piano | instrument: piano/acoustic_grand
-  @phrase intro [1:1:0 - 2:4:0]
+  @phrase intro [1:1 - 2:4]
 C4 q mf
 E4 q mf
 G4 h f

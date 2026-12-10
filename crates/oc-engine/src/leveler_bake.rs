@@ -350,7 +350,7 @@ fn build_lane(clock: &ProjectClock, law: &Law) -> Result<GainAutomation, String>
     }
     let start = points
         .first()
-        .map(|point| point.position)
+        .map(|point| point.position.clone())
         .ok_or("the bake produced no points")?;
     // The last decision holds through the buffer's tail, so the clip covers it.
     let end = position_at(clock, law.end_seconds + law.period_seconds, BAKE_PPQ)?;
@@ -384,12 +384,22 @@ fn position_at(clock: &ProjectClock, seconds: f64, ppq: u32) -> Result<BarBeat, 
     let subdivision = ((quarter - base_quarter) * f64::from(ppq)).round().max(0.0) as u64;
     if subdivision >= per_beat {
         return if base.beat < u32::from(signature.numerator) {
-            Ok(BarBeat::new(base.bar, base.beat + 1, 0))
+            Ok(BarBeat::anchored_quarters(
+                base.bar,
+                base.beat + 1,
+                oc_dsl::units::Rational::zero(),
+            ))
         } else {
-            Ok(BarBeat::new(base.bar + 1, 1, 0))
+            Ok(BarBeat::anchored_quarters(
+                base.bar + 1,
+                1,
+                oc_dsl::units::Rational::zero(),
+            ))
         };
     }
-    Ok(BarBeat::new(base.bar, base.beat, subdivision as u32))
+    let residual = oc_dsl::units::Rational::new(subdivision as i128, i128::from(ppq))
+        .map_err(|error| error.to_string())?;
+    Ok(BarBeat::anchored_quarters(base.bar, base.beat, residual))
 }
 
 #[cfg(test)]

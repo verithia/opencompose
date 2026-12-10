@@ -28,7 +28,7 @@ const TAIL_PROJECT: &str = r#"@ocp "0.2.0"
   effects:
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
-  @phrase held [1:1:0 - 1:2:0]
+  @phrase held [1:1 - 1:2]
     C4 q mf
 "#;
 
@@ -52,7 +52,7 @@ const PROJECT: &str = r#"@ocp "0.2.0"
   mix: vol=-3dB, pan=0.25, send(hall=40%)
   effects:
     - limiter: ceiling=-1dB, lookahead=5ms, release=100ms
-  @phrase held [1:1:0 - 5:1:0]
+  @phrase held [1:1 - 5:1]
     C4 w mf
     C4 w mf
     C4 w mf
@@ -562,7 +562,7 @@ const CUT_PROJECT: &str = r#"@ocp "0.2.0"
   effects:
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
-  @phrase held [1:1:0 - 2:1:0]
+  @phrase held [1:1 - 2:1]
     C4 w mf
 "#;
 
@@ -722,7 +722,7 @@ fn reverb_tail_project(bypass: bool) -> String {
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
     - reverb: decay=2s, mix=100%{}
-  @phrase held [1:1:0 - 1:2:0]
+  @phrase held [1:1 - 1:2]
     C4 q mf
 "#,
         if bypass { ", bypass=true" } else { "" }

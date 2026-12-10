@@ -78,7 +78,7 @@ fn articulation_legato_extends_note_duration() {
   time_signature: 4/4
 
 @track strings | instrument: strings/violin
-  @phrase intro [1:1:0 - 1:2:0]
+  @phrase intro [1:1 - 1:2]
 C4 q mf articulation=legato
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -97,7 +97,7 @@ fn vibrato_and_pitch_bend_emit_pitch_events() {
   time_signature: 4/4
 
 @track lead | instrument: synth/lead_saw
-  @phrase intro [1:1:0 - 1:2:0]
+  @phrase intro [1:1 - 1:2]
 C4 q mf bend=100ct vibrato={rate:5Hz,depth:20ct,delay:0s}
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -122,8 +122,8 @@ fn expression_and_automation_emit_control_changes() {
   time_signature: 4/4
 
 @track flute | instrument: woodwinds/flute
-  automation: brightness { 1:1:0=25%, 1:2:0=75% }
-  @phrase intro [1:1:0 - 1:2:0]
+  automation: brightness { 1:1=25%, 1:2=75% }
+  @phrase intro [1:1 - 1:2]
 C4 q mf expression={dynamics:mp->ff,breathiness:20%}
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -170,8 +170,8 @@ fn encoded_plugin_automation_lane_emits_exact_parameter_name() {
   time_signature: 4/4
 
 @track lead | instrument: synth/lead_saw
-  automation: pluginparam_46696c746572204375746f6666 { 1:1:0=25%, 1:2:0=75% }
-  @phrase intro [1:1:0 - 1:2:0]
+  automation: pluginparam_46696c746572204375746f6666 { 1:1=25%, 1:2=75% }
+  @phrase intro [1:1 - 1:2]
 C4 q mf
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -200,8 +200,8 @@ fn synth_automation_lane_decodes_to_the_synth_parameter_key() {
   time_signature: 4/4
 
 @track lead | instrument: synth/lead_saw
-  automation: pluginparam_66696c7465722e6375746f6666 { 1:1:0=0.926, 2:1:0=1 }
-  @phrase intro [1:1:0 - 2:1:0]
+  automation: pluginparam_66696c7465722e6375746f6666 { 1:1=0.926, 2:1=1 }
+  @phrase intro [1:1 - 2:1]
 C4 w mf
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -239,8 +239,8 @@ fn preset_profile_emits_high_resolution_control_changes() {
   params: {control_dynamics_cc14: 1}
 
 @track strings | instrument: strings/violin, preset: expressive_strings
-  automation: dynamics { 1:1:0=50% }
-  @phrase intro [1:1:0 - 1:2:0]
+  automation: dynamics { 1:1=50% }
+  @phrase intro [1:1 - 1:2]
 C4 q mf
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -265,11 +265,11 @@ fn pedal_automation_emits_standard_control_changes() {
   time_signature: 4/4
 
 @track piano | instrument: keys/piano
-  automation: sustain { 1:1:0=true, 1:2:0=false }
-  automation: sostenuto { 1:3:0=127 }
-  automation: una_corda { 1:4:0=1 }
-  automation: half_pedal { 2:1:0=50% }
-  @phrase intro [1:1:0 - 2:2:0]
+  automation: sustain { 1:1=true, 1:2=false }
+  automation: sostenuto { 1:3=127 }
+  automation: una_corda { 1:4=1 }
+  automation: half_pedal { 2:1=50% }
+  @phrase intro [1:1 - 2:2]
 C4 q mf
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -329,8 +329,8 @@ fn preset_profile_emits_control_noise_triggers() {
   params: {control_sustain_on_note: "C0", control_sustain_off_note: "C#0", control_sustain_noise_velocity: 20, control_sustain_noise_duration_ms: 25}
 
 @track piano | instrument: keys/piano, preset: noisy_piano
-  automation: sustain { 1:1:0=true, 1:2:0=false }
-  @phrase intro [1:1:0 - 1:3:0]
+  automation: sustain { 1:1=true, 1:2=false }
+  @phrase intro [1:1 - 1:3]
 C4 q mf
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -369,8 +369,8 @@ fn preset_profile_emits_control_noise_on_range_entry() {
   params: {control_sustain_on_note: "C0", control_sustain_range_min: 25%, control_sustain_range_max: 75%, control_sustain_noise_velocity: 20}
 
 @track piano | instrument: keys/piano, preset: noisy_piano
-  automation: sustain { 1:1:0=10%, 1:2:0=50%, 1:3:0=90% }
-  @phrase intro [1:1:0 - 1:4:0]
+  automation: sustain { 1:1=10%, 1:2=50%, 1:3=90% }
+  @phrase intro [1:1 - 1:4]
 C4 q mf
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -402,7 +402,7 @@ fn preset_profile_injects_keyswitch_and_overrides_expression_cc() {
   params: {articulation_legato_keyswitch: "C0", articulation_legato_cc: 68, articulation_legato_cc_value: 127, articulation_legato_cc_reset: 0, articulation_legato_param: "Mode", articulation_legato_param_value: 50%, articulation_legato_param_reset: 0, articulation_legato_release_note: "D0", articulation_legato_release_velocity: 12, articulation_legato_release_duration_ms: 30, articulation_legato_duration_scale: 1.1, articulation_legato_overlap_ms: 10, cc_dynamics: 1}
 
 @track strings | instrument: strings/violin, preset: expressive_strings
-  @phrase intro [1:1:0 - 1:2:0]
+  @phrase intro [1:1 - 1:2]
 C4 q mf articulation=legato expression={dynamics:mp->ff}
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -493,8 +493,8 @@ fn preset_profile_delays_sustain_aware_release_trigger_until_pedal_release() {
   params: {articulation_legato_release_note: "D0", articulation_legato_release_velocity: 12, articulation_legato_release_duration_ms: 30, articulation_legato_release_sustain_aware: true}
 
 @track piano | instrument: keys/piano, preset: sustained_piano
-  automation: sustain { 1:1:0=true, 1:3:0=false }
-  @phrase intro [1:1:0 - 1:3:0]
+  automation: sustain { 1:1=true, 1:3=false }
+  @phrase intro [1:1 - 1:3]
 C4 q mf articulation=legato
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -530,8 +530,8 @@ fn preset_profile_maps_expression_to_plugin_param() {
   params: {param_dynamics: "Expression"}
 
 @track strings | instrument: strings/violin, preset: expressive_strings
-  automation: dynamics { 1:1:0=25%, 1:2:0=75% }
-  @phrase intro [1:1:0 - 1:2:0]
+  automation: dynamics { 1:1=25%, 1:2=75% }
+  @phrase intro [1:1 - 1:2]
 C4 q mf expression={dynamics:mp->ff}
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -566,7 +566,7 @@ fn preset_profile_maps_expression_to_note_expression() {
   params: {control_brightness_note_expression: "brightness"}
 
 @track strings | instrument: strings/violin, preset: expressive_strings
-  @phrase intro [1:1:0 - 1:2:0]
+  @phrase intro [1:1 - 1:2]
 C4 q mf expression={brightness:25%->75%}
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -596,7 +596,7 @@ fn preset_profile_emits_microtuning_note_expression() {
   params: {microtuning_C4_cents: "-12.5", tuning_61_cents: 8}
 
 @track piano | instrument: keys/piano, preset: tuned_piano
-  @phrase intro [1:1:0 - 1:2:0]
+  @phrase intro [1:1 - 1:2]
 C4 q mf
 C#4 q mf
 "#;
@@ -627,7 +627,7 @@ fn preset_profile_allocates_mpe_note_channels() {
   params: {mpe_enabled: true, mpe_first_channel: 2, mpe_last_channel: 3, microtuning_C4_cents: 10}
 
 @track lead | instrument: synth/pad, preset: mpe_synth
-  @phrase p [1:1:0 - 1:2:0]
+  @phrase p [1:1 - 1:2]
 @0.0 C4 q mf
 @0.0 E4 q mf
 "#;
@@ -661,7 +661,7 @@ fn preset_profile_humanizes_articulated_notes_deterministically() {
   params: {articulation_staccato_humanize_timing_ms: 8, articulation_staccato_humanize_velocity: 5}
 
 @track strings | instrument: strings/violin, preset: expressive_strings
-  @phrase intro [1:2:0 - 1:3:0]
+  @phrase intro [1:2 - 1:3]
 C4 q mf articulation=staccato
 "#;
     let project = oc_dsl::parse(source).unwrap();
@@ -715,7 +715,7 @@ fn preset_profile_round_robins_articulation_keyswitches_deterministically() {
   params: {articulation_staccato_round_robin_keyswitches: "C0 C#0 D0"}
 
 @track strings | instrument: strings/violin, preset: rr_strings
-  @phrase intro [1:1:0 - 2:1:0]
+  @phrase intro [1:1 - 2:1]
 C4 q mf articulation=staccato
 D4 q mf articulation=staccato
 E4 q mf articulation=staccato
@@ -746,8 +746,8 @@ fn a_ranged_control_lane_writes_only_inside_its_span() {
   time_signature: 4/4
 
 @track flute | instrument: woodwinds/flute
-  automation: brightness [2:1 - 3:1] { 2:2:0=25%, 2:4:0=75% }
-  @phrase intro [1:1:0 - 3:1:0]
+  automation: brightness [2:1 - 3:1] { 2:2=25%, 2:4=75% }
+  @phrase intro [1:1 - 3:1]
 C4 q mf
 "#;
     let project = oc_dsl::parse(source).unwrap();

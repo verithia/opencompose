@@ -25,7 +25,7 @@ fn validate_and_render_both_refuse_a_typed_effect_value_and_name_it() {
 @track lead | instrument: synth/melody
   effects:
     - eq: high_gain=+2dB@8kHz
-  @phrase riff [1:1:0 - 2:1:0]
+  @phrase riff [1:1 - 2:1]
     C4 q mf
 "#,
     )

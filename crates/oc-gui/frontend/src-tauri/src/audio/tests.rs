@@ -430,7 +430,7 @@ fn builtin_sampler_and_soundfont_auditions_play_the_scale() {
              @preset synth\n  source: builtin\n  plugin: \"builtin.open_synth\"\n\
              @preset kit\n  source: sample\n\
              @preset piano\n  source: soundfont\n  program: 0\n\
-             @track lead | preset: synth, instrument: synth/lead_square\n  @phrase held [1:1:0 - 2:1:0]\n    C4 w mf\n",
+             @track lead | preset: synth, instrument: synth/lead_square\n  @phrase held [1:1 - 2:1]\n    C4 w mf\n",
         )
         .unwrap();
     let figure = crate::audition_figure::notes(false);
@@ -937,7 +937,7 @@ fn native_test_project() -> Project {
   source: builtin
   plugin: "builtin.open_synth"
 @track synth | preset: native, instrument: synth/lead_square
-  @phrase note [1:1:0 - 2:1:0]
+  @phrase note [1:1 - 2:1]
     C4 w mf
 "#,
     )
@@ -958,7 +958,7 @@ fn pattern_test_project() -> Project {
     C4 q mf
     E4 q mf
 @track synth | preset: native, instrument: synth/lead_square
-  clip: hook [1:1:0 - 2:1:0]
+  clip: hook [1:1 - 2:1]
 "#,
     )
     .unwrap()
@@ -977,7 +977,7 @@ fn late_clip_project() -> Project {
   events:
     C4 q mf
 @track late | preset: native, instrument: synth/lead_square
-  clip: hook [3:1:0 - 5:1:0]
+  clip: hook [3:1 - 5:1]
 "#,
     )
     .unwrap()
@@ -993,7 +993,7 @@ fn late_phrase_project() -> Project {
   source: builtin
   plugin: "builtin.open_synth"
 @track late | preset: native, instrument: synth/lead_square
-  @phrase late_p [5:1:0 - 6:1:0]
+  @phrase late_p [5:1 - 6:1]
     C4 w mf
 "#,
     )
@@ -1029,7 +1029,7 @@ fn track_preview_range_follows_section_repeats() {
   source: builtin
   plugin: "builtin.open_synth"
 @track synth | preset: native, instrument: synth/lead_square
-  @phrase p [1:1:0 - 2:1:0]
+  @phrase p [1:1 - 2:1]
     C4 w mf
 "#,
     )
@@ -1375,7 +1375,7 @@ fn track_preview_stops_at_the_last_content_plus_the_tail() {
   events:
     C4 q mf
 @track synth | preset: native, instrument: synth/lead_square
-  clip: hook [1:1:0 - 2:1:0]
+  clip: hook [1:1 - 2:1]
 "#,
     )
     .unwrap();
@@ -1451,12 +1451,13 @@ fn block_preview_window_uses_the_passed_range_only() {
     let project = late_clip_project();
     let bar3 = BarBeat::new(3, 1, 0);
     let bar5 = BarBeat::new(5, 1, 0);
-    let (start, end) = block_preview_sample_range(&project, 0, bar3, bar5, 8000).unwrap();
+    let (start, end) =
+        block_preview_sample_range(&project, 0, bar3.clone(), bar5.clone(), 8000).unwrap();
     // Bar 3 is quarter 8 (4 s at 120 bpm); bar 5 is quarter 16 (8 s).
     assert_eq!(start, 32_000);
     assert_eq!(end, 64_000 + (PREVIEW_TAIL_SECONDS * 8000.0) as u64);
-    assert!(block_preview_sample_range(&project, 0, bar5, bar3, 8000).is_err());
-    assert!(block_preview_sample_range(&project, 0, bar3, bar3, 8000).is_err());
+    assert!(block_preview_sample_range(&project, 0, bar5.clone(), bar3.clone(), 8000).is_err());
+    assert!(block_preview_sample_range(&project, 0, bar3.clone(), bar3.clone(), 8000).is_err());
     assert!(block_preview_sample_range(&project, 1, bar3, bar5, 8000).is_err());
 }
 
@@ -1636,10 +1637,10 @@ fn long_native_project() -> Project {
   source: builtin
   plugin: "builtin.open_synth"
 @track lead | preset: native, instrument: synth/lead_square
-  @phrase lead [1:1:0 - 5:1:0]
+  @phrase lead [1:1 - 5:1]
     C4 w mf
 @track pad | preset: native, instrument: synth/lead_square
-  @phrase pad [1:1:0 - 5:1:0]
+  @phrase pad [1:1 - 5:1]
     C3 w mf
 "#,
     )

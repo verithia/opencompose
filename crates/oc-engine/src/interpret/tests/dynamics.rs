@@ -7,7 +7,7 @@ fn dynamics_tokens_have_one_velocity_across_playback_and_midi_export() {
         let dynamics = Dynamics::from_token(token).unwrap();
         let expected = dynamics.to_velocity();
         let source = format!(
-            "@project\n  tempo: 120\n@track piano | instrument: piano/acoustic_grand\n  automation: dynamics {{ 1:1:0={token} }}\n  @phrase part [1:1:0 - 2:1:0]\n    C4 q {token}\n"
+            "@project\n  tempo: 120\n@track piano | instrument: piano/acoustic_grand\n  automation: dynamics {{ 1:1={token} }}\n  @phrase part [1:1 - 2:1]\n    C4 q {token}\n"
         );
         let project = oc_dsl::parse(&source).unwrap();
         let events = interpret(&project, &InterpretSettings::default());

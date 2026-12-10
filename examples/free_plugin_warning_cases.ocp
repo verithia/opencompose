@@ -49,7 +49,7 @@
   effects:
     - plugin:org.chowdsp.ChowMultiTool
     - chorus: rate=0.7, depth=3.5, mix=22%
-  @phrase riff [1:1:0 - 5:1:0]
+  @phrase riff [1:1 - 5:1]
     @0.0 A3 8th mf
     @0.5 C4 8th mf
     @1.0 E4 q f
@@ -78,7 +78,7 @@
 
 @track dexed_keys | preset: dexed_vst3, instrument: piano/electric_piano
   mix: vol=-11dB, pan=0.12
-  @phrase chords [1:1:0 - 5:1:0]
+  @phrase chords [1:1 - 5:1]
     @0.0 A2 h mp
     @0.0 C3 h mp
     @0.0 E3 h mp
@@ -100,7 +100,7 @@
 
 @track surge_vst3_lead | preset: surge_xt_vst3, instrument: synth/lead
   mix: vol=-13dB, pan=0.2
-  @phrase lead [1:1:0 - 5:1:0]
+  @phrase lead [1:1 - 5:1]
     @0.0 E5 8th f
     rest 8th
     @1.0 G5 8th f
@@ -125,7 +125,7 @@
 
 @track vital_vst3_pluck | preset: vital_vst3, instrument: synth/lead
   mix: vol=-15dB, pan=-0.2
-  @phrase pluck [1:1:0 - 5:1:0]
+  @phrase pluck [1:1 - 5:1]
     @0.0 A4 8th f
     @0.5 C5 8th f
     @1.0 E5 8th f

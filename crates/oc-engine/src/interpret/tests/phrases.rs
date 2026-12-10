@@ -201,7 +201,7 @@ fn phrase_explicit_velocity_overrides_coarse_dynamics() {
   tempo: 120
   time_signature: 4/4
 @track piano | instrument: piano/acoustic_grand
-  @phrase main [1:1:0 - 2:1:0]
+  @phrase main [1:1 - 2:1]
 C4 q mf v=37
 D4 q mf v=113
 E4 q mf
@@ -282,7 +282,7 @@ fn a_swung_pattern_pedal_press_stays_inside_its_placement() {
     @0.5 pedal down
 
 @track piano | instrument: piano/acoustic_grand
-  clip: clipped [1:1 - 1:1:3]
+  clip: clipped [1:1 - 1:1+3*16th]
 "#,
     )
     .unwrap();
@@ -311,7 +311,7 @@ fn loop_trim_ends_channel_pitch_bend_at_the_actual_note_off() {
     @0.5 C4 q mf bend=100ct
 
 @track lead | instrument: synth/lead_square
-  clip: bent [1:1 - 1:2:3] loop: 1q
+  clip: bent [1:1 - 1:2+3*16th] loop: 1q
 "#,
     )
     .unwrap();

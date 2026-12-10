@@ -429,7 +429,7 @@ fn imports_tracks_clock_controllers_bend_and_sustain() {
     assert_eq!(result.project.properties.tempo, 120.0);
     assert_eq!(result.project.properties.time_signature.numerator, 4);
     assert_eq!(result.project.properties.tempo_map.len(), 1);
-    let tempo_point = result.project.properties.tempo_map[0];
+    let tempo_point = result.project.properties.tempo_map[0].clone();
     assert_eq!(tempo_point.position, BarBeat::new(2, 1, 0));
     assert_eq!(tempo_point.offset_quarters, 0.0);
     assert!((tempo_point.bpm - 90.0).abs() < 0.001);
@@ -634,7 +634,10 @@ fn an_existing_track_target_appends_after_its_last_content() {
     );
 
     let phrase = track.phrases.first().expect("one appended phrase");
-    let range = phrase.time_range.expect("the appended phrase has a range");
+    let range = phrase
+        .time_range
+        .clone()
+        .expect("the appended phrase has a range");
     assert_eq!(range.start, BarBeat::new(5, 1, 0));
     assert_eq!(range.end, BarBeat::new(6, 1, 0));
 
@@ -847,12 +850,12 @@ fn export_project() -> Project {
 
 @track piano | instrument: piano/acoustic_grand, preset: warm
   mix: send(reverb=50%)
-  @phrase main [1:1:0 - 5:1:0]
+  @phrase main [1:1 - 5:1]
     C4 q mf
     E4 q mf articulation=staccato
-  automation: pan [ppq=480] {1:1:0=0%, 1:1:120=100%}
-  automation: expression {1:1:0=50%, 2:1:0=100%}
-  automation: filter_cutoff {1:1:0=500}
+  automation: pan [ppq=480] {1:1=0%, 1:1+16th=100%}
+  automation: expression {1:1=50%, 2:1=100%}
+  automation: filter_cutoff {1:1=500}
 
 @track drums | instrument: drums/acoustic_kit
   mix: mute=true
@@ -1406,7 +1409,7 @@ fn midi_export_written_pedals_match_swing_loops_and_automation_order() {
   @phrase main [1:1 - 2:1]
     C4 q mf
     @0.5 pedal down
-  automation: sustain {1:1:3=false}
+  automation: sustain {1:1+3*16th=false}
 
 @track clips | instrument: piano/acoustic_grand
   clip: riff [2:1 - 3:1] offset: 0.5q loop: 1.5q
@@ -1576,7 +1579,7 @@ fn drum_grid_edge_hits_sound_and_export_before_the_exclusive_clip_end() {
     clap 3:2 mf
 
 @track drums | instrument: drums/acoustic_kit
-  clip: beat [1:1 - 1:3:3]
+  clip: beat [1:1 - 1:3+3*16th]
 "#,
         8.0 / 3.0 - 2.75
     );

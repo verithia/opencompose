@@ -562,7 +562,7 @@ mod tests {
         // Same shape and line/column a live model hit: the wrapper adds four
         // lines, so the offending token is line 8, column 5.
         let dsl = "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  \
-                   @phrase test [1:1:0 - 5:1:0]\n    H4 q mf\n";
+                   @phrase test [1:1 - 5:1]\n    H4 q mf\n";
         let wrapper = format!("@project\n  tempo: 120\n  time_signature: 4/4\n\n{dsl}");
         let error = match oc_dsl::parse(&wrapper) {
             Ok(_) => panic!("the live refusal no longer reproduces"),

@@ -30,7 +30,7 @@
 
 @track bass | instrument: synth/virtual_analog, preset: neon_bass
   mix: vol=-4dB, pan=0
-  @phrase bassline [1:1:0 - 5:1:0]
+  @phrase bassline [1:1 - 5:1]
     C2 q f
     C3 8th mf
     G2 8th mf
@@ -51,7 +51,7 @@
 
 @track pad | instrument: synth/virtual_analog, preset: glass_pad
   mix: vol=-10dB, pan=0
-  @phrase harmony [1:1:0 - 5:1:0]
+  @phrase harmony [1:1 - 5:1]
     @0.0 C3 w mp
     @0.0 Eb3 w mp
     @0.0 G3 w mp
@@ -70,7 +70,7 @@
 
 @track pluck | instrument: synth/virtual_analog, preset: pulse_pluck
   mix: vol=-7dB, pan=0.2
-  @phrase motif [1:1:0 - 5:1:0]
+  @phrase motif [1:1 - 5:1]
     C5 8th mf
     G4 8th mp
     Eb5 8th mf

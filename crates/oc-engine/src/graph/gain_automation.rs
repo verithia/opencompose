@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn fine_resolution_keeps_sub_sixteenth_points() {
-        let p = oc_dsl::parse("@project\n  tempo: 120\n@master\n  gain_automation: linear ppq=48 [1:1 - 1:2] {1:1:0=0, 1:1:3=1}\n").unwrap();
+        let p = oc_dsl::parse("@project\n  tempo: 120\n@master\n  gain_automation: linear ppq=48 [1:1 - 1:2] {1:1=0, 1:1+1/16q=1}\n").unwrap();
         assert!(oc_dsl::validate(&p).is_ok());
         let mut envelope = GainEnvelope::new(&p.master.unwrap().gain_automation, 120.0, 96);
         let mut audio = vec![1.0; 10];

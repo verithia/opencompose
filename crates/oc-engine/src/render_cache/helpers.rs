@@ -487,7 +487,7 @@ fn hash_audio_clip(hash: &mut u64, clip: &oc_dsl::ast::AudioClip, root: Option<&
     if clip.muted {
         hash_u64(hash, 1);
     }
-    for beat in [clip.time_range.start, clip.time_range.end] {
+    for beat in [&clip.time_range.start, &clip.time_range.end] {
         hash_u64(hash, u64::from(beat.bar));
         hash_u64(hash, u64::from(beat.beat));
         hash_u64(hash, u64::from(beat.subdivision));

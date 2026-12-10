@@ -1,7 +1,7 @@
 //! MIDI export setup and native score setup have explicit owning policies.
 use super::super::*;
 fn project(source: &str, plugin: &str) -> Project {
-    oc_dsl::parse(&format!("@project\n@preset voice\n  source: {source}\n  plugin: \"{plugin}\"\n@track lead | preset: voice, instrument: synth/lead\n  automation: sustain {{ 1:1:0=true, 1:2:0=false }}\n  @phrase held [1:1 - 2:1]\n    C4 q mf\n")).unwrap()
+    oc_dsl::parse(&format!("@project\n@preset voice\n  source: {source}\n  plugin: \"{plugin}\"\n@track lead | preset: voice, instrument: synth/lead\n  automation: sustain {{ 1:1=true, 1:2=false }}\n  @phrase held [1:1 - 2:1]\n    C4 q mf\n")).unwrap()
 }
 #[test]
 fn native_vst3_score_suppresses_only_implicit_setup_while_export_keeps_it() {

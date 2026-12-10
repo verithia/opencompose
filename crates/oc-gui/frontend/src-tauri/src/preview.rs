@@ -354,7 +354,7 @@ fn clip_key(payload: &ast::ClipPayload) -> (String, String, u32, u32, u32) {
         ast::ClipPayload::Automation(lane) => (
             "automation".to_string(),
             lane.param.clone(),
-            lane.time_range
+            <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(&lane.time_range.clone())
                 .map(|range| range.start.bar)
                 .unwrap_or_default(),
             0,

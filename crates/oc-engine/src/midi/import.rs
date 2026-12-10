@@ -479,7 +479,7 @@ fn import_with_profile(
         prepared.push(PreparedUnit::Kept {
             unit,
             mapping,
-            phrase,
+            phrase: phrase.map(Box::new),
             lanes,
         });
         progress.stage(ImportStage::Notes, end);
@@ -538,7 +538,7 @@ fn import_with_profile(
                     };
                     let mut added = 0;
                     if let Some(phrase) = phrase {
-                        let mut phrase = append_phrase(phrase, offset, &clock)?;
+                        let mut phrase = append_phrase(*phrase, offset, &clock)?;
                         phrase.name = unique_phrase_name(target, &progress)?;
                         added = phrase.events.len();
                         target.phrases.push(phrase);
@@ -615,7 +615,7 @@ fn import_with_profile(
                         if unit.dataset && unit.is_drum() {
                             track.patterns.push(dataset::drum_pattern(&unit, &clock)?);
                         } else {
-                            track.phrases.push(phrase);
+                            track.phrases.push(*phrase);
                         }
                     }
                     let target = project.tracks.len();
@@ -1380,7 +1380,7 @@ enum PreparedUnit {
     Kept {
         unit: Unit,
         mapping: Option<TrackMapping>,
-        phrase: Option<Phrase>,
+        phrase: Option<Box<Phrase>>,
         lanes: Vec<AutomationLane>,
     },
 }
@@ -1680,6 +1680,7 @@ fn notes_to_phrase(
         events.push(NoteEvent {
             start_beat: start,
             explicit_position: true,
+            position: None,
             pitch: midi_to_pitch(note.key),
             duration: if unit.dataset {
                 dataset::notation_duration(duration)
@@ -2106,6 +2107,7 @@ fn duration_for_beats(beats: f64) -> Duration {
         triplet: false,
         tuplet: None,
         ties: Vec::new(),
+        exact: None,
     }
 }
 

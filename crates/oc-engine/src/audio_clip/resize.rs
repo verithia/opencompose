@@ -168,16 +168,8 @@ mod tests {
             playlist_lane: None,
             file: "take.wav".into(),
             time_range: TimeRange {
-                start: BarBeat {
-                    bar: 1,
-                    beat: 1,
-                    subdivision: 0,
-                },
-                end: BarBeat {
-                    bar: 1,
-                    beat: 3,
-                    subdivision: 0,
-                },
+                start: BarBeat::new(1, 1, 0),
+                end: BarBeat::new(1, 3, 0),
             },
             placement: Default::default(),
             offset_seconds: 0.0,

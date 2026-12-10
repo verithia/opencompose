@@ -2194,16 +2194,8 @@ mod tests {
             playlist_lane: None,
             file: "take.wav".to_string(),
             time_range: oc_dsl::ast::TimeRange {
-                start: BarBeat {
-                    bar: 1,
-                    beat: 1,
-                    subdivision: 0,
-                },
-                end: BarBeat {
-                    bar: 2,
-                    beat: 1,
-                    subdivision: 0,
-                },
+                start: BarBeat::new(1, 1, 0),
+                end: BarBeat::new(2, 1, 0),
             },
             placement: Default::default(),
             offset_seconds: 0.0,

@@ -404,16 +404,8 @@ fn two_clips_referencing_one_file_share_a_single_decode() {
     let mut project = clip_project("  file: \"hit.wav\"");
     let mut second = project.audio_clip(0).unwrap().clone();
     second.name = "hit2".into();
-    second.time_range.start = oc_dsl::ast::BarBeat {
-        bar: 3,
-        beat: 1,
-        subdivision: 0,
-    };
-    second.time_range.end = oc_dsl::ast::BarBeat {
-        bar: 4,
-        beat: 1,
-        subdivision: 0,
-    };
+    second.time_range.start = oc_dsl::ast::BarBeat::new(3, 1, 0);
+    second.time_range.end = oc_dsl::ast::BarBeat::new(4, 1, 0);
     project
         .add_audio_clip(second)
         .expect("the second clip lands on its track");
