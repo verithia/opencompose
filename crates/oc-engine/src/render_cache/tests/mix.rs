@@ -169,7 +169,7 @@ fn parallel_builtin_tracks_are_deterministic_and_faster() {
 #[test]
 fn two_bus_fake_plugin_routes_auxiliary_output_to_its_bus() {
     let project = oc_dsl::parse(
-            "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n@track host | preset: fake, instrument: keys/piano\n  effects:\n    - gain: factor=0.5\n  mix: send(host.out2->drums=100%)\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus drums\n  routes: [master]\n",
+            "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n@track host | preset: fake, instrument: keys/piano\n  effects:\n    - gain: factor=0.5\n  mix: | send(host.out2->drums: 100%)\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus drums\n  routes: [master]\n",
         )
         .unwrap();
     assert_eq!(
@@ -217,7 +217,7 @@ fn two_bus_fake_plugin_routes_auxiliary_output_to_its_bus() {
 #[test]
 fn fake_plugin_aux_send_applies_level_and_stereo_balance() {
     let project = oc_dsl::parse(
-        "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n@track host | preset: fake, instrument: keys/piano\n  mix: output = sink, send(host.out2->drums=+6dB, pan=-0.5)\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus sink\n  effects:\n    - gain: factor=0.0\n  routes: [master]\n@bus drums\n  routes: [master]\n",
+        "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n@track host | preset: fake, instrument: keys/piano\n  mix: | output: sink, send(host.out2->drums: +6dB, pan: -0.5)\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus sink\n  effects:\n    - gain: factor=0.0\n  routes: [master]\n@bus drums\n  routes: [master]\n",
     )
     .unwrap();
     oc_dsl::validate(&project).unwrap();
@@ -337,7 +337,7 @@ fn offline_failure_boundary_discards_failed_track_bus_master_and_post_fx_caches(
             "offline fault fixture"
         }
     }
-    let project = oc_dsl::parse("@project\n@track tone | instrument: synth/lead\n  mix: send(room=50%)\n@bus room\n  routes: [master]\n").unwrap();
+    let project = oc_dsl::parse("@project\n@track tone | instrument: synth/lead\n  mix: | send(room: 50%)\n@bus room\n  routes: [master]\n").unwrap();
     for slot in ["track", "bus", "master", "vst2"] {
         let mut cache = RenderCache::new();
         cache.sample_rate = 8_000;

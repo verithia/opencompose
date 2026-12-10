@@ -48,7 +48,7 @@ fn probe_project(track: &str, phrase: &str) -> Project {
     let mut project = demo_project();
     project.tracks.retain(|candidate| candidate.name == track);
     let text = format!(
-        "@ocp \"0.2.0\"\n\n@project \"probe\"\n  tempo: 96\n  time_signature: 4/4\n  key: C minor\n\n@track {track} | instrument: synth/virtual_analog, preset: demo_{track}\n  mix: {mix}\n  @phrase probe [1:1 - 9:1]\n{phrase}\n\n@master\n",
+        "@ocp \"0.2.0\"\n\n@project \"probe\"\n  tempo: 96\n  time_signature: 4/4\n  key: C minor\n\n@track {track} | instrument: synth/virtual_analog, preset: demo_{track}\n  mix: | {mix}\n  @phrase probe [1:1 - 9:1]\n{phrase}\n\n@master\n",
         mix = if track == "bass" {
             "vol=-6dB, pan=0"
         } else {

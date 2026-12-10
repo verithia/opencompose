@@ -1,6 +1,6 @@
 use oc_dsl::{ast::RouteKind, parser::parse, serializer::serialize, validator::validate};
 
-const SCORE: &str = "@project\n  tempo: 120\n@track notes | instrument: midi/out, channel: 2\n  @phrase keys [1:1 - 2:1]\n    C4 q v=100\n@bus vocoder\n  routes: [master]\n  effects:\n    - plugin:\"au.aumf:test:demo\"\n  route: midi notes -> fx1\n";
+const SCORE: &str = "@project\n  tempo: 120\n@track notes | instrument: midi/out, channel: 2\n  @phrase keys [1:1 - 2:1]\n    C4 q v=100\n@bus vocoder\n  routes: [master]\n  effects:\n    - plugin(\"au.aumf:test:demo\")\n  route: midi notes -> fx1\n";
 
 #[test]
 fn midi_routes_roundtrip_without_becoming_audio_routes() {
@@ -19,7 +19,7 @@ fn midi_routes_roundtrip_without_becoming_audio_routes() {
 fn midi_routes_refuse_missing_sources_wrong_targets_and_duplicate_inputs() {
     for score in [
         SCORE.replace("midi notes ->", "midi absent ->"),
-        SCORE.replace("plugin:\"au.aumf:test:demo\"", "gain: factor=1"),
+        SCORE.replace("plugin(\"au.aumf:test:demo\")", "gain: factor=1"),
         SCORE.to_string() + "  route: midi notes -> fx1\n",
     ] {
         assert!(validate(&parse(&score).unwrap()).is_err());

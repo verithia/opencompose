@@ -463,7 +463,7 @@ fn validate_inner(project: &Project, emissions: &mut Emissions) -> Vec<Validatio
         if marker.name.trim().is_empty() {
             errors.push(ValidationError::InvalidValue {
                 field: "marker.name".to_string(),
-                value: "a marker needs a name; write @marker \"verse\" at 9:1".to_string(),
+                value: "a marker needs a name; write @marker \"verse\" @9:1".to_string(),
             });
         } else if !marker_names.insert(marker.name.as_str()) {
             errors.push(ValidationError::InvalidValue {
@@ -581,7 +581,7 @@ fn validate_groups(
         if group.id.trim().is_empty() {
             errors.push(ValidationError::InvalidValue {
                 field: "group.id".to_string(),
-                value: "a group needs an identifier; write @group \"g1\" { members: … }"
+                value: "a group needs an identifier; write @group \"g1\" | members: […]"
                     .to_string(),
             });
             emissions.attribute(start, errors.len(), subject);
@@ -4371,21 +4371,24 @@ mod tests {
     fn audio_clip_gain_envelope_must_span_the_whole_clip() {
         let with_envelope = |envelope: &str| {
             format!(
-                "@project \"Envelope\"\n  tempo: 120\n@audio_clip hit [1:1 - 3:1] | track: tape\n  file: \"hit.wav\"\n  gain_envelope: {envelope}\n@track tape | instrument: audio/clip\n"
+                "@project \"Envelope\"\n  tempo: 120\n@audio_clip hit [1:1 - 3:1] | track: tape\n  file: \"hit.wav\"\n{envelope}@track tape | instrument: audio/clip\n"
             )
         };
-        let accepted = ["0:0dB, 1:0dB", "0:0dB, 0.5:-6dB, 1:0dB"];
+        let accepted = [
+            "  gain_envelope:\n    @0s 0dB\n    @1s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @0.5s -6dB\n    @1s 0dB\n",
+        ];
         for envelope in accepted {
             let project = crate::parse(&with_envelope(envelope)).unwrap();
             assert!(validate(&project).is_ok(), "{envelope}: {project:?}");
         }
         let refused = [
-            "0:0dB",
-            "0:0dB, 0.4:-6dB",
-            "0.5:-6dB, 1:0dB",
-            "0:0dB, 1.5:-6dB",
-            "0:0dB, 0.5:-6dB, 0.5:0dB, 1:0dB",
-            "0:0dB, 0.75:0dB, 0.25:-6dB, 1:0dB",
+            "  gain_envelope:\n    @0s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @0.4s -6dB\n",
+            "  gain_envelope:\n    @0.5s -6dB\n    @1s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @1.5s -6dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @0.5s -6dB\n    @0.5s 0dB\n    @1s 0dB\n",
+            "  gain_envelope:\n    @0s 0dB\n    @0.75s 0dB\n    @0.25s -6dB\n    @1s 0dB\n",
         ];
         for envelope in refused {
             let project = crate::parse(&with_envelope(envelope)).unwrap();
@@ -4401,7 +4404,10 @@ mod tests {
                 "{envelope}: {messages:?}"
             );
         }
-        let mut empty = crate::parse(&with_envelope("0:0dB, 1:0dB")).unwrap();
+        let mut empty = crate::parse(&with_envelope(
+            "  gain_envelope:\n    @0s 0dB\n    @1s 0dB\n",
+        ))
+        .unwrap();
         empty.audio_clip_mut(0).unwrap().gain_envelope.clear();
         assert!(validate(&empty).is_ok());
     }
@@ -4558,7 +4564,7 @@ mod tests {
 
     #[test]
     fn phrase_bounds_follow_denominator_and_meter_map() {
-        let mut project = crate::parse("@project\n  time_signature: 3/2\n  time_sig_map:\n    2:1 = 7/8\n@track a | instrument: piano/acoustic_grand\n  @phrase main [1:1 - 3:1]\n    @8 C4 q mf\n").unwrap();
+        let mut project = crate::parse("@project\n  time_signature: 3/2\n    @2:1 7/8\n@track a | instrument: piano/acoustic_grand\n  @phrase main [1:1 - 3:1]\n    @8 C4 q mf\n").unwrap();
         assert!(validate(&project).is_ok()); // 6 + 3.5 quarters, not 3 + 3.
         project.tracks[0].phrases[0].events[0].start_beat = 9.0;
         assert!(
@@ -4728,9 +4734,10 @@ mod tests {
 
     #[test]
     fn pan_out_of_range_names_the_value_and_the_legal_range() {
-        let project =
-            crate::parse("@project\n@track t | instrument: piano/acoustic_grand\n  mix: pan=18\n")
-                .unwrap();
+        let project = crate::parse(
+            "@project\n@track t | instrument: piano/acoustic_grand\n  mix: | pan: 18\n",
+        )
+        .unwrap();
         let messages = validate(&project)
             .unwrap_err()
             .into_iter()
@@ -4749,6 +4756,7 @@ mod tests {
         let mut project = empty_project();
         project.buses = vec![
             Bus {
+                routes_explicit: false,
                 gain_automation: Vec::new(),
                 automation: Vec::new(),
                 name: "room".to_string(),
@@ -4760,6 +4768,7 @@ mod tests {
                 input_routes: vec![],
             },
             Bus {
+                routes_explicit: false,
                 gain_automation: Vec::new(),
                 automation: Vec::new(),
                 name: "glue".to_string(),
@@ -4808,7 +4817,7 @@ mod tests {
 
     #[test]
     fn insert_controls_round_trip_and_validate_on_track_bus_and_master() {
-        let source = "@project\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=2, slot/wet=30%, bypass=true\n  automation: fx1.slot/enabled {1:1=false, 1:2=true}\n@bus aux\n  effects:\n    - gain: factor=3\n  automation: fx1.slot/wet {1:1=0, 1:2=1}\n@master\n  effects:\n    - plugin:\"vst3.some_plugin\"\n  automation: fx1.slot/wet {1:1=25%}\n";
+        let source = "@project\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=2, slot/wet=30%, bypass=true\n  automation: fx1.slot/enabled {1:1=false, 1:2=true}\n@bus aux\n  effects:\n    - gain: factor=3\n  automation: fx1.slot/wet {1:1=0, 1:2=1}\n@master\n  effects:\n    - plugin(\"vst3.some_plugin\")\n  automation: fx1.slot/wet {1:1=25%}\n";
         let project = crate::parse(source).unwrap();
         validate(&project).unwrap();
         assert_eq!(crate::parse(&crate::serialize(&project)).unwrap(), project);
@@ -4867,7 +4876,7 @@ mod tests {
     #[test]
     fn valid_effect_lanes_pass_on_track_bus_master_and_plugin_effects() {
         let project = crate::parse(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n    - plugin:\"vst3.test.fake\"\n  automation: gain.factor {1:1=1}\n  automation: fx2.Cutoff {1:1=0.5}\n  automation: plugin.Mix {1:1=0.5}\n@bus b\n  routes: [master]\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=0.5}\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1=-3dB}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n    - plugin(\"vst3.test.fake\")\n  automation: gain.factor {1:1=1}\n  automation: fx2.Cutoff {1:1=0.5}\n  automation: plugin.Mix {1:1=0.5}\n@bus b\n  routes: [master]\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=0.5}\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1=-3dB}\n",
         )
         .unwrap();
         assert!(validate(&project).is_ok());
@@ -5111,7 +5120,7 @@ mod tests {
         assert!(amount.contains("vocal tune 't'.amount"), "{amount}");
 
         let cents = messages(&format!(
-            "{}@vocal_tune t | clip: lead\n  amount: 0%\n  notes:\n    - at=0s tgt=20000ct\n@track vocal | instrument: audio/clip\n",
+            "{}@vocal_tune t | clip: lead\n  amount: 0%\n    @0s 20000ct\n@track vocal | instrument: audio/clip\n",
             vocal_header()
         ));
         assert!(cents.contains("vocal tune 't'.note[0].tgt"), "{cents}");
@@ -5126,21 +5135,21 @@ mod tests {
     #[test]
     fn vocal_timing_fields_are_bounded_statically() {
         let start = messages(&format!(
-            "{}@vocal_tune t | clip: lead\n  amount: 0%\n  notes:\n    - at=0s start=150ms\n@track vocal | instrument: audio/clip\n",
+            "{}@vocal_tune t | clip: lead\n  amount: 0%\n    @0s start=150ms\n@track vocal | instrument: audio/clip\n",
             vocal_header()
         ));
         assert!(start.contains("vocal tune 't'.note[0].start"), "{start}");
         assert!(start.contains("max_move"), "{start}");
 
         let under_cap = format!(
-            "{}@vocal_tune t | clip: lead\n  amount: 0%\n  max_move: 200ms\n  notes:\n    - at=0s start=150ms\n@track vocal | instrument: audio/clip\n",
+            "{}@vocal_tune t | clip: lead\n  amount: 0%\n  max_move: 200ms\n    @0s start=150ms\n@track vocal | instrument: audio/clip\n",
             vocal_header()
         );
         let project = crate::parse(&under_cap).unwrap();
         validate(&project).unwrap();
 
         let length = messages(&format!(
-            "{}@vocal_tune t | clip: lead\n  amount: 0%\n  notes:\n    - at=0s length=0.1\n@track vocal | instrument: audio/clip\n",
+            "{}@vocal_tune t | clip: lead\n  amount: 0%\n    @0s length=0.1\n@track vocal | instrument: audio/clip\n",
             vocal_header()
         ));
         assert!(length.contains("vocal tune 't'.note[0].length"), "{length}");
@@ -5199,7 +5208,7 @@ mod tests {
     #[test]
     fn vocal_tune_anchors_must_be_strictly_ascending() {
         let text = messages(&format!(
-            "{}@vocal_tune t | clip: lead\n  amount: 0%\n  notes:\n    - at=1s tgt=A3\n    - at=0.5s tgt=A4\n@track vocal | instrument: audio/clip\n",
+            "{}@vocal_tune t | clip: lead\n  amount: 0%\n    @1s A3\n    @0.5s A4\n@track vocal | instrument: audio/clip\n",
             vocal_header()
         ));
         assert!(
@@ -5211,7 +5220,7 @@ mod tests {
     #[test]
     fn degree_targets_need_a_scale_and_a_track_needs_one_clip() {
         let no_scale = messages(
-            "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n  amount: 0%\n  notes:\n    - at=0s tgt=5@4\n@track vocal | instrument: audio/clip\n",
+            "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n  amount: 0%\n    @0s 5@4\n@track vocal | instrument: audio/clip\n",
         );
         assert!(
             no_scale.contains("a degree target needs a scale"),

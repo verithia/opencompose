@@ -27,11 +27,14 @@ impl<'a> Recorder<'a> {
         })
     }
     fn insert(&mut self, owner: SourceOwner, part: SourcePart, pair: &Pair<'_>) {
+        let span = pair.as_span();
+        self.insert_span(owner, part, span.start(), span.end());
+    }
+    fn insert_span(&mut self, owner: SourceOwner, part: SourcePart, start: usize, end: usize) {
         if self.error.is_some() {
             return;
         }
-        let span = pair.as_span();
-        let result = ByteSpan::checked(self.source, span.start(), span.end()).and_then(|span| {
+        let result = ByteSpan::checked(self.source, start, end).and_then(|span| {
             self.map.insert(
                 SourceSubject { owner, part },
                 span,
@@ -49,38 +52,69 @@ impl<'a> Recorder<'a> {
     }
     pub(super) fn project_header(&mut self, pair: &Pair<'_>) {
         self.insert(SourceOwner::Project, SourcePart::Whole, pair);
+        let mut properties = Vec::new();
         for child in pair.clone().into_inner() {
             match child.as_rule() {
                 Rule::string_literal => self.insert(SourceOwner::Project, SourcePart::Name, &child),
+                Rule::project_property_list => {
+                    properties.extend(child.into_inner());
+                }
                 Rule::project_property => {
                     if let Some(property) = child.into_inner().next() {
-                        let field = match property.as_rule() {
-                            Rule::tempo_prop => ProjectField::Tempo,
-                            Rule::time_sig_prop => ProjectField::TimeSignature,
-                            Rule::key_prop => ProjectField::Key,
-                            Rule::swing_prop => ProjectField::Swing,
-                            Rule::solo_mode_prop => ProjectField::SoloMode,
-                            Rule::mpe_prop => ProjectField::Mpe,
-                            Rule::export_prop => ProjectField::Export,
-                            Rule::live_resample_prop => ProjectField::LiveResample,
-                            Rule::automation_normalization_prop => {
-                                ProjectField::AutomationNormalization
-                            }
-                            Rule::picture_clock_prop => ProjectField::PictureClock,
-                            Rule::tempo_map_prop => ProjectField::TempoMap,
-                            Rule::time_sig_map_prop => ProjectField::TimeSignatureMap,
-                            Rule::key_map_prop => ProjectField::KeyMap,
-                            _ => continue,
-                        };
-                        self.insert(
-                            SourceOwner::Project,
-                            SourcePart::ProjectField(field),
-                            &property,
-                        );
+                        properties.push(property);
                     }
                 }
                 _ => {}
             }
+        }
+        let mut map_spans: std::collections::BTreeMap<ProjectField, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        for property in properties {
+            let field = match property.as_rule() {
+                Rule::tempo_prop => Some(ProjectField::Tempo),
+                Rule::time_sig_prop => Some(ProjectField::TimeSignature),
+                Rule::key_prop => Some(ProjectField::Key),
+                Rule::swing_prop => Some(ProjectField::Swing),
+                Rule::solo_mode_prop => Some(ProjectField::SoloMode),
+                Rule::mpe_prop => Some(ProjectField::Mpe),
+                Rule::export_prop => Some(ProjectField::Export),
+                Rule::live_resample_prop => Some(ProjectField::LiveResample),
+                Rule::automation_normalization_prop => Some(ProjectField::AutomationNormalization),
+                Rule::picture_clock_prop => Some(ProjectField::PictureClock),
+                Rule::project_point_line => {
+                    let value = property.clone().into_inner().nth(1);
+                    let field = match value.map(|value| value.as_rule()) {
+                        Some(Rule::time_signature) => ProjectField::TimeSignatureMap,
+                        Some(Rule::key_signature) => ProjectField::KeyMap,
+                        _ => ProjectField::TempoMap,
+                    };
+                    let span = property.as_span();
+                    map_spans
+                        .entry(field)
+                        .and_modify(|entry| {
+                            entry.0 = entry.0.min(span.start());
+                            entry.1 = entry.1.max(span.end());
+                        })
+                        .or_insert((span.start(), span.end()));
+                    None
+                }
+                _ => None,
+            };
+            if let Some(field) = field {
+                self.insert(
+                    SourceOwner::Project,
+                    SourcePart::ProjectField(field),
+                    &property,
+                );
+            }
+        }
+        for (field, (start, end)) in map_spans {
+            self.insert_span(
+                SourceOwner::Project,
+                SourcePart::ProjectField(field),
+                start,
+                end,
+            );
         }
     }
     pub(super) fn block(&mut self, owner: SourceOwner, pair: &Pair<'_>) {
@@ -107,17 +141,22 @@ impl<'a> Recorder<'a> {
                     state.named = true;
                 }
                 Rule::track_header
+                | Rule::track_prop_list
                 | Rule::bus_header
-                | Rule::track_inline_props
-                | Rule::track_inline_prop
+                | Rule::bus_prop_list
                 | Rule::pattern_inline_props
                 | Rule::pattern_inline_prop
                 | Rule::preset_content
+                | Rule::preset_prop_list
                 | Rule::bus_content
+                | Rule::audio_clip_prop_list
+                | Rule::audio_clip_content
                 | Rule::control_source_props
                 | Rule::control_source_prop
-                | Rule::vocal_tune_selector
-                | Rule::vocal_harmony_selector => self.fields(owner, child, state),
+                | Rule::vocal_tune_prop_list
+                | Rule::vocal_tune_body_item
+                | Rule::vocal_harmony_prop_list
+                | Rule::vocal_harmony_body_item => self.fields(owner, child, state),
                 Rule::instrument_prop => {
                     if let Some(value) = child.into_inner().next() {
                         self.insert(owner, SourcePart::Instrument, &value);
@@ -130,14 +169,6 @@ impl<'a> Recorder<'a> {
                 Rule::audio_clip_track_prop => self.reference(owner, ReferenceKind::Track, child),
                 Rule::vocal_tune_reference_prop => {
                     self.reference(owner, ReferenceKind::VocalReference, child)
-                }
-                Rule::vocal_tune_content => {
-                    // Only this top-level reference is in scope; note targets remain unmapped.
-                    if let Some(field) = child.into_inner().next()
-                        && field.as_rule() == Rule::vocal_tune_reference_prop
-                    {
-                        self.reference(owner, ReferenceKind::VocalReference, field);
-                    }
                 }
                 Rule::vocal_tune_selector_prop => {
                     let mut fields = child.into_inner();

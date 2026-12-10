@@ -69,7 +69,7 @@ fn the_four_position_forms_evaluate_and_round_trip_exactly() {
 fn bar_beat_uses_the_project_meter_in_4_4_and_6_8() {
     let marker = |meter: &str, position: &str| {
         let source = format!(
-            "@project\n  tempo: 120\n  time_signature: {meter}\n@marker point at {position}\n"
+            "@project\n  tempo: 120\n  time_signature: {meter}\n@marker point @{position}\n"
         );
         let project = oc_dsl::parse(&source).expect("marker position parses");
         project.markers[0]
@@ -84,12 +84,12 @@ fn bar_beat_uses_the_project_meter_in_4_4_and_6_8() {
     assert_eq!(marker("4/4", "17:1-16th"), Rational::new(255, 4).unwrap());
     assert_eq!(marker("6/8", "17:1-16th"), Rational::new(191, 4).unwrap());
 
-    let third = syntax_error("@project\n@marker bad at 1:2:3\n").2;
+    let third = syntax_error("@project\n@marker bad @1:2:3\n").2;
     assert!(third.contains("1:2+3*16th"), "{third}");
-    let zero_third = syntax_error("@project\n@marker bad at 1:2:0\n").2;
+    let zero_third = syntax_error("@project\n@marker bad @1:2:0\n").2;
     assert!(zero_third.contains("write `1:2`"), "{zero_third}");
     assert!(!zero_third.contains("0*16th"), "{zero_third}");
-    let decimal = syntax_error("@project\n@marker bad at 1:2.5\n").2;
+    let decimal = syntax_error("@project\n@marker bad @1:2.5\n").2;
     assert!(decimal.contains("1:2+8th"), "{decimal}");
 }
 
@@ -139,22 +139,22 @@ fn anchors_enforce_bar_and_beat_bounds_in_project_contexts() {
     let cases = [
         ("@project\n@section s [1:5 - 2:1]\n", "4/4", "beat 5"),
         (
-            "@project\n  time_signature: 6/8\n@marker m at 1:7\n",
+            "@project\n  time_signature: 6/8\n@marker m @1:7\n",
             "6/8",
             "beat 7",
         ),
         (
-            "@project\n  time_signature: 3/4\n@marker m at 0:1\n",
+            "@project\n  time_signature: 3/4\n@marker m @0:1\n",
             "3/4",
             "bar 0",
         ),
         (
-            "@project\n  time_signature: 3/4\n@marker m at 1:0\n",
+            "@project\n  time_signature: 3/4\n@marker m @1:0\n",
             "3/4",
             "beat 0",
         ),
         (
-            "@project\n  time_signature: 6/8\n  tempo_map:\n    1:7 = 120\n",
+            "@project\n  tempo: 120\n    @1:7 120\n  time_signature: 6/8\n",
             "6/8",
             "beat 7",
         ),
@@ -614,9 +614,9 @@ fn old_third_component_text_is_gone_from_position_messages_and_timing() {
 
 #[test]
 fn anchor_bounds_follow_the_meter_map_at_that_bar() {
-    let base = "@project\n  tempo: 120\n  time_signature: 4/4\n  time_sig_map:\n    3:1 = 7/8\n";
+    let base = "@project\n  tempo: 120\n  time_signature: 4/4\n    @3:1 7/8\n";
 
-    let accepted = oc_dsl::parse(&format!("{base}@marker seven_eight at 3:7\n"))
+    let accepted = oc_dsl::parse(&format!("{base}@marker seven_eight @3:7\n"))
         .expect("bar 3 follows the mapped 7/8 meter");
     assert_eq!(
         accepted.markers[0]
@@ -625,7 +625,7 @@ fn anchor_bounds_follow_the_meter_map_at_that_bar() {
             .unwrap(),
         Rational::from_i128(11)
     );
-    let accepted_earlier = oc_dsl::parse(&format!("{base}@marker earlier at 2:4\n"))
+    let accepted_earlier = oc_dsl::parse(&format!("{base}@marker earlier @2:4\n"))
         .expect("bar 2 still follows the base 4/4 meter");
     assert_eq!(
         accepted_earlier.markers[0]
@@ -635,20 +635,20 @@ fn anchor_bounds_follow_the_meter_map_at_that_bar() {
         Rational::from_i128(7)
     );
 
-    let (line, _, message) = syntax_error(&format!("{base}@marker bad at 3:8\n"));
-    assert_eq!(line, 6, "{message}");
+    let (line, _, message) = syntax_error(&format!("{base}@marker bad @3:8\n"));
+    assert_eq!(line, 5, "{message}");
     assert!(
         message.contains("beat 8") && message.contains("7/8") && message.contains("at bar 3"),
         "{message}"
     );
-    let (line, _, message) = syntax_error(&format!("{base}@marker earlier_bad at 2:5\n"));
-    assert_eq!(line, 6, "{message}");
+    let (line, _, message) = syntax_error(&format!("{base}@marker earlier_bad @2:5\n"));
+    assert_eq!(line, 5, "{message}");
     assert!(
         message.contains("beat 5") && message.contains("4/4") && message.contains("at bar 2"),
         "{message}"
     );
-    let (line, _, message) = syntax_error(&format!("{base}@marker after_bad at 3:0\n"));
-    assert_eq!(line, 6, "{message}");
+    let (line, _, message) = syntax_error(&format!("{base}@marker after_bad @3:0\n"));
+    assert_eq!(line, 5, "{message}");
     assert!(
         message.contains("beat 0") && message.contains("7/8"),
         "{message}"
@@ -826,7 +826,7 @@ fn near_miss_units_outside_positions_are_located_errors() {
     assert!(message.contains("write `96`"), "{message}");
 
     let (line, _, message) =
-        syntax_error("@project\n@track t | instrument: synth/pad\n  mix: vol=-3db\n");
+        syntax_error("@project\n@track t | instrument: synth/pad\n  mix: | vol: -3db\n");
     assert_eq!(line, 3);
     assert!(message.contains("dB"), "{message}");
 
@@ -944,7 +944,7 @@ fn unit_division_preserves_duration_coefficients_dots_and_positions() {
 
 #[test]
 fn header_property_order_does_not_reject_widened_meter_positions() {
-    let source = "@project\n  time_signature: 3/4\n  tempo_map:\n    3:4 = 90 bpm\n  time_sig_map:\n    2:1 = 4/4\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 4:1]\n    C4 q\n";
+    let source = "@project\n  tempo: 120\n    @3:4 90\n  time_signature: 3/4\n    @2:1 4/4\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 4:1]\n    C4 q\n";
     let project = oc_dsl::parse(source).expect("tempo map resolves against the full meter map");
     assert_eq!(project.properties.tempo_map[0].position.bar, 3);
     let text = oc_dsl::serialize(&project);
@@ -957,7 +957,7 @@ fn header_property_order_does_not_reject_widened_meter_positions() {
 fn meter_changes_must_stay_on_bar_boundaries() {
     for bad in ["1:1+8th", "4q"] {
         let source = format!(
-            "@project\n  time_sig_map:\n    {bad} = 3/4\n@track t | instrument: piano/acoustic_grand\n"
+            "@project\n  time_signature: 4/4\n    @{bad} 3/4\n@track t | instrument: piano/acoustic_grand\n"
         );
         let project = oc_dsl::parse(&source).unwrap();
         assert!(
@@ -987,7 +987,7 @@ fn serializer_uses_new_start_beat_when_an_exact_position_is_stale() {
 #[test]
 fn mixed_time_positions_use_the_clock_and_placement_tempo() {
     let project = oc_dsl::parse(
-        "@project\n  tempo: 120\n  time_signature: 4/4\n  tempo_map:\n    2:1 = 60 bpm\n@track t | instrument: piano/acoustic_grand\n  @phrase p [2:1 - 3:1]\n    @1q-750ms C4 q\n",
+        "@project\n  tempo: 120\n    @2:1 60\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  @phrase p [2:1 - 3:1]\n    @1q-750ms C4 q\n",
     )
     .unwrap();
     let event = &project.tracks[0].phrases[0].events[0];

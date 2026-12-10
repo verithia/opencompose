@@ -276,7 +276,7 @@ mod tests {
     @0 C2 q mf
     @1 C2 q mf
 @track keys | preset: voice, instrument: synth/keys
-  mix: pan=0.3
+  mix: | pan: 0.3
   clip: keys [1:1 - 2:1]
   clip: keys [4:1 - 5:1]
   automation: brightness {1:1=30%, 4:1=70%}
@@ -290,7 +290,7 @@ mod tests {
   pad kick | gain: 6dB, tune: {index}, decay: 0.1s, one_shot: true
   layer kick | low: 1, high: 127, sample: "tests/fixtures/sampler/tone.flac"
 @track drums{index} | preset: hits{index}, instrument: drums/drumkit
-  mix: pan=0.1
+  mix: | pan: 0.1
   clip: beat [1:1 - 2:1]
   clip: beat [4:1 - 5:1]
 "#

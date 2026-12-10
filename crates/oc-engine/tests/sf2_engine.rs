@@ -76,12 +76,12 @@ fn two_font_project(left_font: &Path, right_font: &Path) -> String {
   file: "{right}"
 
 @track left | preset: left_font, instrument: piano/acoustic_grand
-  mix: pan=-1
+  mix: | pan: -1
   @phrase held [1:1 - 2:1]
     C4 w ff
 
 @track right | preset: right_font, instrument: piano/acoustic_grand
-  mix: pan=1
+  mix: | pan: 1
   @phrase held [1:1 - 2:1]
     E4 w ff
 "#,

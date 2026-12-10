@@ -372,19 +372,19 @@ mod tests {
     - gain: factor=1
   automation: fx1.factor [ppq=48000] {1:1=0.25, 1:1+1/200q=0.75}
 @track left | instrument: audio/clip
-  mix: pan_law=balance
+  mix: | pan_law: balance
   effects:
     - gain: factor=1
 @track right | instrument: audio/clip
-  mix: pan_law=balance, output=return
+  mix: | pan_law: balance, output: return
 @bus return
   routes: [master]
   effects:
     - gain: factor=1
 @control_link linked
   from: lane(feeder, "fx1.factor")
-  -> track: left param: fx1.factor formula: linear
-  -> track: return param: fx1.factor formula: inverted
+  -> track: left, param: fx1.factor, formula: linear
+  -> track: return, param: fx1.factor, formula: inverted
 "#;
 
     fn project() -> Project {
@@ -462,7 +462,7 @@ mod tests {
             .replace("formula: linear\n", "formula: midi_unit\n")
             .replace(
                 "formula: inverted\n",
-                "formula: midi_centered mapping(linear, scale=2)\n",
+                "formula: midi_centered, mapping(linear, scale=2)\n",
             );
         let project = oc_dsl::parse(&source).unwrap();
         oc_dsl::validate(&project).unwrap();
@@ -626,7 +626,7 @@ mod tests {
         let authored = SOURCE
             .replace("1:1=0.25", "1:1=0.25 curve=stairs")
             .replace("[ppq=48000]", "[ppq=48000] smoothing=2ms")
-            .replace("formula: linear", "formula: exponential smoothing: 4ms");
+            .replace("formula: linear", "formula: exponential, smoothing: 4ms");
         let project = oc_dsl::parse(&authored).unwrap();
         let mut graph =
             AudioGraph::try_from_project_with_source_latencies(&project, RATE, &[]).unwrap();
@@ -654,7 +654,7 @@ mod tests {
     fn link_mapping_converts_the_formula_result_before_writing_effect_units() {
         let authored = SOURCE.replace(
             "formula: inverted",
-            "formula: inverted mapping(linear, scale=2, offset=0.25)",
+            "formula: inverted, mapping(linear, scale=2, offset=0.25)",
         );
         let project = oc_dsl::parse(&authored).unwrap();
         oc_dsl::validate(&project).unwrap();

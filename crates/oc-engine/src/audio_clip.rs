@@ -1452,7 +1452,7 @@ mod tests {
     /// shape of the envelope is readable straight from the buffer.
     fn render_envelope(envelope: Option<&str>, interpolation: &str) -> Vec<f32> {
         let line = envelope
-            .map(|points| format!("  gain_envelope: {points}\n"))
+            .map(|points| format!("  gain_envelope:\n{points}"))
             .unwrap_or_default();
         let text = format!(
             "@project \"Envelope\"\n  tempo: 120\n@audio_clip clip [1:1 - 2:1] | track: tape\n  file: \"clip.wav\"\n{line}{interpolation}@track tape | instrument: audio/clip\n"
@@ -1470,7 +1470,7 @@ mod tests {
 
     #[test]
     fn a_gain_envelope_renders_quieter_in_the_middle_than_at_the_ends() {
-        let mixed = render_envelope(Some("0:0dB, 0.5:-6dB, 1:0dB"), "");
+        let mixed = render_envelope(Some("    @0s 0dB\n    @0.5s -6dB\n    @1s 0dB\n"), "");
         let frames = mixed.len() / 2;
         let head = mixed[0];
         let middle = mixed[(frames / 2) * 2];
@@ -1488,7 +1488,7 @@ mod tests {
 
     #[test]
     fn linear_amplitude_gain_envelope_renders_a_linear_ramp() {
-        let points = Some("0:-24.082399653118497dB, 1:0dB");
+        let points = Some("    @0s -24.082399653118497dB\n    @1s 0dB\n");
         let linear = render_envelope(points, "  gain_envelope_interpolation: linear_amplitude\n");
         let decibels = render_envelope(points, "");
         let midpoint = linear.len() / 2;

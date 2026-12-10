@@ -139,6 +139,8 @@ fn sfizz_state_encodes_canonical_project_relative_sfz_path() {
     let sfz = root.join("instruments/test.sfz");
     std::fs::write(&sfz, "<region> sample=*sine\n").unwrap();
     let preset = PresetDef {
+        create_from: None,
+        state: None,
         name: "Test sfizz".to_string(),
         source: Some("sample".to_string()),
         plugin: Some("sfizz".to_string()),

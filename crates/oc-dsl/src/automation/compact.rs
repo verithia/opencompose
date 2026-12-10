@@ -539,7 +539,7 @@ mod tests {
                 .any(|e| e.to_string().contains("recipient range"))
         );
         let hosted = source
-            .replace("gain: factor=1", "plugin:\"vst3.test.fake\"")
+            .replace("gain: factor=1", "plugin(\"vst3.test.fake\")")
             .replace("gain.factor", "fx1.Cutoff")
             .replace("scale=1", "scale=2");
         assert!(

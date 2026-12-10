@@ -18,9 +18,8 @@ fn named_macro_resolves_an_inherited_synth_and_round_trips() {
   routes: [master]
   effects:
     - gain: factor=1
-@control_link spread
-  from: macro(8, "Macro bank")
-  -> track: Return param: fx1.factor formula: inverted mapping(linear, scale=2)
+@control_link spread | from: macro(8, "Macro bank")
+  -> track: Return, param: fx1.factor, formula: inverted, mapping(linear, scale=2)
 "#;
     let project = parse(text).unwrap();
     oc_dsl::validate(&project).unwrap();
@@ -59,9 +58,8 @@ fn mixer_link_mapping_round_trips_and_refuses_unsupported_sources() {
   routes: [master]
   effects:
     - dynamic_eq: low_cut_enabled=true
-@control_link tone
-  from: lane(control, "fx1.factor")
-  -> track: return param: fx1.low_cut_freq formula: linear mapping(exponential, curvature=2, scale=8000, offset=20) smoothing: 8ms
+@control_link tone | from: lane(control, "fx1.factor")
+  -> track: return, param: fx1.low_cut_freq, formula: linear, mapping(exponential, curvature=2, scale=8000, offset=20), smoothing: 8ms
 "#;
     let project = oc_dsl::parse(text).unwrap();
     oc_dsl::validate(&project).unwrap();
@@ -171,10 +169,9 @@ fn parses_fan_out_and_round_trips() {
 
 @track Lead | instrument: synth/lead
 
-@control_link drive
-  from: cc(74)
-  -> track: Lead param: filter.cutoff formula: midi_unit smoothing: 8ms
-  -> track: Lead param: "Filter Cutoff" formula: midi_centered
+@control_link drive | from: cc(74)
+  -> track: Lead, param: filter.cutoff, formula: midi_unit, smoothing: 8ms
+  -> track: Lead, param: "Filter Cutoff", formula: midi_centered
 "#;
     let project = parse(source).expect("fan-out parses");
     assert_eq!(project.properties.control_links.len(), 1);
@@ -205,8 +202,8 @@ fn parses_fan_out_and_round_trips() {
 }
 
 #[test]
-fn legacy_single_target_spelling_is_one_entry_fan_out() {
-    let source = r#"@project "Legacy"
+fn legacy_single_target_spelling_is_refused() {
+    let legacy = r#"@project "Legacy"
   tempo: 120
   time_signature: 4/4
 
@@ -216,7 +213,18 @@ fn legacy_single_target_spelling_is_one_entry_fan_out() {
   from: macro(3)
   target: track: Lead param: cutoff formula: exponential smoothing: 12ms
 "#;
-    let project = parse(source).expect("legacy spelling parses");
+    assert!(parse(legacy).is_err(), "legacy target spelling is removed");
+
+    let source = r#"@project "Legacy"
+  tempo: 120
+  time_signature: 4/4
+
+@track Lead | instrument: synth/lead
+
+@control_link drive | from: macro(3)
+  -> track: Lead, param: cutoff, formula: exponential, smoothing: 12ms
+"#;
+    let project = parse(source).expect("arrow spelling parses");
     let link = &project.properties.control_links[0];
     assert_eq!(link.targets.len(), 1);
     assert_eq!(
@@ -256,10 +264,9 @@ fn validator_rejects_midi_formula_on_a_macro_and_duplicate_rows() {
 
 @track Lead | instrument: synth/lead
 
-@control_link drive
-  from: macro(1)
-  -> track: Lead param: cutoff formula: midi_unit
-  -> track: Lead param: cutoff formula: linear
+@control_link drive | from: macro(1)
+  -> track: Lead, param: cutoff, formula: midi_unit
+  -> track: Lead, param: cutoff, formula: linear
 "#,
     )
     .expect("parses; the validator owns the semantic rules");

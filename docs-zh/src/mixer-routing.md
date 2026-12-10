@@ -213,11 +213,11 @@ audible(track) = !track.mute
 ## DSL
 
 ```ocp
-@track keys | instrument: synth/lead_square
-  mix: vol=-6dB, pan=0.25, send(space=-6dB, pre), send(delay=25%, pan=-0.4), polarity=invert, display_name="Keys Wide", color="#ff8800", solo_safe=true
+@track keys | instrument: synth/lead_square, color: "#ff8800"
+  mix: | vol: -6dB, pan: 0.25, send(space: -6dB, pre), send(delay: 25%, pan: -0.4), polarity: invert, display_name: "Keys Wide", solo_safe: true
 
 @bus space
-  mix: vol=-3dB, mute=false, solo=true
+  vol: -3dB
   routes: [master]
 @bus delay
   routes: [master]
@@ -370,7 +370,7 @@ delay(src -> dst) = max(0, latency(dst) - effective(src))
 @bus wet
   routes: [master]
   effects:
-    - plugin:"vst2.vendor.effect": state_file="wet.fxb", host_recreate_on_rewind=true
+    - plugin("vst2.vendor.effect"): state_file="wet.fxb", host_recreate_on_rewind=true
 ```
 
 播放会等新实例就绪后再发送音频。正常播放和向前定位保留当前实例。

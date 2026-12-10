@@ -82,9 +82,9 @@ OpenCompose 工程是一个扩展名为 `.ocp` 的 UTF-8 文本文件。语法�
 `@marker` 为时间线上的一个点命名。名称可以是字符串或裸标识符，位置使用常规的 `bar:beat:subdivision` 写法。
 
 ```ocp
-@marker "Verse 2" at 9:1
+@marker "Verse 2" @9:1
 
-@marker outro at 41:1+8th
+@marker outro @41:1+8th
 ```
 
 标记只是注释，从不改变渲染结果。标记按书写顺序随工程保存，可以放在最后一段音频之后。没有标记的工程不会写出任何标记行。见[标记与循环区域](markers.md)。
@@ -129,7 +129,7 @@ OpenCompose 工程是一个扩展名为 `.ocp` 的 UTF-8 文本文件。语法�
 
 ```ocp
 @track drums | instrument: drumkit, preset: basic
-  @pattern beat [1:1 - 3:1] x2
+  @pattern beat [1:1 - 3:1], x2
     kick  1:0 ff
     snare 2:0 f
 ```
@@ -140,7 +140,7 @@ OpenCompose 工程是一个扩展名为 `.ocp` 的 UTF-8 文本文件。语法�
 
 ```ocp
 @track keys | instrument: piano/acoustic_grand, preset: keys
-  clip: keys_verse [1:1 - 5:1] offset: 1q loop: 2q
+  clip: keys_verse [1:1 - 5:1], offset: 1q, loop: 2q
 ```
 
 `offset:` 隐藏乐段开头相应数量的四分音符。片段的起点、终点和长度保持不变，于是乐句相对节拍移动，而块的位置不动。被隐藏的开头是静音的：在其中开始的音符不会发声，那里的踏板标记也会被丢弃。如果片段已经显示了整个乐段，就不能再滑移。
@@ -155,12 +155,10 @@ OpenCompose 工程是一个扩展名为 `.ocp` 的 UTF-8 文本文件。语法�
 
 ```ocp
 @track keys | instrument: piano/acoustic_grand
-  clip: keys_verse [1:1 - 9:1] id: c1
-  clip: keys_verse [9:1 - 17:1] id: c2
+  clip: keys_verse [1:1 - 9:1], id: c1
+  clip: keys_verse [9:1 - 17:1], id: c2
 
-@group g1 {
-  members: c1, c2
-}
+@group g1 | members: [c1, c2]
 ```
 
 一个组至少包含两个片段。每个成员必须指向带有该标识符的片段，标识符在整个工程中唯一。只有当某个组引用一个片段时，该片段的标识符才存在。删除或拆分片段会把它从所有组中移除；成员少于两个的组会连同它持有的标识符一起被删除。没有组的工程不含任何组行。
@@ -403,7 +401,7 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 
 ```ocp
 @track bass | instrument: synth/bass
-  mix: control(kick_env=-12dB)
+  mix: | control(kick_env: -12dB)
 ```
 
 `control(...)` 中的值是深度，即控制值满时的增益变化。负值压低，正值提升。这个推子动作在推子之后逐采样应用，所以增益可以和底鼓瞬态在同一个采样上变化。推子前发送在它之前取信号。
@@ -432,8 +430,8 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 ```ocp
 @control_link swell
   from: cc(1, 11)
-  -> track: pad param: filter.cutoff formula: exponential smoothing: 20ms
-  -> track: lead param: filter.cutoff formula: linear
+  -> track: pad, param: filter.cutoff, formula: exponential, smoothing: 20ms
+  -> track: lead, param: filter.cutoff, formula: linear
 ```
 
 `from:` 接受三种源：
@@ -516,7 +514,7 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 
 ```ocp
 @track lead | instrument: synth/lead_square, preset: lead, channel: 1
-  mix: vol=-6dB, pan=0.15, send(hall=12%), polarity=normal
+  mix: | vol: -6dB, pan: 0.15, send(hall: 12%), polarity: normal
   effects:
     - compression: ratio=3:1, threshold=-12dB
   automation: brightness {5:1=40%, 7:1=70%}
@@ -554,7 +552,7 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 
 ```ocp
 @bus hall
-  mix: vol=-6dB, mute=false, solo=false
+  vol: -6dB
   routes: [master]
   effects:
     - reverb: decay=2.4s, mix=100%
@@ -602,14 +600,17 @@ effects:
   file: "media/intro.flac"       // relative to the .ocp file
   offset: 250ms                  // trim from the start
   gain: -3dB
-  gain_envelope: 0:0dB, 0.5:-6dB, 1:0dB  // relative to gain, position 0..1
+  gain_envelope: // relative to gain, position 0..1
+    @0s 0dB
+    @0.5s -6dB
+    @1s 0dB
   fade_in: 5ms
   fade_out: 1.5s
   crossfade: 10ms
   stretch: 1.25                  // output length = media length x 1.25
   mode: musical                  // off | percussive | musical
   tempo_follow: false            // derive the ratio from the range instead
-  pitch: -2                      // semitones, fractional allowed, -24..=+24
+  pitch: -2st                      // semitones, fractional allowed, -24..=+24
 
 @audio_clip take2 [1:1 - 3:1] | track: tape
   file: "media/take-vox-2.wav"
@@ -618,7 +619,7 @@ effects:
   muted: true                          // keep it, but play nothing
 
 @track tape | instrument: audio/clip
-  mix: vol=-6dB
+  mix: | vol: -6dB
 ```
 
 | 字段 | 含义 | 默认 |
@@ -658,10 +659,9 @@ effects:
   scale: A major
   amount: 60%
   vibrato: flatten
-  notes:
-    - at=0.480s tgt=A3 amount=100% vibrato=preserve
-    - at=2.013s tgt=+2st
-    - at=5.470s tgt=5@4 bypass=true
+    @0.480s A3 amount=100% vibrato=preserve
+    @2.013s +2st
+    @5.470s 5@4 bypass=true
 ```
 
 该块还为没有保存目标的音符设定自动策略：
@@ -768,20 +768,20 @@ effects:
     hihat 2:2 mf articulation=open
 
 @track keys | instrument: piano/acoustic_grand, preset: keys
-  mix: vol=-3dB, pan=-0.1, send(hall=20%)
+  mix: | vol: -3dB, pan: -0.1, send(hall: 20%)
   clip: keys_verse [1:1 - 9:1]
 
 @track lead | instrument: synth/lead_square, preset: lead
-  mix: vol=-6dB, pan=0.15, send(hall=12%)
+  mix: | vol: -6dB, pan: 0.15, send(hall: 12%)
   clip: lead_hook [5:1 - 9:1]
   automation: cutoff {5:1=40%, 7:1=70%, 8:1=50%}
 
 @track drums | instrument: drums/acoustic_kit, preset: tight_drums
-  mix: vol=-2dB
+  mix: | vol: -2dB
   clip: groove [1:1 - 9:1]
 
 @bus hall
-  mix: vol=-6dB
+  vol: -6dB
   routes: [master]
   effects:
     - reverb: decay=2.4s, mix=100%

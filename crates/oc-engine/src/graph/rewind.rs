@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn an_invalid_recreation_leaves_the_prepared_graph_running() {
         let mut project = oc_dsl::parse(
-            "@project\n@track carrier | instrument: audio/clip\n  mix: pan_law=balance\n  effects:\n    - gain: factor=0.5\n",
+            "@project\n@track carrier | instrument: audio/clip\n  mix: | pan_law: balance\n  effects:\n    - gain: factor=0.5\n",
         )
         .unwrap();
         let mut graph =
@@ -362,7 +362,7 @@ mod tests {
     #[test]
     fn unmarked_mixer_uses_the_normal_reset_path() {
         let project = oc_dsl::parse(
-            "@project\n@track carrier | instrument: audio/clip\n  mix: pan_law=balance\n  effects:\n    - gain: factor=0.5\n",
+            "@project\n@track carrier | instrument: audio/clip\n  mix: | pan_law: balance\n  effects:\n    - gain: factor=0.5\n",
         )
         .unwrap();
         let mut graph =

@@ -99,7 +99,7 @@ fn serialize_marker_with(
     out: &mut String,
 ) {
     out.push_str(&format!(
-        "@marker {} at {}\n",
+        "@marker {} @{}\n",
         format_name(&marker.name),
         format_position(&marker.position, PositionContext::Project, properties)
     ));
@@ -124,47 +124,45 @@ pub fn serialize_effects_to(effects: &[Effect], out: &mut String) {
 /// depend on: tempo, meter, meter map and tempo map.
 pub(crate) fn serialize_position_header(properties: &ProjectProperties) -> String {
     let mut out = String::from("@project\n");
-    out.push_str(&format!(
-        "  tempo: {}\n  time_signature: {}/{}\n",
-        format_number(properties.tempo),
-        properties.time_signature.numerator,
-        properties.time_signature.denominator
-    ));
-    write_position_maps(properties, &mut out);
+    write_position_lines(properties, &mut out);
     out.push('\n');
     out
 }
 
 pub(crate) fn serialize_position_maps(properties: &ProjectProperties) -> String {
     let mut out = String::new();
-    write_position_maps(properties, &mut out);
+    write_position_lines(properties, &mut out);
     out
 }
 
-fn write_position_maps(properties: &ProjectProperties, out: &mut String) {
-    if !properties.time_sig_map.is_empty() {
-        out.push_str("  time_sig_map:\n");
-        for point in &properties.time_sig_map {
-            out.push_str(&format!(
-                "    {} = {}/{}\n",
-                format_position(&point.position, PositionContext::Project, Some(properties)),
-                point.numerator,
-                point.denominator
-            ));
-        }
+fn write_position_lines(properties: &ProjectProperties, out: &mut String) {
+    out.push_str(&format!("  tempo: {}\n", format_number(properties.tempo)));
+    for point in &properties.tempo_map {
+        out.push_str(&format!(
+            "    @{} {}\n",
+            format_position(&point.position, PositionContext::Project, Some(properties)),
+            format_number(point.bpm)
+        ));
     }
-    if !properties.tempo_map.is_empty() {
-        out.push_str("  tempo_map:\n");
-        for point in &properties.tempo_map {
+    out.push_str(&format!(
+        "  time_signature: {}/{}\n",
+        properties.time_signature.numerator, properties.time_signature.denominator
+    ));
+    for point in &properties.time_sig_map {
+        out.push_str(&format!(
+            "    @{} {}/{}\n",
+            format_position(&point.position, PositionContext::Project, Some(properties)),
+            point.numerator,
+            point.denominator
+        ));
+    }
+    if let Some(key) = &properties.key {
+        out.push_str(&format!("  key: {}\n", format_key(key)));
+        for point in &properties.key_map {
             out.push_str(&format!(
-                "    {}{} = {} bpm\n",
+                "    @{} {}\n",
                 format_position(&point.position, PositionContext::Project, Some(properties)),
-                if point.offset_quarters == 0.0 {
-                    String::new()
-                } else {
-                    format!(" + {}q", point.offset_quarters)
-                },
-                format_number(point.bpm)
+                format_key(&point.key)
             ));
         }
     }
@@ -180,44 +178,33 @@ pub fn serialize(project: &Project) -> String {
     }
 
     // Project header
+    out.push_str("@project");
     if let Some(name) = &project.name {
-        out.push_str(&format!("@project \"{}\"\n", name));
-    } else {
-        out.push_str("@project\n");
+        out.push_str(&format!(" \"{}\"", escape_quotes(name)));
     }
-    out.push_str(&format!(
-        "  tempo: {}\n",
-        format_number(project.properties.tempo)
-    ));
-    out.push_str(&format!(
-        "  time_signature: {}/{}\n",
-        project.properties.time_signature.numerator, project.properties.time_signature.denominator
-    ));
-    if let Some(key) = &project.properties.key {
-        out.push_str(&format!("  key: {}\n", format_key(key)));
-    }
+    let mut header_properties = Vec::new();
     if let Some(swing) = project.properties.swing {
-        out.push_str(&format!("  swing: {}%\n", format_number(swing)));
+        header_properties.push(format!("swing: {}%", format_number(swing)));
     }
     if project.properties.swing_subdivision == crate::ast::SwingSubdivision::Sixteenth {
-        out.push_str("  swing_subdivision: 16th\n");
+        header_properties.push("swing_subdivision: 16th".to_string());
     }
     if !project.properties.solo_mode.is_both() {
-        out.push_str(&format!("  solo_mode: {}\n", project.properties.solo_mode));
+        header_properties.push(format!("solo_mode: {}", project.properties.solo_mode));
     }
-    if let Some(mpe) = &project.properties.mpe {
-        let mut settings = Vec::new();
-        if let Some(range) = mpe.lower {
-            settings.push(format!("lower: {}-{}", range.first, range.last));
-        }
-        if let Some(range) = mpe.upper {
-            settings.push(format!("upper: {}-{}", range.first, range.last));
-        }
-        if let Some(range) = mpe.bend_range {
-            settings.push(format!("bend_range: {}", format_number(range)));
-        }
-        out.push_str(&format!("  mpe: {{{}}}\n", settings.join(", ")));
+    if let Some(step) = project.properties.live_resample {
+        header_properties.push(format!("live_resample: {step}"));
     }
+    if let Some(version) = project.properties.automation_normalization {
+        header_properties.push(format!("automation_normalization: {version}"));
+    }
+    if !header_properties.is_empty() {
+        out.push_str(&format!(" | {}", header_properties.join(", ")));
+    }
+    out.push('\n');
+
+    write_position_lines(&project.properties, &mut out);
+
     if let Some(export) = &project.properties.export {
         let mut settings = format!(
             "container: {}, wav: {{depth: {}, dither: {}}}",
@@ -250,77 +237,29 @@ pub fn serialize(project: &Project) -> String {
         }
         out.push_str(&format!("  export: {{{settings}}}\n"));
     }
-    if let Some(step) = project.properties.live_resample {
-        out.push_str(&format!("  live_resample: {step}\n"));
-    }
-    if let Some(version) = project.properties.automation_normalization {
-        out.push_str(&format!("  automation_normalization: {version}\n"));
-    }
-
-    if let Some(clock) = &project.properties.picture_clock {
-        out.push_str("  ");
-        out.push_str(&picture_clock_property(clock));
-        out.push('\n');
-    }
-    // Tempo map
-    if !project.properties.tempo_map.is_empty() {
-        out.push_str("  tempo_map:\n");
-        for pt in &project.properties.tempo_map {
-            out.push_str(&format!(
-                "    {}{} = {} bpm\n",
-                format_position(
-                    &pt.position,
-                    PositionContext::Project,
-                    Some(&project.properties)
-                ),
-                if pt.offset_quarters == 0.0 {
-                    String::new()
-                } else {
-                    format!(" + {}q", pt.offset_quarters)
-                },
-                format_number(pt.bpm)
-            ));
+    if let Some(mpe) = &project.properties.mpe {
+        let mut settings = Vec::new();
+        if let Some(range) = mpe.lower {
+            settings.push(format!("lower: {}-{}", range.first, range.last));
         }
-    }
-
-    // Time signature map
-    if !project.properties.time_sig_map.is_empty() {
-        out.push_str("  time_sig_map:\n");
-        for pt in &project.properties.time_sig_map {
-            out.push_str(&format!(
-                "    {} = {}/{}\n",
-                format_position(
-                    &pt.position,
-                    PositionContext::Project,
-                    Some(&project.properties)
-                ),
-                pt.numerator,
-                pt.denominator
-            ));
+        if let Some(range) = mpe.upper {
+            settings.push(format!("upper: {}-{}", range.first, range.last));
         }
+        if let Some(range) = mpe.bend_range {
+            settings.push(format!("bend_range: {}", format_number(range)));
+        }
+        out.push_str(&format!("  mpe: {{{}}}\n", settings.join(", ")));
     }
-
     if !project.properties.playlist_rows.is_empty() {
         out.push_str("  playlist_rows:\n");
         for (row, name) in &project.properties.playlist_rows {
             out.push_str(&format!("    {row} = \"{}\"\n", escape_quotes(name)));
         }
     }
-
-    // Key map
-    if !project.properties.key_map.is_empty() {
-        out.push_str("  key_map:\n");
-        for pt in &project.properties.key_map {
-            out.push_str(&format!(
-                "    {} = {}\n",
-                format_position(
-                    &pt.position,
-                    PositionContext::Project,
-                    Some(&project.properties)
-                ),
-                format_key(&pt.key)
-            ));
-        }
+    if let Some(clock) = &project.properties.picture_clock {
+        out.push_str("  ");
+        out.push_str(&picture_clock_property(clock));
+        out.push('\n');
     }
 
     // Audio-derived control sources, before the tracks that consume them.
@@ -385,15 +324,12 @@ pub fn serialize(project: &Project) -> String {
     // group names its members by identifier rather than by position.
     for group in &project.groups {
         out.push('\n');
-        out.push_str(&format!("@group {} {{\n", format_name(&group.id)));
-        out.push_str("  members:");
-        for (index, member) in group.members.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(" {}", format_name(member)));
-        }
-        out.push_str("\n}\n");
+        let members: Vec<String> = group.members.iter().map(|m| format_name(m)).collect();
+        out.push_str(&format!(
+            "@group {} | members: [{}]\n",
+            format_name(&group.id),
+            members.join(", ")
+        ));
     }
 
     // Tracks
@@ -422,238 +358,250 @@ fn serialize_audio_clip(
     properties: Option<&ProjectProperties>,
     out: &mut String,
 ) {
-    out.push_str(&format!(
-        "@audio_clip {} [{} - {}] | track: {}\n",
-        format_name(&clip.name),
-        format_position(&clip.time_range.start, PositionContext::Project, properties),
-        format_position(&clip.time_range.end, PositionContext::Project, properties),
-        format_name(&clip.track)
-    ));
-    out.push_str(&format!("  file: \"{}\"\n", clip.file));
+    let mut props = Vec::new();
+    props.push(format!("track: {}", format_name(&clip.track)));
+    props.push(format!("file: \"{}\"", escape_quotes(&clip.file)));
     if let Some(lane) = clip.playlist_lane {
-        out.push_str(&format!("  playlist_lane: {lane}\n"));
+        props.push(format!("playlist_lane: {lane}"));
     }
-    for (field, value) in [
-        ("placement_start", clip.placement.start_offset_seconds),
-        ("placement_end", clip.placement.end_offset_seconds),
-        ("stereo_offset", clip.stereo_offset_seconds),
-    ] {
-        if value != 0.0 {
-            out.push_str(&format!("  {field}: {}s\n", format_number(value)));
-        }
+    if clip.placement.start_offset_seconds != 0.0 {
+        props.push(format!(
+            "placement_start: {}s",
+            format_number(clip.placement.start_offset_seconds)
+        ));
     }
     if clip.placement.start_quantization == AudioClipStartQuantization::Nearest {
-        out.push_str("  placement_start_quantization: nearest\n");
+        props.push("placement_start_quantization: nearest".to_string());
+    }
+    if clip.placement.end_offset_seconds != 0.0 {
+        props.push(format!(
+            "placement_end: {}s",
+            format_number(clip.placement.end_offset_seconds)
+        ));
     }
     if clip.offset_seconds != 0.0 {
-        out.push_str(&format!(
-            "  offset: {}s\n",
-            format_number(clip.offset_seconds)
+        props.push(format!("offset: {}s", format_number(clip.offset_seconds)));
+    }
+    if clip.stereo_offset_seconds != 0.0 {
+        props.push(format!(
+            "stereo_offset: {}s",
+            format_number(clip.stereo_offset_seconds)
         ));
     }
     if clip.loop_seconds != 0.0 {
-        out.push_str(&format!("  loop: {}s\n", format_number(clip.loop_seconds)));
+        props.push(format!("loop: {}s", format_number(clip.loop_seconds)));
     }
     if clip.gain_db != 0.0 {
-        out.push_str(&format!("  gain: {}dB\n", format_signed(clip.gain_db)));
+        props.push(format!("gain: {}dB", format_signed(clip.gain_db)));
     }
     if clip.fade_in_seconds != 0.0 {
-        out.push_str(&format!(
-            "  fade_in: {}s\n",
-            format_number(clip.fade_in_seconds)
-        ));
+        props.push(format!("fade_in: {}s", format_number(clip.fade_in_seconds)));
     }
     if clip.fade_out_seconds != 0.0 {
-        out.push_str(&format!(
-            "  fade_out: {}s\n",
+        props.push(format!(
+            "fade_out: {}s",
             format_number(clip.fade_out_seconds)
         ));
     }
-    for (field, curve) in [
-        ("fade_in_curve", clip.fade_curves.fade_in),
-        ("fade_out_curve", clip.fade_curves.fade_out),
-    ] {
-        if let Some(points) = curve {
-            let [x1, y1, x2, y2] = points.map(format_number);
-            out.push_str(&format!("  {field}: bezier({x1}, {y1}, {x2}, {y2})\n"));
-        }
+    if let Some(points) = clip.fade_curves.fade_in {
+        let [x1, y1, x2, y2] = points.map(format_number);
+        props.push(format!("fade_in_curve: bezier({x1}, {y1}, {x2}, {y2})"));
+    }
+    if let Some(points) = clip.fade_curves.fade_out {
+        let [x1, y1, x2, y2] = points.map(format_number);
+        props.push(format!("fade_out_curve: bezier({x1}, {y1}, {x2}, {y2})"));
     }
     if clip.invert {
-        out.push_str("  invert: true\n");
+        props.push("invert: true".to_string());
     }
     if clip.reverse {
-        out.push_str("  reverse: true\n");
+        props.push("reverse: true".to_string());
     }
     if clip.crossfade_seconds != 0.0 {
-        out.push_str(&format!(
-            "  crossfade: {}s\n",
+        props.push(format!(
+            "crossfade: {}s",
             format_number(clip.crossfade_seconds)
         ));
     }
     if clip.gain_envelope_interpolation == ClipGainInterpolation::LinearAmplitude {
-        out.push_str("  gain_envelope_interpolation: linear_amplitude\n");
+        props.push("gain_envelope_interpolation: linear_amplitude".to_string());
     }
+    if clip.stretch != 1.0 {
+        props.push(format!("stretch: {}", format_number(clip.stretch)));
+    }
+    if clip.stretch_mode != StretchMode::Musical {
+        props.push(format!("mode: {}", clip.stretch_mode.as_str()));
+    }
+    if clip.bypass_processing {
+        props.push("bypass_processing: true".to_string());
+    }
+    if clip.tempo_follow {
+        props.push("tempo_follow: true".to_string());
+    }
+    if clip.pitch != 0.0 {
+        props.push(format!("pitch: {}st", format_signed(clip.pitch)));
+    }
+    if clip.formant != 0.0 {
+        props.push(format!("formant: {}", format_signed(clip.formant)));
+    }
+    if clip.preserve_formants {
+        props.push("preserve_formants: true".to_string());
+    }
+    if let Some(group) = &clip.take_group {
+        props.push(format!("take_group: \"{}\"", escape_quotes(group)));
+    }
+    if let Some(take) = clip.take {
+        props.push(format!("take: {take}"));
+    }
+    if clip.muted {
+        props.push("mute".to_string());
+    }
+    out.push_str(&format!(
+        "@audio_clip {} [{} - {}] | {}\n",
+        format_name(&clip.name),
+        format_position(&clip.time_range.start, PositionContext::Project, properties),
+        format_position(&clip.time_range.end, PositionContext::Project, properties),
+        props.join(", ")
+    ));
     if !clip.gain_envelope.is_empty() {
-        out.push_str("  gain_envelope:");
-        for (index, point) in clip.gain_envelope.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
+        out.push_str("  gain_envelope:\n");
+        for point in &clip.gain_envelope {
+            let authored = point
+                .authored_position
+                .as_deref()
+                .filter(|position| authored_source_position_matches(position, point.position));
+            let position = match authored {
+                Some(position) => format_position(position, PositionContext::SourceTime, None),
+                None => format!("{}s", format_number(point.position)),
+            };
             out.push_str(&format!(
-                " {}:{}dB",
-                format_number(point.position),
+                "    @{} {}dB\n",
+                position,
                 format_signed(point.gain_db)
             ));
         }
-        out.push('\n');
-    }
-    if clip.stretch != 1.0 {
-        out.push_str(&format!("  stretch: {}\n", format_number(clip.stretch)));
-    }
-    if clip.stretch_mode != StretchMode::Musical {
-        out.push_str(&format!("  mode: {}\n", clip.stretch_mode.as_str()));
-    }
-    if clip.bypass_processing {
-        out.push_str("  bypass_processing: true\n");
-    }
-    if clip.tempo_follow {
-        out.push_str("  tempo_follow: true\n");
-    }
-    if clip.pitch != 0.0 {
-        out.push_str(&format!("  pitch: {}\n", format_signed(clip.pitch)));
-    }
-    if clip.formant != 0.0 {
-        out.push_str(&format!("  formant: {}\n", format_signed(clip.formant)));
-    }
-    if clip.preserve_formants {
-        out.push_str("  preserve_formants: true\n");
     }
     for marker in &clip.warp_markers {
         out.push_str(&format!(
             "  warp: {}s -> {}s\n",
-            marker.source_seconds, marker.target_seconds
+            format_number(marker.source_seconds),
+            format_number(marker.target_seconds)
         ));
-    }
-    if let Some(group) = &clip.take_group {
-        out.push_str(&format!("  take_group: \"{group}\"\n"));
-    }
-    if let Some(take) = clip.take {
-        out.push_str(&format!("  take: {take}\n"));
-    }
-    if clip.muted {
-        out.push_str("  muted: true\n");
     }
 }
 
+fn authored_source_position_matches(position: &Position, seconds: f64) -> bool {
+    position.time_terms().is_some_and(|time| {
+        let value = time.to_f64();
+        (value - seconds).abs() <= 1e-9 * seconds.abs().max(1.0)
+    })
+}
+
 fn serialize_vocal_tune(tune: &VocalTune, out: &mut String) {
-    out.push_str(&format!("@vocal_tune {}", format_name(&tune.name)));
-    let mut selector = Vec::new();
+    let mut props = Vec::new();
     if let Some(clip) = &tune.clip {
-        selector.push(format!("clip: {}", format_name(clip)));
+        props.push(format!("clip: {}", format_name(clip)));
     }
     if let Some(track) = &tune.track {
-        selector.push(format!("track: {}", format_name(track)));
+        props.push(format!("track: {}", format_name(track)));
     }
-    if !selector.is_empty() {
-        out.push_str(&format!(" | {}", selector.join(", ")));
-    }
-    out.push('\n');
     if let Some(scale) = &tune.scale {
-        out.push_str(&format!("  scale: {}\n", format_key(scale)));
+        props.push(format!("scale: {}", format_key(scale)));
     }
     if tune.snap != VocalSnapPolicy::Auto {
-        out.push_str(&format!("  snap: {}\n", tune.snap.as_str()));
+        props.push(format!("snap: {}", tune.snap.as_str()));
     }
     if let Some(reference) = &tune.reference {
-        out.push_str(&format!("  reference: {}\n", format_name(reference)));
+        props.push(format!("reference: {}", format_name(reference)));
     }
     if tune.snap_cap_cents != 100.0 {
-        out.push_str(&format!(
-            "  cap: {}ct\n",
-            format_number(tune.snap_cap_cents)
-        ));
+        props.push(format!("cap: {}ct", format_number(tune.snap_cap_cents)));
     }
     if tune.snap_window_cents != 35.0 {
-        out.push_str(&format!(
-            "  window: {}ct\n",
+        props.push(format!(
+            "window: {}ct",
             format_number(tune.snap_window_cents)
         ));
     }
     if tune.max_move_seconds != 0.120 {
-        out.push_str(&format!(
-            "  max_move: {}\n",
+        props.push(format!(
+            "max_move: {}",
             format_seconds(tune.max_move_seconds)
         ));
     }
-    out.push_str(&format!("  amount: {}%\n", format_number(tune.amount)));
+    props.push(format!("amount: {}%", format_number(tune.amount)));
     if tune.retune_seconds != 0.025 {
-        out.push_str(&format!(
-            "  retune: {}\n",
-            format_seconds(tune.retune_seconds)
-        ));
+        props.push(format!("retune: {}", format_seconds(tune.retune_seconds)));
     }
     if tune.formant_cents != 0.0 {
-        out.push_str(&format!(
-            "  formant: {}ct\n",
-            format_signed(tune.formant_cents)
-        ));
+        props.push(format!("formant: {}ct", format_signed(tune.formant_cents)));
     }
     if tune.vibrato != VocalVibratoMode::Preserve {
-        out.push_str(&format!("  vibrato: {}\n", tune.vibrato.as_str()));
+        props.push(format!("vibrato: {}", tune.vibrato.as_str()));
     }
-    if !tune.notes.is_empty() {
-        out.push_str("  notes:\n");
-        for note in &tune.notes {
-            out.push_str("    - ");
-            let mut items = vec![format!("at={}", format_seconds(note.at))];
-            if let Some(target) = &note.target {
-                items.push(format!("tgt={}", format_vocal_target(target)));
-            }
-            if let Some(amount) = note.amount {
-                items.push(format!("amount={}%", format_number(amount)));
-            }
-            if let Some(retune) = note.retune_seconds {
-                items.push(format!("retune={}", format_seconds(retune)));
-            }
-            if let Some(formant) = note.formant_cents {
-                items.push(format!("formant={}ct", format_signed(formant)));
-            }
-            if let Some(start) = note.start_seconds {
-                items.push(format!("start={}", format_seconds(start)));
-            }
-            if let Some(length) = note.length {
-                items.push(format!("length={}", format_number(length)));
-            }
-            if let Some(vibrato) = note.vibrato {
-                items.push(format!("vibrato={}", vibrato.as_str()));
-            }
-            if note.bypass {
-                items.push("bypass=true".to_string());
-            }
-            out.push_str(&items.join(" "));
-            out.push('\n');
+    out.push_str(&format!("@vocal_tune {}", format_name(&tune.name)));
+    if !props.is_empty() {
+        out.push_str(&format!(" | {}", props.join(", ")));
+    }
+    out.push('\n');
+    for note in &tune.notes {
+        let authored = note
+            .authored_position
+            .as_deref()
+            .filter(|position| authored_source_position_matches(position, note.at));
+        let position = match authored {
+            Some(position) => format_position(position, PositionContext::SourceTime, None),
+            None => format!("{}s", format_number(note.at)),
+        };
+        let mut line = format!("  @{}", position);
+        if let Some(target) = &note.target {
+            line.push(' ');
+            line.push_str(&format_vocal_target(target));
         }
+        if let Some(amount) = note.amount {
+            line.push_str(&format!(" amount={}%", format_number(amount)));
+        }
+        if let Some(retune) = note.retune_seconds {
+            line.push_str(&format!(" retune={}", format_seconds(retune)));
+        }
+        if let Some(formant) = note.formant_cents {
+            line.push_str(&format!(" formant={}ct", format_signed(formant)));
+        }
+        if let Some(start) = note.start_seconds {
+            line.push_str(&format!(" start={}", format_seconds(start)));
+        }
+        if let Some(length) = note.length {
+            line.push_str(&format!(" length={}", format_number(length)));
+        }
+        if let Some(vibrato) = note.vibrato {
+            line.push_str(&format!(" vibrato={}", vibrato.as_str()));
+        }
+        if note.bypass {
+            line.push_str(" bypass=true");
+        }
+        out.push_str(&line);
+        out.push('\n');
     }
 }
 
 fn serialize_vocal_harmony(harmony: &VocalHarmony, out: &mut String) {
-    out.push_str(&format!("@vocal_harmony {}", format_name(&harmony.name)));
-    let mut selector = Vec::new();
+    let mut props = Vec::new();
     if let Some(clip) = &harmony.clip {
-        selector.push(format!("clip: {}", format_name(clip)));
+        props.push(format!("clip: {}", format_name(clip)));
     }
     if let Some(track) = &harmony.track {
-        selector.push(format!("track: {}", format_name(track)));
+        props.push(format!("track: {}", format_name(track)));
     }
-    if !selector.is_empty() {
-        out.push_str(&format!(" | {}", selector.join(", ")));
+    props.push(format!("interval: {}", harmony.interval));
+    props.push(format!("vol: {}dB", format_signed(harmony.level_db)));
+    if harmony.pan != 0.0 {
+        props.push(format!("pan: {}", format_signed(harmony.pan)));
+    }
+    out.push_str(&format!("@vocal_harmony {}", format_name(&harmony.name)));
+    if !props.is_empty() {
+        out.push_str(&format!(" | {}", props.join(", ")));
     }
     out.push('\n');
-    out.push_str(&format!("  interval: {}\n", harmony.interval));
-    out.push_str(&format!("  level: {}dB\n", format_signed(harmony.level_db)));
-    if harmony.pan != 0.0 {
-        out.push_str(&format!("  pan: {}\n", format_signed(harmony.pan)));
-    }
 }
 
 fn format_vocal_target(target: &VocalTarget) -> String {
@@ -710,24 +658,19 @@ fn serialize_control_source(source: &ControlSource, out: &mut String) {
     )];
     props.push(format!("attack: {}", format_seconds(source.attack)));
     props.push(format!("release: {}", format_seconds(source.release)));
-    props.push(format!(
-        "lfo: {}",
-        match &source.lfo {
-            None => "none".to_string(),
-            Some(lfo) => format!(
-                "{}@{}Hz",
-                lfo_shape_name(lfo.shape),
-                format_number(lfo.rate_hz)
-            ),
+    if let Some(lfo) = &source.lfo {
+        props.push(format!(
+            "lfo: {}@{}Hz",
+            lfo_shape_name(lfo.shape),
+            format_number(lfo.rate_hz)
+        ));
+        if source.lfo_depth != 1.0 {
+            props.push(format!("lfo_depth: {}", format_number(source.lfo_depth)));
         }
-    ));
-    if source.lfo.is_some() && source.lfo_depth != 1.0 {
-        props.push(format!("lfo_depth: {}", format_number(source.lfo_depth)));
     }
-    props.push(format!(
-        "formula: {}",
-        source.formula.as_deref().unwrap_or("none")
-    ));
+    if let Some(formula) = &source.formula {
+        props.push(format!("formula: {formula}"));
+    }
     if source.scale != 1.0 {
         props.push(format!("scale: {}", format_number(source.scale)));
     }
@@ -763,23 +706,24 @@ fn control_curve_name(curve: ControlCurve) -> &'static str {
 }
 
 fn serialize_control_link(link: &ControlLink, out: &mut String) {
-    out.push_str(&format!("@control_link {}\n", format_name(&link.name)));
     out.push_str(&format!(
-        "  from: {}\n",
+        "@control_link {} | from: {}\n",
+        format_name(&link.name),
         control_link_source_name(&link.source)
     ));
     for target in &link.targets {
-        out.push_str(&format!(
-            "  -> track: {} param: {} formula: {}",
-            format_name(&target.track),
-            format_param(&target.param),
-            target.formula
-        ));
-        serialize_automation_mapping(target.value_mapping.as_ref(), out);
-        if target.smoothing_ms > 0 {
-            out.push_str(&format!(" smoothing: {}ms", target.smoothing_ms));
+        let mut parts = vec![
+            format!("track: {}", format_name(&target.track)),
+            format!("param: {}", format_param(&target.param)),
+            format!("formula: {}", target.formula),
+        ];
+        if let Some(mapping) = &target.value_mapping {
+            parts.push(format_automation_mapping(mapping));
         }
-        out.push('\n');
+        if target.smoothing_ms > 0 {
+            parts.push(format!("smoothing: {}ms", target.smoothing_ms));
+        }
+        out.push_str(&format!("  -> {}\n", parts.join(", ")));
     }
 }
 
@@ -823,27 +767,47 @@ fn format_param(param: &str) -> String {
 }
 
 fn serialize_preset_def(preset: &PresetDef, out: &mut String) {
-    out.push_str(&format!("@preset {}\n", format_name(&preset.name)));
+    let mut header_props = Vec::new();
     if let Some(source) = &preset.source {
-        out.push_str(&format!("  source: {}\n", source));
+        header_props.push(format!("source: {source}"));
     }
     if let Some(plugin) = &preset.plugin {
-        out.push_str(&format!("  plugin: \"{}\"\n", plugin));
+        header_props.push(format!("plugin: \"{}\"", escape_quotes(plugin)));
     }
     if let Some(program) = preset.program {
-        out.push_str(&format!("  program: {}\n", program));
+        header_props.push(format!("program: {program}"));
     }
     if let Some(patch) = &preset.patch {
-        out.push_str(&format!("  patch: \"{}\"\n", patch));
+        header_props.push(format!("patch: \"{}\"", escape_quotes(patch)));
     }
     if let Some(file) = &preset.file {
-        out.push_str(&format!("  file: \"{}\"\n", file));
+        header_props.push(format!("file: \"{}\"", escape_quotes(file)));
     }
     if let Some(root) = &preset.root_note {
-        out.push_str(&format!("  root_note: {}\n", format_pitch(root)));
+        header_props.push(format!("root_note: {}", format_pitch(root)));
     }
     if let Some(ext) = &preset.extends {
-        out.push_str(&format!("  extends: {}\n", format_name(ext)));
+        header_props.push(format!("extends: {}", format_name(ext)));
+    }
+    out.push_str(&format!("@preset {}", format_name(&preset.name)));
+    if !header_props.is_empty() {
+        out.push_str(&format!(" | {}", header_props.join(", ")));
+    }
+    out.push('\n');
+    if let Some(create_from) = &preset.create_from {
+        match create_from {
+            crate::ast::CreateFrom::Native(path) => out.push_str(&format!(
+                "  create_from: native(\"{}\")\n",
+                escape_quotes(path)
+            )),
+            crate::ast::CreateFrom::File(path) => out.push_str(&format!(
+                "  create_from: file(\"{}\")\n",
+                escape_quotes(path)
+            )),
+        }
+    }
+    if let Some(state) = &preset.state {
+        out.push_str(&format!("  state: \"{}\"\n", escape_quotes(state)));
     }
     if !preset.params.is_empty() {
         out.push_str("  params: {");
@@ -874,12 +838,13 @@ fn kit_field<'a>(params: &'a [(String, ParamValue)], key: &str) -> Option<&'a Pa
 }
 
 fn serialize_kit(preset: &PresetDef, out: &mut String) {
-    out.push_str(&format!("@kit {}\n", format_name(&preset.name)));
+    out.push_str(&format!("@kit {}", format_name(&preset.name)));
     if let Some(value) = kit_field(&preset.params, "kit.max_voices")
         && let Some(voices) = value.as_f64()
     {
-        out.push_str(&format!("  max_voices: {}\n", format_number(voices)));
+        out.push_str(&format!(" | max_voices: {}", format_number(voices)));
     }
+    out.push('\n');
 
     let mut pads: Vec<&str> = Vec::new();
     for (key, _) in &preset.params {
@@ -901,7 +866,15 @@ fn serialize_kit(preset: &PresetDef, out: &mut String) {
             "choke", "voice",
         ] {
             if let Some(value) = kit_field(&preset.params, &format!("pad.{pad}.{field}")) {
-                fields.push(format!("{field}: {}", format_param_value(value)));
+                if field == "note" {
+                    if let Some(midi) = value.as_f64() {
+                        fields.push(format!("note: {}", format_midi(midi.round() as u8)));
+                    } else {
+                        fields.push(format!("note: {}", format_param_value(value)));
+                    }
+                } else {
+                    fields.push(format!("{field}: {}", format_param_value(value)));
+                }
             }
         }
         out.push_str(&format!("  pad {pad}"));
@@ -947,7 +920,7 @@ fn serialize_track(track: &Track, properties: Option<&ProjectProperties>, out: &
         inline_props.push(format!("engine: {}", engine));
     }
     if let Some(channel) = track.channel {
-        inline_props.push(format!("channel: {channel}"));
+        inline_props.push(format!("ch: {channel}"));
     }
     if let Some(port) = track.output_port {
         inline_props.push(format!("port: {port}"));
@@ -955,96 +928,87 @@ fn serialize_track(track: &Track, properties: Option<&ProjectProperties>, out: &
     if let Some(pair) = track.output_pair {
         inline_props.push(format!("pair: {pair}"));
     }
+    if let Some(color) = &track.mix.overrides.color {
+        inline_props.push(format!("color: \"{}\"", escape_quotes(color)));
+    }
+    if track.mix.mute {
+        inline_props.push("mute".to_string());
+    }
     out.push_str(&format!(
         "@track {} | {}\n",
         format_name(&track.name),
         inline_props.join(", ")
     ));
 
-    // Mix
-    if track.mix != MixState::default() {
-        out.push_str("  mix: ");
-        let mut props = Vec::new();
-        if let Some(output) = &track.mix.output {
-            props.push(format!("output={}", format_name(output)));
+    // Mix: header owns mute and color; solo is preview state and never written.
+    let mut props = Vec::new();
+    if track.mix.volume_db != 0.0 {
+        props.push(format!("vol: {}dB", format_signed(track.mix.volume_db)));
+    }
+    if track.mix.pan != 0.0 {
+        props.push(format!("pan: {}", format_number_float(track.mix.pan)));
+    }
+    if let Some(output) = &track.mix.output {
+        props.push(format!("output: {}", format_name(output)));
+    }
+    if track.mix.stereo_balance {
+        props.push("pan_law: balance".to_string());
+    }
+    for send in &track.mix.sends {
+        // Percent conversion is not exactly invertible for every f64.
+        // Preserve the legacy spelling where lossless, otherwise write
+        // the linear gain directly to retain exact editable state.
+        let percent = format_number(send.amount * 100.0);
+        let value = if percent.parse::<f64>().ok().map(|v| (v / 100.0).to_bits())
+            == Some(send.amount.to_bits())
+        {
+            format!("{percent}%")
+        } else {
+            format_number_float(send.amount)
+        };
+        let mut inner = format!(
+            "{}{}: {value}",
+            send.source
+                .as_ref()
+                .map(|source| format!("{}.out{}->", format_name(&source.owner), source.output))
+                .unwrap_or_default(),
+            format_name(&send.target)
+        );
+        if send.pre_fader {
+            inner.push_str(", pre");
         }
-        if track.mix.volume_db != 0.0 {
-            props.push(format!("vol={}dB", format_signed(track.mix.volume_db)));
+        if send.pan != 0.0 {
+            inner.push_str(&format!(", pan: {}", format_number_float(send.pan)));
         }
-        if track.mix.pan != 0.0 {
-            props.push(format!("pan={}", format_number_float(track.mix.pan)));
-        }
-        if track.mix.stereo_balance {
-            props.push("pan_law=balance".to_string());
-        }
-        for send in &track.mix.sends {
-            // Percent conversion is not exactly invertible for every f64.
-            // Preserve the legacy spelling where lossless, otherwise write
-            // the linear gain directly to retain exact editable state.
-            let percent = format_number(send.amount * 100.0);
-            let value = if percent.parse::<f64>().ok().map(|v| (v / 100.0).to_bits())
-                == Some(send.amount.to_bits())
-            {
-                format!("{percent}%")
-            } else {
-                format_number_float(send.amount)
-            };
-            let tap = if send.pre_fader { ", pre" } else { "" };
-            let pan = if send.pan != 0.0 {
-                format!(", pan={}", format_number_float(send.pan))
-            } else {
-                String::new()
-            };
-            props.push(format!(
-                "send({}{}={value}{tap}{pan})",
-                send.source
-                    .as_ref()
-                    .map(|source| format!("{}.out{}->", format_name(&source.owner), source.output))
-                    .unwrap_or_default(),
-                format_name(&send.target)
-            ));
-        }
-        if track.mix.mute {
-            props.push("mute=true".to_string());
-        }
-        if track.mix.solo {
-            props.push("solo=true".to_string());
-        }
-        if track.mix.polarity_inverted {
-            props.push("polarity=invert".to_string());
-        }
-        if !track.mix.latency_compensation.is_on() {
-            props.push(format!("pdc={}", track.mix.latency_compensation.as_str()));
-        }
-        if track.mix.latency_offset != 0 {
-            props.push(format!("latency={}", track.mix.latency_offset));
-        }
-        if !track.mix.smart_disable {
-            props.push("smart_disable=false".to_string());
-        }
-        if let Some(gain) = &track.mix.control_gain {
-            props.push(format!(
-                "control({}={}dB)",
-                format_name(&gain.source),
-                format_signed(gain.depth_db)
-            ));
-        }
-        if let Some(display_name) = &track.mix.overrides.display_name {
-            props.push(format!("display_name=\"{}\"", escape_quotes(display_name)));
-        }
-        if let Some(color) = &track.mix.overrides.color {
-            props.push(format!("color=\"{}\"", escape_quotes(color)));
-        }
-        if track.mix.overrides.solo_safe {
-            props.push("solo_safe=true".to_string());
-        }
-        // If no props were different, at least show vol and pan
-        if props.is_empty() {
-            props.push("vol=0dB".to_string());
-            props.push("pan=0".to_string());
-        }
-        out.push_str(&props.join(", "));
-        out.push('\n');
+        props.push(format!("send({inner})"));
+    }
+    if track.mix.polarity_inverted {
+        props.push("polarity: invert".to_string());
+    }
+    if !track.mix.latency_compensation.is_on() {
+        props.push(format!("pdc: {}", track.mix.latency_compensation.as_str()));
+    }
+    if track.mix.latency_offset != 0 {
+        props.push(format!("latency: {}", track.mix.latency_offset));
+    }
+    if !track.mix.smart_disable {
+        props.push("smart_disable: false".to_string());
+    }
+    if let Some(gain) = &track.mix.control_gain {
+        props.push(format!(
+            "control({}: {}dB)",
+            format_name(&gain.source),
+            format_signed(gain.depth_db)
+        ));
+    }
+    if let Some(display_name) = &track.mix.overrides.display_name {
+        props.push(format!("display_name: \"{}\"", escape_quotes(display_name)));
+    }
+    if track.mix.overrides.solo_safe {
+        props.push("solo_safe: true".to_string());
+    }
+    if !props.is_empty() {
+        out.push_str(&format!("  mix: | {}\n", props.join(", ")));
     }
 
     // Effects
@@ -1097,15 +1061,15 @@ fn serialize_track(track: &Track, properties: Option<&ProjectProperties>, out: &
         ));
         if clip.offset_quarters != 0.0 {
             out.push_str(&format!(
-                " offset: {}q",
+                ", offset: {}q",
                 format_number(clip.offset_quarters)
             ));
         }
         if clip.loop_quarters != 0.0 {
-            out.push_str(&format!(" loop: {}q", format_number(clip.loop_quarters)));
+            out.push_str(&format!(", loop: {}q", format_number(clip.loop_quarters)));
         }
         if let Some(id) = &clip.id {
-            out.push_str(&format!(" id: {}", format_name(id)));
+            out.push_str(&format!(", id: {}", format_name(id)));
         }
         out.push('\n');
     }
@@ -1138,16 +1102,15 @@ fn serialize_phrase(phrase: &Phrase, properties: Option<&ProjectProperties>, out
             format_position(&tr.end, PositionContext::Project, properties)
         ));
     }
+    let mut props = Vec::new();
     if let Some(channel) = phrase.channel {
-        out.push_str(&format!(" | channel: {channel}"));
+        props.push(format!("ch: {channel}"));
     }
     if let Some(lane) = phrase.playlist_lane {
-        let separator = if phrase.channel.is_some() {
-            ", "
-        } else {
-            " | "
-        };
-        out.push_str(&format!("{separator}playlist_lane: {lane}"));
+        props.push(format!("playlist_lane: {lane}"));
+    }
+    if !props.is_empty() {
+        out.push_str(&format!(" | {}", props.join(", ")));
     }
     out.push('\n');
 
@@ -1401,7 +1364,7 @@ fn serialize_pattern(pattern: &Pattern, properties: Option<&ProjectProperties>, 
         ));
     }
     if pattern.repeat > 1 {
-        out.push_str(&format!(" x{}", pattern.repeat));
+        out.push_str(&format!(", x{}", pattern.repeat));
     }
     out.push('\n');
 
@@ -1538,10 +1501,11 @@ fn serialize_lane_lfo(lfo: &LaneLfo, out: &mut String) {
 fn serialize_effects(effects: &[Effect], out: &mut String) {
     out.push_str("  effects:\n");
     for effect in effects {
-        out.push_str(&format!(
-            "    - {}",
-            format_effect_type(&effect.effect_type)
-        ));
+        out.push_str("    - ");
+        if let Some(label) = &effect.label {
+            out.push_str(&format!("{} | ", format_name(label)));
+        }
+        out.push_str(&format_effect_type(&effect.effect_type));
         let mut params = effect.params.clone();
         if effect.bypass {
             params.push(("bypass".to_string(), ParamValue::Bool(true)));
@@ -1583,24 +1547,22 @@ fn serialize_input_routes(routes: &[InputRoute], out: &mut String) {
 }
 
 fn serialize_bus(bus: &Bus, properties: Option<&ProjectProperties>, out: &mut String) {
-    out.push_str(&format!("@bus {}\n", format_name(&bus.name)));
-    if !bus.routes.is_empty() {
-        let routes: Vec<String> = bus.routes.iter().map(|r| format_name(r)).collect();
-        out.push_str(&format!("  routes: [{}]\n", routes.join(", ")));
-    }
-    let mut mix = Vec::new();
+    let mut props = Vec::new();
     if bus.volume_db != 0.0 {
-        mix.push(format!("vol={}dB", format_signed(bus.volume_db)));
+        props.push(format!("vol: {}dB", format_signed(bus.volume_db)));
+    }
+    if bus.routes_explicit || !bus.routes.is_empty() {
+        let routes: Vec<String> = bus.routes.iter().map(|r| format_name(r)).collect();
+        props.push(format!("routes: [{}]", routes.join(", ")));
     }
     if bus.mute {
-        mix.push("mute=true".to_string());
+        props.push("mute".to_string());
     }
-    if bus.solo {
-        mix.push("solo=true".to_string());
+    out.push_str(&format!("@bus {}", format_name(&bus.name)));
+    if !props.is_empty() {
+        out.push_str(&format!(" | {}", props.join(", ")));
     }
-    if !mix.is_empty() {
-        out.push_str(&format!("  mix: {}\n", mix.join(", ")));
-    }
+    out.push('\n');
     if !bus.effects.is_empty() {
         serialize_effects(&bus.effects, out);
     }
@@ -1611,25 +1573,31 @@ fn serialize_bus(bus: &Bus, properties: Option<&ProjectProperties>, out: &mut St
     serialize_gain_automation(&bus.gain_automation, properties, out);
 }
 
+fn format_automation_mapping(mapping: &AutomationValueMapping) -> String {
+    let mut text = String::from(match mapping.curve {
+        ValueMappingCurve::Linear => "mapping(linear",
+        ValueMappingCurve::Exponential => "mapping(exponential",
+    });
+    if let Some(curvature) = mapping.curvature {
+        text.push_str(&format!(", curvature={}", format_number(curvature)));
+    }
+    if mapping.scale != 1.0 {
+        text.push_str(&format!(", scale={}", format_number(mapping.scale)));
+    }
+    if mapping.offset != 0.0 {
+        text.push_str(&format!(", offset={}", format_number(mapping.offset)));
+    }
+    if let Some(steps) = mapping.input_quantization_steps {
+        text.push_str(&format!(", input_quantization_steps={steps}"));
+    }
+    text.push(')');
+    text
+}
+
 fn serialize_automation_mapping(mapping: Option<&AutomationValueMapping>, out: &mut String) {
     if let Some(mapping) = mapping {
-        out.push_str(match mapping.curve {
-            ValueMappingCurve::Linear => " mapping(linear",
-            ValueMappingCurve::Exponential => " mapping(exponential",
-        });
-        if let Some(curvature) = mapping.curvature {
-            out.push_str(&format!(", curvature={}", format_number(curvature)));
-        }
-        if mapping.scale != 1.0 {
-            out.push_str(&format!(", scale={}", format_number(mapping.scale)));
-        }
-        if mapping.offset != 0.0 {
-            out.push_str(&format!(", offset={}", format_number(mapping.offset)));
-        }
-        if let Some(steps) = mapping.input_quantization_steps {
-            out.push_str(&format!(", input_quantization_steps={steps}"));
-        }
-        out.push(')');
+        out.push(' ');
+        out.push_str(&format_automation_mapping(mapping));
     }
 }
 
@@ -1692,16 +1660,18 @@ fn serialize_gain_automation(
 }
 
 fn serialize_master(master: &Master, properties: Option<&ProjectProperties>, out: &mut String) {
-    out.push_str("@master\n");
-    if let Some(loudness) = master.loudness_target {
-        out.push_str(&format!("  loudness: {}dB\n", format_signed(loudness)));
-    }
+    let mut props = Vec::new();
     if master.volume_db != 0.0 {
-        out.push_str(&format!(
-            "  volume: {}dB\n",
-            format_signed(master.volume_db)
-        ));
+        props.push(format!("vol: {}dB", format_signed(master.volume_db)));
     }
+    if let Some(loudness) = master.loudness_target {
+        props.push(format!("loudness: {}LUFS", format_signed(loudness)));
+    }
+    out.push_str("@master");
+    if !props.is_empty() {
+        out.push_str(&format!(" | {}", props.join(", ")));
+    }
+    out.push('\n');
     if !master.effects.is_empty() {
         serialize_effects(&master.effects, out);
     }
@@ -1718,7 +1688,7 @@ fn serialize_section_inner(
     out: &mut String,
 ) {
     out.push_str(&format!(
-        "@section {} [{} - {}]\n",
+        "@section {} [{} - {}]",
         format_name(&section.name),
         format_position(
             &section.time_range.start,
@@ -1731,15 +1701,20 @@ fn serialize_section_inner(
             properties
         )
     ));
+    let mut props = Vec::new();
     if let Some(rep) = section.repeat {
-        out.push_str(&format!("  repeat: {}\n", rep));
+        props.push(format!("repeat: {rep}"));
     }
     if let Some(label) = &section.label {
-        out.push_str(&format!("  label: \"{}\"\n", label));
+        props.push(format!("label: \"{}\"", escape_quotes(label)));
     }
     if let Some(flag) = &section.flags {
-        out.push_str(&format!("  flags: {}\n", flag.as_token()));
+        props.push(format!("flags: {}", flag.as_token()));
     }
+    if !props.is_empty() {
+        out.push_str(&format!(" | {}", props.join(", ")));
+    }
+    out.push('\n');
 }
 
 // ============================================================================
@@ -1854,17 +1829,9 @@ fn format_drum_articulation(a: &DrumArticulation) -> &'static str {
 fn format_effect_type(e: &EffectType) -> String {
     match e {
         EffectType::Plugin(id) => {
-            let bare = !id.is_empty()
-                && id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
             format!(
-                "plugin:{}",
-                if bare {
-                    id.clone()
-                } else {
-                    serde_json::to_string(id).expect("string serialization")
-                }
+                "plugin({})",
+                serde_json::to_string(id).expect("string serialization")
             )
         }
         _ => e.lane_name().into(),
@@ -2055,7 +2022,7 @@ fn serialize_pattern_def(pattern: &PatternDef, out: &mut String) {
         inline_props.push(format!("color: \"{}\"", color));
     }
     if let Some(t) = pattern.transpose {
-        inline_props.push(format!("transpose: {}", t));
+        inline_props.push(format!("transpose: {t}st"));
     }
     if let Some(s) = pattern.swing {
         inline_props.push(format!("swing: {}%", format_number(s)));
@@ -2121,20 +2088,20 @@ mod tests {
     use super::*;
     use crate::parser;
 
-    const PITCHED_CLIP: &str = "@ocp \"0.2.0\"\n@project \"Pitch\"\n  tempo: 120\n@audio_clip hit [1:1 - 3:1] | track: tape\n  file: \"hit.wav\"\n  pitch: -7.5\n@track tape | instrument: audio/clip\n";
+    const PITCHED_CLIP: &str = "@ocp \"0.2.0\"\n@project \"Pitch\"\n  tempo: 120\n@audio_clip hit [1:1 - 3:1] | track: tape\n  file: \"hit.wav\"\n  pitch: -7.5st\n@track tape | instrument: audio/clip\n";
 
     #[test]
     fn audio_clip_pitch_roundtrips_and_zero_is_omitted() {
         let project = parser::parse(PITCHED_CLIP).unwrap();
         assert_eq!(project.audio_clip(0).unwrap().pitch, -7.5);
         let serialized = serialize(&project);
-        assert!(serialized.contains("  pitch: -7.5"), "{serialized}");
+        assert!(serialized.contains("pitch: -7.5st"), "{serialized}");
         assert_eq!(parser::parse(&serialized).unwrap(), project);
 
         let signed = PITCHED_CLIP.replace("pitch: -7.5", "pitch: +5");
         let raised = parser::parse(&signed).unwrap();
         assert_eq!(raised.audio_clip(0).unwrap().pitch, 5.0);
-        assert!(serialize(&raised).contains("  pitch: 5"), "{signed}");
+        assert!(serialize(&raised).contains("pitch: 5st"), "{signed}");
 
         let mut unity = project;
         unity.audio_clip_mut(0).unwrap().pitch = 0.0;
@@ -2154,22 +2121,27 @@ mod tests {
 
     #[test]
     fn audio_clip_polarity_reverse_and_crossfade_round_trip() {
-        let source = "@project\n  tempo: 120\n@audio_clip take [1:1 - 2:1] | track: tape\n  file: \"take.wav\"\n  invert: true\n  reverse: true\n  crossfade: 10ms\n@track tape | instrument: audio/clip\n";
+        let source = "@project\n  tempo: 120\n@audio_clip take [1:1 - 2:1] | track: tape, file: \"take.wav\", invert: true, reverse: true, crossfade: 0.01s\n@track tape | instrument: audio/clip\n";
         let project = parser::parse(source).unwrap();
         let clip = project.audio_clip(0).unwrap();
         assert!(clip.invert);
         assert!(clip.reverse);
         assert_eq!(clip.crossfade_seconds, 0.010);
         let output = serialize(&project);
-        assert!(output.contains("  invert: true"), "{output}");
-        assert!(output.contains("  reverse: true"), "{output}");
-        assert!(output.contains("  crossfade: 0.01s"), "{output}");
+        assert!(output.contains("invert: true"), "{output}");
+        assert!(output.contains("reverse: true"), "{output}");
+        assert!(output.contains("crossfade: 0.01s"), "{output}");
         assert_eq!(parser::parse(&output).unwrap(), project);
 
         assert!(!output.contains("gain_envelope_interpolation"));
         let linear_source = source.replace(
-            "  crossfade: 10ms",
-            "  crossfade: 10ms\n  gain_envelope_interpolation: linear_amplitude\n  gain_envelope: 0:0dB, 1:-6dB",
+            "crossfade: 0.01s",
+            "crossfade: 0.01s, gain_envelope_interpolation: linear_amplitude",
+        );
+        let linear_source = linear_source.replacen(
+            "@track tape",
+            "  gain_envelope:\n    @0s 0dB\n    @1s -6dB\n\n@track tape",
+            1,
         );
         let linear = parser::parse(&linear_source).unwrap();
         assert_eq!(
@@ -2192,29 +2164,20 @@ mod tests {
 
     #[test]
     fn audio_clip_gain_envelope_round_trips_and_empty_is_omitted() {
-        let source = "@project\n  tempo: 120\n@audio_clip take [1:1 - 2:1] | track: tape\n  file: \"take.wav\"\n  gain_envelope: 0:0dB, 0.5:-6dB, 1:0dB\n@track tape | instrument: audio/clip\n";
+        let source = "@project\n  tempo: 120\n@audio_clip take [1:1 - 2:1] | track: tape\n  file: \"take.wav\"\n  gain_envelope:\n    @0s 0dB\n    @0.5s -6dB\n    @1s 0dB\n@track tape | instrument: audio/clip\n";
         let project = parser::parse(source).unwrap();
         let clip = project.audio_clip(0).unwrap();
+        assert_eq!(clip.gain_envelope.len(), 3);
         assert_eq!(
-            clip.gain_envelope,
-            vec![
-                GainEnvelopePoint {
-                    position: 0.0,
-                    gain_db: 0.0,
-                },
-                GainEnvelopePoint {
-                    position: 0.5,
-                    gain_db: -6.0,
-                },
-                GainEnvelopePoint {
-                    position: 1.0,
-                    gain_db: 0.0,
-                },
-            ]
+            clip.gain_envelope
+                .iter()
+                .map(|point| (point.position, point.gain_db))
+                .collect::<Vec<_>>(),
+            vec![(0.0, 0.0), (0.5, -6.0), (1.0, 0.0)]
         );
         let output = serialize(&project);
         assert!(
-            output.contains("  gain_envelope: 0:0dB, 0.5:-6dB, 1:0dB"),
+            output.contains("  gain_envelope:\n    @0s 0dB\n    @0.5s -6dB\n    @1s 0dB"),
             "{output}"
         );
         assert_eq!(parser::parse(&output).unwrap(), project);
@@ -2229,7 +2192,7 @@ mod tests {
 
     #[test]
     fn audio_clip_gain_envelope_accepts_signed_and_whole_positions() {
-        let source = "@project\n  tempo: 120\n@audio_clip take [1:1 - 2:1] | track: tape\n  file: \"take.wav\"\n  gain_envelope: 0:+3dB, 1:-12.5dB\n@track tape | instrument: audio/clip\n";
+        let source = "@project\n  tempo: 120\n@audio_clip take [1:1 - 2:1] | track: tape\n  file: \"take.wav\"\n  gain_envelope:\n    @0s +3dB\n    @1s -12.5dB\n@track tape | instrument: audio/clip\n";
         let project = parser::parse(source).unwrap();
         let clip = project.audio_clip(0).unwrap();
         assert_eq!(clip.gain_envelope.len(), 2);
@@ -2238,7 +2201,7 @@ mod tests {
         assert_eq!(clip.gain_envelope[1].gain_db, -12.5);
         let output = serialize(&project);
         assert!(
-            output.contains("  gain_envelope: 0:3dB, 1:-12.5dB"),
+            output.contains("  gain_envelope:\n    @0s 3dB\n    @1s -12.5dB"),
             "{output}"
         );
         assert_eq!(parser::parse(&output).unwrap(), project);
@@ -2246,10 +2209,10 @@ mod tests {
 
     #[test]
     fn send_linear_gain_and_legacy_percent_are_exact() {
-        let source = "@project\n  tempo: 120\n@track keys | instrument: piano/acoustic_grand\n  mix: send(space=25%)\n@bus space\n  routes: [master]\n";
+        let source = "@project\n  tempo: 120\n@track keys | instrument: piano/acoustic_grand\n  mix: | send(space: 25%)\n@bus space\n  routes: [master]\n";
         let mut project = parser::parse(source).unwrap();
         assert_eq!(project.tracks[0].mix.sends[0].amount, 0.25);
-        assert!(serialize(&project).contains("send(space=25%)"));
+        assert!(serialize(&project).contains("send(space: 25%)"));
         for value in [0.0, 1.0, 0.16326715976401, 0.1, 0.9999999999999999] {
             project.tracks[0].mix.sends[0].amount = value;
             let restored = parser::parse(&serialize(&project)).unwrap();
@@ -2257,7 +2220,7 @@ mod tests {
         }
         let linear = parser::parse(&source.replace("25%", "0.16326715976401")).unwrap();
         assert_eq!(linear.tracks[0].mix.sends[0].amount, 0.16326715976401);
-        assert!(serialize(&linear).contains("send(space=0.16326715976401)"));
+        assert!(serialize(&linear).contains("send(space: 0.16326715976401)"));
     }
 
     #[test]
@@ -2265,12 +2228,14 @@ mod tests {
         let text = "@project\n@master\n  volume: -6dB\n  loudness: -14dB\n";
         let original = parser::parse(text).unwrap();
         let serialized = serialize(&original);
-        assert!(serialized.contains("volume: -6dB"), "{serialized}");
+        assert!(serialized.contains("vol: -6dB"), "{serialized}");
+        assert!(serialized.contains("loudness: -14LUFS"), "{serialized}");
+        assert!(!serialized.contains("volume:"), "{serialized}");
         let reopened = parser::parse(&serialized).unwrap();
         assert_eq!(original, reopened);
         let mut unity = original;
         unity.master.as_mut().unwrap().volume_db = 0.0;
-        assert!(!serialize(&unity).contains("volume:"));
+        assert!(!serialize(&unity).contains("vol:"));
     }
 
     #[test]
@@ -2465,6 +2430,7 @@ mod tests {
             let mut project =
                 parser::parse("@project\n@track t | instrument: piano/acoustic_grand\n").unwrap();
             project.tracks[0].effects.push(Effect {
+                label: None,
                 effect_type: EffectType::Plugin(id.into()),
                 params: vec![],
                 bypass: false,
@@ -2482,11 +2448,11 @@ mod tests {
     #[test]
     fn test_round_trip_plugin_effects() {
         // Plugin effects should survive round-trip
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - plugin:\"org.chowdsp.ChowMultiTool\"\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - plugin(\"org.chowdsp.ChowMultiTool\")\n";
         let ast = parser::parse(source).expect("Failed to parse");
         let output = serialize(&ast);
         assert!(
-            output.contains("plugin:org.chowdsp.ChowMultiTool"),
+            output.contains("plugin(\"org.chowdsp.ChowMultiTool\")"),
             "output should contain plugin effect:\n{}",
             output
         );
@@ -2524,7 +2490,7 @@ mod tests {
     #[test]
     fn test_round_trip_pattern_full_time_range() {
         // Pattern time_range should serialize both start and end
-        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1 - 4:4] x4\n    kick 1:0 ff\n";
+        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1 - 4:4], x4\n    kick 1:0 ff\n";
         let ast = parser::parse(source).expect("Failed to parse");
         let output = serialize(&ast);
         // A zero subdivision is omitted from project positions.
@@ -2560,7 +2526,7 @@ mod tests {
     #[test]
     fn test_round_trip_pan_fractional() {
         // Fractional pan should survive serialization (not truncated to i32)
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  mix: vol=-3dB, pan=0.75\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  mix: | vol: -3dB, pan: 0.75\n";
         let ast = parser::parse(source).expect("Failed to parse");
         let pan_before = ast.tracks[0].mix.pan;
         assert!(
@@ -2579,7 +2545,7 @@ mod tests {
 
     #[test]
     fn explicit_track_output_roundtrips_and_legacy_defaults() {
-        let source = "@project\n  tempo: 120\n@track keys | instrument: piano/acoustic_grand\n  mix: output=fx\n@bus fx\n  routes: [master]\n";
+        let source = "@project\n  tempo: 120\n@track keys | instrument: piano/acoustic_grand\n  mix: | output: fx\n@bus fx\n  routes: [master]\n";
         let ast = parser::parse(source).unwrap();
         assert_eq!(ast.tracks[0].mix.output.as_deref(), Some("fx"));
         let restored = parser::parse(&serialize(&ast)).unwrap();
@@ -2595,15 +2561,15 @@ mod tests {
 
     #[test]
     fn test_round_trip_tempo_map() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n  tempo_map:\n    1:1 = 120 bpm\n    17:1 = 140 bpm\n";
+        let source = "@project\n  tempo: 120\n    @1:1 120\n    @17:1 140\n  time_signature: 4/4\n";
         let ast = parser::parse(source).expect("Failed to parse");
         assert_eq!(ast.properties.tempo_map.len(), 2);
         assert_eq!(ast.properties.tempo_map[0].bpm, 120.0);
         assert_eq!(ast.properties.tempo_map[1].bpm, 140.0);
         let output = serialize(&ast);
         assert!(
-            output.contains("tempo_map:"),
-            "output should contain tempo_map:\n{}",
+            output.contains("@17:1 140"),
+            "output should write tempo point lines:\n{}",
             output
         );
         let ast2 = parser::parse(&output).expect("Failed to re-parse");
@@ -2612,7 +2578,7 @@ mod tests {
 
     #[test]
     fn test_round_trip_time_sig_map() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n  time_sig_map:\n    9:1 = 3/4\n    17:1 = 4/4\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n    @9:1 3/4\n    @17:1 4/4\n";
         let ast = parser::parse(source).expect("Failed to parse");
         assert_eq!(ast.properties.time_sig_map.len(), 2);
         assert_eq!(ast.properties.time_sig_map[0].numerator, 3);
@@ -2717,7 +2683,7 @@ mod tests {
     kick 1:0 mf
 
 @track "Track 2" | instrument: piano/acoustic_grand, preset: "Piano 1"
-  mix: send("Reverb Bus"=25%)
+  mix: | send("Reverb Bus": 25%)
   @phrase "melody 2" [1:1 - 5:1]
     C4 q mf
   clip: "Beat 1" [1:1 - 3:1]
@@ -2843,7 +2809,7 @@ mod tests {
 
     #[test]
     fn a_control_route_round_trips_byte_identically() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@control_source kick_env | from: track(kick), attack: 0ms, release: 100ms, lfo: none, formula: none\n\n@track kick | instrument: drums/kick\n\n@track bass | instrument: synth/bass\n  effects:\n    - compression: threshold=-24dB, ratio=4:1\n  route: control kick_env -> compression\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@control_source kick_env | from: track(kick), attack: 0ms, release: 100ms\n\n@track kick | instrument: drums/kick\n\n@track bass | instrument: synth/bass\n  effects:\n    - compression: threshold=-24dB, ratio=4:1\n  route: control kick_env -> compression\n";
         let ast = parser::parse(source).expect("control route parses");
         let route = &ast.tracks[1].input_routes[0];
         assert_eq!(route.kind, crate::ast::RouteKind::Control);
@@ -2917,7 +2883,7 @@ mod tests {
 
         let text = serialize(&project);
         assert!(text.contains("@kit basic"), "{text}");
-        assert!(text.contains("pad kick | note: 36"), "{text}");
+        assert!(text.contains("pad kick | note: C2"), "{text}");
         assert!(
             text.contains("layer snare | low: 1, high: 63, sample: \"samples/snare_soft_b.wav\""),
             "{text}"
@@ -2970,12 +2936,11 @@ mod tests {
   retune: 25ms
   formant: -150ct
   vibrato: scale
-  notes:
-    - at=0.5s tgt=A4 amount=100% retune=10ms formant=-1ct vibrato=flatten
-    - at=1.25s tgt=+2st amount=40% bypass=true
-    - at=2s tgt=5700ct vibrato=preserve
-    - at=3s tgt=+25ct
-    - at=4s tgt=5@4
+    @0.5s A4 amount=100% retune=10ms formant=-1ct vibrato=flatten
+    @1.25s +2st amount=40% bypass=true
+    @2s 5700ct vibrato=preserve
+    @3s +25ct
+    @4s 5@4
 @track vocal | instrument: audio/clip
 @track guide | instrument: audio/clip
 "#
@@ -3028,19 +2993,12 @@ mod tests {
         assert_eq!(project, reopened);
         assert_eq!(text, serialize(&reopened), "fmt is not idempotent");
         assert!(
-            text.contains("@vocal_tune lead_tune | clip: lead"),
+            text.lines().any(|line| line
+                == "@vocal_tune lead_tune | clip: lead, scale: A major, snap: reference, reference: guide, cap: 60ct, window: 40ct, amount: 60%, formant: -150ct, vibrato: scale"),
             "{text}"
         );
-        assert!(text.contains("  scale: A major\n"), "{text}");
-        assert!(text.contains("  snap: reference\n"), "{text}");
-        assert!(text.contains("  reference: guide\n"), "{text}");
-        assert!(text.contains("  cap: 60ct\n"), "{text}");
-        assert!(text.contains("  window: 40ct\n"), "{text}");
-        assert!(text.contains("  amount: 60%\n"), "{text}");
-        assert!(text.contains("  formant: -150ct\n"), "{text}");
-        assert!(text.contains("  vibrato: scale\n"), "{text}");
-        assert!(text.contains("tgt=+25ct"), "{text}");
-        assert!(text.contains("tgt=5@4"), "{text}");
+        assert!(text.contains("@3s +25ct"), "{text}");
+        assert!(text.contains("@4s 5@4"), "{text}");
         assert!(text.contains("vibrato=flatten"), "{text}");
         assert!(text.contains("vibrato=preserve"), "{text}");
         assert!(text.contains("bypass=true"), "{text}");
@@ -3048,7 +3006,7 @@ mod tests {
 
     #[test]
     fn vocal_tune_timing_fields_round_trip() {
-        let source = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n  amount: 100%\n  max_move: 150ms\n  notes:\n    - at=0.5s start=-30ms length=1.08\n    - at=1.5s start=12ms tgt=+25ct\n@track vocal | instrument: audio/clip\n";
+        let source = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n  amount: 100%\n  max_move: 150ms\n    @0.5s start=-30ms length=1.08\n    @1.5s +25ct start=12ms\n@track vocal | instrument: audio/clip\n";
         let project = parser::parse(source).unwrap();
         crate::validate(&project).unwrap();
         let tune = &project.properties.vocal_tunes[0];
@@ -3061,7 +3019,7 @@ mod tests {
         let reopened = parser::parse(&text).unwrap();
         assert_eq!(project, reopened);
         assert_eq!(text, serialize(&reopened), "fmt is not idempotent");
-        assert!(text.contains("  max_move: 150ms\n"), "{text}");
+        assert!(text.contains("max_move: 150ms"), "{text}");
         assert!(text.contains("start=-30ms length=1.08"), "{text}");
         assert!(text.contains("start=12ms"), "{text}");
         // The default cap and missing fields are not written.
@@ -3074,7 +3032,7 @@ mod tests {
 
     #[test]
     fn vocal_tune_can_select_a_single_clip_track() {
-        let source = "@project\n  tempo: 120\n  key: A major\n@audio_clip take [1:1 - 2:1] | track: lead\n  file: \"take.wav\"\n@vocal_tune tune | track: lead\n  notes:\n    - at=0s tgt=1@4\n@track lead | instrument: audio/clip\n";
+        let source = "@project\n  tempo: 120\n  key: A major\n@audio_clip take [1:1 - 2:1] | track: lead\n  file: \"take.wav\"\n@vocal_tune tune | track: lead\n    @0s 1@4\n@track lead | instrument: audio/clip\n";
         let project = parser::parse(source).unwrap();
         crate::validate(&project).unwrap();
         let tune = &project.properties.vocal_tunes[0];
@@ -3113,7 +3071,7 @@ mod tests {
         .unwrap();
         assert_eq!(off.properties.vocal_tunes[0].snap, VocalSnapPolicy::Off);
         let text = serialize(&off);
-        assert!(text.contains("  snap: off\n"), "{text}");
+        assert!(text.contains("snap: off"), "{text}");
         assert_eq!(parser::parse(&text).unwrap(), off);
     }
 
@@ -3127,25 +3085,25 @@ mod tests {
         );
         assert!(
             error.contains(
-                "scale, snap, reference, cap, window, max_move, amount, retune, formant, vibrato or notes"
+                "clip, track, scale, snap, reference, cap, window, max_move, amount, retune, formant or vibrato"
             ),
             "{error}"
         );
 
-        let note = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n  notes:\n    - at=0s tgt=A3 nudge=+12ms\n@track vocal | instrument: audio/clip\n";
+        let note = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n    @0s A3 nudge=+12ms\n@track vocal | instrument: audio/clip\n";
         let error = parser::parse(note).unwrap_err().to_string();
         assert!(error.contains("unknown note field 'nudge'"), "{error}");
         assert!(
-            error.contains("at, tgt, amount, retune, formant, start, length, vibrato or bypass"),
+            error.contains("amount, retune, formant, start, length, vibrato or bypass"),
             "{error}"
         );
 
-        let value = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n  notes:\n    - at=0s tgt=A9\n@track vocal | instrument: audio/clip\n";
+        let value = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n    @0s A9\n@track vocal | instrument: audio/clip\n";
         let error = parser::parse(value).unwrap_err().to_string();
-        assert!(error.contains("invalid note field 'tgt=A9'"), "{error}");
+        assert!(error.contains("invalid tune target `A9`"), "{error}");
         assert!(error.contains("a pitch like A3"), "{error}");
 
-        let vibrato = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n  notes:\n    - at=0s vibrato=wobble\n@track vocal | instrument: audio/clip\n";
+        let vibrato = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n    @0s vibrato=wobble\n@track vocal | instrument: audio/clip\n";
         let error = parser::parse(vibrato).unwrap_err().to_string();
         assert!(
             error.contains("invalid note field 'vibrato=wobble'"),
@@ -3195,12 +3153,11 @@ mod tests {
         assert_eq!(project, reopened);
         assert_eq!(text, serialize(&reopened), "fmt is not idempotent");
         assert!(
-            text.contains("@vocal_harmony third | clip: lead\n"),
+            text.lines().any(|line| line
+                == "@vocal_harmony third | clip: lead, interval: 2, vol: -6dB, pan: -0.3"),
             "{text}"
         );
-        assert!(text.contains("  interval: 2\n"), "{text}");
-        assert!(text.contains("  level: -6dB\n"), "{text}");
-        assert!(text.contains("  pan: -0.3\n"), "{text}");
+        assert!(!text.contains("level:"), "{text}");
     }
 
     #[test]
@@ -3213,10 +3170,10 @@ mod tests {
         assert_eq!(harmony.level_db, -6.0);
         assert_eq!(harmony.pan, 0.0);
         let text = serialize(&project);
-        // The level is always written; the neutral pan is not.
+        // The default interval and level are written in the header; the neutral pan is not.
         assert!(!text.contains("pan:"), "{text}");
-        assert!(text.contains("  interval: 2\n"), "{text}");
-        assert!(text.contains("  level: -6dB\n"), "{text}");
+        assert!(text.contains("interval: 2"), "{text}");
+        assert!(text.contains("vol: -6dB"), "{text}");
         assert_eq!(parser::parse(&text).unwrap(), project);
     }
 
@@ -3228,7 +3185,10 @@ mod tests {
             error.contains("unknown @vocal_harmony field 'formant'"),
             "{error}"
         );
-        assert!(error.contains("interval, level or pan"), "{error}");
+        assert!(
+            error.contains("clip, track, interval, vol, pan (or level)"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3702,5 +3662,42 @@ mod tests {
             serde_json::from_str(r#"{"param":"gain.factor","ppq":0,"points":[]}"#).unwrap();
         assert_eq!(old.time_range, None);
         assert!(!old.muted);
+    }
+    #[test]
+    fn authored_point_positions_follow_numeric_changes_and_round_trip_programmatically() {
+        let source = "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope:\n    @0s -3dB\n    @2s 0dB\n@vocal_tune lead | clip: vox\n  @0.480s A3 amount=100%\n@track tape | instrument: audio/clip\n";
+        let mut project = parser::parse(source).unwrap();
+        project.audio_clip_mut(0).unwrap().gain_envelope[1].position = 1.0;
+        project.properties.vocal_tunes[0].notes[0].at = 1.5;
+        let text = serialize(&project);
+        assert!(text.contains("@1s 0dB"), "{text}");
+        assert!(text.contains("@1.5s A3 amount=100%"), "{text}");
+        assert!(!text.contains("@2s 0dB"), "{text}");
+        assert!(!text.contains("@0.480s"), "{text}");
+        let reopened = parser::parse(&text).unwrap();
+        assert_eq!(
+            reopened.audio_clip(0).unwrap().gain_envelope,
+            project.audio_clip(0).unwrap().gain_envelope
+        );
+        assert_eq!(
+            reopened.properties.vocal_tunes,
+            project.properties.vocal_tunes
+        );
+
+        let mut programmatic = parser::parse("@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n@track tape | instrument: audio/clip\n").unwrap();
+        programmatic.audio_clip_mut(0).unwrap().gain_envelope = vec![
+            crate::ast::GainEnvelopePoint {
+                position: 0.0,
+                gain_db: 0.0,
+                authored_position: None,
+            },
+            crate::ast::GainEnvelopePoint {
+                position: 1.0,
+                gain_db: -6.0,
+                authored_position: None,
+            },
+        ];
+        let roundtripped = parser::parse(&serialize(&programmatic)).unwrap();
+        assert_eq!(roundtripped, programmatic);
     }
 }

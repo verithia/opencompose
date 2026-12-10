@@ -54,7 +54,7 @@ const BUS: &str = r#"@ocp "0.2.0"
     - eq: high_gain=-6dB, high_freq=2kHz
 
 @track a | preset: tone_a, instrument: synth/lead_square
-  mix: output = glue
+  mix: | output: glue
   @phrase a [1:1 - 2:1]
     C4 w mf
 
@@ -73,12 +73,16 @@ fn assert_same(label: &str, a: &[f32], b: &[f32]) {
     }
 }
 
-fn render(source: &str) -> Vec<f32> {
+fn parse_project(source: &str) -> oc_dsl::ast::Project {
     let project = oc_dsl::parse(source).unwrap();
     oc_dsl::validate(&project).unwrap();
+    project
+}
+
+fn render_project(project: &oc_dsl::ast::Project) -> Vec<f32> {
     RenderCache::new()
         .render_full(
-            &project,
+            project,
             Path::new("unused.sf2"),
             48_000,
             &mut HashMap::new(),
@@ -86,34 +90,68 @@ fn render(source: &str) -> Vec<f32> {
         .unwrap()
 }
 
+fn render(source: &str) -> Vec<f32> {
+    render_project(&parse_project(source))
+}
+
+fn solo_bus_project(source: &str, bus: &str) -> oc_dsl::ast::Project {
+    let mut project = parse_project(source);
+    project
+        .buses
+        .iter_mut()
+        .find(|candidate| candidate.name == bus)
+        .expect("bus exists")
+        .solo = true;
+    project
+}
+
+fn track_index(project: &oc_dsl::ast::Project, track: &str) -> usize {
+    project
+        .tracks
+        .iter()
+        .position(|candidate| candidate.name == track)
+        .expect("track exists")
+}
+
+fn mute_track_project(source: &str, track: &str) -> oc_dsl::ast::Project {
+    let mut project = parse_project(source);
+    let index = track_index(&project, track);
+    project.tracks[index].mix.mute = true;
+    project
+}
+
+fn solo_track_project(source: &str, track: &str) -> oc_dsl::ast::Project {
+    let mut project = parse_project(source);
+    let index = track_index(&project, track);
+    project.tracks[index].mix.solo = true;
+    project
+}
+
 #[test]
 fn soloing_a_direct_track_matches_muting_the_other() {
-    let soloed = render(&MASTER.replace(
-        "@track a | preset: tone_a, instrument: synth/lead_square",
-        "@track a | preset: tone_a, instrument: synth/lead_square\n  mix: solo = true",
-    ));
-    let muted = render(&MASTER.replace(
-        "@track b | preset: tone_b, instrument: synth/lead_square",
-        "@track b | preset: tone_b, instrument: synth/lead_square\n  mix: mute = true",
-    ));
+    let mut soloed = parse_project(MASTER);
+    let a = track_index(&soloed, "a");
+    soloed.tracks[a].mix.solo = true;
+    let soloed = render_project(&soloed);
+    let muted = render_project(&mute_track_project(MASTER, "b"));
     assert!(soloed.iter().any(|sample| sample.abs() > 1e-3));
     assert_same("solo vs mute", &soloed, &muted);
 }
 
 #[test]
 fn soloing_a_bus_track_keeps_bus_and_master_fx_on_the_survivor() {
-    let muted = render(&BUS.replace(
-        "@track b | preset: tone_b, instrument: synth/lead_square",
-        "@track b | preset: tone_b, instrument: synth/lead_square\n  mix: mute = true",
-    ));
-    let soloed = render(&BUS.replace(
-        "  mix: output = glue\n",
-        "  mix: output = glue, solo = true\n",
-    ));
+    let muted = render_project(&mute_track_project(BUS, "b"));
+    let mut project = parse_project(BUS);
+    let a = track_index(&project, "a");
+    project.tracks[a].mix.solo = true;
+    let soloed = render_project(&project);
     assert!(soloed.iter().any(|sample| sample.abs() > 1e-3));
     assert_same("solo vs mute", &soloed, &muted);
 
-    let direct = render(&BUS.replace("  mix: output = glue\n", ""));
+    let mut direct_project = parse_project(BUS);
+    let a = track_index(&direct_project, "a");
+    direct_project.tracks[a].mix.output = None;
+    let direct = render_project(&direct_project);
     let wet = render(BUS);
     assert!(
         direct != wet,
@@ -123,14 +161,8 @@ fn soloing_a_bus_track_keeps_bus_and_master_fx_on_the_survivor() {
 
 #[test]
 fn soloing_the_direct_track_silences_the_bus_track() {
-    let muted = render(&BUS.replace(
-        "  mix: output = glue\n",
-        "  mix: output = glue, mute = true\n",
-    ));
-    let soloed = render(&BUS.replace(
-        "@track b | preset: tone_b, instrument: synth/lead_square",
-        "@track b | preset: tone_b, instrument: synth/lead_square\n  mix: solo = true",
-    ));
+    let muted = render_project(&mute_track_project(BUS, "a"));
+    let soloed = render_project(&solo_track_project(BUS, "b"));
     assert!(soloed.iter().any(|sample| sample.abs() > 1e-3));
     assert_same("solo vs mute", &soloed, &muted);
 }
@@ -138,10 +170,7 @@ fn soloing_the_direct_track_silences_the_bus_track() {
 #[test]
 fn nothing_soloed_plays_every_track() {
     let baseline = render(MASTER);
-    let soloed = render(&MASTER.replace(
-        "@track a | preset: tone_a, instrument: synth/lead_square",
-        "@track a | preset: tone_a, instrument: synth/lead_square\n  mix: solo = true",
-    ));
+    let soloed = render_project(&solo_track_project(MASTER, "a"));
     assert!(baseline.iter().any(|sample| sample.abs() > 1e-3));
     assert_ne!(baseline, soloed);
 }
@@ -207,17 +236,17 @@ const MODES: &str = r#"@ocp "0.2.0"
 @master
 
 @track src_a | preset: tone_a, instrument: synth/lead_square
-  mix: output = bus_a, send(reverb = -6dB, pre)
+  mix: | output: bus_a, send(reverb: -6dB, pre)
   @phrase src_a [1:1 - 2:1]
     C4 w mf
 
 @track src_b | preset: tone_b, instrument: synth/lead_square
-  mix: output = main, send(reverb = -6dB, post)
+  mix: | output: main, send(reverb: -6dB, post)
   @phrase src_b [1:1 - 2:1]
     E4 w mf
 
 @track src_c | preset: tone_c, instrument: synth/lead_square
-  mix: output = reverb
+  mix: | output: reverb
   @phrase src_c [1:1 - 2:1]
     G4 w mf
 
@@ -226,86 +255,52 @@ const MODES: &str = r#"@ocp "0.2.0"
     C5 w mf
 "#;
 
-fn with_solo_mode(source: &str, mode: &str) -> String {
-    source.replace(
-        "  time_signature: 4/4\n",
-        &format!("  time_signature: 4/4\n  solo_mode: {mode}\n"),
-    )
-}
-
-fn solo_bus(source: &str, bus: &str) -> String {
-    source.replace(
-        &format!("@bus {bus}\n"),
-        &format!("@bus {bus}\n  mix: solo = true\n"),
-    )
-}
-
-fn mute_bus(source: &str, bus: &str) -> String {
-    source.replace(
-        &format!("@bus {bus}\n"),
-        &format!("@bus {bus}\n  mix: mute = true\n"),
-    )
-}
-
-fn track_mix_end(source: &str, track: &str) -> Option<(usize, usize)> {
-    let header = source.find(&format!("@track {track} |"))?;
-    let mix = source[header..]
-        .find("  mix: ")
-        .map(|offset| header + offset)?;
-    let end = source[mix..].find('\n').map(|offset| mix + offset)?;
-    Some((mix, end))
-}
-
-fn mute_track(source: &str, track: &str) -> String {
-    let mut out = source.to_string();
-    if let Some((_, end)) = track_mix_end(&out, track) {
-        out.insert_str(end, ", mute = true");
-        return out;
-    }
-    let header = out.find(&format!("@track {track} |")).unwrap();
-    let end = out[header..].find('\n').unwrap() + header + 1;
-    out.insert_str(end, "  mix: mute = true\n");
-    out
-}
-
-fn solo_track(source: &str, track: &str) -> String {
-    let (_, end) = track_mix_end(source, track).expect("track with a mix line");
-    let mut out = source.to_string();
-    out.insert_str(end, ", solo = true");
-    out
+fn with_solo_mode(mut project: oc_dsl::ast::Project, mode: &str) -> oc_dsl::ast::Project {
+    project.properties.solo_mode = if mode == "upstream" {
+        oc_dsl::ast::SoloMode::Upstream
+    } else {
+        oc_dsl::ast::SoloMode::Both
+    };
+    project
 }
 
 #[test]
 fn default_solo_mode_keeps_the_historical_bus_closure() {
-    let soloed = solo_bus(MODES, "main");
-    let default = render(&soloed);
+    let soloed = solo_bus_project(MODES, "main");
+    let default = render_project(&soloed);
     assert!(default.iter().any(|sample| sample.abs() > 1e-3));
     assert_same(
         "default vs explicit both",
         &default,
-        &render(&with_solo_mode(&soloed, "both")),
+        &render_project(&with_solo_mode(soloed.clone(), "both")),
     );
     // Today's set for this score: every source except src_d, every bus.
     assert_same(
         "default vs historical audible set",
         &default,
-        &render(&mute_track(MODES, "src_d")),
+        &render_project(&mute_track_project(MODES, "src_d")),
     );
 }
 
 #[test]
 fn upstream_drops_the_return_that_both_keeps() {
-    let soloed = solo_bus(MODES, "main");
-    let both = render(&with_solo_mode(&soloed, "both"));
-    let upstream = render(&with_solo_mode(&soloed, "upstream"));
+    let soloed = solo_bus_project(MODES, "main");
+    let both = render_project(&with_solo_mode(soloed.clone(), "both"));
+    let upstream = render_project(&with_solo_mode(soloed.clone(), "upstream"));
     assert!(both.iter().any(|sample| sample.abs() > 1e-3));
     assert!(upstream.iter().any(|sample| sample.abs() > 1e-3));
 
     // Upstream keeps src_a and src_b; src_c and the reverb return drop out.
-    let expected = render(&mute_bus(
-        &mute_track(&mute_track(MODES, "src_c"), "src_d"),
-        "reverb",
-    ));
+    let mut expected_project = mute_track_project(MODES, "src_c");
+    let d = track_index(&expected_project, "src_d");
+    expected_project.tracks[d].mix.mute = true;
+    let bus = expected_project
+        .buses
+        .iter()
+        .position(|candidate| candidate.name == "reverb")
+        .unwrap();
+    expected_project.buses[bus].mute = true;
+    let expected = render_project(&expected_project);
     assert_same("upstream vs explicit mutes", &upstream, &expected);
 
     let delta: Vec<f32> = both
@@ -327,16 +322,18 @@ fn upstream_drops_the_return_that_both_keeps() {
 
 #[test]
 fn a_soloed_channel_keeps_both_send_taps_in_either_mode() {
-    let soloed = solo_track(MODES, "src_a");
-    let expected = render(&mute_track(
-        &mute_track(&mute_track(MODES, "src_b"), "src_c"),
-        "src_d",
-    ));
+    let soloed = solo_track_project(MODES, "src_a");
+    let mut expected_project = mute_track_project(MODES, "src_b");
+    let c = track_index(&expected_project, "src_c");
+    expected_project.tracks[c].mix.mute = true;
+    let d = track_index(&expected_project, "src_d");
+    expected_project.tracks[d].mix.mute = true;
+    let expected = render_project(&expected_project);
     assert!(expected.iter().any(|sample| sample.abs() > 1e-3));
 
     let mut reference: Option<Vec<f32>> = None;
     for mode in ["both", "upstream"] {
-        let audio = render(&with_solo_mode(&soloed, mode));
+        let audio = render_project(&with_solo_mode(soloed.clone(), mode));
         assert!(audio.iter().any(|sample| sample.abs() > 1e-3), "{mode}");
         assert_same(&format!("{mode} vs explicit mutes"), &expected, &audio);
         if let Some(reference) = &reference {

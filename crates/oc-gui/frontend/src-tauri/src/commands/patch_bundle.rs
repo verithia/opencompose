@@ -344,6 +344,7 @@ mod tests {
         let mut preset =
             sound_preset_from_project(&project, "Shared", "Shared", None, vec![]).unwrap();
         preset.effects.push(oc_dsl::ast::Effect {
+            label: None,
             effect_type: oc_dsl::ast::EffectType::Compression,
             params: vec![],
             bypass: false,

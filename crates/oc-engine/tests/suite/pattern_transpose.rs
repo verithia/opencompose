@@ -35,7 +35,7 @@ fn fixture() -> PathBuf {
 /// the render on one source lane, naming `bright` splits it.
 #[cfg(feature = "plugin-host")]
 fn project(transpose: Option<i8>, pattern_preset: &str) -> oc_dsl::ast::Project {
-    let transpose = transpose.map_or_else(String::new, |value| format!(", transpose: {value}"));
+    let transpose = transpose.map_or_else(String::new, |value| format!(", transpose: {value}st"));
     let text = format!(
         r#"@ocp "0.2.0"
 @project "pattern transpose"
@@ -291,7 +291,7 @@ fn drum_hits_ignore_the_pattern_transposition() {
     };
     oc_engine::render_warnings::clear();
     let plain = keys(&source(""));
-    let transposed = keys(&source(", transpose: -2"));
+    let transposed = keys(&source(", transpose: -2st"));
     assert_eq!(plain, transposed, "a hit is a sample key, not a pitch");
     let warnings = oc_engine::render_warnings::take();
     assert!(

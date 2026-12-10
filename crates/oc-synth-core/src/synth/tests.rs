@@ -1217,8 +1217,7 @@ fn tempo_change_preserves_synced_phase_and_free_running_hertz() {
 
 #[test]
 fn mapped_idle_render_matches_explicit_clock_changes_without_phase_reset() {
-    let project =
-        oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:2 = 60 bpm\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:2 60\n").unwrap();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let patch = SynthPatch {
         lfo_sync: true,

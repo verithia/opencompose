@@ -7,9 +7,9 @@
 用 `@marker`、一个名称和 `at` 位置写出标记。位置与其他时间线位置一样，采用 `bar:beat:subdivision` 形式。
 
 ```ocp
-@marker "Verse 2" at 9:1
+@marker "Verse 2" @9:1
 
-@marker outro at 41:1+8th
+@marker outro @41:1+8th
 ```
 
 标记是工程数据。它们随工程保存和加载，出现在 DSL 文本中，`ocp fmt` 会按时间线顺序排列它们。没有标记的工程不会写出任何标记行。

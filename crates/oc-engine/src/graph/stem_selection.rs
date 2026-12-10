@@ -47,8 +47,9 @@ mod tests {
 
     #[test]
     fn selective_stems_preserve_routed_sidechain_pcm_and_capture_configuration() {
-        let mut project = oc_dsl::parse("@project\n@track lead | instrument: keys/piano\n  mix: output=first\n@track key | instrument: keys/piano\n@bus first\n  routes: [second]\n  effects:\n    - limiter: lookahead=2ms\n@bus second\n  routes: [master]\n@bus unselected\n  routes: [master]\n").unwrap();
+        let mut project = oc_dsl::parse("@project\n@track lead | instrument: keys/piano\n  mix: | output: first\n@track key | instrument: keys/piano\n@bus first\n  routes: [second]\n  effects:\n    - limiter: lookahead=2ms\n@bus second\n  routes: [master]\n@bus unselected\n  routes: [master]\n").unwrap();
         project.buses[1].effects.push(Effect {
+            label: None,
             effect_type: EffectType::Compression,
             params: vec![
                 ("threshold".into(), ParamValue::Db(-20.0)),

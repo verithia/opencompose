@@ -562,7 +562,7 @@ DSL QUICK REFERENCE:
     @phrase name [start_bar:beat:sub - end_bar:beat:sub]
       C4 q mf articulation=legato
       rest h
-    @pattern name [start_bar:beat:sub] x4
+    @pattern name [start_bar:beat:sub], x4
       kick 1:0 f
       snare 2:0 f
   @preset name
@@ -616,7 +616,7 @@ mod tests {
 
     #[test]
     fn successful_validation_does_not_build_a_source_location_snapshot() {
-        let base = crate::parse("@project\n tempo: 120\n@track keys | instrument: piano/acoustic_grand\n mix: vol=-500dB\n").unwrap();
+        let base = crate::parse("@project\n tempo: 120\n@track keys | instrument: piano/acoustic_grand\n mix: | vol: -500dB\n").unwrap();
         let mut candidate = base.clone();
         candidate.properties.tempo = 132.0;
         let root = oc_test_support::temp_dir("oc-ai", "lazy-success");
@@ -635,7 +635,7 @@ mod tests {
         let root = oc_test_support::temp_dir("oc-ai", "lazy-errors");
         let base =
             crate::parse("@project\n tempo: 120\n@track vocal | instrument: audio/clip\n").unwrap();
-        let candidate = crate::parse("@project\n tempo: 120\n@track vocal | instrument: audio/clip\n mix: vol=-500dB\n@audio_clip take [1:1 - 2:1] | track: vocal\n file: \"missing.wav\"\n").unwrap();
+        let candidate = crate::parse("@project\n tempo: 120\n@track vocal | instrument: audio/clip\n mix: | vol: -500dB\n@audio_clip take [1:1 - 2:1] | track: vocal\n file: \"missing.wav\"\n").unwrap();
         let locations = DiagnosticLocations::new(&candidate);
         let errors = introduced_errors_with_locations(&base, &candidate, Some(&root), &locations);
         assert!(
@@ -775,7 +775,7 @@ mod tests {
     #[test]
     fn an_error_the_project_already_had_does_not_block_an_unrelated_edit() {
         let sloppy = crate::parse(
-            "@project\n  tempo: 120\n\n@track keys | instrument: piano/acoustic_grand\n  mix: vol=-500dB\n",
+            "@project\n  tempo: 120\n\n@track keys | instrument: piano/acoustic_grand\n  mix: | vol: -500dB\n",
         )
         .unwrap();
         assert!(
@@ -828,7 +828,7 @@ mod tests {
     #[test]
     fn edit_fragments_use_the_project_meter_and_tempo_maps() {
         let project = crate::parse(
-            "@project\n  tempo: 120\n  time_signature: 4/4\n  time_sig_map:\n    2:1 = 7/8\n  tempo_map:\n    2:1 = 60 bpm\n@track t | instrument: piano/acoustic_grand\n",
+            "@project\n  tempo: 120\n    @2:1 60\n  time_signature: 4/4\n    @2:1 7/8\n@track t | instrument: piano/acoustic_grand\n",
         )
         .unwrap();
         let edit = AiEdit {

@@ -24,15 +24,15 @@ const PROJECT: &str = r#"@ocp "0.2.0"
   params: {frequency: 220, amplitude: 0.35, waveform: 0}
 
 @bus space
-  mix: vol=-4.5dB
+  vol: -4.5dB
   routes: [master]
 
 @bus delay
-  mix: vol=-2dB
+  vol: -2dB
   routes: [master]
 
 @track lead | preset: tone, instrument: synth/lead_square
-  mix: vol=-6.2dB, pan=0.35, send(space=-6dB, pre), send(delay=25%, pan=-0.4), polarity=invert
+  mix: | vol: -6.2dB, pan: 0.35, send(space: -6dB, pre), send(delay: 25%, pan: -0.4), polarity: invert
   @phrase line [1:1 - 2:1]
     C4 8th mf
     E4 8th mf
@@ -40,7 +40,7 @@ const PROJECT: &str = r#"@ocp "0.2.0"
     B4 q mf
 
 @track pad | preset: tone, instrument: synth/pad_warm
-  mix: vol=-9dB, pan=-0.6
+  mix: | vol: -9dB, pan: -0.6
   @phrase bed [1:1 - 2:1]
     C3 w mp
     G2 w mp

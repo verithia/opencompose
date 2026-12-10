@@ -114,6 +114,7 @@ fn test_apply_bus_mix_updates_only_the_named_bus() {
     let mut project = default_project();
     project.buses = vec![
         ast::Bus {
+            routes_explicit: false,
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "reverb".to_string(),
@@ -125,6 +126,7 @@ fn test_apply_bus_mix_updates_only_the_named_bus() {
             input_routes: vec![],
         },
         ast::Bus {
+            routes_explicit: false,
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "delay".to_string(),
@@ -170,6 +172,7 @@ fn test_remove_bus_references_cleans_tracks_and_bus_routes() {
     project.tracks.push(track);
     project.buses = vec![
         ast::Bus {
+            routes_explicit: false,
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "reverb".to_string(),
@@ -181,6 +184,7 @@ fn test_remove_bus_references_cleans_tracks_and_bus_routes() {
             input_routes: vec![],
         },
         ast::Bus {
+            routes_explicit: false,
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "delay".to_string(),
@@ -206,6 +210,7 @@ fn test_remove_bus_references_cleans_tracks_and_bus_routes() {
 fn test_remove_bus_references_rejects_unknown_bus_without_mutation() {
     let mut project = default_project();
     project.buses.push(ast::Bus {
+        routes_explicit: false,
         gain_automation: Vec::new(),
         automation: Vec::new(),
         name: "reverb".to_string(),
@@ -230,6 +235,7 @@ fn test_set_bus_routes_accepts_dag_and_rejects_cycle_without_mutation() {
     let mut project = default_project();
     project.buses = vec![
         ast::Bus {
+            routes_explicit: false,
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "room".to_string(),
@@ -241,6 +247,7 @@ fn test_set_bus_routes_accepts_dag_and_rejects_cycle_without_mutation() {
             input_routes: vec![],
         },
         ast::Bus {
+            routes_explicit: false,
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "glue".to_string(),
@@ -267,6 +274,7 @@ fn test_send_mutations_reject_a_cyclic_bus_graph() {
     let mut project = default_project();
     project.buses = vec![
         ast::Bus {
+            routes_explicit: false,
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "room".to_string(),
@@ -278,6 +286,7 @@ fn test_send_mutations_reject_a_cyclic_bus_graph() {
             input_routes: vec![],
         },
         ast::Bus {
+            routes_explicit: false,
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "glue".to_string(),
@@ -305,6 +314,8 @@ fn test_project_compatibility_reports_missing_external_resources() {
     track.preset = Some("missing_definition".to_string());
     project.tracks.push(track);
     project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "External synth".to_string(),
         source: Some("clap".to_string()),
         plugin: Some("org.example.absent".to_string()),
@@ -351,6 +362,8 @@ fn test_project_compatibility_accepts_builtin_project() {
 fn test_project_compatibility_rejects_sitala_without_captured_kit_state() {
     let mut project = default_project();
     project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "Drum kit".to_string(),
         source: Some("vst3".to_string()),
         plugin: Some("vst3:sitala".to_string()),
@@ -399,12 +412,14 @@ fn test_project_compatibility_resolves_effect_plugins_and_reports_missing_ones()
     let mut track = make_track("Lead");
     track.effects = vec![
         ast::Effect {
+            label: None,
             effect_type: ast::EffectType::Plugin("org.example.present".to_string()),
             params: vec![],
             bypass: false,
             sidechain_source: None,
         },
         ast::Effect {
+            label: None,
             effect_type: ast::EffectType::Plugin("org.example.absent".to_string()),
             params: vec![],
             bypass: false,
@@ -448,6 +463,7 @@ fn test_project_compatibility_resolves_a_prefixed_plugin_effect() {
     let mut project = default_project();
     let mut track = make_track("Lead");
     track.effects = vec![ast::Effect {
+        label: None,
         effect_type: ast::EffectType::Plugin("vst3./plugins/Installed Effect.vst3".to_string()),
         params: vec![],
         bypass: false,
@@ -492,6 +508,7 @@ fn test_project_compatibility_reports_a_prefixed_effect_that_is_absent() {
     let mut project = default_project();
     let mut track = make_track("Lead");
     track.effects = vec![ast::Effect {
+        label: None,
         effect_type: ast::EffectType::Plugin("vst3.com.example.absent".to_string()),
         params: vec![],
         bypass: false,
@@ -900,6 +917,7 @@ fn test_clip_move_normalizes_bar_beat() {
 #[test]
 fn effect_parameter_edits_use_the_device_schema() {
     let effect = ast::Effect {
+        label: None,
         effect_type: ast::EffectType::Compression,
         params: Vec::new(),
         bypass: false,
@@ -1382,6 +1400,8 @@ fn state_with_presets(presets: Vec<ast::PresetDef>) -> std::sync::Arc<crate::sta
 
 fn preset(name: &str, source: &str, plugin: &str) -> ast::PresetDef {
     ast::PresetDef {
+        create_from: None,
+        state: None,
         name: name.to_string(),
         source: Some(source.to_string()),
         plugin: Some(plugin.to_string()),

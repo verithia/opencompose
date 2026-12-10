@@ -533,8 +533,7 @@ mod tests {
 
     #[test]
     fn fine_tempo_residual_roundtrips_and_drives_sample_boundaries() {
-        let p = crate::parse("@project\n  tempo: 120\n  tempo_map:\n    1:1 + 0.125q = 60 bpm\n")
-            .unwrap();
+        let p = crate::parse("@project\n  tempo: 120\n    @1:1+1/8q 60\n").unwrap();
         let reopened = crate::parse(&crate::serialize(&p)).unwrap();
         assert_eq!(p, reopened);
         crate::validate(&reopened).unwrap();
@@ -721,8 +720,7 @@ mod tests {
 }
 #[test]
 fn inverse_edit_grid_preserves_positions_or_rejects_loss() {
-    let project =
-        crate::parse("@project\n  time_signature: 7/8\n  time_sig_map:\n    3:1 = 3/4\n").unwrap();
+    let project = crate::parse("@project\n  time_signature: 7/8\n    @3:1 3/4\n").unwrap();
     let clock = ProjectClock::new(&project.properties).unwrap();
     for quarter in [0.0, 3.5, 3.625, 7.0, 7.5, 10.0] {
         assert_eq!(
@@ -797,8 +795,8 @@ mod audio_clip_placement_tests {
         let clock = ProjectClock::new(&plain.properties).unwrap();
         let original = plain.audio_clip(0).unwrap();
         let source = crate::serialize(&plain).replace(
-            "  file: \"voice.wav\"",
-            "  file: \"voice.wav\"\n  placement_start_quantization: nearest",
+            "file: \"voice.wav\"",
+            "file: \"voice.wav\", placement_start_quantization: nearest",
         );
         let rounded = crate::parse(&source).unwrap();
         let clip = rounded.audio_clip(0).unwrap();
@@ -871,9 +869,7 @@ mod ppq_edit_tests {
 
     #[test]
     fn inverse_ppq_retains_ticks_across_denominator_and_meter_boundaries() {
-        let project =
-            crate::parse("@project\n  time_signature: 7/8\n  time_sig_map:\n    3:1 = 3/4\n")
-                .unwrap();
+        let project = crate::parse("@project\n  time_signature: 7/8\n    @3:1 3/4\n").unwrap();
         let clock = ProjectClock::new(&project.properties).unwrap();
         for position in [
             BarBeat::new(1, 1, 0),

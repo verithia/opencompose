@@ -189,6 +189,8 @@ pub fn add_preset_inner(
         return Err(format!("Preset '{}' already exists", name));
     }
     inner.project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name,
         source: Some(source),
         plugin,

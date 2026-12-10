@@ -50,8 +50,7 @@ fn curve_is_note_local_and_roundtrips() {
 
 #[test]
 fn compact_steps_emit_the_same_voice_updates_across_a_tempo_change() {
-    let source = oc_dsl::serialize(&project())
-        .replace("  tempo: 120", "  tempo: 120\n  tempo_map:\n    1:2 = 80");
+    let source = oc_dsl::serialize(&project()).replace("  tempo: 120", "  tempo: 120\n    @1:2 80");
     let points = "0:100,0.5:200,1:300,1.5:400,2:500";
     let explicit = source.replace(
         "C4 q pitch_curve=\"0:0,1:100\"",
@@ -467,10 +466,9 @@ fn step_points_use_exact_authored_frames_and_same_frame_order() {
     assert_eq!(native.len(), 7, "step mode emits only authored points");
 
     let mut mapped = p.clone();
-    mapped = oc_dsl::parse(&oc_dsl::serialize(&mapped).replace(
-        "tempo: 120",
-        "tempo: 120\n  tempo_map:\n    1:1 + 0.125q = 60 bpm",
-    ))
+    mapped = oc_dsl::parse(
+        &oc_dsl::serialize(&mapped).replace("tempo: 120", "tempo: 120\n  @1:1+1/8q 60"),
+    )
     .unwrap();
     let clock = oc_dsl::timing::ProjectClock::new(&mapped.properties).unwrap();
     let mapped_events = try_interpret(&mapped, &settings).unwrap();

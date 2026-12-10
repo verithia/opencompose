@@ -4,7 +4,7 @@
     {
       "id": "project-header",
       "title": "Project header (tempo and meter changes)",
-      "fragment": "@project \"Name\"\n  tempo: 120\n  time_signature: 4/4\n  key: C major\n  swing: 56%\n  tempo_map: 9:1 = 90\n  time_sig_map: 17:1 = 3/4",
+      "fragment": "@project \"Name\"\n  tempo: 120\n    @9:1 90\n  time_signature: 4/4\n    @17:1 3/4\n  key: C major\n  swing: 56%",
       "note": "`tempo_map`/`time_sig_map` change tempo and meter at a written bar; the header values are the start. `swing:` is a percentage: the off-beat 8th lands that far late, and a pattern may override it."
     },
     {
@@ -24,14 +24,14 @@
       "id": "track-clip",
       "title": "Track with effects, mix and a clip",
       "wrap": "@project \"Example\"",
-      "fragment": "@track bass | preset: punchy_bass, instrument: bass/electric_bass\n  effects:\n    - compression: ratio=4:1\n  mix: vol=-3dB, pan=0, send(reverb=30%), send(delay=15%)\n  clip: bass_line [9:1 - 16:4]",
+      "fragment": "@track bass | preset: punchy_bass, instrument: bass/electric_bass\n  effects:\n    - compression: ratio=4:1\n  mix: | vol: -3dB, pan: 0, send(reverb: 30%), send(delay: 15%)\n  clip: bass_line [9:1 - 16:4]",
       "note": "`send(...)` is a mix property, not a line of its own. Built-in effects: eq, passive_eq, compressor, leveler, opto, fet, iron, doubler, exciter, ducked_send, reverb, delay, chorus, limiter, distortion, flanger, phaser, gate, saturator, stereo_width."
     },
     {
       "id": "inline-phrase",
       "title": "Inline phrases (notes directly in tracks)",
       "wrap": "@project \"Example\"",
-      "fragment": "@track piano | instrument: piano/acoustic_grand\n  mix: vol=-4dB, pan=0\n  @phrase intro [1:1 - 8:4]\n    C4  q   mf\n    E4  q   mf  articulation=legato\n    G4  h   f\n    rest q"
+      "fragment": "@track piano | instrument: piano/acoustic_grand\n  mix: | vol: -4dB, pan: 0\n  @phrase intro [1:1 - 8:4]\n    C4  q   mf\n    E4  q   mf  articulation=legato\n    G4  h   f\n    rest q"
     },
     {
       "id": "chords",
@@ -51,7 +51,7 @@
       "id": "drum-notation",
       "title": "Drum notation",
       "wrap": "@project \"Example\"",
-      "fragment": "@track drums | instrument: drums/drumkit\n  @pattern groove [1:1 - 9:1] x8\n    kick 1:0 f\n    snare 2:0 f\n    hat_closed 1:2 mp articulation=closed",
+      "fragment": "@track drums | instrument: drums/drumkit\n  @pattern groove [1:1 - 9:1], x8\n    kick 1:0 f\n    snare 2:0 f\n    hat_closed 1:2 mp articulation=closed",
       "note": "A hit is `<pad> <beat>:<subdivision>` in the pattern's own bar (16ths 0-3); `xN` repeats that bar. Drums: kick, snare, hat_closed, hat_open, crash, ride, tom_low, clap, rim."
     },
     {

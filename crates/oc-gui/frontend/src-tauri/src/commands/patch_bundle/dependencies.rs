@@ -41,6 +41,7 @@ mod tests {
 
     fn compressor(source: Option<&str>) -> Effect {
         Effect {
+            label: None,
             effect_type: EffectType::Compression,
             params: vec![],
             bypass: false,

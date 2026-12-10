@@ -28,7 +28,7 @@ const PROJECT: &str = r#"@project "Leveler bake CLI"
 @audio_clip take [1:1 - 11:1] | track: vocal
   file: "take.wav"
 @track vocal | instrument: audio/clip
-  mix: vol=0dB
+  mix: | vol: 0dB
   effects:
     - leveler: target=-18dB, speed=4, window=800ms, range=18, gate=-45dB, gate_release=1200ms
 "#;

@@ -53,7 +53,7 @@ fn unqualified_performance_playback_rejects_instead_of_silence() {
 
 #[test]
 fn explicit_gate_roundtrips_and_integrates_tempo() {
-    let text = "@project\n  tempo: 120\n  tempo_map:\n    1:2 = 60 bpm\n@track drums | instrument: drums/acoustic_kit\n  @pattern main [1:1 - 2:1]\n    kick 1:0 mf gate_quarters=1.125\n";
+    let text = "@project\n  tempo: 120\n    @1:2 60\n@track drums | instrument: drums/acoustic_kit\n  @pattern main [1:1 - 2:1]\n    kick 1:0 mf gate_quarters=1.125\n";
     let p = oc_dsl::parse(text).unwrap();
     let mut p = oc_dsl::parse(&oc_dsl::serialize(&p)).unwrap();
     oc_dsl::validate(&p).unwrap();
@@ -82,7 +82,7 @@ fn explicit_gate_roundtrips_and_integrates_tempo() {
 
 #[test]
 fn explicit_drum_microtiming_integrates_before_tempo_conversion() {
-    let project = oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n@track drums | instrument: drums/acoustic_kit\n  @pattern main [1:1 - 2:1]\n    kick 2:0 mf timing_offset_beats=-0.0625\n    snare 3:0 mf timing_offset_beats=0.0625\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:3 60\n@track drums | instrument: drums/acoustic_kit\n  @pattern main [1:1 - 2:1]\n    kick 2:0 mf timing_offset_beats=-0.0625\n    snare 3:0 mf timing_offset_beats=0.0625\n").unwrap();
     let text = oc_dsl::serialize(&project);
     let mut project = oc_dsl::parse(&text).unwrap();
     let settings = InterpretSettings {
@@ -233,7 +233,7 @@ fn a_late_pattern_pedal_lifts_after_the_last_emitted_press() {
     @2 pedal up
 
 @track piano | instrument: piano/acoustic_grand
-  clip: clipped [1:1 - 2:1] loop: 2q
+  clip: clipped [1:1 - 2:1], loop: 2q
   @phrase next [2:1 - 3:1]
     G4 q mf
 "#,
@@ -311,7 +311,7 @@ fn loop_trim_ends_channel_pitch_bend_at_the_actual_note_off() {
     @0.5 C4 q mf bend=100ct
 
 @track lead | instrument: synth/lead_square
-  clip: bent [1:1 - 1:2+3*16th] loop: 1q
+  clip: bent [1:1 - 1:2+3*16th], loop: 1q
 "#,
     )
     .unwrap();

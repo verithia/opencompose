@@ -160,7 +160,7 @@ the final authored write rather than creating a fabricated interpolated ramp.
 @track bass | instrument: synth/bass
   effects:
     - compression: threshold=-18dB, ratio=4
-    - plugin:"vst3.MyCompressor"
+    - plugin("vst3.MyCompressor")
   automation: compression.threshold {1:1=-24dB, 3:1=-6dB}
   automation: fx2.Mix [ppq=480] smoothing=25ms {1:1=50%, 5:1=80% curve=smooth}
 
@@ -593,8 +593,8 @@ formula and its own smoothing time.
 ```ocp
 @control_link drive
   from: cc(74)
-  -> track: lead param: filter.cutoff formula: midi_unit smoothing: 8ms
-  -> track: lead param: output.gain formula: exponential
+  -> track: lead, param: filter.cutoff, formula: midi_unit, smoothing: 8ms
+  -> track: lead, param: output.gain, formula: exponential
 ```
 
 `from:` accepts three sources:
@@ -615,8 +615,8 @@ example, drive inserts on two parallel returns:
 ```ocp
 @control_link echo_feedback
   from: lane(feedback_control, "fx1.factor")
-  -> track: echo_left param: fx1.Feedback formula: linear
-  -> track: echo_right param: fx1.Feedback formula: linear
+  -> track: echo_left, param: fx1.Feedback, formula: linear
+  -> track: echo_right, param: fx1.Feedback, formula: linear
 ```
 
 The target receives a value in its effect's automation range: 0 to 1 for
@@ -627,7 +627,7 @@ and before the target's smoothing. This link spans an EQ's frequency range:
 ```ocp
 @control_link brightness
   from: lane(brightness_control, "fx1.factor")
-  -> track: return param: fx1.high_cut_freq formula: linear mapping(exponential, curvature=6.907755278982137, scale=19980, offset=20)
+  -> track: return, param: fx1.high_cut_freq, formula: linear, mapping(exponential, curvature=6.907755278982137, scale=19980, offset=20)
 ```
 
 A destination takes either one link or its own automation, not both. The graph
@@ -640,8 +640,8 @@ while lowering it on `return`:
 ```ocp
 @control_link crossfade
   from: cc(74, 2)
-  -> track: lead param: fx1.factor formula: midi_unit
-  -> track: return param: fx1.factor formula: inverted
+  -> track: lead, param: fx1.factor, formula: midi_unit
+  -> track: return, param: fx1.factor, formula: inverted
 ```
 
 A named OpenSynth preset can hold the controls for a rack. The link reads the
@@ -655,8 +655,8 @@ preset's saved macro, including inherited values and patch files:
 
 @control_link feedback
   from: macro(8, RackControls)
-  -> track: echo_left param: fx1.Feedback formula: linear
-  -> track: echo_right param: fx1.Feedback formula: linear
+  -> track: echo_left, param: fx1.Feedback, formula: linear
+  -> track: echo_right, param: fx1.Feedback, formula: linear
 ```
 
 To change the value, edit the macro in that preset or in its `params:`. For a

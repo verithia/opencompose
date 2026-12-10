@@ -10,9 +10,9 @@ Write a marker with `@marker`, a name and an `at` position. The position uses
 the same `bar:beat:subdivision` form as every other timeline position.
 
 ```ocp
-@marker "Verse 2" at 9:1
+@marker "Verse 2" @9:1
 
-@marker outro at 41:1+8th
+@marker outro @41:1+8th
 ```
 
 Markers are project data. They survive save and load, they appear in the DSL

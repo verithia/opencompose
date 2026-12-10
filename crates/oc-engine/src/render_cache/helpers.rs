@@ -742,8 +742,7 @@ mod tests {
     fn tune_decisions_invalidate_the_clip_fingerprint() {
         let without = project("");
         let zero = project("@vocal_tune t | clip: lead\n  amount: 0%\n");
-        let tuned =
-            project("@vocal_tune t | clip: lead\n  amount: 50%\n  notes:\n    - at=0.2s tgt=A4\n");
+        let tuned = project("@vocal_tune t | clip: lead\n  amount: 50%\n    @0.2s A4\n");
         let baseline = track_clip_fingerprint(&without, &without.tracks[0], 48_000, None);
         let zero_print = track_clip_fingerprint(&zero, &zero.tracks[0], 48_000, None);
         let tuned_print = track_clip_fingerprint(&tuned, &tuned.tracks[0], 48_000, None);

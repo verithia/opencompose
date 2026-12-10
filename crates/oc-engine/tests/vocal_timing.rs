@@ -68,7 +68,7 @@ fn fixed_pitch_formant_take() -> Vec<f32> {
 
 fn project_text(block: &str, end_bar: u32) -> String {
     format!(
-        "@project \"Vocal timing\"\n  tempo: 120\n@audio_clip lead [1:1 - {end_bar}:1] | track: vocal\n  file: \"take.wav\"\n{block}@track vocal | instrument: audio/clip\n  mix: vol=0dB\n"
+        "@project \"Vocal timing\"\n  tempo: 120\n@audio_clip lead [1:1 - {end_bar}:1] | track: vocal\n  file: \"take.wav\"\n{block}@track vocal | instrument: audio/clip\n  mix: | vol: 0dB\n"
     )
 }
 
@@ -95,7 +95,7 @@ fn analysis_of(project: &Project, dir: &Path) -> ClipAnalysis {
 }
 
 fn block(amount: &str, notes: &str) -> String {
-    format!("@vocal_tune lead_tune | clip: lead\n  amount: {amount}\n  notes:\n{notes}")
+    format!("@vocal_tune lead_tune | clip: lead\n  amount: {amount}\n{notes}")
 }
 
 fn bake(dir: &Path, text: &str, name: &str) -> (Vec<f32>, vocal_tune::AppliedTune) {
@@ -281,7 +281,7 @@ fn a_block_without_timing_fields_matches_the_pitch_only_reference() {
         &block(
             "100%",
             &format!(
-                "    - at={:.3}s tgt=+100ct formant=150ct\n    - at={:.3}s tgt=-70ct retune=40ms\n",
+                "    @{:.3}s +100ct formant=150ct\n    @{:.3}s -70ct retune=40ms\n",
                 notes[0].start_s, notes[1].start_s,
             ),
         ),
@@ -398,7 +398,7 @@ fn a_zero_request_on_every_note_bakes_the_same_bytes() {
         &block(
             "100%",
             &format!(
-                "    - at={:.3}s tgt=+100ct formant=150ct\n    - at={:.3}s tgt=-70ct\n",
+                "    @{:.3}s +100ct formant=150ct\n    @{:.3}s -70ct\n",
                 starts[0], starts[1]
             ),
         ),
@@ -408,7 +408,7 @@ fn a_zero_request_on_every_note_bakes_the_same_bytes() {
         &block(
             "100%",
             &format!(
-                "    - at={:.3}s tgt=+100ct formant=150ct start=0ms length=1\n    - at={:.3}s tgt=-70ct start=0ms length=1\n",
+                "    @{:.3}s +100ct formant=150ct start=0ms length=1\n    @{:.3}s -70ct start=0ms length=1\n",
                 starts[0], starts[1]
             ),
         ),
@@ -446,10 +446,7 @@ fn a_moved_note_lands_within_five_ms_and_keeps_its_pitch() {
         let text = project_text(
             &block(
                 "100%",
-                &format!(
-                    "    - at={:.3}s tgt=+100ct start={move_ms:.0}ms\n",
-                    starts[0]
-                ),
+                &format!("    @{:.3}s +100ct start={move_ms:.0}ms\n", starts[0]),
             ),
             3,
         );
@@ -510,7 +507,7 @@ fn a_quantised_phrase_lands_on_the_grid_without_doubling_or_dropping() {
     let mut notes = String::new();
     for (index, start) in starts.iter().enumerate() {
         let move_ms = (grid[index] - audible[index]) * 1000.0;
-        notes.push_str(&format!("    - at={start:.3}s start={move_ms:.1}ms\n"));
+        notes.push_str(&format!("    @{start:.3}s start={move_ms:.1}ms\n"));
     }
     let text = project_text(&block("100%", &notes), 3);
     let (baked, applied) = bake(&dir, &text, "quantise");
@@ -568,7 +565,7 @@ fn a_stretch_and_a_shrink_keep_the_take_length() {
         &block(
             "100%",
             &format!(
-                "    - at={:.3}s start=40ms length={:.6}\n    - at={:.3}s start=-40ms length={:.6}\n",
+                "    @{:.3}s start=40ms length={:.6}\n    @{:.3}s start=-40ms length={:.6}\n",
                 notes[0].start_s,
                 (first_len + 0.040) / first_len,
                 notes[1].start_s,
@@ -635,7 +632,7 @@ fn a_colliding_move_is_rejected_with_a_clear_message() {
     let text = project_text(
         &block(
             "100%",
-            &format!("    - at={:.3}s start=120ms\n", notes[0].start_s),
+            &format!("    @{:.3}s start=120ms\n", notes[0].start_s),
         ),
         2,
     );
@@ -654,7 +651,7 @@ fn a_timing_field_on_a_stale_anchor_is_rejected() {
     let mut samples = stereo_buffer(1.6);
     place(&mut samples, 0.2, &tone(220.0, 0.8, 0.10));
     write_take(&dir, &samples);
-    let text = project_text(&block("100%", "    - at=1.500s start=30ms\n"), 2);
+    let text = project_text(&block("100%", "    @1.500s start=30ms\n"), 2);
     let source = dir.join("stale.ocp");
     std::fs::write(&source, &text).unwrap();
     let project = parse(&text);
@@ -676,7 +673,7 @@ fn a_move_beyond_the_cap_is_rejected_at_validation() {
     let analysis = analysis_of(&parse(&project_text("", 2)), &dir);
     let start = onsets(&analysis)[0];
     let text = project_text(
-        &block("100%", &format!("    - at={start:.3}s start=150ms\n")),
+        &block("100%", &format!("    @{start:.3}s start=150ms\n")),
         2,
     );
     let project = oc_dsl::parse(&text).unwrap();

@@ -58,7 +58,7 @@ fn write_take(dir: &Path, samples: &[f32]) {
 
 fn project_text(block: &str, end_bar: u32) -> String {
     format!(
-        "@project \"Vocal snap\"\n  tempo: 120\n  key: C major\n@audio_clip lead [1:1 - {end_bar}:1] | track: vocal\n  file: \"take.wav\"\n{block}@track vocal | instrument: audio/clip\n  mix: vol=0dB\n"
+        "@project \"Vocal snap\"\n  tempo: 120\n  key: C major\n@audio_clip lead [1:1 - {end_bar}:1] | track: vocal\n  file: \"take.wav\"\n{block}@track vocal | instrument: audio/clip\n  mix: | vol: 0dB\n"
     )
 }
 

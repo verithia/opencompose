@@ -288,6 +288,15 @@ fn refuse(source: &str, error: &pest::error::Error<Rule>) -> ParseError {
             message,
         };
     }
+    if let Some(text) = source.split(['\n', '\r']).nth(line.saturating_sub(1))
+        && (text.contains("- plugin:") || text.trim_start().starts_with("plugin:"))
+    {
+        return ParseError::Syntax {
+            line,
+            col,
+            message: "hosted effects are written `plugin(\"id\")`, not `plugin:\"id\"`".into(),
+        };
+    }
     let message = misplaced_block_content(source, line, col)
         .unwrap_or_else(|| error.variant.message().to_string());
     ParseError::Syntax { line, col, message }
@@ -575,6 +584,52 @@ fn is_inline_drum_pattern(text: &str, col: usize) -> bool {
 // Top-level
 // ============================================================================
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectAnchor {
+    Tempo,
+    TimeSignature,
+    Key,
+}
+
+fn unwrap_project_property(pair: Pair) -> Pair {
+    let mut current = pair;
+    while current.as_rule() == Rule::project_property {
+        current = current
+            .into_inner()
+            .next()
+            .expect("project property wraps one rule");
+    }
+    current
+}
+
+fn project_point_parts(pair: Pair) -> (Pair, Pair) {
+    let mut inner = pair.into_inner();
+    let position = inner.next().expect("point position");
+    let value = inner.next().expect("point value");
+    (position, value)
+}
+
+fn explain_point_value_mismatch(anchor: ProjectAnchor, value: &Pair) -> String {
+    let expected = match anchor {
+        ProjectAnchor::Tempo => "a bare number",
+        ProjectAnchor::TimeSignature => "a meter like 7/8",
+        ProjectAnchor::Key => "a key like F major",
+    };
+    format!(
+        "this position line expects {expected}, found `{}`",
+        value.as_str()
+    )
+}
+
+fn parse_project_point_position(
+    position: &Pair,
+    props: &ProjectProperties,
+    warnings: &WarningSink,
+) -> Result<Position, ParseError> {
+    let snapshot = ParseEnv::with_warnings(props, warnings.clone());
+    parse_position_expr_pair(position, PositionContext::Project, Some(&snapshot))
+}
+
 fn parse_project_with_map(
     pair: Pair,
     mut recorder: Option<&mut source_map::Recorder<'_>>,
@@ -620,15 +675,168 @@ fn parse_project_with_map(
                         Rule::string_literal => {
                             name = Some(parse_string_literal(h));
                         }
-                        Rule::project_property => property_pairs.push(h),
+                        Rule::project_property_list => {
+                            for item in h.into_inner() {
+                                property_pairs.push(unwrap_project_property(item));
+                            }
+                        }
+                        Rule::project_property => {
+                            if let Some(item) = h.into_inner().next() {
+                                property_pairs.push(unwrap_project_property(item));
+                            }
+                        }
                         _ => {}
                     }
                 }
                 // Meter properties feed every other position expression, so
-                // resolve them first regardless of header order.
-                for wanted in [Rule::time_sig_prop, Rule::time_sig_map_prop] {
-                    for property in &property_pairs {
-                        if project_property_rule(property) == wanted {
+                // resolve the base meter and meter change lines first.
+                let mut meter_anchor = None;
+                for property in &property_pairs {
+                    match property.as_rule() {
+                        Rule::time_sig_prop => {
+                            parse_project_property(
+                                property.clone(),
+                                &mut properties,
+                                &warning_sink,
+                            )?;
+                            meter_anchor = Some(ProjectAnchor::TimeSignature);
+                        }
+                        Rule::tempo_prop => meter_anchor = Some(ProjectAnchor::Tempo),
+                        Rule::key_prop => meter_anchor = Some(ProjectAnchor::Key),
+                        Rule::project_point_line => {
+                            let (line, col) = property.line_col();
+                            let Some(anchor) = meter_anchor else {
+                                return Err(ParseError::Syntax {
+                                    line,
+                                    col,
+                                    message: "a position line must follow tempo:, time_signature: or key:"
+                                        .into(),
+                                });
+                            };
+                            if anchor != ProjectAnchor::TimeSignature {
+                                continue;
+                            }
+                            let (position, value) = project_point_parts(property.clone());
+                            if value.as_rule() != Rule::time_signature {
+                                return Err(ParseError::Syntax {
+                                    line,
+                                    col,
+                                    message: explain_point_value_mismatch(anchor, &value),
+                                });
+                            }
+                            let pos = parse_project_point_position(
+                                &position,
+                                &properties,
+                                &warning_sink,
+                            )?;
+                            let ts = parse_time_signature(value);
+                            properties.time_sig_map.push(TimeSigPoint {
+                                position: pos,
+                                numerator: ts.numerator,
+                                denominator: ts.denominator,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                let mut anchor = None;
+                for property in &property_pairs {
+                    match property.as_rule() {
+                        Rule::tempo_prop => {
+                            anchor = Some(ProjectAnchor::Tempo);
+                            parse_project_property(
+                                property.clone(),
+                                &mut properties,
+                                &warning_sink,
+                            )?;
+                        }
+                        Rule::time_sig_prop => {
+                            anchor = Some(ProjectAnchor::TimeSignature);
+                        }
+                        Rule::key_prop => {
+                            anchor = Some(ProjectAnchor::Key);
+                            parse_project_property(
+                                property.clone(),
+                                &mut properties,
+                                &warning_sink,
+                            )?;
+                        }
+                        Rule::project_point_line => {
+                            let (line, col) = property.line_col();
+                            let Some(anchor) = anchor else {
+                                return Err(ParseError::Syntax {
+                                    line,
+                                    col,
+                                    message: "a position line must follow tempo:, time_signature: or key:"
+                                        .into(),
+                                });
+                            };
+                            let (position, value) = project_point_parts(property.clone());
+                            match anchor {
+                                ProjectAnchor::TimeSignature => {
+                                    if value.as_rule() != Rule::time_signature {
+                                        return Err(ParseError::Syntax {
+                                            line,
+                                            col,
+                                            message: explain_point_value_mismatch(anchor, &value),
+                                        });
+                                    }
+                                }
+                                ProjectAnchor::Tempo => {
+                                    if value.as_rule() != Rule::tempo_point_value {
+                                        return Err(ParseError::Syntax {
+                                            line,
+                                            col,
+                                            message: explain_point_value_mismatch(anchor, &value),
+                                        });
+                                    }
+                                    let pos = parse_project_point_position(
+                                        &position,
+                                        &properties,
+                                        &warning_sink,
+                                    )?;
+                                    let raw = value.as_str().trim();
+                                    if raw.contains("bpm") {
+                                        return Err(ParseError::Syntax {
+                                            line,
+                                            col,
+                                            message: format!(
+                                                "tempo changes take a bare number; write `{}` without `bpm`",
+                                                raw.trim_end_matches("bpm").trim()
+                                            ),
+                                        });
+                                    }
+                                    let bpm =
+                                        raw.parse::<f64>().map_err(|_| ParseError::Syntax {
+                                            line,
+                                            col,
+                                            message: "tempo change expects a number".into(),
+                                        })?;
+                                    properties.tempo_map.push(TempoPoint {
+                                        position: pos,
+                                        offset_quarters: 0.0,
+                                        bpm,
+                                    });
+                                }
+                                ProjectAnchor::Key => {
+                                    if value.as_rule() != Rule::key_signature {
+                                        return Err(ParseError::Syntax {
+                                            line,
+                                            col,
+                                            message: explain_point_value_mismatch(anchor, &value),
+                                        });
+                                    }
+                                    let pos = parse_project_point_position(
+                                        &position,
+                                        &properties,
+                                        &warning_sink,
+                                    )?;
+                                    let key = parse_key_signature(value);
+                                    properties.key_map.push(KeyPoint { position: pos, key });
+                                }
+                            }
+                        }
+                        _ => {
                             parse_project_property(
                                 property.clone(),
                                 &mut properties,
@@ -636,15 +844,6 @@ fn parse_project_with_map(
                             )?;
                         }
                     }
-                }
-                for property in &property_pairs {
-                    if matches!(
-                        project_property_rule(property),
-                        Rule::time_sig_prop | Rule::time_sig_map_prop
-                    ) {
-                        continue;
-                    }
-                    parse_project_property(property.clone(), &mut properties, &warning_sink)?;
                 }
                 env = ParseEnv::with_warnings(&properties, warning_sink.clone());
             }
@@ -689,7 +888,7 @@ fn parse_project_with_map(
                         let (line, col) = block.line_col();
                         audio_clips.push((parse_audio_clip(block, &env)?, line, col));
                     }
-                    Rule::vocal_tune_block => vocal_tunes.push(parse_vocal_tune(block)?),
+                    Rule::vocal_tune_block => vocal_tunes.push(parse_vocal_tune(block, &env)?),
                     Rule::vocal_harmony_block => vocal_harmonies.push(parse_vocal_harmony(block)?),
                     Rule::kit_block => presets.push(parse_kit_def(block)?),
                     Rule::preset_block => presets.push(parse_preset_def(block)?),
@@ -752,19 +951,16 @@ fn parse_project_with_map(
     Ok(project)
 }
 
-fn project_property_rule(pair: &Pair) -> Rule {
-    pair.clone()
-        .into_inner()
-        .next()
-        .map_or(Rule::EOI, |inner| inner.as_rule())
-}
-
 fn parse_project_property(
-    pair: Pair,
+    property: Pair,
     props: &mut ProjectProperties,
-    warnings: &WarningSink,
+    _warnings: &WarningSink,
 ) -> Result<(), ParseError> {
-    let inner = pair.into_inner().next().unwrap();
+    let inner = if property.as_rule() == Rule::project_property {
+        property.into_inner().next().unwrap()
+    } else {
+        property
+    };
     match inner.as_rule() {
         Rule::picture_clock_prop => {
             if props.picture_clock.is_some() {
@@ -784,8 +980,25 @@ fn parse_project_property(
             props.picture_clock = Some(settings);
         }
         Rule::tempo_prop => {
-            let num = inner.into_inner().next().unwrap();
-            props.tempo = parse_number(num);
+            let token = inner.into_inner().next().unwrap();
+            let raw = token.as_str().trim();
+            if raw.contains("bpm") {
+                let (line, col) = token.line_col();
+                return Err(ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!(
+                        "tempo takes a bare number; write `{}` without `bpm`",
+                        raw.trim_end_matches("bpm").trim()
+                    ),
+                });
+            }
+            let (line, col) = token.line_col();
+            props.tempo = raw.parse::<f64>().map_err(|_| ParseError::Syntax {
+                line,
+                col,
+                message: format!("invalid tempo `{raw}`"),
+            })?;
         }
         Rule::time_sig_prop => {
             let ts = inner.into_inner().next().unwrap();
@@ -960,62 +1173,6 @@ fn parse_project_property(
                 })?;
             props.automation_normalization = Some(version.number());
         }
-        Rule::tempo_map_prop => {
-            for pt in inner.into_inner() {
-                if pt.as_rule() == Rule::tempo_map_point {
-                    let mut parts = pt.into_inner();
-                    let pos = {
-                        let snapshot = ParseEnv::with_warnings(props, warnings.clone());
-                        parse_position_expr_pair(
-                            &parts.next().unwrap(),
-                            PositionContext::Project,
-                            Some(&snapshot),
-                        )?
-                    };
-                    let value = parts.next().unwrap();
-                    let (offset_quarters, bpm) = if value.as_rule() == Rule::tempo_position_offset {
-                        (
-                            value
-                                .into_inner()
-                                .next()
-                                .unwrap()
-                                .as_str()
-                                .parse::<f64>()
-                                .unwrap(),
-                            parts.next().unwrap().as_str().parse::<f64>().unwrap(),
-                        )
-                    } else {
-                        (0.0, value.as_str().parse::<f64>().unwrap())
-                    };
-                    props.tempo_map.push(TempoPoint {
-                        position: pos,
-                        offset_quarters,
-                        bpm,
-                    });
-                }
-            }
-        }
-        Rule::time_sig_map_prop => {
-            for pt in inner.into_inner() {
-                if pt.as_rule() == Rule::time_sig_map_point {
-                    let mut parts = pt.into_inner();
-                    let pos = {
-                        let snapshot = ParseEnv::with_warnings(props, warnings.clone());
-                        parse_position_expr_pair(
-                            &parts.next().unwrap(),
-                            PositionContext::Project,
-                            Some(&snapshot),
-                        )?
-                    };
-                    let ts = parse_time_signature(parts.next().unwrap());
-                    props.time_sig_map.push(TimeSigPoint {
-                        position: pos,
-                        numerator: ts.numerator,
-                        denominator: ts.denominator,
-                    });
-                }
-            }
-        }
         Rule::playlist_rows_prop => {
             for row in inner.into_inner() {
                 let mut fields = row.into_inner();
@@ -1032,23 +1189,6 @@ fn parse_project_property(
                 }
             }
         }
-        Rule::key_map_prop => {
-            for pt in inner.into_inner() {
-                if pt.as_rule() == Rule::key_map_point {
-                    let mut parts = pt.into_inner();
-                    let pos = {
-                        let snapshot = ParseEnv::with_warnings(props, warnings.clone());
-                        parse_position_expr_pair(
-                            &parts.next().unwrap(),
-                            PositionContext::Project,
-                            Some(&snapshot),
-                        )?
-                    };
-                    let key = parse_key_signature(parts.next().unwrap());
-                    props.key_map.push(KeyPoint { position: pos, key });
-                }
-            }
-        }
         _ => {}
     }
     Ok(())
@@ -1058,12 +1198,83 @@ fn parse_project_property(
 // Track
 // ============================================================================
 
+struct TrackDraft {
+    name: String,
+    instrument: InstrumentPath,
+    preset: Option<String>,
+    engine: Option<String>,
+    mix: MixState,
+    channel: Option<u8>,
+    output_port: Option<u16>,
+    output_pair: Option<u16>,
+}
+
+fn apply_track_prop(prop: Pair, draft: &mut TrackDraft) -> Result<(), ParseError> {
+    match prop.as_rule() {
+        Rule::instrument_prop => {
+            let path = prop.into_inner().next().unwrap();
+            draft.instrument = parse_instrument_path(path);
+            Ok(())
+        }
+        Rule::preset_ref_prop => {
+            let id = prop.into_inner().next().unwrap();
+            draft.preset = Some(name_of(id));
+            Ok(())
+        }
+        Rule::engine_prop => Err(unsupported(
+            prop,
+            format!(
+                "track '{}': `engine:` is not supported; the instrument and preset select the engine",
+                draft.name
+            ),
+        )),
+        Rule::ch_prop | Rule::channel_prop => {
+            let (line, col) = prop.line_col();
+            let value = prop.into_inner().next().unwrap();
+            draft.channel = Some(
+                value
+                    .as_str()
+                    .parse::<u8>()
+                    .map_err(|_| ParseError::Syntax {
+                        line,
+                        col,
+                        message: "MIDI channel must be 0-15".into(),
+                    })?,
+            );
+            Ok(())
+        }
+        Rule::output_port_prop => {
+            draft.output_port = Some(parse_output_port(prop)?);
+            Ok(())
+        }
+        Rule::output_pair_prop => {
+            draft.output_pair = Some(parse_output_pair(prop)?);
+            Ok(())
+        }
+        Rule::color_prop => {
+            let value = prop.into_inner().next().unwrap();
+            draft.mix.overrides.color = Some(parse_string_literal(value));
+            Ok(())
+        }
+        Rule::track_mute_flag => {
+            draft.mix.mute = true;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
-    let mut name = String::new();
-    let mut instrument = InstrumentPath::new("unknown", "unknown");
-    let mut preset = None;
-    let engine = None;
-    let mut mix = MixState::default();
+    let mut draft = TrackDraft {
+        name: String::new(),
+        instrument: InstrumentPath::new("unknown", "unknown"),
+        preset: None,
+        engine: None,
+        mix: MixState::default(),
+        channel: None,
+        output_port: None,
+        output_pair: None,
+    };
     let mut effects = Vec::new();
     let mut phrases = Vec::new();
     let mut patterns = Vec::new();
@@ -1072,9 +1283,6 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
     let mut performance = None;
     let mut inline_patterns = Vec::new();
     let mut clips = Vec::new();
-    let mut channel = None;
-    let mut output_port = None;
-    let mut output_pair = None;
     let mut input_routes = Vec::new();
     let mut gain_automation = Vec::new();
 
@@ -1083,49 +1291,13 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
             Rule::track_header => {
                 for h in inner.into_inner() {
                     match h.as_rule() {
-                        Rule::identifier | Rule::string_literal => name = name_of(h),
-                        Rule::track_inline_props => {
+                        Rule::identifier | Rule::string_literal => draft.name = name_of(h),
+                        Rule::track_prop_list => {
                             for prop in h.into_inner() {
-                                let p = prop.into_inner().next().unwrap();
-                                match p.as_rule() {
-                                    Rule::instrument_prop => {
-                                        let path = p.into_inner().next().unwrap();
-                                        instrument = parse_instrument_path(path);
-                                    }
-                                    Rule::preset_ref_prop => {
-                                        let id = p.into_inner().next().unwrap();
-                                        preset = Some(name_of(id));
-                                    }
-                                    Rule::engine_prop => {
-                                        return Err(unsupported(
-                                            p,
-                                            format!(
-                                                "track '{name}': `engine:` is not supported; the instrument and preset select the engine"
-                                            ),
-                                        ));
-                                    }
-                                    Rule::channel_prop => {
-                                        let (line, col) = p.line_col();
-                                        let value = p.into_inner().next().unwrap();
-                                        channel =
-                                            Some(value.as_str().parse::<u8>().map_err(|_| {
-                                                ParseError::Syntax {
-                                                    line,
-                                                    col,
-                                                    message: "MIDI channel must be 0-15".into(),
-                                                }
-                                            })?);
-                                    }
-                                    Rule::output_port_prop => {
-                                        output_port = Some(parse_output_port(p)?);
-                                    }
-                                    Rule::output_pair_prop => {
-                                        output_pair = Some(parse_output_pair(p)?);
-                                    }
-                                    _ => {}
-                                }
+                                apply_track_prop(prop, &mut draft)?;
                             }
                         }
+                        Rule::track_prop => apply_track_prop(h, &mut draft)?,
                         _ => {}
                     }
                 }
@@ -1151,7 +1323,7 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
                         timeline.validate().map_err(failure)?;
                         performance = Some(timeline);
                     }
-                    Rule::mix_line => mix = parse_mix_line(content)?,
+                    Rule::mix_line => parse_mix_line(content, &mut draft.mix)?,
                     Rule::effects_block => effects = parse_effects_block(content)?,
                     Rule::route_line => input_routes.push(parse_route_line(content)?),
                     Rule::phrase_block => phrases.push(parse_phrase(content, env)?),
@@ -1168,6 +1340,15 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
                         engine_params = Some(parse_key_value_list(content)?);
                     }
                     Rule::stray_pedal_line => return Err(pedal_outside_phrase(content)),
+                    Rule::instrument_prop
+                    | Rule::preset_ref_prop
+                    | Rule::engine_prop
+                    | Rule::ch_prop
+                    | Rule::channel_prop
+                    | Rule::output_port_prop
+                    | Rule::output_pair_prop
+                    | Rule::color_prop
+                    | Rule::track_mute_flag => apply_track_prop(content, &mut draft)?,
                     _ => {}
                 }
             }
@@ -1176,11 +1357,11 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
     }
 
     Ok(Track {
-        name,
-        instrument,
-        preset,
-        engine,
-        mix,
+        name: draft.name,
+        instrument: draft.instrument,
+        preset: draft.preset,
+        engine: draft.engine,
+        mix: draft.mix,
         effects,
         phrases,
         patterns,
@@ -1194,9 +1375,9 @@ fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
         gain_automation,
         engine_params,
         performance,
-        channel,
-        output_port,
-        output_pair,
+        channel: draft.channel,
+        output_port: draft.output_port,
+        output_pair: draft.output_pair,
         input_routes,
     })
 }
@@ -1229,78 +1410,124 @@ fn parse_output_pair(pair: Pair) -> Result<u16, ParseError> {
         })
 }
 
+struct PresetDraft {
+    name: String,
+    source: Option<String>,
+    plugin: Option<String>,
+    program: Option<u8>,
+    patch: Option<String>,
+    file: Option<String>,
+    root_note: Option<Pitch>,
+    params: Vec<(String, ParamValue)>,
+    effects: Vec<Effect>,
+    extends: Option<String>,
+    create_from: Option<CreateFrom>,
+    state: Option<String>,
+}
+
+fn apply_preset_prop(prop: Pair, draft: &mut PresetDraft) -> Result<(), ParseError> {
+    match prop.as_rule() {
+        Rule::preset_source_prop => {
+            draft.source = Some(prop.into_inner().next().unwrap().as_str().to_string());
+        }
+        Rule::preset_plugin_prop => {
+            draft.plugin = Some(parse_string_literal(prop.into_inner().next().unwrap()));
+        }
+        Rule::preset_program_prop => {
+            let n = prop.into_inner().next().unwrap();
+            let (line, col) = n.line_col();
+            let written = n.as_str();
+            draft.program = Some(written.parse::<u8>().map_err(|_| ParseError::Syntax {
+                line,
+                col,
+                message: format!("program: {written} is outside 0..=255"),
+            })?);
+        }
+        Rule::preset_patch_prop => {
+            draft.patch = Some(parse_string_literal(prop.into_inner().next().unwrap()));
+        }
+        Rule::preset_file_prop => {
+            draft.file = Some(parse_string_literal(prop.into_inner().next().unwrap()));
+        }
+        Rule::preset_root_note_prop => {
+            let pitch_pair = prop.into_inner().next().unwrap();
+            draft.root_note = Some(parse_pitch(pitch_pair)?);
+        }
+        Rule::preset_extends_prop => {
+            let id = prop.into_inner().next().unwrap();
+            draft.extends = Some(name_of(id));
+        }
+        Rule::preset_params_line => {
+            draft.params = parse_key_value_list(prop)?;
+        }
+        Rule::preset_create_from_prop => {
+            let value = prop.into_inner().next().expect("create_from value");
+            let choice = value.into_inner().next().expect("create_from selector");
+            let kind = choice.as_rule();
+            let path_pair = choice.into_inner().next().expect("create_from path");
+            let path = parse_string_literal(path_pair);
+            draft.create_from = Some(match kind {
+                Rule::create_from_native => CreateFrom::Native(path),
+                Rule::create_from_file => CreateFrom::File(path),
+                _ => unreachable!("grammar restricts create_from selector"),
+            });
+        }
+        Rule::preset_state_prop => {
+            draft.state = Some(parse_string_literal(prop.into_inner().next().unwrap()));
+        }
+        Rule::effects_block => {
+            draft.effects = parse_effects_block(prop)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_preset_def(pair: Pair) -> Result<PresetDef, ParseError> {
-    let mut name = String::new();
-    let mut source = None;
-    let mut plugin = None;
-    let mut program = None;
-    let mut patch = None;
-    let mut file = None;
-    let mut root_note = None;
-    let mut params = Vec::new();
-    let mut effects = Vec::new();
-    let mut extends = None;
+    let mut draft = PresetDraft {
+        name: String::new(),
+        source: None,
+        plugin: None,
+        program: None,
+        patch: None,
+        file: None,
+        root_note: None,
+        params: Vec::new(),
+        effects: Vec::new(),
+        extends: None,
+        create_from: None,
+        state: None,
+    };
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
-            Rule::identifier | Rule::string_literal => name = name_of(inner),
+            Rule::identifier | Rule::string_literal => draft.name = name_of(inner),
+            Rule::preset_prop_list => {
+                for prop in inner.into_inner() {
+                    apply_preset_prop(prop, &mut draft)?;
+                }
+            }
             Rule::preset_content => {
                 let content = inner.into_inner().next().unwrap();
-                match content.as_rule() {
-                    Rule::preset_source_prop => {
-                        source = Some(content.into_inner().next().unwrap().as_str().to_string());
-                    }
-                    Rule::preset_plugin_prop => {
-                        plugin = Some(parse_string_literal(content.into_inner().next().unwrap()));
-                    }
-                    Rule::preset_program_prop => {
-                        let n = content.into_inner().next().unwrap();
-                        let (line, col) = n.line_col();
-                        let written = n.as_str();
-                        program = Some(written.parse::<u8>().map_err(|_| ParseError::Syntax {
-                            line,
-                            col,
-                            message: format!("program: {written} is outside 0..=255"),
-                        })?);
-                    }
-                    Rule::preset_patch_prop => {
-                        patch = Some(parse_string_literal(content.into_inner().next().unwrap()));
-                    }
-                    Rule::preset_file_prop => {
-                        file = Some(parse_string_literal(content.into_inner().next().unwrap()));
-                    }
-                    Rule::preset_root_note_prop => {
-                        let pitch_pair = content.into_inner().next().unwrap();
-                        root_note = Some(parse_pitch(pitch_pair)?);
-                    }
-                    Rule::preset_params_line => {
-                        params = parse_key_value_list(content)?;
-                    }
-                    Rule::preset_extends_prop => {
-                        let id = content.into_inner().next().unwrap();
-                        extends = Some(name_of(id));
-                    }
-                    Rule::effects_block => {
-                        effects = parse_effects_block(content)?;
-                    }
-                    _ => {}
-                }
+                apply_preset_prop(content, &mut draft)?;
             }
             _ => {}
         }
     }
 
     Ok(PresetDef {
-        name,
-        source,
-        plugin,
-        program,
-        patch,
-        file,
-        root_note,
-        params,
-        effects,
-        extends,
+        name: draft.name,
+        source: draft.source,
+        plugin: draft.plugin,
+        program: draft.program,
+        patch: draft.patch,
+        file: draft.file,
+        root_note: draft.root_note,
+        params: draft.params,
+        effects: draft.effects,
+        extends: draft.extends,
+        create_from: draft.create_from,
+        state: draft.state,
     })
 }
 
@@ -1316,6 +1543,14 @@ fn parse_kit_def(pair: Pair) -> Result<PresetDef, ParseError> {
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
+            Rule::kit_prop_list => {
+                for prop in inner.into_inner() {
+                    if prop.as_rule() == Rule::kit_max_voices_prop {
+                        let value = prop.into_inner().next().unwrap();
+                        max_voices = value.as_str().parse::<u32>().ok();
+                    }
+                }
+            }
             Rule::kit_content => {
                 let content = inner.into_inner().next().unwrap();
                 match content.as_rule() {
@@ -1478,6 +1713,8 @@ fn parse_kit_def(pair: Pair) -> Result<PresetDef, ParseError> {
         params,
         effects: Vec::new(),
         extends: None,
+        create_from: None,
+        state: None,
     })
 }
 
@@ -1543,215 +1780,327 @@ fn parse_note_text(text: &str) -> Option<u8> {
     (0..=127).contains(&midi).then_some(midi as u8)
 }
 
+fn source_position_seconds(position: &Position) -> f64 {
+    position
+        .time_terms()
+        .map(|time| time.to_f64())
+        .unwrap_or(0.0)
+}
+
+fn parse_pitch_offset_token(pair: Pair) -> Result<f64, ParseError> {
+    let (line, col) = pair.line_col();
+    let raw = pair.as_str().trim();
+    let split = raw
+        .char_indices()
+        .skip(1)
+        .find(|(_, ch)| *ch == '+' || *ch == '-')
+        .map(|(index, _)| index);
+    let (primary, rest) = match split {
+        Some(index) => raw.split_at(index),
+        None => (raw, ""),
+    };
+    let Some(st_text) = primary.strip_suffix("st") else {
+        let suggestion = format!("{}st", raw.trim_end_matches("ct"));
+        return Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!("pitch offset `{raw}` requires the `st` unit; write `{suggestion}`"),
+        });
+    };
+    let mut semitones = st_text
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| ParseError::Syntax {
+            line,
+            col,
+            message: format!(
+                "invalid pitch offset `{raw}`: expected semitones like `-2st` or `-2st+15ct`"
+            ),
+        })?;
+    if !rest.is_empty() {
+        let Some(ct_text) = rest.strip_suffix("ct") else {
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: format!(
+                    "invalid pitch offset `{raw}`: only a `st` term and an optional `ct` term combine"
+                ),
+            });
+        };
+        let cents = ct_text
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| ParseError::Syntax {
+                line,
+                col,
+                message: format!("invalid cents term `{rest}` in pitch offset `{raw}`"),
+            })?;
+        semitones += cents / 100.0;
+    }
+    Ok(semitones)
+}
+
+struct AudioClipDraft {
+    name: String,
+    track: String,
+    playlist_lane: Option<std::num::NonZeroU16>,
+    file: String,
+    placement: AudioClipPlacement,
+    offset_seconds: f64,
+    stereo_offset_seconds: f64,
+    gain_db: f64,
+    fade_in_seconds: f64,
+    fade_out_seconds: f64,
+    fade_curves: AudioFadeCurves,
+    invert: bool,
+    reverse: bool,
+    crossfade_seconds: f64,
+    stretch: f64,
+    stretch_mode: StretchMode,
+    bypass_processing: bool,
+    tempo_follow: bool,
+    pitch: f64,
+    formant: f64,
+    preserve_formants: bool,
+    warp_markers: Vec<AudioWarpMarker>,
+    loop_seconds: f64,
+    take_group: Option<String>,
+    take: Option<u32>,
+    muted: bool,
+    gain_envelope: Vec<GainEnvelopePoint>,
+    gain_envelope_interpolation: ClipGainInterpolation,
+}
+
+fn apply_audio_clip_prop(
+    prop: Pair,
+    draft: &mut AudioClipDraft,
+    env: &ParseEnv,
+) -> Result<(), ParseError> {
+    match prop.as_rule() {
+        Rule::audio_clip_track_prop => {
+            draft.track = prop.into_inner().next().map(name_of).unwrap_or_default();
+        }
+        Rule::audio_clip_file_prop => {
+            draft.file = parse_string_literal(prop.into_inner().next().unwrap());
+        }
+        Rule::playlist_lane_prop => parse_playlist_lane(prop, &mut draft.playlist_lane)?,
+        Rule::audio_clip_placement_start_prop => {
+            draft.placement.start_offset_seconds =
+                parse_time_value(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_placement_start_quantization_prop => {
+            let mode = prop.into_inner().next().unwrap();
+            draft.placement.start_quantization = match mode.as_str() {
+                "nearest" => AudioClipStartQuantization::Nearest,
+                "offset_aware" => AudioClipStartQuantization::OffsetAware,
+                _ => unreachable!("validated start quantization"),
+            };
+        }
+        Rule::audio_clip_placement_end_prop => {
+            draft.placement.end_offset_seconds =
+                parse_time_value(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_offset_prop => {
+            draft.offset_seconds = parse_time_value(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_stereo_offset_prop => {
+            draft.stereo_offset_seconds = parse_time_value(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_loop_prop => {
+            draft.loop_seconds = parse_time_value(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_gain_prop => {
+            draft.gain_db = parse_db_value(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_gain_interpolation_prop => {
+            draft.gain_envelope_interpolation =
+                if prop.into_inner().next().unwrap().as_str() == "linear_amplitude" {
+                    ClipGainInterpolation::LinearAmplitude
+                } else {
+                    ClipGainInterpolation::Decibels
+                };
+        }
+        Rule::audio_clip_fade_in_prop => {
+            draft.fade_in_seconds = parse_time_value(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_fade_out_prop => {
+            draft.fade_out_seconds = parse_time_value(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_fade_in_curve_prop | Rule::audio_clip_fade_out_curve_prop => {
+            let destination = if prop.as_rule() == Rule::audio_clip_fade_in_curve_prop {
+                &mut draft.fade_curves.fade_in
+            } else {
+                &mut draft.fade_curves.fade_out
+            };
+            let bezier = prop.into_inner().next().unwrap();
+            let mut args = bezier.into_inner();
+            *destination = Some(std::array::from_fn(|_| parse_number(args.next().unwrap())));
+        }
+        Rule::audio_clip_reverse_prop => {
+            draft.reverse = prop.into_inner().next().unwrap().as_str() == "true";
+        }
+        Rule::audio_clip_invert_prop => {
+            draft.invert = prop.into_inner().next().unwrap().as_str() == "true";
+        }
+        Rule::audio_clip_crossfade_prop => {
+            draft.crossfade_seconds = parse_time_value(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_stretch_prop => {
+            draft.stretch = parse_number(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_stretch_mode_prop => {
+            draft.stretch_mode = match prop.into_inner().next().unwrap().as_str() {
+                "off" => StretchMode::Off,
+                "percussive" => StretchMode::Percussive,
+                "varispeed" => StretchMode::Varispeed,
+                _ => StretchMode::Musical,
+            };
+        }
+        Rule::audio_clip_bypass_processing_prop => {
+            draft.bypass_processing = prop.into_inner().next().unwrap().as_str() == "true";
+        }
+        Rule::audio_clip_tempo_follow_prop => {
+            draft.tempo_follow = prop.into_inner().next().unwrap().as_str() == "true";
+        }
+        Rule::audio_clip_pitch_prop => {
+            let token = prop.into_inner().next().unwrap();
+            draft.pitch = parse_pitch_offset_token(token)?;
+        }
+        Rule::audio_clip_formant_prop => {
+            draft.formant = parse_number(prop.into_inner().next().unwrap());
+        }
+        Rule::audio_clip_preserve_formants_prop => {
+            draft.preserve_formants = prop.into_inner().next().unwrap().as_str() == "true";
+        }
+        Rule::audio_clip_take_group_prop => {
+            draft.take_group = Some(parse_string_literal(prop.into_inner().next().unwrap()));
+        }
+        Rule::audio_clip_take_prop => {
+            draft.take = prop.into_inner().next().unwrap().as_str().parse().ok();
+        }
+        Rule::audio_clip_muted_prop => {
+            draft.muted = prop.into_inner().next().unwrap().as_str() == "true";
+        }
+        Rule::audio_clip_mute_flag => {
+            draft.muted = true;
+        }
+        Rule::audio_clip_gain_envelope_prop => {
+            draft.gain_envelope.clear();
+            for point in prop.into_inner() {
+                if point.as_rule() != Rule::gain_envelope_point_line {
+                    continue;
+                }
+                let mut parts = point.into_inner();
+                let position_pair = parts.next().unwrap();
+                let gain_pair = parts.next().unwrap();
+                let position = parse_position_expr_pair(
+                    &position_pair,
+                    PositionContext::SourceTime,
+                    Some(env),
+                )?;
+                let seconds = source_position_seconds(&position);
+                draft.gain_envelope.push(GainEnvelopePoint {
+                    position: seconds,
+                    gain_db: parse_db_value(gain_pair),
+                    authored_position: Some(Box::new(position)),
+                });
+            }
+        }
+        Rule::audio_clip_warp_prop => {
+            let mut times = prop.into_inner();
+            draft.warp_markers.push(AudioWarpMarker {
+                source_seconds: parse_time_value(times.next().unwrap()),
+                target_seconds: parse_time_value(times.next().unwrap()),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_audio_clip(pair: Pair, env: &ParseEnv) -> Result<AudioClip, ParseError> {
-    let mut name = String::new();
-    let mut track = String::new();
-    let mut playlist_lane = None;
-    let mut file = String::new();
     let mut time_range = TimeRange {
         start: Position::new(1, 1, 0),
         end: Position::new(1, 1, 0),
     };
-    let mut placement = AudioClipPlacement::default();
-    let mut offset_seconds = 0.0;
-    let mut stereo_offset_seconds = 0.0;
-    let mut gain_db = 0.0;
-    let mut fade_in_seconds = 0.0;
-    let mut fade_out_seconds = 0.0;
-    let mut fade_curves = AudioFadeCurves::default();
-    let mut invert = false;
-    let mut reverse = false;
-    let mut crossfade_seconds = 0.0;
-    let mut stretch = 1.0;
-    let mut stretch_mode = StretchMode::Musical;
-    let mut bypass_processing = false;
-    let mut tempo_follow = false;
-    let mut pitch = 0.0;
-    let mut formant = 0.0;
-    let mut preserve_formants = false;
-    let mut warp_markers = Vec::new();
-    let mut loop_seconds = 0.0;
-    let mut take_group = None;
-    let mut take = None;
-    let mut muted = false;
-    let mut gain_envelope = Vec::new();
-    let mut gain_envelope_interpolation = ClipGainInterpolation::Decibels;
+    let mut draft = AudioClipDraft {
+        name: String::new(),
+        track: String::new(),
+        playlist_lane: None,
+        file: String::new(),
+        placement: AudioClipPlacement::default(),
+        offset_seconds: 0.0,
+        stereo_offset_seconds: 0.0,
+        gain_db: 0.0,
+        fade_in_seconds: 0.0,
+        fade_out_seconds: 0.0,
+        fade_curves: AudioFadeCurves::default(),
+        invert: false,
+        reverse: false,
+        crossfade_seconds: 0.0,
+        stretch: 1.0,
+        stretch_mode: StretchMode::Musical,
+        bypass_processing: false,
+        tempo_follow: false,
+        pitch: 0.0,
+        formant: 0.0,
+        preserve_formants: false,
+        warp_markers: Vec::new(),
+        loop_seconds: 0.0,
+        take_group: None,
+        take: None,
+        muted: false,
+        gain_envelope: Vec::new(),
+        gain_envelope_interpolation: ClipGainInterpolation::Decibels,
+    };
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
-            Rule::identifier | Rule::string_literal => name = name_of(inner),
+            Rule::identifier | Rule::string_literal => draft.name = name_of(inner),
             Rule::time_range => time_range = parse_time_range_pair(inner, env)?,
-            Rule::audio_clip_track_prop => {
-                track = inner.into_inner().next().map(name_of).unwrap_or_default();
+            Rule::audio_clip_prop_list => {
+                for prop in inner.into_inner() {
+                    apply_audio_clip_prop(prop, &mut draft, env)?;
+                }
             }
             Rule::audio_clip_content => {
                 let content = inner.into_inner().next().unwrap();
-                match content.as_rule() {
-                    Rule::audio_clip_file_prop => {
-                        file = parse_string_literal(content.into_inner().next().unwrap());
-                    }
-                    Rule::playlist_lane_prop => parse_playlist_lane(content, &mut playlist_lane)?,
-                    Rule::audio_clip_placement_start_prop => {
-                        placement.start_offset_seconds =
-                            parse_time_value(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_placement_start_quantization_prop => {
-                        let mode = content.into_inner().next().unwrap();
-                        placement.start_quantization = match mode.as_str() {
-                            "nearest" => AudioClipStartQuantization::Nearest,
-                            "offset_aware" => AudioClipStartQuantization::OffsetAware,
-                            _ => unreachable!("validated start quantization"),
-                        };
-                    }
-                    Rule::audio_clip_placement_end_prop => {
-                        placement.end_offset_seconds =
-                            parse_time_value(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_offset_prop => {
-                        offset_seconds = parse_time_value(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_stereo_offset_prop => {
-                        stereo_offset_seconds =
-                            parse_time_value(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_loop_prop => {
-                        loop_seconds = parse_time_value(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_gain_prop => {
-                        gain_db = parse_db_value(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_gain_interpolation_prop => {
-                        gain_envelope_interpolation = if content
-                            .into_inner()
-                            .next()
-                            .unwrap()
-                            .as_str()
-                            == "linear_amplitude"
-                        {
-                            ClipGainInterpolation::LinearAmplitude
-                        } else {
-                            ClipGainInterpolation::Decibels
-                        };
-                    }
-                    Rule::audio_clip_gain_envelope_prop => {
-                        gain_envelope = content
-                            .into_inner()
-                            .map(|point| {
-                                let mut numbers = point.into_inner();
-                                GainEnvelopePoint {
-                                    position: parse_number(numbers.next().unwrap()),
-                                    gain_db: parse_db_value(numbers.next().unwrap()),
-                                }
-                            })
-                            .collect();
-                    }
-                    Rule::audio_clip_fade_in_prop => {
-                        fade_in_seconds = parse_time_value(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_fade_out_prop => {
-                        fade_out_seconds = parse_time_value(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_fade_in_curve_prop | Rule::audio_clip_fade_out_curve_prop => {
-                        let destination =
-                            if content.as_rule() == Rule::audio_clip_fade_in_curve_prop {
-                                &mut fade_curves.fade_in
-                            } else {
-                                &mut fade_curves.fade_out
-                            };
-                        let bezier = content.into_inner().next().unwrap();
-                        let mut args = bezier.into_inner();
-                        *destination =
-                            Some(std::array::from_fn(|_| parse_number(args.next().unwrap())));
-                    }
-                    Rule::audio_clip_reverse_prop => {
-                        reverse = content.into_inner().next().unwrap().as_str() == "true";
-                    }
-                    Rule::audio_clip_invert_prop => {
-                        invert = content.into_inner().next().unwrap().as_str() == "true";
-                    }
-                    Rule::audio_clip_crossfade_prop => {
-                        crossfade_seconds = parse_time_value(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_stretch_prop => {
-                        stretch = parse_number(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_stretch_mode_prop => {
-                        stretch_mode = match content.into_inner().next().unwrap().as_str() {
-                            "off" => StretchMode::Off,
-                            "percussive" => StretchMode::Percussive,
-                            "varispeed" => StretchMode::Varispeed,
-                            _ => StretchMode::Musical,
-                        };
-                    }
-                    Rule::audio_clip_bypass_processing_prop => {
-                        bypass_processing = content.into_inner().next().unwrap().as_str() == "true";
-                    }
-                    Rule::audio_clip_tempo_follow_prop => {
-                        tempo_follow = content.into_inner().next().unwrap().as_str() == "true";
-                    }
-                    Rule::audio_clip_pitch_prop => {
-                        pitch = parse_number(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_warp_prop => {
-                        let mut times = content.into_inner();
-                        warp_markers.push(AudioWarpMarker {
-                            source_seconds: parse_time_value(times.next().unwrap()),
-                            target_seconds: parse_time_value(times.next().unwrap()),
-                        });
-                    }
-                    Rule::audio_clip_formant_prop => {
-                        formant = parse_number(content.into_inner().next().unwrap());
-                    }
-                    Rule::audio_clip_preserve_formants_prop => {
-                        preserve_formants = content.into_inner().next().unwrap().as_str() == "true";
-                    }
-                    Rule::audio_clip_take_group_prop => {
-                        take_group =
-                            Some(parse_string_literal(content.into_inner().next().unwrap()));
-                    }
-                    Rule::audio_clip_take_prop => {
-                        take = content.into_inner().next().unwrap().as_str().parse().ok();
-                    }
-                    Rule::audio_clip_muted_prop => {
-                        muted = content.into_inner().next().unwrap().as_str() == "true";
-                    }
-                    _ => {}
-                }
+                apply_audio_clip_prop(content, &mut draft, env)?;
             }
             _ => {}
         }
     }
 
     Ok(AudioClip {
-        name,
-        track,
-        playlist_lane,
-        file,
+        name: draft.name,
+        track: draft.track,
+        playlist_lane: draft.playlist_lane,
+        file: draft.file,
         time_range,
-        placement,
-        offset_seconds,
-        stereo_offset_seconds,
-        gain_db,
-        fade_in_seconds,
-        fade_out_seconds,
-        fade_curves,
-        invert,
-        reverse,
-        crossfade_seconds,
-        stretch,
-        stretch_mode,
-        bypass_processing,
-        tempo_follow,
-        pitch,
-        formant,
-        preserve_formants,
-        warp_markers,
-        loop_seconds,
-        take_group,
-        take,
-        muted,
-        gain_envelope,
-        gain_envelope_interpolation,
+        placement: draft.placement,
+        offset_seconds: draft.offset_seconds,
+        stereo_offset_seconds: draft.stereo_offset_seconds,
+        gain_db: draft.gain_db,
+        fade_in_seconds: draft.fade_in_seconds,
+        fade_out_seconds: draft.fade_out_seconds,
+        fade_curves: draft.fade_curves,
+        invert: draft.invert,
+        reverse: draft.reverse,
+        crossfade_seconds: draft.crossfade_seconds,
+        stretch: draft.stretch,
+        stretch_mode: draft.stretch_mode,
+        bypass_processing: draft.bypass_processing,
+        tempo_follow: draft.tempo_follow,
+        pitch: draft.pitch,
+        formant: draft.formant,
+        preserve_formants: draft.preserve_formants,
+        warp_markers: draft.warp_markers,
+        loop_seconds: draft.loop_seconds,
+        take_group: draft.take_group,
+        take: draft.take,
+        muted: draft.muted,
+        gain_envelope: draft.gain_envelope,
+        gain_envelope_interpolation: draft.gain_envelope_interpolation,
     })
 }
 
@@ -1924,48 +2273,27 @@ fn parse_control_formula(pair: Pair) -> Result<Option<String>, ParseError> {
     Ok(Some(text.to_string()))
 }
 
-const VOCAL_TUNE_FIELDS: &str =
-    "scale, snap, reference, cap, window, max_move, amount, retune, formant, vibrato or notes";
-const VOCAL_NOTE_FIELDS: &str =
-    "at, tgt, amount, retune, formant, start, length, vibrato or bypass";
-const VOCAL_HARMONY_FIELDS: &str = "interval, level or pan";
+const VOCAL_TUNE_FIELDS: &str = "clip, track, scale, snap, reference, cap, window, max_move, amount, retune, formant or vibrato";
+const VOCAL_NOTE_FIELDS: &str = "amount, retune, formant, start, length, vibrato or bypass";
+const VOCAL_HARMONY_FIELDS: &str = "clip, track, interval, vol, pan (or level)";
 
-fn parse_vocal_tune(pair: Pair) -> Result<VocalTune, ParseError> {
-    let mut tune = VocalTune::default();
-    for inner in pair.into_inner() {
-        match inner.as_rule() {
-            Rule::identifier | Rule::string_literal => tune.name = name_of(inner),
-            Rule::vocal_tune_selector => {
-                for prop in inner.into_inner() {
-                    if prop.as_rule() != Rule::vocal_tune_selector_prop {
-                        continue;
-                    }
-                    let mut fields = prop.into_inner();
-                    let key = fields
-                        .next()
-                        .map(|pair| pair.as_str().to_string())
-                        .unwrap_or_default();
-                    let value = fields.next().map(name_of).unwrap_or_default();
-                    match key.as_str() {
-                        "clip" => tune.clip = Some(value),
-                        "track" => tune.track = Some(value),
-                        _ => {}
-                    }
-                }
+fn apply_vocal_tune_prop(prop: Pair, tune: &mut VocalTune) -> Result<(), ParseError> {
+    match prop.as_rule() {
+        Rule::vocal_tune_selector_prop => {
+            let mut fields = prop.into_inner();
+            let key = fields
+                .next()
+                .map(|pair| pair.as_str().to_string())
+                .unwrap_or_default();
+            let value = fields.next().map(name_of).unwrap_or_default();
+            match key.as_str() {
+                "clip" => tune.clip = Some(value),
+                "track" => tune.track = Some(value),
+                _ => {}
             }
-            Rule::vocal_tune_content => {
-                parse_vocal_tune_content(inner.into_inner().next().unwrap(), &mut tune)?;
-            }
-            _ => {}
         }
-    }
-    Ok(tune)
-}
-
-fn parse_vocal_tune_content(content: Pair, tune: &mut VocalTune) -> Result<(), ParseError> {
-    match content.as_rule() {
         Rule::vocal_tune_scale_prop => {
-            let value = content.into_inner().next().unwrap();
+            let value = prop.into_inner().next().unwrap();
             let inner = value.into_inner().next().unwrap();
             tune.scale = if inner.as_rule() == Rule::vocal_tune_inherit {
                 None
@@ -1974,7 +2302,7 @@ fn parse_vocal_tune_content(content: Pair, tune: &mut VocalTune) -> Result<(), P
             };
         }
         Rule::vocal_tune_snap_prop => {
-            tune.snap = match content.into_inner().next().unwrap().as_str() {
+            tune.snap = match prop.into_inner().next().unwrap().as_str() {
                 "scale" => VocalSnapPolicy::Scale,
                 "reference" => VocalSnapPolicy::Reference,
                 "off" => VocalSnapPolicy::Off,
@@ -1982,47 +2310,42 @@ fn parse_vocal_tune_content(content: Pair, tune: &mut VocalTune) -> Result<(), P
             };
         }
         Rule::vocal_tune_reference_prop => {
-            tune.reference = Some(name_of(content.into_inner().next().unwrap()));
+            tune.reference = Some(name_of(prop.into_inner().next().unwrap()));
         }
         Rule::vocal_tune_cap_prop => {
-            tune.snap_cap_cents = parse_signed_cents(content.into_inner().next().unwrap());
+            tune.snap_cap_cents = parse_signed_cents(prop.into_inner().next().unwrap());
         }
         Rule::vocal_tune_window_prop => {
-            tune.snap_window_cents = parse_signed_cents(content.into_inner().next().unwrap());
+            tune.snap_window_cents = parse_signed_cents(prop.into_inner().next().unwrap());
         }
         Rule::vocal_tune_max_move_prop => {
-            tune.max_move_seconds = parse_time_value(content.into_inner().next().unwrap());
+            tune.max_move_seconds = parse_time_value(prop.into_inner().next().unwrap());
         }
         Rule::vocal_tune_amount_prop => {
-            tune.amount = parse_percentage(content.into_inner().next().unwrap());
+            tune.amount = parse_percentage(prop.into_inner().next().unwrap());
         }
         Rule::vocal_tune_retune_prop => {
-            tune.retune_seconds = parse_time_value(content.into_inner().next().unwrap());
+            tune.retune_seconds = parse_time_value(prop.into_inner().next().unwrap());
         }
         Rule::vocal_tune_formant_prop => {
-            tune.formant_cents = parse_signed_cents(content.into_inner().next().unwrap());
+            tune.formant_cents = parse_signed_cents(prop.into_inner().next().unwrap());
         }
         Rule::vocal_tune_vibrato_prop => {
-            tune.vibrato = match content.into_inner().next().unwrap().as_str() {
+            tune.vibrato = match prop.into_inner().next().unwrap().as_str() {
                 "flatten" => VocalVibratoMode::Flatten,
                 "scale" => VocalVibratoMode::Scale,
                 _ => VocalVibratoMode::Preserve,
             };
         }
-        Rule::vocal_tune_notes => {
-            for note in content.into_inner() {
-                tune.notes.push(parse_vocal_tune_note(note)?);
-            }
-        }
         Rule::vocal_tune_unknown_prop => {
-            let field = content
+            let field = prop
                 .clone()
                 .into_inner()
                 .next()
                 .map(|pair| pair.as_str().to_string())
                 .unwrap_or_default();
             return Err(unsupported(
-                content,
+                prop,
                 format!("unknown @vocal_tune field '{field}'; expected {VOCAL_TUNE_FIELDS}"),
             ));
         }
@@ -2031,9 +2354,39 @@ fn parse_vocal_tune_content(content: Pair, tune: &mut VocalTune) -> Result<(), P
     Ok(())
 }
 
-fn parse_vocal_tune_note(pair: Pair) -> Result<VocalTuneNote, ParseError> {
+fn parse_vocal_tune(pair: Pair, env: &ParseEnv) -> Result<VocalTune, ParseError> {
+    let mut tune = VocalTune::default();
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::identifier | Rule::string_literal => tune.name = name_of(inner),
+            Rule::vocal_tune_prop_list => {
+                for prop in inner.into_inner() {
+                    apply_vocal_tune_prop(prop, &mut tune)?;
+                }
+            }
+            Rule::vocal_tune_body_item => {
+                let item = inner.into_inner().next().unwrap();
+                if item.as_rule() == Rule::vocal_tune_point_line {
+                    tune.notes.push(parse_vocal_tune_point_line(item, env)?);
+                } else {
+                    apply_vocal_tune_prop(item, &mut tune)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(tune)
+}
+
+fn parse_vocal_tune_point_line(point: Pair, env: &ParseEnv) -> Result<VocalTuneNote, ParseError> {
+    let mut parts = point.into_inner();
+    let position_pair = parts.next().unwrap();
+    let position =
+        parse_position_expr_pair(&position_pair, PositionContext::SourceTime, Some(env))?;
+    let at = source_position_seconds(&position);
     let mut note = VocalTuneNote {
-        at: 0.0,
+        at,
+        authored_position: Some(Box::new(position)),
         target: None,
         amount: None,
         retune_seconds: None,
@@ -2043,107 +2396,116 @@ fn parse_vocal_tune_note(pair: Pair) -> Result<VocalTuneNote, ParseError> {
         vibrato: None,
         bypass: false,
     };
-    for item in pair.into_inner() {
-        if item.as_rule() != Rule::vocal_note_item {
-            continue;
-        }
-        let mut fields = item.clone().into_inner();
-        let key = fields
-            .next()
-            .map(|pair| pair.as_str().to_string())
-            .unwrap_or_default();
-        let token = fields
-            .next()
-            .map(|pair| pair.as_str().to_string())
-            .unwrap_or_default();
-        let expected = |what: &str| {
-            unsupported(
-                item.clone(),
-                format!("invalid note field '{key}={token}': expected {what}"),
-            )
-        };
-        match key.as_str() {
-            "at" => {
-                note.at = parse_seconds_token(&token)
-                    .ok_or_else(|| expected("a clip-local time like 2.013s or 2013ms"))?;
+    for item in parts {
+        match item.as_rule() {
+            Rule::vocal_note_target => {
+                let (line, col) = item.line_col();
+                note.target = Some(parse_vocal_target(item.as_str()).map_err(|expected| {
+                    ParseError::Syntax {
+                        line,
+                        col,
+                        message: format!(
+                            "invalid tune target `{}`: expected {expected}",
+                            item.as_str()
+                        ),
+                    }
+                })?);
             }
-            "tgt" => {
-                note.target = Some(parse_vocal_target(&token).map_err(expected)?);
+            Rule::vocal_note_attr => {
+                let mut fields = item.clone().into_inner();
+                let key = fields
+                    .next()
+                    .map(|pair| pair.as_str().to_string())
+                    .unwrap_or_default();
+                let token = fields
+                    .next()
+                    .map(|pair| pair.as_str().to_string())
+                    .unwrap_or_default();
+                let expected = |what: &str| {
+                    unsupported(
+                        item.clone(),
+                        format!("invalid note field '{key}={token}': expected {what}"),
+                    )
+                };
+                match key.as_str() {
+                    "amount" => {
+                        note.amount =
+                            Some(parse_percent_token(&token).ok_or_else(|| expected("0%..100%"))?);
+                    }
+                    "retune" => {
+                        note.retune_seconds = Some(
+                            parse_seconds_token(&token)
+                                .ok_or_else(|| expected("a time like 25ms"))?,
+                        );
+                    }
+                    "formant" => {
+                        note.formant_cents = Some(
+                            parse_cents_token(&token)
+                                .ok_or_else(|| expected("cents like -150ct"))?,
+                        );
+                    }
+                    "start" => {
+                        note.start_seconds = Some(
+                            parse_seconds_token(&token)
+                                .ok_or_else(|| expected("a relative time like +30ms or -12ms"))?,
+                        );
+                    }
+                    "length" => {
+                        let value = token
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|value| value.is_finite())
+                            .ok_or_else(|| expected("a length multiplier like 1.08"))?;
+                        note.length = Some(value);
+                    }
+                    "vibrato" => {
+                        note.vibrato = Some(match token.as_str() {
+                            "preserve" => VocalVibratoMode::Preserve,
+                            "flatten" => VocalVibratoMode::Flatten,
+                            "scale" => VocalVibratoMode::Scale,
+                            _ => return Err(expected("preserve, flatten or scale")),
+                        });
+                    }
+                    "bypass" => {
+                        note.bypass =
+                            parse_bool_token(&token).ok_or_else(|| expected("true or false"))?;
+                    }
+                    "at" | "tgt" => {
+                        return Err(unsupported(
+                            item,
+                            format!(
+                                "tune note positions and targets are written bare, not `{key}=`"
+                            ),
+                        ));
+                    }
+                    _ => {
+                        return Err(unsupported(
+                            item,
+                            format!("unknown note field '{key}'; expected {VOCAL_NOTE_FIELDS}"),
+                        ));
+                    }
+                }
             }
-            "amount" => {
-                note.amount =
-                    Some(parse_percent_token(&token).ok_or_else(|| expected("0%..100%"))?);
-            }
-            "retune" => {
-                note.retune_seconds =
-                    Some(parse_seconds_token(&token).ok_or_else(|| expected("a time like 25ms"))?);
-            }
-            "formant" => {
-                note.formant_cents =
-                    Some(parse_cents_token(&token).ok_or_else(|| expected("cents like -150ct"))?);
-            }
-            "start" => {
-                note.start_seconds = Some(
-                    parse_seconds_token(&token)
-                        .ok_or_else(|| expected("a relative time like +30ms or -12ms"))?,
-                );
-            }
-            "length" => {
-                let value = token
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| expected("a length multiplier like 1.08"))?;
-                note.length = Some(value);
-            }
-            "vibrato" => {
-                note.vibrato = Some(match token.as_str() {
-                    "preserve" => VocalVibratoMode::Preserve,
-                    "flatten" => VocalVibratoMode::Flatten,
-                    "scale" => VocalVibratoMode::Scale,
-                    _ => return Err(expected("preserve, flatten or scale")),
-                });
-            }
-            "bypass" => {
-                note.bypass = parse_bool_token(&token).ok_or_else(|| expected("true or false"))?;
-            }
-            _ => {
-                return Err(unsupported(
-                    item,
-                    format!("unknown note field '{key}'; expected {VOCAL_NOTE_FIELDS}"),
-                ));
-            }
+            _ => {}
         }
     }
     Ok(note)
 }
 
-/// Parse one `@vocal_harmony` block: a selector plus interval, level and pan.
+/// Parse one `@vocal_harmony` block: a selector plus interval, vol and pan.
 fn parse_vocal_harmony(pair: Pair) -> Result<VocalHarmony, ParseError> {
     let mut harmony = VocalHarmony::default();
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => harmony.name = name_of(inner),
-            Rule::vocal_harmony_selector => {
+            Rule::vocal_harmony_prop_list => {
                 for prop in inner.into_inner() {
-                    if prop.as_rule() != Rule::vocal_tune_selector_prop {
-                        continue;
-                    }
-                    let mut fields = prop.into_inner();
-                    let key = fields
-                        .next()
-                        .map(|pair| pair.as_str().to_string())
-                        .unwrap_or_default();
-                    let value = fields.next().map(name_of).unwrap_or_default();
-                    match key.as_str() {
-                        "clip" => harmony.clip = Some(value),
-                        "track" => harmony.track = Some(value),
-                        _ => {}
-                    }
+                    apply_vocal_harmony_prop(prop, &mut harmony)?;
                 }
             }
-            Rule::vocal_harmony_content => {
-                parse_vocal_harmony_content(inner.into_inner().next().unwrap(), &mut harmony)?;
+            Rule::vocal_harmony_body_item => {
+                let item = inner.into_inner().next().unwrap();
+                apply_vocal_harmony_prop(item, &mut harmony)?;
             }
             _ => {}
         }
@@ -2151,13 +2513,23 @@ fn parse_vocal_harmony(pair: Pair) -> Result<VocalHarmony, ParseError> {
     Ok(harmony)
 }
 
-fn parse_vocal_harmony_content(
-    content: Pair,
-    harmony: &mut VocalHarmony,
-) -> Result<(), ParseError> {
-    match content.as_rule() {
+fn apply_vocal_harmony_prop(prop: Pair, harmony: &mut VocalHarmony) -> Result<(), ParseError> {
+    match prop.as_rule() {
+        Rule::vocal_tune_selector_prop => {
+            let mut fields = prop.into_inner();
+            let key = fields
+                .next()
+                .map(|pair| pair.as_str().to_string())
+                .unwrap_or_default();
+            let value = fields.next().map(name_of).unwrap_or_default();
+            match key.as_str() {
+                "clip" => harmony.clip = Some(value),
+                "track" => harmony.track = Some(value),
+                _ => {}
+            }
+        }
         Rule::vocal_harmony_interval_prop => {
-            let value = content.into_inner().next().unwrap();
+            let value = prop.into_inner().next().unwrap();
             harmony.interval = value.as_str().parse().map_err(|_| {
                 unsupported(
                     value,
@@ -2165,21 +2537,21 @@ fn parse_vocal_harmony_content(
                 )
             })?;
         }
-        Rule::vocal_harmony_level_prop => {
-            harmony.level_db = parse_db_value(content.into_inner().next().unwrap());
+        Rule::vocal_harmony_vol_prop | Rule::vocal_harmony_level_prop => {
+            harmony.level_db = parse_db_value(prop.into_inner().next().unwrap());
         }
         Rule::vocal_harmony_pan_prop => {
-            harmony.pan = parse_number(content.into_inner().next().unwrap());
+            harmony.pan = parse_number(prop.into_inner().next().unwrap());
         }
         Rule::vocal_harmony_unknown_prop => {
-            let field = content
+            let field = prop
                 .clone()
                 .into_inner()
                 .next()
                 .map(|pair| pair.as_str().to_string())
                 .unwrap_or_default();
             return Err(unsupported(
-                content,
+                prop,
                 format!("unknown @vocal_harmony field '{field}'; expected {VOCAL_HARMONY_FIELDS}"),
             ));
         }
@@ -2306,145 +2678,158 @@ fn parse_route_line(pair: Pair) -> Result<InputRoute, ParseError> {
     })
 }
 
-fn parse_mix_line(pair: Pair) -> Result<MixState, ParseError> {
-    let mut mix = MixState::default();
-
-    for prop in pair.into_inner() {
-        if prop.as_rule() != Rule::mix_property {
-            continue;
+fn parse_mix_line(pair: Pair, mix: &mut MixState) -> Result<(), ParseError> {
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::mix_property_list => {
+                for prop in child.into_inner() {
+                    apply_mix_property(prop, mix)?;
+                }
+            }
+            Rule::mix_property => apply_mix_property(child, mix)?,
+            _ => {}
         }
-        let inner = prop.into_inner().next().unwrap();
-        match inner.as_rule() {
-            Rule::vol_prop => {
-                let db = inner.into_inner().next().unwrap();
-                mix.volume_db = parse_db_value(db);
-            }
-            Rule::output_prop => {
-                mix.output = Some(name_of(inner.into_inner().next().unwrap()));
-            }
-            Rule::pan_prop => {
-                let val = inner.into_inner().next().unwrap();
-                mix.pan = val.as_str().parse::<f64>().unwrap_or(0.0);
-            }
-            Rule::pan_law_prop => {
-                mix.stereo_balance = inner.into_inner().next().unwrap().as_str() == "balance";
-            }
-            Rule::send_prop => {
-                let mut parts = inner.into_inner().peekable();
-                let source = if parts.peek().map(|p| p.as_rule()) == Some(Rule::aux_source) {
-                    let aux = parts.next().unwrap().into_inner().next().unwrap();
-                    let mut owner = String::new();
-                    let mut output = 0u8;
-                    for field in aux.into_inner() {
-                        match field.as_rule() {
-                            Rule::identifier | Rule::string_literal => owner = name_of(field),
-                            Rule::integer => {
-                                output = field.as_str().parse::<u8>().unwrap_or(u8::MAX);
+    }
+    Ok(())
+}
+
+fn apply_mix_property(prop: Pair, mix: &mut MixState) -> Result<(), ParseError> {
+    let inner = if prop.as_rule() == Rule::mix_property {
+        prop.into_inner().next().unwrap()
+    } else {
+        prop
+    };
+    match inner.as_rule() {
+        Rule::vol_prop => {
+            let db = inner.into_inner().next().unwrap();
+            mix.volume_db = parse_db_value(db);
+        }
+        Rule::output_prop => {
+            mix.output = Some(name_of(inner.into_inner().next().unwrap()));
+        }
+        Rule::pan_prop => {
+            let val = inner.into_inner().next().unwrap();
+            mix.pan = val.as_str().parse::<f64>().unwrap_or(0.0);
+        }
+        Rule::pan_law_prop => {
+            mix.stereo_balance = inner.into_inner().next().unwrap().as_str() == "balance";
+        }
+        Rule::send_prop => {
+            let mut source = None;
+            let mut target = String::new();
+            let mut amount = 0.0;
+            let mut pre_fader = false;
+            let mut pan = 0.0;
+            for part in inner.into_inner() {
+                match part.as_rule() {
+                    Rule::aux_source => {
+                        let aux = part.into_inner().next().unwrap();
+                        let mut owner = String::new();
+                        let mut output = 0u8;
+                        for field in aux.into_inner() {
+                            match field.as_rule() {
+                                Rule::identifier | Rule::string_literal => owner = name_of(field),
+                                Rule::integer => {
+                                    output = field.as_str().parse::<u8>().unwrap_or(u8::MAX);
+                                }
+                                _ => {}
+                            }
+                        }
+                        source = Some(SendSource { owner, output });
+                    }
+                    Rule::identifier | Rule::string_literal if target.is_empty() => {
+                        target = name_of(part);
+                    }
+                    Rule::send_level => {
+                        let value = part.into_inner().next().unwrap();
+                        amount = match value.as_rule() {
+                            Rule::percentage => parse_percentage(value) / 100.0,
+                            Rule::db_value => 10.0_f64.powf(parse_db_value(value) / 20.0),
+                            _ => value.as_str().parse::<f64>().unwrap_or(0.0),
+                        };
+                    }
+                    Rule::send_extra => {
+                        let Some(extra) = part.into_inner().next() else {
+                            continue;
+                        };
+                        match extra.as_rule() {
+                            Rule::send_tap => {
+                                pre_fader = extra.as_str() == "pre";
+                            }
+                            Rule::send_pan => {
+                                let number = extra.into_inner().next().unwrap();
+                                pan = number.as_str().parse::<f64>().unwrap_or(0.0);
                             }
                             _ => {}
                         }
                     }
-                    Some(SendSource { owner, output })
-                } else {
-                    None
-                };
-                let target = name_of(parts.next().unwrap());
-                let value = parts.next().unwrap().into_inner().next().unwrap();
-                let amount = match value.as_rule() {
-                    Rule::percentage => parse_percentage(value) / 100.0,
-                    Rule::db_value => 10.0_f64.powf(parse_db_value(value) / 20.0),
-                    _ => value.as_str().parse::<f64>().unwrap_or(0.0),
-                };
-                let mut pre_fader = false;
-                let mut pan = 0.0;
-                for extra in parts {
-                    let Some(value) = extra.into_inner().next() else {
-                        continue;
-                    };
-                    match value.as_rule() {
-                        Rule::send_tap => {
-                            pre_fader = value.as_str().trim_start_matches(',').trim() == "pre";
-                        }
-                        Rule::send_pan => {
-                            let number = value.into_inner().next().unwrap();
-                            pan = number.as_str().parse::<f64>().unwrap_or(0.0);
-                        }
-                        _ => {}
-                    }
+                    _ => {}
                 }
-                mix.sends.push(Send {
-                    target,
-                    amount,
-                    source,
-                    pre_fader,
-                    pan,
-                });
             }
-            Rule::mute_prop => {
-                let val = inner.into_inner().next().unwrap();
-                mix.mute = val.as_str() == "true";
-            }
-            Rule::solo_prop => {
-                let val = inner.into_inner().next().unwrap();
-                mix.solo = val.as_str() == "true";
-            }
-            Rule::display_name_prop => {
-                let value = inner.into_inner().next().unwrap();
-                mix.overrides.display_name = Some(parse_string_literal(value));
-            }
-            Rule::color_prop => {
-                let value = inner.into_inner().next().unwrap();
-                mix.overrides.color = Some(parse_string_literal(value));
-            }
-            Rule::solo_safe_prop => {
-                let val = inner.into_inner().next().unwrap();
-                mix.overrides.solo_safe = val.as_str() == "true";
-            }
-            Rule::polarity_prop => {
-                let val = inner.into_inner().next().unwrap();
-                mix.polarity_inverted = matches!(val.as_str(), "invert" | "true");
-            }
-            Rule::pdc_prop => {
-                let val = inner.into_inner().next().unwrap();
-                mix.latency_compensation = match val.as_str() {
-                    "off" => LatencyCompensation::Off,
-                    "when_recording" => LatencyCompensation::WhenRecording,
-                    _ => LatencyCompensation::On,
-                };
-            }
-            Rule::latency_prop => {
-                let val = inner.into_inner().next().unwrap();
-                let (line, col) = val.line_col();
-                let written = val.as_str();
-                mix.latency_offset = written.parse::<i32>().map_err(|_| ParseError::Syntax {
-                    line,
-                    col,
-                    message: format!(
-                        "latency: {written} is outside -2147483648..=2147483647 samples"
-                    ),
-                })?;
-            }
-            Rule::smart_disable_prop => {
-                let val = inner.into_inner().next().unwrap();
-                mix.smart_disable = val.as_str() == "true";
-            }
-            Rule::control_prop => {
-                let mut source = String::new();
-                let mut depth_db = 0.0;
-                for field in inner.into_inner() {
-                    match field.as_rule() {
-                        Rule::identifier | Rule::string_literal => source = name_of(field),
-                        Rule::db_value => depth_db = parse_db_value(field),
-                        _ => {}
-                    }
-                }
-                mix.control_gain = Some(ControlGain { source, depth_db });
-            }
-            _ => {}
+            mix.sends.push(Send {
+                target,
+                amount,
+                source,
+                pre_fader,
+                pan,
+            });
         }
+        Rule::track_mute_flag => {
+            mix.mute = true;
+        }
+        Rule::display_name_prop => {
+            let value = inner.into_inner().next().unwrap();
+            mix.overrides.display_name = Some(parse_string_literal(value));
+        }
+        Rule::color_prop => {
+            let value = inner.into_inner().next().unwrap();
+            mix.overrides.color = Some(parse_string_literal(value));
+        }
+        Rule::solo_safe_prop => {
+            let val = inner.into_inner().next().unwrap();
+            mix.overrides.solo_safe = val.as_str() == "true";
+        }
+        Rule::polarity_prop => {
+            let val = inner.into_inner().next().unwrap();
+            mix.polarity_inverted = matches!(val.as_str(), "invert" | "true");
+        }
+        Rule::pdc_prop => {
+            let val = inner.into_inner().next().unwrap();
+            mix.latency_compensation = match val.as_str() {
+                "off" => LatencyCompensation::Off,
+                "when_recording" => LatencyCompensation::WhenRecording,
+                _ => LatencyCompensation::On,
+            };
+        }
+        Rule::latency_prop => {
+            let val = inner.into_inner().next().unwrap();
+            let (line, col) = val.line_col();
+            let written = val.as_str();
+            mix.latency_offset = written.parse::<i32>().map_err(|_| ParseError::Syntax {
+                line,
+                col,
+                message: format!("latency: {written} is outside -2147483648..=2147483647 samples"),
+            })?;
+        }
+        Rule::smart_disable_prop => {
+            let val = inner.into_inner().next().unwrap();
+            mix.smart_disable = val.as_str() == "true";
+        }
+        Rule::control_prop => {
+            let mut source = String::new();
+            let mut depth_db = 0.0;
+            for field in inner.into_inner() {
+                match field.as_rule() {
+                    Rule::identifier | Rule::string_literal => source = name_of(field),
+                    Rule::db_value => depth_db = parse_db_value(field),
+                    _ => {}
+                }
+            }
+            mix.control_gain = Some(ControlGain { source, depth_db });
+        }
+        _ => {}
     }
-
-    Ok(mix)
+    Ok(())
 }
 
 // ============================================================================
@@ -2534,85 +2919,134 @@ fn parse_effects_block(pair: Pair) -> Result<Vec<Effect>, ParseError> {
 }
 
 fn parse_effect_entry(pair: Pair) -> Result<Effect, ParseError> {
-    let mut parts = pair.into_inner();
-    let type_pair = parts.next().unwrap();
-    let type_str = type_pair.as_str();
-    let effect_type = if let Some(rest) = type_str.strip_prefix("plugin:") {
-        let id = if rest.starts_with('"') {
-            serde_json::from_str::<String>(rest).map_err(|_| {
-                let (line, col) = type_pair.line_col();
-                ParseError::Syntax {
-                    line,
-                    col,
-                    message: "invalid quoted plugin identifier".into(),
-                }
-            })?
-        } else {
-            rest.to_string()
-        };
-        EffectType::Plugin(id)
-    } else {
-        EffectType::builtin_from_name(type_str).ok_or_else(|| {
-            let (line, col) = type_pair.line_col();
-            ParseError::Syntax {
-                line,
-                col,
-                message: format!("unknown effect type: {type_str}"),
-            }
-        })?
-    };
-
+    let mut label = None;
+    let mut effect_type = None;
     let mut params = Vec::new();
     // `bypass` is an effect field, not a device parameter, so it leaves the
     // parameter list wherever the entry writes it.
     let mut bypass: Option<bool> = None;
-    if let Some(params_pair) = parts.next() {
-        for ep in params_pair.into_inner() {
-            if ep.as_rule() == Rule::effect_param {
-                let mut ep_inner = ep.into_inner();
-                let name_pair = ep_inner.next().unwrap();
-                let name = name_pair.as_str().to_string();
-                let raw_pair = ep_inner.next().unwrap();
-                let (value_line, value_col) = raw_pair.line_col();
-                let raw_value = raw_pair.as_str().to_string();
-                if !raw_value.starts_with('"') {
-                    reject_value_near_miss(&raw_value, value_line, value_col)?;
+
+    for child in pair.clone().into_inner() {
+        match child.as_rule() {
+            Rule::effect_label => {
+                if let Some(name) = child.into_inner().next() {
+                    label = Some(name_of(name));
                 }
-                if name == "bypass" {
-                    let (line, col) = name_pair.line_col();
-                    if bypass.is_some() {
-                        return Err(ParseError::Syntax {
-                            line,
-                            col,
-                            message: "bypass appears twice".into(),
-                        });
+            }
+            Rule::effect_type => {
+                let type_pair = child;
+                let mut inner = type_pair.clone().into_inner();
+                effect_type = Some(match inner.next() {
+                    Some(plugin) if plugin.as_rule() == Rule::plugin_effect_type => {
+                        let id_pair = plugin.into_inner().next().expect("plugin id");
+                        let raw = id_pair.as_str();
+                        let id = if raw.starts_with('"') {
+                            serde_json::from_str::<String>(raw).map_err(|_| {
+                                let (line, col) = id_pair.line_col();
+                                ParseError::Syntax {
+                                    line,
+                                    col,
+                                    message: "invalid quoted plugin identifier".into(),
+                                }
+                            })?
+                        } else {
+                            raw.to_string()
+                        };
+                        EffectType::Plugin(id)
                     }
-                    bypass =
-                        Some(
-                            parse_bool_token(&raw_value).ok_or_else(|| ParseError::Syntax {
+                    Some(builtin) => {
+                        let name = builtin.as_str();
+                        EffectType::builtin_from_name(name).ok_or_else(|| {
+                            let (line, col) = builtin.line_col();
+                            ParseError::Syntax {
+                                line,
+                                col,
+                                message: format!("unknown effect type: {name}"),
+                            }
+                        })?
+                    }
+                    None => {
+                        let raw = type_pair.as_str();
+                        if let Some(rest) = raw.strip_prefix("plugin:") {
+                            let id = if rest.starts_with('"') {
+                                serde_json::from_str::<String>(rest)
+                                    .unwrap_or_else(|_| rest.to_string())
+                            } else {
+                                rest.to_string()
+                            };
+                            EffectType::Plugin(id)
+                        } else {
+                            EffectType::builtin_from_name(raw).ok_or_else(|| {
+                                let (line, col) = type_pair.line_col();
+                                ParseError::Syntax {
+                                    line,
+                                    col,
+                                    message: format!("unknown effect type: {raw}"),
+                                }
+                            })?
+                        }
+                    }
+                });
+            }
+            Rule::effect_params => {
+                for ep in child.into_inner() {
+                    if ep.as_rule() != Rule::effect_param {
+                        continue;
+                    }
+                    let mut ep_inner = ep.into_inner();
+                    let name_pair = ep_inner.next().unwrap();
+                    let name = name_pair.as_str().to_string();
+                    let raw_pair = ep_inner.next().unwrap();
+                    let (value_line, value_col) = raw_pair.line_col();
+                    let raw_value = raw_pair.as_str().to_string();
+                    if !raw_value.starts_with('"') {
+                        reject_value_near_miss(&raw_value, value_line, value_col)?;
+                    }
+                    if name == "bypass" {
+                        let (line, col) = name_pair.line_col();
+                        if bypass.is_some() {
+                            return Err(ParseError::Syntax {
+                                line,
+                                col,
+                                message: "bypass appears twice".into(),
+                            });
+                        }
+                        bypass = Some(parse_bool_token(&raw_value).ok_or_else(|| {
+                            ParseError::Syntax {
                                 line,
                                 col,
                                 message: "bypass expects true or false".into(),
-                            })?,
-                        );
-                    continue;
+                            }
+                        })?);
+                        continue;
+                    }
+                    let value = if raw_value.starts_with('"') {
+                        let (line, col) = name_pair.line_col();
+                        ParamValue::String(serde_json::from_str(&raw_value).map_err(|error| {
+                            ParseError::Syntax {
+                                line,
+                                col,
+                                message: format!("invalid quoted effect value: {error}"),
+                            }
+                        })?)
+                    } else {
+                        parse_effect_value(&raw_value)
+                    };
+                    params.push((name, value));
                 }
-                let value = if raw_value.starts_with('"') {
-                    let (line, col) = name_pair.line_col();
-                    ParamValue::String(serde_json::from_str(&raw_value).map_err(|error| {
-                        ParseError::Syntax {
-                            line,
-                            col,
-                            message: format!("invalid quoted effect value: {error}"),
-                        }
-                    })?)
-                } else {
-                    parse_effect_value(&raw_value)
-                };
-                params.push((name, value));
             }
+            _ => {}
         }
     }
+
+    let effect_type = effect_type.ok_or_else(|| {
+        let (line, col) = pair.line_col();
+        ParseError::Syntax {
+            line,
+            col,
+            message: "effect entry needs an effect type".into(),
+        }
+    })?;
 
     // Extract sidechain from params
     let sidechain_source =
@@ -2626,6 +3060,7 @@ fn parse_effect_entry(pair: Pair) -> Result<Effect, ParseError> {
     params.retain(|(k, _)| k != "sidechain");
 
     Ok(Effect {
+        label,
         effect_type,
         params,
         bypass: bypass.unwrap_or(false),
@@ -2658,6 +3093,37 @@ fn parse_playlist_lane(
     Ok(())
 }
 
+fn apply_phrase_prop(
+    prop: Pair,
+    channel: &mut Option<u8>,
+    playlist_lane: &mut Option<std::num::NonZeroU16>,
+) -> Result<(), ParseError> {
+    let inner = if prop.as_rule() == Rule::phrase_prop {
+        prop.into_inner().next().unwrap()
+    } else {
+        prop
+    };
+    match inner.as_rule() {
+        Rule::ch_prop | Rule::channel_prop => {
+            let (line, col) = inner.line_col();
+            let value = inner.into_inner().next().unwrap();
+            *channel = Some(
+                value
+                    .as_str()
+                    .parse::<u8>()
+                    .map_err(|_| ParseError::Syntax {
+                        line,
+                        col,
+                        message: "MIDI channel must be 0-15".into(),
+                    })?,
+            );
+        }
+        Rule::playlist_lane_prop => parse_playlist_lane(inner, playlist_lane)?,
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
     let mut name = String::new();
     let mut time_range = None;
@@ -2685,21 +3151,20 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
                             placement_bpm = env.tempo_at_quarter(start_quarter);
                             time_range = Some(range);
                         }
-                        Rule::playlist_lane_prop => parse_playlist_lane(h, &mut playlist_lane)?,
-                        Rule::channel_prop => {
-                            let (line, col) = h.line_col();
-                            let value = h.into_inner().next().unwrap();
-                            channel = Some(value.as_str().parse::<u8>().map_err(|_| {
-                                ParseError::Syntax {
-                                    line,
-                                    col,
-                                    message: "MIDI channel must be 0-15".into(),
-                                }
-                            })?);
+                        Rule::phrase_prop_list => {
+                            for prop in h.into_inner() {
+                                apply_phrase_prop(prop, &mut channel, &mut playlist_lane)?;
+                            }
+                        }
+                        Rule::phrase_prop => {
+                            apply_phrase_prop(h, &mut channel, &mut playlist_lane)?;
                         }
                         _ => {}
                     }
                 }
+            }
+            Rule::phrase_prop => {
+                apply_phrase_prop(inner, &mut channel, &mut playlist_lane)?;
             }
             Rule::phrase_event => {
                 // Only a malformed comma needs the previous event's end line;
@@ -3847,6 +4312,14 @@ fn parse_control_link(pair: Pair) -> Result<ControlLink, ParseError> {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
             Rule::control_link_source => source = Some(parse_control_link_source(inner)?),
+            Rule::control_link_content => {
+                let item = inner.into_inner().next().unwrap();
+                match item.as_rule() {
+                    Rule::control_link_source => source = Some(parse_control_link_source(item)?),
+                    Rule::control_link_target => targets.push(parse_control_link_target(item)?),
+                    _ => {}
+                }
+            }
             Rule::control_link_target => targets.push(parse_control_link_target(inner)?),
             _ => {}
         }
@@ -3918,8 +4391,7 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
     let (line, col) = pair.line_col();
     let body = pair
         .into_inner()
-        .flat_map(|target| target.into_inner())
-        .find(|body| body.as_rule() == Rule::control_link_target_body)
+        .find(|target| target.as_rule() == Rule::control_link_target_body)
         .ok_or_else(|| ParseError::Syntax {
             line,
             col,
@@ -3930,14 +4402,27 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
     let mut formula = LinkFormula::Linear;
     let mut value_mapping = None;
     let mut smoothing_ms = 0u32;
-    for inner in body.into_inner() {
+    for item in body.into_inner() {
+        let inner = if item.as_rule() == Rule::control_link_target_item {
+            item.into_inner().next().unwrap()
+        } else {
+            item
+        };
         match inner.as_rule() {
-            Rule::identifier | Rule::string_literal => track = name_of(inner),
-            Rule::control_link_param => {
-                param = inner.into_inner().next().map(name_of).unwrap_or_default();
+            Rule::control_link_track_prop => {
+                track = inner.into_inner().next().map(name_of).unwrap_or_default();
             }
-            Rule::control_link_formula => {
-                formula = inner
+            Rule::control_link_param_prop => {
+                param = inner
+                    .into_inner()
+                    .next()
+                    .and_then(|param| param.into_inner().next())
+                    .map(name_of)
+                    .unwrap_or_default();
+            }
+            Rule::control_link_formula_prop => {
+                let value = inner.into_inner().next().expect("formula value");
+                formula = value
                     .as_str()
                     .parse::<LinkFormula>()
                     .map_err(|message| ParseError::Syntax { line, col, message })?;
@@ -4109,128 +4594,163 @@ fn parse_gain_automation(pair: Pair, env: &ParseEnv) -> Result<GainAutomation, P
     })
 }
 
+struct BusDraft {
+    name: String,
+    routes: Vec<String>,
+    routes_explicit: bool,
+    effects: Vec<Effect>,
+    gain_automation: Vec<GainAutomation>,
+    automation: Vec<AutomationLane>,
+    volume_db: f64,
+    mute: bool,
+    input_routes: Vec<InputRoute>,
+}
+
+fn apply_bus_prop(prop: Pair, draft: &mut BusDraft, env: &ParseEnv) -> Result<(), ParseError> {
+    match prop.as_rule() {
+        Rule::vol_prop => {
+            draft.volume_db = parse_db_value(prop.into_inner().next().unwrap());
+        }
+        Rule::routes_line => {
+            draft.routes_explicit = true;
+            for r in prop.into_inner() {
+                if r.as_rule() == Rule::name_list {
+                    for id in r.into_inner() {
+                        if id.as_rule() == Rule::identifier || id.as_rule() == Rule::string_literal
+                        {
+                            draft.routes.push(name_of(id));
+                        }
+                    }
+                }
+            }
+        }
+        Rule::track_mute_flag => {
+            draft.mute = true;
+        }
+        Rule::effects_block => {
+            draft.effects = parse_effects_block(prop)?;
+        }
+        Rule::route_line => draft.input_routes.push(parse_route_line(prop)?),
+        Rule::gain_automation_line => draft
+            .gain_automation
+            .push(parse_gain_automation(prop, env)?),
+        Rule::automation_line => draft.automation.push(parse_automation(prop, env)?),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
-    let mut name = String::new();
-    let mut routes = Vec::new();
-    let mut effects = Vec::new();
-    let mut gain_automation = Vec::new();
-    let mut automation = Vec::new();
-    let mut volume_db = 0.0;
-    let mut mute = false;
-    let mut solo = false;
-    let mut input_routes = Vec::new();
+    let mut draft = BusDraft {
+        name: String::new(),
+        routes: Vec::new(),
+        routes_explicit: false,
+        effects: Vec::new(),
+        gain_automation: Vec::new(),
+        automation: Vec::new(),
+        volume_db: 0.0,
+        mute: false,
+        input_routes: Vec::new(),
+    };
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::bus_header => {
                 for h in inner.into_inner() {
-                    if h.as_rule() == Rule::identifier || h.as_rule() == Rule::string_literal {
-                        name = name_of(h);
+                    match h.as_rule() {
+                        Rule::identifier | Rule::string_literal => draft.name = name_of(h),
+                        Rule::bus_prop_list => {
+                            for prop in h.into_inner() {
+                                apply_bus_prop(prop, &mut draft, env)?;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
             Rule::bus_content => {
                 let content = inner.into_inner().next().unwrap();
-                match content.as_rule() {
-                    Rule::routes_line => {
-                        for r in content.into_inner() {
-                            if r.as_rule() == Rule::name_list {
-                                for id in r.into_inner() {
-                                    if id.as_rule() == Rule::identifier
-                                        || id.as_rule() == Rule::string_literal
-                                    {
-                                        routes.push(name_of(id));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Rule::effects_block => {
-                        effects = parse_effects_block(content)?;
-                    }
-                    Rule::route_line => input_routes.push(parse_route_line(content)?),
-                    Rule::bus_mix_line => {
-                        for prop in content.into_inner() {
-                            let inner = prop.into_inner().next().unwrap();
-                            match inner.as_rule() {
-                                Rule::vol_prop => {
-                                    volume_db = parse_db_value(inner.into_inner().next().unwrap());
-                                }
-                                Rule::mute_prop => {
-                                    mute = inner.into_inner().next().unwrap().as_str() == "true";
-                                }
-                                Rule::solo_prop => {
-                                    solo = inner.into_inner().next().unwrap().as_str() == "true";
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Rule::gain_automation_line => {
-                        gain_automation.push(parse_gain_automation(content, env)?)
-                    }
-                    Rule::automation_line => automation.push(parse_automation(content, env)?),
-                    _ => {}
-                }
+                apply_bus_prop(content, &mut draft, env)?;
             }
             _ => {}
         }
     }
 
     Ok(Bus {
-        name,
-        routes,
-        effects,
-        gain_automation,
-        automation,
-        volume_db,
-        mute,
-        solo,
-        input_routes,
+        name: draft.name,
+        routes: draft.routes,
+        routes_explicit: draft.routes_explicit,
+        effects: draft.effects,
+        gain_automation: draft.gain_automation,
+        automation: draft.automation,
+        volume_db: draft.volume_db,
+        mute: draft.mute,
+        solo: false,
+        input_routes: draft.input_routes,
     })
 }
 
+fn apply_master_prop(prop: Pair, draft: &mut Master, env: &ParseEnv) -> Result<(), ParseError> {
+    match prop.as_rule() {
+        Rule::vol_prop | Rule::volume_prop => {
+            draft.volume_db = parse_db_value(prop.into_inner().next().unwrap());
+        }
+        Rule::loudness_prop => {
+            let value = prop.into_inner().next().unwrap();
+            let raw = value.as_str().trim();
+            let number = raw
+                .strip_suffix("LUFS")
+                .or_else(|| raw.strip_suffix("Lufs"))
+                .or_else(|| raw.strip_suffix("lufs"))
+                .or_else(|| raw.strip_suffix("dB"))
+                .unwrap_or(raw)
+                .trim();
+            let (line, col) = value.line_col();
+            draft.loudness_target =
+                Some(number.parse::<f64>().map_err(|_| ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!("invalid loudness value `{raw}`"),
+                })?);
+        }
+        Rule::effects_block => {
+            draft.effects = parse_effects_block(prop)?;
+        }
+        Rule::route_line => draft.input_routes.push(parse_route_line(prop)?),
+        Rule::gain_automation_line => draft
+            .gain_automation
+            .push(parse_gain_automation(prop, env)?),
+        Rule::automation_line => draft.automation.push(parse_automation(prop, env)?),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_master(pair: Pair, env: &ParseEnv) -> Result<Master, ParseError> {
-    let mut effects = Vec::new();
-    let mut loudness_target = None;
-    let mut gain_automation = Vec::new();
-    let mut automation = Vec::new();
-    let mut volume_db = 0.0;
-    let mut input_routes = Vec::new();
+    let mut master = Master {
+        effects: Vec::new(),
+        gain_automation: Vec::new(),
+        automation: Vec::new(),
+        loudness_target: None,
+        volume_db: 0.0,
+        input_routes: Vec::new(),
+    };
 
     for inner in pair.into_inner() {
-        if inner.as_rule() == Rule::master_content {
-            let content = inner.into_inner().next().unwrap();
-            match content.as_rule() {
-                Rule::effects_block => {
-                    effects = parse_effects_block(content)?;
+        match inner.as_rule() {
+            Rule::master_prop_list => {
+                for prop in inner.into_inner() {
+                    apply_master_prop(prop, &mut master, env)?;
                 }
-                Rule::route_line => input_routes.push(parse_route_line(content)?),
-                Rule::loudness_line => {
-                    let db = content.into_inner().next().unwrap();
-                    loudness_target = Some(parse_db_value(db));
-                }
-                Rule::master_volume_line => {
-                    let db = content.into_inner().next().unwrap();
-                    volume_db = parse_db_value(db);
-                }
-                Rule::gain_automation_line => {
-                    gain_automation.push(parse_gain_automation(content, env)?)
-                }
-                Rule::automation_line => automation.push(parse_automation(content, env)?),
-                _ => {}
             }
+            Rule::master_content => {
+                let content = inner.into_inner().next().unwrap();
+                apply_master_prop(content, &mut master, env)?;
+            }
+            _ => {}
         }
     }
-
-    Ok(Master {
-        effects,
-        loudness_target,
-        gain_automation,
-        automation,
-        volume_db,
-        input_routes,
-    })
+    Ok(master)
 }
 
 fn parse_marker(pair: Pair, env: &ParseEnv) -> Result<Marker, ParseError> {
@@ -4267,56 +4787,65 @@ fn parse_group(pair: Pair) -> ClipGroup {
     ClipGroup { id, members }
 }
 
+fn apply_section_prop(prop: Pair, section: &mut Section) -> Result<(), ParseError> {
+    match prop.as_rule() {
+        Rule::repeat_line => {
+            let num = prop.into_inner().next().unwrap();
+            section.repeat = Some(num.as_str().parse().unwrap_or(1));
+        }
+        Rule::label_line => {
+            let s = prop.into_inner().next().unwrap();
+            section.label = Some(parse_string_literal(s));
+        }
+        Rule::flags_line => {
+            if section.flags.is_some() {
+                let (line, col) = prop.line_col();
+                return Err(ParseError::Syntax {
+                    line,
+                    col,
+                    message: "a section carries one `flags:` line".into(),
+                });
+            }
+            let value = prop.into_inner().next().unwrap();
+            section.flags = Some(parse_sound_flag(value)?);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_section(pair: Pair, env: &ParseEnv) -> Result<Section, ParseError> {
     let mut name = String::new();
     let mut time_range = TimeRange {
         start: Position::new(1, 1, 0),
         end: Position::new(1, 1, 0),
     };
-    let mut repeat = None;
-    let mut label = None;
-    let mut flags = None;
+    let mut section = Section {
+        name: String::new(),
+        time_range: time_range.clone(),
+        repeat: None,
+        label: None,
+        flags: None,
+    };
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
             Rule::time_range => time_range = parse_time_range_pair(inner, env)?,
-            Rule::section_content => {
-                let content = inner.into_inner().next().unwrap();
-                match content.as_rule() {
-                    Rule::repeat_line => {
-                        let num = content.into_inner().next().unwrap();
-                        repeat = Some(num.as_str().parse().unwrap_or(1));
-                    }
-                    Rule::label_line => {
-                        let s = content.into_inner().next().unwrap();
-                        label = Some(parse_string_literal(s));
-                    }
-                    Rule::flags_line => {
-                        if flags.is_some() {
-                            return Err(ParseError::Syntax {
-                                line: content.line_col().0,
-                                col: content.line_col().1,
-                                message: "a section carries one `flags:` line".into(),
-                            });
-                        }
-                        let value = content.into_inner().next().unwrap();
-                        flags = Some(parse_sound_flag(value)?);
-                    }
-                    _ => {}
+            Rule::section_prop_list => {
+                for prop in inner.into_inner() {
+                    apply_section_prop(prop, &mut section)?;
                 }
+            }
+            Rule::repeat_line | Rule::label_line | Rule::flags_line => {
+                apply_section_prop(inner, &mut section)?;
             }
             _ => {}
         }
     }
-
-    Ok(Section {
-        name,
-        time_range,
-        repeat,
-        label,
-        flags,
-    })
+    section.name = name;
+    section.time_range = time_range;
+    Ok(section)
 }
 
 fn parse_sound_flag(pair: Pair) -> Result<Articulation, ParseError> {
@@ -4669,15 +5198,107 @@ fn unsupported(pair: Pair, message: String) -> ParseError {
 // Named Pattern Definition (top-level @pattern)
 // ============================================================================
 
+struct PatternInlineDraft {
+    instrument: InstrumentPath,
+    preset: Option<String>,
+    engine: Option<String>,
+    transpose: Option<i8>,
+    swing: Option<f64>,
+    bars: Option<f64>,
+    color: Option<String>,
+}
+
+fn apply_pattern_inline_prop(
+    prop: Pair,
+    draft: &mut PatternInlineDraft,
+    pattern_name: &str,
+) -> Result<(), ParseError> {
+    let p = if prop.as_rule() == Rule::pattern_inline_prop {
+        prop.into_inner().next().unwrap()
+    } else {
+        prop
+    };
+    match p.as_rule() {
+        Rule::instrument_prop => {
+            let path = p.into_inner().next().unwrap();
+            draft.instrument = parse_instrument_path(path);
+        }
+        Rule::preset_ref_prop => {
+            let id = p.into_inner().next().unwrap();
+            draft.preset = Some(name_of(id));
+        }
+        Rule::engine_prop => {
+            return Err(unsupported(
+                p,
+                format!(
+                    "pattern '{pattern_name}': `engine:` is not supported; the instrument and preset select the engine"
+                ),
+            ));
+        }
+        Rule::pattern_transpose_prop => {
+            let token = p.into_inner().next().unwrap();
+            let (line, col) = token.line_col();
+            let raw = token.as_str().trim();
+            let Some(st_text) = raw.strip_suffix("st") else {
+                return Err(ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!("transpose requires the `st` unit; write `{raw}st`"),
+                });
+            };
+            let semitones = st_text
+                .trim()
+                .parse::<i16>()
+                .map_err(|_| ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!("transpose: {raw} is not an integer number of semitones"),
+                })?;
+            if !(-127..=127).contains(&semitones) {
+                return Err(ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!("transpose: {raw} is outside -127..=127 semitones"),
+                });
+            }
+            draft.transpose = Some(semitones as i8);
+        }
+        Rule::pattern_swing_prop => {
+            let pct = p.into_inner().next().unwrap();
+            draft.swing = Some(parse_percentage(pct));
+        }
+        Rule::pattern_bars_prop => {
+            let val = p.into_inner().next().unwrap();
+            let (line, col) = val.line_col();
+            let length = parse_number(val);
+            if !length.is_finite() || length <= 0.0 {
+                return Err(ParseError::Syntax {
+                    line,
+                    col,
+                    message: "bars: must be a number of bars above zero".into(),
+                });
+            }
+            draft.bars = Some(length);
+        }
+        Rule::pattern_color_prop => {
+            draft.color = Some(parse_string_literal(p.into_inner().next().unwrap()));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseError> {
     let mut name = String::new();
-    let mut instrument = InstrumentPath::new("unknown", "unknown");
-    let mut preset = None;
-    let engine = None;
-    let mut transpose = None;
-    let mut swing = None;
-    let mut bars = None;
-    let mut color = None;
+    let mut draft = PatternInlineDraft {
+        instrument: InstrumentPath::new("unknown", "unknown"),
+        preset: None,
+        engine: None,
+        transpose: None,
+        swing: None,
+        bars: None,
+        color: None,
+    };
     let mut events = Vec::new();
     let mut positions = Vec::new();
     let mut pedals = Vec::new();
@@ -4691,74 +5312,18 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
             Rule::identifier | Rule::string_literal => name = name_of(inner),
             Rule::pattern_inline_props => {
                 for prop in inner.into_inner() {
-                    let p = prop.into_inner().next().unwrap();
-                    match p.as_rule() {
-                        Rule::instrument_prop => {
-                            let path = p.into_inner().next().unwrap();
-                            instrument = parse_instrument_path(path);
-                        }
-                        Rule::preset_ref_prop => {
-                            let id = p.into_inner().next().unwrap();
-                            preset = Some(name_of(id));
-                        }
-                        Rule::engine_prop => {
-                            return Err(unsupported(
-                                p,
-                                format!(
-                                    "pattern '{name}': `engine:` is not supported; the instrument and preset select the engine"
-                                ),
-                            ));
-                        }
-                        Rule::pattern_transpose_prop => {
-                            let val = p.into_inner().next().unwrap();
-                            let (line, col) = val.line_col();
-                            let written = val.as_str();
-                            let semitones =
-                                written.parse::<i16>().map_err(|_| ParseError::Syntax {
-                                    line,
-                                    col,
-                                    message: format!(
-                                        "transpose: {written} is outside -127..=127 semitones"
-                                    ),
-                                })?;
-                            if !(-127..=127).contains(&semitones) {
-                                return Err(ParseError::Syntax {
-                                    line,
-                                    col,
-                                    message: format!(
-                                        "transpose: {written} is outside -127..=127 semitones"
-                                    ),
-                                });
-                            }
-                            transpose = Some(semitones as i8);
-                        }
-                        Rule::pattern_swing_prop => {
-                            let pct = p.into_inner().next().unwrap();
-                            swing = Some(parse_percentage(pct));
-                        }
-                        Rule::pattern_bars_prop => {
-                            let val = p.into_inner().next().unwrap();
-                            let (line, col) = val.line_col();
-                            let length = parse_number(val);
-                            if !length.is_finite() || length <= 0.0 {
-                                return Err(ParseError::Syntax {
-                                    line,
-                                    col,
-                                    message: "bars: must be a number of bars above zero".into(),
-                                });
-                            }
-                            bars = Some(length);
-                        }
-                        Rule::pattern_color_prop => {
-                            color = Some(parse_string_literal(p.into_inner().next().unwrap()));
-                        }
-                        _ => {}
-                    }
+                    apply_pattern_inline_prop(prop, &mut draft, &name)?;
                 }
+            }
+            Rule::pattern_inline_prop => {
+                apply_pattern_inline_prop(inner, &mut draft, &name)?;
             }
             Rule::pattern_def_content => {
                 let content = inner.into_inner().next().unwrap();
                 match content.as_rule() {
+                    Rule::pattern_inline_prop => {
+                        apply_pattern_inline_prop(content, &mut draft, &name)?;
+                    }
                     Rule::events_block => {
                         let mut items = Vec::new();
                         let mut previous_end_position = None;
@@ -4849,18 +5414,18 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
 
     Ok(PatternDef {
         name,
-        instrument,
-        preset,
-        engine,
-        transpose,
-        swing,
-        bars,
+        instrument: draft.instrument,
+        preset: draft.preset,
+        engine: draft.engine,
+        transpose: draft.transpose,
+        swing: draft.swing,
+        bars: draft.bars,
         effects,
         events,
         pedals,
         hairpins,
         hits,
-        color,
+        color: draft.color,
     })
 }
 
@@ -5107,7 +5672,7 @@ mod tests {
   key: C major
 
 @track piano | instrument: piano/acoustic_grand
-  mix: vol=-3dB, pan=0
+  mix: | vol: -3dB, pan: 0
 
   @phrase intro [1:1 - 4:4]
     C4 q mf
@@ -5262,7 +5827,7 @@ mod tests {
     #[test]
     fn test_parse_pattern_header() {
         // Verify pattern_header with repeat
-        let input = "@pattern beat [1:1] x4";
+        let input = "@pattern beat [1:1], x4";
         let pairs = OcpParser::parse(Rule::pattern_header, input);
         assert!(
             pairs.is_ok(),
@@ -5273,7 +5838,7 @@ mod tests {
 
     #[test]
     fn a_pattern_transpose_round_trips_through_the_serializer() {
-        let source = "@project\n  tempo: 120\n@pattern riff | instrument: piano/acoustic_grand, transpose: -2\n  events:\n    C4 q mf\n";
+        let source = "@project\n  tempo: 120\n@pattern riff | instrument: piano/acoustic_grand, transpose: -2st\n  events:\n    C4 q mf\n";
         let project = parse(source).expect("the pattern parses");
         assert_eq!(project.patterns[0].transpose, Some(-2));
         let text = super::super::serializer::serialize(&project);
@@ -5286,7 +5851,7 @@ mod tests {
     fn a_pattern_transpose_outside_the_accepted_range_is_refused_by_name() {
         for value in ["200", "-128", "128"] {
             let source = format!(
-                "@project\n  tempo: 120\n@pattern riff | instrument: piano/acoustic_grand, transpose: {value}\n  events:\n    C4 q mf\n"
+                "@project\n  tempo: 120\n@pattern riff | instrument: piano/acoustic_grand, transpose: {value}st\n  events:\n    C4 q mf\n"
             );
             let error = parse(&source).expect_err("an out-of-range transpose");
             let message = error.to_string();
@@ -5294,19 +5859,19 @@ mod tests {
             assert!(message.contains("-127..=127"), "{message}");
             assert!(message.contains(value), "{message}");
         }
-        let source = "@project\n  tempo: 120\n@pattern riff | instrument: piano/acoustic_grand, transpose: -2\n  events:\n    C4 q mf\n";
+        let source = "@project\n  tempo: 120\n@pattern riff | instrument: piano/acoustic_grand, transpose: -2st\n  events:\n    C4 q mf\n";
         let project = parse(source).expect("a range transpose still parses");
         assert_eq!(project.patterns[0].transpose, Some(-2));
     }
 
     #[test]
     fn a_latency_offset_outside_i32_is_refused_by_name() {
-        let source = "@project\n@track t | instrument: keys/piano\n  mix: latency=2147483648\n";
+        let source = "@project\n@track t | instrument: keys/piano\n  mix: | latency: 2147483648\n";
         let error = parse(source).expect_err("an out-of-range latency");
         let message = error.to_string();
         assert!(message.contains("latency"), "{message}");
         assert!(message.contains("-2147483648..=2147483647"), "{message}");
-        let valid = parse("@project\n@track t | instrument: keys/piano\n  mix: latency=-128\n")
+        let valid = parse("@project\n@track t | instrument: keys/piano\n  mix: | latency: -128\n")
             .expect("a range latency still parses");
         assert_eq!(valid.tracks[0].mix.latency_offset, -128);
     }
@@ -5386,7 +5951,7 @@ mod tests {
 
     #[test]
     fn test_parse_drum_pattern() {
-        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1 - 1:4] x4\n    kick 1:0 ff\n    snare 2:0 f\n    hihat 1:0 mp articulation=closed\n    hihat 2:0 mf articulation=open\n";
+        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1 - 1:4], x4\n    kick 1:0 ff\n    snare 2:0 f\n    hihat 1:0 mp articulation=closed\n    hihat 2:0 mf articulation=open\n";
         let project = parse(source).expect("Failed to parse");
         let pattern = &project.tracks[0].patterns[0];
         assert_eq!(pattern.name, "beat");
@@ -5481,7 +6046,7 @@ mod tests {
 
     #[test]
     fn test_parse_plugin_effect() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - eq: high_shelf=-2dB@10kHz\n    - plugin:\"org.chowdsp.ChowMultiTool\"\n    - compression: ratio=2:1\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - eq: high_shelf=-2dB@10kHz\n    - plugin(\"org.chowdsp.ChowMultiTool\")\n    - compression: ratio=2:1\n";
         let project = parse(source).expect("Failed to parse");
         let effects = &project.tracks[0].effects;
         assert_eq!(effects.len(), 3);
@@ -5495,7 +6060,7 @@ mod tests {
 
     #[test]
     fn test_parse_lv2_preset_source_and_effect() {
-        let source = "@project\n  tempo: 120\n@preset gain\n  source: lv2\n  plugin: \"http://example.org/lv2/gain\"\n  params: {gain: 0.5}\n@track t | preset: gain, instrument: synth/lead\n  effects:\n    - plugin:\"lv2.http://example.org/lv2/gain\": gain=0.5\n";
+        let source = "@project\n  tempo: 120\n@preset gain\n  source: lv2\n  plugin: \"http://example.org/lv2/gain\"\n  params: {gain: 0.5}\n@track t | preset: gain, instrument: synth/lead\n  effects:\n    - plugin(\"lv2.http://example.org/lv2/gain\"): gain=0.5\n";
         let project = parse(source).expect("Failed to parse");
         assert_eq!(project.presets[0].source.as_deref(), Some("lv2"));
         assert_eq!(
@@ -5510,7 +6075,7 @@ mod tests {
 
     #[test]
     fn test_parse_doubler_exciter_and_ducked_send_and_round_trip() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@bus verb\n  routes: [master]\n  effects:\n    - ducked_send: predelay=30ms, depth=9dB, attack=20ms, release=320ms, threshold=-45dB, width=120%, sidechain=t\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - doubler: voices=3, delay=18ms, rate=0.35, depth=2ms, detune=7, focus=300Hz, mix=60%\n    - exciter: amount=60%, drive=8dB, character=30%, low_freq=10kHz, high_freq=16kHz, output=-2dB\n  mix: send(verb=50%)\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@bus verb\n  routes: [master]\n  effects:\n    - ducked_send: predelay=30ms, depth=9dB, attack=20ms, release=320ms, threshold=-45dB, width=120%, sidechain=t\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - doubler: voices=3, delay=18ms, rate=0.35, depth=2ms, detune=7, focus=300Hz, mix=60%\n    - exciter: amount=60%, drive=8dB, character=30%, low_freq=10kHz, high_freq=16kHz, output=-2dB\n  mix: | send(verb: 50%)\n";
         let project = crate::parse(source).unwrap();
         let effects = &project.tracks[0].effects;
         assert_eq!(effects[0].effect_type, EffectType::Doubler);
@@ -5789,7 +6354,7 @@ mod tests {
 
     #[test]
     fn test_parse_custom_drum_names() {
-        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1] x2\n    tabla 1:0 mf\n    djembe 2:0 f\n";
+        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1], x2\n    tabla 1:0 mf\n    djembe 2:0 f\n";
         let project = parse(source).expect("Failed to parse");
         let hits = &project.tracks[0].patterns[0].hits;
         assert_eq!(hits.len(), 2);
@@ -5812,7 +6377,7 @@ mod tests {
     }
     #[test]
     fn parses_aux_output_sends_and_midi_channels() {
-        let source = "@project\n  tempo: 120\n@preset kontakt\n  source: vst3\n  plugin: \"com.native-instruments.kontakt\"\n@track kit | preset: kontakt, instrument: keys/kontakt, channel: 4\n  mix: send(kit.out3->drums=50%)\n  @phrase ride [1:1 - 2:1] | channel: 6\n    C4 q\n@bus drums\n  routes: [master]\n";
+        let source = "@project\n  tempo: 120\n@preset kontakt\n  source: vst3\n  plugin: \"com.native-instruments.kontakt\"\n@track kit | preset: kontakt, instrument: keys/kontakt, channel: 4\n  mix: | send(kit.out3->drums: 50%)\n  @phrase ride [1:1 - 2:1] | channel: 6\n    C4 q\n@bus drums\n  routes: [master]\n";
         let project = parse(source).unwrap();
         crate::validate(&project).unwrap();
         assert_eq!(project.tracks[0].channel, Some(4));
@@ -5829,9 +6394,9 @@ mod tests {
         assert_eq!(send.source.as_ref().unwrap().pair(), 2);
 
         let text = crate::serializer::serialize(&project);
-        assert!(text.contains("send(kit.out3->drums=50%)"), "{text}");
-        assert!(text.contains("channel: 4"), "{text}");
-        assert!(text.contains("| channel: 6"), "{text}");
+        assert!(text.contains("send(kit.out3->drums: 50%)"), "{text}");
+        assert!(text.contains("ch: 4"), "{text}");
+        assert!(text.contains("| ch: 6"), "{text}");
         assert_eq!(parse(&text).unwrap(), project);
     }
 
@@ -5864,13 +6429,13 @@ mod tests {
     #[test]
     fn track_mix_smart_disable_round_trips() {
         let project = parse(
-            "@project\n@track t | instrument: keys/piano\n  mix: vol=-3dB, smart_disable=false\n",
+            "@project\n@track t | instrument: keys/piano\n  mix: | vol: -3dB, smart_disable: false\n",
         )
         .unwrap();
         assert!(!project.tracks[0].mix.smart_disable);
 
         let text = crate::serializer::serialize(&project);
-        assert!(text.contains("smart_disable=false"), "{text}");
+        assert!(text.contains("smart_disable: false"), "{text}");
         assert_eq!(parse(&text).unwrap(), project);
 
         let default = parse("@project\n@track t | instrument: keys/piano\n").unwrap();
@@ -5883,7 +6448,7 @@ mod tests {
     #[test]
     fn an_effect_smart_disable_parameter_stays_a_parameter() {
         let project = parse(
-            "@project\n@track t | instrument: keys/piano\n  effects:\n    - plugin:\"vendor.reverb\": smart_disable=false\n",
+            "@project\n@track t | instrument: keys/piano\n  effects:\n    - plugin(\"vendor.reverb\"): smart_disable=false\n",
         )
         .unwrap();
         assert_eq!(
@@ -5897,10 +6462,10 @@ mod tests {
 
     #[test]
     fn rejects_main_output_and_foreign_owner_as_aux_source() {
-        let main = parse("@project\n@preset p\n  source: vst3\n  plugin: \"x\"\n@track t | preset: p, instrument: keys/k\n  mix: send(t.out1->bus=100%)\n@bus bus\n").unwrap();
+        let main = parse("@project\n@preset p\n  source: vst3\n  plugin: \"x\"\n@track t | preset: p, instrument: keys/k\n  mix: | send(t.out1->bus: 100%)\n@bus bus\n").unwrap();
         assert!(crate::validate(&main).is_err());
 
-        let foreign = parse("@project\n@preset p\n  source: vst3\n  plugin: \"x\"\n@track t | preset: p, instrument: keys/k\n  mix: send(other.out2->bus=100%)\n@bus bus\n").unwrap();
+        let foreign = parse("@project\n@preset p\n  source: vst3\n  plugin: \"x\"\n@track t | preset: p, instrument: keys/k\n  mix: | send(other.out2->bus: 100%)\n@bus bus\n").unwrap();
         assert!(crate::validate(&foreign).is_err());
     }
 
@@ -5918,7 +6483,7 @@ mod tests {
     #[test]
     fn pattern_mix_is_rejected() {
         let err = parse(
-            "@project\n@pattern p | instrument: synth/lead\n  mix: vol=-3dB\n  events:\n    C4 q\n",
+            "@project\n@pattern p | instrument: synth/lead\n  mix: | vol: -3dB\n  events:\n    C4 q\n",
         )
         .unwrap_err()
         .to_string();
@@ -5979,7 +6544,7 @@ mod tests {
 
     #[test]
     fn effect_parameter_lanes_round_trip_on_track_bus_and_master() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n    - plugin:\"vst3.test.fake\"\n  automation: compression.threshold {1:1=-24dB, 2:1=-6dB}\n  automation: fx2.Gain [ppq=480] {1:1=0.25, 1:1+1/240q=0.75}\n\n@bus b\n  routes: [master]\n  effects:\n    - eq: mid_freq=1kHz\n  automation: eq.mid_freq {1:1=1000Hz, 3:1=4000Hz}\n\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1=-3dB, 3:1=-1dB}\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n    - plugin(\"vst3.test.fake\")\n  automation: compression.threshold {1:1=-24dB, 2:1=-6dB}\n  automation: fx2.Gain [ppq=480] {1:1=0.25, 1:1+1/240q=0.75}\n\n@bus b\n  routes: [master]\n  effects:\n    - eq: mid_freq=1kHz\n  automation: eq.mid_freq {1:1=1000Hz, 3:1=4000Hz}\n\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1=-3dB, 3:1=-1dB}\n";
         let project = crate::parse(source).unwrap();
         assert_eq!(
             project.tracks[0].automation_lane(0).unwrap().param,
@@ -6163,7 +6728,7 @@ mod tests {
 
     #[test]
     fn control_sources_and_gain_rides_round_trip_byte_for_byte() {
-        let source = "@project \"control\"\n  tempo: 120\n  time_signature: 4/4\n\n@control_source kick_env | from: track(kick), attack: 5ms, release: 120ms, lfo: none, formula: none\n\n@control_source wobble | from: track(kick), attack: 20ms, release: 300ms, lfo: sine@2Hz, lfo_depth: 0.5, formula: 1-x, scale: 2.5, offset: 0.125, curve: sqrt\n\n@preset tone\n  source: builtin\n  plugin: \"builtin.open_synth\"\n\n@track kick | preset: tone, instrument: drums/kick\n\n@track bass | preset: tone, instrument: synth/bass\n  mix: control(kick_env=-12dB)\n";
+        let source = "@project \"control\"\n  tempo: 120\n  time_signature: 4/4\n\n@control_source kick_env | from: track(kick), attack: 5ms, release: 120ms\n\n@control_source wobble | from: track(kick), attack: 20ms, release: 300ms, lfo: sine@2Hz, lfo_depth: 0.5, formula: 1-x, scale: 2.5, offset: 0.125, curve: sqrt\n\n@preset tone | source: builtin, plugin: \"builtin.open_synth\"\n\n@track kick | preset: tone, instrument: drums/kick\n\n@track bass | preset: tone, instrument: synth/bass\n  mix: | control(kick_env: -12dB)\n";
         let project = crate::parse(source).unwrap();
         assert_eq!(project.properties.control_sources.len(), 2);
         let kick = &project.properties.control_sources[0];
@@ -6619,12 +7184,12 @@ mod tests {
 
     const ORDER_DRUM_TRACK: &str = r#"
 @track drums | instrument: drums/acoustic_kit
-  @pattern beat [1:1 - 3:1] x2
+  @pattern beat [1:1 - 3:1], x2
     kick 1:0 ff
     snare 2:0 f
 "#;
 
-    const ORDER_TAIL: &str = "\n@bus drums_bus\n  mix: vol=-2dB\n\n@master\n  volume: -1dB\n";
+    const ORDER_TAIL: &str = "\n@bus drums_bus\n  vol: -2dB\n\n@master\n  volume: -1dB\n";
 
     /// The five block kinds in the order the serializer writes them.
     fn canonical_order() -> String {
@@ -6692,10 +7257,10 @@ mod tests {
     G4 h mf
 
 @bus drums_bus
-  mix: vol=-2dB
+  vol: -2dB
 
 @track drums | instrument: drums/acoustic_kit
-  @pattern beat [1:1 - 3:1] x2
+  @pattern beat [1:1 - 3:1], x2
     kick 1:0 ff
     snare 2:0 f
 
@@ -6750,7 +7315,7 @@ mod tests {
 
     #[test]
     fn an_inline_drum_pattern_outside_a_track_is_refused_by_name() {
-        let source = "@project\n@bus main\n  mix: vol=0dB\n@pattern beat [1:1 - 2:1]\n  kick 1:0\n";
+        let source = "@project\n@bus main\n  vol: 0dB\n@pattern beat [1:1 - 2:1]\n  kick 1:0\n";
         let error = parse(source).expect_err("a drum pattern needs a track");
         assert_eq!(
             syntax_message(&error),

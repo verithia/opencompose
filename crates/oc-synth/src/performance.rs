@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn mapped_scheduler_keeps_zero_gate_order_release_velocity_and_programs() {
-        let project = oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:2 = 60 bpm\n@track t | instrument: piano/acoustic_grand\n  performance: { @0 ch2 program 65; @1.125 ch2 note_on 60 90; @1.125 ch2 note_off 60 37; @1.125 ch2 cc 64 127; @1.125 ch2 bend -8192; @1.125 ch2 pressure 12; @1.125 ch2 poly_pressure 60 11; }\n").unwrap();
+        let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:2 60\n@track t | instrument: piano/acoustic_grand\n  performance: { @0 ch2 program 65; @1.125 ch2 note_on 60 90; @1.125 ch2 note_off 60 37; @1.125 ch2 cc 64 127; @1.125 ch2 bend -8192; @1.125 ch2 pressure 12; @1.125 ch2 poly_pressure 60 11; }\n").unwrap();
         let clock = ProjectClock::new(&project.properties).unwrap();
         let timeline = project.tracks[0].performance.as_ref().unwrap();
         let scheduled = schedule(timeline, &clock, 48000).unwrap();

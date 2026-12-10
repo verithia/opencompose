@@ -6,8 +6,7 @@ use super::super::*;
 fn mapped_notes_controls_and_physical_profile_offsets_share_one_clock() {
     let project = oc_dsl::parse(r#"@project
   tempo: 120
-  tempo_map:
-1:3 = 60 bpm
+    @1:3 60
 @preset expressive
   source: clap
   plugin: "example.piano"
@@ -62,8 +61,7 @@ fn mapped_clip_and_repeated_drums_follow_meter_changes() {
         r#"@project
   tempo: 120
   time_signature: 7/8
-  time_sig_map:
-3:1 = 3/4
+    @3:1 3/4
 @track piano | instrument: piano/acoustic_grand
   @phrase main [2:1 - 3:1]
 C4 q mf
@@ -120,8 +118,7 @@ fn mapped_vibrato_retains_hertz_and_delay_seconds() {
     let project = oc_dsl::parse(
         r#"@project
   tempo: 120
-  tempo_map:
-1:3 = 60 bpm
+    @1:3 60
 @track piano | instrument: piano/acoustic_grand
   @phrase main [1:2 - 2:1]
 C4 h mf vibrato={rate:5Hz,depth:20ct,delay:0.2s}

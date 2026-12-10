@@ -5,7 +5,7 @@ fn quoted_effect_state_and_labels_preserve_types_and_escaped_content() {
     let text = r#"@project
 @track t | instrument: synth/lead
   effects:
-    - plugin:"vst3.test": state_hex="00000000", label="a,b \"quoted\" \\path", mode=hall, ratio=2:1
+    - plugin("vst3.test"): state_hex="00000000", label="a,b \"quoted\" \\path", mode=hall, ratio=2:1
 "#;
     let project = oc_dsl::parse(text).unwrap();
     let params = &project.tracks[0].effects[0].params;
@@ -31,7 +31,7 @@ fn invalid_quoted_effect_values_are_errors_without_partial_parsing() {
         "\"line\nbreak\"",
     ] {
         let text = format!(
-            "@project\n@track t | instrument: synth/lead\n  effects:\n    - plugin:test: state_hex={value}\n"
+            "@project\n@track t | instrument: synth/lead\n  effects:\n    - plugin(\"test\"): state_hex={value}\n"
         );
         assert!(oc_dsl::parse(&text).is_err(), "{value}");
     }
@@ -39,7 +39,7 @@ fn invalid_quoted_effect_values_are_errors_without_partial_parsing() {
 
 #[test]
 fn quoted_numeric_boolean_and_unit_text_stays_a_string() {
-    let text = "@project\n@track t | instrument: synth/lead\n  effects:\n    - plugin:test: a=\"1\", b=\"true\", c=\"10ms\", sidechain=\"Kick A\"\n";
+    let text = "@project\n@track t | instrument: synth/lead\n  effects:\n    - plugin(\"test\"): a=\"1\", b=\"true\", c=\"10ms\", sidechain=\"Kick A\"\n";
     let project = oc_dsl::parse(text).unwrap();
     assert!(
         project.tracks[0].effects[0]

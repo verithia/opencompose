@@ -26,7 +26,7 @@ const BASE: &str = r#"@ocp "0.2.0"
   routes: [master]
 
 @track a | preset: tone, instrument: synth/lead_square
-  mix: output = sink, send(space=100%)
+  mix: | output: sink, send(space: 100%)
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#;
@@ -51,12 +51,11 @@ const SOLO: &str = r#"@ocp "0.2.0"
   routes: [master]
 
 @track a | preset: tone_a, instrument: synth/lead_square
-  mix: output = glue
+  mix: | output: glue
   @phrase a [1:1 - 2:1]
     C4 w mf
 
 @track b | preset: tone_b, instrument: synth/lead_square
-  mix: solo = true
   @phrase b [1:1 - 2:1]
     E4 w mf
 "#;
@@ -64,9 +63,13 @@ const SOLO: &str = r#"@ocp "0.2.0"
 fn render(source: &str) -> Vec<f32> {
     let project = oc_dsl::parse(source).unwrap();
     oc_dsl::validate(&project).unwrap();
+    render_project(&project)
+}
+
+fn render_project(project: &oc_dsl::ast::Project) -> Vec<f32> {
     RenderCache::new()
         .render_full(
-            &project,
+            project,
             Path::new("unused.sf2"),
             48_000,
             &mut HashMap::new(),
@@ -102,8 +105,9 @@ fn scale(buffer: &[f32], gain: f64) -> Vec<f32> {
 
 #[test]
 fn pre_fader_send_ignores_fader_and_post_fader_send_tracks_it() {
-    let post = render(&BASE.replace("send(space=100%)", "send(space=100%, post)"));
-    let post_quiet = render(&BASE.replace("send(space=100%)", "vol=-12dB, send(space=100%, post)"));
+    let post = render(&BASE.replace("send(space: 100%)", "send(space: 100%, post)"));
+    let post_quiet =
+        render(&BASE.replace("send(space: 100%)", "vol: -12dB, send(space: 100%, post)"));
     let fader = 10.0_f64.powf(-12.0 / 20.0);
     let post_ratio = peak(&post_quiet) / peak(&post);
     assert!(
@@ -111,8 +115,9 @@ fn pre_fader_send_ignores_fader_and_post_fader_send_tracks_it() {
         "post send must follow the fader: ratio {post_ratio} vs {fader}"
     );
 
-    let pre = render(&BASE.replace("send(space=100%)", "send(space=100%, pre)"));
-    let pre_quiet = render(&BASE.replace("send(space=100%)", "vol=-12dB, send(space=100%, pre)"));
+    let pre = render(&BASE.replace("send(space: 100%)", "send(space: 100%, pre)"));
+    let pre_quiet =
+        render(&BASE.replace("send(space: 100%)", "vol: -12dB, send(space: 100%, pre)"));
     assert!(
         pre == pre_quiet,
         "pre send must not change with the fader: {} vs {}",
@@ -141,7 +146,7 @@ fn pre_fader_send_includes_insert_effects() {
 @track a | preset: tone, instrument: synth/lead_square
   effects:
     - gain: factor=0.5
-  mix: output = sink, vol=-12dB, send(space=100%, pre)
+  mix: | output: sink, vol: -12dB, send(space: 100%, pre)
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#;
@@ -156,9 +161,9 @@ fn pre_fader_send_includes_insert_effects() {
 
 #[test]
 fn send_to_bus_is_sample_identical_to_a_hand_wired_bus_chain() {
-    let sent = render(&BASE.replace("send(space=100%)", "send(space=100%, post)"));
+    let sent = render(&BASE.replace("send(space: 100%)", "send(space: 100%, post)"));
     let hand_wired =
-        render(&BASE.replace("output = sink, send(space=100%, post)", "output = space"));
+        render(&BASE.replace("output: sink, send(space: 100%, post)", "output: space"));
     assert!(peak(&sent) > 1e-4);
     assert!(
         sent == hand_wired,
@@ -172,7 +177,7 @@ fn send_to_bus_is_sample_identical_to_a_hand_wired_bus_chain() {
 fn send_changes_the_render_by_the_expected_amount() {
     let dry = render(
         &BASE
-            .replace("output = sink, send(space=100%)", "output = master")
+            .replace("output: sink, send(space: 100%)", "output: master")
             .replace(
                 "@bus sink\n  effects:\n    - gain: factor=0.0\n  routes: [master]\n\n",
                 "",
@@ -185,10 +190,7 @@ fn send_changes_the_render_by_the_expected_amount() {
     let level_db = -6.0;
     let amount = 10.0_f64.powf(level_db / 20.0);
     let wet_source = format!(
-        "@ocp \"0.2.0\"\n\n@project \"mixer routing\"\n  tempo: 120\n  time_signature: 4/4\n\n\
-         @preset tone\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  params: {{frequency: 220, amplitude: 0.2, waveform: 0}}\n\n\
-         @bus space\n  effects:\n    - gain: factor=0.5\n  routes: [master]\n\n\
-         @track a | preset: tone, instrument: synth/lead_square\n  mix: send(space={level_db}dB)\n  @phrase a [1:1 - 2:1]\n    C4 w mf\n"
+        "@ocp \"0.2.0\"\n\n@project \"mixer routing\"\n  tempo: 120\n  time_signature: 4/4\n\n@preset tone\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  params: {{frequency: 220, amplitude: 0.2, waveform: 0}}\n\n@bus space\n  effects:\n    - gain: factor=0.5\n  routes: [master]\n\n@track a | preset: tone, instrument: synth/lead_square\n  mix: | send(space: {level_db}dB)\n  @phrase a [1:1 - 2:1]\n    C4 w mf\n"
     );
     let wet = render(&wet_source);
     // Dry direct path plus a 0.5-gain bus return at the send level.
@@ -198,10 +200,10 @@ fn send_changes_the_render_by_the_expected_amount() {
 
 #[test]
 fn polarity_inversion_negates_the_channel() {
-    let normal = render(&BASE.replace("output = sink, send(space=100%)", "output = master"));
+    let normal = render(&BASE.replace("output: sink, send(space: 100%)", "output: master"));
     let inverted = render(&BASE.replace(
-        "output = sink, send(space=100%)",
-        "output = master, polarity=invert",
+        "output: sink, send(space: 100%)",
+        "output: master, polarity: invert",
     ));
     let expected: Vec<f32> = normal.iter().map(|sample| -*sample).collect();
     assert_close("polarity", &inverted, &expected, 1e-7);
@@ -221,7 +223,7 @@ fn bus_routing_cycle_is_rejected_instead_of_hanging() {
   plugin: "builtin.test_tone"
   params: {frequency: 220, amplitude: 0.2, waveform: 0}
 @track t | preset: tone, instrument: synth/lead_square
-  mix: send(a=50%)
+  mix: | send(a: 50%)
   @phrase p [1:1 - 2:1]
     C4 w mf
 "#;
@@ -234,21 +236,26 @@ fn bus_routing_cycle_is_rejected_instead_of_hanging() {
 
 #[test]
 fn solo_safe_channel_stays_audible_under_another_solo() {
-    let baseline = render(&SOLO.replace("  mix: solo = true\n", ""));
-    // Track b stays soloed; track a is solo-safe, so both remain audible.
-    let solo_safe = render(&SOLO.replace(
-        "  mix: output = glue\n",
-        "  mix: output = glue, solo_safe = true\n",
-    ));
+    let baseline = render(SOLO);
+    let mut soloed_b = oc_dsl::parse(SOLO).unwrap();
+    soloed_b.tracks[1].mix.solo = true;
+    oc_dsl::validate(&soloed_b).unwrap();
+
+    let mut solo_safe = soloed_b.clone();
+    solo_safe.tracks[0].mix.overrides.solo_safe = true;
+    let solo_safe = render_project(&solo_safe);
     assert!(peak(&solo_safe) > 1e-4);
     assert!(solo_safe == baseline, "solo-safe channel must keep playing");
 
-    let plain = render(SOLO);
-    let muted = render(&SOLO.replace(
-        "  mix: output = glue\n",
-        "  mix: output = glue, mute = true\n",
-    ));
-    assert!(plain == muted, "unsoloed channel must be silenced");
+    let plain = render_project(&soloed_b);
+    let mut muted_a = oc_dsl::parse(SOLO).unwrap();
+    muted_a.tracks[0].mix.mute = true;
+    oc_dsl::validate(&muted_a).unwrap();
+    let muted = render_project(&muted_a);
+    assert!(
+        plain == muted,
+        "unsoloed channel should be silenced by b's solo"
+    );
 }
 
 #[test]
@@ -264,7 +271,7 @@ fn pre_and_post_sends_to_one_bus_sum_both_taps() {
 @bus space
   routes: [master]
 @track a | preset: tone, instrument: synth/lead_square
-  mix: vol=-6dB, send(space=50%), send(space=50%, pre)
+  mix: | vol: -6dB, send(space: 50%), send(space: 50%, pre)
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#;
@@ -281,7 +288,7 @@ fn pre_and_post_sends_to_one_bus_sum_both_taps() {
 @bus pre
   routes: [master]
 @track a | preset: tone, instrument: synth/lead_square
-  mix: vol=-6dB, send(post=50%), send(pre=50%, pre)
+  mix: | vol: -6dB, send(post: 50%), send(pre: 50%, pre)
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#;
@@ -310,7 +317,7 @@ fn bus_strip_source(bus_mix: &str) -> String {
 @bus space
 {bus_mix}  routes: [master]
 @track a | preset: tone, instrument: synth/lead_square
-  mix: output = sink, send(space=100%)
+  mix: | output: sink, send(space: 100%)
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#
@@ -320,7 +327,7 @@ fn bus_strip_source(bus_mix: &str) -> String {
 #[test]
 fn bus_return_fader_scales_the_return_exactly() {
     let unity = render(&bus_strip_source(""));
-    let quiet = render(&bus_strip_source("  mix: vol=-6dB\n"));
+    let quiet = render(&bus_strip_source("  vol: -6dB\n"));
     assert!(peak(&unity) > 1e-4);
     let gain = 10.0_f64.powf(-6.0 / 20.0);
     assert_close("bus fader", &quiet, &scale(&unity, gain), 1e-6);
@@ -328,12 +335,12 @@ fn bus_return_fader_scales_the_return_exactly() {
 
 #[test]
 fn bus_mute_silences_only_its_own_return() {
-    let muted = render(&bus_strip_source("  mix: mute=true\n"));
+    let muted = render(&bus_strip_source("  mute\n"));
     assert_eq!(peak(&muted), 0.0, "muted bus must not reach the master");
     // The direct path is independent: a second track stays audible.
-    let source = bus_strip_source("  mix: mute=true\n").replace(
-        "  mix: output = sink, send(space=100%)",
-        "  mix: output = master, send(space=100%)",
+    let source = bus_strip_source("  mute\n").replace(
+        "mix: | output: sink, send(space: 100%)",
+        "mix: | output: master, send(space: 100%)",
     );
     let audible = render(&source);
     assert!(
@@ -355,22 +362,21 @@ const BUS_SOLO: &str = r#"@ocp "0.2.0"
   plugin: "builtin.test_tone"
   params: {frequency: 330, amplitude: 0.15, waveform: 0}
 @bus soloed
-  mix: solo=true
   routes: [master]
 @bus upstream
   routes: [soloed]
 @bus other
   routes: [master]
 @track direct | preset: tone_a, instrument: synth/lead_square
-  mix: send(soloed=100%)
+  mix: | send(soloed: 100%)
   @phrase p [1:1 - 2:1]
     C4 w mf
 @track via_bus | preset: tone_b, instrument: synth/lead_square
-  mix: send(other=100%)
+  mix: | send(other: 100%)
   @phrase p [1:1 - 2:1]
     E4 w mf
 @track via_upstream | preset: tone_b, instrument: synth/lead_square
-  mix: send(upstream=100%)
+  mix: | send(upstream: 100%)
   @phrase p [1:1 - 2:1]
     G4 w mf
 @track plain | preset: tone_a, instrument: synth/lead_square
@@ -380,34 +386,47 @@ const BUS_SOLO: &str = r#"@ocp "0.2.0"
 
 #[test]
 fn soloed_bus_keeps_its_inputs_and_silences_unrelated_channels() {
-    let soloed = render(BUS_SOLO);
+    let mut project = oc_dsl::parse(BUS_SOLO).unwrap();
+    project
+        .buses
+        .iter_mut()
+        .find(|bus| bus.name == "soloed")
+        .unwrap()
+        .solo = true;
+    oc_dsl::validate(&project).unwrap();
+    let soloed = render_project(&project);
     // Reference: same graph without solo, unrelated channels muted. `direct`
     // feeds the soloed bus and `via_upstream` reaches it through `upstream`.
-    let reference = BUS_SOLO
-        .replace("  mix: solo=true\n", "")
-        .replace(
-            "  mix: send(other=100%)",
-            "  mix: mute=true, send(other=100%)",
-        )
-        .replace(
-            "@track plain | preset: tone_a, instrument: synth/lead_square\n",
-            "@track plain | preset: tone_a, instrument: synth/lead_square\n  mix: mute=true\n",
-        );
+    let mut reference = oc_dsl::parse(BUS_SOLO).unwrap();
+    for track in &mut reference.tracks {
+        if matches!(track.name.as_str(), "via_bus" | "plain") {
+            track.mix.mute = true;
+        }
+    }
+    oc_dsl::validate(&reference).unwrap();
+    let reference = render_project(&reference);
     assert!(peak(&soloed) > 1e-4);
     assert_close(
         "bus solo keeps its input component",
         &soloed,
-        &render(&reference),
+        &reference,
         1e-7,
     );
 
     // With nothing routed into the soloed component, the solo is silent: a
     // direct-to-master channel that does not feed the bus stays muted.
-    let unrelated = BUS_SOLO
-        .replace("send(soloed=100%)", "send(other=100%)")
-        .replace("send(upstream=100%)", "send(other=100%)");
+    let unrelated_text = BUS_SOLO
+        .replace("send(soloed: 100%)", "send(other: 100%)")
+        .replace("send(upstream: 100%)", "send(other: 100%)");
+    let mut unrelated = oc_dsl::parse(&unrelated_text).unwrap();
+    unrelated
+        .buses
+        .iter_mut()
+        .find(|bus| bus.name == "soloed")
+        .unwrap()
+        .solo = true;
     assert_eq!(
-        peak(&render(&unrelated)),
+        peak(&render_project(&unrelated)),
         0.0,
         "unrelated direct channels stay muted"
     );
@@ -417,11 +436,27 @@ fn soloed_bus_keeps_its_inputs_and_silences_unrelated_channels() {
 fn bus_solo_does_not_silence_an_upstream_bus() {
     // Muting the upstream bus removes its contribution, proving the solo kept
     // it running rather than folding it into the soloed bus return.
-    let soloed = render(BUS_SOLO);
-    let without_upstream = render(&BUS_SOLO.replace(
+    let mut project = oc_dsl::parse(BUS_SOLO).unwrap();
+    project
+        .buses
+        .iter_mut()
+        .find(|bus| bus.name == "soloed")
+        .unwrap()
+        .solo = true;
+    oc_dsl::validate(&project).unwrap();
+    let soloed = render_project(&project);
+    let without_text = BUS_SOLO.replace(
         "@bus upstream\n  routes: [soloed]\n",
-        "@bus upstream\n  mix: mute=true\n  routes: [soloed]\n",
-    ));
+        "@bus upstream\n  mute\n  routes: [soloed]\n",
+    );
+    let mut without = oc_dsl::parse(&without_text).unwrap();
+    without
+        .buses
+        .iter_mut()
+        .find(|bus| bus.name == "soloed")
+        .unwrap()
+        .solo = true;
+    let without_upstream = render_project(&without);
     assert!(peak(&soloed) > 1e-4);
     assert!(
         peak(&without_upstream) < peak(&soloed) * 0.9,
@@ -448,7 +483,7 @@ fn send_pan_source(pan: &str) -> String {
 @bus space
   routes: [master]
 @track a | preset: tone, instrument: synth/lead_square
-  mix: output = sink, send(space=100%{pan})
+  mix: | output: sink, send(space: 100%{pan})
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#
@@ -459,8 +494,8 @@ fn send_pan_source(pan: &str) -> String {
 fn send_pan_uses_the_mono_constant_power_curve_at_the_bus_input() {
     let centre = render(&send_pan_source(""));
     assert!(peak(&centre) > 1e-4);
-    let left = render(&send_pan_source(", pan=-1"));
-    let right = render(&send_pan_source(", pan=1"));
+    let left = render(&send_pan_source(", pan: -1"));
+    let right = render(&send_pan_source(", pan: 1"));
     // Centre is exactly unity, so the un-panned send keeps its legacy level.
     let sqrt_two = std::f64::consts::SQRT_2;
     let expected_left: Vec<f32> = centre
@@ -493,7 +528,7 @@ fn send_pan_uses_the_mono_constant_power_curve_at_the_bus_input() {
 #[test]
 fn send_level_above_zero_db_scales_the_return_and_stays_below_the_ceiling() {
     let unity = render(&send_pan_source(""));
-    let hot = render(&send_pan_source("").replace("send(space=100%)", "send(space=+6dB)"));
+    let hot = render(&send_pan_source("").replace("send(space: 100%)", "send(space: +6dB)"));
     let gain = 10.0_f64.powf(6.0 / 20.0);
     assert_close("send +6 dB", &hot, &scale(&unity, gain), 1e-6);
 }
@@ -511,7 +546,7 @@ fn bus_routing_cycle_is_rejected_with_an_auxiliary_source() {
 @bus b
   routes: [a]
 @track host | preset: fake, instrument: keys/installed
-  mix: send(host.out2->a=100%)
+  mix: | send(host.out2->a: 100%)
   @phrase p [1:1 - 2:1]
     C4 q
 "#;

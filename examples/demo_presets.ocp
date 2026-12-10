@@ -36,7 +36,7 @@
 // === Tracks using presets ===
 
 @track piano | preset: bright_piano
-  mix: vol=-3dB, pan=-0.1
+  mix: | vol: -3dB, pan: -0.1
 
   @phrase melody [1:1 - 5:1]
     C4  q   mf
@@ -54,7 +54,7 @@
     rest w
 
 @track pads | preset: warm_pad
-  mix: vol=-10dB, pan=0
+  mix: | vol: -10dB, pan: 0
 
   @phrase chords [1:1 - 5:1]
     C3  w   pp  articulation=sustained
@@ -66,7 +66,7 @@
     C3  w   pp
 
 @track keys | preset: lofi_keys
-  mix: vol=-6dB, pan=0.15
+  mix: | vol: -6dB, pan: 0.15
 
   @phrase riff [1:1 - 5:1]
     C4  8th mf  articulation=staccato
@@ -88,7 +88,7 @@
     rest w
 
 @track bass | instrument: bass/electric_finger
-  mix: vol=-2dB, pan=0
+  mix: | vol: -2dB, pan: 0
 
   @phrase bassline [1:1 - 5:1]
     C2  q   f

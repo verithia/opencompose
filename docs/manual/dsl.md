@@ -114,9 +114,9 @@ parameter is sent before each note that starts in it. See
 identifier, and the position uses the usual `bar:beat:subdivision` form.
 
 ```ocp
-@marker "Verse 2" at 9:1
+@marker "Verse 2" @9:1
 
-@marker outro at 41:1+8th
+@marker outro @41:1+8th
 ```
 
 Markers are annotations and never change what renders. They are saved with the
@@ -191,7 +191,7 @@ You can also write content directly in a track:
 
 ```ocp
 @track drums | instrument: drumkit, preset: basic
-  @pattern beat [1:1 - 3:1] x2
+  @pattern beat [1:1 - 3:1], x2
     kick  1:0 ff
     snare 2:0 f
 ```
@@ -203,7 +203,7 @@ whether it repeats. Neither moves the clip:
 
 ```ocp
 @track keys | instrument: piano/acoustic_grand, preset: keys
-  clip: keys_verse [1:1 - 5:1] offset: 1q loop: 2q
+  clip: keys_verse [1:1 - 5:1], offset: 1q, loop: 2q
 ```
 
 `offset:` hides that many quarter notes from the head of the pattern. The clip
@@ -228,12 +228,10 @@ identifier with `id:` on its own line:
 
 ```ocp
 @track keys | instrument: piano/acoustic_grand
-  clip: keys_verse [1:1 - 9:1] id: c1
-  clip: keys_verse [9:1 - 17:1] id: c2
+  clip: keys_verse [1:1 - 9:1], id: c1
+  clip: keys_verse [9:1 - 17:1], id: c2
 
-@group g1 {
-  members: c1, c2
-}
+@group g1 | members: [c1, c2]
 ```
 
 A group holds at least two clips. Every member must name a clip that carries
@@ -620,7 +618,7 @@ A track uses the value to ride its fader:
 
 ```ocp
 @track bass | instrument: synth/bass
-  mix: control(kick_env=-12dB)
+  mix: | control(kick_env: -12dB)
 ```
 
 The value in `control(...)` is the depth: the gain change at full control.
@@ -666,8 +664,8 @@ several parameters, each with its own mapping and smoothing:
 ```ocp
 @control_link swell
   from: cc(1, 11)
-  -> track: pad param: filter.cutoff formula: exponential smoothing: 20ms
-  -> track: lead param: filter.cutoff formula: linear
+  -> track: pad, param: filter.cutoff, formula: exponential, smoothing: 20ms
+  -> track: lead, param: filter.cutoff, formula: linear
 ```
 
 `from:` takes one of three sources:
@@ -795,7 +793,7 @@ Pad fields are `note`, `gain`, `pan`, `tune`, `cents`, `decay`, `release`,
 
 ```ocp
 @track lead | instrument: synth/lead_square, preset: lead, channel: 1
-  mix: vol=-6dB, pan=0.15, send(hall=12%), polarity=normal
+  mix: | vol: -6dB, pan: 0.15, send(hall: 12%), polarity: normal
   effects:
     - compression: ratio=3:1, threshold=-12dB
   automation: brightness {5:1=40%, 7:1=70%}
@@ -844,7 +842,7 @@ angle. A value outside `-1.0`…`1.0` fails validation and is not clamped.
 
 ```ocp
 @bus hall
-  mix: vol=-6dB, mute=false, solo=false
+  vol: -6dB
   routes: [master]
   effects:
     - reverb: decay=2.4s, mix=100%
@@ -917,14 +915,17 @@ name in the same place share one block; choose a part to edit its notes.
   file: "media/intro.flac"       // relative to the .ocp file
   offset: 250ms                  // trim from the start
   gain: -3dB
-  gain_envelope: 0:0dB, 0.5:-6dB, 1:0dB  // relative to gain, position 0..1
+  gain_envelope: // relative to gain, position 0..1
+    @0s 0dB
+    @0.5s -6dB
+    @1s 0dB
   fade_in: 5ms
   fade_out: 1.5s
   crossfade: 10ms
   stretch: 1.25                  // output length = media length x 1.25
   mode: musical                  // off | percussive | musical
   tempo_follow: false            // derive the ratio from the range instead
-  pitch: -2                      // semitones, fractional allowed, -24..=+24
+  pitch: -2st                      // semitones, fractional allowed, -24..=+24
 
 @audio_clip take2 [1:1 - 3:1] | track: tape
   file: "media/take-vox-2.wav"
@@ -933,7 +934,7 @@ name in the same place share one block; choose a part to edit its notes.
   muted: true                          // keep it, but play nothing
 
 @track tape | instrument: audio/clip
-  mix: vol=-6dB
+  mix: | vol: -6dB
 ```
 
 | Field | Meaning | Default |
@@ -985,10 +986,9 @@ decisions live in the project. The detected notes and f0 come from the derived
   scale: A major
   amount: 60%
   vibrato: flatten
-  notes:
-    - at=0.480s tgt=A3 amount=100% vibrato=preserve
-    - at=2.013s tgt=+2st
-    - at=5.470s tgt=5@4 bypass=true
+    @0.480s A3 amount=100% vibrato=preserve
+    @2.013s +2st
+    @5.470s 5@4 bypass=true
 ```
 
 The block also sets the automatic policy for notes without a stored target:
@@ -1112,20 +1112,20 @@ phrases, patterns or clips; the validator refuses the combination.
     hihat 2:2 mf articulation=open
 
 @track keys | instrument: piano/acoustic_grand, preset: keys
-  mix: vol=-3dB, pan=-0.1, send(hall=20%)
+  mix: | vol: -3dB, pan: -0.1, send(hall: 20%)
   clip: keys_verse [1:1 - 9:1]
 
 @track lead | instrument: synth/lead_square, preset: lead
-  mix: vol=-6dB, pan=0.15, send(hall=12%)
+  mix: | vol: -6dB, pan: 0.15, send(hall: 12%)
   clip: lead_hook [5:1 - 9:1]
   automation: cutoff {5:1=40%, 7:1=70%, 8:1=50%}
 
 @track drums | instrument: drums/acoustic_kit, preset: tight_drums
-  mix: vol=-2dB
+  mix: | vol: -2dB
   clip: groove [1:1 - 9:1]
 
 @bus hall
-  mix: vol=-6dB
+  vol: -6dB
   routes: [master]
   effects:
     - reverb: decay=2.4s, mix=100%

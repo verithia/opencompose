@@ -828,14 +828,11 @@ fn export_project() -> Project {
     oc_dsl::parse(
         r#"@project "Export"
   tempo: 120
+    @3:1 90
   time_signature: 4/4
+    @5:1 3/4
   key: C major
-  tempo_map:
-    3:1 = 90 bpm
-  time_sig_map:
-    5:1 = 3/4
-  key_map:
-    5:1 = G major
+    @5:1 G major
 
 @preset warm
   source: clap
@@ -849,7 +846,7 @@ fn export_project() -> Project {
   gain_automation: step [1:1 - 2:1] {1:1=0.5}
 
 @track piano | instrument: piano/acoustic_grand, preset: warm
-  mix: send(reverb=50%)
+  mix: | send(reverb: 50%)
   @phrase main [1:1 - 5:1]
     C4 q mf
     E4 q mf articulation=staccato
@@ -857,8 +854,7 @@ fn export_project() -> Project {
   automation: expression {1:1=50%, 2:1=100%}
   automation: filter_cutoff {1:1=500}
 
-@track drums | instrument: drums/acoustic_kit
-  mix: mute=true
+@track drums | instrument: drums/acoustic_kit, mute
   @pattern main [1:1 - 3:1]
     kick 1:0 mf
     snare 1:2 mf
@@ -1107,7 +1103,7 @@ fn exported_pattern_notes_carry_the_pattern_transposition() {
         )
     };
     let written = oc_dsl::parse(&text("")).unwrap();
-    let transposed = oc_dsl::parse(&text(", transpose: -2")).unwrap();
+    let transposed = oc_dsl::parse(&text(", transpose: -2st")).unwrap();
     assert_eq!(exported_keys(&written), vec![60], "C4 is written as 60");
     assert_eq!(
         exported_keys(&transposed),
@@ -1134,7 +1130,7 @@ fn exported_drum_hits_ignore_the_pattern_transposition() {
         )
     };
     let written = oc_dsl::parse(&text("")).unwrap();
-    let transposed = oc_dsl::parse(&text(", transpose: -2")).unwrap();
+    let transposed = oc_dsl::parse(&text(", transpose: -2st")).unwrap();
     assert_eq!(exported_keys(&written), vec![36], "the kick stays a kick");
     assert_eq!(
         exported_keys(&transposed),
@@ -1276,7 +1272,7 @@ fn a_repeated_section_exports_every_play() {
 #[test]
 fn a_slipped_clip_exports_its_content_from_the_offset() {
     let unslipped = riff_project("  clip: riff [2:1 - 6:1]");
-    let slipped = riff_project("  clip: riff [2:1 - 6:1] offset: 2q");
+    let slipped = riff_project("  clip: riff [2:1 - 6:1], offset: 2q");
     let (before, _, before_report) = export_notes(&unslipped);
     let (after, _, report) = export_notes(&slipped);
     assert_eq!(
@@ -1299,7 +1295,7 @@ fn a_slipped_clip_exports_its_content_from_the_offset() {
 
 #[test]
 fn a_looped_clip_exports_every_iteration() {
-    let project = riff_project("  clip: riff [1:1 - 5:1] loop: 4q");
+    let project = riff_project("  clip: riff [1:1 - 5:1], loop: 4q");
     let (onsets, _, report) = export_notes(&project);
     assert_eq!(report.written[0].notes, 16, "four passes of four notes");
     let ticks = onsets.iter().map(|(tick, _)| *tick).collect::<Vec<_>>();
@@ -1412,7 +1408,7 @@ fn midi_export_written_pedals_match_swing_loops_and_automation_order() {
   automation: sustain {1:1+3*16th=false}
 
 @track clips | instrument: piano/acoustic_grand
-  clip: riff [2:1 - 3:1] offset: 0.5q loop: 1.5q
+  clip: riff [2:1 - 3:1], offset: 0.5q, loop: 1.5q
 "#,
     );
     let settings = oc_engine::interpret::InterpretSettings {
@@ -1508,7 +1504,7 @@ fn midi_export_orders_a_tied_pedal_press_between_note_off_and_on() {
 
 #[test]
 fn a_slipped_loop_exports_only_its_source_window_through_the_partial_final_cycle() {
-    let project = riff_project("  clip: riff [1:1 - 2:1] offset: 1q loop: 1.5q");
+    let project = riff_project("  clip: riff [1:1 - 2:1], offset: 1q, loop: 1.5q");
     let (onsets, last_tick, report) = export_notes(&project);
     assert_eq!(
         onsets,
@@ -1532,7 +1528,7 @@ fn shifted_loop_hits_export_positive_gates_inside_the_final_clip_edge() {
     kick 3:1 mf
 
 @track drums | instrument: drums/acoustic_kit
-  clip: beat [1:1 - 1:3] offset: 0.5q loop: 1.625q
+  clip: beat [1:1 - 1:3], offset: 0.5q, loop: 1.625q
 "#,
     );
     let result = export_smf(&project, &ExportOptions::default()).unwrap();

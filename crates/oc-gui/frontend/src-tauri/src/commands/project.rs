@@ -1206,6 +1206,8 @@ pub(crate) fn add_instrument_track_inner(
     }
     let old_project = inner.project.clone();
     inner.project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: preset_name.clone(),
         source: Some(source),
         plugin,

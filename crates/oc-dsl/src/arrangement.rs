@@ -1430,8 +1430,7 @@ mod tests {
         let project = crate::parse(
             r#"@project
   tempo: 120
-  tempo_map:
-    3:1 = 60
+    @3:1 60
 @section verse [3:1 - 5:1]
   repeat: 2
 @audio_clip shifted_in [1:1 - 1:2] | track: tape
@@ -1553,9 +1552,8 @@ mod tests {
     /// A repeated verse holding a tempo change, then an outro at a new tempo.
     const REPEAT_TEMPO: &str = r#"@project "repeat tempo"
   tempo: 120
-  tempo_map:
-    3:1 = 240
-    7:1 = 60
+    @3:1 240
+    @7:1 60
 
 @section verse [1:1 - 5:1]
   repeat: 2
@@ -1587,12 +1585,10 @@ mod tests {
     /// The showcase's shape: a repeated verse before the tempo and meter maps.
     const REPEATED_CLOCK: &str = r#"@project "repeated clock"
   tempo: 100
+    @7:1 88
+    @9:1 104
   time_signature: 4/4
-  tempo_map:
-    7:1 = 88
-    9:1 = 104
-  time_sig_map:
-    9:1 = 3/4
+    @9:1 3/4
 
 @section a [1:1 - 3:1]
 @section b [3:1 - 5:1]
@@ -1642,10 +1638,9 @@ mod tests {
     /// The reported defect: two tempo points inside one repeated section.
     const TWO_TEMPO_POINTS: &str = r#"@project "two tempo points"
   tempo: 60
+    @2:1 60
+    @3:1 120
   time_signature: 4/4
-  tempo_map:
-    2:1 = 60
-    3:1 = 120
 
 @section verse [1:1 - 5:1]
   repeat: 2
@@ -1687,11 +1682,10 @@ mod tests {
     /// The same section with the tempo at its start written out and replayed.
     const PER_PLAY_TEMPO: &str = r#"@project "per play tempo"
   tempo: 60
+    @1:1 60
+    @2:1 60
+    @3:1 120
   time_signature: 4/4
-  tempo_map:
-    1:1 = 60
-    2:1 = 60
-    3:1 = 120
 
 @section verse [1:1 - 5:1]
   repeat: 2
@@ -1725,9 +1719,8 @@ mod tests {
     const TWO_METER_POINTS: &str = r#"@project "two meter points"
   tempo: 120
   time_signature: 4/4
-  time_sig_map:
-    2:1 = 3/4
-    3:1 = 4/4
+    @2:1 3/4
+    @3:1 4/4
 
 @section verse [1:1 - 5:1]
   repeat: 2
@@ -1761,8 +1754,8 @@ mod tests {
     #[test]
     fn a_repeated_meter_point_that_cannot_start_a_bar_names_its_play() {
         let source = TWO_METER_POINTS.replace(
-            "  time_sig_map:\n    2:1 = 3/4\n    3:1 = 4/4",
-            "  time_sig_map:\n    2:1 = 4/4\n    3:1 = 3/4",
+            "  time_signature: 4/4\n    @2:1 3/4\n    @3:1 4/4",
+            "  time_signature: 4/4\n    @2:1 4/4\n    @3:1 3/4",
         );
         let project = crate::parse(&source).unwrap();
         crate::validate(&project).unwrap();
@@ -1784,7 +1777,7 @@ mod tests {
   repeat: 2
 
 @track drums | instrument: drums/acoustic_kit
-  @pattern groove [3:1 - 5:1] x2
+  @pattern groove [3:1 - 5:1], x2
     kick 3:0 mf
 "#,
         )
@@ -1997,7 +1990,7 @@ mod tests {
   repeat: 2
 
 @track kit | instrument: drums/acoustic_kit
-  @pattern groove [1:1 - 2:1] x4
+  @pattern groove [1:1 - 2:1], x4
     kick 4:0 mf gate_quarters=2
 "#;
         let project = crate::parse(source).unwrap();

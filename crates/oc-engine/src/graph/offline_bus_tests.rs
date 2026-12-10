@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn project() -> Project {
-    oc_dsl::parse("@project\n@track left | instrument: audio/clip\n  mix: output=a\n@track right | instrument: audio/clip\n  mix: output=y\n@bus a\n  routes: [b, z, master]\n@bus b\n  routes: [z, master]\n  effects:\n    - gain: factor=0.00000001\n@bus y\n  routes: [z, master]\n@bus z\n  routes: [master]\n").unwrap()
+    oc_dsl::parse("@project\n@track left | instrument: audio/clip\n  mix: | output: a\n@track right | instrument: audio/clip\n  mix: | output: y\n@bus a\n  routes: [b, z, master]\n@bus b\n  routes: [z, master]\n  effects:\n    - gain: factor=0.00000001\n@bus y\n  routes: [z, master]\n@bus z\n  routes: [master]\n").unwrap()
 }
 fn graph() -> AudioGraph {
     AudioGraph::from_project(&project(), 48_000)

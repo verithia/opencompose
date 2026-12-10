@@ -3382,7 +3382,7 @@ mod tests {
     #[test]
     fn host_callbacks_report_beat_tempo_meter_and_transport_state() {
         let project = oc_dsl::parse(
-            "@project\n  tempo: 120\n  tempo_map:\n    2:1 = 60 bpm\n  time_sig_map:\n    2:1 = 3/4\n",
+            "@project\n  tempo: 120\n    @2:1 60\n  time_signature: 4/4\n    @2:1 3/4\n",
         )
         .unwrap();
         let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();

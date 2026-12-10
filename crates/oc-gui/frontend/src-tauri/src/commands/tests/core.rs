@@ -1237,14 +1237,17 @@ fn audio_clip_trim_remaps_the_gain_envelope() {
     let mut inner = audio_clip_project();
     inner.project.audio_clip_mut(0).unwrap().gain_envelope = vec![
         ast::GainEnvelopePoint {
+            authored_position: None,
             position: 0.0,
             gain_db: 0.0,
         },
         ast::GainEnvelopePoint {
+            authored_position: None,
             position: 0.5,
             gain_db: -6.0,
         },
         ast::GainEnvelopePoint {
+            authored_position: None,
             position: 1.0,
             gain_db: 0.0,
         },
@@ -1272,10 +1275,12 @@ fn audio_clip_linear_amplitude_envelope_survives_move_trim_and_split() {
     clip.gain_envelope_interpolation = interpolation;
     let points = vec![
         ast::GainEnvelopePoint {
+            authored_position: None,
             position: 0.0,
             gain_db: 20.0 * 0.0625_f64.log10(),
         },
         ast::GainEnvelopePoint {
+            authored_position: None,
             position: 1.0,
             gain_db: 0.0,
         },
@@ -1349,18 +1354,22 @@ fn audio_clip_split_remaps_the_gain_envelope() {
     let mut inner = audio_clip_project();
     inner.project.audio_clip_mut(0).unwrap().gain_envelope = vec![
         ast::GainEnvelopePoint {
+            authored_position: None,
             position: 0.0,
             gain_db: 0.0,
         },
         ast::GainEnvelopePoint {
+            authored_position: None,
             position: 0.25,
             gain_db: -6.0,
         },
         ast::GainEnvelopePoint {
+            authored_position: None,
             position: 0.75,
             gain_db: 3.0,
         },
         ast::GainEnvelopePoint {
+            authored_position: None,
             position: 1.0,
             gain_db: 0.0,
         },
@@ -1851,7 +1860,11 @@ fn audio_clip_envelope_rejects_an_out_of_range_index() {
 }
 
 fn point(position: f64, gain_db: f64) -> oc_dsl::ast::GainEnvelopePoint {
-    oc_dsl::ast::GainEnvelopePoint { position, gain_db }
+    oc_dsl::ast::GainEnvelopePoint {
+        authored_position: None,
+        position,
+        gain_db,
+    }
 }
 
 #[test]
@@ -1867,7 +1880,7 @@ fn audio_clip_envelope_full_writes_crossfade_and_points() {
     assert!(
         inner
             .dsl_source
-            .contains("gain_envelope: 0:0dB, 0.5:-60dB, 1:0dB"),
+            .contains("gain_envelope:\n    @0s 0dB\n    @0.5s -60dB\n    @1s 0dB"),
         "{}",
         inner.dsl_source
     );
@@ -2128,6 +2141,7 @@ fn test_plugin_render_warnings_for_missing_plugin_effects() {
         gain_automation: Vec::new(),
         automation: Vec::new(),
         effects: vec![ast::Effect {
+            label: None,
             effect_type: ast::EffectType::Plugin("org.example.fx".to_string()),
             params: vec![],
             bypass: false,
@@ -2147,7 +2161,7 @@ fn test_plugin_render_warnings_for_missing_plugin_effects() {
 #[test]
 fn render_preflight_resolves_qualified_inserts_and_ignores_bypassed_ones() {
     let project = oc_dsl::parse(
-        "@project\n@bus fx\n  routes: [master]\n  effects:\n    - plugin:\"vst2.test.fixture.vst2.gain\"\n    - plugin:\"vst3.test.missing.effect\": bypass=true\n",
+        "@project\n@bus fx\n  routes: [master]\n  effects:\n    - plugin(\"vst2.test.fixture.vst2.gain\")\n    - plugin(\"vst3.test.missing.effect\"): bypass=true\n",
     )
     .unwrap();
     let warnings = collect_plugin_render_warnings(&project);
@@ -2166,6 +2180,8 @@ fn render_preflight_resolves_qualified_inserts_and_ignores_bypassed_ones() {
 fn test_plugin_render_warnings_for_missing_vst3_preset_plugin() {
     let mut project = default_project();
     project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "VST Synth".to_string(),
         source: Some("vst3".to_string()),
         plugin: Some("vst3:example".to_string()),
@@ -2233,6 +2249,8 @@ fn plugin_automation_points_are_normalized_sorted_and_replaced() {
 fn compatibility_report_rejects_version_architecture_and_state_abi_mismatch() {
     let mut project = default_project();
     project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "Qualified Synth".into(),
         source: Some("clap".into()),
         plugin: Some("org.example.synth".into()),
@@ -2434,6 +2452,8 @@ fn test_param_value_parsing_frequency_time_and_cents() {
 fn test_apply_preset_params_rejects_invalid_batch_without_partial_mutation() {
     let mut project = default_project();
     project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "Piano 1".to_string(),
         source: Some("soundfont".to_string()),
         plugin: None,
@@ -2474,6 +2494,8 @@ fn test_apply_preset_params_rejects_invalid_batch_without_partial_mutation() {
 fn test_apply_preset_params_updates_existing_param() {
     let mut project = default_project();
     project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "Piano 1".to_string(),
         source: Some("soundfont".to_string()),
         plugin: None,
@@ -2508,6 +2530,8 @@ fn test_apply_preset_params_updates_existing_param() {
 fn test_apply_preset_params_removes_param_with_none() {
     let mut project = default_project();
     project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "Piano 1".to_string(),
         source: Some("soundfont".to_string()),
         plugin: None,
@@ -2544,6 +2568,8 @@ fn test_apply_preset_params_removes_param_with_none() {
 fn test_apply_preset_params_adds_multiple_params_atomically() {
     let mut project = default_project();
     project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "Piano 1".to_string(),
         source: Some("soundfont".to_string()),
         plugin: None,
@@ -2592,6 +2618,8 @@ fn test_apply_preset_params_adds_multiple_params_atomically() {
 fn test_write_plugin_state_file_updates_preset_path() {
     let mut inner = test_state();
     inner.project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "ClapSynth".to_string(),
         source: Some("clap".to_string()),
         plugin: Some("vendor.clap".to_string()),
@@ -2640,6 +2668,8 @@ fn test_write_plugin_state_file_updates_preset_path() {
 fn test_write_plugin_state_file_failure_does_not_mutate_preset() {
     let mut inner = test_state();
     inner.project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "ClapSynth".to_string(),
         source: Some("clap".to_string()),
         plugin: Some("vendor.clap".to_string()),
@@ -2670,6 +2700,8 @@ fn test_write_plugin_state_file_failure_does_not_mutate_preset() {
 fn test_embed_plugin_state_updates_preset_hex_and_clears_file() {
     let mut inner = test_state();
     inner.project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "ClapSynth".to_string(),
         source: Some("clap".to_string()),
         plugin: Some("vendor.clap".to_string()),
@@ -2740,6 +2772,8 @@ fn test_encode_hex_lowercase() {
 fn test_embed_vst3_state_updates_vst3_params() {
     let mut inner = test_state();
     inner.project.presets.push(ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "VstSynth".to_string(),
         source: Some("vst3".to_string()),
         plugin: Some("vendor.vst3".to_string()),
@@ -3670,7 +3704,7 @@ fn pattern_clip_slip_writes_the_offset_and_keeps_the_range() {
     assert!(
         inner
             .dsl_source
-            .contains("clip: riff [2:1 - 2:3] offset: 1.5q"),
+            .contains("clip: riff [2:1 - 2:3], offset: 1.5q"),
         "{}",
         inner.dsl_source
     );
@@ -3830,7 +3864,7 @@ fn pattern_clip_loop_sets_once_and_clears() {
     assert!(
         inner
             .dsl_source
-            .contains("clip: riff [2:1 - 2:3] loop: 1.5q"),
+            .contains("clip: riff [2:1 - 2:3], loop: 1.5q"),
         "{}",
         inner.dsl_source
     );
@@ -3981,7 +4015,7 @@ fn split_pattern_clip_keeps_the_slip_and_loop_in_both_halves() {
     // same content position instead of restarting at the pattern head.
     assert!((clips[1].offset_quarters - 1.0).abs() < 1e-9);
     assert!(
-        inner.dsl_source.contains("offset: 1q loop: 2q"),
+        inner.dsl_source.contains("offset: 1q, loop: 2q"),
         "{}",
         inner.dsl_source
     );

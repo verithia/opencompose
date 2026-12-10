@@ -318,11 +318,11 @@ defensive fallback. Checked builds fail closed.
 ## DSL
 
 ```ocp
-@track keys | instrument: synth/lead_square
-  mix: vol=-6dB, pan=0.25, send(space=-6dB, pre), send(delay=25%, pan=-0.4), polarity=invert, display_name="Keys Wide", color="#ff8800", solo_safe=true
+@track keys | instrument: synth/lead_square, color: "#ff8800"
+  mix: | vol: -6dB, pan: 0.25, send(space: -6dB, pre), send(delay: 25%, pan: -0.4), polarity: invert, display_name: "Keys Wide", solo_safe: true
 
 @bus space
-  mix: vol=-3dB, mute=false, solo=true
+  vol: -3dB
   routes: [master]
 @bus delay
   routes: [master]
@@ -568,7 +568,7 @@ loads a fresh instance with the saved state and parameters.
 @bus wet
   routes: [master]
   effects:
-    - plugin:"vst2.vendor.effect": state_file="wet.fxb", host_recreate_on_rewind=true
+    - plugin("vst2.vendor.effect"): state_file="wet.fxb", host_recreate_on_rewind=true
 ```
 
 Playback waits until the new instance is ready before it sends audio. Normal

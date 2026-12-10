@@ -972,6 +972,7 @@ mod tests {
 
     fn effect(effect_type: EffectType) -> Effect {
         Effect {
+            label: None,
             effect_type,
             params: Vec::new(),
             bypass: false,

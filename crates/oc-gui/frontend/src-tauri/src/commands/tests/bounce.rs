@@ -49,7 +49,7 @@ const PROJECT: &str = r#"@ocp "0.2.0"
     - reverb: decay=1.0s, mix=30%
 
 @track lead | preset: tone, instrument: synth/lead_square
-  mix: vol=-3dB, pan=0.25, send(hall=40%)
+  mix: | vol: -3dB, pan: 0.25, send(hall: 40%)
   effects:
     - limiter: ceiling=-1dB, lookahead=5ms, release=100ms
   @phrase held [1:1 - 5:1]

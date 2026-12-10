@@ -8,8 +8,7 @@ const PLAIN: &str = r#"@project "Plain"
   tempo: 120
   time_signature: 4/4
 
-@section verse [1:1 - 9:1]
-  label: "Verse"
+@section verse [1:1 - 9:1] | label: "Verse"
 
 @track pad | instrument: synth/pad
   @phrase held [1:1 - 9:1]
@@ -20,12 +19,11 @@ const MARKED: &str = r#"@project "Marked"
   tempo: 120
   time_signature: 4/4
 
-@section verse [1:1 - 9:1]
-  label: "Verse"
+@section verse [1:1 - 9:1] | label: "Verse"
 
-@marker verse at 9:1
+@marker verse @9:1
 
-@marker "Verse 2" at 9:1+8th
+@marker "Verse 2" @9:1+8th
 
 @track pad | instrument: synth/pad
   @phrase held [1:1 - 9:1]
@@ -71,7 +69,7 @@ fn a_project_without_markers_serialises_byte_identically() {
 
 #[test]
 fn an_invalid_marker_position_is_refused_with_a_sentence() {
-    let zero_bar = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 0:1\n")
+    let zero_bar = oc_dsl::parse("@project\n  tempo: 120\n@marker bad @0:1\n")
         .expect_err("bar 0 is a located error");
     let message = zero_bar.to_string();
     assert!(
@@ -82,7 +80,7 @@ fn an_invalid_marker_position_is_refused_with_a_sentence() {
             && !message.contains("0:1:0"),
         "{message}"
     );
-    let zero_beat = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:0\n")
+    let zero_beat = oc_dsl::parse("@project\n  tempo: 120\n@marker bad @1:0\n")
         .expect_err("beat 0 is a located error");
     let message = zero_beat.to_string();
     assert!(
@@ -93,7 +91,7 @@ fn an_invalid_marker_position_is_refused_with_a_sentence() {
         "{message}"
     );
     let past_beat =
-        oc_dsl::parse("@project\n  tempo: 120\n  time_signature: 6/8\n@marker bad at 1:7\n")
+        oc_dsl::parse("@project\n  tempo: 120\n  time_signature: 6/8\n@marker bad @1:7\n")
             .expect_err("beat past the numerator is a located error");
     let message = past_beat.to_string();
     assert!(
@@ -101,14 +99,14 @@ fn an_invalid_marker_position_is_refused_with_a_sentence() {
         "{message}"
     );
 
-    let third = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1:5\n")
+    let third = oc_dsl::parse("@project\n  tempo: 120\n@marker bad @1:1:5\n")
         .expect_err("a third component is refused");
     assert!(
         third.to_string().contains("no third component")
             && third.to_string().contains("1:1+5*16th"),
         "{third}"
     );
-    let mut legacy = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1\n")
+    let mut legacy = oc_dsl::parse("@project\n  tempo: 120\n@marker bad @1:1\n")
         .expect("legacy AST position parses");
     legacy.markers[0].position = oc_dsl::ast::BarBeat::new(1, 1, 5);
     let errors = oc_dsl::validate(&legacy).expect_err("legacy residual 5 must be refused");
@@ -124,7 +122,7 @@ fn an_invalid_marker_position_is_refused_with_a_sentence() {
             && !text.contains("subdivisions 0-3"),
         "{text}"
     );
-    let mut legacy_zero = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1\n")
+    let mut legacy_zero = oc_dsl::parse("@project\n  tempo: 120\n@marker bad @1:1\n")
         .expect("legacy AST position parses");
     legacy_zero.markers[0].position = oc_dsl::ast::BarBeat::new(0, 1, 0);
     let errors = oc_dsl::validate(&legacy_zero).expect_err("bar 0 AST position must be refused");
@@ -141,9 +139,8 @@ fn an_invalid_marker_position_is_refused_with_a_sentence() {
 
 #[test]
 fn a_duplicate_marker_name_is_refused() {
-    let project =
-        oc_dsl::parse("@project\n  tempo: 120\n@marker hook at 1:1\n@marker hook at 5:1\n")
-            .expect("parses");
+    let project = oc_dsl::parse("@project\n  tempo: 120\n@marker hook @1:1\n@marker hook @5:1\n")
+        .expect("parses");
     let errors = oc_dsl::validate(&project).expect_err("duplicate names must be refused");
     let text = errors
         .iter()
@@ -155,7 +152,7 @@ fn a_duplicate_marker_name_is_refused() {
 
 #[test]
 fn a_marker_past_the_project_end_is_allowed() {
-    let source = "@project\n  tempo: 120\n@marker outro at 99:3\n@track pad | instrument: synth/pad\n  @phrase held [1:1 - 2:1]\n    C4 w\n";
+    let source = "@project\n  tempo: 120\n@marker outro @99:3\n@track pad | instrument: synth/pad\n  @phrase held [1:1 - 2:1]\n    C4 w\n";
     let project = oc_dsl::parse(source).expect("parses");
     oc_dsl::validate(&project).expect("a marker past the last audio is a legal annotation");
     let reopened = oc_dsl::parse(&oc_dsl::serialize(&project)).expect("re-parses");

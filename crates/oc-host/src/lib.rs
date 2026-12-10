@@ -895,7 +895,9 @@ pub fn plugin_preset_render_error(project: &Project) -> Option<String> {
 
 #[cfg(test)]
 pub(crate) fn mapped_transport_fixture() -> PluginTransport {
-    let project = oc_dsl::parse("@project\n  tempo: 120\n  time_signature: 7/8\n  tempo_map:\n    1:5 = 60 bpm\n  time_sig_map:\n    3:1 = 3/4\n").unwrap();
+    let project =
+        oc_dsl::parse("@project\n  tempo: 120\n    @1:5 60\n  time_signature: 7/8\n    @3:1 3/4\n")
+            .unwrap();
     PluginTransport::new(0, 48000, 120.0).with_clock(std::sync::Arc::new(
         oc_dsl::timing::ProjectClock::new(&project.properties).unwrap(),
     ))
@@ -969,8 +971,7 @@ mod tests {
 
     #[test]
     fn fractional_change_frame_matches_note_quantization() {
-        let project =
-            oc_dsl::parse("@project\n  tempo: 137\n  tempo_map:\n    1:2 = 60 bpm\n").unwrap();
+        let project = oc_dsl::parse("@project\n  tempo: 137\n    @1:2 60\n").unwrap();
         let clock =
             std::sync::Arc::new(oc_dsl::timing::ProjectClock::new(&project.properties).unwrap());
         let frame = clock.sample_at_quarter(1.0, 44100).unwrap();
@@ -1006,6 +1007,8 @@ mod tests {
             patterns: vec![],
             presets: vec![
                 PresetDef {
+                    create_from: None,
+                    state: None,
                     name: "Unused".to_string(),
                     source: Some("vst3".to_string()),
                     plugin: Some("vst3:unused".to_string()),
@@ -1018,6 +1021,8 @@ mod tests {
                     extends: None,
                 },
                 PresetDef {
+                    create_from: None,
+                    state: None,
                     name: "Used".to_string(),
                     source: Some("clap".to_string()),
                     plugin: Some("clap.used".to_string()),
@@ -1071,6 +1076,8 @@ mod tests {
             tracks: vec![],
             patterns: vec![],
             presets: vec![PresetDef {
+                create_from: None,
+                state: None,
                 name: "Keys".to_string(),
                 source: Some("au".to_string()),
                 plugin: Some(plugin.to_string()),
@@ -1146,6 +1153,8 @@ mod tests {
             tracks: vec![],
             patterns: vec![],
             presets: vec![PresetDef {
+                create_from: None,
+                state: None,
                 name: "Violin SFZ".to_string(),
                 source: Some("sample".to_string()),
                 plugin: Some("Sitala".to_string()),

@@ -868,6 +868,8 @@ fn the_ab_audition_take_is_the_projects_own_render() {
     // Reference: the same prepared audition project through the export path.
     let mut audition = project.clone();
     audition.presets.push(oc_dsl::ast::PresetDef {
+        create_from: None,
+        state: None,
         name: name.to_owned(),
         source: Some("builtin".into()),
         plugin: Some(oc_synth::synth::PLUGIN_ID.into()),
@@ -1378,7 +1380,7 @@ fn a_bus_tap_renders_the_return_and_refuses_an_unknown_bus() {
     - eq: high_gain=-6dB
 
 @track tone | preset: tone, instrument: synth/lead_square
-  mix: vol=-6dB, send(space=0dB)
+  mix: | vol: -6dB, send(space: 0dB)
   @phrase hold [1:1 - 3:1]
     C4 w mf
 "#;
@@ -1433,7 +1435,7 @@ const BOUNDED_BUS_EVIDENCE: &str = r#"@ocp "0.2.0"
   effects:
     - gain: factor=0.5
 @track voice | preset: tone, instrument: synth/lead_square
-  mix: send(return_bus=0dB)
+  mix: | send(return_bus: 0dB)
   @phrase early [1:1 - 2:1]
     C4 q mf
   @phrase late [3:1 - 4:1]

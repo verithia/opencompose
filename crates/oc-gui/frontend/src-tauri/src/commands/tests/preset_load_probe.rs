@@ -61,6 +61,8 @@ fn factory_batch() -> Vec<(String, Option<String>)> {
 /// The project a preset click runs against, plus hosted presets on demand.
 fn with_hosted_presets(mut project: oc_dsl::ast::Project) -> oc_dsl::ast::Project {
     project.presets.push(oc_dsl::ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "lead".into(),
         source: Some("builtin".into()),
         plugin: Some("builtin.open_synth".into()),
@@ -78,6 +80,8 @@ fn with_hosted_presets(mut project: oc_dsl::ast::Project) -> oc_dsl::ast::Projec
     for index in 0..11 {
         let name = format!("hosted_{index}");
         project.presets.push(oc_dsl::ast::PresetDef {
+            create_from: None,
+            state: None,
             name: name.clone(),
             source: Some("vst3".into()),
             plugin: Some("vst3:com.example.instrument".into()),

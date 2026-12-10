@@ -4,7 +4,7 @@ use super::super::*;
 
 #[test]
 fn source_midi_defaults_do_not_bake_in_graph_fader_or_pan() {
-    let project = oc_dsl::parse("@project\n@track t | instrument: synth/lead_square\n  mix: vol=-9dB, pan=-0.5\n  @phrase p [1:1 - 2:1]\n    @0 C4 q v=90\n").unwrap();
+    let project = oc_dsl::parse("@project\n@track t | instrument: synth/lead_square\n  mix: | vol: -9dB, pan: -0.5\n  @phrase p [1:1 - 2:1]\n    @0 C4 q v=90\n").unwrap();
     let source = super::note_source_project(&project);
     assert_eq!(project.tracks[0].mix.volume_db, -9.0);
     assert_ne!(project.tracks[0].mix.pan, 0.0);
@@ -427,7 +427,7 @@ fn native_performance_bound_program_reopens_and_pan_reaches_audio() {
 
 #[test]
 fn native_performance_send_binding_reopens_and_reaches_declared_bus() {
-    let text = "@project\n  tempo: 120\n@preset p\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: { performance.send91.bus: \"room\", performance.send91.initial: 0 }\n@track t | preset: p, instrument: synth/lead_square\n  mix: send(room=50%)\n  performance: { @0 ch0 cc 91 0; @0 ch0 note_on 60 90; @1 ch0 cc 91 127; @2 ch0 note_off 60 0; }\n@bus room\n  routes: [master]\n";
+    let text = "@project\n  tempo: 120\n@preset p\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: { performance.send91.bus: \"room\", performance.send91.initial: 0 }\n@track t | preset: p, instrument: synth/lead_square\n  mix: | send(room: 50%)\n  performance: { @0 ch0 cc 91 0; @0 ch0 note_on 60 90; @1 ch0 cc 91 127; @2 ch0 note_off 60 0; }\n@bus room\n  routes: [master]\n";
     let project = oc_dsl::parse(text).unwrap();
     let render = |p: &oc_dsl::ast::Project| {
         super::RenderCache::new().render_full(
@@ -465,7 +465,7 @@ fn native_performance_send_binding_reopens_and_reaches_declared_bus() {
             "performance.send91.initial: 0.5",
         ),
         text.replace("performance.send91.bus: \"room\", ", ""),
-        text.replace("send(room=50%)", "send(missing=50%)"),
+        text.replace("send(room: 50%)", "send(missing: 50%)"),
         text.replace("@1 ch0", "@1 ch1"),
         text.replace("cc 91 127", "cc 93 127"),
     ];

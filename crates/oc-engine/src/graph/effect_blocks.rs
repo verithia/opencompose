@@ -115,7 +115,7 @@ mod tests {
         let control: [f32; 11] = std::array::from_fn(|i| i as f32);
         let clock = std::sync::Arc::new(
             oc_dsl::timing::ProjectClock::new(
-                &oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n")
+                &oc_dsl::parse("@project\n  tempo: 120\n    @1:3 60\n")
                     .unwrap()
                     .properties,
             )

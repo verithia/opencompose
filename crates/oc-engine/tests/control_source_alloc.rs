@@ -58,7 +58,7 @@ fn the_control_path_does_not_allocate_per_block() {
 
 fn graph_project(ride: bool) -> Project {
     let gain = if ride {
-        "  mix: control(kick_env=-12dB)\n"
+        "  mix: | control(kick_env: -12dB)\n"
     } else {
         ""
     };

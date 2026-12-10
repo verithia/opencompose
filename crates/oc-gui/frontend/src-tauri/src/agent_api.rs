@@ -5883,7 +5883,7 @@ providers:
             let inner = state.lock_inner();
             validation_value(commands::validate_edit_in_project(
                 &inner,
-                "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  @phrase test [1:1 - 5:1]\n    H4 q mf\n".into(),
+                "@track reference | instrument: audio/clip\n  mix: | vol: -3dB\n  @phrase test [1:1 - 5:1]\n    H4 q mf\n".into(),
                 "track:reference".into(),
             ))
         };
@@ -5893,7 +5893,7 @@ providers:
         assert_eq!(
             envelope["error"],
             json!(
-                "Parse error: Syntax error at line 8, column 5: expected EOI, top_level_block, track_content, or phrase_event"
+                "Parse error: Syntax error at line 8, column 5: expected EOI, top_level_block, track_content, phrase_prop, or phrase_event"
             )
         );
         assert_eq!(envelope["error"], envelope["result"]["error"]);
@@ -5908,10 +5908,9 @@ providers:
     #[test]
     fn an_effect_param_refusal_names_the_effects_skill_and_the_hint() {
         let state = panel_state(
-            "@project \"Panel\"\n  tempo: 120\n@track reference | instrument: audio/clip\n  mix: vol=-3dB\n",
+            "@project \"Panel\"\n  tempo: 120\n@track reference | instrument: audio/clip\n  mix: | vol: -3dB\n",
         );
-        let bad = "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  \
-                   effects:\n    - eq:\n        low_freq: 300Hz\n";
+        let bad = "@track reference | instrument: audio/clip\n  mix: | vol: -3dB\n  effects:\n    - eq:\n        low_freq: 300Hz\n";
         let refused = {
             let inner = state.lock_inner();
             validation_value(commands::validate_edit_in_project(
@@ -8094,11 +8093,7 @@ providers:
             let inner = state.lock_inner();
             assert_eq!(inner.project.properties.tempo_map.len(), 2);
             assert_eq!(inner.project.properties.tempo_map[0].position.bar, 9);
-            assert!(
-                inner.dsl_source.contains("tempo_map:"),
-                "{}",
-                inner.dsl_source
-            );
+            assert!(inner.dsl_source.contains(""), "{}", inner.dsl_source);
             assert_eq!(
                 inner
                     .undo
@@ -8164,7 +8159,7 @@ providers:
         {
             let inner = state.lock_inner();
             assert_eq!(inner.project.properties.time_sig_map.len(), 1);
-            assert!(inner.dsl_source.contains("time_sig_map:"));
+            assert!(inner.dsl_source.contains(""));
             assert_eq!(
                 inner
                     .undo

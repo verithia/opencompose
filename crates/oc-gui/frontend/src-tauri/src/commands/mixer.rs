@@ -1121,6 +1121,7 @@ pub(crate) fn apply_add_bus(
         }
     }
     project.buses.push(ast::Bus {
+        routes_explicit: !routes.is_empty(),
         gain_automation: Vec::new(),
         automation: Vec::new(),
         name: name.clone(),

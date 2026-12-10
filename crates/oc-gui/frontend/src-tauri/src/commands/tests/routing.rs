@@ -30,7 +30,7 @@ const BASE: &str = r#"@ocp "0.2.0"
   routes: [master]
 
 @track a | preset: tone, instrument: synth/lead_square
-  mix: send(space=50%)
+  mix: | send(space: 50%)
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#;
@@ -86,9 +86,9 @@ fn bus_usage_lists_track_outputs_sends_and_bus_routes() {
 @bus glue
   routes: [space]
 @track a | instrument: piano/acoustic_grand
-  mix: output = space, send(space=50%)
+  mix: | output: space, send(space: 50%)
 @track b | instrument: piano/acoustic_grand
-  mix: send(space=25%), send(glue=10%)
+  mix: | send(space: 25%), send(glue: 10%)
 "#,
     );
 
@@ -152,7 +152,7 @@ fn deleting_a_referenced_bus_is_rejected_without_mutation() {
 @bus glue
   routes: [space]
 @track a | instrument: piano/acoustic_grand
-  mix: output = space, send(space=50%)
+  mix: | output: space, send(space: 50%)
 "#,
     );
     let before = project.clone();
@@ -183,9 +183,9 @@ fn rerouted_delete_returns_outputs_to_master_and_drops_edges_into_the_bus() {
 @bus glue
   routes: [space]
 @track a | instrument: piano/acoustic_grand
-  mix: output = space, send(space=50%)
+  mix: | output: space, send(space: 50%)
 @track b | instrument: piano/acoustic_grand
-  mix: send(space=25%), send(glue=10%)
+  mix: | send(space: 25%), send(glue: 10%)
 "#,
     );
 
@@ -228,7 +228,7 @@ fn set_send_target_moves_one_send_and_keeps_its_level_tap_and_pan() {
 @bus delay
   routes: [master]
 @track a | instrument: piano/acoustic_grand
-  mix: send(space=50%, pre, pan=-0.4), send(glue=20%)
+  mix: | send(space: 50%, pre, pan: -0.4), send(glue: 20%)
 "#,
     );
 
@@ -270,7 +270,7 @@ fn set_send_target_is_one_undo_entry_and_round_trips() {
 @bus glue
   routes: [master]
 @track a | instrument: piano/acoustic_grand
-  mix: send(space=50%, pre, pan=-0.4)
+  mix: | send(space: 50%, pre, pan: -0.4)
 "#,
     );
     let old_project = inner.project.clone();
@@ -294,7 +294,7 @@ fn set_send_target_is_one_undo_entry_and_round_trips() {
 
     let text = inner.dsl_source.clone();
     assert!(
-        text.contains("send(glue=50%, pre, pan=-0.4)"),
+        text.contains("send(glue: 50%, pre, pan: -0.4)"),
         "serialized send lost its tap or pan:\n{text}"
     );
     let reopened = oc_dsl::parse(&text).unwrap();
@@ -372,11 +372,11 @@ fn a_bus_addition_and_send_repoint_render_like_the_hand_written_project() {
 
     let serialized = inner.dsl_source.clone();
     assert!(
-        serialized.contains("output=glue"),
+        serialized.contains("output: glue"),
         "main output was not written:\n{serialized}"
     );
     assert!(
-        serialized.contains("send(glue=25%, pre, pan=-0.5)"),
+        serialized.contains("send(glue: 25%, pre, pan: -0.5)"),
         "send re-point lost level, tap or pan:\n{serialized}"
     );
 
@@ -399,7 +399,7 @@ fn a_bus_addition_and_send_repoint_render_like_the_hand_written_project() {
   routes: [master]
 
 @track a | preset: tone, instrument: synth/lead_square
-  mix: output = glue, send(glue=25%, pre, pan=-0.5)
+  mix: | output: glue, send(glue: 25%, pre, pan: -0.5)
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#,
@@ -435,7 +435,7 @@ fn a_rerouted_delete_renders_like_the_hand_written_project() {
   routes: [space]
 
 @track a | preset: tone, instrument: synth/lead_square
-  mix: output = glue, send(space=50%)
+  mix: | output: glue, send(space: 50%)
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#,
@@ -475,7 +475,7 @@ fn a_rerouted_delete_renders_like_the_hand_written_project() {
   routes: [master]
 
 @track a | preset: tone, instrument: synth/lead_square
-  mix: output = glue
+  mix: | output: glue
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#,

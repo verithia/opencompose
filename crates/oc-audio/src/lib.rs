@@ -169,7 +169,10 @@ mod process_context_tests {
         }
     }
     fn mapped_transport() -> PluginTransport {
-        let project=oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    2:1 = 60 bpm\n  time_sig_map:\n    2:1 = 3/4\n").unwrap();
+        let project = oc_dsl::parse(
+            "@project\n  tempo: 120\n    @2:1 60\n  time_signature: 4/4\n    @2:1 3/4\n",
+        )
+        .unwrap();
         PluginTransport::new(96_000, 48_000, 120.0).with_clock(Arc::new(
             oc_dsl::timing::ProjectClock::new(&project.properties).unwrap(),
         ))

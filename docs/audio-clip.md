@@ -58,10 +58,13 @@ for a note-driven track.
   offset: 250ms
   loop: 2s
   gain: -3dB
-  gain_envelope: 0:0dB, 0.5:-6dB, 1:0dB
+  gain_envelope:
+    @0s 0dB
+    @0.5s -6dB
+    @1s 0dB
   fade_in: 5ms
   fade_out: 1.5s
-  pitch: -2
+  pitch: -2st
 
 @audio_clip take2 [1:1 - 3:1] | track: tape
   file: "media/take-vox-2.wav"
@@ -70,7 +73,7 @@ for a note-driven track.
   muted: true
 
 @track tape | instrument: audio/clip
-  mix: vol=-6dB, output=stems
+  mix: | vol: -6dB, output: stems
 ```
 
 | Property | Meaning | Default |

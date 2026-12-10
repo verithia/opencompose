@@ -22,12 +22,10 @@ bar 1 and of every later bar until a change point sets another one.
 ```ocp
 @project "Clock"
   tempo: 120
+    @9:1 90
+    @17:1 132
   time_signature: 4/4
-  tempo_map:
-    9:1 = 90 bpm
-    17:1 = 132 bpm
-  time_sig_map:
-    25:1 = 3/4
+    @25:1 3/4
 ```
 
 A `tempo_map` point is `bar:beat = bpm`, and the `bpm` suffix is optional. A

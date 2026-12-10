@@ -18,7 +18,7 @@ const SOURCE: &str = r#"@ocp "0.2.0"
   file: "media/outro.flac"
 
 @track tape | instrument: audio/clip
-  mix: vol=-6dB
+  mix: | vol: -6dB
 "#;
 
 fn round_trip(project: &Project) -> Project {
@@ -42,11 +42,11 @@ fn audio_clip_round_trips_through_parse_and_format() {
 
     let formatted = serialize(&project);
     assert!(formatted.contains("@audio_clip intro [1:1 - 5:1] | track: tape"));
-    assert!(formatted.contains("  file: \"media/intro.wav\""));
-    assert!(formatted.contains("  offset: 0.25s"));
-    assert!(formatted.contains("  gain: -3dB"));
-    assert!(formatted.contains("  fade_in: 0.005s"));
-    assert!(formatted.contains("  fade_out: 1.5s"));
+    assert!(formatted.contains("file: \"media/intro.wav\""));
+    assert!(formatted.contains("offset: 0.25s"));
+    assert!(formatted.contains("gain: -3dB"));
+    assert!(formatted.contains("fade_in: 0.005s"));
+    assert!(formatted.contains("fade_out: 1.5s"));
     assert_eq!(round_trip(&project), project);
     assert_eq!(serialize(&round_trip(&project)), formatted);
 }
@@ -114,10 +114,10 @@ fn stretch_parameters_round_trip() {
     assert!(follow.tempo_follow);
 
     let formatted = serialize(&project);
-    assert!(formatted.contains("  stretch: 1.25"), "{formatted}");
-    assert!(formatted.contains("  mode: percussive"), "{formatted}");
-    assert!(formatted.contains("  mode: off"), "{formatted}");
-    assert!(formatted.contains("  tempo_follow: true"), "{formatted}");
+    assert!(formatted.contains("stretch: 1.25"), "{formatted}");
+    assert!(formatted.contains("mode: percussive"), "{formatted}");
+    assert!(formatted.contains("mode: off"), "{formatted}");
+    assert!(formatted.contains("tempo_follow: true"), "{formatted}");
     assert_eq!(round_trip(&project), project);
     assert_eq!(serialize(&round_trip(&project)), formatted);
 }
@@ -149,11 +149,12 @@ fn take_fields_round_trip_and_are_omitted_when_unset() {
     assert!(clip.muted);
     let formatted = serialize(&project);
     assert!(
-        formatted.contains("  take_group: \"vox take 42\""),
+        formatted.contains("take_group: \"vox take 42\""),
         "{formatted}"
     );
-    assert!(formatted.contains("  take: 2"), "{formatted}");
-    assert!(formatted.contains("  muted: true"), "{formatted}");
+    assert!(formatted.contains("take: 2"), "{formatted}");
+    assert!(formatted.contains("mute"), "{formatted}");
+    assert!(!formatted.contains("muted:"), "{formatted}");
     assert_eq!(round_trip(&project), project);
     assert_eq!(serialize(&round_trip(&project)), formatted);
 }

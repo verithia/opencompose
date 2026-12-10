@@ -97,6 +97,8 @@ impl Drop for FixtureBundle {
 
 fn preset(name: &str, source: &str, plugin: &str) -> ast::PresetDef {
     ast::PresetDef {
+        create_from: None,
+        state: None,
         name: name.to_string(),
         source: Some(source.to_string()),
         plugin: Some(plugin.to_string()),

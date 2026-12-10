@@ -43,7 +43,7 @@ Effects use the plugin-effect syntax with an `au.` prefix:
 ```ocp
 @track pad
   effects:
-    - plugin:"au.Apple: AUReverb2"
+    - plugin("au.Apple: AUReverb2")
 ```
 
 An AU preset's numeric `params` are applied in the unit's own engineering

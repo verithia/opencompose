@@ -192,17 +192,7 @@ fn extract_node(
             }
         }
         PathSegment::Properties => {
-            let mut out = String::new();
-            out.push_str(&format!("tempo: {}\n", project.properties.tempo));
-            out.push_str(&format!(
-                "time_signature: {}/{}\n",
-                project.properties.time_signature.numerator,
-                project.properties.time_signature.denominator
-            ));
-            if let Some(key) = &project.properties.key {
-                out.push_str(&format!("key: {:?} {:?}\n", key.root, key.mode));
-            }
-            out.push_str(&serializer::serialize_position_maps(&project.properties));
+            let out = serializer::serialize_position_maps(&project.properties);
             Ok((out, vec![]))
         }
         PathSegment::Track(track_ref) => {
@@ -994,7 +984,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(project.tracks[1].effects.len(), 2);
-        replace(&mut project, "track:lead.mix", "mix: vol=-6dB, pan=0.2\n").unwrap();
+        replace(
+            &mut project,
+            "track:lead.mix",
+            "mix: | vol: -6dB, pan: 0.2\n",
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1061,7 +1056,7 @@ mod tests {
         let edit = replace(
             &mut project,
             "track:tape",
-            "@track tape | instrument: audio/clip\n  mix: vol=-6dB\n",
+            "@track tape | instrument: audio/clip\n  mix: | vol: -6dB\n",
         )
         .unwrap();
         assert_eq!(edit.affected_tracks, vec![0]);

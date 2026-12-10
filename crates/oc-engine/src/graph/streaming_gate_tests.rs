@@ -221,6 +221,7 @@ fn the_smart_disable_parameter_opts_out_by_default() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
 
     let mut effect = Effect {
+        label: None,
         effect_type: EffectType::Plugin("test.fake.effect".into()),
         params: Vec::new(),
         bypass: false,
@@ -244,6 +245,7 @@ fn a_built_chain_gates_a_hosted_plugin_only() {
     use oc_dsl::ast::{Effect, EffectType};
 
     let plugin = Effect {
+        label: None,
         effect_type: EffectType::Plugin("test.fake.effect".into()),
         params: Vec::new(),
         bypass: false,
@@ -256,6 +258,7 @@ fn a_built_chain_gates_a_hosted_plugin_only() {
     );
 
     let gain = Effect {
+        label: None,
         effect_type: EffectType::Gain,
         params: Vec::new(),
         bypass: false,

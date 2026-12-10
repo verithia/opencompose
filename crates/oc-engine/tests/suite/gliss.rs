@@ -389,7 +389,7 @@ fn window_at(windows: &[(f64, Option<f64>)], seconds: f64) -> (f64, f64) {
 fn a_slide_follows_the_tempo_map_clock() {
     let phrase = "    A4 h mf gliss\n    E5 h mf\n";
     let mapped = f0_windows(
-        &tempo_project("120", "  tempo_map:\n    1:2 = 60 bpm\n", phrase),
+        &tempo_project("120", "  tempo: 120\n    @1:2 60\n", phrase),
         "mapped",
     );
     let flat = f0_windows(&tempo_project("120", "", phrase), "flat");

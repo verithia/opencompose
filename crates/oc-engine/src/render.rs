@@ -1978,8 +1978,7 @@ mod tests {
         let project = oc_dsl::parse(
             r#"@project
   tempo: 120
-  tempo_map:
-    1:3 = 60 bpm
+    @1:3 60
 @preset tone
   source: builtin
   plugin: "builtin.test_tone"
@@ -2026,6 +2025,7 @@ mod tests {
         project.presets[0].source = Some("au".into());
         project.presets[0].plugin = Some("Apple: DLSMusicDevice".into());
         project.tracks[0].effects.push(Effect {
+            label: None,
             effect_type: EffectType::Plugin("au.Apple: AUReverb2".into()),
             params: vec![],
             bypass: false,
@@ -2062,10 +2062,9 @@ mod tests {
         let project = oc_dsl::parse(
             r#"@project
   tempo: 120
-  tempo_map:
-    1:3 = 60 bpm
-  time_sig_map:
-    2:1 = 3/4
+    @1:3 60
+  time_signature: 4/4
+    @2:1 3/4
 @preset dls
   source: au
   plugin: "Apple: DLSMusicDevice"
@@ -2101,15 +2100,14 @@ mod tests {
         let project = oc_dsl::parse(
             r#"@project
   tempo: 120
-  tempo_map:
-    1:3 = 60 bpm
+    @1:3 60
 @preset tone
   source: builtin
   plugin: "builtin.test_tone"
   params: {frequency: 440, amplitude: 0.2}
 @track tone_track | preset: tone, instrument: synth/lead_square
   effects:
-    - plugin:"au.Apple: AUReverb2"
+    - plugin("au.Apple: AUReverb2")
   @phrase held [1:1 - 2:1]
     C4 w
 "#,
@@ -2135,6 +2133,7 @@ mod tests {
     fn unavailable_effect_rejects_authoritative_render_at_every_graph_stage() {
         use oc_dsl::ast::{Effect, EffectType};
         let effect = Effect {
+            label: None,
             effect_type: EffectType::Plugin("clap.nonexistent-pgen-effect".into()),
             params: vec![],
             bypass: false,
@@ -2413,7 +2412,7 @@ mod tests {
 {instrument}
 
 @track keys | preset: tone, instrument: piano/acoustic_grand
-  mix: vol={volume_db}dB, pan={pan}, output = group
+  mix: | vol: {volume_db}dB, pan: {pan}, output: group
   @phrase held [1:1 - 2:1]
     C4 w mf
 
@@ -2829,11 +2828,11 @@ mod tests {
   @phrase held [1:1 - 2:1]
     C4 w mf
 @track routed | preset: other, instrument: synth/lead_square
-  mix: output=group
+  mix: | output: group
   @phrase held [1:1 - 2:1]
     E4 w mf
 @track delayed | preset: tone, instrument: synth/lead_square
-  mix: output=slow
+  mix: | output: slow
   @phrase held [1:1 - 2:1]
     G4 w mf
 @bus group
@@ -2909,7 +2908,7 @@ mod tests {
   @phrase held [1:1 - 2:1]
     C4 w mf
 @track second | preset: tone, instrument: synth/lead_square
-  mix: output=group
+  mix: | output: group
   @phrase held [1:1 - 2:1]
     E4 w mf
 @bus group
@@ -3046,7 +3045,7 @@ mod tests {
 
 @track Lead | preset: tone, instrument: synth/lead_square
   effects:
-    - plugin:"{plugin_id}"
+    - plugin("{plugin_id}")
   @phrase held [1:1 - 2:1]
     C4 w mf
 "#
@@ -3092,8 +3091,8 @@ mod tests {
 
     #[test]
     fn a_bypassed_plugin_effect_renders_like_an_absent_one() {
-        let active = project_with_effect_line(r#"- plugin:"test.fake.effect""#);
-        let bypassed = project_with_effect_line(r#"- plugin:"test.fake.effect": bypass=true"#);
+        let active = project_with_effect_line(r#"- plugin("test.fake.effect")"#);
+        let bypassed = project_with_effect_line(r#"- plugin("test.fake.effect"): bypass=true"#);
         let absent = project_with_effect_line("");
 
         let active_audio =
@@ -3117,7 +3116,7 @@ mod tests {
 
     #[test]
     fn a_bypassed_plugin_that_cannot_load_still_renders() {
-        let project = project_with_effect_line(r#"- plugin:"test.missing.effect": bypass=true"#);
+        let project = project_with_effect_line(r#"- plugin("test.missing.effect"): bypass=true"#);
         render_to_buffer_per_track(&project, Path::new("unused.sf2"), 48_000)
             .expect("a bypassed plugin is never instantiated");
     }
@@ -3179,7 +3178,7 @@ mod tests {
     #[test]
     fn native_insert_large_offline_blocks_match_the_authored_gain() {
         let dry = project_with_effect_line("");
-        let wet = project_with_effect_line(r#"- plugin:"vst2.test.fixture.vst2.gain": Gain=0.25"#);
+        let wet = project_with_effect_line(r#"- plugin("vst2.test.fixture.vst2.gain"): Gain=0.25"#);
         let dry = render_to_buffer_per_track(&dry, Path::new("unused.sf2"), 48_000).unwrap();
         let wet = render_to_buffer_per_track(&wet, Path::new("unused.sf2"), 48_000).unwrap();
         assert!(dry.len() > 512 * 2);
@@ -3201,7 +3200,7 @@ mod tests {
             r#"state_file="unopened.bin""#,
         ] {
             let project =
-                project_with_effect_line(&format!("- plugin:\"test.fake.effect\": {declaration}"));
+                project_with_effect_line(&format!("- plugin(\"test.fake.effect\"): {declaration}"));
             let original = b"existing reviewed export";
             std::fs::write(&path, original).unwrap();
             render_to_wav(
@@ -3257,7 +3256,7 @@ mod tests {
     - reverb: decay=1.2s, mix=40%
 
 @track low | preset: low, instrument: synth/lead_square
-  mix: send(hall=50%)
+  mix: | send(hall: 50%)
   effects:
     - limiter: ceiling=-1dB, true_peak=true, lookahead=5ms, release=100ms
   @phrase held [1:1 - 5:1]

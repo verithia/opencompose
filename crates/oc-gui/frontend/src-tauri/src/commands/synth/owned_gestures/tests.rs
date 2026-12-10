@@ -24,7 +24,7 @@ fn saving_a_rack_macro_uses_the_playing_graph_and_one_undo_entry() {
     C4 w
 @control_link gain
   from: macro(8, rack)
-  -> track: lead param: fx1.factor formula: linear
+  -> track: lead, param: fx1.factor, formula: linear
 "#;
     crate::commands::open_project(&mut inner, score, None).unwrap();
     let project = inner.project.clone();

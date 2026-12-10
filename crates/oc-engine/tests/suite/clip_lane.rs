@@ -104,7 +104,7 @@ fn a_pitched_and_stretched_lane_matches_the_offline_mix() {
     let root = temp_dir("pitched");
     ramp_media(&root);
     // Pin the live rung to the render rung, so the pitch resample is one bake.
-    let text = "@project \"Clip lane\"\n  tempo: 120\n  live_resample: 4\n@audio_clip hit [2:1 - 3:1] | track: tape\n  file: \"ramp.wav\"\n  stretch: 0.5\n  pitch: 5\n  fade_in: 0.01s\n  fade_out: 0.02s\n@track tape | instrument: audio/clip\n";
+    let text = "@project \"Clip lane\"\n  tempo: 120\n  live_resample: 4\n@audio_clip hit [2:1 - 3:1] | track: tape\n  file: \"ramp.wav\"\n  stretch: 0.5\n  pitch: 5st\n  fade_in: 0.01s\n  fade_out: 0.02s\n@track tape | instrument: audio/clip\n";
     let project = oc_dsl::parse(text).unwrap();
     oc_dsl::validate(&project).unwrap();
     let cache = MediaCache::new(None, 64 * 1024 * 1024, 0);

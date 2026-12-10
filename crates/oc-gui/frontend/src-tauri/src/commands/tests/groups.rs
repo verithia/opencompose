@@ -79,11 +79,11 @@ fn grouping_two_clips_writes_one_group_and_survives_save_load() {
         "grouping is one undo entry"
     );
     assert!(
-        inner.dsl_source.contains("@group g1 {"),
+        inner.dsl_source.contains("@group g1 | members: [c1, c2]"),
         "{}",
         inner.dsl_source
     );
-    assert!(inner.dsl_source.contains("clip: riff [1:1 - 3:1] id: c1"));
+    assert!(inner.dsl_source.contains("clip: riff [1:1 - 3:1], id: c1"));
 
     let reopened = oc_dsl::parse(&inner.dsl_source).expect("saved text parses");
     assert_eq!(reopened, inner.project, "the group survives save and load");
@@ -152,7 +152,7 @@ fn a_removed_member_drops_out_without_breaking_the_other_group() {
         "the surviving members keep their group"
     );
     let text = oc_dsl::serialize(&inner.project);
-    assert!(text.contains("@group g1 {"), "{text}");
+    assert!(text.contains("@group g1 | members: [c1, c3]"), "{text}");
     assert!(!text.contains("c2"), "{text}");
 
     // One member left: the group dissolves and the identifier goes with it.

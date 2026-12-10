@@ -1389,6 +1389,7 @@ fn trim_gain_envelope(
         envelope_gain_at(points, old_position, interpolation)
     };
     let mut next: Vec<GainEnvelopePoint> = vec![GainEnvelopePoint {
+        authored_position: None,
         position: 0.0,
         gain_db: value_at_new(0.0),
     }];
@@ -1396,12 +1397,14 @@ fn trim_gain_envelope(
         let position = offset + point.position * scale;
         if position > 1e-9 && position < 1.0 - 1e-9 {
             next.push(GainEnvelopePoint {
+                authored_position: None,
                 position,
                 gain_db: point.gain_db,
             });
         }
     }
     next.push(GainEnvelopePoint {
+        authored_position: None,
         position: 1.0,
         gain_db: value_at_new(1.0),
     });
@@ -1459,15 +1462,18 @@ fn split_gain_envelope(
         .iter()
         .filter(|point| point.position < ratio)
         .map(|point| GainEnvelopePoint {
+            authored_position: None,
             position: (point.position / ratio).clamp(0.0, 1.0),
             gain_db: point.gain_db,
         })
         .collect();
     left.push(GainEnvelopePoint {
+        authored_position: None,
         position: 1.0,
         gain_db: seam,
     });
     let mut right: Vec<GainEnvelopePoint> = vec![GainEnvelopePoint {
+        authored_position: None,
         position: 0.0,
         gain_db: seam,
     }];
@@ -1476,6 +1482,7 @@ fn split_gain_envelope(
             .iter()
             .filter(|point| point.position > ratio)
             .map(|point| GainEnvelopePoint {
+                authored_position: None,
                 position: ((point.position - ratio) / (1.0 - ratio)).clamp(0.0, 1.0),
                 gain_db: point.gain_db,
             }),
@@ -1971,6 +1978,7 @@ fn checked_gain_envelope(points: Vec<GainEnvelopePoint>) -> Result<Vec<GainEnvel
             ));
         }
         checked.push(GainEnvelopePoint {
+            authored_position: None,
             position: point.position,
             gain_db: point.gain_db.clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB),
         });

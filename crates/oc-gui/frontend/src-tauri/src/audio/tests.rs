@@ -170,7 +170,7 @@ fn unsupported_performance_uses_checked_backend_admission_not_soundfont_preload(
 fn clap_performance_cached_playback_seek_and_dirty_replay() {
     use oc_host::clap_instance::ClapInstance;
     let path = std::env::var("OCP_TEST_CLAP").expect("OCP_TEST_CLAP");
-    let project = oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:2 = 60 bpm\n@preset p\n  source: clap\n  plugin: \"com.digital-suburban.dexed\"\n@track t | preset: p, instrument: piano/acoustic_grand\n  performance: { @0.125 ch0 note_on 60 90; @0.75 ch0 bend 4096; @1.125 ch0 note_off 60 37; }\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:2 60\n@preset p\n  source: clap\n  plugin: \"com.digital-suburban.dexed\"\n@track t | preset: p, instrument: piano/acoustic_grand\n  performance: { @0.125 ch0 note_on 60 90; @0.75 ch0 bend 4096; @1.125 ch0 note_off 60 37; }\n").unwrap();
     assert!(super::project_needs_plugin_aware_render(&project));
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let mut state = super::AudioState::new();
@@ -287,14 +287,13 @@ fn solo_preview_preserves_routing_and_audible_insert_bus_master_processing() {
     let p = oc_dsl::parse(
         r#"@project
   tempo: 120
-  tempo_map:
-    1:3 = 60 bpm
+    @1:3 60
 @preset voice
   source: builtin
   plugin: "builtin.test_tone"
   params: {frequency: 250, amplitude: 0.2}
 @track a | preset: voice, instrument: synth/lead_square
-  mix: output=group
+  mix: | output: group
   effects:
     - gain: factor=0.5
   @phrase a [1:2 - 2:1]
@@ -345,7 +344,9 @@ fn solo_preview_preserves_routing_and_audible_insert_bus_master_processing() {
 
 #[test]
 fn mapped_transport_seek_and_snapshot_share_render_clock() {
-    let project = oc_dsl::parse("@project\n  tempo: 120\n  time_signature: 7/8\n  tempo_map:\n    1:5 = 60 bpm\n  time_sig_map:\n    3:1 = 3/4\n").unwrap();
+    let project =
+        oc_dsl::parse("@project\n  tempo: 120\n    @1:5 60\n  time_signature: 7/8\n    @3:1 3/4\n")
+            .unwrap();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let mut audio = AudioState::new();
     audio.sample_rate = 8;
@@ -1061,6 +1062,7 @@ fn track_preview_range_is_empty_without_content() {
 fn play_after_an_effect_drain_restarts_the_arrangement_at_zero() {
     let mut project = late_phrase_project();
     project.presets[0].effects.push(oc_dsl::ast::Effect {
+        label: None,
         effect_type: oc_dsl::ast::EffectType::Saturator,
         params: vec![],
         bypass: false,
@@ -1956,6 +1958,8 @@ fn native_project_gui_offline_smoke() {
 
 fn preset(name: &str, source: &str, plugin: Option<&str>) -> PresetDef {
     PresetDef {
+        create_from: None,
+        state: None,
         name: name.to_string(),
         source: Some(source.to_string()),
         plugin: plugin.map(str::to_string),
@@ -2197,6 +2201,7 @@ fn plugin_effect_projects_use_plugin_aware_render() {
         gain_automation: Vec::new(),
         automation: Vec::new(),
         effects: vec![Effect {
+            label: None,
             effect_type: EffectType::Plugin("org.example.effect".to_string()),
             params: vec![],
             bypass: false,

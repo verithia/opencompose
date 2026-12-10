@@ -47,11 +47,10 @@ timing it has in the phrase.
   retune: 25ms
   formant: 0ct
   vibrato: flatten
-  notes:
-    - at=0.480s tgt=A3 amount=100% retune=10ms vibrato=preserve
-    - at=2.013s tgt=+2st amount=60% start=-30ms
-    - at=5.470s tgt=5@4 start=+15ms length=1.08
-    - at=6.100s bypass=true
+    @0.480s A3 amount=100% retune=10ms vibrato=preserve
+    @2.013s +2st amount=60% start=-30ms
+    @5.470s 5@4 start=+15ms length=1.08
+    @6.100s bypass=true
 ```
 
 The header selects the tuned clip with `clip: <audio_clip name>` or, when the

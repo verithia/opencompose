@@ -39,7 +39,7 @@ const SLIPPED: &str = r#"@ocp "0.2.0"
     @3 F4 q mf
 
 @track keys | instrument: piano/acoustic_grand
-  clip: riff [2:1 - 6:1] offset: 1.5q
+  clip: riff [2:1 - 6:1], offset: 1.5q
 "#;
 
 #[test]
@@ -63,7 +63,7 @@ fn slip_parses_round_trips_and_keeps_its_text() {
 
     let formatted = serialize(&project);
     assert!(
-        formatted.contains("  clip: riff [2:1 - 6:1] offset: 1.5q\n"),
+        formatted.contains("  clip: riff [2:1 - 6:1], offset: 1.5q\n"),
         "{formatted}"
     );
     let reopened = parse(&formatted).expect("serialized slip re-parses");
@@ -75,7 +75,7 @@ fn slip_parses_round_trips_and_keeps_its_text() {
 fn a_fractional_slip_survives_the_round_trip() {
     let source = PLAIN.replace(
         "clip: riff [2:1 - 6:1]",
-        "clip: riff [2:1 - 6:1] offset: 0.25q",
+        "clip: riff [2:1 - 6:1], offset: 0.25q",
     );
     let project = parse(&source).expect("quarter-beat slip parses");
     assert!((project.tracks[0].pattern_clip(0).unwrap().offset_quarters - 0.25).abs() < 1e-9);
@@ -174,7 +174,7 @@ fn a_audio_clip_loop_round_trips() {
     assert!((clip.offset_seconds - 0.5).abs() < 1e-9);
     assert!((clip.loop_seconds - 1.5).abs() < 1e-9);
     let formatted = serialize(&project);
-    assert!(formatted.contains("  loop: 1.5s\n"), "{formatted}");
+    assert!(formatted.contains("loop: 1.5s"), "{formatted}");
     let reopened = parse(&formatted).expect("serialized loop re-parses");
     assert_eq!(reopened, project);
     assert_eq!(serialize(&reopened), formatted);
@@ -194,7 +194,7 @@ fn a_pattern_clip_loop_round_trips() {
     @1 D4 q mf
 
 @track keys | instrument: piano/acoustic_grand
-  clip: riff [1:1 - 2:1] offset: 0.5q loop: 1q
+  clip: riff [1:1 - 2:1], offset: 0.5q, loop: 1q
 "#;
     let project = parse(source).expect("looped pattern clip parses");
     let clip = project.tracks[0].pattern_clip(0).unwrap();
@@ -202,7 +202,7 @@ fn a_pattern_clip_loop_round_trips() {
     assert!((clip.loop_quarters - 1.0).abs() < 1e-9);
     let formatted = serialize(&project);
     assert!(
-        formatted.contains("  clip: riff [1:1 - 2:1] offset: 0.5q loop: 1q\n"),
+        formatted.contains("  clip: riff [1:1 - 2:1], offset: 0.5q, loop: 1q\n"),
         "{formatted}"
     );
     let reopened = parse(&formatted).expect("serialized pattern loop re-parses");
@@ -222,7 +222,7 @@ fn a_loop_that_spans_the_whole_clip_is_refused() {
     C4 q mf
 
 @track keys | instrument: piano/acoustic_grand
-  clip: riff [1:1 - 2:1] loop: 4q
+  clip: riff [1:1 - 2:1], loop: 4q
 "#;
     let project = parse(source).expect("the fixture parses");
     let errors = oc_dsl::validate(&project).expect_err("a full-length loop must fail");

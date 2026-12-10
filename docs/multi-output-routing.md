@@ -23,7 +23,7 @@ track index clamped to 15, or channel 9 for `drums/*` tracks.
 
 ```ocp
 @track Kit | preset: kontakt, instrument: keys/kontakt
-  mix: send(kit.out3 -> drums = 100%)
+  mix: | send(kit.out3 -> drums: 100%)
 
 @bus drums
   routes: [master]

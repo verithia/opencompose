@@ -289,6 +289,8 @@ pub(crate) fn factory_preset(
     effects: &[oc_dsl::ast::Effect],
 ) -> PresetDef {
     PresetDef {
+        create_from: None,
+        state: None,
         name: name.to_owned(),
         source: Some("builtin".into()),
         plugin: Some(oc_synth::synth::PLUGIN_ID.into()),
@@ -1111,6 +1113,7 @@ mod tests {
         let project = oc_dsl::parse(TRANSPORT_PROJECT).unwrap();
         let (state, _clock) = simulated_state(&project);
         let darken = oc_dsl::ast::Effect {
+            label: None,
             effect_type: oc_dsl::ast::EffectType::Eq,
             params: vec![
                 ("high_freq".into(), ParamValue::Frequency(1_200.0)),
@@ -1458,6 +1461,7 @@ mod tests {
 
     fn gain_effect(factor: f64) -> oc_dsl::ast::Effect {
         oc_dsl::ast::Effect {
+            label: None,
             effect_type: oc_dsl::ast::EffectType::Gain,
             params: vec![("factor".into(), ParamValue::Number(factor))],
             bypass: false,

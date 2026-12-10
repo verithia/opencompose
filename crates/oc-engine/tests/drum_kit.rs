@@ -103,7 +103,7 @@ const SILENT_CRASHES: &str = r#"@ocp "0.2.0"
   pad b | note: D2
 
 @track drums | instrument: drums/drumkit, preset: letters
-  @pattern beat [1:1 - 2:1] x25
+  @pattern beat [1:1 - 2:1], x25
     crash 1:0 mf
     crash 2:0 mf
     crash 3:0 mf

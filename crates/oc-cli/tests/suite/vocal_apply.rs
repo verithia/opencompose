@@ -65,12 +65,12 @@ fn run_ok(dir: &Path, args: &[&str]) -> Output {
 
 fn project_text(block: &str, clip_file: &str) -> String {
     format!(
-        "@project \"Vocal apply\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"{clip_file}\"\n{block}@track vocal | instrument: audio/clip\n  mix: vol=0dB\n"
+        "@project \"Vocal apply\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"{clip_file}\"\n{block}@track vocal | instrument: audio/clip\n  mix: | vol: 0dB\n"
     )
 }
 
 fn tune_block(amount: &str, notes: &str) -> String {
-    format!("@vocal_tune lead_tune | clip: lead\n  amount: {amount}\n  notes:\n{notes}")
+    format!("@vocal_tune lead_tune | clip: lead\n  amount: {amount}\n{notes}")
 }
 
 /// Run `vocal analyze --json` and return the detected note onsets.
@@ -111,10 +111,7 @@ fn apply_bakes_a_sample_exact_pass_through_and_rewrites_the_project() {
     let onsets = detected_onsets(&dir, &base_path);
     assert!(onsets.len() >= 2, "detected {onsets:?}");
 
-    let notes = format!(
-        "    - at={:.3}s tgt=A4\n    - at={:.3}s tgt=+2st\n",
-        onsets[0], onsets[1]
-    );
+    let notes = format!("    @{:.3}s A4\n    @{:.3}s +2st\n", onsets[0], onsets[1]);
     let source = dir.join("song.ocp");
     std::fs::write(&source, project_text(&tune_block("0%", &notes), "take.wav")).unwrap();
 
@@ -244,7 +241,7 @@ fn apply_then_render_matches_a_manually_shifted_reference() {
     std::fs::write(
         &source,
         project_text(
-            &tune_block("100%", &format!("    - at={:.3}s tgt=+100ct\n", onsets[0])),
+            &tune_block("100%", &format!("    @{:.3}s +100ct\n", onsets[0])),
             "take.wav",
         ),
     )
@@ -368,7 +365,7 @@ fn apply_reports_a_timing_edit_and_renders_it() {
         project_text(
             &tune_block(
                 "100%",
-                &format!("    - at={:.3}s start=30ms length=1.05\n", onsets[0]),
+                &format!("    @{:.3}s start=30ms length=1.05\n", onsets[0]),
             ),
             "take.wav",
         ),
@@ -456,7 +453,7 @@ fn a_stale_anchor_is_reported_and_still_bakes_the_pass_through() {
     let source = dir.join("song.ocp");
     std::fs::write(
         &source,
-        project_text(&tune_block("100%", "    - at=1.500s tgt=A4\n"), "take.wav"),
+        project_text(&tune_block("100%", "    @1.500s A4\n"), "take.wav"),
     )
     .unwrap();
     let out = dir.join("out.ocp");
@@ -494,7 +491,7 @@ fn dry_run_resolves_without_writing_and_in_place_replaces_the_project() {
     let onsets = detected_onsets(&dir, &base_path);
     let source = dir.join("song.ocp");
     let text = project_text(
-        &tune_block("0%", &format!("    - at={:.3}s tgt=A4\n", onsets[0])),
+        &tune_block("0%", &format!("    @{:.3}s A4\n", onsets[0])),
         "take.wav",
     );
     std::fs::write(&source, &text).unwrap();

@@ -273,7 +273,7 @@ fn source_and_each_sidecar_budget_refuse_without_publishing_a_snapshot() {
 
 #[test]
 fn root_references_keep_appended_routes_and_vocal_selector_identity() {
-    let source = "@project\n@track t\n@bus b\n  routes: [first, second]\n  routes: [third]\n@group g { members: one, two }\n@vocal_tune vt | track: t\n@vocal_harmony vh | clip: absent\n@control_source envelope | from: track(t), attack: 5ms, release: 100ms\n";
+    let source = "@project\n@track t\n@bus b\n  routes: [first, second]\n  routes: [third]\n@group g | members: [one, two]\n@vocal_tune vt | track: t\n@vocal_harmony vh | clip: absent\n@control_source envelope | from: track(t), attack: 5ms, release: 100ms\n";
     let document = parse_document(source, SourceLimits::default()).unwrap();
     assert_eq!(
         document.project().buses[0].routes,
@@ -815,4 +815,56 @@ fn preset_resolution_diagnostics_locate_actual_failed_edges_without_changing_leg
             );
         }
     }
+}
+
+#[test]
+fn canonical_header_properties_and_point_lines_keep_spans_and_comments_across_edit() {
+    let source = "@project \"Span\" | swing: 54%, swing_subdivision: 16th\n  tempo: 96\n    @17:1 100\n    @25:1 92\n  time_signature: 4/4\n  // keep this comment\n  key: D minor\n    @17:1 F major\n";
+    let document = parse_document(source, SourceLimits::default()).unwrap();
+    let span = |part| {
+        let span = document
+            .span(SourceSubject {
+                owner: SourceOwner::Project,
+                part,
+            })
+            .expect("span exists");
+        span.text(source).expect("valid span").to_string()
+    };
+    assert_eq!(
+        span(SourcePart::ProjectField(ProjectField::Swing)),
+        "swing: 54%"
+    );
+    assert_eq!(
+        span(SourcePart::ProjectField(ProjectField::TimeSignature)),
+        "time_signature: 4/4"
+    );
+    assert_eq!(
+        span(SourcePart::ProjectField(ProjectField::Tempo)),
+        "tempo: 96"
+    );
+    assert!(span(SourcePart::ProjectField(ProjectField::TempoMap)).contains("@17:1 100"));
+    assert!(span(SourcePart::ProjectField(ProjectField::TempoMap)).contains("@25:1 92"));
+    assert_eq!(
+        span(SourcePart::ProjectField(ProjectField::KeyMap)),
+        "@17:1 F major"
+    );
+
+    let clock = oc_dsl::timecode::PictureClock {
+        rate: oc_dsl::timecode::PictureRate::Fps24,
+        origin: "01:00:00:00".into(),
+    };
+    let edited = oc_dsl::parser::rewrite_picture_clock(source, Some(&clock)).unwrap();
+    assert!(edited.contains("// keep this comment"), "{edited}");
+    assert!(
+        edited.contains("| swing: 54%, swing_subdivision: 16th"),
+        "{edited}"
+    );
+    assert!(
+        edited.contains("picture_clock: {rate: \"24\", origin: \"01:00:00:00\"}"),
+        "{edited}"
+    );
+    let reparsed = parse_document(&edited, SourceLimits::default()).unwrap();
+    assert_eq!(reparsed.project().properties.tempo_map.len(), 2);
+    assert_eq!(reparsed.project().properties.time_signature.numerator, 4);
+    assert!(reparsed.project().properties.swing.is_some());
 }

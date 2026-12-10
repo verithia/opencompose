@@ -323,7 +323,7 @@ mod tests {
         oc_dsl::parse(&format!(
             r#"@project
 @track a | instrument: keys/piano
-  mix: send(space={send})
+  mix: | send(space: {send})
 @bus space
   routes: [master]
 @master
@@ -337,7 +337,7 @@ mod tests {
         oc_dsl::parse(
             r#"@project
 @track a | instrument: keys/piano
-  mix: output=group
+  mix: | output: group
 @bus group
   routes: [master]
 @master
@@ -466,9 +466,9 @@ mod tests {
             r#"@project
   tempo: 120
 @track a | instrument: keys/piano
-  mix: vol=-6dB, pan=-0.25, output=group
+  mix: | vol: -6dB, pan: -0.25, output: group
 @bus group
-  mix: vol=-3dB
+  vol: -3dB
   routes: [master]
 @master
   volume: -2dB

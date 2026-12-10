@@ -10,7 +10,7 @@ VST3 and AudioUnit. A VST2 plugin is a first-class preset source and effect:
 
 @track lead | preset: bass
   effects:
-    - plugin:"vst2.vst2:comp_3"
+    - plugin("vst2.vst2:comp_3")
 ```
 
 The `plugin:` value is the same identifier any other format uses: the scanner

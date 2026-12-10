@@ -114,6 +114,7 @@ fn a_batch_that_names_bypass_is_refused_atomically() {
 fn the_parameter_name_is_reserved_on_a_plugin_too() {
     let mut inner = chain_state();
     inner.project.tracks[0].effects.push(ast::Effect {
+        label: None,
         effect_type: ast::EffectType::Plugin("test.fake.effect".into()),
         params: vec![],
         bypass: false,

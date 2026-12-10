@@ -7,19 +7,13 @@ const FIXTURE: &str = r#"@ocp "0.2.0"
   tempo: 120
   time_signature: 4/4
 
-@preset warm_pad
-  source: builtin
-  plugin: "builtin.open_synth"
-  patch: "Glass Pad"
+@preset warm_pad | source: builtin, plugin: "builtin.open_synth", patch: "Glass Pad"
   params: {filter.cutoff: 4200, osc.a.level: 0.58}
   effects:
     - chorus: rate=0.6, depth=0.3, mix=30%
     - delay: time=0.3, feedback=0.35, mix=22%
 
-@preset warm_pad_lead
-  source: builtin
-  plugin: "builtin.open_synth"
-  extends: warm_pad
+@preset warm_pad_lead | source: builtin, plugin: "builtin.open_synth", extends: warm_pad
   params: {voice.mono: 1}
 
 @track lead | preset: warm_pad_lead, instrument: synth/lead_square
@@ -52,9 +46,7 @@ fn a_project_without_patch_or_effects_keeps_its_old_shape() {
   tempo: 120
   time_signature: 4/4
 
-@preset plain
-  source: builtin
-  plugin: "builtin.open_synth"
+@preset plain | source: builtin, plugin: "builtin.open_synth"
   params: {osc.a.level: 0.5}
 
 @track lead | preset: plain, instrument: synth/lead_square

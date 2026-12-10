@@ -1213,10 +1213,9 @@ fn partial_parameter_info_never_admits_cf_name_ownership_or_publishes_empty_inve
 #[test]
 fn prepared_au_mapped_transport_keeps_only_caller_clock_and_restores_reset_context() {
     let mut unit = fixture();
-    let project = oc_dsl::parse(
-        "@project\n  tempo: 120\n  tempo_map:\n    2:1 = 60 bpm\n  time_sig_map:\n    2:1 = 3/4\n",
-    )
-    .unwrap();
+    let project =
+        oc_dsl::parse("@project\n  tempo: 120\n    @2:1 60\n  time_signature: 4/4\n    @2:1 3/4\n")
+            .unwrap();
     let clock = Arc::new(oc_dsl::timing::ProjectClock::new(&project.properties).unwrap());
     let weak = Arc::downgrade(&clock);
     let transport = PluginTransport::new(96_000, 48_000, 120.0).with_clock(clock);

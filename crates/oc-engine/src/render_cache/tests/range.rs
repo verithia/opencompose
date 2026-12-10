@@ -566,7 +566,7 @@ fn window_project() -> Project {
   plugin: "builtin.open_synth"
 
 @bus space
-  mix: vol=-3dB
+  vol: -3dB
   routes: [master]
   effects:
     - reverb: decay=0.6s, predelay=5ms, damping=0.5, mix=40%
@@ -578,7 +578,7 @@ fn window_project() -> Project {
 @track low | preset: lead, instrument: synth/lead_square
   effects:
     - chorus: rate=0.3, depth=3, mix=50%
-  mix: send(space=-6dB)
+  mix: | send(space: -6dB)
   performance: { @1 ch0 note_on 48 90; @9 ch0 note_off 48 0; }
 
 @track high | preset: lead, instrument: synth/lead_square
@@ -1243,7 +1243,7 @@ fn instrument_insert_project() -> Project {
 
 @track Lead | preset: tone, instrument: synth/lead_square
   effects:
-    - plugin:"test.fake.two_bus"
+    - plugin("test.fake.two_bus")
   @phrase held [1:1 - 2:1]
     C4 w mf
 "#,
@@ -1874,7 +1874,7 @@ fn cold_full_window_resolves_only_mono_widths_and_their_sidechain_feeds() {
     - compression: threshold=-24dB, ratio=4:1, attack=2ms, release=80ms, sidechain=feed
   performance: { @0 ch0 note_on 48 100; @12 ch0 note_off 48 0; }
 @track stable | preset: mono, instrument: synth/lead_square
-  mix: pan_law=balance
+  mix: | pan_law: balance
   performance: { @0 ch0 note_on 72 100; @12 ch0 note_off 72 0; }
 "#,
     )

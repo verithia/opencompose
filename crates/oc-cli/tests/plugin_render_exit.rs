@@ -322,7 +322,7 @@ fn native_vst2_multi_output_routes_a_typed_pair_and_an_auxiliary_stem() {
   source: vst2
   plugin: "test.fixture.vst2.multi"
 @track lead | preset: voice, instrument: synth/lead, pair: 1
-  mix: send(lead.out4->drums=100%)
+  mix: | send(lead.out4->drums: 100%)
   @phrase held [1:1 - 1:2]
     C4 q ff
 @bus drums
@@ -530,7 +530,7 @@ fn render_of_an_instrument_insert_exits_nonzero_without_a_wav() {
 
 @track Lead | preset: tone, instrument: synth/lead_square
   effects:
-    - plugin:"test.fake.two_bus"
+    - plugin("test.fake.two_bus")
   @phrase held [1:1 - 2:1]
     C4 w mf
 "#,
@@ -610,7 +610,7 @@ fn the_offline_vst3_renderer_calls_the_plugin_on_every_block() {
 
 #[test]
 fn owned_vst3_cli_group_fans_main_and_auxiliary_outputs_into_the_mix() {
-    let source = "@project\n  tempo: 120\n@preset voice\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n@track host | preset: voice, instrument: keys/piano\n  effects:\n    - gain: factor=0.5\n  mix: send(host.out2->drums=100%)\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus drums\n  routes: [master]\n";
+    let source = "@project\n  tempo: 120\n@preset voice\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n@track host | preset: voice, instrument: keys/piano\n  effects:\n    - gain: factor=0.5\n  mix: | send(host.out2->drums: 100%)\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus drums\n  routes: [master]\n";
     let (output, exists, samples) = vst3_component_render(source);
     assert!(
         output.status.success(),

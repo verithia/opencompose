@@ -165,7 +165,7 @@ fn learned_links_serialize_and_undo_as_one_entry() {
     assert!(
         inner
             .dsl_source
-            .contains("-> track: Lead param: filter.cutoff formula: linear")
+            .contains("-> track: Lead, param: filter.cutoff, formula: linear")
     );
     // Undo removes the learned link and the DSL with it.
     inner.undo.undo(&mut inner.project).unwrap();

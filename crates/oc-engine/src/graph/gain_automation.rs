@@ -216,7 +216,7 @@ mod tests {
 @project "gain automation test"
   tempo: 120
 @track a | instrument: piano/acoustic_grand
-  mix: output=group
+  mix: | output: group
 @bus group
   routes: [master]
   effects:
@@ -262,7 +262,7 @@ mod tests {
             r#"@project
   tempo: 120
 @track a | instrument: piano/acoustic_grand
-  mix: output=group
+  mix: | output: group
 @bus group
   routes: [master]
   gain_automation: linear [1:1 - 3:1] {1:3=1, 2:3=0.5}
@@ -290,7 +290,7 @@ mod tests {
             r#"@project
   tempo: 120
 @track a | instrument: piano/acoustic_grand
-  mix: output=group
+  mix: | output: group
 @bus group
   routes: [master]
   gain_automation: linear [1:1 - 3:1] {1:1=1, 3:1=0.5}
@@ -318,13 +318,11 @@ mod tests {
         let p = oc_dsl::parse(
             r#"@project
   tempo: 120
+    @1:3 60
   time_signature: 7/8
-  tempo_map:
-    1:3 = 60 bpm
-  time_sig_map:
-    2:1 = 3/4
+    @2:1 3/4
 @track a | instrument: piano/acoustic_grand
-  mix: output=group
+  mix: | output: group
 @bus group
   routes: [master]
   effects:

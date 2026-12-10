@@ -17,12 +17,10 @@
 ```ocp
 @project "Clock"
   tempo: 120
+    @9:1 90
+    @17:1 132
   time_signature: 4/4
-  tempo_map:
-    9:1 = 90 bpm
-    17:1 = 132 bpm
-  time_sig_map:
-    25:1 = 3/4
+    @25:1 3/4
 ```
 
 `tempo_map` 中的一个点写作 `bar:beat = bpm`，后缀 `bpm` 可以省略。`time_sig_map` 中的一个点写作 `bar:beat = numerator/denominator`。每个点单独占一行，缩进比所属的键更深；点与点之间不用逗号分隔。两种映射都使用绝对位置。请按时间线顺序列出各点，同一位置不能出现两次。位于 `1:1` 的点会取代头部的值。

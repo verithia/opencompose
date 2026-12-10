@@ -298,7 +298,7 @@ pub fn refusal(message: &str) -> Value {
 /// A parser refusal reproduced by the fixture below.
 #[cfg(test)]
 const PARSE_REFUSAL_FIXTURE: &str = "Parse error: Syntax error at line 8, column 5: \
-     expected EOI, top_level_block, track_content, or phrase_event";
+     expected EOI, top_level_block, track_content, phrase_prop, or phrase_event";
 
 /// Invalid effect syntax fixtures, checked against the current parser.
 #[cfg(test)]
@@ -318,19 +318,16 @@ const EFFECT_REFUSAL_FIXTURES: &[&str] = &[
 fn effect_refusing_fragments() -> &'static [(&'static str, &'static str)] {
     &[
         (
-            "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  effects:\n    \
-             eq: low_freq=500Hz, low_gain=24dB, high_freq=500Hz, high_gain=-24dB\n",
+            "@track reference | instrument: audio/clip\n  mix: | vol: -3dB\n  effects:\n    eq: low_freq=500Hz, low_gain=24dB, high_freq=500Hz, high_gain=-24dB\n",
             "Parse error: Syntax error at line 8, column 5: expected effect_entry",
         ),
         (
-            "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  effects:\n    - eq\n      \
-             low_freq: 500Hz\n",
+            "@track reference | instrument: audio/clip\n  mix: | vol: -3dB\n  effects:\n    - eq\n      low_freq: 500Hz\n",
             "Parse error: Syntax error at line 9, column 7: \
              expected EOI, top_level_block, track_content, or effect_entry",
         ),
         (
-            "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  \
-             effects: eq(low_freq=500Hz, low_gain=24dB)\n",
+            "@track reference | instrument: audio/clip\n  mix: | vol: -3dB\n  effects: eq(low_freq=500Hz, low_gain=24dB)\n",
             "Parse error: Syntax error at line 7, column 12: expected effect_entry",
         ),
         (
@@ -561,8 +558,7 @@ mod tests {
     fn the_parse_refusal_fixture_matches_the_parser() {
         // Same shape and line/column a live model hit: the wrapper adds four
         // lines, so the offending token is line 8, column 5.
-        let dsl = "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  \
-                   @phrase test [1:1 - 5:1]\n    H4 q mf\n";
+        let dsl = "@track reference | instrument: audio/clip\n  mix: | vol: -3dB\n  @phrase test [1:1 - 5:1]\n    H4 q mf\n";
         let wrapper = format!("@project\n  tempo: 120\n  time_signature: 4/4\n\n{dsl}");
         let error = match oc_dsl::parse(&wrapper) {
             Ok(_) => panic!("the live refusal no longer reproduces"),
@@ -604,8 +600,7 @@ mod tests {
     /// A malformed effect parameter selects the specific syntax remedy.
     #[test]
     fn the_effect_param_refusal_the_parser_produces_names_the_effects_skill() {
-        let dsl = "@track reference | instrument: audio/clip\n  mix: vol=-3dB\n  \
-                   effects:\n    - eq:\n        low_freq: 300Hz\n";
+        let dsl = "@track reference | instrument: audio/clip\n  mix: | vol: -3dB\n  effects:\n    - eq:\n        low_freq: 300Hz\n";
         let wrapper = format!("@project\n  tempo: 120\n  time_signature: 4/4\n\n{dsl}");
         let error = match oc_dsl::parse(&wrapper) {
             Ok(_) => panic!("the effect_param refusal no longer reproduces"),

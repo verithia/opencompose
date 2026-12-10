@@ -5,9 +5,7 @@ const SOURCE: &str = r#"@project "Gliss"
   tempo: 120
   time_signature: 4/4
 
-@preset tone
-  source: builtin
-  plugin: "builtin.open_synth"
+@preset tone | source: builtin, plugin: "builtin.open_synth"
 
 @track lead | preset: tone, instrument: synth/lead_saw
   @phrase slide [1:1 - 2:1]

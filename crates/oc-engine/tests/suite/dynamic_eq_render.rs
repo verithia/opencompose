@@ -16,7 +16,7 @@ const PROJECT: &str = r#"@ocp "0.2.0"
   params: {frequency: 220, amplitude: 0.35, waveform: 0}
 
 @track tone | preset: tone, instrument: synth/lead_square
-  mix: vol=-3dB
+  mix: | vol: -3dB
   @phrase four_bars [1:1 - 5:1]
     C4 w mf
     C4 w mf

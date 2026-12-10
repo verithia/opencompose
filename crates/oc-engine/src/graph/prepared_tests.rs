@@ -14,15 +14,15 @@ fn project() -> Project {
 @track key | instrument: drums/kick
   effects:
     - gain: factor=0.75
-  mix: send(a=25%)
+  mix: | send(a: 25%)
 @track audio | instrument: synth/lead
   effects:
     - compression: threshold=-18dB, ratio=4, attack=5ms, release=80ms, sidechain=key
-  mix: send(a=40%)
+  mix: | send(a: 40%)
 @track controlled | instrument: synth/lead
   effects:
     - compression: threshold=-18dB, ratio=2, attack=5ms, release=80ms
-  mix: control(env=-12dB)
+  mix: | control(env: -12dB)
 @bus a
   routes: [b, master]
   effects:
@@ -272,7 +272,7 @@ fn prepared_graph_plans_compensation_after_device_preparation() {
 #[test]
 fn prepared_graph_aligns_a_fir_eq_return_with_its_dry_parallel_path() {
     let project = oc_dsl::parse(
-        "@project\n@track pulse | instrument: synth/lead\n  mix: pan_law=balance, output=fork\n@bus fork\n  routes: [wet, master]\n@bus wet\n  routes: [master]\n  effects:\n    - dynamic_eq: oversample_fir=true\n",
+        "@project\n@track pulse | instrument: synth/lead\n  mix: | pan_law: balance, output: fork\n@bus fork\n  routes: [wet, master]\n@bus wet\n  routes: [master]\n  effects:\n    - dynamic_eq: oversample_fir=true\n",
     )
     .unwrap();
     oc_dsl::validate(&project).unwrap();
@@ -523,8 +523,7 @@ impl AudioEffect for BorrowedDispatchProbe {
 #[test]
 fn borrowed_effect_chain_dispatch_preserves_mapped_main_key_control_offsets_without_heap_operations()
  {
-    let project =
-        oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:3 60\n").unwrap();
     let clock = Arc::new(oc_dsl::timing::ProjectClock::new(&project.properties).unwrap());
     let weak = Arc::downgrade(&clock);
     let transport = PluginTransport::new(47_936, RATE, 120.0).with_clock(clock);
@@ -658,8 +657,7 @@ impl AudioEffect for RampDispatchProbe {
 
 #[test]
 fn pending_parameter_ramps_preserve_main_key_control_spans_and_tempo_seams_without_heap_work() {
-    let project =
-        oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:3 60\n").unwrap();
     let clock = Arc::new(oc_dsl::timing::ProjectClock::new(&project.properties).unwrap());
     let owner = PluginTransport::new(47_934, RATE, 120.0).with_clock(clock);
     let total = crate::touch::release_fade_samples(RATE);
