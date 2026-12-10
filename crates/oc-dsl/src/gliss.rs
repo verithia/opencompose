@@ -184,10 +184,12 @@ mod tests {
 
     fn note(start_beat: f64, pitch: &str, rest: bool) -> NoteEvent {
         NoteEvent {
+            position: None,
             start_beat,
             explicit_position: true,
             pitch: Pitch::from_text(pitch).unwrap(),
             duration: Duration {
+                exact: None,
                 base: crate::ast::BaseDuration::Quarter,
                 dots: 0,
                 triplet: false,

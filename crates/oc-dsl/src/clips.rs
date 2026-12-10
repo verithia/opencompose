@@ -167,9 +167,9 @@ pub struct ClipRef<'a> {
 impl<'a> ClipRef<'a> {
     fn new(key: ClipKey, payload: ClipPayload<'a>) -> Self {
         let (kind, time_range) = match payload {
-            ClipPayload::Pattern(clip) => (ClipKind::Pattern, Some(clip.time_range)),
-            ClipPayload::Audio(clip) => (ClipKind::Audio, Some(clip.time_range)),
-            ClipPayload::Automation(lane) => (ClipKind::Automation, lane.time_range),
+            ClipPayload::Pattern(clip) => (ClipKind::Pattern, Some(clip.time_range.clone())),
+            ClipPayload::Audio(clip) => (ClipKind::Audio, Some(clip.time_range.clone())),
+            ClipPayload::Automation(lane) => (ClipKind::Automation, lane.time_range.clone()),
         };
         Self {
             key,

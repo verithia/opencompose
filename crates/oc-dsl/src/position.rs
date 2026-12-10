@@ -1,0 +1,2714 @@
+//! Authored positions: one bounded expression grammar for project labels,
+//! clip-local event positions and original-file time.
+//!
+//! The parser evaluates musical terms into exact rationals and elapsed time
+//! into exact decimals. Conversion to seconds or quarter floats happens only at
+//! the scheduling boundary.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ast::{ProjectProperties, TimeSignature};
+use crate::units::{
+    ExactDecimal, LengthValue, MAX_COEFFICIENT, MAX_DENOMINATOR, MAX_POSITION_TERMS, Rational,
+    UnitError, UnitKind, canonical_ordinal, dotted, near_miss_suggestion, parse_unit,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+/// Where an authored position is read.
+pub enum PositionContext {
+    /// Project time: bars and beats are allowed, time terms follow the project clock.
+    Project,
+    /// Clip content: no bar:beat; time terms follow the placement's tempo.
+    Clip,
+    /// Original-file time (sample envelope and tune notes): seconds/ms only.
+    SourceTime,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// A located position failure; callers add the document line and column.
+pub struct PositionError {
+    /// Byte offset inside the parsed position token or range body.
+    pub offset: usize,
+    /// Player-facing sentence, including any quoted rewrite hint.
+    pub message: String,
+}
+
+impl PositionError {
+    fn new(offset: usize, message: impl Into<String>) -> Self {
+        Self {
+            offset,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for PositionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PositionError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+/// Exact components of an authored expression that the legacy bar/beat fields
+/// alone cannot represent.
+pub struct PositionExact {
+    /// Signed musical residual in quarters; for an anchored position this is
+    /// added to the bar/beat anchor, otherwise it is the whole musical part.
+    pub musical: Rational,
+    /// Signed elapsed-time part in seconds.
+    pub time: ExactDecimal,
+    /// The bar/beat fields are an anchor rather than a legacy resolved position.
+    pub anchored: bool,
+    /// At least one musical term (or a lone bare number) was authored.
+    pub has_musical: bool,
+    /// At least one elapsed-time term was authored.
+    pub has_time: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+/// One authored position expression, resolved exactly or held as a legacy
+/// resolved bar/beat for JSON and engine-created values.
+///
+/// `bar`, `beat` and `subdivision` keep the legacy resolved shape so existing
+/// readers continue to compile. New expressions carry `exact` and optionally
+/// the authored spelling; `BarBeat` remains an alias of this type.
+pub struct Position {
+    pub bar: u32,
+    pub beat: u32,
+    pub subdivision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<Box<PositionExact>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored: Option<Box<str>>,
+}
+
+impl fmt::Debug for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Position")
+            .field("bar", &self.bar)
+            .field("beat", &self.beat)
+            .field("subdivision", &self.subdivision)
+            .field("exact", &self.exact)
+            .field("authored", &self.authored)
+            .finish()
+    }
+}
+
+impl PartialEq for Position {
+    fn eq(&self, other: &Self) -> bool {
+        if self.bar == other.bar
+            && self.beat == other.beat
+            && self.subdivision == other.subdivision
+            && self.exact == other.exact
+        {
+            return true;
+        }
+        if self.exact.is_none() && other.exact.is_none() {
+            return false;
+        }
+        self.default_meter_key() == other.default_meter_key()
+    }
+}
+
+impl Position {
+    /// A meter-independent key used to compare legacy resolved subdivisions
+    /// with an equivalent authored expression after a canonical round trip.
+    /// Both sides use the default 4/4 meter; equal expressions share their
+    /// bar/beat/residual exactly, while project-meter semantics are resolved
+    /// by [`Self::resolve_musical_exact`].
+    fn default_meter_key(&self) -> (Rational, crate::units::ExactDecimal) {
+        let meters = ExactMeterMap::from_properties(None);
+        match self.exact.as_deref() {
+            None => {
+                let quarters = meters
+                    .anchor_quarters(self.bar, self.beat, self.subdivision)
+                    .unwrap_or_else(|_| Rational::zero());
+                (quarters, ExactDecimal::zero())
+            }
+            Some(exact) => {
+                let quarters = if exact.anchored {
+                    meters
+                        .anchor_quarters(self.bar, self.beat, 0)
+                        .ok()
+                        .and_then(|anchor| anchor.checked_add(exact.musical).ok())
+                        .unwrap_or(exact.musical)
+                } else {
+                    exact.musical
+                };
+                (quarters, exact.time)
+            }
+        }
+    }
+}
+
+impl Position {
+    /// A legacy resolved bar/beat position with a 0..3 subdivision.
+    pub fn new(bar: u32, beat: u32, subdivision: u32) -> Self {
+        Self {
+            bar,
+            beat,
+            subdivision,
+            exact: None,
+            authored: None,
+        }
+    }
+
+    /// An exact project bar/beat anchor plus a signed quarter residual.
+    pub fn anchored_quarters(bar: u32, beat: u32, residual: Rational) -> Self {
+        Self {
+            bar,
+            beat,
+            subdivision: 0,
+            exact: Some(Box::new(PositionExact {
+                musical: residual,
+                time: ExactDecimal::zero(),
+                anchored: true,
+                has_musical: true,
+                has_time: false,
+            })),
+            authored: None,
+        }
+    }
+
+    /// An exact clip-local quarter position (GUI-generated, no authored text).
+    pub fn from_quarters(quarters: Rational) -> Self {
+        Self {
+            bar: 1,
+            beat: 1,
+            subdivision: 0,
+            exact: Some(Box::new(PositionExact {
+                musical: quarters,
+                time: ExactDecimal::zero(),
+                anchored: false,
+                has_musical: true,
+                has_time: false,
+            })),
+            authored: None,
+        }
+    }
+
+    /// An exact elapsed-time position (GUI-generated, no authored text).
+    pub fn from_seconds(seconds: ExactDecimal) -> Self {
+        Self {
+            bar: 1,
+            beat: 1,
+            subdivision: 0,
+            exact: Some(Box::new(PositionExact {
+                musical: Rational::zero(),
+                time: seconds,
+                anchored: false,
+                has_musical: false,
+                has_time: true,
+            })),
+            authored: None,
+        }
+    }
+
+    /// Whether this is the legacy resolved bar/beat shape.
+    pub fn is_legacy(&self) -> bool {
+        self.exact.is_none()
+    }
+
+    /// The authored spelling, when the value came from text.
+    pub fn authored_text(&self) -> Option<&str> {
+        self.authored.as_deref()
+    }
+
+    /// Exact components when present.
+    pub fn exact(&self) -> Option<PositionExact> {
+        self.exact.as_deref().copied()
+    }
+
+    /// Whether this position is anchored to project bar/beat notation.
+    pub fn is_anchored(&self) -> bool {
+        self.exact.as_deref().is_none_or(|exact| exact.anchored)
+    }
+
+    /// Convert to a resolved notated bar/beat position for MIDI wire and
+    /// readers that consume the legacy shape. Residuals that do not fit the
+    /// 0..3 subdivision are refused instead of rounded.
+    pub fn to_resolved_bar_beat(
+        &self,
+        properties: Option<&ProjectProperties>,
+    ) -> Result<Self, String> {
+        if self.is_legacy() {
+            return Ok(self.clone());
+        }
+        let meters = ExactMeterMap::from_properties(properties);
+        let quarters = self.resolve_musical_exact(properties)?;
+        let (bar, beat, residual) = meters.bar_beat_floor(quarters)?;
+        if residual.is_zero() {
+            return Ok(Self::new(bar, beat, 0));
+        }
+        let signature = meters
+            .meter_at_bar(bar)
+            .ok_or("bars and beats are 1-based")?;
+        let denominator = i128::from(signature.denominator.max(1));
+        let beat_quarters = Rational::new(4, denominator).map_err(|error| error.to_string())?;
+        let subdivision = residual
+            .checked_mul(Rational::from_i128(4))
+            .and_then(|value| value.checked_div(beat_quarters))
+            .map_err(|error| error.to_string())?;
+        if subdivision.denominator() != 1 || !(0..4).contains(&subdivision.numerator()) {
+            return Err("position is not representable on the notated subdivision grid".into());
+        }
+        Ok(Self::new(bar, beat, subdivision.numerator() as u32))
+    }
+
+    /// Resolve the musical component to exact quarter notes relative to the
+    /// project origin. `properties` supplies the meter map; absent means 4/4.
+    pub fn resolve_musical_exact(
+        &self,
+        properties: Option<&ProjectProperties>,
+    ) -> Result<Rational, String> {
+        let meters = ExactMeterMap::from_properties(properties);
+        match self.exact.as_deref() {
+            None => meters.anchor_quarters(self.bar, self.beat, self.subdivision),
+            Some(exact) if exact.anchored => {
+                let anchor = meters.anchor_quarters(self.bar, self.beat, 0)?;
+                anchor
+                    .checked_add(exact.musical)
+                    .map_err(|error| error.to_string())
+            }
+            Some(exact) => Ok(exact.musical),
+        }
+    }
+
+    /// Resolve the time-only component; empty for a purely musical position.
+    pub fn time_terms(&self) -> Option<ExactDecimal> {
+        let exact = self.exact.as_deref()?;
+        exact.has_time.then_some(exact.time)
+    }
+
+    /// Resolve an exact clip-local quarter coordinate using the placement tempo.
+    pub fn resolve_clip_quarters(
+        &self,
+        _properties: Option<&ProjectProperties>,
+        bpm: Rational,
+    ) -> Result<Rational, String> {
+        let exact = self
+            .exact
+            .as_deref()
+            .ok_or_else(|| "a legacy bar:beat cannot be used as clip content".to_string())?;
+        if exact.anchored {
+            return Err("bar:beat is project time, not clip content".into());
+        }
+        let mut quarters = exact.musical;
+        if exact.has_time {
+            if bpm.is_zero() || bpm.is_negative() {
+                return Err("placement tempo must be positive".into());
+            }
+            let seconds = exact
+                .time
+                .to_rational()
+                .map_err(|error| error.to_string())?;
+            let converted = seconds
+                .checked_mul(bpm)
+                .and_then(|value| value.checked_div(Rational::from_i128(60)))
+                .map_err(|error| error.to_string())?;
+            quarters = quarters
+                .checked_add(converted)
+                .map_err(|error| error.to_string())?;
+        }
+        if quarters.is_negative() {
+            return Err("position must not be negative".into());
+        }
+        Ok(quarters)
+    }
+
+    /// Exact elapsed seconds for a clip-local position at `bpm`.
+    pub fn resolve_clip_seconds(
+        &self,
+        properties: Option<&ProjectProperties>,
+        bpm: Rational,
+    ) -> Result<Rational, String> {
+        let quarters = self.resolve_clip_quarters(properties, bpm)?;
+        quarters
+            .checked_mul(Rational::from_i128(60))
+            .and_then(|value| value.checked_div(bpm))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Canonical spelling for a context; authored text wins when present.
+    pub fn canonical_text(
+        &self,
+        context: PositionContext,
+        properties: Option<&ProjectProperties>,
+    ) -> String {
+        if let Some(authored) = &self.authored {
+            return authored.to_string();
+        }
+        let Some(exact) = self.exact.as_deref() else {
+            if self.subdivision == 0 {
+                return format!("{}:{}", self.bar, self.beat);
+            }
+            let meters = ExactMeterMap::from_properties(properties);
+            if let Ok(quarters) = meters.anchor_quarters(self.bar, self.beat, self.subdivision) {
+                return format_project_quarters(
+                    quarters,
+                    Rational::zero(),
+                    false,
+                    false,
+                    ExactDecimal::zero(),
+                    false,
+                    &meters,
+                );
+            }
+            return format!("{}:{}:{}", self.bar, self.beat, self.subdivision);
+        };
+        let exact = *exact;
+        match context {
+            PositionContext::SourceTime => format_time_terms(exact.time),
+            PositionContext::Clip => {
+                if exact.anchored {
+                    let meters = ExactMeterMap::from_properties(properties);
+                    let anchor = meters
+                        .anchor_quarters(self.bar, self.beat, 0)
+                        .unwrap_or_else(|_| Rational::zero());
+                    let quarters = anchor.checked_add(exact.musical).unwrap_or(exact.musical);
+                    return format_project_quarters(
+                        quarters,
+                        exact.musical,
+                        true,
+                        true,
+                        exact.time,
+                        exact.has_time,
+                        &meters,
+                    );
+                }
+                format_clip_parts(exact.musical, exact.time, exact.has_time)
+            }
+            PositionContext::Project => {
+                let meters = ExactMeterMap::from_properties(properties);
+                if exact.anchored {
+                    let residual = exact.musical;
+                    let mut text = format!("{}:{}", self.bar, self.beat);
+                    if !residual.is_zero() {
+                        append_residual(&mut text, residual);
+                    }
+                    if exact.has_time {
+                        append_time(&mut text, exact.time);
+                    }
+                    return text;
+                }
+                if !exact.has_musical && exact.has_time {
+                    return format_time_terms(exact.time);
+                }
+                let quarters = exact.musical;
+                format_project_quarters(
+                    quarters,
+                    quarters,
+                    false,
+                    exact.has_musical,
+                    exact.time,
+                    exact.has_time,
+                    &meters,
+                )
+            }
+        }
+    }
+
+    /// Canonical clip-local spelling (no leading `@`).
+    pub fn canonical_clip_text(&self) -> String {
+        self.canonical_text(PositionContext::Clip, None)
+    }
+
+    /// Canonical project spelling (no leading `@`).
+    pub fn canonical_project_text(&self, properties: Option<&ProjectProperties>) -> String {
+        self.canonical_text(PositionContext::Project, properties)
+    }
+
+    /// Parse one position expression (`@` is not included).
+    pub fn parse(
+        input: &str,
+        context: PositionContext,
+        properties: Option<&ProjectProperties>,
+    ) -> Result<Self, PositionError> {
+        parse_position(input, context, properties)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MeterSpan {
+    bar: u32,
+    start: Rational,
+    signature: TimeSignature,
+}
+
+#[derive(Clone, Debug)]
+/// Exact meter map built from a project's base meter and meter map.
+pub struct ExactMeterMap {
+    spans: Vec<MeterSpan>,
+}
+
+impl ExactMeterMap {
+    /// Build from project properties. Malformed map points stay readable; the
+    /// validator reports those separately.
+    pub fn from_properties(properties: Option<&ProjectProperties>) -> Self {
+        let base = properties
+            .map(|p| p.time_signature)
+            .unwrap_or(TimeSignature {
+                numerator: 4,
+                denominator: 4,
+            });
+        let mut spans = vec![MeterSpan {
+            bar: 1,
+            start: Rational::zero(),
+            signature: base,
+        }];
+        if let Some(properties) = properties {
+            for point in &properties.time_sig_map {
+                let signature = TimeSignature {
+                    numerator: point.numerator,
+                    denominator: point.denominator,
+                };
+                if point.position.bar == 0 {
+                    continue;
+                }
+                let previous = spans
+                    .iter()
+                    .rev()
+                    .find(|span| span.bar < point.position.bar)
+                    .cloned();
+                let Some(previous) = previous else {
+                    if point.position.bar == 1 {
+                        spans[0].signature = signature;
+                    }
+                    continue;
+                };
+                let bar_length = match bar_quarters(previous.signature) {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                };
+                let bars = Rational::from_i128(i128::from(point.position.bar - previous.bar));
+                let Some(start) = bars
+                    .checked_mul(bar_length)
+                    .ok()
+                    .and_then(|delta| previous.start.checked_add(delta).ok())
+                else {
+                    continue;
+                };
+                spans.push(MeterSpan {
+                    bar: point.position.bar,
+                    start,
+                    signature,
+                });
+            }
+        }
+        Self { spans }
+    }
+
+    /// Build from explicit `(bar, quarter-start, signature)` spans.
+    pub fn from_spans(spans: Vec<(u32, Rational, TimeSignature)>) -> Self {
+        let mut sorted = spans;
+        sorted.sort_by_key(|entry| entry.0);
+        let spans = if sorted.is_empty() {
+            vec![MeterSpan {
+                bar: 1,
+                start: Rational::zero(),
+                signature: TimeSignature {
+                    numerator: 4,
+                    denominator: 4,
+                },
+            }]
+        } else {
+            sorted
+                .into_iter()
+                .map(|(bar, start, signature)| MeterSpan {
+                    bar,
+                    start,
+                    signature,
+                })
+                .collect()
+        };
+        Self { spans }
+    }
+
+    /// Whether the map has a valid span for this bar.
+    fn span_at(&self, bar: u32) -> Option<&MeterSpan> {
+        if bar == 0 {
+            return None;
+        }
+        self.spans.iter().rev().find(|span| span.bar <= bar)
+    }
+
+    /// Exact quarter position of a legacy/anchored bar, beat and 0..3
+    /// subdivision in the meter in effect at that bar.
+    pub fn anchor_quarters(
+        &self,
+        bar: u32,
+        beat: u32,
+        subdivision: u32,
+    ) -> Result<Rational, String> {
+        let span = self
+            .span_at(bar)
+            .ok_or_else(|| "bars and beats are 1-based".to_string())?;
+        if beat == 0 {
+            return Err("bars and beats are 1-based".into());
+        }
+        if beat > u32::from(span.signature.numerator) {
+            return Err("position must be inside its notated bar (subdivision 0..3)".into());
+        }
+        if subdivision >= 4 {
+            return Err("a beat holds subdivisions 0-3".into());
+        }
+        let denominator = i128::from(span.signature.denominator.max(1));
+        let beat_quarters = Rational::new(4, denominator).map_err(|error| error.to_string())?;
+        let bar_length = bar_quarters(span.signature).map_err(|error| error.to_string())?;
+        let bars = Rational::from_i128(i128::from(bar - span.bar));
+        let beat_offset = Rational::from_i128(i128::from(beat - 1)).checked_add(
+            Rational::new(i128::from(subdivision), 4).map_err(|error| error.to_string())?,
+        );
+        let beat_offset = beat_offset.map_err(|error| error.to_string())?;
+        let result = bars
+            .checked_mul(bar_length)
+            .and_then(|value| value.checked_add(span.start))
+            .and_then(|value| {
+                beat_offset
+                    .checked_mul(beat_quarters)
+                    .and_then(|offset| value.checked_add(offset))
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(result)
+    }
+
+    /// Meter in effect at a one-indexed bar.
+    pub fn meter_at_bar(&self, bar: u32) -> Option<TimeSignature> {
+        self.span_at(bar).map(|span| span.signature)
+    }
+
+    /// Convert an exact quarter position to the notated bar and beat floor
+    /// (subdivision always zero) plus the nonnegative residual.
+    pub fn bar_beat_floor(&self, quarter: Rational) -> Result<(u32, u32, Rational), String> {
+        if quarter.is_negative() {
+            return Err("position must not be negative".into());
+        }
+        let mut chosen = &self.spans[0];
+        for span in &self.spans {
+            if span.start <= quarter {
+                chosen = span;
+            } else {
+                break;
+            }
+        }
+        let length = bar_quarters(chosen.signature).map_err(|error| error.to_string())?;
+        let relative = quarter
+            .checked_sub(chosen.start)
+            .map_err(|error| error.to_string())?;
+        let bars = floor_div(relative, length)?;
+        let bar = chosen
+            .bar
+            .checked_add(u32::try_from(bars).map_err(|_| "bar overflow")?)
+            .ok_or("bar overflow")?;
+        let after_bars = relative
+            .checked_sub(
+                Rational::from_i128(bars)
+                    .checked_mul(length)
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        let denominator = i128::from(chosen.signature.denominator.max(1));
+        let beat_quarters = Rational::new(4, denominator).map_err(|error| error.to_string())?;
+        let beat_index = floor_div(after_bars, beat_quarters)?;
+        let beat = u32::try_from(beat_index + 1).map_err(|_| "beat overflow")?;
+        if beat > u32::from(chosen.signature.numerator) {
+            return Err("bar subdivision overflows its meter".into());
+        }
+        let residual = after_bars
+            .checked_sub(
+                Rational::from_i128(beat_index)
+                    .checked_mul(beat_quarters)
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok((bar, beat, residual))
+    }
+}
+
+fn floor_div(value: Rational, unit: Rational) -> Result<i128, String> {
+    let quotient = value.checked_div(unit).map_err(|error| error.to_string())?;
+    let mut floor = quotient.numerator() / quotient.denominator();
+    if quotient.is_negative() && quotient.numerator() % quotient.denominator() != 0 {
+        floor -= 1;
+    }
+    Ok(floor)
+}
+
+fn bar_quarters(signature: TimeSignature) -> Result<Rational, UnitError> {
+    Rational::new(
+        i128::from(signature.numerator) * 4,
+        i128::from(signature.denominator.max(1)),
+    )
+}
+
+fn format_clip_parts(musical: Rational, time: ExactDecimal, has_time: bool) -> String {
+    if !has_time {
+        return format_clip_quarters(musical);
+    }
+    if musical.is_zero() && !time.is_negative() {
+        return format_time_terms(time);
+    }
+    let mut text = format_musical_unit_term(musical, "");
+    append_time(&mut text, time);
+    text
+}
+
+fn format_clip_quarters(quarters: Rational) -> String {
+    if let Some(decimal) = quarters.decimal_text_with_limit(4) {
+        return decimal;
+    }
+    format!("{}/{}q", quarters.numerator(), quarters.denominator())
+}
+
+fn format_musical_unit_term(quarters: Rational, existing_sign: &str) -> String {
+    let magnitude = if quarters.is_negative() {
+        quarters.abs().unwrap_or(quarters)
+    } else {
+        quarters
+    };
+    let mut text = String::new();
+    if quarters.is_negative() && existing_sign != "-" {
+        text.push('-');
+    }
+    if magnitude.denominator() == 1 {
+        let mut out = text;
+        out.push_str(&magnitude.numerator().to_string());
+        out.push('q');
+        return out;
+    }
+    let mut out = text;
+    out.push_str(&format!(
+        "{}/{}q",
+        magnitude.numerator(),
+        magnitude.denominator()
+    ));
+    out
+}
+
+fn append_residual(text: &mut String, residual: Rational) {
+    if residual.is_zero() {
+        return;
+    }
+    let negative = residual.is_negative();
+    let magnitude = residual.abs().unwrap_or(residual);
+    let (unit, count) = largest_exact_unit(magnitude);
+    let sign = if negative { '-' } else { '+' };
+    if count == 1 {
+        text.push_str(&format!("{sign}{unit}"));
+    } else {
+        text.push_str(&format!("{sign}{count}*{unit}"));
+    }
+}
+
+fn append_time(text: &mut String, time: ExactDecimal) {
+    if time.is_zero() && !time.is_negative() {
+        return;
+    }
+    let negative = time.is_negative();
+    let magnitude = if negative {
+        time.checked_neg().unwrap_or(time)
+    } else {
+        time
+    };
+    let sign = if negative { '-' } else { '+' };
+    text.push(sign);
+    text.push_str(&format_time_magnitude(magnitude));
+}
+
+fn format_time_terms(time: ExactDecimal) -> String {
+    if time.is_negative() {
+        let magnitude = time.checked_neg().unwrap_or(time);
+        return format!("-{}", format_time_magnitude(magnitude));
+    }
+    format_time_magnitude(time)
+}
+
+fn format_time_magnitude(time: ExactDecimal) -> String {
+    let seconds = time.to_plain_string();
+    // Whole milliseconds below one second read naturally as milliseconds.
+    if let Ok(rational) = time.to_rational()
+        && let Ok(millis) = rational.checked_mul(Rational::from_i128(1000))
+        && millis.denominator() == 1
+        && millis.is_positive()
+        && millis.numerator() < 1000
+    {
+        return format!("{}ms", millis.numerator());
+    }
+    format!("{seconds}s")
+}
+
+fn largest_exact_unit(residual: Rational) -> (String, i128) {
+    // Prefer w/h/q where they divide exactly, then ordinals by decreasing value.
+    let mut best: Option<(Rational, String, i128)> = None;
+    let candidates: [(i128, i128, &str); 3] = [(4, 1, "w"), (2, 1, "h"), (1, 1, "q")];
+    for (num, den, name) in candidates {
+        if let Ok(unit) = Rational::new(num, den)
+            && let Ok(quotient) = residual.checked_div(unit)
+            && quotient.denominator() == 1
+            && quotient.numerator() > 0
+        {
+            let count = quotient.numerator();
+            let better = best
+                .as_ref()
+                .map(|(best_unit, _, _)| unit > *best_unit)
+                .unwrap_or(true);
+            if better {
+                best = Some((unit, name.to_string(), count));
+            }
+        }
+    }
+    for n in 1..=MAX_DENOMINATOR as u32 {
+        if let Ok(unit) = Rational::new(4, i128::from(n))
+            && let Ok(quotient) = residual.checked_div(unit)
+            && quotient.denominator() == 1
+            && quotient.numerator() > 0
+        {
+            let count = quotient.numerator();
+            let better = best
+                .as_ref()
+                .map(|(best_unit, _, _)| unit > *best_unit)
+                .unwrap_or(true);
+            if better {
+                best = Some((unit, canonical_ordinal(n), count));
+            }
+        }
+    }
+    if let Some((_, name, count)) = best {
+        return (name, count);
+    }
+    // No single unit divides the residual exactly; keep the exact quarter fraction.
+    (
+        format!("{}/{}q", residual.numerator(), residual.denominator()),
+        1,
+    )
+}
+
+fn format_project_quarters(
+    quarters: Rational,
+    _musical_hint: Rational,
+    _anchored: bool,
+    _has_musical: bool,
+    time: ExactDecimal,
+    has_time: bool,
+    meters: &ExactMeterMap,
+) -> String {
+    let mut text = if let Ok((bar, beat, residual)) = meters.bar_beat_floor(quarters) {
+        let mut base = format!("{bar}:{beat}");
+        if !residual.is_zero() {
+            append_residual(&mut base, residual);
+        }
+        base
+    } else {
+        format_clip_quarters(quarters)
+    };
+    if has_time {
+        append_time(&mut text, time);
+    }
+    text
+}
+
+#[derive(Clone, Debug)]
+struct ParsedTerm {
+    musical: Rational,
+    time: ExactDecimal,
+    has_musical: bool,
+    has_time: bool,
+    /// Replacement spelling when the authored form needed normalization.
+    normalized: Option<String>,
+    start: usize,
+    end: usize,
+}
+
+fn scan_number(text: &str, start: usize) -> Result<(Rational, usize, bool), PositionError> {
+    let bytes = text.as_bytes();
+    let mut index = start;
+    if index >= bytes.len() || !bytes[index].is_ascii_digit() {
+        return Err(PositionError::new(start, "expected a number"));
+    }
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    let mut decimal = false;
+    if index < bytes.len() && bytes[index] == b'.' {
+        decimal = true;
+        index += 1;
+        if index >= bytes.len() || !bytes[index].is_ascii_digit() {
+            return Err(PositionError::new(index, "expected digits after `.`"));
+        }
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+    }
+    let slice = &text[start..index];
+    let value =
+        Rational::parse_decimal(slice).map_err(|error| PositionError::new(start, error.message))?;
+    Ok((value, index, decimal))
+}
+
+struct ParsedExpression {
+    musical: Rational,
+    time: ExactDecimal,
+    has_musical: bool,
+    has_time: bool,
+    authored: String,
+}
+
+fn parse_position_terms(
+    text: &str,
+    start: usize,
+    context: PositionContext,
+    properties: Option<&ProjectProperties>,
+    anchor: Option<(u32, u32)>,
+) -> Result<ParsedExpression, PositionError> {
+    let mut cursor = start;
+    let mut musical = Rational::zero();
+    let mut time = ExactDecimal::zero();
+    let mut has_musical = false;
+    let mut has_time = false;
+    if anchor.is_some() {
+        has_musical = true;
+    }
+    let mut terms_seen = 0_usize;
+    let mut normalized_edits: Vec<(usize, usize, String)> = Vec::new();
+
+    while cursor < text.len() {
+        let operator = text.as_bytes()[cursor];
+        let sign: i128;
+        if operator == b'+' {
+            sign = 1;
+            cursor += 1;
+        } else if operator == b'-' {
+            sign = -1;
+            cursor += 1;
+        } else if anchor.is_some() || terms_seen > 0 {
+            return Err(PositionError::new(
+                cursor,
+                format!("expected `+` or `-` before `{}`", &text[cursor..]),
+            ));
+        } else {
+            sign = 1;
+        }
+        if cursor >= text.len() {
+            return Err(PositionError::new(
+                cursor,
+                "expected a term after the operator",
+            ));
+        }
+        terms_seen += 1;
+        if terms_seen > MAX_POSITION_TERMS {
+            return Err(PositionError::new(
+                cursor,
+                format!("a position has at most {MAX_POSITION_TERMS} terms"),
+            ));
+        }
+        let term = parse_one_term(text, cursor, context)?;
+        if let Some(normalized) = &term.normalized {
+            normalized_edits.push((term.start, term.end, normalized.clone()));
+        }
+        if term.has_musical {
+            has_musical = true;
+            let signed = if sign < 0 {
+                term.musical
+                    .checked_neg()
+                    .map_err(|error| PositionError::new(term.start, error.message))?
+            } else {
+                term.musical
+            };
+            musical = musical
+                .checked_add(signed)
+                .map_err(|error| PositionError::new(term.start, error.message))?;
+        }
+        if term.has_time {
+            has_time = true;
+            let signed = if sign < 0 {
+                term.time
+                    .checked_neg()
+                    .map_err(|error| PositionError::new(term.start, error.message))?
+            } else {
+                term.time
+            };
+            time = time
+                .checked_add(signed)
+                .map_err(|error| PositionError::new(term.start, error.message))?;
+        }
+        cursor = term.end;
+        if cursor < text.len() && text.as_bytes()[cursor] != b'+' && text.as_bytes()[cursor] != b'-'
+        {
+            return Err(PositionError::new(
+                cursor,
+                format!("unexpected `{}` in position", &text[cursor..]),
+            ));
+        }
+    }
+    if terms_seen == 0 {
+        return Err(PositionError::new(start, "expected a position expression"));
+    }
+
+    // Apply normalizations (currently the unreadable `3/8th` rewrite).
+    let mut authored = text.to_string();
+    for (term_start, term_end, replacement) in normalized_edits.into_iter().rev() {
+        if term_start >= start && term_end <= authored.len() {
+            authored.replace_range(term_start..term_end, &replacement);
+        }
+    }
+
+    // Negative results are refused before the value reaches the clock. An
+    // anchored residual may be negative while the resolved anchor is positive;
+    // the caller checks the combined value.
+    if anchor.is_none()
+        && ((!has_time && musical.is_negative()) || (!has_musical && time.is_negative()))
+    {
+        return Err(PositionError::new(start, "a position must not be negative"));
+    }
+    if context == PositionContext::SourceTime && has_musical {
+        return Err(PositionError::new(
+            start,
+            "source-time positions take seconds or milliseconds only",
+        ));
+    }
+    if matches!(context, PositionContext::Clip | PositionContext::SourceTime) && anchor.is_some() {
+        // Handled in caller with the meter map for the hint.
+    }
+    let _ = properties;
+    Ok(ParsedExpression {
+        musical,
+        time,
+        has_musical,
+        has_time,
+        authored,
+    })
+}
+
+fn parse_one_term(
+    text: &str,
+    start: usize,
+    context: PositionContext,
+) -> Result<ParsedTerm, PositionError> {
+    let bytes = text.as_bytes();
+    let cursor = start;
+
+    // Parentheses are refused with the exact rewrite hint.
+    if bytes.get(cursor) == Some(&b'(')
+        || text[cursor..].contains('(')
+        || text[cursor..].contains(')')
+    {
+        return Err(PositionError::new(
+            cursor,
+            "parentheses are not allowed in positions; write `16/3q` or `5q+12th`",
+        ));
+    }
+
+    // Multiple digits/multiplier forms.
+    if cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+        // Legacy unreadable form: `3/8th` -> (3 / 8) * 8th = 3/16q.
+        if let Some(legacy) = parse_legacy_divided_ordinal(text, cursor)? {
+            let mut term = legacy.term;
+            term.start = start;
+            term.end = legacy.end;
+            term.normalized = Some(format_term_canonical(term.musical));
+            return validate_term_context(term, start, context, None);
+        }
+        let (number, after_number, decimal) = scan_number(text, cursor)?;
+        if after_number < bytes.len() && bytes[after_number] == b'*' {
+            if decimal || number.denominator() != 1 || number.numerator() > MAX_COEFFICIENT {
+                return Err(PositionError::new(
+                    cursor,
+                    format!("coefficient must be a whole number up to {MAX_COEFFICIENT}"),
+                ));
+            }
+            let unit_start = after_number + 1;
+            let (unit, end, _unit_text, dots, canonical_unit, raw_unit) =
+                parse_unit_and_modifiers(text, unit_start)?;
+            let value = apply_unit_coefficient(unit, number, dots, &raw_unit, cursor)?;
+            let normalized = if canonical_unit != raw_unit || value.normalize_rewrite.is_some() {
+                Some(format_term_after_coefficient(
+                    number.numerator(),
+                    "*",
+                    &canonical_unit,
+                    dots,
+                    &value.parsed,
+                ))
+            } else {
+                None
+            };
+            let term = ParsedTerm {
+                musical: value.parsed.0,
+                time: value.parsed.1,
+                has_musical: value.has_musical,
+                has_time: value.has_time,
+                normalized,
+                start,
+                end,
+            };
+            return validate_term_context(term, start, context, None);
+        }
+        if after_number < bytes.len() && bytes[after_number] == b'/' {
+            // Could be a rational coefficient `16/3q`, legacy `3/8th`,
+            // division by a unit `3/q`, or a bare fraction `1/4`.
+            let slash = after_number;
+            let den_cursor = slash + 1;
+            if den_cursor >= bytes.len() || !bytes[den_cursor].is_ascii_digit() {
+                return Err(PositionError::new(
+                    slash,
+                    "dividing by a unit is refused; write a fractional coefficient like `16/3q`",
+                ));
+            }
+            let (den, after_den, den_decimal) = scan_number(text, den_cursor)?;
+            if den.is_zero() {
+                return Err(PositionError::new(den_cursor, "division by zero"));
+            }
+            if den_decimal || den.denominator() != 1 || den.numerator() < 0 {
+                return Err(PositionError::new(
+                    den_cursor,
+                    "a denominator must be a positive whole number",
+                ));
+            }
+            if den.numerator() > MAX_DENOMINATOR {
+                return Err(PositionError::new(
+                    den_cursor,
+                    format!("denominators are limited to {MAX_DENOMINATOR}"),
+                ));
+            }
+            if after_den == text.len() || matches!(bytes[after_den], b'+' | b'-') {
+                // A bare fraction in the position slot.
+                let hint = if start == 0
+                    && after_den == text.len()
+                    && number.numerator() == 1
+                    && den.numerator() == 4
+                {
+                    "write `16th` or `1/4q`".to_string()
+                } else {
+                    let replacement = fraction_to_unit_hint(number, den);
+                    match replacement {
+                        Some(unit) => format!("write `{unit}`"),
+                        None => "write the unit after the denominator, like `1/4q`".to_string(),
+                    }
+                };
+                return Err(PositionError::new(
+                    start,
+                    format!("a bare fraction is not a position; {hint}"),
+                ));
+            }
+            // Read the unit after the denominator.
+            let unit_start = after_den;
+            if !bytes[unit_start].is_ascii_digit() && !bytes[unit_start].is_ascii_alphabetic() {
+                return Err(PositionError::new(
+                    unit_start,
+                    format!("unexpected `{}` after denominator", &text[unit_start..]),
+                ));
+            }
+            // Distinguish `3/8th` (unit is ordinal) from `16/3q` (letter unit).
+            if bytes[unit_start].is_ascii_digit() {
+                // Legacy `3/8th`: denominator here is actually the ordinal unit prefix.
+                let legacy = parse_legacy_divided_ordinal(text, cursor)?
+                    .ok_or_else(|| PositionError::new(unit_start, "invalid unit after `/`"))?;
+                let mut term = legacy.term;
+                term.start = start;
+                term.end = legacy.end;
+                term.normalized = Some(format_term_canonical(term.musical));
+                return validate_term_context(term, start, context, None);
+            }
+            let (unit, end, _unit_text, dots, canonical_unit, raw_unit) =
+                parse_unit_and_modifiers(text, unit_start)?;
+            if den_decimal || den.numerator() > MAX_COEFFICIENT {
+                return Err(PositionError::new(
+                    den_cursor,
+                    format!("coefficient is limited to {MAX_COEFFICIENT}"),
+                ));
+            }
+            let coefficient = Rational::new(number.numerator(), den.numerator())
+                .map_err(|error| PositionError::new(start, error.message))?;
+            if coefficient.numerator().abs() > MAX_COEFFICIENT {
+                return Err(PositionError::new(
+                    start,
+                    format!("coefficient is limited to {MAX_COEFFICIENT}"),
+                ));
+            }
+            let value = apply_unit_coefficient(unit, coefficient, dots, &raw_unit, cursor)?;
+            let normalized = if canonical_unit != raw_unit || value.normalize_rewrite.is_some() {
+                Some(format_term_after_rational(
+                    number.numerator(),
+                    den.numerator(),
+                    &canonical_unit,
+                    dots,
+                    &value.parsed,
+                ))
+            } else {
+                None
+            };
+            let term = ParsedTerm {
+                musical: value.parsed.0,
+                time: value.parsed.1,
+                has_musical: value.has_musical,
+                has_time: value.has_time,
+                normalized,
+                start,
+                end,
+            };
+            return validate_term_context(term, start, context, None);
+        }
+        // Direct coefficient without `*` or `/`: `2w`, `1.5s`, or an ordinal unit.
+        if after_number < bytes.len() && bytes[after_number].is_ascii_alphabetic() {
+            let suffix_start = after_number;
+            let suffix_end = suffix_start
+                + bytes[suffix_start..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_alphabetic())
+                    .count();
+            let suffix = &text[suffix_start..suffix_end];
+            let is_ordinal_suffix =
+                suffix.len() >= 2 && matches!(&suffix[..2], "st" | "nd" | "rd" | "th");
+            if !decimal && is_ordinal_suffix {
+                // Whole token starts with an ordinal unit such as `16th`;
+                // any following `t` or `N:M` is a duration tuplet modifier.
+                let unit_end = suffix_start + 2;
+                let unit_text = &text[cursor..unit_end];
+                let unit = parse_unit(unit_text)
+                    .map_err(|error| PositionError::new(cursor, error.message))?;
+                let mut end = unit_end;
+                let mut dots = 0_u8;
+                while end < bytes.len() && bytes[end] == b'.' {
+                    dots += 1;
+                    end += 1;
+                }
+                reject_tuplet_or_tie(text, end)?;
+                let parsed = apply_unit(unit, dots, text, cursor)?;
+                let term = ParsedTerm {
+                    musical: parsed.0,
+                    time: parsed.1,
+                    has_musical: matches!(unit, UnitKind::Musical(_)),
+                    has_time: !matches!(unit, UnitKind::Musical(_)),
+                    normalized: None,
+                    start,
+                    end,
+                };
+                return validate_term_context(term, start, context, None);
+            }
+            // Coefficient directly before a unit: `2w`, `1.5s`.
+            if number.numerator().abs() > MAX_COEFFICIENT {
+                return Err(PositionError::new(
+                    start,
+                    format!("coefficient is limited to {MAX_COEFFICIENT}"),
+                ));
+            }
+            let (unit, end, _unit_text, dots, canonical_unit, raw_unit) =
+                parse_unit_and_modifiers(text, suffix_start)?;
+            let value = apply_unit_coefficient(unit, number, dots, &raw_unit, cursor)?;
+            let normalized = if canonical_unit != raw_unit || value.normalize_rewrite.is_some() {
+                Some(format_term_after_rational(
+                    number.numerator(),
+                    number.denominator(),
+                    &canonical_unit,
+                    dots,
+                    &value.parsed,
+                ))
+            } else {
+                None
+            };
+            let term = ParsedTerm {
+                musical: value.parsed.0,
+                time: value.parsed.1,
+                has_musical: value.has_musical,
+                has_time: value.has_time,
+                normalized,
+                start,
+                end,
+            };
+            return validate_term_context(term, start, context, None);
+        }
+        // Bare lone number handled by caller; ending here means a lone number
+        // appears inside a sum.
+        if after_number >= text.len() || matches!(bytes[after_number], b'+' | b'-') {
+            return Err(PositionError::new(
+                after_number.min(text.len()),
+                format!(
+                    "a bare number stands alone in a position; write `{}q{}`",
+                    number.numerator(),
+                    &text[after_number..]
+                ),
+            ));
+        }
+        if after_number < bytes.len() && bytes[after_number] == b'.' {
+            // Handled by scan_number; unreachable for valid decimal.
+        }
+        if after_number < bytes.len() && bytes[after_number] == b':' {
+            // Decimal beat or third component encountered inside a term.
+            return Err(PositionError::new(
+                after_number,
+                "no third component or decimal beat; write a unit term like `1:2+8th`",
+            ));
+        }
+        return Err(PositionError::new(
+            after_number,
+            format!("unexpected `{}` after number", &text[after_number..]),
+        ));
+    }
+
+    // Unit-first term: `q`, `12th`, `w/3`, `8th.`
+    if bytes[cursor].is_ascii_alphabetic() || bytes[cursor].is_ascii_digit() {
+        let (unit, end, _unit_text, dots, canonical_unit, raw_unit) =
+            parse_unit_and_modifiers(text, cursor)?;
+        if end < bytes.len() && bytes[end] == b'/' {
+            let slash = end;
+            let divisor_start = slash + 1;
+            if divisor_start >= bytes.len() || !bytes[divisor_start].is_ascii_digit() {
+                return Err(PositionError::new(
+                    slash,
+                    "`UNIT/INT` needs a positive whole divisor",
+                ));
+            }
+            let (divisor, after_divisor, decimal) = scan_number(text, divisor_start)?;
+            if divisor.is_zero() {
+                return Err(PositionError::new(divisor_start, "division by zero"));
+            }
+            if decimal || divisor.denominator() != 1 || divisor.numerator() < 0 {
+                return Err(PositionError::new(
+                    divisor_start,
+                    "a divisor must be a positive whole number",
+                ));
+            }
+            if divisor.numerator() > MAX_DENOMINATOR {
+                return Err(PositionError::new(
+                    divisor_start,
+                    format!("denominators are limited to {MAX_DENOMINATOR}"),
+                ));
+            }
+            if after_divisor < bytes.len() && bytes[after_divisor] == b'/' {
+                return Err(PositionError::new(
+                    after_divisor,
+                    "dividing by a unit is refused",
+                ));
+            }
+            let quotient = Rational::new(1, divisor.numerator())
+                .map_err(|error| PositionError::new(divisor_start, error.message))?;
+            let value = apply_unit_coefficient(unit, quotient, dots, &raw_unit, cursor)?;
+            let normalized = Some(format!("{}/{}", canonical_unit, divisor.numerator()));
+            let term = ParsedTerm {
+                musical: value.parsed.0,
+                time: value.parsed.1,
+                has_musical: value.has_musical,
+                has_time: value.has_time,
+                normalized,
+                start,
+                end: after_divisor,
+            };
+            return validate_term_context(term, start, context, None);
+        }
+        reject_tuplet_or_tie(text, end)?;
+        let parsed = apply_unit(unit, dots, text, cursor)?;
+        let normalized = (canonical_unit != raw_unit)
+            .then(|| format!("{}{}", canonical_unit, ".".repeat(usize::from(dots))));
+        let term = ParsedTerm {
+            musical: parsed.0,
+            time: parsed.1,
+            has_musical: matches!(unit, UnitKind::Musical(_)),
+            has_time: !matches!(unit, UnitKind::Musical(_)),
+            normalized,
+            start,
+            end,
+        };
+        return validate_term_context(term, start, context, None);
+    }
+
+    Err(PositionError::new(
+        cursor,
+        format!("unexpected `{}` in position", &text[cursor..]),
+    ))
+}
+
+struct CoefficientValue {
+    parsed: (Rational, ExactDecimal),
+    has_musical: bool,
+    has_time: bool,
+    normalize_rewrite: Option<()>,
+}
+
+fn apply_unit_coefficient(
+    unit: UnitKind,
+    coefficient: Rational,
+    dots: u8,
+    raw_unit: &str,
+    offset: usize,
+) -> Result<CoefficientValue, PositionError> {
+    match unit {
+        UnitKind::Musical(value) => {
+            let base = value
+                .checked_mul(coefficient)
+                .map_err(|error| PositionError::new(offset, error.message))?;
+            let value =
+                dotted(base, dots).map_err(|error| PositionError::new(offset, error.message))?;
+            Ok(CoefficientValue {
+                parsed: (value, ExactDecimal::zero()),
+                has_musical: true,
+                has_time: false,
+                normalize_rewrite: None,
+            })
+        }
+        UnitKind::Seconds | UnitKind::Milliseconds => {
+            if dots > 0 {
+                return Err(PositionError::new(
+                    offset,
+                    "dots apply to musical units only, not seconds",
+                ));
+            }
+            let seconds = if raw_unit == "ms" {
+                coefficient
+                    .checked_div(Rational::from_i128(1000))
+                    .map_err(|error| PositionError::new(offset, error.message))?
+            } else {
+                coefficient
+            };
+            let decimal = seconds.to_exact_decimal().ok_or_else(|| {
+                PositionError::new(offset, "elapsed time must be an exact decimal")
+            })?;
+            Ok(CoefficientValue {
+                parsed: (Rational::zero(), decimal),
+                has_musical: false,
+                has_time: true,
+                normalize_rewrite: None,
+            })
+        }
+    }
+}
+
+fn apply_unit(
+    unit: UnitKind,
+    dots: u8,
+    _text: &str,
+    offset: usize,
+) -> Result<(Rational, ExactDecimal), PositionError> {
+    match unit {
+        UnitKind::Musical(value) => Ok((
+            dotted(value, dots).map_err(|error| PositionError::new(offset, error.message))?,
+            ExactDecimal::zero(),
+        )),
+        UnitKind::Seconds | UnitKind::Milliseconds => {
+            if dots > 0 {
+                return Err(PositionError::new(
+                    offset,
+                    "dots apply to musical units only, not seconds",
+                ));
+            }
+            let decimal = if matches!(unit, UnitKind::Milliseconds) {
+                ExactDecimal::parse_decimal("0.001")
+                    .map_err(|error| PositionError::new(offset, error.message))?
+            } else {
+                ExactDecimal::parse_decimal("1")
+                    .map_err(|error| PositionError::new(offset, error.message))?
+            };
+            Ok((Rational::zero(), decimal))
+        }
+    }
+}
+
+fn parse_unit_and_modifiers(
+    text: &str,
+    start: usize,
+) -> Result<(UnitKind, usize, String, u8, String, String), PositionError> {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    if bytes.get(start).is_some_and(u8::is_ascii_alphabetic) {
+        let alpha_end = start
+            + bytes[start..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_alphabetic())
+                .count();
+        if text[start..alpha_end].starts_with("ms") {
+            end = start + 2;
+        } else if matches!(bytes[start], b'w' | b'h' | b'q' | b's') {
+            end = start + 1;
+        } else {
+            end = alpha_end;
+        }
+    } else if bytes.get(start).is_some_and(u8::is_ascii_digit) {
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        let suffix_end = end + 2;
+        while end < bytes.len() && end < suffix_end && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+    }
+    if end == start {
+        return Err(PositionError::new(start, "expected a unit"));
+    }
+    let raw = text[start..end].to_string();
+    // Fraction of whole note? `3/8th` handled before this point.
+    if let Some(suggestion) = near_miss_suggestion(&raw) {
+        return Err(PositionError::new(
+            start,
+            format!("unknown unit `{raw}`; write `{suggestion}`"),
+        ));
+    }
+    if raw.eq_ignore_ascii_case("bpm") {
+        let count = text[..start]
+            .bytes()
+            .rev()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        let hint = &text[start.saturating_sub(count)..start];
+        let hint = if hint.is_empty() { "96" } else { hint };
+        return Err(PositionError::new(
+            start,
+            format!("tempo is a bare number; write `{hint}`"),
+        ));
+    }
+    let unit = parse_unit(&raw).map_err(|error| PositionError::new(start, error.message))?;
+    let mut dots = 0_u8;
+    let mut cursor = end;
+    while cursor < bytes.len() && bytes[cursor] == b'.' {
+        dots += 1;
+        cursor += 1;
+    }
+    if dots > 2 {
+        return Err(PositionError::new(end, "a unit has at most two dots"));
+    }
+    if dots > 0 && !matches!(unit, UnitKind::Musical(_)) {
+        return Err(PositionError::new(
+            end,
+            "dots apply to musical units only, not seconds",
+        ));
+    }
+    // Canonicalize ordinal spelling for authored preservation.
+    let canonical = if let Some(kind) = ordinal_parts(&raw) {
+        canonical_ordinal(kind.0)
+    } else {
+        raw.clone()
+    };
+    Ok((
+        unit,
+        cursor,
+        text[start..cursor].to_string(),
+        dots,
+        canonical,
+        raw,
+    ))
+}
+
+fn ordinal_parts(token: &str) -> Option<(u32, &str)> {
+    let digits = token
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits == 0 || digits == token.len() {
+        return None;
+    }
+    let n = token[..digits].parse::<u32>().ok()?;
+    Some((n, &token[digits..]))
+}
+
+fn reject_tuplet_or_tie(text: &str, offset: usize) -> Result<(), PositionError> {
+    let bytes = text.as_bytes();
+    let mut cursor = offset;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+        cursor += 1;
+    }
+    if let Some(byte) = bytes.get(cursor)
+        && (*byte == b':' || *byte == b'~')
+    {
+        return Err(PositionError::new(
+            cursor,
+            "tuplets and ties belong in the event duration slot, not a position",
+        ));
+    }
+    if bytes.get(offset) == Some(&b't') {
+        return Err(PositionError::new(
+            offset,
+            "tuplets and ties belong in the event duration slot, not a position",
+        ));
+    }
+    if cursor > offset && cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
+        // e.g. `q3` without a colon is just an unknown form.
+        return Err(PositionError::new(
+            offset,
+            format!("unexpected `{}` in position", &text[offset..]),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_legacy_divided_ordinal(
+    text: &str,
+    start: usize,
+) -> Result<Option<LegacyOrdinal>, PositionError> {
+    let bytes = text.as_bytes();
+    let mut cursor = start;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+        cursor += 1;
+    }
+    if cursor == start || bytes.get(cursor) != Some(&b'/') {
+        return Ok(None);
+    }
+    let slash = cursor;
+    cursor += 1;
+    if cursor >= bytes.len() || !bytes[cursor].is_ascii_digit() {
+        return Ok(None);
+    }
+    let ordinal_start = cursor;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+        cursor += 1;
+    }
+    let suffix_start = cursor;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
+        cursor += 1;
+    }
+    if suffix_start == cursor {
+        return Ok(None);
+    }
+    let suffix = &text[suffix_start..cursor];
+    if !matches!(suffix, "st" | "nd" | "rd" | "th") {
+        return Ok(None);
+    }
+    let numerator = text[start..slash]
+        .parse::<i128>()
+        .map_err(|_| PositionError::new(start, "invalid numerator"))?;
+    let n = text[ordinal_start..suffix_start]
+        .parse::<u32>()
+        .map_err(|_| PositionError::new(ordinal_start, "invalid ordinal unit"))?;
+    if n == 0 || n > MAX_DENOMINATOR as u32 {
+        return Err(PositionError::new(
+            ordinal_start,
+            format!("ordinal unit must be 1..={MAX_DENOMINATOR}"),
+        ));
+    }
+    if suffix != crate::units::ordinal_suffix(n) {
+        let canonical = canonical_ordinal(n);
+        return Err(PositionError::new(
+            suffix_start,
+            format!(
+                "unknown unit `{}{}`; write `{canonical}`",
+                &text[ordinal_start..suffix_start],
+                suffix
+            ),
+        ));
+    }
+    if numerator > MAX_COEFFICIENT {
+        return Err(PositionError::new(
+            start,
+            format!("coefficient is limited to {MAX_COEFFICIENT}"),
+        ));
+    }
+    let unit_kind = parse_unit(&text[ordinal_start..suffix_start + suffix.len()])
+        .map_err(|error| PositionError::new(ordinal_start, error.message))?;
+    let UnitKind::Musical(unit_value) = unit_kind else {
+        return Err(PositionError::new(
+            ordinal_start,
+            "time units cannot divide an ordinal",
+        ));
+    };
+    // `3/8th` = (3 / 8) * 8th = 3/16q.
+    let coefficient = Rational::new(numerator, i128::from(n))
+        .map_err(|error| PositionError::new(start, error.message))?;
+    let value = unit_value
+        .checked_mul(coefficient)
+        .map_err(|error| PositionError::new(start, error.message))?;
+    let term = ParsedTerm {
+        musical: value,
+        time: ExactDecimal::zero(),
+        has_musical: true,
+        has_time: false,
+        normalized: None,
+        start,
+        end: cursor,
+    };
+    Ok(Some(LegacyOrdinal { term, end: cursor }))
+}
+
+struct LegacyOrdinal {
+    term: ParsedTerm,
+    end: usize,
+}
+
+fn format_term_canonical(quarters: Rational) -> String {
+    format!("{}/{}q", quarters.numerator(), quarters.denominator())
+}
+
+fn format_term_after_coefficient(
+    coefficient: i128,
+    _star: &str,
+    unit: &str,
+    dots: u8,
+    parsed: &(Rational, ExactDecimal),
+) -> String {
+    if parsed.0.is_zero() && !parsed.1.is_zero() {
+        return format!("{}{}", parsed.1.to_plain_string(), unit);
+    }
+    format!("{coefficient}*{}{}", unit, ".".repeat(usize::from(dots)))
+}
+
+fn format_term_after_rational(
+    numerator: i128,
+    denominator: i128,
+    unit: &str,
+    dots: u8,
+    parsed: &(Rational, ExactDecimal),
+) -> String {
+    if parsed.0.is_zero() && !parsed.1.is_zero() {
+        return format!("{}{}", parsed.1.to_plain_string(), unit);
+    }
+    if denominator == 1 {
+        format!("{numerator}{}{}", unit, ".".repeat(usize::from(dots)))
+    } else {
+        format!(
+            "{numerator}/{denominator}{}{}",
+            unit,
+            ".".repeat(usize::from(dots))
+        )
+    }
+}
+
+fn fraction_to_unit_hint(numerator: Rational, denominator: Rational) -> Option<String> {
+    if numerator.denominator() != 1 || denominator.denominator() != 1 {
+        return None;
+    }
+    let n = numerator.numerator();
+    let d = denominator.numerator();
+    if n <= 0 || d <= 0 {
+        return None;
+    }
+    // A whole-note fraction `n/d` maps to the ordinal unit whose count equals
+    // the denominator.
+    if n == 1 && d <= MAX_DENOMINATOR {
+        return Some(canonical_ordinal(d as u32));
+    }
+    None
+}
+
+fn validate_term_context(
+    mut term: ParsedTerm,
+    offset: usize,
+    context: PositionContext,
+    _properties: Option<&ProjectProperties>,
+) -> Result<ParsedTerm, PositionError> {
+    if context == PositionContext::SourceTime && term.has_musical {
+        return Err(PositionError::new(
+            offset,
+            "source-time positions take seconds or milliseconds only",
+        ));
+    }
+    term.start = term.start.min(offset);
+    Ok(term)
+}
+
+/// Parse one position expression (no leading `@`, no brackets).
+pub fn parse_position(
+    input: &str,
+    context: PositionContext,
+    properties: Option<&ProjectProperties>,
+) -> Result<Position, PositionError> {
+    if input.is_empty() {
+        return Err(PositionError::new(0, "expected a position"));
+    }
+    for (offset, ch) in input.char_indices() {
+        if ch == '(' || ch == ')' {
+            return Err(PositionError::new(
+                offset,
+                "parentheses are not allowed in positions; write `16/3q` or `5q+12th`",
+            ));
+        }
+        if ch.is_whitespace() {
+            return Err(PositionError::new(
+                offset,
+                "a position expression contains no spaces; a range separates its ends with ` - `",
+            ));
+        }
+        if !ch.is_ascii() {
+            return Err(PositionError::new(
+                offset,
+                "a position uses ASCII digits, units and operators",
+            ));
+        }
+    }
+
+    let bytes = input.as_bytes();
+
+    // Anchor: leading integer, colon, integer.
+    let leading_digits = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if leading_digits > 0 && bytes.get(leading_digits) == Some(&b':') {
+        let bar_text = &input[..leading_digits];
+        let mut beat_cursor = leading_digits + 1;
+        if beat_cursor >= bytes.len() || !bytes[beat_cursor].is_ascii_digit() {
+            return Err(PositionError::new(
+                beat_cursor,
+                "bar:beat needs an integer beat",
+            ));
+        }
+        while beat_cursor < bytes.len() && bytes[beat_cursor].is_ascii_digit() {
+            beat_cursor += 1;
+        }
+        let beat_text = &input[leading_digits + 1..beat_cursor];
+        if bytes.get(beat_cursor) == Some(&b':') {
+            let rest = &input[leading_digits..];
+            let suggestion = format!("{bar_text}:{beat_text}+{}*16th", &input[beat_cursor + 1..]);
+            let _ = rest;
+            return Err(PositionError::new(
+                beat_cursor,
+                format!("no third component; write `{suggestion}`"),
+            ));
+        }
+        if bytes.get(beat_cursor) == Some(&b'.') {
+            let fraction = &input[beat_cursor..];
+            let hint = decimal_beat_hint(bar_text, beat_text, fraction, properties);
+            return Err(PositionError::new(
+                beat_cursor,
+                format!("no decimal beat; write `{hint}`"),
+            ));
+        }
+        let bar = bar_text
+            .parse::<u32>()
+            .map_err(|_| PositionError::new(0, "bar number is too large"))?;
+        let beat = beat_text
+            .parse::<u32>()
+            .map_err(|_| PositionError::new(leading_digits + 1, "beat number is too large"))?;
+        let has_terms = beat_cursor < input.len();
+        if !has_terms && context == PositionContext::Project {
+            return Ok(Position::new(bar, beat, 0));
+        }
+        let (residual_musical, time, _has_m, has_time, authored) = if has_terms {
+            let parsed = parse_position_terms(
+                input,
+                beat_cursor,
+                PositionContext::Project,
+                properties,
+                Some((bar, beat)),
+            )?;
+            (
+                parsed.musical,
+                parsed.time,
+                parsed.has_musical,
+                parsed.has_time,
+                Some(parsed.authored),
+            )
+        } else {
+            (Rational::zero(), ExactDecimal::zero(), true, false, None)
+        };
+        let meters = ExactMeterMap::from_properties(properties);
+        let anchor = meters
+            .anchor_quarters(bar, beat, 0)
+            .map_err(|message| PositionError::new(leading_digits, message));
+        if context == PositionContext::Clip || context == PositionContext::SourceTime {
+            let hint = match anchor {
+                Ok(anchor_quarters) => {
+                    let total_musical = anchor_quarters
+                        .checked_add(residual_musical)
+                        .map_err(|error| PositionError::new(0, error.message))?;
+                    let mut hint = format_position_quarter_hint(total_musical);
+                    if has_time {
+                        hint.push_str(&time_hint(time));
+                    }
+                    hint
+                }
+                Err(_) => format!("{bar}:{beat}"),
+            };
+            let message = if context == PositionContext::SourceTime {
+                "source-time positions take seconds or milliseconds only".to_string()
+            } else {
+                format!("bar:beat is project time; inside a clip write `@{hint}`")
+            };
+            return Err(PositionError::new(leading_digits, message));
+        }
+        let anchor_quarters = anchor?;
+        let total_musical = anchor_quarters
+            .checked_add(residual_musical)
+            .map_err(|error| PositionError::new(0, error.message))?;
+        if !has_time && total_musical.is_negative() {
+            return Err(PositionError::new(0, "a position must not be negative"));
+        }
+        if has_time {
+            let tempo = project_tempo_rational(properties);
+            let seconds = musical_to_seconds(total_musical, tempo);
+            let total_seconds = seconds
+                .checked_add(
+                    time.to_rational()
+                        .map_err(|error| PositionError::new(0, error.message))?,
+                )
+                .map_err(|error| PositionError::new(0, error.message))?;
+            if total_seconds.is_negative() {
+                return Err(PositionError::new(0, "a position must not be negative"));
+            }
+        }
+        if !has_terms {
+            return Ok(Position::new(bar, beat, 0));
+        }
+        return Ok(Position {
+            bar,
+            beat,
+            subdivision: 0,
+            exact: Some(Box::new(PositionExact {
+                musical: residual_musical,
+                time,
+                anchored: true,
+                has_musical: true,
+                has_time,
+            })),
+            authored: authored.map(String::into_boxed_str),
+        });
+    }
+
+    // Lone bare number: whole expression is quarters.
+    if leading_digits > 0 {
+        let (number, after, decimal) = scan_number(input, 0)?;
+        if after == input.len() {
+            if context == PositionContext::SourceTime {
+                return Err(PositionError::new(
+                    0,
+                    format!(
+                        "source-time positions take seconds or milliseconds; write `{}s`",
+                        input
+                    ),
+                ));
+            }
+            if number.is_negative() {
+                return Err(PositionError::new(0, "a position must not be negative"));
+            }
+            let _ = decimal;
+            return Ok(Position {
+                bar: 1,
+                beat: 1,
+                subdivision: 0,
+                exact: Some(Box::new(PositionExact {
+                    musical: number,
+                    time: ExactDecimal::zero(),
+                    anchored: false,
+                    has_musical: true,
+                    has_time: false,
+                })),
+                authored: Some(input.to_string().into_boxed_str()),
+            });
+        }
+    }
+
+    // A bare fraction `1/4` in the lone position slot gets the spec hint.
+    if leading_digits > 0
+        && bytes.get(leading_digits) == Some(&b'/')
+        && input[leading_digits + 1..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+        && leading_digits + 1 < bytes.len()
+    {
+        if input[leading_digits + 1..].bytes().all(|byte| byte == b'0') {
+            return Err(PositionError::new(leading_digits, "division by zero"));
+        }
+        if input == "1/4" {
+            return Err(PositionError::new(
+                0,
+                "a bare fraction is not a position; write `16th` or `1/4q`",
+            ));
+        }
+        return Err(PositionError::new(
+            0,
+            "a bare fraction is not a position; write the unit after the denominator, like `16/3q`",
+        ));
+    }
+
+    // Mixed bare number plus unit terms: give the rewrite hint.
+    if leading_digits > 0 {
+        let (number, after, _decimal) = scan_number(input, 0)?;
+        if after < input.len() && matches!(bytes[after], b'+' | b'-') {
+            let rest = &input[after..];
+            let hint = if let Some(fraction) = rest.strip_prefix("+1/8") {
+                let _ = fraction;
+                format!("{number}q+8th")
+            } else {
+                format!("{number}q{rest}")
+            };
+            let _ = number;
+            return Err(PositionError::new(
+                after,
+                format!("a bare number stands alone in a position; write `{hint}`"),
+            ));
+        }
+    }
+
+    // A bare whole-note fraction inside an additive expression: suggest the
+    // unit spelling with the surrounding prefix kept.
+    if let Some((offset, replacement)) = bare_fraction_in_sum(input) {
+        let rewritten = format!(
+            "{}{}{}",
+            &input[..offset],
+            replacement.0,
+            &input[replacement.1..]
+        );
+        return Err(PositionError::new(
+            offset,
+            format!("a bare fraction is not a position; write `{rewritten}`"),
+        ));
+    }
+
+    let parsed = parse_position_terms(input, 0, context, properties, None)?;
+    let (musical, time, has_musical, has_time, authored) = (
+        parsed.musical,
+        parsed.time,
+        parsed.has_musical,
+        parsed.has_time,
+        parsed.authored,
+    );
+    if context == PositionContext::SourceTime && has_musical {
+        return Err(PositionError::new(
+            0,
+            "source-time positions take seconds or milliseconds only",
+        ));
+    }
+    if !has_time && musical.is_negative() {
+        return Err(PositionError::new(0, "a position must not be negative"));
+    }
+    if !has_musical && time.is_negative() {
+        return Err(PositionError::new(0, "a position must not be negative"));
+    }
+    if has_time && has_musical {
+        let tempo = project_tempo_rational(properties);
+        let seconds = musical_to_seconds(musical, tempo)
+            .checked_add(
+                time.to_rational()
+                    .map_err(|error| PositionError::new(0, error.message))?,
+            )
+            .map_err(|error| PositionError::new(0, error.message))?;
+        if seconds.is_negative() {
+            return Err(PositionError::new(0, "a position must not be negative"));
+        }
+    }
+    Ok(Position {
+        bar: 1,
+        beat: 1,
+        subdivision: 0,
+        exact: Some(Box::new(PositionExact {
+            musical,
+            time,
+            anchored: false,
+            has_musical,
+            has_time,
+        })),
+        authored: Some(authored.into_boxed_str()),
+    })
+}
+
+/// Find `+1/D` or `-1/D` in an additive position expression and return the
+/// offset of the fraction plus the replacement span and unit spelling.
+fn bare_fraction_in_sum(input: &str) -> Option<(usize, (String, usize))> {
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if matches!(bytes[index], b'+' | b'-') {
+            let sign = index;
+            let mut cursor = index + 1;
+            let num_start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor > num_start && bytes.get(cursor) == Some(&b'/') {
+                let numerator = &input[num_start..cursor];
+                cursor += 1;
+                let den_start = cursor;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                    cursor += 1;
+                }
+                if cursor > den_start
+                    && (cursor == bytes.len() || matches!(bytes[cursor], b'+' | b'-'))
+                {
+                    let denominator = &input[den_start..cursor];
+                    if numerator == "1"
+                        && let Ok(d) = denominator.parse::<u32>()
+                        && (1..=128).contains(&d)
+                    {
+                        return Some((sign + 1, (canonical_ordinal(d), cursor)));
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn format_position_quarter_hint(quarters: Rational) -> String {
+    if let Some(decimal) = quarters.decimal_text_with_limit(4) {
+        decimal
+    } else {
+        format!("{}/{}q", quarters.numerator(), quarters.denominator())
+    }
+}
+
+fn time_hint(time: ExactDecimal) -> String {
+    format!("{}{}", time.to_plain_string(), "s")
+}
+
+fn decimal_beat_hint(
+    bar: &str,
+    beat: &str,
+    fraction: &str,
+    properties: Option<&ProjectProperties>,
+) -> String {
+    let fraction = fraction.trim_start_matches('.');
+    let digits = fraction
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let fraction_text = if digits == fraction.len() && digits > 0 {
+        format!("0.{fraction}")
+    } else {
+        "0.5".to_string()
+    };
+    let value = Rational::parse_decimal(&fraction_text)
+        .unwrap_or_else(|_| Rational::new(1, 2).unwrap_or_else(|_| Rational::zero()));
+    // A decimal part of a notated beat: convert to quarters via the bar meter.
+    let bar_num = bar.parse::<u32>().unwrap_or(1);
+    let beat_num = beat.parse::<u32>().unwrap_or(1);
+    let meters = ExactMeterMap::from_properties(properties);
+    let signature = meters.meter_at_bar(bar_num).unwrap_or(TimeSignature {
+        numerator: 4,
+        denominator: 4,
+    });
+    let beat_quarters = Rational::new(4, i128::from(signature.denominator.max(1)))
+        .unwrap_or_else(|_| Rational::from_i128(1));
+    let quarters = value
+        .checked_mul(beat_quarters)
+        .unwrap_or_else(|_| Rational::zero());
+    let suffix = format_residual_unit_clip(quarters);
+    format!("{bar_num}:{beat_num}{suffix}")
+}
+
+fn format_residual_unit_clip(quarters: Rational) -> String {
+    if quarters.is_zero() {
+        return String::new();
+    }
+    let (unit, count) = largest_exact_unit(quarters);
+    if count == 1 {
+        format!("+{unit}")
+    } else {
+        format!("+{count}*{unit}")
+    }
+}
+
+fn musical_to_seconds(quarters: Rational, bpm: Rational) -> Rational {
+    quarters
+        .checked_mul(Rational::from_i128(60))
+        .and_then(|value| value.checked_div(bpm))
+        .unwrap_or_else(|_| Rational::zero())
+}
+
+fn project_tempo_rational(properties: Option<&ProjectProperties>) -> Rational {
+    let tempo = properties
+        .map(|properties| properties.tempo)
+        .unwrap_or(120.0);
+    let text = format!("{tempo}");
+    Rational::parse_decimal(&text).unwrap_or_else(|_| Rational::from_i128(120))
+}
+
+/// Parse the body of `[<expr> - <expr>]` (brackets excluded).
+pub fn parse_position_range(
+    body: &str,
+    properties: Option<&ProjectProperties>,
+) -> Result<(Position, Position), PositionError> {
+    if body.is_empty() {
+        return Err(PositionError::new(0, "expected a range"));
+    }
+    let separator = " - ";
+    let positions: Vec<(usize, &str)> = body
+        .match_indices(separator)
+        .filter(|(index, _)| {
+            // `1:1 - 8th` inside an expression is an error either way; count it
+            // as a separator only if it splits two nonempty sides.
+            *index > 0
+        })
+        .collect();
+    if positions.len() > 1 {
+        let (second, _) = positions[1];
+        return Err(PositionError::new(
+            second,
+            "a position expression contains no spaces; a range separates its ends with ` - `",
+        ));
+    }
+    let (start_text, end_text, end_offset) = if let Some((index, _)) = positions.first() {
+        let start = &body[..*index];
+        let end_start = index + separator.len();
+        let end = &body[end_start..];
+        if start.is_empty() || end.is_empty() {
+            return Err(PositionError::new(
+                *index,
+                "a range needs both a start and an end",
+            ));
+        }
+        (start, end, end_start)
+    } else {
+        if let Some((offset, _)) = body.char_indices().find(|(_, ch)| ch.is_whitespace()) {
+            return Err(PositionError::new(
+                offset,
+                "a position expression contains no spaces; a range separates its ends with ` - `",
+            ));
+        }
+        // A single-position range was accepted before the redesign; keep it
+        // when no separator is present.
+        (body, body, 0)
+    };
+    if let Some((offset, _)) = start_text.char_indices().find(|(_, ch)| ch.is_whitespace()) {
+        return Err(PositionError::new(
+            offset,
+            "a position expression contains no spaces; a range separates its ends with ` - `",
+        ));
+    }
+    if let Some((offset, _)) = end_text.char_indices().find(|(_, ch)| ch.is_whitespace()) {
+        return Err(PositionError::new(
+            end_offset + offset,
+            "a position expression contains no spaces; a range separates its ends with ` - `",
+        ));
+    }
+    let start =
+        parse_position(start_text, PositionContext::Project, properties).map_err(|error| {
+            PositionError {
+                offset: error.offset,
+                message: error.message,
+            }
+        })?;
+    let end = parse_position(end_text, PositionContext::Project, properties).map_err(|error| {
+        PositionError {
+            offset: end_offset + error.offset,
+            message: error.message,
+        }
+    })?;
+    Ok((start, end))
+}
+
+/// Parse a source-time position expression (`s`/`ms` only).
+pub fn parse_source_time(input: &str) -> Result<Position, PositionError> {
+    parse_position(input, PositionContext::SourceTime, None)
+}
+
+/// Parse a duration in the event duration slot, including whole-note fractions,
+/// tuplets and ties. Position expressions reject those two modifiers.
+pub fn parse_event_duration(token: &str) -> Result<LengthValue, PositionError> {
+    let mut cursor = 0_usize;
+    let mut total = Rational::zero();
+    let mut authored = token.to_string();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut first = true;
+    while cursor < token.len() {
+        if !first {
+            if token.as_bytes()[cursor] != b'~' {
+                return Err(PositionError::new(
+                    cursor,
+                    "expected `~` between tied durations",
+                ));
+            }
+            cursor += 1;
+            if cursor >= token.len() {
+                return Err(PositionError::new(cursor, "expected a duration after `~`"));
+            }
+        }
+        first = false;
+        let start = cursor;
+        if token.as_bytes()[cursor].is_ascii_digit() {
+            // Bare fraction of a whole note in the event duration slot.
+            let (numerator, after_num, decimal) = scan_number(token, cursor)?;
+            if !decimal
+                && after_num < token.len()
+                && token.as_bytes()[after_num] == b'/'
+                && token[after_num + 1..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+                && after_num + 1 < token.len()
+            {
+                let denominator = Rational::parse_integer(&token[after_num + 1..])
+                    .map_err(|error| PositionError::new(after_num + 1, error.message))?;
+                if denominator.is_zero() {
+                    return Err(PositionError::new(after_num + 1, "division by zero"));
+                }
+                if denominator.numerator() > MAX_DENOMINATOR {
+                    return Err(PositionError::new(
+                        after_num + 1,
+                        format!("denominators are limited to {MAX_DENOMINATOR}"),
+                    ));
+                }
+                let whole_fraction = numerator
+                    .checked_div(denominator)
+                    .map_err(|error| PositionError::new(start, error.message))?;
+                let quarters = whole_fraction
+                    .checked_mul(Rational::from_i128(4))
+                    .map_err(|error| PositionError::new(start, error.message))?;
+                total = total
+                    .checked_add(quarters)
+                    .map_err(|error| PositionError::new(start, error.message))?;
+                cursor = token.len();
+                continue;
+            }
+            if after_num == token.len() {
+                return Err(PositionError::new(
+                    start,
+                    "a bare integer is not a duration; write `w` or `4q`",
+                ));
+            }
+        }
+        let term = parse_duration_atom(token, cursor)?;
+        if let Some(normalized) = &term.normalized {
+            edits.push((term.start, term.end, normalized.clone()));
+        }
+        total = total
+            .checked_add(term.quarters)
+            .map_err(|error| PositionError::new(term.start, error.message))?;
+        cursor = term.end;
+        if cursor < token.len() && token.as_bytes()[cursor] != b'~' {
+            return Err(PositionError::new(
+                cursor,
+                format!("unexpected `{}` in duration", &token[cursor..]),
+            ));
+        }
+    }
+    if total.is_zero() {
+        return Err(PositionError::new(0, "a duration must be positive"));
+    }
+    for (start, end, replacement) in edits.into_iter().rev() {
+        if start < end && end <= authored.len() {
+            authored.replace_range(start..end, &replacement);
+        }
+    }
+    Ok(LengthValue::new(total, Some(authored)))
+}
+
+struct DurationAtom {
+    quarters: Rational,
+    normalized: Option<String>,
+    start: usize,
+    end: usize,
+}
+
+fn parse_duration_atom(token: &str, start: usize) -> Result<DurationAtom, PositionError> {
+    let bytes = token.as_bytes();
+    let mut cursor = start;
+    // Legacy unreadable `3/8th` rewrite also applies to durations.
+    if let Some(legacy) = parse_legacy_divided_ordinal(token, start)? {
+        let normalized = format_term_canonical(legacy.term.musical);
+        return Ok(DurationAtom {
+            quarters: legacy.term.musical,
+            normalized: Some(normalized),
+            start,
+            end: legacy.end,
+        });
+    }
+    let mut coefficient = Rational::from_i128(1);
+    if bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+        let (number, after, decimal) = scan_number(token, cursor)?;
+        if bytes.get(after) == Some(&b'*') {
+            if decimal || number.denominator() != 1 || number.numerator() > MAX_COEFFICIENT {
+                return Err(PositionError::new(
+                    cursor,
+                    format!("coefficient is limited to {MAX_COEFFICIENT}"),
+                ));
+            }
+            coefficient = number;
+            cursor = after + 1;
+        } else if bytes.get(after) == Some(&b'/') {
+            // Rational coefficient `16/3q` or legacy handled above.
+            let den_cursor = after + 1;
+            if den_cursor >= bytes.len() || !bytes[den_cursor].is_ascii_digit() {
+                return Err(PositionError::new(
+                    after,
+                    "dividing by a unit is refused; write a fractional coefficient like `16/3q`",
+                ));
+            }
+            let (den, after_den, den_decimal) = scan_number(token, den_cursor)?;
+            if den_decimal || den.denominator() != 1 || den.numerator() <= 0 {
+                return Err(PositionError::new(
+                    den_cursor,
+                    "a denominator must be a positive whole number",
+                ));
+            }
+            if den.numerator() > MAX_DENOMINATOR {
+                return Err(PositionError::new(
+                    den_cursor,
+                    format!("denominators are limited to {MAX_DENOMINATOR}"),
+                ));
+            }
+            if bytes.get(after_den).is_some_and(u8::is_ascii_digit) {
+                let legacy = parse_legacy_divided_ordinal(token, start)?
+                    .ok_or_else(|| PositionError::new(after_den, "invalid unit after `/`"))?;
+                let normalized = format_term_canonical(legacy.term.musical);
+                return Ok(DurationAtom {
+                    quarters: legacy.term.musical,
+                    normalized: Some(normalized),
+                    start,
+                    end: legacy.end,
+                });
+            }
+            coefficient = Rational::new(number.numerator(), den.numerator())
+                .map_err(|error| PositionError::new(cursor, error.message))?;
+            if coefficient.numerator().abs() > MAX_COEFFICIENT {
+                return Err(PositionError::new(
+                    cursor,
+                    format!("coefficient is limited to {MAX_COEFFICIENT}"),
+                ));
+            }
+            cursor = after_den;
+        } else if after < bytes.len() && bytes[after].is_ascii_alphabetic() {
+            let suffix_start = after;
+            let suffix_len = bytes[suffix_start..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_alphabetic())
+                .count();
+            let suffix = &token[suffix_start..suffix_start + suffix_len];
+            if !decimal && suffix_len >= 2 && matches!(&suffix[..2], "st" | "nd" | "rd" | "th") {
+                // Ordinal unit token like `16th`; coefficient is part of unit.
+                coefficient = Rational::from_i128(1);
+                cursor = start;
+            } else {
+                coefficient = number;
+                if coefficient.numerator() > MAX_COEFFICIENT {
+                    return Err(PositionError::new(
+                        start,
+                        format!("coefficient is limited to {MAX_COEFFICIENT}"),
+                    ));
+                }
+                cursor = after;
+            }
+        } else if after == token.len() || bytes[after] == b'~' {
+            return Err(PositionError::new(
+                start,
+                "a bare integer is not a duration; write `w` or `4q`",
+            ));
+        } else {
+            return Err(PositionError::new(
+                after,
+                format!("unexpected `{}` in duration", &token[after..]),
+            ));
+        }
+    }
+
+    // Unit-first `w/3`.
+    if cursor < bytes.len()
+        && (bytes[cursor].is_ascii_alphabetic() || bytes[cursor].is_ascii_digit())
+    {
+        // Check UNIT/INT before parsing unit with modifiers.
+        let mut unit_end = cursor;
+        while unit_end < bytes.len() && bytes[unit_end].is_ascii_alphanumeric() {
+            unit_end += 1;
+        }
+        let candidate = &token[cursor..unit_end];
+        if bytes.get(unit_end) == Some(&b'/') {
+            let unit =
+                parse_unit(candidate).map_err(|error| PositionError::new(cursor, error.message))?;
+            let UnitKind::Musical(value) = unit else {
+                return Err(PositionError::new(
+                    cursor,
+                    "time units do not divide a unit",
+                ));
+            };
+            let divisor_start = unit_end + 1;
+            if divisor_start >= bytes.len() || !bytes[divisor_start].is_ascii_digit() {
+                return Err(PositionError::new(
+                    unit_end,
+                    "`UNIT/INT` needs a positive whole divisor",
+                ));
+            }
+            let digits = bytes[divisor_start..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let divisor = token[divisor_start..divisor_start + digits]
+                .parse::<i128>()
+                .map_err(|_| PositionError::new(divisor_start, "invalid divisor"))?;
+            if divisor == 0 {
+                return Err(PositionError::new(divisor_start, "division by zero"));
+            }
+            if divisor > MAX_DENOMINATOR {
+                return Err(PositionError::new(
+                    divisor_start,
+                    format!("denominators are limited to {MAX_DENOMINATOR}"),
+                ));
+            }
+            let end = divisor_start + digits;
+            let quotient = value
+                .checked_mul(coefficient)
+                .and_then(|value| value.checked_div(Rational::from_i128(divisor)))
+                .map_err(|error| PositionError::new(start, error.message))?;
+            return Ok(DurationAtom {
+                quarters: quotient,
+                normalized: Some(format!("{candidate}/{divisor}")),
+                start,
+                end,
+            });
+        }
+    }
+
+    // Unit with optional dots and tuplet suffix.
+    if cursor >= bytes.len() {
+        return Err(PositionError::new(cursor, "missing duration unit"));
+    }
+    let (unit, mut end, _unit_text, dots, canonical_unit, raw_unit) =
+        parse_unit_and_modifiers(token, cursor)?;
+    let UnitKind::Musical(unit_value) = unit else {
+        return Err(PositionError::new(
+            cursor,
+            "event durations use musical units only; write time in positions, fades or offsets",
+        ));
+    };
+    let base = unit_value
+        .checked_mul(coefficient)
+        .and_then(|value| dotted(value, dots))
+        .map_err(|error| PositionError::new(start, error.message))?;
+    let mut quarters = base;
+    let mut normalized = (canonical_unit != raw_unit)
+        .then(|| format!("{}{}", canonical_unit, ".".repeat(usize::from(dots))));
+    // Tuplet `q3:2` or `qt`.
+    if let Some(byte) = bytes.get(end) {
+        if *byte == b':' {
+            return Err(PositionError::new(
+                end,
+                "a tuplet is written `q5:4` or `q3:2` after a unit",
+            ));
+        }
+        if *byte == b't' {
+            let triplet =
+                Rational::new(2, 3).map_err(|error| PositionError::new(end, error.message))?;
+            quarters = quarters
+                .checked_mul(triplet)
+                .map_err(|error| PositionError::new(end, error.message))?;
+            end += 1;
+            normalized = Some(format!(
+                "{}t",
+                normalized
+                    .as_deref()
+                    .unwrap_or(candidate_or(raw_unit.as_str(), cursor, token))
+            ));
+        } else if byte.is_ascii_digit() {
+            // `q3:2`
+            let colon_start = end;
+            let mut n_end = end;
+            while n_end < bytes.len() && bytes[n_end].is_ascii_digit() {
+                n_end += 1;
+            }
+            if bytes.get(n_end) == Some(&b':') {
+                let m_start = n_end + 1;
+                let mut m_end = m_start;
+                while m_end < bytes.len() && bytes[m_end].is_ascii_digit() {
+                    m_end += 1;
+                }
+                if m_end > m_start {
+                    let n = token[colon_start..n_end]
+                        .parse::<i128>()
+                        .map_err(|_| PositionError::new(colon_start, "invalid tuplet"))?;
+                    let m = token[m_start..m_end]
+                        .parse::<i128>()
+                        .map_err(|_| PositionError::new(m_start, "invalid tuplet"))?;
+                    if n <= 0 || m <= 0 {
+                        return Err(PositionError::new(
+                            colon_start,
+                            "tuplet terms must be positive",
+                        ));
+                    }
+                    quarters = quarters
+                        .checked_mul(
+                            Rational::new(m, n)
+                                .map_err(|error| PositionError::new(colon_start, error.message))?,
+                        )
+                        .map_err(|error| PositionError::new(colon_start, error.message))?;
+                    normalized = Some(format!(
+                        "{}{}:{}",
+                        normalized.as_deref().unwrap_or(candidate_or(
+                            raw_unit.as_str(),
+                            cursor,
+                            token
+                        )),
+                        n,
+                        m
+                    ));
+                    end = m_end;
+                } else {
+                    return Err(PositionError::new(n_end, "invalid tuplet"));
+                }
+            }
+        }
+    }
+    Ok(DurationAtom {
+        quarters,
+        normalized,
+        start,
+        end,
+    })
+}
+
+fn candidate_or<'a>(fallback: &'a str, _cursor: usize, _text: &'a str) -> &'a str {
+    fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn props(tempo: f64, numerator: u8, denominator: u8) -> ProjectProperties {
+        let mut properties = ProjectProperties {
+            tempo,
+            ..Default::default()
+        };
+        properties.time_signature = TimeSignature {
+            numerator,
+            denominator,
+        };
+        properties
+    }
+
+    fn quarters(text: &str) -> Rational {
+        let position = parse_position(text, PositionContext::Project, None).unwrap();
+        position.resolve_musical_exact(None).unwrap()
+    }
+
+    #[test]
+    fn the_four_position_forms_evaluate_exactly() {
+        assert_eq!(quarters("5"), Rational::from_i128(5));
+        assert_eq!(quarters("5q"), Rational::from_i128(5));
+        assert_eq!(
+            quarters("5q+3*8th"),
+            Rational::new(13, 2).unwrap(),
+            "6.5 quarters"
+        );
+        assert_eq!(quarters("16/3q"), Rational::new(16, 3).unwrap());
+        assert_eq!(quarters("w/3"), Rational::new(4, 3).unwrap());
+        let anchored = parse_position("17:3+8th", PositionContext::Project, None).unwrap();
+        assert_eq!(
+            anchored.resolve_musical_exact(None).unwrap(),
+            Rational::new(133, 2).unwrap()
+        );
+        let elapsed = parse_position("2.5s", PositionContext::Project, None).unwrap();
+        assert_eq!(elapsed.time_terms().unwrap().to_plain_string(), "2.5");
+    }
+
+    #[test]
+    fn meter_changes_bar_beat_meaning() {
+        let four = props(120.0, 4, 4);
+        let six = props(120.0, 6, 8);
+        let position = parse_position("2:1", PositionContext::Project, Some(&four)).unwrap();
+        assert_eq!(
+            position.resolve_musical_exact(Some(&four)).unwrap(),
+            Rational::from_i128(4)
+        );
+        assert_eq!(
+            position.resolve_musical_exact(Some(&six)).unwrap(),
+            Rational::from_i128(3)
+        );
+        let beat = parse_position("1:2", PositionContext::Project, Some(&four)).unwrap();
+        assert_eq!(
+            beat.resolve_musical_exact(Some(&four)).unwrap(),
+            Rational::from_i128(1)
+        );
+        assert_eq!(
+            beat.resolve_musical_exact(Some(&six)).unwrap(),
+            Rational::new(1, 2).unwrap()
+        );
+    }
+
+    #[test]
+    fn rejected_forms_carry_the_quoted_hints() {
+        let cases = [
+            ("5+8th", "5q+8th"),
+            ("5q+1/8", "8th"),
+            ("1/4", "16th"),
+            ("1/4", "1/4q"),
+            ("(5+1/3)q", "16/3q"),
+            ("1:2:3", "1:2+3*16th"),
+            ("1:2.5", "1:2+8th"),
+            ("q3:2", "duration slot"),
+            ("q~8th", "duration slot"),
+            ("32th", "32nd"),
+            ("96bpm", "96"),
+        ];
+        for (input, hint) in cases {
+            let error = parse_position(input, PositionContext::Project, None)
+                .expect_err(input)
+                .to_string();
+            assert!(error.contains(hint), "{input}: {error} missing {hint}");
+        }
+        let db = parse_position("3db", PositionContext::Project, None)
+            .unwrap_err()
+            .to_string();
+        assert!(db.contains("dB"), "{db}");
+        let clip =
+            parse_position("2:1", PositionContext::Clip, Some(&props(120.0, 6, 8))).unwrap_err();
+        assert!(clip.to_string().contains("@3"), "{}", clip.message);
+        assert!(parse_position("1q", PositionContext::SourceTime, None).is_err());
+        assert!(parse_source_time("2.5s").is_ok());
+    }
+
+    #[test]
+    fn bounds_and_division_are_refused() {
+        for input in [
+            "1q/0q",
+            "0/0q",
+            "1/129q",
+            "10000001q",
+            "q+q+q+q+q+q+q+q+q",
+            "1:1+1q+1q+1q+1q+1q+1q+1q+1q+1q",
+        ] {
+            assert!(
+                parse_position(input, PositionContext::Project, None).is_err(),
+                "{input} should be refused"
+            );
+        }
+        assert!(parse_event_duration("1/129").is_err());
+        assert!(parse_event_duration("10000001q").is_err());
+        assert_eq!(
+            parse_event_duration("3/8th").unwrap().quarters,
+            Rational::new(3, 16).unwrap()
+        );
+        assert_eq!(
+            parse_event_duration("q3:2").unwrap().quarters,
+            Rational::new(2, 3).unwrap()
+        );
+        assert_eq!(
+            parse_event_duration("q~8th").unwrap().quarters,
+            Rational::new(3, 2).unwrap()
+        );
+        assert_eq!(
+            parse_event_duration("12th").unwrap().quarters,
+            Rational::new(1, 3).unwrap()
+        );
+        assert!(
+            parse_event_duration("1")
+                .unwrap_err()
+                .to_string()
+                .contains("write `w` or `4q`")
+        );
+    }
+
+    #[test]
+    fn ranges_use_a_spaced_separator_and_refuse_inner_spaces() {
+        let (start, end) = parse_position_range("17:1-8th - 18:1", None).unwrap();
+        assert_eq!(
+            start.resolve_musical_exact(None).unwrap(),
+            Rational::new(127, 2).unwrap()
+        );
+        assert_eq!(
+            end.resolve_musical_exact(None).unwrap(),
+            Rational::from_i128(68)
+        );
+        let error = parse_position_range("17:1 - 8th - 18:1", None).unwrap_err();
+        assert!(error.message.contains("contains no spaces"), "{error}");
+    }
+
+    #[test]
+    fn clip_time_terms_use_the_placement_tempo() {
+        let position = parse_position("4q+20ms", PositionContext::Clip, None).unwrap();
+        let fast = position
+            .resolve_clip_seconds(None, Rational::from_i128(120))
+            .unwrap();
+        let slow = position
+            .resolve_clip_seconds(None, Rational::from_i128(60))
+            .unwrap();
+        assert_eq!(fast, Rational::new(202, 100).unwrap());
+        assert_eq!(slow, Rational::new(402, 100).unwrap());
+        let at120 = position
+            .resolve_clip_quarters(None, Rational::from_i128(120))
+            .unwrap();
+        let at60 = position
+            .resolve_clip_quarters(None, Rational::from_i128(60))
+            .unwrap();
+        assert_eq!(at120, Rational::new(101, 25).unwrap());
+        assert_eq!(at60, Rational::new(201, 50).unwrap());
+    }
+}

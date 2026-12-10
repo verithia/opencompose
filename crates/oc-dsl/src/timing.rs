@@ -7,6 +7,7 @@
 //! or silently sorting authored state.
 
 use crate::ast::{AudioClipStartQuantization, BarBeat, ProjectProperties, TimeSignature};
+use crate::position::ExactMeterMap;
 
 #[derive(Debug, Clone)]
 struct MeterSegment {
@@ -28,6 +29,7 @@ struct TempoSegment {
 pub struct ProjectClock {
     meters: Vec<MeterSegment>,
     tempos: Vec<TempoSegment>,
+    exact_meters: ExactMeterMap,
 }
 
 /// A block-start snapshot on the same sample-quantized timeline as MIDI events.
@@ -171,6 +173,7 @@ impl ProjectClock {
                 seconds: 0.0,
                 bpm: properties.tempo,
             }],
+            exact_meters: ExactMeterMap::from_properties(Some(properties)),
         };
         let mut previous_bar = None;
         for point in &properties.time_sig_map {
@@ -252,8 +255,33 @@ impl ProjectClock {
         Ok(self.meters[index].signature)
     }
 
-    /// Quarter-note position of a notated bar/beat/subdivision.
+    /// Quarter-note position of an authored or notated position.
     pub fn quarter_notes_at(&self, position: &BarBeat) -> Result<f64, String> {
+        if let Some(exact) = position.exact() {
+            let musical = if exact.anchored {
+                let anchor = self
+                    .exact_meters
+                    .anchor_quarters(position.bar, position.beat, 0)?;
+                anchor
+                    .checked_add(exact.musical)
+                    .map_err(|error| error.to_string())?
+            } else {
+                exact.musical
+            };
+            if exact.has_time {
+                let base_seconds = self.seconds_at_quarter(musical.to_f64())?;
+                let total_seconds = base_seconds + exact.time.to_f64();
+                if !total_seconds.is_finite() || total_seconds < 0.0 {
+                    return Err("position must be finite and nonnegative".into());
+                }
+                return self.quarter_at_seconds(total_seconds);
+            }
+            let quarter = musical.to_f64();
+            if !quarter.is_finite() || quarter < 0.0 {
+                return Err("position must be finite and nonnegative".into());
+            }
+            return Ok(quarter);
+        }
         let signature = self.meter_at_bar(position.bar)?;
         if position.beat == 0
             || position.beat > u32::from(signature.numerator)
@@ -278,6 +306,9 @@ impl ProjectClock {
     /// Gain automation's explicit PPQ counts quarter-note ticks, unlike the
     /// ordinary BarBeat subdivision which divides a notated beat into four.
     pub fn quarter_notes_at_ppq(&self, position: &BarBeat, ppq: u32) -> Result<f64, String> {
+        if position.exact().is_some() {
+            return self.quarter_notes_at(position);
+        }
         let meter = self.meter_at_bar(position.bar)?;
         if !valid_ppq(ppq)
             || u64::from(position.subdivision) * u64::from(meter.denominator) >= u64::from(ppq) * 4
@@ -629,7 +660,7 @@ mod tests {
             offset_quarters: 0.0,
             bpm: 90.0,
         };
-        p.tempo_map = vec![point, point];
+        p.tempo_map = vec![point.clone(), point.clone()];
         assert!(ProjectClock::new(&p).is_err());
         p.tempo_map = vec![
             point,
@@ -768,7 +799,7 @@ mod audio_clip_placement_tests {
     fn audio_clip_placement_supports_subgrid_ranges_and_content_extent() {
         let mut project = project();
         let clip = project.audio_clip_mut(0).unwrap();
-        clip.time_range.end = clip.time_range.start;
+        clip.time_range.end = clip.time_range.start.clone();
         clip.placement.end_offset_seconds = 0.010;
         crate::validate(&project).unwrap();
         let clock = ProjectClock::new(&project.properties).unwrap();

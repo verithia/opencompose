@@ -10,6 +10,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::position::Position;
+
 // ============================================================================
 // Top-Level Project
 // ============================================================================
@@ -471,7 +473,7 @@ pub struct KeyPoint {
 }
 
 /// A tempo change at a specific position
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct TempoPoint {
     pub position: BarBeat,
@@ -482,7 +484,7 @@ pub struct TempoPoint {
 }
 
 /// A time signature change at a specific position
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct TimeSigPoint {
     pub position: BarBeat,
@@ -1997,33 +1999,16 @@ pub struct PedalEvent {
     pub down: bool,
 }
 
-/// A time range in bar:beat:subdivision format
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+/// A time range between two authored or resolved positions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct TimeRange {
-    pub start: BarBeat,
-    pub end: BarBeat,
+    pub start: Position,
+    pub end: Position,
 }
 
-/// Position in bar:beat:subdivision (all 1-indexed)
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-pub struct BarBeat {
-    pub bar: u32,
-    pub beat: u32,
-    pub subdivision: u32, // 0 = on the beat
-}
-
-impl BarBeat {
-    /// A one-indexed bar/beat with a 0..3 subdivision.
-    pub fn new(bar: u32, beat: u32, subdivision: u32) -> Self {
-        Self {
-            bar,
-            beat,
-            subdivision,
-        }
-    }
-}
+/// Compatibility alias: bar/beat readers use the resolved view of [`Position`].
+pub type BarBeat = Position;
 
 // ============================================================================
 // Note Event
@@ -2045,6 +2030,9 @@ pub struct NoteEvent {
     pub start_beat: f64,
     /// Whether the position was explicitly specified via @beat syntax.
     pub explicit_position: bool,
+    /// Exact authored position when the event carried an explicit `@`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<Box<Position>>,
     pub pitch: Pitch,
     pub duration: Duration,
     pub dynamics: Option<Dynamics>,
@@ -2259,52 +2247,53 @@ pub struct Duration {
     pub tuplet: Option<(u8, u8)>,
     /// Tie chain — tied note extensions (e.g., q~q~h = quarter tied to quarter tied to half)
     pub ties: Vec<BaseDuration>,
+    /// Exact length when the authored vocabulary extends past `base`/ties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<Box<crate::units::LengthValue>>,
 }
 
 impl Duration {
-    /// Convert to number of quarter-note beats
-    pub fn to_beats(&self) -> f64 {
-        let base_beats = match self.base {
-            BaseDuration::Whole => 4.0,
-            BaseDuration::Half => 2.0,
-            BaseDuration::Quarter => 1.0,
-            BaseDuration::Eighth => 0.5,
-            BaseDuration::Sixteenth => 0.25,
-            BaseDuration::ThirtySecond => 0.125,
-            BaseDuration::SixtyFourth => 0.0625,
-        };
-
-        let mut beats = base_beats;
-
-        // Apply dots
+    /// Exact length in quarter notes before conversion at the scheduling boundary.
+    pub fn exact_quarters(&self) -> crate::units::Rational {
+        if let Some(exact) = &self.exact {
+            return exact.quarters;
+        }
+        let mut beats = base_quarters(self.base);
         match self.dots {
-            1 => beats *= 1.5,
-            2 => beats *= 1.75,
+            1 => {
+                beats = beats
+                    .checked_mul(crate::units::Rational::new(3, 2).unwrap())
+                    .unwrap_or(beats)
+            }
+            2 => {
+                beats = beats
+                    .checked_mul(crate::units::Rational::new(7, 4).unwrap())
+                    .unwrap_or(beats)
+            }
             _ => {}
         }
-
-        // Apply tuplet
         if let Some((n, m)) = self.tuplet {
-            beats = beats * m as f64 / n as f64;
+            if n > 0 && m > 0 {
+                beats = beats
+                    .checked_mul(crate::units::Rational::new(i128::from(m), i128::from(n)).unwrap())
+                    .unwrap_or(beats);
+            }
         } else if self.triplet {
-            beats *= 2.0 / 3.0;
+            beats = beats
+                .checked_mul(crate::units::Rational::new(2, 3).unwrap())
+                .unwrap_or(beats);
         }
-
-        // Apply ties
-        for tie_base in &self.ties {
-            let tie_beats = match tie_base {
-                BaseDuration::Whole => 4.0,
-                BaseDuration::Half => 2.0,
-                BaseDuration::Quarter => 1.0,
-                BaseDuration::Eighth => 0.5,
-                BaseDuration::Sixteenth => 0.25,
-                BaseDuration::ThirtySecond => 0.125,
-                BaseDuration::SixtyFourth => 0.0625,
-            };
-            beats += tie_beats;
+        for tie in &self.ties {
+            if let Ok(value) = beats.checked_add(base_quarters(*tie)) {
+                beats = value;
+            }
         }
-
         beats
+    }
+
+    /// Convert to number of quarter-note beats
+    pub fn to_beats(&self) -> f64 {
+        self.exact_quarters().to_f64()
     }
 
     /// Convert to seconds at given BPM
@@ -2324,6 +2313,19 @@ pub enum BaseDuration {
     Sixteenth,
     ThirtySecond,
     SixtyFourth,
+}
+
+fn base_quarters(base: BaseDuration) -> crate::units::Rational {
+    let (num, den) = match base {
+        BaseDuration::Whole => (4, 1),
+        BaseDuration::Half => (2, 1),
+        BaseDuration::Quarter => (1, 1),
+        BaseDuration::Eighth => (1, 2),
+        BaseDuration::Sixteenth => (1, 4),
+        BaseDuration::ThirtySecond => (1, 8),
+        BaseDuration::SixtyFourth => (1, 16),
+    };
+    crate::units::Rational::new(num, den).unwrap()
 }
 
 // ============================================================================

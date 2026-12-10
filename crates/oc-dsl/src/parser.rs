@@ -13,6 +13,7 @@ use pest_derive::Parser;
 
 use crate::ast::*;
 use crate::error::ParseError;
+use crate::position::{Position, PositionContext, parse_position};
 
 #[derive(Parser)]
 #[grammar = "grammar.pest"]
@@ -21,6 +22,93 @@ struct OcpParser;
 mod source_map;
 
 type Pair<'a> = pest::iterators::Pair<'a, Rule>;
+
+/// Immutable project context shared while parsing position expressions.
+#[derive(Clone, Default)]
+struct ParseEnv {
+    properties: ProjectProperties,
+}
+
+impl ParseEnv {
+    fn new(properties: &ProjectProperties) -> Self {
+        Self {
+            properties: properties.clone(),
+        }
+    }
+
+    fn properties(&self) -> Option<&ProjectProperties> {
+        Some(&self.properties)
+    }
+
+    fn tempo_at_quarter(&self, quarter: f64) -> crate::units::Rational {
+        let bpm = crate::timing::ProjectClock::new(&self.properties)
+            .and_then(|clock| clock.tempo_at_quarter(quarter))
+            .unwrap_or(self.properties.tempo);
+        crate::units::Rational::parse_decimal(&format!("{bpm}"))
+            .unwrap_or_else(|_| crate::units::Rational::from_i128(120))
+    }
+
+    fn base_tempo(&self) -> crate::units::Rational {
+        self.tempo_at_quarter(0.0)
+    }
+}
+
+fn located_position_error(
+    line: usize,
+    col: usize,
+    text: &str,
+    error: crate::position::PositionError,
+) -> ParseError {
+    let limit = error.offset.min(text.len());
+    let offset_chars = text[..limit].chars().count();
+    ParseError::Syntax {
+        line,
+        col: col + offset_chars,
+        message: error.message,
+    }
+}
+
+fn parse_position_expr_pair(
+    pair: &Pair,
+    context: PositionContext,
+    env: Option<&ParseEnv>,
+) -> Result<Position, ParseError> {
+    let (line, col) = pair.line_col();
+    let text = pair.as_str();
+    parse_position(text, context, env.and_then(ParseEnv::properties))
+        .map_err(|error| located_position_error(line, col, text, error))
+}
+
+fn parse_note_position_pair(pair: &Pair, env: &ParseEnv) -> Result<Position, ParseError> {
+    let (line, col) = pair.line_col();
+    let text = pair.as_str();
+    let expr = text.strip_prefix('@').unwrap_or(text);
+    parse_position(expr, PositionContext::Clip, env.properties())
+        .map_err(|error| located_position_error(line, col + 1, expr, error))
+}
+
+fn parse_time_range(
+    pair: &Pair,
+    properties: Option<&ProjectProperties>,
+) -> Result<TimeRange, ParseError> {
+    let (line, col) = pair.line_col();
+    let raw = pair.as_str();
+    let body = raw
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(raw);
+    let body_col = col + usize::from(raw.starts_with('['));
+    let (start, end) = crate::position::parse_position_range(body, properties)
+        .map_err(|error| located_position_error(line, body_col, body, error))?;
+    Ok(TimeRange { start, end })
+}
+
+fn parse_time_range_pair(
+    pair: Pair,
+    properties: Option<&ProjectProperties>,
+) -> Result<TimeRange, ParseError> {
+    parse_time_range(&pair, properties)
+}
 
 /// Whether a complete parameter key can be written without escaping in DSL.
 pub fn is_parameter_key(key: &str) -> bool {
@@ -143,9 +231,147 @@ fn refuse(source: &str, error: &pest::error::Error<Rule>) -> ParseError {
         pest::error::LineColLocation::Pos((line, col)) => (line, col),
         pest::error::LineColLocation::Span((line, col), _) => (line, col),
     };
+    if let Some((near_col, message)) = near_miss_unit_diagnostic(source, line, col) {
+        return ParseError::Syntax {
+            line,
+            col: near_col,
+            message,
+        };
+    }
     let message = misplaced_block_content(source, line, col)
         .unwrap_or_else(|| error.variant.message().to_string());
     ParseError::Syntax { line, col, message }
+}
+
+/// Turn common unit-spelling near misses into the quoted rewrite hint from the
+/// unit vocabulary instead of a generic PEG expectation.
+fn near_miss_unit_diagnostic(
+    source: &str,
+    line: usize,
+    error_col: usize,
+) -> Option<(usize, String)> {
+    let text = source.split(['\n', '\r']).nth(line.checked_sub(1)?)?;
+    let bytes = text.as_bytes();
+    let mut candidates: Vec<(usize, usize, String)> = Vec::new();
+    let mut index = 0;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            break;
+        }
+        let number_start = index;
+        if matches!(byte, b'+' | b'-') {
+            index += 1;
+        }
+        let digits_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == digits_start {
+            // Standalone near-miss word token.
+            if byte.is_ascii_alphabetic() {
+                let word_start = index;
+                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                let word = &text[word_start..index];
+                if let Some(suggestion) = crate::units::near_miss_suggestion(word)
+                    && suggestion != word
+                {
+                    let col = text[..word_start].chars().count() + 1;
+                    candidates.push((
+                        col,
+                        index,
+                        format!("unknown unit `{word}`; write `{suggestion}`"),
+                    ));
+                }
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if bytes.get(index) == Some(&b'.') {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+        }
+        let number = &text[number_start..index];
+        if index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            let unit_start = index;
+            while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                index += 1;
+            }
+            let unit = &text[unit_start..index];
+            let col = text[..unit_start].chars().count() + 1;
+            if unit.eq_ignore_ascii_case("bpm") {
+                let bare = number.trim_start_matches(['+', '-']);
+                let sign = if number.starts_with('-') { "-" } else { "" };
+                let _ = bare;
+                candidates.push((
+                    col,
+                    index,
+                    format!(
+                        "tempo is a bare number; write `{sign}{}`",
+                        number.trim_start_matches(['+', '-'])
+                    ),
+                ));
+                continue;
+            }
+            if matches!(unit, "st" | "nd" | "rd" | "th") {
+                let digits = number.trim_start_matches(['+', '-']);
+                if let Ok(n) = digits.parse::<u32>()
+                    && (1..=128).contains(&n)
+                {
+                    let canonical = crate::units::canonical_ordinal(n);
+                    if canonical != format!("{digits}{unit}") {
+                        candidates.push((
+                            col,
+                            index,
+                            format!("unknown unit `{digits}{unit}`; write `{canonical}`"),
+                        ));
+                    }
+                }
+            } else if let Some(suggestion) = crate::units::near_miss_suggestion(unit)
+                && suggestion != unit
+            {
+                candidates.push((
+                    col,
+                    index,
+                    format!("unknown unit `{unit}`; write `{number}{suggestion}`"),
+                ));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .min_by_key(|(col, end, _)| {
+            if error_col < *col {
+                col - error_col
+            } else if error_col > *end {
+                error_col - end
+            } else {
+                0
+            }
+        })
+        .map(|(col, _, message)| (col, message))
 }
 
 /// Rules that only appear inside a block, so a line writing one at the project
@@ -233,6 +459,7 @@ fn parse_project_with_map(
     let mut name = None;
     let mut ocp_version = None;
     let mut properties = ProjectProperties::default();
+    let mut env = ParseEnv::default();
     let mut tracks = Vec::new();
     let mut buses = Vec::new();
     let mut master = None;
@@ -273,6 +500,7 @@ fn parse_project_with_map(
                         _ => {}
                     }
                 }
+                env = ParseEnv::new(&properties);
             }
             Rule::top_level_block => {
                 let block = inner.into_inner().next().unwrap();
@@ -313,18 +541,18 @@ fn parse_project_with_map(
                     }
                     Rule::audio_clip_block => {
                         let (line, col) = block.line_col();
-                        audio_clips.push((parse_audio_clip(block)?, line, col));
+                        audio_clips.push((parse_audio_clip(block, &env)?, line, col));
                     }
                     Rule::vocal_tune_block => vocal_tunes.push(parse_vocal_tune(block)?),
                     Rule::vocal_harmony_block => vocal_harmonies.push(parse_vocal_harmony(block)?),
                     Rule::kit_block => presets.push(parse_kit_def(block)?),
                     Rule::preset_block => presets.push(parse_preset_def(block)?),
-                    Rule::pattern_def_block => named_patterns.push(parse_pattern_def(block)?),
-                    Rule::track_block => tracks.push(parse_track(block)?),
-                    Rule::bus_block => buses.push(parse_bus(block)?),
-                    Rule::master_block => master = Some(parse_master(block)?),
-                    Rule::section_block => sections.push(parse_section(block)?),
-                    Rule::marker_block => markers.push(parse_marker(block)),
+                    Rule::pattern_def_block => named_patterns.push(parse_pattern_def(block, &env)?),
+                    Rule::track_block => tracks.push(parse_track(block, &env)?),
+                    Rule::bus_block => buses.push(parse_bus(block, &env)?),
+                    Rule::master_block => master = Some(parse_master(block, &env)?),
+                    Rule::section_block => sections.push(parse_section(block, &env)?),
+                    Rule::marker_block => markers.push(parse_marker(block, &env)?),
                     Rule::group_block => groups.push(parse_group(block)),
                     Rule::stray_pedal_line => return Err(pedal_outside_phrase(block)),
                     _ => {}
@@ -579,7 +807,11 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
             for pt in inner.into_inner() {
                 if pt.as_rule() == Rule::tempo_map_point {
                     let mut parts = pt.into_inner();
-                    let pos = parse_bar_beat(parts.next().unwrap());
+                    let pos = parse_position_expr_pair(
+                        &parts.next().unwrap(),
+                        PositionContext::Project,
+                        None,
+                    )?;
                     let value = parts.next().unwrap();
                     let (offset_quarters, bpm) = if value.as_rule() == Rule::tempo_position_offset {
                         (
@@ -607,7 +839,11 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
             for pt in inner.into_inner() {
                 if pt.as_rule() == Rule::time_sig_map_point {
                     let mut parts = pt.into_inner();
-                    let pos = parse_bar_beat(parts.next().unwrap());
+                    let pos = parse_position_expr_pair(
+                        &parts.next().unwrap(),
+                        PositionContext::Project,
+                        None,
+                    )?;
                     let ts = parse_time_signature(parts.next().unwrap());
                     props.time_sig_map.push(TimeSigPoint {
                         position: pos,
@@ -637,7 +873,11 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
             for pt in inner.into_inner() {
                 if pt.as_rule() == Rule::key_map_point {
                     let mut parts = pt.into_inner();
-                    let pos = parse_bar_beat(parts.next().unwrap());
+                    let pos = parse_position_expr_pair(
+                        &parts.next().unwrap(),
+                        PositionContext::Project,
+                        None,
+                    )?;
                     let key = parse_key_signature(parts.next().unwrap());
                     props.key_map.push(KeyPoint { position: pos, key });
                 }
@@ -652,7 +892,7 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
 // Track
 // ============================================================================
 
-fn parse_track(pair: Pair) -> Result<Track, ParseError> {
+fn parse_track(pair: Pair, env: &ParseEnv) -> Result<Track, ParseError> {
     let mut name = String::new();
     let mut instrument = InstrumentPath::new("unknown", "unknown");
     let mut preset = None;
@@ -748,13 +988,15 @@ fn parse_track(pair: Pair) -> Result<Track, ParseError> {
                     Rule::mix_line => mix = parse_mix_line(content)?,
                     Rule::effects_block => effects = parse_effects_block(content)?,
                     Rule::route_line => input_routes.push(parse_route_line(content)?),
-                    Rule::phrase_block => phrases.push(parse_phrase(content)?),
-                    Rule::pattern_block => patterns.push(parse_pattern(content)?),
-                    Rule::pattern_def_block => inline_patterns.push(parse_pattern_def(content)?),
-                    Rule::clip_line => clips.push(parse_clip(content)?),
-                    Rule::automation_line => automation.push(parse_automation(content)?),
+                    Rule::phrase_block => phrases.push(parse_phrase(content, env)?),
+                    Rule::pattern_block => patterns.push(parse_pattern(content, env)?),
+                    Rule::pattern_def_block => {
+                        inline_patterns.push(parse_pattern_def(content, env)?)
+                    }
+                    Rule::clip_line => clips.push(parse_clip(content, env)?),
+                    Rule::automation_line => automation.push(parse_automation(content, env)?),
                     Rule::gain_automation_line => {
-                        gain_automation.push(parse_gain_automation(content)?)
+                        gain_automation.push(parse_gain_automation(content, env)?)
                     }
                     Rule::engine_params_line => {
                         engine_params = Some(parse_key_value_list(content)?);
@@ -1135,14 +1377,14 @@ fn parse_note_text(text: &str) -> Option<u8> {
     (0..=127).contains(&midi).then_some(midi as u8)
 }
 
-fn parse_audio_clip(pair: Pair) -> Result<AudioClip, ParseError> {
+fn parse_audio_clip(pair: Pair, env: &ParseEnv) -> Result<AudioClip, ParseError> {
     let mut name = String::new();
     let mut track = String::new();
     let mut playlist_lane = None;
     let mut file = String::new();
     let mut time_range = TimeRange {
-        start: BarBeat::new(1, 1, 0),
-        end: BarBeat::new(1, 1, 0),
+        start: Position::new(1, 1, 0),
+        end: Position::new(1, 1, 0),
     };
     let mut placement = AudioClipPlacement::default();
     let mut offset_seconds = 0.0;
@@ -1172,7 +1414,7 @@ fn parse_audio_clip(pair: Pair) -> Result<AudioClip, ParseError> {
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
-            Rule::time_range => time_range = parse_time_range(inner),
+            Rule::time_range => time_range = parse_time_range_pair(inner, env.properties())?,
             Rule::audio_clip_track_prop => {
                 track = inner.into_inner().next().map(name_of).unwrap_or_default();
             }
@@ -2043,6 +2285,81 @@ fn parse_mix_line(pair: Pair) -> Result<MixState, ParseError> {
 // Effects
 // ============================================================================
 
+/// Refuse near-miss unit spellings in an effect value token with the canonical
+/// rewrite hint.
+fn reject_value_near_miss(raw: &str, line: usize, col: usize) -> Result<(), ParseError> {
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let start = index;
+        if matches!(bytes[index], b'+' | b'-') {
+            index += 1;
+        }
+        let digits = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == digits {
+            if bytes[index].is_ascii_alphabetic() {
+                let word_start = index;
+                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                let word = &raw[word_start..index];
+                if let Some(suggestion) = crate::units::near_miss_suggestion(word)
+                    && suggestion != word
+                {
+                    return Err(ParseError::Syntax {
+                        line,
+                        col: col + raw[..word_start].chars().count(),
+                        message: format!("unknown unit `{word}`; write `{suggestion}`"),
+                    });
+                }
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if bytes.get(index) == Some(&b'.') {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+        }
+        let number = &raw[start..index];
+        if index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            let unit_start = index;
+            while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                index += 1;
+            }
+            let unit = &raw[unit_start..index];
+            let canonical = if matches!(unit, "st" | "nd" | "rd" | "th") {
+                let digits = number.trim_start_matches(['+', '-']);
+                digits
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n >= 1 && *n <= 128)
+                    .map(crate::units::canonical_ordinal)
+                    .filter(|canonical| canonical != &format!("{digits}{unit}"))
+            } else if unit.eq_ignore_ascii_case("bpm") {
+                None
+            } else if let Some(suggestion) = crate::units::near_miss_suggestion(unit) {
+                (suggestion != unit).then(|| format!("{number}{suggestion}"))
+            } else {
+                None
+            };
+            if let Some(canonical) = canonical {
+                return Err(ParseError::Syntax {
+                    line,
+                    col: col + raw[..unit_start].chars().count(),
+                    message: format!("unknown unit `{unit}`; write `{canonical}`"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_effects_block(pair: Pair) -> Result<Vec<Effect>, ParseError> {
     let mut effects = Vec::new();
 
@@ -2094,7 +2411,12 @@ fn parse_effect_entry(pair: Pair) -> Result<Effect, ParseError> {
                 let mut ep_inner = ep.into_inner();
                 let name_pair = ep_inner.next().unwrap();
                 let name = name_pair.as_str().to_string();
-                let raw_value = ep_inner.next().unwrap().as_str().to_string();
+                let raw_pair = ep_inner.next().unwrap();
+                let (value_line, value_col) = raw_pair.line_col();
+                let raw_value = raw_pair.as_str().to_string();
+                if !raw_value.starts_with('"') {
+                    reject_value_near_miss(&raw_value, value_line, value_col)?;
+                }
                 if name == "bypass" {
                     let (line, col) = name_pair.line_col();
                     if bypass.is_some() {
@@ -2175,7 +2497,7 @@ fn parse_playlist_lane(
     Ok(())
 }
 
-fn parse_phrase(pair: Pair) -> Result<Phrase, ParseError> {
+fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
     let mut name = String::new();
     let mut time_range = None;
     let mut items = Vec::new();
@@ -2184,6 +2506,7 @@ fn parse_phrase(pair: Pair) -> Result<Phrase, ParseError> {
     let mut channel = None;
     let mut playlist_lane = None;
     let mut previous_end_position = None;
+    let mut placement_bpm = env.base_tempo();
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
@@ -2191,7 +2514,16 @@ fn parse_phrase(pair: Pair) -> Result<Phrase, ParseError> {
                 for h in inner.into_inner() {
                     match h.as_rule() {
                         Rule::identifier | Rule::string_literal => name = name_of(h),
-                        Rule::time_range => time_range = Some(parse_time_range(h)),
+                        Rule::time_range => {
+                            let range = parse_time_range_pair(h, env.properties())?;
+                            let start_quarter = range
+                                .start
+                                .resolve_musical_exact(env.properties())
+                                .map(|value| value.to_f64())
+                                .unwrap_or(0.0);
+                            placement_bpm = env.tempo_at_quarter(start_quarter);
+                            time_range = Some(range);
+                        }
                         Rule::playlist_lane_prop => parse_playlist_lane(h, &mut playlist_lane)?,
                         Rule::channel_prop => {
                             let (line, col) = h.line_col();
@@ -2214,14 +2546,19 @@ fn parse_phrase(pair: Pair) -> Result<Phrase, ParseError> {
                 let end_position = inner.as_span().end_pos();
                 let evt = inner.into_inner().next().unwrap();
                 match evt.as_rule() {
-                    Rule::note_line => items.push(parse_note_line(evt)?),
+                    Rule::note_line => items.push(parse_note_line(evt, env, placement_bpm)?),
                     Rule::rest_event => {
                         let position = evt.line_col();
-                        items.push(ParsedNote::Single(parse_rest_event(evt)?, position));
+                        items.push(ParsedNote::Single(
+                            Box::new(parse_rest_event(evt)?),
+                            position,
+                        ));
                     }
-                    Rule::pedal_event => pedals.push(parse_pedal_event(evt)),
+                    Rule::pedal_event => pedals.push(parse_pedal_event(evt, env, placement_bpm)?),
                     Rule::pedal_missing_position => return Err(pedal_needs_position(evt)),
-                    Rule::hairpin_event => hairpins.push(parse_hairpin_event(evt)),
+                    Rule::hairpin_event => {
+                        hairpins.push(parse_hairpin_event(evt, env, placement_bpm)?)
+                    }
                     Rule::hairpin_missing_position => return Err(hairpin_needs_position(evt)),
                     Rule::unclosed_chord => return Err(unclosed_chord_error(evt)),
                     Rule::bad_comma_line => return Err(comma_error(evt, previous_end_position)),
@@ -2254,32 +2591,54 @@ fn parse_phrase(pair: Pair) -> Result<Phrase, ParseError> {
     })
 }
 
-fn parse_pedal_event(pair: Pair) -> PedalEvent {
+fn parse_pedal_event(
+    pair: Pair,
+    env: &ParseEnv,
+    placement_bpm: crate::units::Rational,
+) -> Result<PedalEvent, ParseError> {
     let mut beat = 0.0;
     let mut down = true;
     for inner in pair.into_inner() {
         match inner.as_rule() {
-            Rule::note_position => beat = inner.as_str()[1..].parse().unwrap_or(0.0),
+            Rule::note_position => {
+                let position = parse_note_position_pair(&inner, env)?;
+                let (line, col) = inner.line_col();
+                let quarters = position
+                    .resolve_clip_quarters(env.properties(), placement_bpm)
+                    .map_err(|message| ParseError::Syntax { line, col, message })?;
+                beat = quarters.to_f64();
+            }
             Rule::pedal_state => down = inner.as_str() == "down",
             _ => {}
         }
     }
-    PedalEvent { beat, down }
+    Ok(PedalEvent { beat, down })
 }
 
-fn parse_hairpin_event(pair: Pair) -> HairpinMark {
+fn parse_hairpin_event(
+    pair: Pair,
+    env: &ParseEnv,
+    placement_bpm: crate::units::Rational,
+) -> Result<HairpinMark, ParseError> {
     let mut beat = 0.0;
     let mut kind = HairpinKind::Crescendo;
     for inner in pair.into_inner() {
         match inner.as_rule() {
-            Rule::note_position => beat = inner.as_str()[1..].parse().unwrap_or(0.0),
+            Rule::note_position => {
+                let position = parse_note_position_pair(&inner, env)?;
+                let (line, col) = inner.line_col();
+                let quarters = position
+                    .resolve_clip_quarters(env.properties(), placement_bpm)
+                    .map_err(|message| ParseError::Syntax { line, col, message })?;
+                beat = quarters.to_f64();
+            }
             Rule::hairpin_kind => {
                 kind = HairpinKind::from_keyword(inner.as_str()).unwrap_or(kind);
             }
             _ => {}
         }
     }
-    HairpinMark { beat, kind }
+    Ok(HairpinMark { beat, kind })
 }
 
 fn hairpin_needs_position(pair: Pair) -> ParseError {
@@ -2322,7 +2681,7 @@ fn pedal_outside_phrase(pair: Pair) -> ParseError {
 /// on one comma-separated line keep their members together until then, so every
 /// member gets the line's start.
 enum ParsedNote {
-    Single(NoteEvent, (usize, usize)),
+    Single(Box<NoteEvent>, (usize, usize)),
     Line(Vec<(NoteEvent, (usize, usize))>),
 }
 
@@ -2343,7 +2702,7 @@ fn expand_notes(
                     event.start_beat = sequential_beat;
                 }
                 sequential_beat = sequential_beat.max(event.start_beat + event.duration.to_beats());
-                events.push(event);
+                events.push(*event);
                 positions.push(position);
             }
             ParsedNote::Line(members) => {
@@ -2374,11 +2733,16 @@ fn expand_notes(
 /// One source line: `@N <member>, <member>, ...`. Every member shares the
 /// line's position; the members may also carry chord tokens, which expand to
 /// one event per pitch.
-fn parse_note_line(pair: Pair) -> Result<ParsedNote, ParseError> {
+fn parse_note_line(
+    pair: Pair,
+    env: &ParseEnv,
+    placement_bpm: crate::units::Rational,
+) -> Result<ParsedNote, ParseError> {
     // Pairs share pest's line index; a span position scans from the file head.
     let line_start = pair.line_col().0;
     let mut start_beat = 0.0;
     let mut explicit_position = false;
+    let mut exact_position: Option<Position> = None;
     let mut grace = false;
     let mut members: Vec<NoteMember> = Vec::new();
     let mut pending_comma: Option<Pair> = None;
@@ -2387,11 +2751,14 @@ fn parse_note_line(pair: Pair) -> Result<ParsedNote, ParseError> {
         match inner.as_rule() {
             Rule::grace_prefix => grace = true,
             Rule::note_position => {
-                let raw = inner.as_str();
-                if let Ok(n) = raw[1..].parse::<f64>() {
-                    start_beat = n;
-                    explicit_position = true;
-                }
+                let position = parse_note_position_pair(&inner, env)?;
+                let (line, col) = inner.line_col();
+                let quarters = position
+                    .resolve_clip_quarters(env.properties(), placement_bpm)
+                    .map_err(|message| ParseError::Syntax { line, col, message })?;
+                start_beat = quarters.to_f64();
+                explicit_position = true;
+                exact_position = Some(position);
             }
             Rule::comma => pending_comma = Some(inner),
             Rule::note_member => {
@@ -2474,6 +2841,7 @@ fn parse_note_line(pair: Pair) -> Result<ParsedNote, ParseError> {
                     pitch: *pitch,
                     start_beat,
                     explicit_position,
+                    position: exact_position.clone().map(Box::new),
                     grace,
                     ..member.event.clone()
                 },
@@ -2484,7 +2852,7 @@ fn parse_note_line(pair: Pair) -> Result<ParsedNote, ParseError> {
 
     if events.len() == 1 {
         let (event, position) = events.pop().unwrap();
-        Ok(ParsedNote::Single(event, position))
+        Ok(ParsedNote::Single(Box::new(event), position))
     } else {
         Ok(ParsedNote::Line(events))
     }
@@ -2632,6 +3000,7 @@ fn parse_note_member(pair: Pair) -> Result<NoteMember, ParseError> {
     let event = NoteEvent {
         start_beat: 0.0,
         explicit_position: false,
+        position: None,
         pitch: pitches[0],
         duration: duration.ok_or_else(|| ParseError::InvalidDuration("missing duration".into()))?,
         dynamics,
@@ -2770,6 +3139,7 @@ fn parse_rest_event(pair: Pair) -> Result<NoteEvent, ParseError> {
     Ok(NoteEvent {
         start_beat: 0.0,
         explicit_position: false,
+        position: None,
         pitch: Pitch {
             note: NoteName::C,
             accidental: Accidental::Natural,
@@ -2814,114 +3184,112 @@ fn format_pitch_text(pitch: &Pitch) -> String {
 // ============================================================================
 
 fn parse_duration(pair: Pair) -> Result<Duration, ParseError> {
-    let s = pair.as_str();
-
-    // Handle numeric multiplier: "8w" = 8 whole notes (for multi-bar rests)
-    if s.len() >= 2 && s.as_bytes()[0].is_ascii_digit() && s.ends_with('w') {
-        let _multiplier: f64 = s[..s.len() - 1]
-            .parse()
-            .map_err(|_| ParseError::InvalidDuration(s.to_string()))?;
-        return Ok(Duration {
-            base: BaseDuration::Whole,
-            dots: 0,
-            triplet: false,
-            tuplet: None,
-            ties: vec![],
-        });
+    let (line, col) = pair.line_col();
+    let text = pair.as_str();
+    let length = crate::position::parse_event_duration(text)
+        .map_err(|error| located_position_error(line, col, text, error))?;
+    if let Some(legacy) = legacy_duration_fields(text) {
+        return Ok(legacy);
     }
-
-    // Parse base duration
-    let base = parse_base_from_str(s)?;
-    let rest = &s[base_duration_len(base)..];
-
-    // Parse dots
-    let (dots, rest) = if let Some(stripped) = rest.strip_prefix("..") {
-        (2, stripped)
-    } else if let Some(stripped) = rest.strip_prefix('.') {
-        (1, stripped)
-    } else {
-        (0, rest)
-    };
-
-    // Parse tuplet: "5:4" for quintuplet, "3:2" for triplet, "7:8" for septuplet
-    let (tuplet, rest) = if !rest.is_empty() && rest.as_bytes()[0].is_ascii_digit() {
-        let colon = rest.find(':').unwrap_or(rest.len());
-        if colon < rest.len() {
-            let n: u8 = rest[..colon].parse().unwrap_or(3);
-            let after_colon = &rest[colon + 1..];
-            let num_end = after_colon
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(after_colon.len());
-            let m: u8 = after_colon[..num_end].parse().unwrap_or(2);
-            (Some((n, m)), &after_colon[num_end..])
-        } else {
-            (None, rest)
-        }
-    } else {
-        (None, rest)
-    };
-
-    // Parse classic triplet "t"
-    let is_triplet = tuplet.is_none() && rest.starts_with('t');
-    let rest_after_t = if is_triplet { &rest[1..] } else { rest };
-    let rest_final = if tuplet.is_some() { rest } else { rest_after_t };
-
-    // Parse multi-tie chain: ~q~q~h
-    let mut ties = Vec::new();
-    let mut rest = rest_final;
-    while rest.starts_with('~') {
-        let after = &rest[1..];
-        if let Ok(tb) = parse_base_from_str(after) {
-            ties.push(tb);
-            let skip = base_duration_len(tb);
-            rest = &after[skip..];
-            if rest.starts_with("..") {
-                rest = &rest[2..];
-            } else if rest.starts_with('.') {
-                rest = &rest[1..];
-            }
-        } else {
-            break;
-        }
+    // A non-legacy vocabulary form keeps its exact rational and authored
+    // spelling; `to_beats` converts at the scheduling boundary.
+    let mut base = BaseDuration::Quarter;
+    if let Some((candidate, _)) = longest_base_duration(text)
+        && candidate_value_matches(text, length.quarters)
+    {
+        base = candidate;
     }
-
     Ok(Duration {
         base,
-        dots,
-        triplet: is_triplet,
-        tuplet,
-        ties,
+        dots: 0,
+        triplet: false,
+        tuplet: None,
+        ties: Vec::new(),
+        exact: Some(Box::new(length)),
     })
 }
 
-fn parse_base_from_str(s: &str) -> Result<BaseDuration, ParseError> {
-    if s.starts_with("64th") {
-        Ok(BaseDuration::SixtyFourth)
-    } else if s.starts_with("32nd") {
-        Ok(BaseDuration::ThirtySecond)
-    } else if s.starts_with("16th") {
-        Ok(BaseDuration::Sixteenth)
-    } else if s.starts_with("8th") {
-        Ok(BaseDuration::Eighth)
-    } else if s.starts_with('w') {
-        Ok(BaseDuration::Whole)
-    } else if s.starts_with('h') {
-        Ok(BaseDuration::Half)
-    } else if s.starts_with('q') {
-        Ok(BaseDuration::Quarter)
-    } else {
-        Err(ParseError::InvalidDuration(s.to_string()))
-    }
+fn candidate_value_matches(_text: &str, _quarters: crate::units::Rational) -> bool {
+    false
 }
 
-fn base_duration_len(d: BaseDuration) -> usize {
-    match d {
-        BaseDuration::SixtyFourth => 4,
-        BaseDuration::ThirtySecond => 4,
-        BaseDuration::Sixteenth => 4,
-        BaseDuration::Eighth => 3,
-        _ => 1,
+fn longest_base_duration(text: &str) -> Option<(BaseDuration, usize)> {
+    for (token, base) in [
+        ("64th", BaseDuration::SixtyFourth),
+        ("32nd", BaseDuration::ThirtySecond),
+        ("16th", BaseDuration::Sixteenth),
+        ("8th", BaseDuration::Eighth),
+        ("w", BaseDuration::Whole),
+        ("h", BaseDuration::Half),
+        ("q", BaseDuration::Quarter),
+    ] {
+        if text.starts_with(token) {
+            return Some((base, token.len()));
+        }
     }
+    None
+}
+
+fn legacy_duration_fields(text: &str) -> Option<Duration> {
+    let (base, mut cursor) = longest_base_duration(text)?;
+    let bytes = text.as_bytes();
+    let mut dots = 0_u8;
+    if bytes.get(cursor) == Some(&b'.') {
+        if bytes.get(cursor + 1) == Some(&b'.') {
+            dots = 2;
+            cursor += 2;
+        } else {
+            dots = 1;
+            cursor += 1;
+        }
+    }
+    let mut triplet = false;
+    let mut tuplet = None;
+    if bytes.get(cursor) == Some(&b't') {
+        triplet = true;
+        cursor += 1;
+    } else if bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+        let start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b':') {
+            return None;
+        }
+        let n = text[start..cursor].parse::<u8>().ok()?;
+        cursor += 1;
+        let m_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor == m_start {
+            return None;
+        }
+        let m = text[m_start..cursor].parse::<u8>().ok()?;
+        tuplet = Some((n, m));
+    }
+    let mut ties = Vec::new();
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'~' {
+            return None;
+        }
+        cursor += 1;
+        let (tie_base, consumed) = longest_base_duration(&text[cursor..])?;
+        cursor += consumed;
+        if matches!(bytes.get(cursor), Some(b'.')) {
+            // Legacy fields cannot carry a dotted tie; keep the exact form.
+            return None;
+        }
+        ties.push(tie_base);
+    }
+    Some(Duration {
+        base,
+        dots,
+        triplet,
+        tuplet,
+        ties,
+        exact: None,
+    })
 }
 
 // ============================================================================
@@ -3033,7 +3401,7 @@ fn parse_expr_atom(pair: Pair) -> ParamValue {
 // Pattern (drums)
 // ============================================================================
 
-fn parse_pattern(pair: Pair) -> Result<Pattern, ParseError> {
+fn parse_pattern(pair: Pair, env: &ParseEnv) -> Result<Pattern, ParseError> {
     let mut name = String::new();
     let mut time_range = None;
     let mut repeat = 1;
@@ -3045,7 +3413,9 @@ fn parse_pattern(pair: Pair) -> Result<Pattern, ParseError> {
                 for h in inner.into_inner() {
                     match h.as_rule() {
                         Rule::identifier | Rule::string_literal => name = name_of(h),
-                        Rule::time_range => time_range = Some(parse_time_range(h)),
+                        Rule::time_range => {
+                            time_range = Some(parse_time_range_pair(h, env.properties())?)
+                        }
                         Rule::repeat_count => {
                             // atomic rule: "x4" → strip "x" prefix, parse number
                             let s = h.as_str();
@@ -3161,7 +3531,7 @@ fn parse_drum_articulation(pair: Pair) -> Result<DrumArticulation, ParseError> {
 // Automation
 // ============================================================================
 
-fn parse_automation(pair: Pair) -> Result<AutomationLane, ParseError> {
+fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseError> {
     let mut param = String::new();
     let mut playlist_lane = None;
     let mut time_range = None;
@@ -3178,10 +3548,7 @@ fn parse_automation(pair: Pair) -> Result<AutomationLane, ParseError> {
         match inner.as_rule() {
             Rule::automation_target => param = inner.as_str().to_string(),
             Rule::automation_time_range => {
-                let mut edges = inner.into_inner().map(parse_bar_beat);
-                if let (Some(start), Some(end)) = (edges.next(), edges.next()) {
-                    time_range = Some(TimeRange { start, end });
-                }
+                time_range = Some(parse_time_range(&inner, env.properties())?);
             }
             Rule::automation_playlist_lane => parse_playlist_lane(inner, &mut playlist_lane)?,
             Rule::automation_muted => muted = true,
@@ -3257,12 +3624,12 @@ fn parse_automation(pair: Pair) -> Result<AutomationLane, ParseError> {
                 value_mapping = Some(mapping);
             }
             Rule::automation_points => {
-                points.extend(
-                    inner
-                        .into_inner()
-                        .filter(|point| point.as_rule() == Rule::automation_point)
-                        .map(parse_automation_point),
-                );
+                for point in inner
+                    .into_inner()
+                    .filter(|point| point.as_rule() == Rule::automation_point)
+                {
+                    points.push(parse_automation_point(point, env)?);
+                }
             }
             _ => {}
         }
@@ -3440,10 +3807,12 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
 // Bus, Master, Section
 // ============================================================================
 
-fn parse_automation_point(pair: Pair) -> AutomationPoint {
+fn parse_automation_point(pair: Pair, env: &ParseEnv) -> Result<AutomationPoint, ParseError> {
     let mut parts = pair.into_inner();
+    let position_pair = parts.next().unwrap();
+    let position = parse_position_expr_pair(&position_pair, PositionContext::Project, Some(env))?;
     let mut point = AutomationPoint {
-        position: parse_bar_beat(parts.next().unwrap()),
+        position,
         value: parse_param_value(parts.next().unwrap()),
         curve: Curve::Linear,
         tension: None,
@@ -3473,7 +3842,7 @@ fn parse_automation_point(pair: Pair) -> AutomationPoint {
             _ => {}
         }
     }
-    point
+    Ok(point)
 }
 
 fn parse_automation_mapping(pair: Pair) -> AutomationValueMapping {
@@ -3522,7 +3891,7 @@ fn parse_automation_mapping(pair: Pair) -> AutomationValueMapping {
     mapping
 }
 
-fn parse_gain_automation(pair: Pair) -> Result<GainAutomation, ParseError> {
+fn parse_gain_automation(pair: Pair, env: &ParseEnv) -> Result<GainAutomation, ParseError> {
     let mut parts = pair.into_inner();
     let interpolation = match parts.next().unwrap().as_str() {
         "step" => GainInterpolation::Step,
@@ -3543,7 +3912,7 @@ fn parse_gain_automation(pair: Pair) -> Result<GainAutomation, ParseError> {
     } else {
         oc_device_schema::automation_curves::DEFAULT_GAIN_PPQ
     };
-    let time_range = parse_time_range(range);
+    let time_range = parse_time_range(&range, env.properties())?;
     let mut playlist_lane = None;
     let mut value_mapping = None;
     let mut preserve_discontinuities = false;
@@ -3554,11 +3923,12 @@ fn parse_gain_automation(pair: Pair) -> Result<GainAutomation, ParseError> {
             Rule::automation_discontinuities => preserve_discontinuities = true,
             Rule::automation_value_mapping => value_mapping = Some(parse_automation_mapping(part)),
             Rule::automation_points => {
-                points.extend(
-                    part.into_inner()
-                        .filter(|point| point.as_rule() == Rule::automation_point)
-                        .map(parse_automation_point),
-                );
+                for point in part
+                    .into_inner()
+                    .filter(|point| point.as_rule() == Rule::automation_point)
+                {
+                    points.push(parse_automation_point(point, env)?);
+                }
             }
             _ => {}
         }
@@ -3574,7 +3944,7 @@ fn parse_gain_automation(pair: Pair) -> Result<GainAutomation, ParseError> {
     })
 }
 
-fn parse_bus(pair: Pair) -> Result<Bus, ParseError> {
+fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
     let mut name = String::new();
     let mut routes = Vec::new();
     let mut effects = Vec::new();
@@ -3632,9 +4002,9 @@ fn parse_bus(pair: Pair) -> Result<Bus, ParseError> {
                         }
                     }
                     Rule::gain_automation_line => {
-                        gain_automation.push(parse_gain_automation(content)?)
+                        gain_automation.push(parse_gain_automation(content, env)?)
                     }
-                    Rule::automation_line => automation.push(parse_automation(content)?),
+                    Rule::automation_line => automation.push(parse_automation(content, env)?),
                     _ => {}
                 }
             }
@@ -3655,7 +4025,7 @@ fn parse_bus(pair: Pair) -> Result<Bus, ParseError> {
     })
 }
 
-fn parse_master(pair: Pair) -> Result<Master, ParseError> {
+fn parse_master(pair: Pair, env: &ParseEnv) -> Result<Master, ParseError> {
     let mut effects = Vec::new();
     let mut loudness_target = None;
     let mut gain_automation = Vec::new();
@@ -3679,8 +4049,10 @@ fn parse_master(pair: Pair) -> Result<Master, ParseError> {
                     let db = content.into_inner().next().unwrap();
                     volume_db = parse_db_value(db);
                 }
-                Rule::gain_automation_line => gain_automation.push(parse_gain_automation(content)?),
-                Rule::automation_line => automation.push(parse_automation(content)?),
+                Rule::gain_automation_line => {
+                    gain_automation.push(parse_gain_automation(content, env)?)
+                }
+                Rule::automation_line => automation.push(parse_automation(content, env)?),
                 _ => {}
             }
         }
@@ -3696,17 +4068,19 @@ fn parse_master(pair: Pair) -> Result<Master, ParseError> {
     })
 }
 
-fn parse_marker(pair: Pair) -> Marker {
+fn parse_marker(pair: Pair, env: &ParseEnv) -> Result<Marker, ParseError> {
     let mut name = String::new();
-    let mut position = BarBeat::new(1, 1, 0);
+    let mut position = Position::new(1, 1, 0);
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::string_literal | Rule::identifier => name = name_of(inner),
-            Rule::bar_beat => position = parse_bar_beat(inner),
+            Rule::position_expr => {
+                position = parse_position_expr_pair(&inner, PositionContext::Project, Some(env))?
+            }
             _ => {}
         }
     }
-    Marker { name, position }
+    Ok(Marker { name, position })
 }
 
 fn parse_group(pair: Pair) -> ClipGroup {
@@ -3728,11 +4102,11 @@ fn parse_group(pair: Pair) -> ClipGroup {
     ClipGroup { id, members }
 }
 
-fn parse_section(pair: Pair) -> Result<Section, ParseError> {
+fn parse_section(pair: Pair, env: &ParseEnv) -> Result<Section, ParseError> {
     let mut name = String::new();
     let mut time_range = TimeRange {
-        start: BarBeat::new(1, 1, 0),
-        end: BarBeat::new(1, 1, 0),
+        start: Position::new(1, 1, 0),
+        end: Position::new(1, 1, 0),
     };
     let mut repeat = None;
     let mut label = None;
@@ -3741,7 +4115,7 @@ fn parse_section(pair: Pair) -> Result<Section, ParseError> {
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => name = name_of(inner),
-            Rule::time_range => time_range = parse_time_range(inner),
+            Rule::time_range => time_range = parse_time_range_pair(inner, env.properties())?,
             Rule::section_content => {
                 let content = inner.into_inner().next().unwrap();
                 match content.as_rule() {
@@ -3835,25 +4209,6 @@ fn parse_key_value_list(pair: Pair) -> Result<Vec<(String, ParamValue)>, ParseEr
 // ============================================================================
 // Primitive value parsers
 // ============================================================================
-
-fn parse_time_range(pair: Pair) -> TimeRange {
-    let mut inner = pair.into_inner();
-    let start = parse_bar_beat(inner.next().unwrap());
-    // End is optional — if absent, use start as end (single position)
-    let end = inner.next().map(parse_bar_beat).unwrap_or(start);
-    TimeRange { start, end }
-}
-
-fn parse_bar_beat(pair: Pair) -> BarBeat {
-    let mut parts = pair.into_inner();
-    let bar = parts.next().unwrap().as_str().parse().unwrap_or(1);
-    let beat = parts.next().unwrap().as_str().parse().unwrap_or(1);
-    let sub = parts
-        .next()
-        .map(|p| p.as_str().parse().unwrap_or(0))
-        .unwrap_or(0);
-    BarBeat::new(bar, beat, sub)
-}
 
 fn parse_time_signature(pair: Pair) -> TimeSignature {
     let mut parts = pair.into_inner();
@@ -4149,7 +4504,7 @@ fn unsupported(pair: Pair, message: String) -> ParseError {
 // Named Pattern Definition (top-level @pattern)
 // ============================================================================
 
-fn parse_pattern_def(pair: Pair) -> Result<PatternDef, ParseError> {
+fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseError> {
     let mut name = String::new();
     let mut instrument = InstrumentPath::new("unknown", "unknown");
     let mut preset = None;
@@ -4164,6 +4519,7 @@ fn parse_pattern_def(pair: Pair) -> Result<PatternDef, ParseError> {
     let mut hairpins = Vec::new();
     let mut hits = Vec::new();
     let effects = Vec::new();
+    let placement_bpm = env.base_tempo();
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
@@ -4246,19 +4602,25 @@ fn parse_pattern_def(pair: Pair) -> Result<PatternDef, ParseError> {
                                 let end_position = evt.as_span().end_pos();
                                 let ev = evt.into_inner().next().unwrap();
                                 match ev.as_rule() {
-                                    Rule::note_line => items.push(parse_note_line(ev)?),
+                                    Rule::note_line => {
+                                        items.push(parse_note_line(ev, env, placement_bpm)?)
+                                    }
                                     Rule::rest_event => {
                                         let position = ev.line_col();
                                         items.push(ParsedNote::Single(
-                                            parse_rest_event(ev)?,
+                                            Box::new(parse_rest_event(ev)?),
                                             position,
                                         ));
                                     }
-                                    Rule::pedal_event => pedals.push(parse_pedal_event(ev)),
+                                    Rule::pedal_event => {
+                                        pedals.push(parse_pedal_event(ev, env, placement_bpm)?)
+                                    }
                                     Rule::pedal_missing_position => {
                                         return Err(pedal_needs_position(ev));
                                     }
-                                    Rule::hairpin_event => hairpins.push(parse_hairpin_event(ev)),
+                                    Rule::hairpin_event => {
+                                        hairpins.push(parse_hairpin_event(ev, env, placement_bpm)?)
+                                    }
                                     Rule::hairpin_missing_position => {
                                         return Err(hairpin_needs_position(ev));
                                     }
@@ -4337,7 +4699,7 @@ fn parse_pattern_def(pair: Pair) -> Result<PatternDef, ParseError> {
     })
 }
 
-fn parse_clip(pair: Pair) -> Result<Clip, ParseError> {
+fn parse_clip(pair: Pair, env: &ParseEnv) -> Result<Clip, ParseError> {
     let mut pattern_name = String::new();
     let mut time_range = TimeRange {
         start: BarBeat::new(1, 1, 0),
@@ -4350,7 +4712,7 @@ fn parse_clip(pair: Pair) -> Result<Clip, ParseError> {
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::identifier | Rule::string_literal => pattern_name = name_of(inner),
-            Rule::time_range => time_range = parse_time_range(inner),
+            Rule::time_range => time_range = parse_time_range_pair(inner, env.properties())?,
             Rule::clip_offset_prop => offset_quarters = parse_beat_value(inner),
             Rule::clip_loop_prop => loop_quarters = parse_beat_value(inner),
             Rule::clip_id_prop => {
@@ -4582,7 +4944,7 @@ mod tests {
 @track piano | instrument: piano/acoustic_grand
   mix: vol=-3dB, pan=0
 
-  @phrase intro [1:1:0 - 4:4:0]
+  @phrase intro [1:1 - 4:4]
     C4 q mf
     E4 q mf articulation=legato
     G4 h f
@@ -4704,7 +5066,7 @@ mod tests {
   time_signature: 4/4
 
 @track piano | instrument: piano/acoustic_grand
-  @phrase test [1:1:0 - 2:4:0]
+  @phrase test [1:1 - 2:4]
     C4 q mf
     E4 q mf
     G4 q f
@@ -4735,7 +5097,7 @@ mod tests {
     #[test]
     fn test_parse_pattern_header() {
         // Verify pattern_header with repeat
-        let input = "@pattern beat [1:1:0] x4";
+        let input = "@pattern beat [1:1] x4";
         let pairs = OcpParser::parse(Rule::pattern_header, input);
         assert!(
             pairs.is_ok(),
@@ -4859,7 +5221,7 @@ mod tests {
 
     #[test]
     fn test_parse_drum_pattern() {
-        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1:0 - 1:4:0] x4\n    kick 1:0 ff\n    snare 2:0 f\n    hihat 1:0 mp articulation=closed\n    hihat 2:0 mf articulation=open\n";
+        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1 - 1:4] x4\n    kick 1:0 ff\n    snare 2:0 f\n    hihat 1:0 mp articulation=closed\n    hihat 2:0 mf articulation=open\n";
         let project = parse(source).expect("Failed to parse");
         let pattern = &project.tracks[0].patterns[0];
         assert_eq!(pattern.name, "beat");
@@ -4907,7 +5269,7 @@ mod tests {
 
     #[test]
     fn test_parse_explicit_start_beat() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 2:4:0]\n    @2.0 C4 q mf\n    @0.0 E4 q mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:4]\n    @2.0 C4 q mf\n    @0.0 E4 q mf\n";
         let project = parse(source).expect("Failed to parse");
         let events = &project.tracks[0].phrases[0].events;
         assert_eq!(events.len(), 2);
@@ -4919,7 +5281,7 @@ mod tests {
 
     #[test]
     fn test_parse_negative_generic_numeric_modifier() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 2:1:0]\n    C4 q mf humanize_offset_beats=-0.021\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    C4 q mf humanize_offset_beats=-0.021\n";
         let project = parse(source).expect("Failed to parse");
         let modifier = &project.tracks[0].phrases[0].events[0].modifiers[0];
         assert_eq!(modifier.0, "humanize_offset_beats");
@@ -4930,7 +5292,7 @@ mod tests {
 
     #[test]
     fn test_parse_chord_with_explicit_positions() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase chord [1:1:0 - 1:4:0]\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n    @0.0 G4 q mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase chord [1:1 - 1:4]\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n    @0.0 G4 q mf\n";
         let project = parse(source).expect("Failed to parse");
         let events = &project.tracks[0].phrases[0].events;
         assert_eq!(events.len(), 3);
@@ -4942,7 +5304,7 @@ mod tests {
 
     #[test]
     fn test_parse_mixed_explicit_and_sequential() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase mixed [1:1:0 - 2:4:0]\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n    D4 h mf\n    F4 q mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase mixed [1:1 - 2:4]\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n    D4 h mf\n    F4 q mf\n";
         let project = parse(source).expect("Failed to parse");
         let events = &project.tracks[0].phrases[0].events;
         assert_eq!(events.len(), 4);
@@ -5262,7 +5624,7 @@ mod tests {
 
     #[test]
     fn test_parse_custom_drum_names() {
-        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1:0] x2\n    tabla 1:0 mf\n    djembe 2:0 f\n";
+        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1] x2\n    tabla 1:0 mf\n    djembe 2:0 f\n";
         let project = parse(source).expect("Failed to parse");
         let hits = &project.tracks[0].patterns[0].hits;
         assert_eq!(hits.len(), 2);
@@ -5452,7 +5814,7 @@ mod tests {
 
     #[test]
     fn effect_parameter_lanes_round_trip_on_track_bus_and_master() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n    - plugin:\"vst3.test.fake\"\n  automation: compression.threshold {1:1:0=-24dB, 2:1:0=-6dB}\n  automation: fx2.Gain [ppq=480] {1:1:0=0.25, 1:1:2=0.75}\n\n@bus b\n  routes: [master]\n  effects:\n    - eq: mid_freq=1kHz\n  automation: eq.mid_freq {1:1:0=1000Hz, 3:1:0=4000Hz}\n\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1:0=-3dB, 3:1:0=-1dB}\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n    - plugin:\"vst3.test.fake\"\n  automation: compression.threshold {1:1=-24dB, 2:1=-6dB}\n  automation: fx2.Gain [ppq=96] {1:1=0.25, 1:1+1/48q=0.75}\n\n@bus b\n  routes: [master]\n  effects:\n    - eq: mid_freq=1kHz\n  automation: eq.mid_freq {1:1=1000Hz, 3:1=4000Hz}\n\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1=-3dB, 3:1=-1dB}\n";
         let project = crate::parse(source).unwrap();
         assert_eq!(
             project.tracks[0].automation_lane(0).unwrap().param,
@@ -5462,7 +5824,7 @@ mod tests {
             project.tracks[0].automation_lane(1).unwrap().param,
             "fx2.Gain"
         );
-        assert_eq!(project.tracks[0].automation_lane(1).unwrap().ppq, 480);
+        assert_eq!(project.tracks[0].automation_lane(1).unwrap().ppq, 96);
         assert_eq!(project.buses[0].automation[0].param, "eq.mid_freq");
         assert_eq!(
             project.master.as_ref().unwrap().automation[0].param,
@@ -5471,7 +5833,7 @@ mod tests {
 
         let text = super::super::serializer::serialize(&project);
         assert!(text.contains("automation: compression.threshold"), "{text}");
-        assert!(text.contains("automation: fx2.Gain [ppq=480]"), "{text}");
+        assert!(text.contains("automation: fx2.Gain [ppq=96]"), "{text}");
         assert!(text.contains("automation: eq.mid_freq"), "{text}");
         assert!(text.contains("automation: limiter.ceiling"), "{text}");
         let reparsed = crate::parse(&text).unwrap();
@@ -5480,7 +5842,7 @@ mod tests {
 
     #[test]
     fn smoothing_and_point_curves_round_trip_with_safe_defaults() {
-        let source = "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB\n  automation: compression.threshold smoothing=25ms {1:1:0=-24dB curve=stairs, 2:1:0=-6dB curve=half_sine, 3:1:0=-3dB curve=smooth tension=0.4, 4:1:0=-12dB}\n";
+        let source = "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB\n  automation: compression.threshold smoothing=25ms {1:1=-24dB curve=stairs, 2:1=-6dB curve=half_sine, 3:1=-3dB curve=smooth tension=0.4, 4:1=-12dB}\n";
         let project = crate::parse(source).unwrap();
         assert!(crate::validate(&project).is_ok());
         let lane = &project.tracks[0].automation_lane(0).unwrap();
@@ -5501,7 +5863,7 @@ mod tests {
 
         // Absent fields keep the legacy defaults: no smoothing, linear segments.
         let plain = crate::parse(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1, 2:1:0=0.5}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1, 2:1=0.5}\n",
         )
         .unwrap();
         let lane = &plain.tracks[0].automation_lane(0).unwrap();
@@ -5718,7 +6080,7 @@ mod tests {
 
     fn chord_phrase(events: &str) -> Vec<NoteEvent> {
         let source = format!(
-            "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 4:1:0]\n{events}"
+            "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 4:1]\n{events}"
         );
         let mut project = parse(&source).unwrap_or_else(|error| panic!("{error}\n{source}"));
         crate::validate(&project).unwrap_or_else(|errors| panic!("{errors:?}"));
@@ -5727,7 +6089,7 @@ mod tests {
 
     fn chord_refusal(events: &str) -> ParseError {
         let source = format!(
-            "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 4:1:0]\n{events}"
+            "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 4:1]\n{events}"
         );
         parse(&source).expect_err("the chord should be refused")
     }
@@ -5981,7 +6343,7 @@ mod tests {
 
     fn pedal_source(events: &str) -> String {
         format!(
-            "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 4:1:0]\n{events}"
+            "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 4:1]\n{events}"
         )
     }
 

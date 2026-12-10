@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn discontinuities_opt_in_preserves_left_limit_and_last_write_without_new_lanes() {
-        let source = "@project\n  tempo: 120\n@bus jump\n  effects:\n    - gain: factor=1\n  automation: gain.factor discontinuities [ppq=96000] {1:1=0, 1:3=1, 1:3:1=0, 2:1=0}\n";
+        let source = "@project\n  tempo: 120\n@bus jump\n  effects:\n    - gain: factor=1\n  automation: gain.factor discontinuities [ppq=128] {1:1=0, 1:3=1, 1:3+1/128q=0, 2:1=0}\n";
         let project = crate::parse(source).unwrap();
         crate::validate(&project).unwrap();
         let lane = &project.buses[0].automation[0];
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(crate::parse(&text).unwrap(), project);
         let mut repeating = lane.clone();
         repeating.mode = LaneMode::Lfo;
-        repeating.points[2].position = repeating.points[1].position;
+        repeating.points[2].position = repeating.points[1].position.clone();
         let repeating =
             LaneCurve::new(&repeating, &clock(), 100, |p| Ok(p.as_f64().unwrap())).unwrap();
         assert!((repeating.lfo_value(0.25).unwrap() - 0.5).abs() < 1e-14);
@@ -457,9 +457,10 @@ mod tests {
             .unwrap()
             .max;
         let source = format!(
-            "@project\n  tempo: 156\n@bus b\n  effects:\n    - gain: factor=1\n  automation: gain.factor [ppq=96000] mapping(linear, scale=2) {{1:1:0={maximum}, 1:1:2=0}}\n"
+            "@project\n  tempo: 156\n@bus b\n  effects:\n    - gain: factor=1\n  automation: gain.factor [ppq=96000] mapping(linear, scale=2) {{1:1={maximum}, 1:1+1/128q=0}}\n"
         );
-        let project = crate::parse(&source).unwrap();
+        let mut project = crate::parse(&source).unwrap();
+        project.buses[0].automation[0].points[1].position = crate::ast::BarBeat::new(1, 1, 2);
         let lane = &project.buses[0].automation[0];
         let clock = ProjectClock::new(&project.properties).unwrap();
         let bounds = |rate| {

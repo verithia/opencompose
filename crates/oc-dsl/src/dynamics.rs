@@ -581,7 +581,7 @@ fn ramp(
         .zip(positions.iter())
         .map(|(beat, position)| AutomationPoint {
             curvature: None,
-            position: *position,
+            position: position.clone(),
             value: gain((beat - mark.beat) / (end - mark.beat)),
             curve: crate::ast::Curve::Linear,
             tension: None,
@@ -599,8 +599,8 @@ fn ramp(
         value_mapping: None,
         preserve_discontinuities: false,
         time_range: TimeRange {
-            start: positions[0],
-            end: *positions.last().expect("a ramp has an end"),
+            start: positions[0].clone(),
+            end: positions.last().expect("a ramp has an end").clone(),
         },
         interpolation: GainInterpolation::Linear,
         ppq,

@@ -22,7 +22,7 @@
 //!   key: C major
 //!
 //! @track piano | instrument: piano/acoustic_grand
-//!   @phrase intro [1:1:0 - 2:4:0]
+//!   @phrase intro [1:1 - 2:4]
 //!     C4 q mf
 //!     E4 q mf articulation=legato
 //!     G4 h f
@@ -58,11 +58,13 @@ pub mod ops;
 pub mod ornament;
 pub mod parser;
 pub mod performance;
+pub mod position;
 pub mod project_document;
 pub mod search;
 pub mod serializer;
 pub mod timecode;
 pub mod timing;
+pub mod units;
 pub mod validator;
 
 /// Builtin plugin id for the drum-kit instrument. `@kit` blocks lower to a
