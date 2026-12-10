@@ -312,7 +312,7 @@ export function paintWaveform(
     const seconds = ((column + 0.5) / columns) * paint.durationSeconds;
     const position = (column + 0.5) / columns;
     const pointGain = paint.gainEnvelope?.length
-      ? Math.pow(10, gainEnvelopeDb(paint.gainEnvelope, position, paint.gainEnvelopeInterpolation) / 20)
+      ? Math.pow(10, gainEnvelopeDb(paint.gainEnvelope, paint.offsetSeconds + seconds, paint.gainEnvelopeInterpolation) / 20)
       : 1;
     let crossfadeGain = 1;
     const crossfadeSpan = paint.durationSeconds > 0
@@ -424,7 +424,7 @@ function paintEnvelope(
             factor *= Math.sin(((width - x) / crossfadeX) * Math.PI / 2);
           }
         }
-        const db = gainEnvelopeDb(envelope, position, paint.gainEnvelopeInterpolation);
+        const db = gainEnvelopeDb(envelope, paint.offsetSeconds + position * duration, paint.gainEnvelopeInterpolation);
         const baseY = gainLineY(paint.gainDb + db, height);
         const y = height - (height - baseY) * factor;
         if (step === 0) context.moveTo(x, y);

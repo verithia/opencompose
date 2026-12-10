@@ -262,7 +262,7 @@ describe("panel system prompt", () => {
     expect(prompt).toContain("@0 pedal down");
     expect(prompt).toContain("@2.0 pedal down");
     expect(prompt).toContain("[D4 F4 A4] h mp");
-    expect(prompt).toContain("mix: vol=-3dB, pan=0, send(reverb=30%)");
+    expect(prompt).toContain("mix: | vol: -3dB, pan: 0, send(reverb: 30%), send(delay: 15%)");
     expect(prompt).toContain("Built-in effects: eq, passive_eq");
     expect(prompt).toContain("Drums: kick, snare, hat_closed");
   });

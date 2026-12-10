@@ -290,8 +290,8 @@ describe("gain envelope window", () => {
   it("drags an interior envelope point", async () => {
     const initialPoints = [
       { position: 0, gain_db: 0 },
-      { position: 0.5, gain_db: -6 },
-      { position: 1, gain_db: 0 },
+      { position: 1.875, gain_db: -6 },
+      { position: 3.75, gain_db: 0 },
     ];
     await mount(initialPoints);
     const revision = store.projectRevision;
@@ -320,8 +320,8 @@ describe("gain envelope window", () => {
   it("removes an interior point on double-click", async () => {
     await mount([
       { position: 0, gain_db: 0 },
-      { position: 0.5, gain_db: -6 },
-      { position: 1, gain_db: 0 },
+      { position: 1.875, gain_db: -6 },
+      { position: 3.75, gain_db: 0 },
     ]);
     fireEvent.click(document.querySelector('[data-tab="env"]') as HTMLElement);
     const points = document.querySelectorAll("[data-envelope-point]");
@@ -356,7 +356,7 @@ describe("gain envelope window", () => {
     expect(getLastCallArgs("set_audio_clip_envelope")).toMatchObject({
       gainEnvelope: [
         { position: 0, gain_db: 0 },
-        { position: 1, gain_db: 0 },
+        { position: 3.75, gain_db: 0 },
       ],
     });
   });

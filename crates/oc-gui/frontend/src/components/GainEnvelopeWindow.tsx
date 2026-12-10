@@ -172,7 +172,7 @@ function BasicTab(props: { clip: AudioClip; seconds: number }) {
   );
 }
 
-function EnvelopeTab(props: { clip: AudioClip }) {
+function EnvelopeTab(props: { clip: AudioClip; seconds: number }) {
   let plot: HTMLDivElement | undefined;
   let stopDrag: (() => void) | undefined;
   onCleanup(() => stopDrag?.());
@@ -181,6 +181,10 @@ function EnvelopeTab(props: { clip: AudioClip }) {
   const [activePoint, setActivePoint] = createSignal<number | null>(null);
 
   const points = () => props.clip.gain_envelope ?? [];
+  const sourceStart = () => props.clip.offset_seconds;
+  const sourceSpan = () => Math.max(props.seconds, 0.001);
+  const normalized = (position: number) =>
+    clamp((position - sourceStart()) / sourceSpan(), 0, 1);
 
   createEffect(() => {
     const current = points();
@@ -227,12 +231,15 @@ function EnvelopeTab(props: { clip: AudioClip }) {
         if (!point) return;
         const rawPosition = clamp((clientX - bounds.left) / bounds.width, 0, 1);
         const gain = clamp(percentToDb(((clientY - bounds.top) / bounds.height) * 100), ENVELOPE_MIN_DB, ENVELOPE_MAX_DB);
-        if (index === 0) point.position = 0;
-        else if (index === next.length - 1) point.position = 1;
+        const start = sourceStart();
+        const span = sourceSpan();
+        if (index === 0) point.position = start;
+        else if (index === next.length - 1) point.position = start + span;
         else {
-          const low = next[index - 1].position + MIN_POINT_GAP;
-          const high = next[index + 1].position - MIN_POINT_GAP;
-          point.position = clamp(rawPosition, low, high);
+          const gap = MIN_POINT_GAP * span;
+          const low = next[index - 1].position + gap;
+          const high = next[index + 1].position - gap;
+          point.position = clamp(start + rawPosition * span, low, high);
         }
         point.gain_db = Math.round(gain * 10) / 10;
         setDraft(next);
@@ -253,7 +260,8 @@ function EnvelopeTab(props: { clip: AudioClip }) {
     if ((event.target as Element | null)?.closest(".gain-env-point")) return;
     const bounds = plot?.getBoundingClientRect();
     if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
-    const position = clamp((event.clientX - bounds.left) / bounds.width, 0.01, 0.99);
+    const normalized = clamp((event.clientX - bounds.left) / bounds.width, 0.01, 0.99);
+    const position = sourceStart() + normalized * sourceSpan();
     const gainDb = gainEnvelopeDb(draft(), position, props.clip.gain_envelope_interpolation);
     const next = [
       ...draft(),
@@ -271,9 +279,11 @@ function EnvelopeTab(props: { clip: AudioClip }) {
   };
 
   const addEnvelope = () => {
+    const start = sourceStart();
+    const end = start + sourceSpan();
     const next = [
-      { position: 0, gain_db: 0 },
-      { position: 1, gain_db: 0 },
+      { position: start, gain_db: 0 },
+      { position: end, gain_db: 0 },
     ];
     setDraft(next);
     void commit(next);
@@ -282,19 +292,23 @@ function EnvelopeTab(props: { clip: AudioClip }) {
   const polyline = () => {
     const points = draft();
     const interpolation = props.clip.gain_envelope_interpolation;
+    const start = sourceStart();
+    const span = sourceSpan();
     const coordinate = (position: number, db: number) =>
       `${position * 100},${dbToPercent(db)}`;
     return points.flatMap((point, index) => {
       const next = points[index + 1];
-      const first = coordinate(point.position, point.gain_db);
+      const position = (point.position - start) / span;
+      const first = coordinate(position, point.gain_db);
       if (!next || interpolation !== "linear_amplitude") return [first];
-      const span = next.position - point.position;
-      const steps = Math.ceil(span * 64);
+      const nextPosition = (next.position - start) / span;
+      const segment = nextPosition - position;
+      const steps = Math.ceil(segment * 64);
       const coordinates = [first];
       for (let step = 1; step < steps; step++) {
         const fraction = step / steps;
         const db = interpolateGainDb(point.gain_db, next.gain_db, fraction, interpolation);
-        coordinates.push(coordinate(point.position + span * fraction, db));
+        coordinates.push(coordinate(position + segment * fraction, db));
       }
       return coordinates;
     }).join(" ");
@@ -347,13 +361,13 @@ function EnvelopeTab(props: { clip: AudioClip }) {
                 data-envelope-point
                 classList={{ active: activePoint() === index }}
                 style={{
-                  left: `${point().position * 100}%`,
+                  left: `${normalized(point().position) * 100}%`,
                   top: `${dbToPercent(point().gain_db)}%`,
                 }}
                 aria-label={i18n.t("gainEnvelope.point", {
                   index: index + 1,
                   gain: formatClipGain(point().gain_db),
-                  position: Math.round(point().position * 100),
+                  position: Math.round(normalized(point().position) * 100),
                 })}
                 onPointerDown={(event) => startPointDrag(event, index)}
                 onDblClick={(event) => {
@@ -510,7 +524,7 @@ export function GainEnvelopeWindow() {
                     <BasicTab clip={currentClip()} seconds={seconds()} />
                   </Show>
                   <Show when={current().tab === "env"}>
-                    <EnvelopeTab clip={currentClip()} />
+                    <EnvelopeTab clip={currentClip()} seconds={seconds()} />
                   </Show>
                   <Show when={current().tab === "playback"}>
                     <AudioClipPlaybackTab clip={currentClip()} index={current().clipIndex} />

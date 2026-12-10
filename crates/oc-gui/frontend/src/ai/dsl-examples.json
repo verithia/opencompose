@@ -5,7 +5,7 @@
       "id": "project-header",
       "title": "Project header (tempo and meter changes)",
       "fragment": "@project \"Name\"\n  tempo: 120\n    @9:1 90\n  time_signature: 4/4\n    @17:1 3/4\n  key: C major\n  swing: 56%",
-      "note": "`tempo_map`/`time_sig_map` change tempo and meter at a written bar; the header values are the start. `swing:` is a percentage: the off-beat 8th lands that far late, and a pattern may override it."
+      "note": "Position lines under `tempo:` and `time_signature:` change tempo and meter at that written bar; header values start. `swing:` delays the off-beat 8th by that percentage; a pattern may override."
     },
     {
       "id": "presets",
@@ -45,7 +45,7 @@
       "title": "Glissando (slide and run)",
       "wrap": "@project \"Example\"\n@preset tone\n  source: builtin\n  plugin: \"builtin.open_synth\"",
       "fragment": "@track lead | preset: tone, instrument: synth/lead_saw\n  @phrase slide [1:1 - 3:1]\n    C4 q mf gliss\n    G4 h mf\n    A4 q mf gliss=run\n    E5 q mf",
-      "note": "`gliss` slides from the note's own pitch to the next note's pitch; `gliss=G4` names the destination and `gliss=120ms` arrives that early. A slide needs a builtin preset (`source: builtin, plugin: \"builtin.open_synth\"`): a sampled preset (SoundFont, sample bank) is a recording and cannot slide, so write `gliss=run` (chromatic) or `gliss=run_diatonic` (the project key) — short notes, which play on any source."
+      "note": "`gliss` slides from the note's own pitch to the next note's pitch; `gliss=G4` names the destination and `gliss=120ms` arrives that early. A slide needs a builtin preset (`@preset tone | source: builtin, plugin: \"builtin.open_synth\"`): a sampled preset (SoundFont, sample bank) is a recording and cannot slide, so write `gliss=run` (chromatic) or `gliss=run_diatonic` (the project key) — short notes, which play on any source."
     },
     {
       "id": "drum-notation",
@@ -65,7 +65,7 @@
       "id": "audio-clip",
       "title": "Placed audio (@audio_clip)",
       "wrap": "@project \"Example\"",
-      "fragment": "@audio_clip intro [1:1 - 5:1] | track: tape\n  file: \"media/intro.flac\"  offset: 250ms  gain: -3dB  fade_in: 5ms\n@track tape | instrument: audio/clip",
+      "fragment": "@audio_clip intro [1:1 - 5:1] | track: tape, file: \"media/intro.flac\", offset: 250ms, gain: -3dB, fade_in: 5ms\n@track tape | instrument: audio/clip",
       "note": "The file is relative to the project; parsing and validation do not open it."
     },
     {
