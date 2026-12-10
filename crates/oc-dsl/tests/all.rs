@@ -20,3 +20,33 @@ mod midi_routes;
 
 #[path = "suite/positions.rs"]
 mod positions;
+
+#[path = "suite/block_form_project.rs"]
+mod block_form_project;
+
+#[path = "suite/block_form_sections.rs"]
+mod block_form_sections;
+
+#[path = "suite/block_form_presets.rs"]
+mod block_form_presets;
+
+#[path = "suite/block_form_effects.rs"]
+mod block_form_effects;
+
+#[path = "suite/block_form_tracks.rs"]
+mod block_form_tracks;
+
+#[path = "suite/block_form_clips.rs"]
+mod block_form_clips;
+
+#[path = "suite/block_form_controls.rs"]
+mod block_form_controls;
+
+#[path = "suite/block_form_tuning.rs"]
+mod block_form_tuning;
+
+#[path = "suite/block_form_bus_master.rs"]
+mod block_form_bus_master;
+
+#[path = "suite/block_form_distinctions.rs"]
+mod block_form_distinctions;
