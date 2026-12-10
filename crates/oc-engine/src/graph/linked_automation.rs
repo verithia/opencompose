@@ -370,7 +370,7 @@ mod tests {
 @track feeder | instrument: audio/clip
   effects:
     - gain: factor=1
-  automation: fx1.factor [ppq=48000] {1:1=0.25, 1:1+0.005q=0.75}
+  automation: fx1.factor [ppq=48000] {1:1=0.25, 1:1+2.5ms=0.75}
 @track left | instrument: audio/clip
   mix: pan_law=balance
   effects:

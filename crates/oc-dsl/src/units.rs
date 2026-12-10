@@ -484,8 +484,8 @@ pub enum UnitKind {
     Milliseconds,
 }
 
-/// Parse a unit token without a count or dots. Ordinals use canonical English
-/// suffixes; a wrong suffix names the canonical spelling.
+/// Parse a unit token without a count or dots. Ordinals use English suffixes;
+/// the general `th` spelling is accepted for any N and normalized by callers.
 pub fn parse_unit(token: &str) -> Result<UnitKind, UnitError> {
     match token {
         "w" => return Ok(UnitKind::Musical(Rational::from_i128(4))),
@@ -514,7 +514,7 @@ pub fn parse_unit(token: &str) -> Result<UnitKind, UnitError> {
                     "ordinal unit `{token}` must be 1..=128"
                 )));
             }
-            if suffix != ordinal_suffix(n) {
+            if suffix != ordinal_suffix(n) && suffix != "th" {
                 let canonical = canonical_ordinal(n);
                 return Err(UnitError::new(format!(
                     "unknown unit `{token}`; write `{canonical}`"
@@ -566,7 +566,19 @@ mod tests {
             panic!("musical unit expected");
         };
         assert_eq!(value, Rational::new(1, 3).unwrap());
-        let wrong = parse_unit("32th").unwrap_err().to_string();
+        for (general, canonical) in [("32th", "32nd"), ("2th", "2nd"), ("21th", "21st")] {
+            let UnitKind::Musical(general_value) = parse_unit(general).unwrap() else {
+                panic!("musical unit expected");
+            };
+            let UnitKind::Musical(canonical_value) = parse_unit(canonical).unwrap() else {
+                panic!("musical unit expected");
+            };
+            assert_eq!(
+                general_value, canonical_value,
+                "{general} accepts as {canonical}"
+            );
+        }
+        let wrong = parse_unit("32nds").unwrap_err().to_string();
         assert!(wrong.contains("32nd"), "{wrong}");
         assert_eq!(
             Rational::parse_decimal("1.25")

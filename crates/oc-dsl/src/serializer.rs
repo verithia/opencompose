@@ -1800,10 +1800,7 @@ fn format_automation_position(
         Ok(quarters) => {
             Position::from_quarters(quarters).canonical_text(PositionContext::Project, properties)
         }
-        Err(_) => format!(
-            "{}:{}:{}",
-            position.bar, position.beat, position.subdivision
-        ),
+        Err(_) => format!("{}:{}", position.bar, position.beat),
     }
 }
 

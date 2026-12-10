@@ -472,20 +472,17 @@ fn validate_inner(project: &Project, emissions: &mut Emissions) -> Vec<Validatio
             });
         }
         let position = &marker.position;
+        let display = position.canonical_project_text(Some(&project.properties));
         if position.bar == 0 || position.beat == 0 {
             errors.push(ValidationError::InvalidValue {
                 field: format!("marker '{}'.position", marker.name),
-                value: format!(
-                    "{}:{}:{} uses 0; bars and beats are 1-based",
-                    position.bar, position.beat, position.subdivision
-                ),
+                value: format!("{display} uses 0; bars and beats are 1-based"),
             });
         } else if position.subdivision >= 4 {
             errors.push(ValidationError::InvalidValue {
                 field: format!("marker '{}'.position", marker.name),
                 value: format!(
-                    "subdivision {} is past the beat; a beat holds subdivisions 0-3",
-                    position.subdivision
+                    "{display} is outside its notated beat; write the remainder as a unit term"
                 ),
             });
         }
@@ -3977,8 +3974,8 @@ fn validate_bar_beat(position: &BarBeat, field: &str, errors: &mut Vec<Validatio
         errors.push(ValidationError::InvalidValue {
             field: field.to_string(),
             value: format!(
-                "{}:{}:{}",
-                position.bar, position.beat, position.subdivision
+                "{} uses 0; bars and beats are 1-based",
+                position.canonical_project_text(None)
             ),
         });
     }

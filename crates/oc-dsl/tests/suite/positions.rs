@@ -85,6 +85,9 @@ fn bar_beat_uses_the_project_meter_in_4_4_and_6_8() {
 
     let third = syntax_error("@project\n@marker bad at 1:2:3\n").2;
     assert!(third.contains("1:2+3*16th"), "{third}");
+    let zero_third = syntax_error("@project\n@marker bad at 1:2:0\n").2;
+    assert!(zero_third.contains("write `1:2`"), "{zero_third}");
+    assert!(!zero_third.contains("0*16th"), "{zero_third}");
     let decimal = syntax_error("@project\n@marker bad at 1:2.5\n").2;
     assert!(decimal.contains("1:2+8th"), "{decimal}");
 }
@@ -101,6 +104,77 @@ fn bar_beat_is_refused_inside_clip_content_with_a_metered_hint() {
     let four = tempo_project(120, "2:1");
     let (_, _, message) = syntax_error(&four);
     assert!(message.contains("@4"), "4/4 bar 2 is quarter 4: {message}");
+
+    let half_beat = "@project\n  tempo: 120\n  time_signature: 6/8\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @1:2 C4 q\n";
+    let (_, _, message) = syntax_error(half_beat);
+    assert!(
+        message.contains("@0.5"),
+        "6/8 beat 2 is quarter 0.5: {message}"
+    );
+    assert!(
+        !message.contains("write `@1:2`"),
+        "hint must not echo: {message}"
+    );
+
+    for bad in ["1:5", "1:0", "0:1"] {
+        let source = tempo_project(120, bad);
+        let (line, col, message) = syntax_error(&source);
+        assert_eq!(line, 5);
+        assert!(col > 4, "{bad}: {col}");
+        assert!(message.contains("4/4"), "{bad}: {message}");
+        assert!(
+            !message.contains("inside a clip write"),
+            "{bad} is invalid and must not get a clip hint: {message}"
+        );
+    }
+}
+
+#[test]
+fn anchors_enforce_bar_and_beat_bounds_in_project_contexts() {
+    let cases = [
+        ("@project\n@section s [1:5 - 2:1]\n", "4/4", "beat 5"),
+        (
+            "@project\n  time_signature: 6/8\n@marker m at 1:7\n",
+            "6/8",
+            "beat 7",
+        ),
+        (
+            "@project\n  time_signature: 3/4\n@marker m at 0:1\n",
+            "3/4",
+            "bar 0",
+        ),
+        (
+            "@project\n  time_signature: 3/4\n@marker m at 1:0\n",
+            "3/4",
+            "beat 0",
+        ),
+        (
+            "@project\n  time_signature: 6/8\n  tempo_map:\n    1:7 = 120\n",
+            "6/8",
+            "beat 7",
+        ),
+        (
+            "@project\n  tempo: 120\n@bus b\n  effects:\n    - gain: factor=1\n  automation: fx1.factor {1:5=0}\n",
+            "4/4",
+            "beat 5",
+        ),
+    ];
+    for (source, meter, detail) in cases {
+        let (line, col, message) = syntax_error(source);
+        assert!(line >= 2 && col >= 1, "{source}: {line}:{col}");
+        assert!(
+            message.contains(meter),
+            "{source}: missing meter {meter} in {message}"
+        );
+        assert!(
+            message.contains(detail),
+            "{source}: missing {detail} in {message}"
+        );
+        assert!(
+            !message.contains("subdivision"),
+            "{source}: old wording: {message}"
+        );
+    }
 }
 
 #[test]
@@ -152,6 +226,184 @@ fn legacy_unreadable_rational_form_canonicalizes_to_a_unit_term() {
     let reopened = oc_dsl::parse(&text).expect("rewritten form parses");
     assert_eq!(reopened, project);
     assert_eq!(oc_dsl::serialize(&reopened), text);
+}
+
+#[test]
+fn general_th_ordinals_accept_and_rewrite_idempotently() {
+    let position_source =
+        note_project("    @32th D4 q\n    @2th E4 q\n    @21th F4 q\n    @1q+32th G4 q\n");
+    let project = oc_dsl::parse(&position_source).expect("general th ordinals parse");
+    let events = &project.tracks[0].phrases[0].events;
+    let exact = |index: usize| {
+        events[index]
+            .position
+            .as_ref()
+            .unwrap()
+            .exact()
+            .unwrap()
+            .musical
+    };
+    assert_eq!(exact(0), Rational::new(1, 8).unwrap());
+    assert_eq!(exact(1), Rational::from_i128(2));
+    assert_eq!(exact(2), Rational::new(4, 21).unwrap());
+    assert_eq!(exact(3), Rational::new(9, 8).unwrap());
+    let text = oc_dsl::serialize(&project);
+    for canonical in ["@32nd ", "@2nd ", "@21st ", "@1q+32nd "] {
+        assert!(
+            text.contains(canonical),
+            "missing {canonical:?} in:\n{text}"
+        );
+    }
+    assert!(!text.contains("32th") && !text.contains("21th"), "{text}");
+    assert!(!text.contains("@2th"), "{text}");
+    let reopened = oc_dsl::parse(&text).expect("rewritten ordinals parse");
+    assert_eq!(reopened, project);
+    assert_eq!(
+        oc_dsl::serialize(&reopened),
+        text,
+        "second format is byte-stable"
+    );
+
+    let duration_source = note_project("    D4 32th\n    D4 2th\n    D4 21th\n");
+    let project = oc_dsl::parse(&duration_source).expect("ordinal durations parse");
+    let durations: Vec<Rational> = project.tracks[0].phrases[0]
+        .events
+        .iter()
+        .map(|event| event.duration.exact_quarters())
+        .collect();
+    assert_eq!(durations[0], Rational::new(1, 8).unwrap());
+    assert_eq!(durations[1], Rational::from_i128(2));
+    assert_eq!(durations[2], Rational::new(4, 21).unwrap());
+    let text = oc_dsl::serialize(&project);
+    for canonical in ["D4 32nd", "D4 2nd", "D4 21st"] {
+        assert!(
+            text.contains(canonical),
+            "missing {canonical:?} in:\n{text}"
+        );
+    }
+    assert!(!text.contains("32th") && !text.contains("21th"), "{text}");
+    let reopened = oc_dsl::parse(&text).expect("rewritten ordinal durations parse");
+    assert_eq!(reopened, project);
+    assert_eq!(
+        oc_dsl::serialize(&reopened),
+        text,
+        "second format is byte-stable"
+    );
+}
+
+#[test]
+fn decimal_musical_coefficients_follow_syn_32() {
+    let source = note_project(
+        "    @1.5q D4 q\n    @0.25q E4 q\n    @5.25 F4 q\n    D4 1.5q\n    @0.00001s G4 q\n    @0.125q A4 q\n",
+    );
+    let project = oc_dsl::parse(&source).expect("valid decimal forms parse");
+    let events = &project.tracks[0].phrases[0].events;
+    let exact = |index: usize| {
+        events[index]
+            .position
+            .as_ref()
+            .unwrap()
+            .exact()
+            .unwrap()
+            .musical
+    };
+    assert_eq!(exact(0), Rational::new(3, 2).unwrap());
+    assert_eq!(exact(1), Rational::new(1, 4).unwrap());
+    assert_eq!(exact(2), Rational::new(21, 4).unwrap());
+    assert_eq!(
+        events[3].duration.exact_quarters(),
+        Rational::new(3, 2).unwrap()
+    );
+    assert_eq!(
+        events[4]
+            .position
+            .as_ref()
+            .unwrap()
+            .time_terms()
+            .unwrap()
+            .to_plain_string(),
+        "0.00001"
+    );
+    assert_eq!(exact(5), Rational::new(1, 8).unwrap());
+    let text = oc_dsl::serialize(&project);
+    for authored in ["@1.5q ", "@0.25q ", "@5.25 ", "D4 1.5q", "@0.00001s "] {
+        assert!(text.contains(authored), "missing {authored:?} in:\n{text}");
+    }
+    let reopened = oc_dsl::parse(&text).expect("decimal round trip parses");
+    assert_eq!(reopened, project);
+    assert_eq!(oc_dsl::serialize(&reopened), text);
+
+    for bad in ["0.005q", "0.00001q", "1.2345q", "0.06250q"] {
+        let (line, col, message) = syntax_error(&note_project(&format!("    @{bad} D4 q\n")));
+        assert_eq!(line, 5);
+        assert!(col > 4, "{bad}: {col}");
+        assert!(
+            message.contains("a/bq") && message.contains("time term"),
+            "{bad}: {message}"
+        );
+    }
+    let bare = syntax_error(&note_project("    @1.23456 D4 q\n"));
+    assert_eq!(bare.0, 5);
+    assert!(bare.2.contains("at most 4 decimal places"), "{}", bare.2);
+    let bare_unbounded = oc_dsl::parse(&note_project("    @0.005 D4 q\n"))
+        .expect("lone bare decimal has no denominator bound");
+    assert_eq!(
+        bare_unbounded.tracks[0].phrases[0].events[0]
+            .position
+            .as_ref()
+            .unwrap()
+            .exact()
+            .unwrap()
+            .musical,
+        Rational::new(1, 200).unwrap()
+    );
+    let millis = oc_dsl::parse(&note_project("    @0.00001ms D4 q\n"))
+        .expect("milliseconds keep exact decimals");
+    assert_eq!(
+        millis.tracks[0].phrases[0].events[0]
+            .position
+            .as_ref()
+            .unwrap()
+            .time_terms()
+            .unwrap()
+            .to_plain_string(),
+        "0.00000001"
+    );
+    let duration_bad = syntax_error(&note_project("    D4 0.005q\n"));
+    assert_eq!(duration_bad.0, 5);
+    assert!(duration_bad.2.contains("a/bq"), "{}", duration_bad.2);
+    let duration_long = syntax_error(&note_project("    D4 1.23456q\n"));
+    assert!(duration_long.2.contains("a/bq"), "{}", duration_long.2);
+}
+
+#[test]
+fn spaces_in_a_point_position_use_the_no_spaces_diagnostic() {
+    for form in ["5q + 8th", "5q+ 8th", "5q +8th"] {
+        let (line, col, message) = syntax_error(&note_project(&format!("    @{form} D4 q\n")));
+        assert_eq!(line, 5, "{form}: {message}");
+        assert!(col > 4, "{form}: {col}");
+        assert!(message.contains("contains no spaces"), "{form}: {message}");
+        assert!(message.contains("write `@5q+8th`"), "{form}: {message}");
+    }
+    let ok = oc_dsl::parse(&note_project("    @5q D4 8th\n")).expect("no false space error");
+    assert_eq!(ok.tracks[0].phrases[0].events.len(), 1);
+}
+
+#[test]
+fn old_third_component_text_is_gone_from_position_messages_and_timing() {
+    let legacy = Position::new(1, 1, 5);
+    let message = legacy
+        .resolve_musical_exact(None)
+        .expect_err("legacy out-of-range residual is refused");
+    assert!(!message.contains("subdivision 0..3"), "{message}");
+    assert!(!message.contains("1:1:5"), "{message}");
+
+    let clock = oc_dsl::timing::ProjectClock::new(&ProjectProperties::default()).unwrap();
+    let message = clock
+        .quarter_notes_at(&Position::new(1, 1, 5))
+        .expect_err("legacy out-of-range residual is refused by the clock");
+    assert!(!message.contains("subdivision 0..3"), "{message}");
+    assert!(!message.contains("1:1:5"), "{message}");
 }
 
 #[test]
@@ -244,17 +496,28 @@ fn source_time_context_takes_seconds_only() {
     assert_eq!(seconds.time_terms().unwrap().to_plain_string(), "2.5");
     let millis = position::parse_source_time("250ms").expect("milliseconds source time");
     assert_eq!(millis.time_terms().unwrap().to_plain_string(), "0.25");
-    for refused in ["1q", "1:1", "2.5", "-1s", "32th", "5+8th"] {
-        let error = position::parse_source_time(refused).expect_err(refused);
+    let refused = [
+        ("1q", "seconds or milliseconds only"),
+        ("1:1", "seconds or milliseconds only"),
+        ("2.5", "write `2.5s`"),
+        ("-1s", "negative"),
+        ("32th", "seconds or milliseconds only"),
+        ("5+8th", "write `5q+8th`"),
+    ];
+    for (form, hint) in refused {
+        let error = position::parse_source_time(form).expect_err(form);
         let message = error.to_string();
-        assert!(!message.is_empty(), "{refused}");
+        assert!(
+            message.contains(hint),
+            "{form}: {message:?} does not carry hint {hint:?}"
+        );
     }
 }
 
 #[test]
 fn duration_slot_accepts_the_shared_vocabulary_and_refuses_bare_integers() {
     let source = note_project(
-        "    D4 12th\n    D4 q3:2\n    D4 q~8th\n    D4 w/3\n    D4 3*8th\n    D4 1/4\n    D4 2w\n    D4 3/8th\n",
+        "    D4 12th\n    D4 q3:2\n    D4 q~8th\n    D4 w/3\n    D4 3*8th\n    D4 1/4\n    D4 2w\n    D4 3/8th\n    D4 1.5q\n    D4 0.25q\n",
     );
     let project = oc_dsl::parse(&source).expect("duration vocabulary parses");
     let events = &project.tracks[0].phrases[0].events;
@@ -270,6 +533,8 @@ fn duration_slot_accepts_the_shared_vocabulary_and_refuses_bare_integers() {
     assert_eq!(quarters[5], Rational::from_i128(1));
     assert_eq!(quarters[6], Rational::from_i128(8));
     assert_eq!(quarters[7], Rational::new(3, 16).unwrap());
+    assert_eq!(quarters[8], Rational::new(3, 2).unwrap());
+    assert_eq!(quarters[9], Rational::new(1, 4).unwrap());
     let text = oc_dsl::serialize(&project);
     assert!(
         text.contains("12th") && text.contains("w/3") && text.contains("3/16q"),
@@ -283,8 +548,14 @@ fn duration_slot_accepts_the_shared_vocabulary_and_refuses_bare_integers() {
     assert_eq!(line, 5);
     assert!(col > 6);
     assert!(message.contains("write `w` or `4q`"), "{message}");
-    let thirty = syntax_error(&note_project("    D4 32th\n")).2;
-    assert!(thirty.contains("32nd"), "{thirty}");
+    let thirty = oc_dsl::parse(&note_project("    D4 32th\n")).expect("32th is accepted as 32nd");
+    assert_eq!(
+        thirty.tracks[0].phrases[0].events[0]
+            .duration
+            .exact_quarters(),
+        Rational::new(1, 8).unwrap()
+    );
+    assert!(oc_dsl::serialize(&thirty).contains("D4 32nd"));
     let reversed = syntax_error(&note_project("    D4 q/0\n")).2;
     assert!(reversed.contains("division by zero"), "{reversed}");
     let bound = syntax_error(&note_project("    D4 1/129\n")).2;

@@ -71,16 +71,34 @@ fn a_project_without_markers_serialises_byte_identically() {
 
 #[test]
 fn an_invalid_marker_position_is_refused_with_a_sentence() {
-    let zero_bar = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 0:1\n").expect("parses");
-    let errors = oc_dsl::validate(&zero_bar).expect_err("bar 0 must be refused");
-    let text = errors
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ");
+    let zero_bar = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 0:1\n")
+        .expect_err("bar 0 is a located error");
+    let message = zero_bar.to_string();
     assert!(
-        text.contains("marker 'bad'.position") && text.contains("bars and beats are 1-based"),
-        "{text}"
+        message.contains("line 3")
+            && message.contains("bar 0")
+            && message.contains("4/4")
+            && message.contains("bars are 1-based")
+            && !message.contains("0:1:0"),
+        "{message}"
+    );
+    let zero_beat = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:0\n")
+        .expect_err("beat 0 is a located error");
+    let message = zero_beat.to_string();
+    assert!(
+        message.contains("line 3")
+            && message.contains("beat 0")
+            && message.contains("4/4")
+            && message.contains("beats are 1-based"),
+        "{message}"
+    );
+    let past_beat =
+        oc_dsl::parse("@project\n  tempo: 120\n  time_signature: 6/8\n@marker bad at 1:7\n")
+            .expect_err("beat past the numerator is a located error");
+    let message = past_beat.to_string();
+    assert!(
+        message.contains("line 4") && message.contains("beat 7") && message.contains("6/8"),
+        "{message}"
     );
 
     let third = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1:5\n")
@@ -90,17 +108,33 @@ fn an_invalid_marker_position_is_refused_with_a_sentence() {
             && third.to_string().contains("1:1+5*16th"),
         "{third}"
     );
-    let mut past_beat = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1\n")
+    let mut legacy = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1\n")
         .expect("legacy AST position parses");
-    past_beat.markers[0].position = oc_dsl::ast::BarBeat::new(1, 1, 5);
-    let errors = oc_dsl::validate(&past_beat).expect_err("subdivision 5 must be refused");
+    legacy.markers[0].position = oc_dsl::ast::BarBeat::new(1, 1, 5);
+    let errors = oc_dsl::validate(&legacy).expect_err("legacy residual 5 must be refused");
     let text = errors
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("; ");
     assert!(
-        text.contains("marker 'bad'.position") && text.contains("a beat holds subdivisions 0-3"),
+        text.contains("marker 'bad'.position")
+            && text.contains("write the remainder as a unit term")
+            && !text.contains("1:1:5")
+            && !text.contains("subdivisions 0-3"),
+        "{text}"
+    );
+    let mut legacy_zero = oc_dsl::parse("@project\n  tempo: 120\n@marker bad at 1:1\n")
+        .expect("legacy AST position parses");
+    legacy_zero.markers[0].position = oc_dsl::ast::BarBeat::new(0, 1, 0);
+    let errors = oc_dsl::validate(&legacy_zero).expect_err("bar 0 AST position must be refused");
+    let text = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert!(
+        text.contains("0:1 uses 0") && !text.contains("0:1:0") && !text.contains("1:0:0"),
         "{text}"
     );
 }

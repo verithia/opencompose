@@ -231,6 +231,13 @@ fn refuse(source: &str, error: &pest::error::Error<Rule>) -> ParseError {
         pest::error::LineColLocation::Pos((line, col)) => (line, col),
         pest::error::LineColLocation::Span((line, col), _) => (line, col),
     };
+    if let Some((space_col, message)) = point_position_space_diagnostic(source, line) {
+        return ParseError::Syntax {
+            line,
+            col: space_col,
+            message,
+        };
+    }
     if let Some((near_col, message)) = near_miss_unit_diagnostic(source, line, col) {
         return ParseError::Syntax {
             line,
@@ -241,6 +248,97 @@ fn refuse(source: &str, error: &pest::error::Error<Rule>) -> ParseError {
     let message = misplaced_block_content(source, line, col)
         .unwrap_or_else(|| error.variant.message().to_string());
     ParseError::Syntax { line, col, message }
+}
+
+/// A point position split by spaces cannot be re-read as one token; give the
+/// same no-spaces refusal the range parser uses.
+fn point_position_space_diagnostic(source: &str, line: usize) -> Option<(usize, String)> {
+    let text = source.split(['\n', '\r']).nth(line.checked_sub(1)?)?;
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            break;
+        }
+        if byte == b'@'
+            && bytes
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_digit() || *next == b'(')
+        {
+            let group_start = index;
+            let mut cursor = index + 1;
+            let mut first_end = cursor;
+            while first_end < bytes.len()
+                && !bytes[first_end].is_ascii_whitespace()
+                && !matches!(bytes[first_end], b',' | b']' | b'|' | b'=')
+            {
+                first_end += 1;
+            }
+            let mut parts = vec![&text[group_start..first_end]];
+            cursor = first_end;
+            let mut first_gap = None;
+            loop {
+                let whitespace_start = cursor;
+                while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+                    cursor += 1;
+                }
+                if cursor == whitespace_start || cursor >= bytes.len() {
+                    break;
+                }
+                let previous = parts.last().copied().unwrap_or("");
+                let previous_ends_operator = previous
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| matches!(ch, '+' | '-' | '*' | '/'));
+                let next = text[cursor..].chars().next()?;
+                let next_starts_operator = matches!(next, '+' | '-' | '*' | '/');
+                if !previous_ends_operator && !next_starts_operator {
+                    break;
+                }
+                if first_gap.is_none() {
+                    first_gap = Some(whitespace_start);
+                }
+                let token_start = cursor;
+                while cursor < bytes.len()
+                    && !bytes[cursor].is_ascii_whitespace()
+                    && !matches!(bytes[cursor], b',' | b']' | b'|' | b'=')
+                {
+                    cursor += 1;
+                }
+                parts.push(&text[token_start..cursor]);
+            }
+            if parts.len() > 1 {
+                let suggestion = parts.join("");
+                let col = text[..first_gap.unwrap_or(group_start)].chars().count() + 1;
+                return Some((
+                    col,
+                    format!("a position expression contains no spaces; write `{suggestion}`"),
+                ));
+            }
+            index = first_end;
+            continue;
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Turn common unit-spelling near misses into the quoted rewrite hint from the
@@ -335,21 +433,7 @@ fn near_miss_unit_diagnostic(
                 ));
                 continue;
             }
-            if matches!(unit, "st" | "nd" | "rd" | "th") {
-                let digits = number.trim_start_matches(['+', '-']);
-                if let Ok(n) = digits.parse::<u32>()
-                    && (1..=128).contains(&n)
-                {
-                    let canonical = crate::units::canonical_ordinal(n);
-                    if canonical != format!("{digits}{unit}") {
-                        candidates.push((
-                            col,
-                            index,
-                            format!("unknown unit `{digits}{unit}`; write `{canonical}`"),
-                        ));
-                    }
-                }
-            } else if let Some(suggestion) = crate::units::near_miss_suggestion(unit)
+            if let Some(suggestion) = crate::units::near_miss_suggestion(unit)
                 && suggestion != unit
             {
                 candidates.push((
@@ -807,11 +891,14 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
             for pt in inner.into_inner() {
                 if pt.as_rule() == Rule::tempo_map_point {
                     let mut parts = pt.into_inner();
-                    let pos = parse_position_expr_pair(
-                        &parts.next().unwrap(),
-                        PositionContext::Project,
-                        None,
-                    )?;
+                    let pos = {
+                        let snapshot = ParseEnv::new(props);
+                        parse_position_expr_pair(
+                            &parts.next().unwrap(),
+                            PositionContext::Project,
+                            Some(&snapshot),
+                        )?
+                    };
                     let value = parts.next().unwrap();
                     let (offset_quarters, bpm) = if value.as_rule() == Rule::tempo_position_offset {
                         (
@@ -839,11 +926,14 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
             for pt in inner.into_inner() {
                 if pt.as_rule() == Rule::time_sig_map_point {
                     let mut parts = pt.into_inner();
-                    let pos = parse_position_expr_pair(
-                        &parts.next().unwrap(),
-                        PositionContext::Project,
-                        None,
-                    )?;
+                    let pos = {
+                        let snapshot = ParseEnv::new(props);
+                        parse_position_expr_pair(
+                            &parts.next().unwrap(),
+                            PositionContext::Project,
+                            Some(&snapshot),
+                        )?
+                    };
                     let ts = parse_time_signature(parts.next().unwrap());
                     props.time_sig_map.push(TimeSigPoint {
                         position: pos,
@@ -873,11 +963,14 @@ fn parse_project_property(pair: Pair, props: &mut ProjectProperties) -> Result<(
             for pt in inner.into_inner() {
                 if pt.as_rule() == Rule::key_map_point {
                     let mut parts = pt.into_inner();
-                    let pos = parse_position_expr_pair(
-                        &parts.next().unwrap(),
-                        PositionContext::Project,
-                        None,
-                    )?;
+                    let pos = {
+                        let snapshot = ParseEnv::new(props);
+                        parse_position_expr_pair(
+                            &parts.next().unwrap(),
+                            PositionContext::Project,
+                            Some(&snapshot),
+                        )?
+                    };
                     let key = parse_key_signature(parts.next().unwrap());
                     props.key_map.push(KeyPoint { position: pos, key });
                 }
@@ -2333,15 +2426,7 @@ fn reject_value_near_miss(raw: &str, line: usize, col: usize) -> Result<(), Pars
                 index += 1;
             }
             let unit = &raw[unit_start..index];
-            let canonical = if matches!(unit, "st" | "nd" | "rd" | "th") {
-                let digits = number.trim_start_matches(['+', '-']);
-                digits
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|n| *n >= 1 && *n <= 128)
-                    .map(crate::units::canonical_ordinal)
-                    .filter(|canonical| canonical != &format!("{digits}{unit}"))
-            } else if unit.eq_ignore_ascii_case("bpm") {
+            let canonical = if unit.eq_ignore_ascii_case("bpm") {
                 None
             } else if let Some(suggestion) = crate::units::near_miss_suggestion(unit) {
                 (suggestion != unit).then(|| format!("{number}{suggestion}"))
@@ -3188,7 +3273,12 @@ fn parse_duration(pair: Pair) -> Result<Duration, ParseError> {
     let text = pair.as_str();
     let length = crate::position::parse_event_duration(text)
         .map_err(|error| located_position_error(line, col, text, error))?;
-    if let Some(legacy) = legacy_duration_fields(text) {
+    if let Some(legacy) = length
+        .authored
+        .as_deref()
+        .and_then(legacy_duration_fields)
+        .or_else(|| legacy_duration_fields(text))
+    {
         return Ok(legacy);
     }
     // A non-legacy vocabulary form keeps its exact rational and authored

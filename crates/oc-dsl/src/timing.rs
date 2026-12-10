@@ -283,11 +283,27 @@ impl ProjectClock {
             return Ok(quarter);
         }
         let signature = self.meter_at_bar(position.bar)?;
-        if position.beat == 0
-            || position.beat > u32::from(signature.numerator)
-            || position.subdivision >= 4
-        {
-            return Err("position must be inside its notated bar (subdivision 0..3)".into());
+        if position.beat == 0 {
+            return Err(format!(
+                "beat 0 is invalid in meter {}/{}; beats are 1-based",
+                signature.numerator, signature.denominator
+            ));
+        }
+        if position.beat > u32::from(signature.numerator) {
+            return Err(format!(
+                "beat {} exceeds the numerator {} of meter {}/{} at bar {}",
+                position.beat,
+                signature.numerator,
+                signature.numerator,
+                signature.denominator,
+                position.bar
+            ));
+        }
+        if position.subdivision >= 4 {
+            return Err(
+                "beat position is outside its notated beat; write the remainder as a unit term"
+                    .into(),
+            );
         }
         let index = self
             .meters

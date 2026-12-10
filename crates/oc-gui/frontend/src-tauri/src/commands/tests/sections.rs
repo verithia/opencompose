@@ -317,7 +317,10 @@ fn sections_refuse_a_position_outside_its_bar() {
         error.starts_with("section 'chorus' start 17:5: "),
         "{error}"
     );
-    assert!(error.contains("inside its notated bar"), "{error}");
+    assert!(
+        error.contains("beat 5 exceeds the numerator 4 of meter 4/4 at bar 17"),
+        "{error}"
+    );
 }
 
 #[test]
