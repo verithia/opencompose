@@ -1265,7 +1265,7 @@ mod tests {
         for (token, beats) in DURATION_TOKENS {
             let source = format!(
                 "@project \"token\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  \
-                 @phrase p [1:1:0 - 4:1:0]\n    C4 {token} mf\n"
+                 @phrase p [1:1 - 4:1]\n    C4 {token} mf\n"
             );
             let project = oc_dsl::parse(&source)
                 .unwrap_or_else(|error| panic!("{token} is not a DSL duration: {error}"));

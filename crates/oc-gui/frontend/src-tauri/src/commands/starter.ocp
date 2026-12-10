@@ -17,7 +17,7 @@
 
 @track Keys | preset: soft_keys
   mix: vol=-5dB, pan=-0.15
-  @phrase melody [1:1:0 - 5:1:0]
+  @phrase melody [1:1 - 5:1]
     E4 q mf
     G4 q mp
     C5 h mf
@@ -36,7 +36,7 @@
 
 @track Bass | preset: round_bass
   mix: vol=-6dB, pan=0
-  @phrase roots [1:1:0 - 5:1:0]
+  @phrase roots [1:1 - 5:1]
     C2 h mp
     G2 h mp
     |
@@ -51,7 +51,7 @@
 
 @track Pulse | preset: soft_keys
   mix: vol=-12dB, pan=0.2
-  @phrase pulse [1:1:0 - 5:1:0]
+  @phrase pulse [1:1 - 5:1]
     C4 q mp
     G4 q mp
     E4 q mp

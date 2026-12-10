@@ -16,10 +16,12 @@ fn frames(rate: u32, quarter: f64) -> u64 {
 /// A note with a plain quarter duration, for the pattern the take edits.
 fn existing_note(start: f64, key: u8) -> ast::NoteEvent {
     ast::NoteEvent {
+        position: None,
         start_beat: start,
         explicit_position: true,
         pitch: crate::midi_record::pitch_for_key(key).unwrap(),
         duration: ast::Duration {
+            exact: None,
             base: ast::BaseDuration::Quarter,
             dots: 0,
             triplet: false,

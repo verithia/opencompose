@@ -412,7 +412,7 @@ fn expand_phrases(
             let mut copy = phrase.clone();
             match &phrase.time_range {
                 Some(range) => {
-                    let mut range = *range;
+                    let mut range = range.clone();
                     if shift.cut_at_end {
                         clamp_range_end(clock, &mut range, shift.written_end)?;
                     }
@@ -424,7 +424,7 @@ fn expand_phrases(
                 }
                 None => {
                     for event in &mut copy.events {
-                        event.start_beat += shift.delta;
+                        event.set_start_beat(event.start_beat + shift.delta);
                     }
                     for pedal in &mut copy.pedals {
                         pedal.beat += shift.delta;
@@ -458,7 +458,7 @@ fn expand_clips(
     for clip in track.pattern_clips() {
         let start = clock.quarter_notes_at(&clip.time_range.start)?;
         for shift in arrangement.shifts(start) {
-            let mut range = clip.time_range;
+            let mut range = clip.time_range.clone();
             if shift.cut_at_end {
                 clamp_range_end(clock, &mut range, shift.written_end)?;
             }
@@ -504,7 +504,7 @@ fn expand_patterns(
             if let Some(range) = &pattern.time_range
                 && shift.delta != 0.0
             {
-                let mut range = *range;
+                let mut range = range.clone();
                 if shift.cut_at_end {
                     clamp_range_end(clock, &mut range, shift.written_end)?;
                 }
@@ -513,6 +513,7 @@ fn expand_patterns(
             if shift.cut_at_end {
                 let base = copy
                     .time_range
+                    .as_ref()
                     .map(|range| clock.quarter_notes_at(&range.start))
                     .transpose()?
                     .unwrap_or(0.0);
@@ -536,11 +537,11 @@ fn expand_automation<'a>(
         // every play gets its own span and its own shifted points. The span is
         // what makes the seam a jump back to the clip's opening value instead
         // of a ramp between two plays.
-        if let Some(range) = lane.time_range {
+        if let Some(range) = &lane.time_range {
             let start = clock.quarter_notes_at(&range.start)?;
             for shift in arrangement.shifts(start) {
                 let mut copy = lane.clone();
-                let mut range = range;
+                let mut range = range.clone();
                 if shift.cut_at_end {
                     clamp_range_end(clock, &mut range, shift.written_end)?;
                 }
@@ -628,7 +629,10 @@ fn expand_inline_patterns(
             let start = grid.position_at(shift.delta)?;
             clips.push(Clip {
                 pattern: name,
-                time_range: TimeRange { start, end: start },
+                time_range: TimeRange {
+                    start: start.clone(),
+                    end: start,
+                },
                 offset_quarters: 0.0,
                 loop_quarters: 0.0,
                 id: None,
@@ -693,7 +697,7 @@ fn expand_audio_clips(
                 grid,
                 clock,
                 rendered_clock,
-                clip.time_range.start,
+                clip.time_range.start.clone(),
                 clip.placement.start_offset_seconds,
                 start_seconds,
                 shift.delta,
@@ -702,7 +706,7 @@ fn expand_audio_clips(
                 grid,
                 clock,
                 rendered_clock,
-                clip.time_range.end,
+                clip.time_range.end.clone(),
                 clip.placement.end_offset_seconds,
                 end_seconds,
                 shift.delta,
@@ -962,8 +966,8 @@ fn expand_maps(
     // The expanded maps must name exactly the quarters the arrangement moved
     // them to; anything else would render at a tempo the document never asked for.
     let mut rendered = properties.clone();
-    rendered.time_sig_map = meters.iter().map(|(_, point)| *point).collect();
-    rendered.tempo_map = tempos.iter().map(|(_, point)| *point).collect();
+    rendered.time_sig_map = meters.iter().map(|(_, point)| (*point).clone()).collect();
+    rendered.tempo_map = tempos.iter().map(|(_, point)| (*point).clone()).collect();
     let rendered_clock = ProjectClock::new(&rendered)?;
     for (quarter, point) in &meters {
         let placed = rendered_clock.quarter_notes_at(&point.position)?;
@@ -1078,7 +1082,11 @@ fn trim_pattern(
     base: f64,
     cut: f64,
 ) -> Result<bool, String> {
-    let first_bar = pattern.time_range.map(|range| range.start.bar).unwrap_or(1);
+    let first_bar = pattern
+        .time_range
+        .as_ref()
+        .map(|range| range.start.bar)
+        .unwrap_or(1);
     let first_bar_start = clock.quarter_notes_at(&BarBeat::new(first_bar, 1, 0))?;
     let mut kept = 0;
     let mut last_bar_start = None;
@@ -1273,11 +1281,21 @@ mod tests {
         assert_eq!(rendered_end_quarter(&project).unwrap(), Some(16.0));
         assert_eq!(expanded.tracks[0].phrases.len(), 2);
         assert_eq!(
-            expanded.tracks[0].phrases[0].time_range.unwrap().start,
+            expanded.tracks[0].phrases[0]
+                .time_range
+                .as_ref()
+                .unwrap()
+                .start
+                .clone(),
             BarBeat::new(1, 1, 0)
         );
         assert_eq!(
-            expanded.tracks[0].phrases[1].time_range.unwrap().start,
+            expanded.tracks[0].phrases[1]
+                .time_range
+                .as_ref()
+                .unwrap()
+                .start
+                .clone(),
             BarBeat::new(3, 1, 0)
         );
 
@@ -1286,7 +1304,7 @@ mod tests {
             .unwrap()
             .points
             .iter()
-            .map(|point| point.position)
+            .map(|point| point.position.clone())
             .collect();
         assert_eq!(
             points,
@@ -1347,7 +1365,7 @@ mod tests {
         let positions = |lane: &AutomationLane| {
             lane.points
                 .iter()
-                .map(|point| point.position)
+                .map(|point| point.position.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -1777,14 +1795,14 @@ mod tests {
         let patterns = &expanded.tracks[0].patterns;
         assert_eq!(patterns.len(), 2);
         assert_eq!(
-            patterns[0].time_range.unwrap(),
+            patterns[0].time_range.clone().unwrap(),
             TimeRange {
                 start: BarBeat::new(3, 1, 0),
                 end: BarBeat::new(5, 1, 0),
             }
         );
         assert_eq!(
-            patterns[1].time_range.unwrap(),
+            patterns[1].time_range.clone().unwrap(),
             TimeRange {
                 start: BarBeat::new(5, 1, 0),
                 end: BarBeat::new(7, 1, 0),

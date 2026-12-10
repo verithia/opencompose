@@ -54,7 +54,7 @@ const TONE: &str = r#"@ocp "0.2.0"
   params: { frequency: 440, amplitude: 0.2, waveform: 0 }
 
 @track tone | preset: tone, instrument: synth/lead_square
-  @phrase hold [1:1:0 - 2:1:0]
+  @phrase hold [1:1 - 2:1]
     C4 w mf
 "#;
 
@@ -733,7 +733,11 @@ fn an_audio_clip_preview_keeps_processing_and_silences_overlapping_siblings() {
     let start = BarBeat::new(2, 1, 0);
     let end = BarBeat::new(3, 1, 0);
     let preview = crate::commands::transport::isolated_audio_clip_preview_project(
-        &project, 0, start, end, "chosen",
+        &project,
+        0,
+        start.clone(),
+        end.clone(),
+        "chosen",
     )
     .unwrap();
     assert!(!project.audio_clip(1).unwrap().muted);
@@ -743,7 +747,7 @@ fn an_audio_clip_preview_keeps_processing_and_silences_overlapping_siblings() {
             &project,
             0,
             BarBeat::new(1, 1, 0),
-            end,
+            end.clone(),
             "chosen",
         )
         .is_err(),
@@ -756,7 +760,8 @@ fn an_audio_clip_preview_keeps_processing_and_silences_overlapping_siblings() {
         use std::time::{Duration, Instant};
 
         let (start_frame, end_frame) =
-            crate::audio::block_preview_sample_range(project, 0, start, end, rate).unwrap();
+            crate::audio::block_preview_sample_range(project, 0, start.clone(), end.clone(), rate)
+                .unwrap();
         let project =
             oc_engine::block_source::prepare_project(project, Some(directory.path())).unwrap();
         let worker = RenderThreadHandle::spawn(rate);
@@ -981,7 +986,7 @@ fn a_pattern_preview_starts_at_the_pattern_not_at_the_project_start() {
     C4 q mf
     E4 q mf
 @track synth | preset: native, instrument: synth/lead_square
-  clip: hook [5:1:0 - 5:3:0]
+  clip: hook [5:1 - 5:3]
 "#,
     )
     .unwrap();
@@ -1374,7 +1379,7 @@ fn a_bus_tap_renders_the_return_and_refuses_an_unknown_bus() {
 
 @track tone | preset: tone, instrument: synth/lead_square
   mix: vol=-6dB, send(space=0dB)
-  @phrase hold [1:1:0 - 3:1:0]
+  @phrase hold [1:1 - 3:1]
     C4 w mf
 "#;
     let state = app_state(source, 48_000);

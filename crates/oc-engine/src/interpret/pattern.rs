@@ -65,6 +65,7 @@ pub(super) fn interpret_phrase(
     // Phrase start offset in absolute beats
     let phrase_offset = phrase
         .time_range
+        .as_ref()
         .map(|tr| clock.quarter_notes_at(&tr.start))
         .transpose()?
         .unwrap_or(0.0);
@@ -276,6 +277,7 @@ pub(super) fn interpret_phrase(
     if let Some(last_down) = last_pedal_down {
         let phrase_end = phrase
             .time_range
+            .as_ref()
             .map(|range| clock.quarter_notes_at(&range.end))
             .transpose()?
             .map(|quarter| clock.sample_at_quarter(quarter, settings.sample_rate))
@@ -463,11 +465,16 @@ pub(super) fn interpret_pattern(
 ) -> Result<(), String> {
     let start_beat = pattern
         .time_range
+        .as_ref()
         .map(|tr| clock.quarter_notes_at(&tr.start))
         .transpose()?
         .unwrap_or(0.0);
 
-    let first_bar = pattern.time_range.map(|range| range.start.bar).unwrap_or(1);
+    let first_bar = pattern
+        .time_range
+        .as_ref()
+        .map(|range| range.start.bar)
+        .unwrap_or(1);
 
     let mut drum_choke_notes = HashMap::new();
     let mut hit_events = Vec::new();

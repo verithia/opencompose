@@ -87,6 +87,7 @@ pub(super) fn notation_duration(beats: f64) -> Duration {
         triplet: false,
         tuplet: None,
         ties: vec![],
+        exact: None,
     }
 }
 

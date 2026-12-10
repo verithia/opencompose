@@ -8,10 +8,10 @@
   time_signature: 3/4
   key: D major
 
-@section intro [1:1:0 - 9:1:0]
+@section intro [1:1 - 9:1]
   label: "Strings alone, building"
 
-@section main_theme [9:1:0 - 25:1:0]
+@section main_theme [9:1 - 25:1]
   label: "Full orchestra statement"
 
 // --- STRINGS ---
@@ -19,7 +19,7 @@
 @track violins | instrument: strings/violin_section
   mix: vol=-4dB, pan=-0.3, send(concert_hall=45%)
 
-  @phrase intro [1:1:0 - 9:1:0]
+  @phrase intro [1:1 - 9:1]
     D5  h.  pp  articulation=sul_tasto
     |
     E5  h.  pp  articulation=legato
@@ -39,7 +39,7 @@
     |
     A5  h.  mf  articulation=sustained
 
-  @phrase main_theme [9:1:0 - 17:1:0]
+  @phrase main_theme [9:1 - 17:1]
     D5  q   f   articulation=marcato
     F#5 q   f   articulation=legato
     A5  q   f
@@ -66,7 +66,7 @@
 @track violas | instrument: strings/viola_section
   mix: vol=-6dB, pan=-0.1, send(concert_hall=45%)
 
-  @phrase intro [1:1:0 - 9:1:0]
+  @phrase intro [1:1 - 9:1]
     A3  h.  pp  articulation=sustained
     |
     A3  h.  pp  articulation=tremolo
@@ -86,7 +86,7 @@
 @track celli | instrument: strings/cello_section
   mix: vol=-5dB, pan=0.1, send(concert_hall=45%)
 
-  @phrase intro [1:1:0 - 9:1:0]
+  @phrase intro [1:1 - 9:1]
     D3  h.  pp  articulation=sustained
     |
     D3  h.  pp
@@ -108,7 +108,7 @@
 @track flute | instrument: woodwinds/flute
   mix: vol=-8dB, pan=0.25, send(concert_hall=50%)
 
-  @phrase main_theme [9:1:0 - 17:1:0]
+  @phrase main_theme [9:1 - 17:1]
     D6  q   mf  articulation=tenuto
     rest q
     A5  q   mp
@@ -134,7 +134,7 @@
 @track clarinet | instrument: woodwinds/clarinet
   mix: vol=-8dB, pan=-0.25, send(concert_hall=50%)
 
-  @phrase main_theme [9:1:0 - 17:1:0]
+  @phrase main_theme [9:1 - 17:1]
     F#4 h.  mf  articulation=legato
     |
     G4  h.  mf
@@ -160,7 +160,7 @@
 @track french_horn | instrument: brass/french_horn
   mix: vol=-7dB, pan=0.2, send(concert_hall=55%)
 
-  @phrase main_theme [9:1:0 - 17:1:0]
+  @phrase main_theme [9:1 - 17:1]
     rest h.
     |
     rest h.
@@ -183,7 +183,7 @@
 @track timpani | instrument: percussion/timpani
   mix: vol=-6dB, pan=0.05, send(concert_hall=40%)
 
-  @pattern main_rhythm [9:1:0 - 10:1:0] x8
+  @pattern main_rhythm [9:1 - 10:1] x8
     kick  1:0  f   articulation=accent
     rest  2:0
     kick  3:0  mp

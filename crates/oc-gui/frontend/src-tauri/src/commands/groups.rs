@@ -186,6 +186,8 @@ pub fn move_clip_group(
         track_index,
         clip_index,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,

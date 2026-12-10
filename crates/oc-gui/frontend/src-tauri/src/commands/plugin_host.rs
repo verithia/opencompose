@@ -1279,7 +1279,7 @@ pub(crate) fn upsert_plugin_automation_point(
             .expect("the lane was just appended")
     };
     let point = ast::AutomationPoint {
-        position,
+        position: position.clone(),
         value: ast::ParamValue::Number(normalized.clamp(0.0, 1.0)),
         curve: ast::Curve::Linear,
         tension: None,

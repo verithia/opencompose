@@ -1184,7 +1184,7 @@ mod tests {
             "@pattern",
             "rest <duration>",
             "bar line",
-            "[1:1:0 - 5:1:0]",
+            "[1:1 - 5:1]",
             "pedal down",
             "pedal up",
         ] {

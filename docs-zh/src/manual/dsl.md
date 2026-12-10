@@ -84,7 +84,7 @@ OpenCompose 工程是一个扩展名为 `.ocp` 的 UTF-8 文本文件。语法�
 ```ocp
 @marker "Verse 2" at 9:1
 
-@marker outro at 41:1:2
+@marker outro at 41:1+8th
 ```
 
 标记只是注释，从不改变渲染结果。标记按书写顺序随工程保存，可以放在最后一段音频之后。没有标记的工程不会写出任何标记行。见[标记与循环区域](markers.md)。

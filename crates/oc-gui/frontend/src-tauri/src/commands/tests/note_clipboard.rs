@@ -51,6 +51,7 @@ fn track() -> NoteScope {
 /// A quarter-note C4 at `start_beat`, with nothing else written.
 fn plain_note(start_beat: f64) -> NoteEvent {
     NoteEvent {
+        position: None,
         start_beat,
         explicit_position: true,
         pitch: Pitch {
@@ -59,6 +60,7 @@ fn plain_note(start_beat: f64) -> NoteEvent {
             octave: 4,
         },
         duration: Duration {
+            exact: None,
             base: BaseDuration::Quarter,
             dots: 0,
             triplet: false,

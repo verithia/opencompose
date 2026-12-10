@@ -35,6 +35,7 @@ struct DocumentState {
     errors: Vec<DiagnosticInfo>,
 }
 
+#[derive(Clone)]
 struct DiagnosticInfo {
     range: Range,
     message: String,

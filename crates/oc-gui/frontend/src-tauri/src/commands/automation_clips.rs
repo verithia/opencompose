@@ -57,7 +57,7 @@ fn span_text(range: Option<ast::TimeRange>) -> String {
 /// than on the project's notated grid, so a gesture that writes positions back
 /// through the project clock would shift its points by the wrong amount.
 fn clip_span(lane: &ast::AutomationLane, clock: &ProjectClock) -> Result<(f64, f64), String> {
-    let Some(range) = lane.time_range else {
+    let Some(ref range) = lane.time_range else {
         return Err(format!(
             "Automation lane '{}' drives the whole timeline; a clip gesture needs a span",
             lane.param
@@ -75,7 +75,7 @@ fn clip_span(lane: &ast::AutomationLane, clock: &ProjectClock) -> Result<(f64, f
         return Err(format!(
             "Automation lane '{}' has an empty span {}; fix the range first",
             lane.param,
-            span_text(lane.time_range)
+            span_text(lane.time_range.clone())
         ));
     }
     Ok((start, end))
@@ -83,7 +83,7 @@ fn clip_span(lane: &ast::AutomationLane, clock: &ProjectClock) -> Result<(f64, f
 
 /// A lane's span in quarter notes; a whole-timeline lane covers everything.
 fn lane_span(lane: &ast::AutomationLane, clock: &ProjectClock) -> Result<(f64, f64), String> {
-    match lane.time_range {
+    match &lane.time_range {
         Some(range) => Ok((
             clock.quarter_notes_at(&range.start)?,
             clock.quarter_notes_at(&range.end)?,
@@ -113,7 +113,7 @@ fn check_free(
             return Err(format!(
                 "Automation clip {candidate} would overlap {} on '{param}'; \
                  one target is driven by one lane at a time",
-                span_text(other.time_range)
+                span_text(other.time_range.clone())
             ));
         }
     }
@@ -138,7 +138,7 @@ pub(crate) fn apply_move_clip(
     let duration = end - start;
     let new_end = to_quarter + duration;
     let range = ast::TimeRange {
-        start: *to,
+        start: to.clone(),
         end: clock.bar_beat_at_quarter(new_end)?,
     };
     check_free(
@@ -148,7 +148,7 @@ pub(crate) fn apply_move_clip(
         &clock,
         to_quarter,
         new_end,
-        &span_text(Some(range)),
+        &span_text(Some(range.clone())),
     )?;
     // Every point moves by the same delta, so the shape and the order hold.
     let delta = to_quarter - start;
@@ -184,7 +184,9 @@ pub(crate) fn apply_resize_clip(
     let index = resolve_lane_index(&lanes, lane_param, lane_index)?;
     let lane = &lanes[index];
     let (start, end) = clip_span(lane, &clock)?;
-    let range = lane.time_range.expect("clip_span proved a span");
+    let range =
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(&lane.time_range.clone())
+            .expect("clip_span proved a span");
     let (new_range, new_start, new_end) = match edge {
         "start" => {
             if to_quarter >= end {
@@ -196,7 +198,7 @@ pub(crate) fn apply_resize_clip(
             }
             (
                 ast::TimeRange {
-                    start: *to,
+                    start: to.clone(),
                     end: range.end,
                 },
                 to_quarter,
@@ -214,7 +216,7 @@ pub(crate) fn apply_resize_clip(
             (
                 ast::TimeRange {
                     start: range.start,
-                    end: *to,
+                    end: to.clone(),
                 },
                 start,
                 to_quarter,
@@ -233,7 +235,7 @@ pub(crate) fn apply_resize_clip(
         &clock,
         new_start,
         new_end,
-        &span_text(Some(new_range)),
+        &span_text(Some(new_range.clone())),
     )?;
     lanes[index].time_range = Some(new_range);
     replace_owner_lanes(project, owner, lanes)?;
@@ -270,7 +272,7 @@ pub(crate) fn apply_duplicate_clip(
             return Err(format!(
                 "No free position for the copy of {} within {DUPLICATE_WINDOW_BARS} bars \
                  after {}: '{lane_param}' is driven there by another lane",
-                span_text(lane.time_range),
+                span_text(lane.time_range.clone()),
                 bar_beat_text(at)
             ));
         }
@@ -287,7 +289,7 @@ pub(crate) fn apply_duplicate_clip(
                     return Err(format!(
                         "No free position for the copy of {} on '{lane_param}': \
                          another lane drives that target over the whole timeline",
-                        span_text(lane.time_range)
+                        span_text(lane.time_range.clone())
                     ));
                 }
                 blocked = Some(blocked.map_or(other_end, |current: f64| current.max(other_end)));
@@ -337,7 +339,7 @@ pub(crate) fn apply_split_clip(
         return Err(format!(
             "Split position {} is outside the clip {}; a split must be strictly inside",
             bar_beat_text(at),
-            span_text(lane.time_range)
+            span_text(lane.time_range.clone())
         ));
     }
     if split - start < MIN_SPLIT_QUARTERS || end - split < MIN_SPLIT_QUARTERS {
@@ -345,7 +347,7 @@ pub(crate) fn apply_split_clip(
             "Split position {} is within one block grid step (a 16th note) of an edge of {}; \
              move it further in",
             bar_beat_text(at),
-            span_text(lane.time_range)
+            span_text(lane.time_range.clone())
         ));
     }
     if lane.is_lfo() {
@@ -361,15 +363,17 @@ pub(crate) fn apply_split_clip(
     // Retain each defining anchor and its original clock coordinate in both
     // independent copies. Only their write spans change. Sampling a new seam
     // would depend on sample rounding, tempo and the recipient's unit conversion.
-    let range = lane.time_range.expect("clip_span proved a span");
+    let range =
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(&lane.time_range.clone())
+            .expect("clip_span proved a span");
     let mut left = lane.clone();
     left.time_range = Some(ast::TimeRange {
         start: range.start,
-        end: *at,
+        end: at.clone(),
     });
     let mut right = lane.clone();
     right.time_range = Some(ast::TimeRange {
-        start: *at,
+        start: at.clone(),
         end: range.end,
     });
     lanes.insert(index + 1, right);

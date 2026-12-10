@@ -1187,8 +1187,8 @@ fn a_solo_window_reads_automation_at_the_window_position() {
 @track lead | preset: lead, instrument: synth/lead_square
   effects:
     - gain: factor=1
-  automation: gain.factor {1:1:0=0 curve=stairs, 5:1:0=1}
-  @phrase later [5:2:0 - 6:1:0]
+  automation: gain.factor {1:1=0 curve=stairs, 5:1=1}
+  @phrase later [5:2 - 6:1]
     C4 q mf
 "#,
     )

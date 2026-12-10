@@ -38,7 +38,7 @@
 @track piano | preset: bright_piano
   mix: vol=-3dB, pan=-0.1
 
-  @phrase melody [1:1:0 - 5:1:0]
+  @phrase melody [1:1 - 5:1]
     C4  q   mf
     E4  q   mf  articulation=legato
     G4  h   f
@@ -56,7 +56,7 @@
 @track pads | preset: warm_pad
   mix: vol=-10dB, pan=0
 
-  @phrase chords [1:1:0 - 5:1:0]
+  @phrase chords [1:1 - 5:1]
     C3  w   pp  articulation=sustained
     |
     F3  w   pp
@@ -68,7 +68,7 @@
 @track keys | preset: lofi_keys
   mix: vol=-6dB, pan=0.15
 
-  @phrase riff [1:1:0 - 5:1:0]
+  @phrase riff [1:1 - 5:1]
     C4  8th mf  articulation=staccato
     E4  8th mf  articulation=staccato
     G4  q   f
@@ -90,7 +90,7 @@
 @track bass | instrument: bass/electric_finger
   mix: vol=-2dB, pan=0
 
-  @phrase bassline [1:1:0 - 5:1:0]
+  @phrase bassline [1:1 - 5:1]
     C2  q   f
     rest q
     C2  8th mf

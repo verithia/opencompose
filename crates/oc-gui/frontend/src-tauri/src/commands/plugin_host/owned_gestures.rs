@@ -184,7 +184,13 @@ where
     // Build the lane before changing the native instance; malformed targets or
     // clocks cannot leave a live-only parameter write behind.
     let mut candidate = inner.project.clone();
-    upsert_plugin_automation_point(&mut candidate, track_index, &lane_param, position, 0.0)?;
+    upsert_plugin_automation_point(
+        &mut candidate,
+        track_index,
+        &lane_param,
+        position.clone(),
+        0.0,
+    )?;
     let prepared = prepare_owned_plugin_control(inner, preset_name, param_name, value)?;
     let normalized = prepared.normalized();
     set_prepared_point(

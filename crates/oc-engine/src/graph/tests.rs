@@ -851,7 +851,7 @@ fn a_rhythmic_gain_jump_keeps_its_sample_across_blocks_tempo_changes_and_seek() 
 @track carrier | instrument: audio/clip
   effects:
     - gain: factor=1
-  automation: fx1.factor [1:1:3 - 3:1] mode=lfo speed=1/2 discontinuities {1:1=1, 1:2=0, 1:2=0.75, 1:3=1}
+  automation: fx1.factor [1:1+3*16th - 3:1] mode=lfo speed=1/2 discontinuities {1:1=1, 1:2=0, 1:2=0.75, 1:3=1}
 "#,
     )
     .unwrap();

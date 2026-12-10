@@ -435,9 +435,10 @@ fn validate_inner(project: &Project, emissions: &mut Emissions) -> Vec<Validatio
                 value: section.name.clone(),
             });
         }
-        validate_time_range(
+        validate_time_range_with(
             &section.time_range,
             &format!("section '{}'", section.name),
+            Some(&project.properties),
             &mut errors,
         );
         if matches!(section.repeat, Some(0)) {
@@ -471,22 +472,26 @@ fn validate_inner(project: &Project, emissions: &mut Emissions) -> Vec<Validatio
             });
         }
         let position = &marker.position;
+        let display = position.canonical_project_text(Some(&project.properties));
         if position.bar == 0 || position.beat == 0 {
             errors.push(ValidationError::InvalidValue {
                 field: format!("marker '{}'.position", marker.name),
-                value: format!(
-                    "{}:{}:{} uses 0; bars and beats are 1-based",
-                    position.bar, position.beat, position.subdivision
-                ),
+                value: format!("{display} uses 0; bars and beats are 1-based"),
             });
-        } else if position.subdivision >= 4 {
+        } else if position.subdivision >= 4 && position.exact.is_none() {
             errors.push(ValidationError::InvalidValue {
                 field: format!("marker '{}'.position", marker.name),
                 value: format!(
-                    "subdivision {} is past the beat; a beat holds subdivisions 0-3",
-                    position.subdivision
+                    "{display} is outside its notated beat; write the remainder as a unit term"
                 ),
             });
+        } else if position.exact.is_some() {
+            validate_exact_position(
+                position,
+                &format!("marker '{}'.position", marker.name),
+                Some(&project.properties),
+                &mut errors,
+            );
         }
         emissions.attribute(
             start,
@@ -709,15 +714,36 @@ fn validate_project_properties(properties: &ProjectProperties, errors: &mut Vec<
         });
     }
     for point in &properties.tempo_map {
-        validate_bar_beat(&point.position, "tempo_map.position", errors);
+        validate_bar_beat(
+            &point.position,
+            "tempo_map.position",
+            Some(properties),
+            errors,
+        );
         validate_finite_range("tempo_map.bpm", point.bpm, 1.0, 400.0, errors);
     }
     for point in &properties.time_sig_map {
-        validate_bar_beat(&point.position, "time_sig_map.position", errors);
+        validate_bar_beat(
+            &point.position,
+            "time_sig_map.position",
+            Some(properties),
+            errors,
+        );
+        if !crate::position::ExactMeterMap::is_bar_start(&point.position) {
+            errors.push(ValidationError::InvalidValue {
+                field: "time_sig_map.position".into(),
+                value: "meter changes must start at a bar boundary".into(),
+            });
+        }
         validate_time_signature(point.numerator, point.denominator, "time_sig_map", errors);
     }
     for point in &properties.key_map {
-        validate_bar_beat(&point.position, "key_map.position", errors);
+        validate_bar_beat(
+            &point.position,
+            "key_map.position",
+            Some(properties),
+            errors,
+        );
     }
     if let Some(mpe) = &properties.mpe {
         if let Some(range) = mpe.lower {
@@ -1767,7 +1793,7 @@ fn validate_track(
         validate_phrase(&track.name, phrase, properties, errors);
     }
     for pattern in &track.patterns {
-        validate_pattern(&track.name, pattern, errors);
+        validate_pattern(&track.name, pattern, properties, errors);
     }
     for pattern in &track.inline_patterns {
         validate_pattern_def(pattern, None, properties, preset_names, errors, emissions);
@@ -1779,9 +1805,10 @@ fn validate_track(
                 pattern: clip.pattern.clone(),
             });
         }
-        validate_time_range(
+        validate_time_range_with(
             &clip.time_range,
             &format!("clip '{}' on track '{}'", clip.pattern, track.name),
+            Some(properties),
             errors,
         );
         for (field, value) in [
@@ -2052,9 +2079,10 @@ fn validate_phrase(
     }
     let mut phrase_beats = None;
     if let Some(range) = &phrase.time_range {
-        validate_time_range(
+        validate_time_range_with(
             range,
             &format!("phrase '{}' on track '{}'", phrase.name, track),
+            Some(properties),
             errors,
         );
         let beats = match crate::timing::ProjectClock::new(properties).and_then(|clock| {
@@ -2164,7 +2192,12 @@ fn validate_pedals(
     }
 }
 
-fn validate_pattern(track: &str, pattern: &Pattern, errors: &mut Vec<ValidationError>) {
+fn validate_pattern(
+    track: &str,
+    pattern: &Pattern,
+    properties: &ProjectProperties,
+    errors: &mut Vec<ValidationError>,
+) {
     if pattern.name.trim().is_empty() {
         errors.push(ValidationError::InvalidValue {
             field: "pattern.name".to_string(),
@@ -2178,9 +2211,10 @@ fn validate_pattern(track: &str, pattern: &Pattern, errors: &mut Vec<ValidationE
         });
     }
     if let Some(range) = &pattern.time_range {
-        validate_time_range(
+        validate_time_range_with(
             range,
             &format!("pattern '{}' on track '{}'", pattern.name, track),
+            Some(properties),
             errors,
         );
     }
@@ -2225,7 +2259,7 @@ fn validate_automation_lanes<'a>(
         // A muted clip is silent, not exempt: its span and its points still
         // have to make sense once the mute is lifted.
         if let Some(range) = &lane.time_range {
-            validate_time_range(range, &field, errors);
+            validate_time_range_with(range, &field, Some(properties), errors);
         } else if lane.playlist_lane.is_some() {
             errors.push(ValidationError::InvalidAutomationLane {
                 owner: owner.to_string(),
@@ -2356,7 +2390,7 @@ fn validate_automation_lanes<'a>(
                     });
                 }
             } else {
-                validate_bar_beat(&point.position, &field, errors);
+                validate_bar_beat(&point.position, &field, Some(properties), errors);
             }
             validate_param_value(&field, &point.value, errors);
             if let Some(curvature) = point.curvature
@@ -2411,8 +2445,8 @@ fn validate_automation_spans(
     let text = |range: Option<TimeRange>| match range {
         Some(range) => format!(
             "[{} - {}]",
-            crate::serializer::format_bar_beat(&range.start),
-            crate::serializer::format_bar_beat(&range.end)
+            range.start.canonical_project_text(Some(properties)),
+            range.end.canonical_project_text(Some(properties))
         ),
         None => "over the whole timeline".to_string(),
     };
@@ -2421,7 +2455,7 @@ fn validate_automation_spans(
             if lane.param != other.param {
                 continue;
             }
-            let overlap = match (lane.time_range, other.time_range) {
+            let overlap = match (lane.time_range.clone(), other.time_range.clone()) {
                 (None, _) | (_, None) => true,
                 (Some(left), Some(right)) => {
                     let bounds = (
@@ -2443,8 +2477,8 @@ fn validate_automation_spans(
                     field: format!("{owner}.automation.{}", lane.param),
                     value: format!(
                         "lanes {} and {} overlap; one target is driven by one lane at a time",
-                        text(lane.time_range),
-                        text(other.time_range)
+                        text(lane.time_range.clone()),
+                        text(other.time_range.clone())
                     ),
                 });
             }
@@ -2674,7 +2708,7 @@ fn validate_gain_automation(
                 .quarter_notes_at_ppq(p, clip.ppq)
                 .expect("checked gain position")
         };
-        validate_time_range(&clip.time_range, owner, errors);
+        validate_time_range_with(&clip.time_range, owner, Some(properties), errors);
         let start = beat(&clip.time_range.start);
         let end = beat(&clip.time_range.end);
         if last_end.is_some_and(|previous| start < previous) || clip.points.is_empty() {
@@ -2692,7 +2726,7 @@ fn validate_gain_automation(
                     value: "compact exponential gain points require interpolation=Segments".into(),
                 });
             }
-            validate_bar_beat(&p.position, owner, errors);
+            validate_bar_beat(&p.position, owner, Some(properties), errors);
             let position = beat(&p.position);
             // A point on the range end is the last interpolated value, not an
             // out-of-range position, so it stays legal.
@@ -3925,25 +3959,114 @@ fn validate_time_signature(
     }
 }
 
-fn validate_time_range(range: &TimeRange, owner: &str, errors: &mut Vec<ValidationError>) {
-    validate_bar_beat(&range.start, &format!("{owner}.start"), errors);
-    validate_bar_beat(&range.end, &format!("{owner}.end"), errors);
-    if bar_beat_order(&range.end) <= bar_beat_order(&range.start) {
+fn validate_time_range_with(
+    range: &TimeRange,
+    owner: &str,
+    properties: Option<&ProjectProperties>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let before = errors.len();
+    validate_bar_beat(&range.start, &format!("{owner}.start"), properties, errors);
+    validate_bar_beat(&range.end, &format!("{owner}.end"), properties, errors);
+    if errors.len() > before {
+        return;
+    }
+    let reverse = if range.start.exact.is_none() && range.end.exact.is_none() {
+        bar_beat_order(&range.end) <= bar_beat_order(&range.start)
+    } else if range.start.time_terms().is_some() || range.end.time_terms().is_some() {
+        match properties
+            .and_then(|properties| crate::timing::ProjectClock::new(properties).ok())
+            .and_then(|clock| {
+                Some((
+                    clock.quarter_notes_at(&range.start).ok()?,
+                    clock.quarter_notes_at(&range.end).ok()?,
+                ))
+            }) {
+            Some((start, end)) => end <= start,
+            None => bar_beat_order(&range.end) <= bar_beat_order(&range.start),
+        }
+    } else {
+        match (
+            range.start.resolve_musical_exact(properties),
+            range.end.resolve_musical_exact(properties),
+        ) {
+            (Ok(start), Ok(end)) => end <= start,
+            _ => bar_beat_order(&range.end) <= bar_beat_order(&range.start),
+        }
+    };
+    if reverse {
         errors.push(ValidationError::InvalidTimeRange {
             owner: owner.to_string(),
         });
     }
 }
 
-fn validate_bar_beat(position: &BarBeat, field: &str, errors: &mut Vec<ValidationError>) {
+fn validate_bar_beat(
+    position: &BarBeat,
+    field: &str,
+    properties: Option<&ProjectProperties>,
+    errors: &mut Vec<ValidationError>,
+) {
     if position.bar == 0 || position.beat == 0 {
         errors.push(ValidationError::InvalidValue {
             field: field.to_string(),
             value: format!(
-                "{}:{}:{}",
-                position.bar, position.beat, position.subdivision
+                "{} uses 0; bars and beats are 1-based",
+                position.canonical_project_text(properties)
             ),
         });
+        return;
+    }
+    if position.exact.is_some() {
+        validate_exact_position(position, field, properties, errors);
+    }
+}
+
+fn validate_exact_position(
+    position: &BarBeat,
+    field: &str,
+    properties: Option<&ProjectProperties>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let Some(exact) = position.exact() else {
+        return;
+    };
+    if exact.has_time {
+        let Some(properties) = properties else {
+            return;
+        };
+        let clock = match crate::timing::ProjectClock::new(properties) {
+            Ok(clock) => clock,
+            Err(value) => {
+                errors.push(ValidationError::InvalidValue {
+                    field: field.to_string(),
+                    value,
+                });
+                return;
+            }
+        };
+        if let Err(value) = clock.quarter_notes_at(position) {
+            errors.push(ValidationError::InvalidValue {
+                field: field.to_string(),
+                value,
+            });
+        }
+        return;
+    }
+    match position.resolve_musical_exact(properties) {
+        Ok(quarter) if quarter.is_negative() => {
+            errors.push(ValidationError::InvalidValue {
+                field: field.to_string(),
+                value: "position must not be negative".into(),
+            });
+        }
+        Ok(_) => {}
+        Err(message) => {
+            errors.push(ValidationError::InvalidValue {
+                field: field.to_string(),
+                value: message,
+            });
+        }
     }
 }
 
@@ -4003,21 +4126,23 @@ mod tests {
         let early = super::BarBeat::new(12, 2, 48_000);
         let late = super::BarBeat::new(12, 4, 0);
         let mut errors = Vec::new();
-        super::validate_time_range(
+        super::validate_time_range_with(
             &super::TimeRange {
-                start: early,
-                end: late,
+                start: early.clone(),
+                end: late.clone(),
             },
             "automation",
+            None,
             &mut errors,
         );
         assert!(errors.is_empty());
-        super::validate_time_range(
+        super::validate_time_range_with(
             &super::TimeRange {
                 start: late,
                 end: early,
             },
             "automation",
+            None,
             &mut errors,
         );
         assert!(matches!(
@@ -4294,7 +4419,7 @@ mod tests {
         .unwrap();
         assert!(validate(&seventh).is_ok());
         let extended = crate::parse(
-            "@project\n@bus wet\n  routes: [master]\n  effects:\n    - dynamic_eq: band12_enabled=true, band12_type=high_cut, band12_q=1\n  automation: fx1.band12_freq {1:1:0=12000Hz, 2:1:0=8000Hz}\n",
+            "@project\n@bus wet\n  routes: [master]\n  effects:\n    - dynamic_eq: band12_enabled=true, band12_type=high_cut, band12_q=1\n  automation: fx1.band12_freq {1:1=12000Hz, 2:1=8000Hz}\n",
         )
         .unwrap();
         assert!(validate(&extended).is_ok());
@@ -4671,7 +4796,7 @@ mod tests {
     #[test]
     fn effect_lane_naming_an_unknown_effect_is_rejected() {
         let text = messages(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: verb.mix {1:1:0=1}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: verb.mix {1:1=1}\n",
         );
         assert!(
             text.contains("Invalid automation lane 'verb.mix'"),
@@ -4709,7 +4834,7 @@ mod tests {
     #[test]
     fn effect_lane_naming_an_unknown_parameter_is_rejected() {
         let text = messages(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.ceiling {1:1:0=1}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.ceiling {1:1=1}\n",
         );
         assert!(
             text.contains("Invalid automation lane 'gain.ceiling'"),
@@ -4725,13 +4850,13 @@ mod tests {
     #[test]
     fn effect_lane_needs_a_unique_type_or_a_chain_position() {
         let ambiguous = messages(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n    - gain: factor=0.5\n  automation: gain.factor {1:1:0=1}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n    - gain: factor=0.5\n  automation: gain.factor {1:1=1}\n",
         );
         assert!(ambiguous.contains("matches 2 chain entries"), "{ambiguous}");
         assert!(ambiguous.contains("fx1..fx2"), "{ambiguous}");
 
         let out_of_range = messages(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: fx2.factor {1:1:0=1}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: fx2.factor {1:1=1}\n",
         );
         assert!(
             out_of_range.contains("effect index 2 is out of range"),
@@ -4742,7 +4867,7 @@ mod tests {
     #[test]
     fn valid_effect_lanes_pass_on_track_bus_master_and_plugin_effects() {
         let project = crate::parse(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n    - plugin:\"vst3.test.fake\"\n  automation: gain.factor {1:1:0=1}\n  automation: fx2.Cutoff {1:1:0=0.5}\n  automation: plugin.Mix {1:1:0=0.5}\n@bus b\n  routes: [master]\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=0.5}\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1:0=-3dB}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n    - plugin:\"vst3.test.fake\"\n  automation: gain.factor {1:1=1}\n  automation: fx2.Cutoff {1:1=0.5}\n  automation: plugin.Mix {1:1=0.5}\n@bus b\n  routes: [master]\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=0.5}\n@master\n  effects:\n    - limiter: ceiling=-1dB\n  automation: limiter.ceiling {1:1=-3dB}\n",
         )
         .unwrap();
         assert!(validate(&project).is_ok());
@@ -4751,7 +4876,7 @@ mod tests {
     #[test]
     fn tension_needs_the_smooth_curve_and_stays_in_range() {
         let mismatched = messages(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1 tension=0.5}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1 tension=0.5}\n",
         );
         assert!(
             mismatched.contains("tension needs curve=smooth"),
@@ -4759,7 +4884,7 @@ mod tests {
         );
 
         let out_of_range = messages(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1 curve=smooth tension=1.5}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1 curve=smooth tension=1.5}\n",
         );
         assert!(out_of_range.contains("tension"), "{out_of_range}");
     }
@@ -4829,7 +4954,7 @@ mod tests {
     #[test]
     fn curves_and_smoothing_need_an_effect_parameter_lane() {
         let smoothing = messages(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  automation: modulation smoothing=25ms {1:1:0=1}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  automation: modulation smoothing=25ms {1:1=1}\n",
         );
         assert!(
             smoothing.contains("curves and smoothing apply to effect-parameter lanes"),
@@ -4837,7 +4962,7 @@ mod tests {
         );
 
         let curve = messages(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  automation: modulation {1:1:0=1 curve=half_sine}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  automation: modulation {1:1=1 curve=half_sine}\n",
         );
         assert!(
             curve.contains("curves and smoothing apply to effect-parameter lanes"),
@@ -4845,7 +4970,7 @@ mod tests {
         );
 
         let linear = crate::parse(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  automation: modulation {1:1:0=1, 2:1:0=0.5}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  automation: modulation {1:1=1, 2:1=0.5}\n",
         )
         .unwrap();
         assert!(validate(&linear).is_ok());
@@ -4854,7 +4979,7 @@ mod tests {
     #[test]
     fn smoothing_time_is_bounded() {
         let text = messages(
-            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor smoothing=120s {1:1:0=1}\n",
+            "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor smoothing=120s {1:1=1}\n",
         );
         assert!(text.contains("smoothing"), "{text}");
     }
@@ -4918,7 +5043,7 @@ mod tests {
     #[test]
     fn bus_lane_parameter_comes_from_its_own_chain() {
         let text = messages(
-            "@project\n  tempo: 120\n@bus b\n  routes: [master]\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1}\n@master\n  effects:\n    - gain: factor=1\n  automation: gain.threshold {1:1:0=1}\n",
+            "@project\n  tempo: 120\n@bus b\n  routes: [master]\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1}\n@master\n  effects:\n    - gain: factor=1\n  automation: gain.threshold {1:1=1}\n",
         );
         assert!(
             text.contains("Invalid automation lane 'gain.threshold'"),

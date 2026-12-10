@@ -159,9 +159,14 @@ pub fn execute(state: State<'_, AppState>, request: Request) -> Result<Value, St
             if !check.valid {
                 return Ok(validation_value(check));
             }
+            let warnings = check.warnings.clone();
             let snapshot = commands::ai_apply_edit(args.dsl, args.path, expected, state)?;
             let diff = commands::diff_dsl(before, snapshot.dsl_source.clone());
-            return Ok(json!({"snapshot":snapshot, "diff":diff}));
+            let mut payload = json!({"snapshot":snapshot, "diff":diff});
+            if !warnings.is_empty() {
+                payload["warnings"] = json!(warnings);
+            }
+            return Ok(payload);
         }
     };
     serde_json::to_value(snapshot).map_err(|error| error.to_string())
@@ -291,6 +296,25 @@ mod tests {
         );
         let undone = run(&app, ToolId::Undo, json!({})).unwrap();
         assert_eq!(undone["project"], before["project"]);
+    }
+
+    #[test]
+    fn agent_edit_tool_sends_new_authoring_warnings() {
+        let app = app();
+        let dsl = "@project\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @1/129q C4 q\n";
+        let applied = run(
+            &app,
+            ToolId::ProjectEdit,
+            json!({"path":"project", "dsl":dsl, "expected_dsl":null}),
+        )
+        .unwrap();
+        let warnings = applied["warnings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{applied}"));
+        assert_eq!(warnings.len(), 1, "{applied}");
+        assert!(warnings[0].as_str().unwrap().contains("a/bq"), "{applied}");
+        let changed = run(&app, ToolId::ProjectSetTempo, json!({"tempo":140})).unwrap();
+        assert!(changed.get("warnings").is_none(), "{changed}");
     }
 
     #[test]

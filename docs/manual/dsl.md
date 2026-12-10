@@ -116,7 +116,7 @@ identifier, and the position uses the usual `bar:beat:subdivision` form.
 ```ocp
 @marker "Verse 2" at 9:1
 
-@marker outro at 41:1:2
+@marker outro at 41:1+8th
 ```
 
 Markers are annotations and never change what renders. They are saved with the

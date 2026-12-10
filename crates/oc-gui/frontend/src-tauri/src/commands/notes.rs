@@ -52,6 +52,7 @@ pub(crate) fn editor_duration(beats: f64) -> Result<Duration, String> {
         ties.push(ast::BaseDuration::Quarter);
     }
     Ok(Duration {
+        exact: None,
         base: ast::BaseDuration::Quarter,
         dots: 0,
         triplet: false,
@@ -88,7 +89,7 @@ pub(crate) fn placed_note(
 ) -> Result<NoteEvent, String> {
     match source {
         Some(mut event) => {
-            event.start_beat = start_beat;
+            event.set_start_beat(start_beat);
             event.explicit_position = explicit_position;
             Ok(event)
         }
@@ -122,7 +123,7 @@ pub fn add_note(
             .tracks
             .get(track_index)
             .and_then(|track| track.phrases.get(phrase_index))
-            .and_then(|phrase| phrase.time_range)
+            .and_then(|phrase| phrase.time_range.clone())
     {
         let clock = ProjectClock::new(&inner.project.properties)?;
         let span = clock.quarter_notes_at(&range.end)? - clock.quarter_notes_at(&range.start)?;
@@ -153,6 +154,7 @@ pub fn add_note(
 
     let event = placed_note(note, beat, start_beat.is_some(), || {
         Ok(NoteEvent {
+            position: None,
             start_beat: beat,
             explicit_position: start_beat.is_some(),
             pitch: Pitch {
@@ -164,6 +166,7 @@ pub fn add_note(
                 editor_duration(beats)?
             } else {
                 Duration {
+                    exact: None,
                     base: parse_base_duration(&base_duration)?,
                     dots: 0,
                     triplet: false,
@@ -223,6 +226,8 @@ pub fn extend_phrase_range(
         .ok_or_else(|| format!("Phrase {} out of range", phrase_index))?;
     if let Some(ref mut tr) = phrase.time_range {
         tr.end = ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: end_bar,
             beat: end_beat,
             subdivision: end_sub,
@@ -258,11 +263,15 @@ pub fn add_phrase(
         name: phrase_name,
         time_range: Some(ast::TimeRange {
             start: ast::BarBeat {
+                exact: None,
+                authored: None,
                 bar: start_bar,
                 beat: start_beat,
                 subdivision: start_sub,
             },
             end: ast::BarBeat {
+                exact: None,
+                authored: None,
                 bar: start_bar + 2,
                 beat: start_beat,
                 subdivision: start_sub,
@@ -302,6 +311,8 @@ pub fn insert_phrase(
         &clock,
         &range,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,
@@ -342,6 +353,8 @@ pub fn insert_inline_pattern(
         &clock,
         &range,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,
@@ -439,7 +452,7 @@ fn apply_move(note: &mut NoteEvent, target: &NoteMove) {
     if let Some(pitch) = target.new_pitch {
         note.pitch = pitch;
     }
-    note.start_beat = target.new_start_beat.max(0.0);
+    note.set_start_beat(target.new_start_beat.max(0.0));
     note.explicit_position = true;
 }
 
@@ -632,7 +645,7 @@ fn check_insert(insert: &NoteInsert) -> Result<(), String> {
 /// The note a paste writes: its own fields, at the target start.
 fn inserted_note(insert: &NoteInsert) -> NoteEvent {
     let mut event = insert.note.clone();
-    event.start_beat = event.start_beat.max(0.0);
+    event.set_start_beat(event.start_beat.max(0.0));
     event.explicit_position = true;
     event
 }
@@ -766,7 +779,7 @@ pub(crate) fn duplicate_notes_at(
                 let events = &mut track.phrases[phrase_index].events;
                 for index in indices {
                     let mut copy = events[index].clone();
-                    copy.start_beat = (copy.start_beat + offset_beats).max(0.0);
+                    copy.set_start_beat((copy.start_beat + offset_beats).max(0.0));
                     copy.explicit_position = true;
                     events.push(copy);
                 }
@@ -784,7 +797,7 @@ pub(crate) fn duplicate_notes_at(
             check_note_refs(pattern.events.len(), &indices)?;
             for index in indices {
                 let mut copy = pattern.events[index].clone();
-                copy.start_beat = (copy.start_beat + offset_beats).max(0.0);
+                copy.set_start_beat((copy.start_beat + offset_beats).max(0.0));
                 copy.explicit_position = true;
                 pattern.events.push(copy);
             }
@@ -906,7 +919,7 @@ pub fn move_note(
     if let Some(pitch) = new_pitch {
         note.pitch = pitch;
     }
-    note.start_beat = new_start_beat.max(0.0);
+    note.set_start_beat(new_start_beat.max(0.0));
     note.explicit_position = true;
     // Re-sort events by start_beat
     phrase.events.sort_by(|a, b| {
@@ -940,6 +953,7 @@ pub fn set_note_duration(
         editor_duration(beats)?
     } else {
         Duration {
+            exact: None,
             base: parse_base_duration(&base_duration)?,
             dots,
             triplet,
@@ -1222,6 +1236,7 @@ pub(crate) fn add_pattern_note_at(
     let start = start_beat.max(0.0);
     let event = placed_note(note, start, true, || {
         Ok(NoteEvent {
+            position: None,
             start_beat: start,
             explicit_position: true,
             pitch: Pitch {
@@ -1233,6 +1248,7 @@ pub(crate) fn add_pattern_note_at(
                 editor_duration(beats)?
             } else {
                 Duration {
+                    exact: None,
                     base: parse_base_duration(base_duration)?,
                     dots: 0,
                     triplet: false,
@@ -1553,6 +1569,7 @@ pub fn set_pattern_note_duration(
         editor_duration(beats)?
     } else {
         Duration {
+            exact: None,
             base: parse_base_duration(&base_duration)?,
             dots,
             triplet,
@@ -1739,7 +1756,7 @@ fn quantise_list(
         let note = &mut events[index];
         let target = quantised_start(note.start_beat, grid, strength).clamp(0.0, last_start);
         if (target - note.start_beat).abs() > 1e-9 {
-            note.start_beat = target;
+            note.set_start_beat(target);
             note.explicit_position = true;
             moved = true;
         }
@@ -1815,7 +1832,7 @@ fn humanise_list(
             / TICKS_PER_QUARTER;
         let target = (start + offset).clamp(0.0, limit);
         if (target - start).abs() > 1e-9 {
-            events[index].start_beat = target;
+            events[index].set_start_beat(target);
             events[index].explicit_position = true;
             changed = true;
         }

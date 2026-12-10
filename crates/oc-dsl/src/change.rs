@@ -1271,8 +1271,8 @@ fn describe_track(
     let phrase_ranges_changed = before
         .phrases
         .iter()
-        .map(|phrase| phrase.time_range)
-        .ne(after.phrases.iter().map(|phrase| phrase.time_range));
+        .map(|phrase| phrase.time_range.clone())
+        .ne(after.phrases.iter().map(|phrase| phrase.time_range.clone()));
     let unhandled = before.patterns != after.patterns
         || phrase_containers_differ(&before.phrases, &after.phrases)
         || (phrase_ranges_changed && !notes_changed)

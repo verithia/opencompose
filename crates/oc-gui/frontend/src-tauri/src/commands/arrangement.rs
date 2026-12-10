@@ -299,8 +299,8 @@ pub(crate) fn split_clip_inner(
             let left = ast::Clip {
                 pattern: clip.pattern.clone(),
                 time_range: ast::TimeRange {
-                    start: clip.time_range.start,
-                    end: at,
+                    start: clip.time_range.start.clone(),
+                    end: at.clone(),
                 },
                 offset_quarters: window.0,
                 loop_quarters: window.1,
@@ -310,7 +310,7 @@ pub(crate) fn split_clip_inner(
                 pattern: clip.pattern.clone(),
                 time_range: ast::TimeRange {
                     start: at,
-                    end: clip.time_range.end,
+                    end: clip.time_range.end.clone(),
                 },
                 offset_quarters: window.2,
                 loop_quarters: window.3,
@@ -503,6 +503,8 @@ pub fn move_clip(
         .ok_or_else(|| format!("Clip {} out of range", clip_index))?;
 
     let start = ast::BarBeat {
+        exact: None,
+        authored: None,
         bar: start_bar,
         beat: start_beat,
         subdivision: start_sub,
@@ -537,7 +539,7 @@ pub(crate) fn retimed_range(
         return Err("Block duration must be positive".into());
     }
     Ok(ast::TimeRange {
-        start,
+        start: start.clone(),
         end: clock.bar_beat_at_quarter(clock.quarter_notes_at(&start)? + duration)?,
     })
 }
@@ -563,8 +565,10 @@ pub(crate) fn resized_range(
     range: &ast::TimeRange,
     end: ast::BarBeat,
 ) -> Result<ast::TimeRange, String> {
-    let start = range.start;
+    let start = range.start.clone();
     let quantized = ast::BarBeat {
+        exact: None,
+        authored: None,
         bar: end.bar,
         beat: end.beat,
         subdivision: end.subdivision.min(3),
@@ -604,6 +608,8 @@ pub fn resize_clip(
         &clock,
         &clip.time_range,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: end_bar,
             beat: end_beat,
             subdivision: end_sub,
@@ -670,6 +676,8 @@ pub fn move_clip_to_track(
         clip_index,
         to_track_index,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,
@@ -715,6 +723,8 @@ pub fn move_phrase(
         phrase_index,
         track_index,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,
@@ -802,6 +812,8 @@ pub fn move_phrase_to_track(
         phrase_index,
         to_track_index,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,
@@ -827,6 +839,8 @@ pub fn move_inline_pattern(
         pattern_index,
         track_index,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,
@@ -914,6 +928,8 @@ pub fn move_inline_pattern_to_track(
         pattern_index,
         to_track_index,
         ast::BarBeat {
+            exact: None,
+            authored: None,
             bar: start_bar,
             beat: start_beat,
             subdivision: start_sub,
@@ -1284,7 +1300,10 @@ pub(crate) fn trim_audio_clip_edge_inner(
     let sample_rate = inner.audio.audio_io.spec().sample_rate;
     let (old_start_frame, _) = clock.audio_clip_range_frames(&clip, sample_rate)?;
     let mut target = clip.clone();
-    target.time_range = ast::TimeRange { start, end };
+    target.time_range = ast::TimeRange {
+        start: start.clone(),
+        end: end.clone(),
+    };
     target.placement = placement;
     let (new_start_frame, _) = clock.audio_clip_range_frames(&target, sample_rate)?;
     let delta = (new_start_frame as f64 - old_start_frame as f64) / f64::from(sample_rate);
@@ -1591,7 +1610,7 @@ fn split_audio_clip_at(
         playlist_lane: clip.playlist_lane,
         file: clip.file.clone(),
         time_range: ast::TimeRange {
-            start: at,
+            start: at.clone(),
             end: clip.time_range.end,
         },
         placement: ast::AudioClipPlacement {
@@ -1735,7 +1754,7 @@ pub(crate) fn comp_audio_takes_inner(
                 &mut next,
                 &clock,
                 index,
-                start,
+                start.clone(),
                 root,
                 inner.audio.audio_io.spec().sample_rate,
             )?;
@@ -1751,7 +1770,7 @@ pub(crate) fn comp_audio_takes_inner(
                 &mut next,
                 &clock,
                 middle,
-                end,
+                end.clone(),
                 root,
                 inner.audio.audio_io.spec().sample_rate,
             )?;
@@ -2066,7 +2085,7 @@ pub struct AudioClipPlayback {
 }
 
 /// The single resize a playback edit asks for.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ResizeIntent {
     Keep,
     Ratio(f64),
@@ -2083,7 +2102,7 @@ impl TryFrom<&AudioClipPlayback> for ResizeIntent {
         let intent = match (
             playback.stretch,
             playback.speed,
-            playback.stretch_to,
+            playback.stretch_to.clone(),
             fit_crop,
         ) {
             (None, None, None, false) => Self::Keep,
@@ -2200,7 +2219,7 @@ impl ClipPlaybackEdit {
             clip.stretch = 1.0;
             clip.tempo_follow = false;
         }
-        self.resize(&mut clip, intent, root)?;
+        self.resize(&mut clip, intent.clone(), root)?;
         if &clip == original {
             return Ok(self);
         }
@@ -2251,9 +2270,9 @@ impl ClipPlaybackEdit {
             ResizeIntent::Keep => return Ok(()),
             ResizeIntent::Ratio(ratio) => Resize::Ratio(ratio),
             ResizeIntent::Speed(speed) => Resize::Speed(speed),
-            ResizeIntent::End(end) => Resize::Length(seconds_at(&end)? - start),
-            ResizeIntent::Fit(end) => Resize::Fit(match end {
-                Some(end) => seconds_at(&end)? - start,
+            ResizeIntent::End(ref end) => Resize::Length(seconds_at(end)? - start),
+            ResizeIntent::Fit(ref end) => Resize::Fit(match end {
+                Some(end) => seconds_at(end)? - start,
                 None => now.length,
             }),
         };

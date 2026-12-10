@@ -34,18 +34,18 @@ fn a_playback_edit_names_at_most_one_resize() {
     assert_eq!(
         one(AudioClipPlayback {
             fit_crop: Some(true),
-            stretch_to: Some(end),
+            stretch_to: Some(end.clone()),
             ..Default::default()
         }),
-        Ok(ResizeIntent::Fit(Some(end)))
+        Ok(ResizeIntent::Fit(Some(end.clone())))
     );
     assert_eq!(
         one(AudioClipPlayback {
             tempo_follow: Some(true),
-            stretch_to: Some(end),
+            stretch_to: Some(end.clone()),
             ..Default::default()
         }),
-        Ok(ResizeIntent::End(end))
+        Ok(ResizeIntent::End(end.clone()))
     );
     for playback in [
         AudioClipPlayback {
@@ -182,7 +182,7 @@ fn fit_crop_stretches_the_selected_region_into_the_clip() {
         0,
         AudioClipPlayback {
             fit_crop: Some(true),
-            stretch_to: Some(end_at),
+            stretch_to: Some(end_at.clone()),
             ..Default::default()
         },
     )

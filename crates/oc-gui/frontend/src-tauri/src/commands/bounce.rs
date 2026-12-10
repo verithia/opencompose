@@ -435,8 +435,14 @@ pub(crate) fn capture_bounce_snapshot_with(
     }
 
     let clip = unique_clip_name(&next, &format!("{track} bounce"));
-    next.add_audio_clip(bounce_clip(&clip, &target_track, &name, from, clip_end))
-        .map_err(|error| format!("The bounce clip could not be placed: {error}"))?;
+    next.add_audio_clip(bounce_clip(
+        &clip,
+        &target_track,
+        &name,
+        from.clone(),
+        clip_end.clone(),
+    ))
+    .map_err(|error| format!("The bounce clip could not be placed: {error}"))?;
     oc_dsl::validate(&next).map_err(|errors| format!("Invalid bounce: {errors:?}"))?;
 
     Ok(BounceSnapshot {
@@ -597,7 +603,7 @@ pub(crate) fn capture_consolidate_snapshot(
         }
     }
     let insert_at = insert_at.min(kept.len());
-    let mut consolidated = bounce_clip(&clip_name, track, &name, from, to);
+    let mut consolidated = bounce_clip(&clip_name, track, &name, from.clone(), to.clone());
     consolidated.placement = ast::AudioClipPlacement {
         start_offset_seconds: from_seconds
             - clock.seconds_at_quarter(clock.quarter_notes_at(&from)?)?,
@@ -1131,7 +1137,7 @@ fn pattern_spans(project: &Project, track_index: usize) -> Vec<BlockSpan> {
         let Some(range) = &pattern.time_range else {
             continue;
         };
-        let mut end = range.start;
+        let mut end = range.start.clone();
         end.bar = end.bar.saturating_add(pattern.repeat);
         if let (Ok(start), Ok(end)) = (
             clock.quarter_notes_at(&range.start),
@@ -1280,7 +1286,7 @@ fn remove_overlapping_blocks(
     for pattern in track.patterns.drain(..) {
         let keep_pattern = match &pattern.time_range {
             Some(range) => {
-                let mut end = range.start;
+                let mut end = range.start.clone();
                 end.bar = end.bar.saturating_add(pattern.repeat);
                 keep(
                     clock.quarter_notes_at(&range.start)?,

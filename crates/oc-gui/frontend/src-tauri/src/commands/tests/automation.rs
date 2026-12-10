@@ -51,7 +51,7 @@ fn driven(readout: &AutomationReadout) -> (f64, AutomationDomain, f64) {
 const EFFECT_LANE: &str = "gain.factor";
 
 fn effect_project() -> String {
-    "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1, 1:2:0=0.5}\n".into()
+    "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1, 1:2=0.5}\n".into()
 }
 
 /// The lane encoding the synth and plugin panels write.
@@ -73,8 +73,7 @@ fn an_effect_lane_answers_the_device_value_at_the_beat() {
     assert_eq!(smoothing, 0.0);
 
     // Before the lane's first point nothing is written.
-    let inner_moved =
-        playing(&effect_project().replace("{1:1:0=1, 1:2:0=0.5}", "{1:3:0=1, 1:4:0=0.5}"));
+    let inner_moved = playing(&effect_project().replace("{1:1=1, 1:2=0.5}", "{1:3=1, 1:4=0.5}"));
     let answer = readout(&inner_moved, "track:0", EFFECT_LANE, 0.5);
     assert!(
         reason(&answer).contains("before the lane's first point"),
@@ -115,7 +114,7 @@ fn mapped_cutoff_edits_store_raw_anchors_and_show_hertz() {
 #[test]
 fn a_synth_lane_answers_the_normalized_position() {
     let inner = playing(&format!(
-        "@project \"auto\"\n  tempo: 120\n@preset synth\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@track lead | preset: synth, instrument: synth/lead\n  automation: {} {{1:1:0=0.2, 1:2:0=0.8}}\n",
+        "@project \"auto\"\n  tempo: 120\n@preset synth\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@track lead | preset: synth, instrument: synth/lead\n  automation: {} {{1:1=0.2, 1:2=0.8}}\n",
         plugin_lane("filter.cutoff")
     ));
     let (value, domain, _) = driven(&readout(
@@ -131,7 +130,7 @@ fn a_synth_lane_answers_the_normalized_position() {
 #[test]
 fn a_hosted_plugin_lane_answers_the_normalized_position() {
     let inner = playing(&format!(
-        "@project \"auto\"\n  tempo: 120\n@preset vst\n  source: vst3\n  plugin: \"vst3.test.fake\"\n@track lead | preset: vst, instrument: synth/lead\n  automation: {} {{1:1:0=0.25, 1:2:0=0.75}}\n",
+        "@project \"auto\"\n  tempo: 120\n@preset vst\n  source: vst3\n  plugin: \"vst3.test.fake\"\n@track lead | preset: vst, instrument: synth/lead\n  automation: {} {{1:1=0.25, 1:2=0.75}}\n",
         plugin_lane("Cutoff")
     ));
     let (value, domain, _) = driven(&readout(&inner, "track:0", &plugin_lane("Cutoff"), 0.5));
@@ -167,7 +166,7 @@ fn a_stopped_transport_does_not_claim_a_driven_value() {
 #[test]
 fn a_muted_owner_does_not_claim_a_driven_value() {
     let inner = playing(
-        "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  mix: mute=true\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1, 1:2:0=0.5}\n",
+        "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  mix: mute=true\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1, 1:2=0.5}\n",
     );
     let answer = readout(&inner, "track:0", EFFECT_LANE, 0.5);
     assert_eq!(reason(&answer), "track 't' is muted");
@@ -176,7 +175,7 @@ fn a_muted_owner_does_not_claim_a_driven_value() {
 #[test]
 fn a_control_lane_is_not_a_panel_value() {
     let inner = playing(
-        "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  automation: volume {1:1:0=0.2, 1:2:0=0.8}\n",
+        "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  automation: volume {1:1=0.2, 1:2=0.8}\n",
     );
     let answer = readout(&inner, "track:0", "volume", 0.5);
     assert!(reason(&answer).contains("MIDI controller"), "{answer:?}");
@@ -185,7 +184,7 @@ fn a_control_lane_is_not_a_panel_value() {
 #[test]
 fn a_bus_lane_answers_its_own_chain() {
     let inner = playing(
-        "@project \"auto\"\n  tempo: 120\n@bus b\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=0.4, 1:2:0=0.8}\n",
+        "@project \"auto\"\n  tempo: 120\n@bus b\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=0.4, 1:2=0.8}\n",
     );
     let (value, domain, _) = driven(&readout(&inner, "bus:b", EFFECT_LANE, 0.5));
     assert!((value - 0.6).abs() < 1e-12, "{value}");
@@ -204,10 +203,10 @@ fn a_preset_chain_reports_that_it_has_no_lanes() {
 // ============================================================================
 
 /// A clip on one effect parameter: `[1:1 - 2:1]` drives bars 1 only.
-const CLIP: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1:0 - 2:1:0] {1:1:0=1, 1:3:0=0.5}\n";
+const CLIP: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 2:1] {1:1=1, 1:3=0.5}\n";
 
 /// Two clips on the same parameter, so the parameter alone is not a key.
-const TWO_CLIPS: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1:0 - 2:1:0] {1:1:0=1, 1:3:0=0.5}\n  automation: gain.factor [3:1:0 - 4:1:0] {3:1:0=0.2, 3:3:0=0.8}\n";
+const TWO_CLIPS: &str = "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 2:1] {1:1=1, 1:3=0.5}\n  automation: gain.factor [3:1 - 4:1] {3:1=0.2, 3:3=0.8}\n";
 
 fn lane(inner: &AppStateInner, index: usize) -> &ast::AutomationLane {
     inner.project.tracks[0].automation_lane(index).unwrap()
@@ -468,7 +467,7 @@ fn an_effect_write_creates_the_lane_and_records_one_undo_entry() {
 #[test]
 fn a_write_on_an_existing_lane_replaces_the_point_at_one_position() {
     let mut inner = state(
-        "@project \"write\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n  automation: fx1.threshold {1:1:0=-18dB, 1:3:0=-6dB}\n",
+        "@project \"write\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n  automation: fx1.threshold {1:1=-18dB, 1:3=-6dB}\n",
     );
     begin_effect_param_write_inner(&mut inner, "track:0", 0, "threshold").unwrap();
     update_effect_param_write_inner(
@@ -528,7 +527,7 @@ fn an_unknown_effect_parameter_is_refused_before_any_point() {
 
 #[test]
 fn a_point_outside_the_device_range_is_refused_with_the_range() {
-    const RANGED: &str = "@project \"range\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n  automation: compression.threshold {1:1:0=-18dB, 1:3:0=-24dB}\n";
+    const RANGED: &str = "@project \"range\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - compression: threshold=-18dB, ratio=4\n  automation: compression.threshold {1:1=-18dB, 1:3=-24dB}\n";
     let mut inner = state(RANGED);
 
     // The device takes -60..0 dB; a move to +9 dB names the range and writes
@@ -643,7 +642,7 @@ fn exponential_coefficient_edit_rejects_invalid_input_without_losing_previous_sh
     );
 }
 
-const HIGH_PPQ: &str = "@project\n  time_signature: 7/8\n  time_sig_map:\n    3:1 = 3/4\n@track t | instrument: synth/keys\n  effects:\n    - gain: factor=1\n  automation: gain.factor [ppq=96000] {1:1=0, 1:1:24000=0.25 curve=exponential curvature=-4, 1:2=0.5, 1:2:24000=0.75}\n";
+const HIGH_PPQ: &str = "@project\n  time_signature: 7/8\n  time_sig_map:\n    3:1 = 3/4\n@track t | instrument: synth/keys\n  effects:\n    - gain: factor=1\n  automation: gain.factor [ppq=96000] {1:1=0, 1:1+16th=0.25 curve=exponential curvature=-4, 1:2=0.5, 1:2+16th=0.75}\n";
 
 #[test]
 fn high_ppq_point_add_orders_on_ticks_and_move_preserves_original_index_across_meter() {

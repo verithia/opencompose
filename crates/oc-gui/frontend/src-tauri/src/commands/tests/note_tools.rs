@@ -50,7 +50,7 @@ const SHORT_PHRASE: &str = r#"@ocp "0.2.0"
   tempo: 120
   time_signature: 4/4
 @track keys | instrument: piano/acoustic_grand
-  @phrase lead [1:1:0 - 1:1:2]
+  @phrase lead [1:1 - 1:1+8th]
     @0.1 C4 16th mf
 "#;
 

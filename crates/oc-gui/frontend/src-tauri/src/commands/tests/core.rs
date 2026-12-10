@@ -22,7 +22,7 @@ fn rest_events_reach_the_gui_as_pitch_placeholders() {
   tempo: 120
   time_signature: 4/4
 @track lead | instrument: synth/lead_square
-  @phrase lead_p [1:1:0 - 3:1:0]
+  @phrase lead_p [1:1 - 3:1]
     C3 q mf
     Eb3 q mf
     G3 q mf
@@ -76,7 +76,7 @@ fn editor_duration_preserves_long_and_triplet_lengths() {
     ] {
         let duration = editor_duration(beats).unwrap();
         assert!((duration.to_beats() - beats).abs() < 1e-8);
-        let mut project = oc_dsl::parse("@project\n@track keys | instrument: piano/acoustic_grand\n  @phrase melody [1:1:0 - 33:1:0]\n    C4 q\n").unwrap();
+        let mut project = oc_dsl::parse("@project\n@track keys | instrument: piano/acoustic_grand\n  @phrase melody [1:1 - 33:1]\n    C4 q\n").unwrap();
         project.tracks[0].phrases[0].events[0].duration = duration;
         let source = oc_dsl::serialize(&project);
         let parsed = oc_dsl::parse(&source).unwrap();
@@ -834,7 +834,7 @@ fn time_signature_updates_base_meter_and_bar_one_map_point() {
 #[test]
 fn time_signature_change_remaps_content_to_the_same_quarters() {
     let mut project = oc_dsl::parse(
-            "@project\n  time_signature: 4/4\n@track keys | instrument: piano/acoustic_grand\n  @phrase main [1:1:0 - 4:4:0]\n    C4 q\n",
+            "@project\n  time_signature: 4/4\n@track keys | instrument: piano/acoustic_grand\n  @phrase main [1:1 - 4:4]\n    C4 q\n",
         )
         .unwrap();
     project.sections.push(ast::Section {
@@ -862,23 +862,30 @@ fn time_signature_change_remaps_content_to_the_same_quarters() {
     set_project_time_signature(&mut project, 3, 8).unwrap();
     remap_content_positions(&mut project, &old_properties).unwrap();
 
-    let phrase = project.tracks[0].phrases[0].time_range.unwrap();
+    let phrase = <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(
+        &project.tracks[0].phrases[0].time_range.clone(),
+    )
+    .unwrap();
     assert_eq!(phrase.start, ast::BarBeat::new(1, 1, 0));
     assert_eq!(phrase.end, ast::BarBeat::new(11, 1, 0));
-    let clip = project.tracks[0].pattern_clip(0).unwrap().time_range;
+    let clip = &project.tracks[0]
+        .pattern_clip(0)
+        .unwrap()
+        .time_range
+        .clone();
     assert_eq!(clip.start, ast::BarBeat::new(1, 1, 0));
     assert_eq!(clip.end, ast::BarBeat::new(11, 3, 0));
-    let section = project.sections[0].time_range;
+    let section = project.sections[0].time_range.clone();
     assert_eq!(section.start, ast::BarBeat::new(1, 1, 0));
     assert_eq!(section.end, ast::BarBeat::new(22, 2, 0));
 
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
-    let quarter_of = |range: ast::TimeRange| {
+    let quarter_of = |range: &ast::TimeRange| {
         clock.quarter_notes_at(&range.start).unwrap()..=clock.quarter_notes_at(&range.end).unwrap()
     };
-    assert_eq!(quarter_of(phrase), 0.0..=15.0);
+    assert_eq!(quarter_of(&phrase), 0.0..=15.0);
     assert_eq!(quarter_of(clip), 0.0..=16.0);
-    assert_eq!(quarter_of(section), 0.0..=32.0);
+    assert_eq!(quarter_of(&section), 0.0..=32.0);
 }
 
 #[test]
@@ -936,14 +943,17 @@ fn tempo_map_rejects_invalid_values_and_duplicate_positions() {
     let mut project = default_project();
     for bpm in [0.0, 1_000.0, f64::NAN] {
         let before = project.clone();
-        let invalid = vec![ast::TempoPoint { bpm, ..point }];
+        let invalid = vec![ast::TempoPoint {
+            bpm,
+            ..point.clone()
+        }];
         assert!(apply_tempo_map(&mut project, invalid).is_err());
         assert_eq!(
             project, before,
             "a rejected map must not mutate the project"
         );
     }
-    assert!(apply_tempo_map(&mut project, vec![point, point]).is_err());
+    assert!(apply_tempo_map(&mut project, vec![point.clone(), point]).is_err());
     assert!(project.properties.tempo_map.is_empty());
 }
 
@@ -978,7 +988,7 @@ fn tempo_map_command_does_not_dirty_on_rejection() {
         offset_quarters: 0.0,
         bpm: 140.0,
     };
-    set_tempo_map_inner(&mut inner, vec![point]).unwrap();
+    set_tempo_map_inner(&mut inner, vec![point.clone()]).unwrap();
     assert_eq!(inner.undo.undo_entries().len(), 1);
     let before = inner.project.clone();
     inner.dirty = false;
@@ -996,7 +1006,7 @@ fn tempo_map_command_does_not_dirty_on_rejection() {
 #[test]
 fn time_sig_map_remaps_content_and_survives_dsl_roundtrip() {
     let mut project = oc_dsl::parse(
-        "@project\n  time_signature: 4/4\n@track keys | instrument: piano/acoustic_grand\n  @phrase main [1:1:0 - 5:1:0]\n    C4 q\n",
+        "@project\n  time_signature: 4/4\n@track keys | instrument: piano/acoustic_grand\n  @phrase main [1:1 - 5:1]\n    C4 q\n",
     )
     .unwrap();
     project.tracks[0].push_pattern_clip(ast::Clip {
@@ -1023,10 +1033,17 @@ fn time_sig_map_remaps_content_and_survives_dsl_roundtrip() {
     remap_content_positions(&mut project, &old_properties).unwrap();
 
     // Written content keeps its absolute quarter; bar labels move to the map.
-    let phrase = project.tracks[0].phrases[0].time_range.unwrap();
+    let phrase = <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(
+        &project.tracks[0].phrases[0].time_range.clone(),
+    )
+    .unwrap();
     assert_eq!(phrase.start, ast::BarBeat::new(1, 1, 0));
     assert_eq!(phrase.end, ast::BarBeat::new(5, 3, 0));
-    let clip = project.tracks[0].pattern_clip(0).unwrap().time_range;
+    let clip = &project.tracks[0]
+        .pattern_clip(0)
+        .unwrap()
+        .time_range
+        .clone();
     assert_eq!(clip.end, ast::BarBeat::new(5, 3, 0));
 
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
@@ -1048,7 +1065,11 @@ fn time_sig_map_remaps_content_and_survives_dsl_roundtrip() {
     remap_content_positions(&mut project, &before).unwrap();
     assert!(project.properties.time_sig_map.is_empty());
     assert_eq!(
-        project.tracks[0].phrases[0].time_range.unwrap().end,
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(
+            &project.tracks[0].phrases[0].time_range.clone()
+        )
+        .unwrap()
+        .end,
         ast::BarBeat::new(5, 1, 0)
     );
 }
@@ -1072,15 +1093,15 @@ fn time_sig_map_rejects_non_bar_starts_and_duplicate_bars() {
         },
         ast::TimeSigPoint {
             position: ast::BarBeat::new(0, 1, 0),
-            ..valid
+            ..valid.clone()
         },
         ast::TimeSigPoint {
             numerator: 33,
-            ..valid
+            ..valid.clone()
         },
         ast::TimeSigPoint {
             denominator: 5,
-            ..valid
+            ..valid.clone()
         },
     ] {
         let before = project.clone();
@@ -1090,7 +1111,7 @@ fn time_sig_map_rejects_non_bar_starts_and_duplicate_bars() {
             "a rejected map must not mutate the project"
         );
     }
-    assert!(apply_time_sig_map(&mut project, vec![valid, valid]).is_err());
+    assert!(apply_time_sig_map(&mut project, vec![valid.clone(), valid]).is_err());
     assert!(project.properties.time_sig_map.is_empty());
 }
 
@@ -1098,7 +1119,7 @@ fn time_sig_map_rejects_non_bar_starts_and_duplicate_bars() {
 fn time_sig_map_command_is_one_dirty_undo_entry_and_remaps() {
     let mut inner = test_state();
     inner.project = oc_dsl::parse(
-        "@project\n  time_signature: 4/4\n@track keys | instrument: piano/acoustic_grand\n  @phrase main [1:1:0 - 5:1:0]\n    C4 q\n",
+        "@project\n  time_signature: 4/4\n@track keys | instrument: piano/acoustic_grand\n  @phrase main [1:1 - 5:1]\n    C4 q\n",
     )
     .unwrap();
     let before = inner.project.clone();
@@ -1118,7 +1139,11 @@ fn time_sig_map_command_is_one_dirty_undo_entry_and_remaps() {
         "one map edit, one undo entry"
     );
     assert_eq!(
-        inner.project.tracks[0].phrases[0].time_range.unwrap().end,
+        <std::option::Option<oc_dsl::ast::TimeRange> as Clone>::clone(
+            &inner.project.tracks[0].phrases[0].time_range.clone()
+        )
+        .unwrap()
+        .end,
         ast::BarBeat::new(5, 3, 0)
     );
 
@@ -1259,11 +1284,11 @@ fn audio_clip_linear_amplitude_envelope_survives_move_trim_and_split() {
     let start = ast::BarBeat::new(2, 1, 0);
     let midpoint = ast::BarBeat::new(3, 1, 0);
     let end = ast::BarBeat::new(4, 1, 0);
-    move_audio_clip_inner(&mut inner, 0, start, None).unwrap();
+    move_audio_clip_inner(&mut inner, 0, start.clone(), None).unwrap();
     assert_eq!(inner.project.audio_clip(0).unwrap().gain_envelope, points);
 
     let seam_db = 20.0 * 0.53125_f64.log10();
-    split_audio_clip_inner(&mut inner, 0, midpoint).unwrap();
+    split_audio_clip_inner(&mut inner, 0, midpoint.clone()).unwrap();
     let clips = inner.project.audio_clips();
     assert_eq!(clips[0].gain_envelope_interpolation, interpolation);
     assert_eq!(clips[1].gain_envelope_interpolation, interpolation);
@@ -2792,7 +2817,7 @@ fn synth_automation_project() -> ast::Project {
   params: {filter.cutoff: 12000}
 
 @track Lead | instrument: synth/lead_saw, preset: Lead
-  @phrase riff [1:1:0 - 3:1:0]
+  @phrase riff [1:1 - 3:1]
     C3 w mf
 "#,
     )
@@ -2896,8 +2921,8 @@ fn removing_synth_automation_is_one_undo_entry() {
   params: {filter.cutoff: 8000}
 
 @track Lead | instrument: synth/lead_saw, preset: Lead
-  automation: pluginparam_66696c7465722e6375746f6666 { 1:1:0=0.867353 }
-  @phrase riff [1:2:0 - 2:1:0]
+  automation: pluginparam_66696c7465722e6375746f6666 { 1:1=0.867353 }
+  @phrase riff [1:2 - 2:1]
     C3 h mf
 "#,
     )
@@ -2971,8 +2996,8 @@ fn first_synth_automation_write_migrates_legacy_lanes_and_stamps_the_table() {
   params: {filter.model: 2}
 
 @track Lead | instrument: synth/lead_saw, preset: Lead
-  automation: pluginparam_66696c7465722e6d6f64656c { 1:1:0=1 }
-  automation: pluginparam_66696c7465722e6375746f6666 { 1:1:0=200Hz }
+  automation: pluginparam_66696c7465722e6d6f64656c { 1:1=1 }
+  automation: pluginparam_66696c7465722e6375746f6666 { 1:1=200Hz }
 "#,
     )
     .unwrap();
@@ -3305,7 +3330,7 @@ fn audio_clip_playback_fit_can_resize_the_destination_in_the_same_edit() {
         0,
         AudioClipPlayback {
             tempo_follow: Some(true),
-            stretch_to: Some(end),
+            stretch_to: Some(end.clone()),
             ..Default::default()
         },
     )
@@ -3380,12 +3405,12 @@ fn audio_clip_playback_varispeed_applies_one_resize_and_persists() {
     for playback in [
         AudioClipPlayback {
             stretch: Some(0.5),
-            stretch_to: Some(end),
+            stretch_to: Some(end.clone()),
             ..Default::default()
         },
         AudioClipPlayback {
             speed: Some(2.0),
-            stretch_to: Some(end),
+            stretch_to: Some(end.clone()),
             stretch_mode: Some(ast::StretchMode::Varispeed),
             ..Default::default()
         },
@@ -3397,7 +3422,7 @@ fn audio_clip_playback_varispeed_applies_one_resize_and_persists() {
         &mut inner,
         0,
         AudioClipPlayback {
-            stretch_to: Some(end),
+            stretch_to: Some(end.clone()),
             stretch_mode: Some(ast::StretchMode::Varispeed),
             ..Default::default()
         },
@@ -3437,7 +3462,7 @@ fn audio_clip_playback_warp_scales_with_stretch_and_round_trips() {
         &mut inner,
         0,
         AudioClipPlayback {
-            stretch_to: Some(end),
+            stretch_to: Some(end.clone()),
             ..Default::default()
         },
     )
@@ -3482,7 +3507,7 @@ fn audio_clip_playback_split_and_trim_freeze_tempo_follow_without_retiming() {
     )
     .unwrap();
     let at = ast::BarBeat::new(2, 1, 0);
-    split_audio_clip_inner(&mut inner, 0, at).unwrap();
+    split_audio_clip_inner(&mut inner, 0, at.clone()).unwrap();
     let mut after = vec![0.0_f32; before.len()];
     for clip in inner.project.audio_clips() {
         assert!(!clip.tempo_follow);
@@ -3510,7 +3535,7 @@ fn audio_clip_playback_split_and_trim_freeze_tempo_follow_without_retiming() {
 #[test]
 fn audio_clip_slip_writes_the_offset_and_keeps_the_range() {
     let (_dir, mut inner) = audio_clip_slip_project();
-    let range = inner.project.audio_clip(0).unwrap().time_range;
+    let range = inner.project.audio_clip(0).unwrap().time_range.clone();
     set_audio_clip_offset_inner(&mut inner, 0, 1.5).unwrap();
     let clip = inner.project.audio_clip(0).unwrap();
     assert!((clip.offset_seconds - 1.5).abs() < 1e-9);
@@ -3633,7 +3658,11 @@ fn pattern_clip_slip_project() -> crate::state::AppStateInner {
 #[test]
 fn pattern_clip_slip_writes_the_offset_and_keeps_the_range() {
     let mut inner = pattern_clip_slip_project();
-    let range = inner.project.tracks[0].pattern_clip(0).unwrap().time_range;
+    let range = inner.project.tracks[0]
+        .pattern_clip(0)
+        .unwrap()
+        .time_range
+        .clone();
     set_pattern_clip_offset_inner(&mut inner, 0, 0, 1.5).unwrap();
     let clip = &inner.project.tracks[0].pattern_clip(0).unwrap();
     assert!((clip.offset_quarters - 1.5).abs() < 1e-9);
@@ -3918,7 +3947,7 @@ fn pattern_clip_window_project(
 fn clip_ranges(inner: &crate::state::AppStateInner) -> Vec<ast::TimeRange> {
     inner.project.tracks[0]
         .pattern_clips()
-        .map(|clip| clip.time_range)
+        .map(|clip| clip.time_range.clone())
         .collect()
 }
 

@@ -444,8 +444,8 @@ fn preview_block_inner(
                 Some(name) => isolated_audio_clip_preview_project(
                     &inner.project,
                     track_index,
-                    start,
-                    end,
+                    start.clone(),
+                    end.clone(),
                     name,
                 )?,
                 None => audio::solo_preview_project(&inner.project, track_index)?,

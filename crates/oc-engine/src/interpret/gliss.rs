@@ -209,7 +209,7 @@ fn run(
         .map(|(index, pitch)| {
             let mut note = event.clone();
             note.pitch = pitch;
-            note.start_beat = event.start_beat + step * index as f64;
+            note.set_start_beat(event.start_beat + step * index as f64);
             note.articulation = event.articulation.or(Some(Articulation::Legato));
             note.modifiers.retain(|(key, _)| {
                 key != gliss::MODIFIER && key != "gate_quarters" && key != "pitch_curve"

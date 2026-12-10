@@ -9,7 +9,7 @@ tools: [project_extract, edit_subtree, project_validate, tracks_list, audition_r
 `Parse error`, `Syntax error at line`, `trailing comma`, `comma list`, `chord`,
 `rest is not a chord member`, and `Unknown pattern reference` are common note-edit failures.
 
-    @phrase intro [1:1:0 - 5:1:0]
+    @phrase intro [1:1 - 5:1]
       G4 q mf
       @3 C4 q mf, E4 q mf, G4 q mf
       rest q
@@ -21,7 +21,7 @@ MIDI keys span `C-1` (0) through `G9` (127). Preserve the `-1` octave when impor
 `@<beats>` (`@1.5`) sets the line's start in quarter notes from the phrase start. Without it the cursor advances by the longest note on the line. Place a positioned note after a gap to leave silence. Rests take no `@`.
 `[C4 E4 G4] q mf` shares a duration, dynamic and modifiers. The canonical comma list lets members carry separate values. Use `v=` for explicit velocity, which overrides the written dynamic.
 `@2.0 pedal down` and `@4.0 pedal up` sustain intervening note-offs. `@2.0 cresc` or `@2.0 dim` ramps gain toward the next dynamic or phrase end. `gliss=G4` names a target and `gliss=120ms` controls arrival. Use `gliss=run` or `gliss=run_diatonic` where a continuous slide is unavailable.
-Phrase ranges are one-indexed with an exclusive end. `[1:1:0 - 5:1:0]` covers bars 1–4. A track's `clip:` places a named `@pattern`. Put a `@phrase` directly in its track.
+Phrase ranges are one-indexed with an exclusive end. `[1:1 - 5:1]` covers bars 1–4. A track's `clip:` places a named `@pattern`. Put a `@phrase` directly in its track.
 
 ## Shape the part
 - Draw the phrase's velocity contour first. In a fast repeated string figure, try quieter notes between accents, then listen at the softest dynamic to make sure they still speak. Move only the onsets that need space, using decimal `@` positions within the phrase. Check for notes pushed past clip boundaries.

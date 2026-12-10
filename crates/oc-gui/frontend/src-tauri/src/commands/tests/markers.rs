@@ -79,7 +79,7 @@ fn markers_add_in_written_order_and_survive_save_load() {
     assert!(
         text.contains("@marker verse at 1:1")
             && text.contains("@marker chorus at 9:1")
-            && text.contains("@marker bridge at 13:1:2"),
+            && text.contains("@marker bridge at 13:1+8th"),
         "{text}"
     );
     assert_eq!(oc_dsl::parse(&text).unwrap(), project);

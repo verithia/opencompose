@@ -4117,7 +4117,10 @@ pub(crate) fn preset_audition_project(project: &Project, name: &str) -> Result<P
     if !project.presets.iter().any(|preset| preset.name == name) {
         return Err(format!("Preset '{name}' not found"));
     }
-    let mut audition = oc_dsl::parse("@project\n@track audition | instrument: synth/lead_square\n  @phrase notes [1:1:0 - 2:1:0]\n").map_err(|e| e.to_string())?;
+    let mut audition = oc_dsl::parse(
+        "@project\n@track audition | instrument: synth/lead_square\n  @phrase notes [1:1 - 2:1]\n",
+    )
+    .map_err(|e| e.to_string())?;
     audition.properties.tempo = crate::audition_figure::TEMPO_BPM;
     audition.presets = project.presets.clone();
     audition.tracks[0].preset = Some(name.into());

@@ -63,7 +63,7 @@ playlist_rows_prop = { "playlist_rows:" ~ playlist_row_name+ }
 playlist_row_name = { integer ~ "=" ~ string_literal }
 
 key_map_prop = { "key_map:" ~ key_map_point* }
-key_map_point = { bar_beat ~ "=" ~ key_signature }
+key_map_point = { position_expr ~ "=" ~ key_signature }
 
 tempo_prop     = { "tempo:" ~ number }
 time_sig_prop  = { "time_signature:" ~ time_signature }
@@ -111,11 +111,11 @@ live_resample_prop = { "live_resample:" ~ resample_step }
 resample_step = @{ "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" }
 
 tempo_map_prop = { "tempo_map:" ~ tempo_map_point* }
-tempo_map_point = { bar_beat ~ tempo_position_offset? ~ "=" ~ number ~ "bpm"? }
+tempo_map_point = { position_expr ~ tempo_position_offset? ~ "=" ~ number ~ "bpm"? }
 tempo_position_offset = { "+" ~ number ~ "q" }
 
 time_sig_map_prop = { "time_sig_map:" ~ time_sig_map_point* }
-time_sig_map_point = { bar_beat ~ "=" ~ time_signature }
+time_sig_map_point = { position_expr ~ "=" ~ time_signature }
 
 top_level_block = {
     control_link_block |
@@ -691,13 +691,14 @@ pedal_missing_position = { "pedal" ~ pedal_state }
 
 // === Time Range ===
 
-time_range = {
-    "[" ~ bar_beat ~ ("-" ~ bar_beat)? ~ "]"
-}
+// One position expression: no spaces; operators, units and digits only.
+// The parser evaluates and diagnoses the token so malformed forms carry the
+// exact rewrite hint instead of a generic PEG failure.
+position_expr = @{ (!( " " | "\t" | "\r" | "\n" | "]" | "[" | "," | "=" | "|" | "{" | "}" ) ~ ANY)+ }
 
-bar_beat = {
-    integer ~ ":" ~ integer ~ (":" ~ integer)?
-}
+range_body = @{ (!( "]" | "\r" | "\n" ) ~ ANY)* }
+
+time_range = ${ "[" ~ range_body ~ "]" }
 
 // === Note Event ===
 
@@ -720,7 +721,7 @@ hs = _{ " " | "\t" }
 
 grace_prefix = { "@grace" }
 
-note_position = { "@" ~ number }
+note_position = { "@" ~ position_expr }
 
 // A chord sounds its pitches together: one duration, dynamic and modifier set
 // for every member. The token is bounded to one line so a missing `]` cannot
@@ -743,18 +744,9 @@ accidental = { "##" | "#" | "bb" | "b" }
 
 // === Duration ===
 
-duration = @{
-    (number ~ base_duration) |              // rest 8w = 8 whole notes
-    base_duration ~ ("." | "..")? ~ tuplet_mod? ~ tie_chain?
-}
-
-tuplet_mod = @{ number ~ ":" ~ number | "t" }
-
-tie_chain = @{ ("~" ~ base_duration ~ ("." | "..")?)* }
-
-base_duration = {
-    "16th" | "32nd" | "64th" | "8th" | "w" | "h" | "q"
-}
+// The parser reads the shared unit vocabulary, tuplets and ties from this
+// bounded token so every malformed form gets a located rewrite hint.
+duration = @{ (!( " " | "\t" | "\r" | "\n" | "," | "]" | "|" | "=" | "{" | "}" ) ~ ANY)+ }
 
 // === Dynamics ===
 
@@ -961,7 +953,7 @@ automation_ppq = { "[" ~ "ppq=" ~ integer ~ "]" }
 
 // `[start - end]` makes the lane a clip that writes only inside the span.
 // Both ends are required, so a single `[3:1]` stays a syntax error here.
-automation_time_range = { "[" ~ bar_beat ~ "-" ~ bar_beat ~ "]" }
+automation_time_range = ${ "[" ~ range_body ~ "]" }
 
 // A flag, like `linear`/`step` on `gain_automation:`: no `=` and no value.
 automation_muted = { "muted" }
@@ -1029,7 +1021,7 @@ automation_points = {
 }
 
 automation_point = {
-    bar_beat ~ "=" ~ automation_point_value ~ automation_curve? ~ automation_tension? ~ automation_curvature?
+    position_expr ~ "=" ~ automation_point_value ~ automation_curve? ~ automation_tension? ~ automation_curvature?
 }
 
 // An attribute keyword is never the point value, so `1:2=curve` can name one.
@@ -1127,7 +1119,7 @@ sound_flag_value = @{
 
 // === Marker (a named point on the timeline) ===
 // `at` separates a point from the `[start - end]` span a section writes.
-marker_block = { "@marker" ~ name ~ "at" ~ bar_beat }
+marker_block = { "@marker" ~ name ~ "at" ~ position_expr }
 
 // === Clip Group (clips that move and select as one unit) ===
 // Members are clip identifiers; `[start - end]` spans stay on the clips.

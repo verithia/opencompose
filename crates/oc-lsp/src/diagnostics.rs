@@ -2,6 +2,7 @@
 
 use crate::DiagnosticInfo;
 use oc_dsl::{
+    ParseWarningKind,
     ast::Project,
     diagnostics::DiagnosticLocation,
     source_map::{DocumentParseError, SourceLimits, SourceMapError},
@@ -28,9 +29,23 @@ pub(crate) enum CacheAdmission<'a> {
     Rejected,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WarningSignature {
+    pub kind: ParseWarningKind,
+    pub hint: String,
+    pub snippet: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct AuthoringWarning {
+    pub info: DiagnosticInfo,
+    pub signature: WarningSignature,
+}
+
 pub(crate) struct DocumentAnalysis<'a> {
     pub cache: CacheAdmission<'a>,
     pub errors: Vec<DiagnosticInfo>,
+    pub warnings: Vec<AuthoringWarning>,
 }
 
 #[cfg(test)]
@@ -48,7 +63,9 @@ pub(crate) fn parse_with_limits(
         CacheAdmission::Admitted { project, .. } => project.map(|project| *project),
         CacheAdmission::Rejected => None,
     };
-    (project, analysis.errors)
+    let mut diagnostics = analysis.errors;
+    diagnostics.extend(analysis.warnings.into_iter().map(|warning| warning.info));
+    (project, diagnostics)
 }
 
 pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> DocumentAnalysis<'_> {
@@ -94,12 +111,47 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                     }
                 })
                 .collect();
+            let warnings = document
+                .authoring_warnings()
+                .iter()
+                .map(|warning| {
+                    let snippet = warning
+                        .span
+                        .text(document.source())
+                        .unwrap_or("")
+                        .to_string();
+                    let (range, location) = match document.utf16_range(warning.span) {
+                        Ok(range) => (
+                            Range::new(
+                                Position::new(range.start.line, range.start.character),
+                                Position::new(range.end.line, range.end.character),
+                            ),
+                            LocationStatus::Located,
+                        ),
+                        Err(_) => (Range::default(), LocationStatus::InvalidSpan),
+                    };
+                    AuthoringWarning {
+                        info: DiagnosticInfo {
+                            range,
+                            location,
+                            message: format!("Authoring limit: {}", warning.hint),
+                            severity: DiagnosticSeverity::WARNING,
+                        },
+                        signature: WarningSignature {
+                            kind: warning.kind,
+                            hint: warning.hint.clone(),
+                            snippet,
+                        },
+                    }
+                })
+                .collect();
             DocumentAnalysis {
                 cache: CacheAdmission::Admitted {
                     source,
                     project: Some(Box::new(document.into_project())),
                 },
                 errors: diagnostics,
+                warnings,
             }
         }
         Err(error) => {
@@ -130,6 +182,7 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                     message: error.to_string(),
                     severity: DiagnosticSeverity::ERROR,
                 }],
+                warnings: Vec::new(),
             }
         }
     }

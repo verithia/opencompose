@@ -36,7 +36,7 @@ fn project(lane: Option<(&str, f64)>, model: u8, waveform: u8, wide: bool) -> oc
         ""
     };
     let automation = lane
-        .map(|(key, value)| format!("  automation: {} {{ 1:1:0={value} }}\n", lane_name(key)))
+        .map(|(key, value)| format!("  automation: {} {{ 1:1={value} }}\n", lane_name(key)))
         .unwrap_or_default();
     let preset = PRESET
         .replace("MODEL", &model.to_string())
@@ -49,7 +49,7 @@ fn project(lane: Option<(&str, f64)>, model: u8, waveform: u8, wide: bool) -> oc
 
 {preset}
 @track Lead | instrument: synth/lead_saw, preset: Lead
-{automation}  @phrase riff [2:1:0 - 3:1:0]
+{automation}  @phrase riff [2:1 - 3:1]
     C3 w mf
 "#
     );

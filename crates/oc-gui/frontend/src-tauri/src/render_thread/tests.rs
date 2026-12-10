@@ -1479,7 +1479,7 @@ fn four_lane_project(source: &str) -> Project {
         // bar 8, where the backward seek starts.
         let notes = format!("    C{} w mf\n", 3 + index).repeat(8);
         text.push_str(&format!(
-                "@track {name} | preset: voice, instrument: synth/lead\n  @phrase a [1:1:0 - 9:1:0]\n{notes}"
+                "@track {name} | preset: voice, instrument: synth/lead\n  @phrase a [1:1 - 9:1]\n{notes}"
             ));
     }
     oc_dsl::parse(&text).unwrap()
@@ -5010,7 +5010,7 @@ fn streaming_chunks_match_the_offline_render_for_a_long_note() {
     amp.attack: 0.02s, amp.decay: 0.4s, amp.sustain: 0.95,
     amp.release: 0.4s, output.gain: 0.5}
 @track pad | preset: p, instrument: synth/lead
-  @phrase n [1:1:0 - 2:1:0]
+  @phrase n [1:1 - 2:1]
     C3 w f
 "#;
     let project = oc_dsl::parse(text).unwrap();
@@ -5068,7 +5068,7 @@ fn a_seek_into_a_long_note_resumes_it_exactly() {
     amp.attack: 0.02s, amp.decay: 0.4s, amp.sustain: 0.95,
     amp.release: 0.4s, output.gain: 0.5}
 @track pad | preset: p, instrument: synth/lead
-  @phrase n [1:1:0 - 2:1:0]
+  @phrase n [1:1 - 2:1]
     C3 w f
 "#;
     let project = oc_dsl::parse(text).unwrap();
@@ -5123,7 +5123,7 @@ fn an_expired_preroll_releases_a_note_that_started_before_the_cursor() {
     amp.attack: 0.01s, amp.decay: 0.05s, amp.sustain: 0.95,
     amp.release: 0.2s, output.gain: 0.5}
 @track pad | preset: p, instrument: synth/lead
-  @phrase n [1:1:0 - 2:1:0]
+  @phrase n [1:1 - 2:1]
     C3 w f
 "#;
     let project = oc_dsl::parse(text).unwrap();
@@ -6293,7 +6293,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
   params: {synth_version: 2, osc.a.waveform: 1, filter.cutoff: 2400Hz, amp.release: 0.2s, output.gain: 0.3}
 @track kick | instrument: synth/virtual_analog, preset: thump
   mix: output=drums
-  @phrase beat [1:1:0 - 4:1:0]
+  @phrase beat [1:1 - 4:1]
     C1 q ff
     rest q
     C1 q ff
@@ -6311,7 +6311,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
   effects:
     - compression: threshold=-24dB, ratio=4:1, attack=2ms, release=60ms, sidechain=kick
   mix: output=music
-  @phrase line [1:1:0 - 4:1:0]
+  @phrase line [1:1 - 4:1]
     C2 q f
     E2 q f
     G2 q f
@@ -6325,7 +6325,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
   effects:
     - gain: factor=0.6
   mix: output=music, send(space=30%)
-  @phrase motif [1:1:0 - 4:1:0]
+  @phrase motif [1:1 - 4:1]
     C4 8th f
     D4 8th f
     E4 8th f
@@ -6339,7 +6339,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
     C4 h mf
 @track pad | instrument: synth/virtual_analog, preset: thump
   mix: output=music
-  @phrase bed [1:1:0 - 4:1:0]
+  @phrase bed [1:1 - 4:1]
     C3 w mp
     |
     A2 w mp
@@ -6426,7 +6426,7 @@ fn lanes_scheduled_with_the_graph_stream_the_same_audio_as_one_thread() {
   gain: -6dB
 @track kick | instrument: synth/virtual_analog, preset: thump
   mix: output=drums, send(space=20%, pre)
-  @phrase beat [1:1:0 - 4:1:0]
+  @phrase beat [1:1 - 4:1]
     C1 q ff
     rest q
     C1 q ff
@@ -6438,7 +6438,7 @@ fn lanes_scheduled_with_the_graph_stream_the_same_audio_as_one_thread() {
   effects:
     - gain: factor=0.7
   mix: output=music, polarity=invert, vol=-3dB, pan=-0.4
-  @phrase line [1:1:0 - 4:1:0]
+  @phrase line [1:1 - 4:1]
     C2 q f
     E2 q f
     G2 q f
@@ -6447,7 +6447,7 @@ fn lanes_scheduled_with_the_graph_stream_the_same_audio_as_one_thread() {
     A1 w f
 @track lead | instrument: synth/virtual_analog, preset: saw
   mix: send(space=30%), pan=0.5
-  @phrase motif [1:1:0 - 4:1:0]
+  @phrase motif [1:1 - 4:1]
     C4 8th f
     D4 8th f
     E4 8th f

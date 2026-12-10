@@ -58,7 +58,14 @@ fn found(inner: &crate::state::AppStateInner, take: u32, start: BarBeat, end: Ba
         .project
         .audio_clips()
         .iter()
-        .filter(|clip| clip.take == Some(take) && clip.time_range == TimeRange { start, end })
+        .filter(|clip| {
+            clip.take == Some(take)
+                && clip.time_range
+                    == TimeRange {
+                        start: start.clone(),
+                        end: end.clone(),
+                    }
+        })
         .count()
 }
 

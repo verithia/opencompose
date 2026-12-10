@@ -401,6 +401,7 @@ fn collect_music(
         let first_note = music.notes.len();
         let offset = phrase
             .time_range
+            .as_ref()
             .map(|range| quarter_at(clock, &range.start))
             .transpose()?
             .unwrap_or(0.0);
@@ -464,6 +465,7 @@ fn collect_music(
         if !phrase.pedals.is_empty() {
             let phrase_end = phrase
                 .time_range
+                .as_ref()
                 .map(|range| quarter_at(clock, &range.end))
                 .transpose()?;
             collect_written_pedals(
@@ -548,10 +550,15 @@ fn collect_drum_pattern(
     notes: &mut Vec<NoteOut>,
     losses: &mut LossBook,
 ) -> Result<(), MidiError> {
-    let first_bar = pattern.time_range.map(|range| range.start.bar).unwrap_or(1);
+    let first_bar = pattern
+        .time_range
+        .as_ref()
+        .map(|range| range.start.bar)
+        .unwrap_or(1);
     let first_start = quarter_at(clock, &BarBeat::new(first_bar, 1, 0))?;
     let start = pattern
         .time_range
+        .as_ref()
         .map(|range| quarter_at(clock, &range.start))
         .transpose()?
         .unwrap_or(0.0);

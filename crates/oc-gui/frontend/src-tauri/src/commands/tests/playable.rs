@@ -7,7 +7,7 @@ use crate::state::AppState;
 use super::support::{TempDir, state_with_project};
 
 fn create_piano(state: &AppState) {
-    let dsl = "@track keys | instrument: piano/acoustic_grand\n  @phrase riff [1:1:0 - 3:1:0]\n    C4 q mf\n    E4 q mf\n    G4 q mf\n    C5 q mf\n    G4 q mf\n    E4 q mf\n    C4 q mf\n    G3 q mf\n";
+    let dsl = "@track keys | instrument: piano/acoustic_grand\n  @phrase riff [1:1 - 3:1]\n    C4 q mf\n    E4 q mf\n    G4 q mf\n    C5 q mf\n    G4 q mf\n    E4 q mf\n    C4 q mf\n    G3 q mf\n";
     let mut inner = state.lock_inner();
     create_track_checked(&mut inner, "keys", "piano", "acoustic_grand", None, dsl).unwrap();
 }
@@ -102,8 +102,7 @@ fn a_family_with_no_default_is_still_refused_and_leaves_nothing_behind() {
     let dir = TempDir::new("sample-refused");
     std::fs::create_dir_all(dir.path()).unwrap();
     let state = state_with_project("@project\n  tempo: 120\n", dir.path());
-    let dsl =
-        "@track take | instrument: sample/take\n  @phrase riff [1:1:0 - 2:1:0]\n    A2 h mf\n";
+    let dsl = "@track take | instrument: sample/take\n  @phrase riff [1:1 - 2:1]\n    A2 h mf\n";
     let error = {
         let mut inner = state.lock_inner();
         create_track_checked(&mut inner, "take", "sample", "take", None, dsl).unwrap_err()

@@ -1061,7 +1061,7 @@ mod tests {
                 .iter()
                 .map(|(position, value)| AutomationPoint {
                     curvature: None,
-                    position: *position,
+                    position: position.clone(),
                     value: value.clone(),
                     curve: Curve::Linear,
                     tension: None,
@@ -1613,7 +1613,7 @@ mod tests {
     #[test]
     fn builtin_device_changes_at_the_lane_position_inside_a_block() {
         let project = project(
-            "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1 curve=stairs, 1:2:0=0.25}\n  @phrase line [1:1 - 2:1]\n    C4 q\n",
+            "@project \"auto\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1 curve=stairs, 1:2=0.25}\n  @phrase line [1:1 - 2:1]\n    C4 q\n",
         );
         let mut graph =
             AudioGraph::try_from_project_with_source_latencies(&project, 48_000, &[]).unwrap();
@@ -1766,7 +1766,7 @@ mod tests {
     #[test]
     fn default_curve_ramps_between_points() {
         let project = project(
-            "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1, 1:2:0=0}\n",
+            "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1, 1:2=0}\n",
         );
         let mut graph =
             AudioGraph::try_from_project_with_source_latencies(&project, 48_000, &[]).unwrap();
@@ -1975,7 +1975,7 @@ mod tests {
         const FRAMES: usize = 48_000;
         let staircase = |smoothing: f64| {
             format!(
-                "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=0\n  automation: gain.factor smoothing={smoothing}ms {{1:1:0=0 curve=stairs, 1:2:0=1}}\n"
+                "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=0\n  automation: gain.factor smoothing={smoothing}ms {{1:1=0 curve=stairs, 1:2=1}}\n"
             )
         };
         let dry = render_gain(&staircase(0.0), FRAMES, 512);
@@ -2021,7 +2021,7 @@ mod tests {
     #[test]
     fn unknown_builtin_parameter_is_rejected_when_building_the_chain() {
         let project = project(
-            "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.nope {1:1:0=1}\n",
+            "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.nope {1:1=1}\n",
         );
         let error = AudioGraph::try_from_project_with_source_latencies(&project, 48_000, &[])
             .err()
@@ -2033,7 +2033,7 @@ mod tests {
     #[test]
     fn effect_lanes_do_not_emit_instrument_events() {
         let project = project(
-            "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1:0=1, 1:2:0=0.5}\n  @phrase line [1:1 - 2:1]\n    C4 q\n",
+            "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1, 1:2=0.5}\n  @phrase line [1:1 - 2:1]\n    C4 q\n",
         );
         let events = crate::interpret::try_interpret(&project, &Default::default()).unwrap();
         assert!(

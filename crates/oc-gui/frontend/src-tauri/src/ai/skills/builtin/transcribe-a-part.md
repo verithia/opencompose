@@ -34,7 +34,7 @@ Keep aligned stems at their original lengths and check for leakage and artifacts
 
 `@<beats>` is the position from the phrase start and every member after a comma shares it:
 
-    @phrase transcribed [1:1:0 - 5:1:0]
+    @phrase transcribed [1:1 - 5:1]
       @0.0 G4 q mf, G5 q mf
 
 Derive the duration token from `suggested_duration` — do not invent a token or convert seconds yourself. `duration_beats` is the measurement; `quantize: true` also returns `start_beat_quantised` and `duration_beats_quantised` snapped to 1/16, while the default keeps the raw beats.

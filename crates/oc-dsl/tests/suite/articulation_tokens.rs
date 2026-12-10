@@ -19,7 +19,7 @@ fn a_note_keeps_its_articulation_through_parse_and_serialize() {
     for articulation in Articulation::ALL {
         let token = articulation.as_token();
         let source = format!(
-            "@project \"tokens\"\n@track lead | instrument:piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n    C4 q mf articulation={token}\n",
+            "@project \"tokens\"\n@track lead | instrument:piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n    C4 q mf articulation={token}\n",
         );
         let project = oc_dsl::parse(&source).unwrap();
         oc_dsl::validate(&project).unwrap();

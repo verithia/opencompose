@@ -1726,7 +1726,7 @@ mod tests {
   params: {{frequency: {frequency}, amplitude: 0.2, waveform: 0}}
 
 @track tone_track | preset: tone, instrument: synth/lead_square
-  @phrase held [1:1:0 - 2:1:0]
+  @phrase held [1:1 - 2:1]
     C4 w mf
 "#
         );
@@ -2640,7 +2640,7 @@ mod tests {
 @track tone | preset: tone, instrument: synth/lead_square
   effects:
     - compression: threshold=-40dB, ratio=20:1, attack=0.1ms, release=10ms, makeup=12dB, lookahead=5ms, detector_hpf=120Hz, auto_makeup=true, mode=1
-  @phrase held [1:1:0 - 5:1:0]
+  @phrase held [1:1 - 5:1]
     C2 w ff
     C2 w ff
     C2 w ff
@@ -3260,14 +3260,14 @@ mod tests {
   mix: send(hall=50%)
   effects:
     - limiter: ceiling=-1dB, true_peak=true, lookahead=5ms, release=100ms
-  @phrase held [1:1:0 - 5:1:0]
+  @phrase held [1:1 - 5:1]
     C4 w mf
     C4 w mf
     C4 w mf
     C4 w mf
 
 @track high | preset: high, instrument: synth/lead_square
-  @phrase held [1:1:0 - 5:1:0]
+  @phrase held [1:1 - 5:1]
     C5 w mf
     C5 w mf
     C5 w mf
@@ -3308,7 +3308,7 @@ mod tests {
   effects:
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
-  @phrase held [1:1:0 - 1:2:0]
+  @phrase held [1:1 - 1:2]
     C4 q mf
 "#;
         oc_dsl::parse(source).expect("release project should parse")
@@ -3344,7 +3344,7 @@ mod tests {
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
     - limiter: ceiling=-1dB, lookahead=20ms, release=100ms
     - reverb: decay=2s, mix=30%{}
-  @phrase held [1:1:0 - 1:2:0]
+  @phrase held [1:1 - 1:2]
     C4 q mf
 "#,
             if bypass { ", bypass=true" } else { "" }

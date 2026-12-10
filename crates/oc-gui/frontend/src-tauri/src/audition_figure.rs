@@ -116,11 +116,13 @@ pub(crate) fn phrase_events_in(drums: bool, semitones: i16) -> Vec<NoteEvent> {
         .iter()
         .enumerate()
         .map(|(index, &(note, velocity))| NoteEvent {
+            position: None,
             start_beat: index as f64 * STEP_QUARTERS,
             explicit_position: false,
             pitch: Pitch::from_midi((i32::from(note) + i32::from(semitones)).clamp(0, 127) as u8)
                 .expect("audition transposition is clamped to seven-bit MIDI"),
             duration: Duration {
+                exact: None,
                 base: BaseDuration::Eighth,
                 dots: 0,
                 triplet: false,

@@ -4,19 +4,41 @@
 //! parse(serialize(ast)) == ast (modulo whitespace/comments)
 
 use crate::ast::*;
+use crate::position::{ExactMeterMap, Position, PositionContext};
 
 // Public helpers for ops module (serialize individual nodes)
 /// Append a track and its phrases to DSL text.
 pub fn serialize_track_to(track: &Track, out: &mut String) {
-    serialize_track(track, None, out);
+    serialize_track_to_with(track, None, out);
+}
+pub(crate) fn serialize_track_to_with(
+    track: &Track,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_track(track, properties, out);
 }
 /// Append a phrase to DSL text.
 pub fn serialize_phrase_to(phrase: &Phrase, out: &mut String) {
-    serialize_phrase(phrase, None, out);
+    serialize_phrase_to_with(phrase, None, out);
+}
+pub(crate) fn serialize_phrase_to_with(
+    phrase: &Phrase,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_phrase(phrase, properties, out);
 }
 /// Append a pattern instance to DSL text.
 pub fn serialize_pattern_to(pattern: &Pattern, out: &mut String) {
-    serialize_pattern(pattern, out);
+    serialize_pattern_to_with(pattern, None, out);
+}
+pub(crate) fn serialize_pattern_to_with(
+    pattern: &Pattern,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_pattern(pattern, properties, out);
 }
 /// Append a named pattern definition to DSL text.
 pub fn serialize_pattern_def_to(pat: &PatternDef, out: &mut String) {
@@ -24,11 +46,25 @@ pub fn serialize_pattern_def_to(pat: &PatternDef, out: &mut String) {
 }
 /// Append a bus to DSL text.
 pub fn serialize_bus_to(bus: &Bus, out: &mut String) {
-    serialize_bus(bus, out);
+    serialize_bus_to_with(bus, None, out);
+}
+pub(crate) fn serialize_bus_to_with(
+    bus: &Bus,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_bus(bus, properties, out);
 }
 /// Append the master strip to DSL text.
 pub fn serialize_master_to(master: &Master, out: &mut String) {
-    serialize_master(master, out);
+    serialize_master_to_with(master, None, out);
+}
+pub(crate) fn serialize_master_to_with(
+    master: &Master,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_master(master, properties, out);
 }
 /// Append a preset definition to DSL text.
 pub fn serialize_preset_to(preset: &PresetDef, out: &mut String) {
@@ -36,23 +72,102 @@ pub fn serialize_preset_to(preset: &PresetDef, out: &mut String) {
 }
 /// Append a section to DSL text.
 pub fn serialize_section(section: &Section, out: &mut String) {
-    serialize_section_inner(section, out);
+    serialize_section_inner(section, None, out);
+}
+pub(crate) fn serialize_section_with(
+    section: &Section,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_section_inner(section, properties, out);
 }
 /// Append a timeline marker to DSL text.
 pub fn serialize_marker_to(marker: &Marker, out: &mut String) {
+    serialize_marker_with(marker, None, out);
+}
+pub(crate) fn serialize_marker_to_with(
+    marker: &Marker,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_marker_with(marker, properties, out);
+}
+
+fn serialize_marker_with(
+    marker: &Marker,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
     out.push_str(&format!(
         "@marker {} at {}\n",
         format_name(&marker.name),
-        format_bar_beat(&marker.position)
+        format_position(&marker.position, PositionContext::Project, properties)
     ));
 }
 /// Append an automation lane to DSL text.
 pub fn serialize_automation_to(lane: &AutomationLane, out: &mut String) {
-    serialize_automation(lane, out);
+    serialize_automation_to_with(lane, None, out);
+}
+pub(crate) fn serialize_automation_to_with(
+    lane: &AutomationLane,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
+    serialize_automation(lane, properties, out);
 }
 /// Append an effect chain to DSL text.
 pub fn serialize_effects_to(effects: &[Effect], out: &mut String) {
     serialize_effects(effects, out);
+}
+
+/// Project header carrying only the properties that position expressions
+/// depend on: tempo, meter, meter map and tempo map.
+pub(crate) fn serialize_position_header(properties: &ProjectProperties) -> String {
+    let mut out = String::from("@project\n");
+    out.push_str(&format!(
+        "  tempo: {}\n  time_signature: {}/{}\n",
+        format_number(properties.tempo),
+        properties.time_signature.numerator,
+        properties.time_signature.denominator
+    ));
+    write_position_maps(properties, &mut out);
+    out.push('\n');
+    out
+}
+
+pub(crate) fn serialize_position_maps(properties: &ProjectProperties) -> String {
+    let mut out = String::new();
+    write_position_maps(properties, &mut out);
+    out
+}
+
+fn write_position_maps(properties: &ProjectProperties, out: &mut String) {
+    if !properties.time_sig_map.is_empty() {
+        out.push_str("  time_sig_map:\n");
+        for point in &properties.time_sig_map {
+            out.push_str(&format!(
+                "    {} = {}/{}\n",
+                format_position(&point.position, PositionContext::Project, Some(properties)),
+                point.numerator,
+                point.denominator
+            ));
+        }
+    }
+    if !properties.tempo_map.is_empty() {
+        out.push_str("  tempo_map:\n");
+        for point in &properties.tempo_map {
+            out.push_str(&format!(
+                "    {}{} = {} bpm\n",
+                format_position(&point.position, PositionContext::Project, Some(properties)),
+                if point.offset_quarters == 0.0 {
+                    String::new()
+                } else {
+                    format!(" + {}q", point.offset_quarters)
+                },
+                format_number(point.bpm)
+            ));
+        }
+    }
 }
 
 /// Serialize a Project AST to OpenCompose DSL text
@@ -153,7 +268,11 @@ pub fn serialize(project: &Project) -> String {
         for pt in &project.properties.tempo_map {
             out.push_str(&format!(
                 "    {}{} = {} bpm\n",
-                format_bar_beat(&pt.position),
+                format_position(
+                    &pt.position,
+                    PositionContext::Project,
+                    Some(&project.properties)
+                ),
                 if pt.offset_quarters == 0.0 {
                     String::new()
                 } else {
@@ -170,7 +289,11 @@ pub fn serialize(project: &Project) -> String {
         for pt in &project.properties.time_sig_map {
             out.push_str(&format!(
                 "    {} = {}/{}\n",
-                format_bar_beat(&pt.position),
+                format_position(
+                    &pt.position,
+                    PositionContext::Project,
+                    Some(&project.properties)
+                ),
                 pt.numerator,
                 pt.denominator
             ));
@@ -190,7 +313,11 @@ pub fn serialize(project: &Project) -> String {
         for pt in &project.properties.key_map {
             out.push_str(&format!(
                 "    {} = {}\n",
-                format_bar_beat(&pt.position),
+                format_position(
+                    &pt.position,
+                    PositionContext::Project,
+                    Some(&project.properties)
+                ),
                 format_key(&pt.key)
             ));
         }
@@ -227,7 +354,7 @@ pub fn serialize(project: &Project) -> String {
     // Audio clips (top-level)
     for clip in project.audio_clips() {
         out.push('\n');
-        serialize_audio_clip(clip, &mut out);
+        serialize_audio_clip(clip, Some(&project.properties), &mut out);
     }
 
     // Stored tuning decisions, after the clips they reference
@@ -245,13 +372,13 @@ pub fn serialize(project: &Project) -> String {
     // Sections
     for section in &project.sections {
         out.push('\n');
-        serialize_section_inner(section, &mut out);
+        serialize_section_inner(section, Some(&project.properties), &mut out);
     }
 
     // Markers last of the timeline landmarks: they annotate the spans above.
     for marker in &project.markers {
         out.push('\n');
-        serialize_marker_to(marker, &mut out);
+        serialize_marker_with(marker, Some(&project.properties), &mut out);
     }
 
     // Clip groups, next to the markers: both annotate the arrangement, and a
@@ -278,24 +405,28 @@ pub fn serialize(project: &Project) -> String {
     // Buses
     for bus in &project.buses {
         out.push('\n');
-        serialize_bus(bus, &mut out);
+        serialize_bus(bus, Some(&project.properties), &mut out);
     }
 
     // Master
     if let Some(master) = &project.master {
         out.push('\n');
-        serialize_master(master, &mut out);
+        serialize_master(master, Some(&project.properties), &mut out);
     }
 
     out
 }
 
-fn serialize_audio_clip(clip: &AudioClip, out: &mut String) {
+fn serialize_audio_clip(
+    clip: &AudioClip,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
     out.push_str(&format!(
         "@audio_clip {} [{} - {}] | track: {}\n",
         format_name(&clip.name),
-        format_bar_beat(&clip.time_range.start),
-        format_bar_beat(&clip.time_range.end),
+        format_position(&clip.time_range.start, PositionContext::Project, properties),
+        format_position(&clip.time_range.end, PositionContext::Project, properties),
         format_name(&clip.track)
     ));
     out.push_str(&format!("  file: \"{}\"\n", clip.file));
@@ -955,8 +1086,15 @@ fn serialize_track(track: &Track, properties: Option<&ProjectProperties>, out: &
     // Clips
     for clip in track.pattern_clips() {
         out.push_str(&format!("  clip: {} [", format_name(&clip.pattern)));
-        out.push_str(&format_bar_beat(&clip.time_range.start).to_string());
-        out.push_str(&format!(" - {}]", format_bar_beat(&clip.time_range.end)));
+        out.push_str(&format_position(
+            &clip.time_range.start,
+            PositionContext::Project,
+            properties,
+        ));
+        out.push_str(&format!(
+            " - {}]",
+            format_position(&clip.time_range.end, PositionContext::Project, properties)
+        ));
         if clip.offset_quarters != 0.0 {
             out.push_str(&format!(
                 " offset: {}q",
@@ -979,16 +1117,16 @@ fn serialize_track(track: &Track, properties: Option<&ProjectProperties>, out: &
 
     // Patterns
     for pattern in &track.patterns {
-        serialize_pattern(pattern, out);
+        serialize_pattern(pattern, properties, out);
     }
 
     // Automation
     for lane in track.automation() {
-        serialize_automation(lane, out);
+        serialize_automation(lane, properties, out);
     }
 
     // Post-insert gain clips, including the ones a hairpin expands to
-    serialize_gain_automation(&track.gain_automation, out);
+    serialize_gain_automation(&track.gain_automation, properties, out);
 }
 
 fn serialize_phrase(phrase: &Phrase, properties: Option<&ProjectProperties>, out: &mut String) {
@@ -996,8 +1134,8 @@ fn serialize_phrase(phrase: &Phrase, properties: Option<&ProjectProperties>, out
     if let Some(tr) = &phrase.time_range {
         out.push_str(&format!(
             " [{} - {}]",
-            format_bar_beat(&tr.start),
-            format_bar_beat(&tr.end)
+            format_position(&tr.start, PositionContext::Project, properties),
+            format_position(&tr.end, PositionContext::Project, properties)
         ));
     }
     if let Some(channel) = phrase.channel {
@@ -1029,7 +1167,7 @@ fn serialize_hairpins(phrase: &Phrase, properties: Option<&ProjectProperties>, o
         serialize_hairpin_mark(mark, out);
         if let Some(expansion) = expansions.iter().find(|expansion| expansion.mark == index) {
             let mut line = String::new();
-            serialize_gain_automation(std::slice::from_ref(&expansion.clip), &mut line);
+            serialize_gain_automation(std::slice::from_ref(&expansion.clip), properties, &mut line);
             out.push_str(&format!("    // {}\n", line.trim()));
         }
     }
@@ -1046,7 +1184,7 @@ fn serialize_pattern_hairpins(hairpins: &[HairpinMark], out: &mut String) {
 fn serialize_hairpin_mark(mark: &HairpinMark, out: &mut String) {
     out.push_str(&format!(
         "    @{} {}\n",
-        format_number_float(mark.beat),
+        format_clip_f64(mark.beat),
         mark.kind.keyword()
     ));
 }
@@ -1057,9 +1195,23 @@ fn serialize_pedal_events(pedals: &[PedalEvent], out: &mut String) {
     for pedal in pedals {
         out.push_str(&format!(
             "    @{} pedal {}\n",
-            format_number_float(pedal.beat),
+            format_clip_f64(pedal.beat),
             if pedal.down { "down" } else { "up" }
         ));
+    }
+}
+
+fn note_position_matches(event: &NoteEvent, position: &Position) -> bool {
+    if position.time_terms().is_some() {
+        return true;
+    }
+    match position.resolve_clip_quarters(None, crate::units::Rational::from_i128(120)) {
+        Ok(quarters) => {
+            let expected = quarters.to_f64();
+            let tolerance = 1e-9 * event.start_beat.abs().max(1.0);
+            (expected - event.start_beat).abs() <= tolerance
+        }
+        Err(_) => false,
     }
 }
 
@@ -1085,8 +1237,17 @@ fn serialize_note_events(events: &[NoteEvent], out: &mut String) {
         if event.grace {
             out.push_str("@grace ");
         }
-        if event.explicit_position || (event.start_beat - sequential_beat).abs() > 0.001 {
-            out.push_str(&format!("@{} ", format_number_float(event.start_beat)));
+        let position = event
+            .position
+            .as_deref()
+            .filter(|position| note_position_matches(event, position));
+        if let Some(position) = position {
+            out.push_str(&format!("@{} ", format_note_position(position)));
+        } else if event.position.is_some()
+            || event.explicit_position
+            || (event.start_beat - sequential_beat).abs() > 0.001
+        {
+            out.push_str(&format!("@{} ", format_clip_f64(event.start_beat)));
         }
 
         out.push_str(&format_pitch(&event.pitch));
@@ -1128,6 +1289,9 @@ fn shares_comma_event(left: &NoteEvent, right: &NoteEvent) -> bool {
     !right.modifiers.iter().any(|(key, _)| key == "rest")
         && (left.start_beat - right.start_beat).abs() <= 1e-6
         && left.explicit_position == right.explicit_position
+        && left.position == right.position
+        && left.position.as_deref().and_then(Position::authored_text)
+            == right.position.as_deref().and_then(Position::authored_text)
         && left.duration == right.duration
         && left.dynamics == right.dynamics
         && left.velocity == right.velocity
@@ -1227,13 +1391,13 @@ fn format_gliss(value: &ParamValue) -> String {
     }
 }
 
-fn serialize_pattern(pattern: &Pattern, out: &mut String) {
+fn serialize_pattern(pattern: &Pattern, properties: Option<&ProjectProperties>, out: &mut String) {
     out.push_str(&format!("  @pattern {}", format_name(&pattern.name)));
     if let Some(tr) = &pattern.time_range {
         out.push_str(&format!(
             " [{} - {}]",
-            format_bar_beat(&tr.start),
-            format_bar_beat(&tr.end)
+            format_position(&tr.start, PositionContext::Project, properties),
+            format_position(&tr.end, PositionContext::Project, properties)
         ));
     }
     if pattern.repeat > 1 {
@@ -1271,7 +1435,11 @@ fn serialize_hit_modifiers(hit: &HitEvent, out: &mut String) {
     }
 }
 
-fn serialize_automation(lane: &AutomationLane, out: &mut String) {
+fn serialize_automation(
+    lane: &AutomationLane,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
     out.push_str(&format!("  automation: {}", lane.param));
     if let Some(row) = lane.playlist_lane {
         out.push_str(&format!(" playlist_lane={row}"));
@@ -1279,8 +1447,8 @@ fn serialize_automation(lane: &AutomationLane, out: &mut String) {
     if let Some(range) = &lane.time_range {
         out.push_str(&format!(
             " [{} - {}]",
-            format_bar_beat(&range.start),
-            format_bar_beat(&range.end)
+            format_automation_position(&range.start, lane.ppq, properties),
+            format_automation_position(&range.end, lane.ppq, properties)
         ));
     }
     if lane.muted {
@@ -1314,7 +1482,10 @@ fn serialize_automation(lane: &AutomationLane, out: &mut String) {
                 ParamValue::Number(value) if lane.is_recorded() => value.to_string(),
                 value => format_param_value(value),
             };
-            let mut text = format!("{}={value}", format_bar_beat(&p.position));
+            let mut text = format!(
+                "{}={value}",
+                format_automation_position(&p.position, lane.ppq, properties)
+            );
             if p.curve != Curve::Linear {
                 text.push_str(&format!(" curve={}", p.curve.keyword()));
             }
@@ -1411,7 +1582,7 @@ fn serialize_input_routes(routes: &[InputRoute], out: &mut String) {
     }
 }
 
-fn serialize_bus(bus: &Bus, out: &mut String) {
+fn serialize_bus(bus: &Bus, properties: Option<&ProjectProperties>, out: &mut String) {
     out.push_str(&format!("@bus {}\n", format_name(&bus.name)));
     if !bus.routes.is_empty() {
         let routes: Vec<String> = bus.routes.iter().map(|r| format_name(r)).collect();
@@ -1435,9 +1606,9 @@ fn serialize_bus(bus: &Bus, out: &mut String) {
     }
     serialize_input_routes(&bus.input_routes, out);
     for lane in &bus.automation {
-        serialize_automation(lane, out);
+        serialize_automation(lane, properties, out);
     }
-    serialize_gain_automation(&bus.gain_automation, out);
+    serialize_gain_automation(&bus.gain_automation, properties, out);
 }
 
 fn serialize_automation_mapping(mapping: Option<&AutomationValueMapping>, out: &mut String) {
@@ -1462,7 +1633,11 @@ fn serialize_automation_mapping(mapping: Option<&AutomationValueMapping>, out: &
     }
 }
 
-fn serialize_gain_automation(clips: &[GainAutomation], out: &mut String) {
+fn serialize_gain_automation(
+    clips: &[GainAutomation],
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
     for clip in clips {
         let mode = match clip.interpolation {
             GainInterpolation::Step => "step",
@@ -1475,7 +1650,7 @@ fn serialize_gain_automation(clips: &[GainAutomation], out: &mut String) {
             .map(|p| {
                 let mut text = format!(
                     "{}={}",
-                    format_bar_beat(&p.position),
+                    format_automation_position(&p.position, clip.ppq, properties),
                     format_param_value(&p.value)
                 );
                 if clip.interpolation == GainInterpolation::Segments {
@@ -1508,15 +1683,15 @@ fn serialize_gain_automation(clips: &[GainAutomation], out: &mut String) {
             } else {
                 format!(" ppq={}", clip.ppq)
             },
-            format_bar_beat(&clip.time_range.start),
-            format_bar_beat(&clip.time_range.end),
+            format_automation_position(&clip.time_range.start, clip.ppq, properties),
+            format_automation_position(&clip.time_range.end, clip.ppq, properties),
             attributes,
             points.join(", ")
         ));
     }
 }
 
-fn serialize_master(master: &Master, out: &mut String) {
+fn serialize_master(master: &Master, properties: Option<&ProjectProperties>, out: &mut String) {
     out.push_str("@master\n");
     if let Some(loudness) = master.loudness_target {
         out.push_str(&format!("  loudness: {}dB\n", format_signed(loudness)));
@@ -1532,17 +1707,29 @@ fn serialize_master(master: &Master, out: &mut String) {
     }
     serialize_input_routes(&master.input_routes, out);
     for lane in &master.automation {
-        serialize_automation(lane, out);
+        serialize_automation(lane, properties, out);
     }
-    serialize_gain_automation(&master.gain_automation, out);
+    serialize_gain_automation(&master.gain_automation, properties, out);
 }
 
-fn serialize_section_inner(section: &Section, out: &mut String) {
+fn serialize_section_inner(
+    section: &Section,
+    properties: Option<&ProjectProperties>,
+    out: &mut String,
+) {
     out.push_str(&format!(
         "@section {} [{} - {}]\n",
         format_name(&section.name),
-        format_bar_beat(&section.time_range.start),
-        format_bar_beat(&section.time_range.end)
+        format_position(
+            &section.time_range.start,
+            PositionContext::Project,
+            properties
+        ),
+        format_position(
+            &section.time_range.end,
+            PositionContext::Project,
+            properties
+        )
     ));
     if let Some(rep) = section.repeat {
         out.push_str(&format!("  repeat: {}\n", rep));
@@ -1593,6 +1780,12 @@ fn format_pitch(p: &Pitch) -> String {
 }
 
 fn format_duration(d: &Duration) -> String {
+    if let Some(exact) = &d.exact {
+        if let Some(authored) = &exact.authored {
+            return authored.clone();
+        }
+        return format_canonical_length(exact.quarters);
+    }
     let mut s = match d.base {
         BaseDuration::Whole => "w".to_string(),
         BaseDuration::Half => "h".to_string(),
@@ -1678,12 +1871,99 @@ fn format_effect_type(e: &EffectType) -> String {
     }
 }
 
-/// Canonical `bar:beat[:subdivision]` text, shared with validation messages.
-pub(crate) fn format_bar_beat(bb: &BarBeat) -> String {
-    if bb.subdivision == 0 {
-        format!("{}:{}", bb.bar, bb.beat)
+fn format_position(
+    position: &Position,
+    context: PositionContext,
+    properties: Option<&ProjectProperties>,
+) -> String {
+    position.canonical_text(context, properties)
+}
+
+/// Note events canonicalize clean plain decimal spellings (`0.0` -> `0`) while
+/// preserving authored unit-bearing forms and warned decimal spellings.
+fn format_note_position(position: &Position) -> String {
+    let mut canonical = position.clone();
+    canonical.authored = None;
+    if let Some(authored) = position.authored_text() {
+        let decimal_spelling = authored
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.');
+        if !decimal_spelling {
+            return authored.to_string();
+        }
+        let places = authored
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len());
+        let denominator = position
+            .exact()
+            .map_or(1, |exact| exact.musical.denominator());
+        if places <= 4 && denominator <= crate::units::MAX_DENOMINATOR {
+            let shortened = canonical.canonical_text(PositionContext::Clip, None);
+            if shortened
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+            {
+                return shortened;
+            }
+        }
+        return authored.to_string();
+    }
+    canonical.canonical_text(PositionContext::Clip, None)
+}
+
+fn format_automation_position(
+    position: &Position,
+    ppq: u32,
+    properties: Option<&ProjectProperties>,
+) -> String {
+    if position.authored_text().is_some() || position.exact().is_some() {
+        return format_position(position, PositionContext::Project, properties);
+    }
+    if position.subdivision == 0 {
+        return format!("{}:{}", position.bar, position.beat);
+    }
+    let meters = ExactMeterMap::from_properties(properties);
+    let total = if ppq != 0 {
+        meters
+            .anchor_quarters(position.bar, position.beat, 0)
+            .and_then(|anchor| {
+                crate::units::Rational::new(i128::from(position.subdivision), i128::from(ppq))
+                    .map_err(|error| error.to_string())
+                    .and_then(|ticks| anchor.checked_add(ticks).map_err(|error| error.to_string()))
+            })
     } else {
-        format!("{}:{}:{}", bb.bar, bb.beat, bb.subdivision)
+        meters.anchor_quarters(position.bar, position.beat, position.subdivision)
+    };
+    match total {
+        Ok(quarters) => {
+            Position::from_quarters(quarters).canonical_text(PositionContext::Project, properties)
+        }
+        Err(_) => format!("{}:{}", position.bar, position.beat),
+    }
+}
+
+fn format_clip_f64(beat: f64) -> String {
+    if beat.is_finite()
+        && beat >= 0.0
+        && let Some(rational) =
+            crate::units::Rational::from_f64_bounded(beat, crate::units::MAX_PARSE_DENOMINATOR)
+    {
+        return Position::from_quarters(rational).canonical_text(PositionContext::Clip, None);
+    }
+    format_number_float(beat)
+}
+
+fn format_canonical_length(quarters: crate::units::Rational) -> String {
+    if quarters.denominator() == 1 {
+        let n = quarters.numerator();
+        match n {
+            1 => "q".to_string(),
+            2 => "h".to_string(),
+            4 => "w".to_string(),
+            _ => format!("{n}q"),
+        }
+    } else {
+        format!("{}/{}q", quarters.numerator(), quarters.denominator())
     }
 }
 
@@ -2096,7 +2376,7 @@ mod tests {
     #[test]
     fn test_round_trip_chord_explicit_positions() {
         // Chords with @start_beat should survive round-trip
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase chord [1:1:0 - 1:4:0]\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n    @0.0 G4 q mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase chord [1:1 - 1:4]\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n    @0.0 G4 q mf\n";
         let ast = parser::parse(source).expect("Failed to parse");
         let output = serialize(&ast);
         let ast2 = parser::parse(&output).expect("Failed to re-parse serialized output");
@@ -2113,7 +2393,7 @@ mod tests {
     #[test]
     fn test_round_trip_sequential_stays_sequential() {
         // Sequential notes should NOT get @beat prefix on round-trip
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase seq [1:1:0 - 2:4:0]\n    C4 q mf\n    D4 q mf\n    E4 h f\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase seq [1:1 - 2:4]\n    C4 q mf\n    D4 q mf\n    E4 h f\n";
         let ast = parser::parse(source).expect("Failed to parse");
         let output = serialize(&ast);
         // Output should be sequential (no @beat prefixes)
@@ -2128,7 +2408,7 @@ mod tests {
 
     #[test]
     fn pedal_marks_are_visible_and_round_trip() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase ped [1:1:0 - 3:1:0]\n    @0 pedal down\n    C4 h mf\n    @2 pedal up\n    E4 h mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase ped [1:1 - 3:1]\n    @0 pedal down\n    C4 h mf\n    @2 pedal up\n    E4 h mf\n";
         let ast = parser::parse(source).expect("Failed to parse");
         let output = serialize(&ast);
         assert!(
@@ -2244,10 +2524,10 @@ mod tests {
     #[test]
     fn test_round_trip_pattern_full_time_range() {
         // Pattern time_range should serialize both start and end
-        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1:0 - 4:4:0] x4\n    kick 1:0 ff\n";
+        let source = "@project\n  tempo: 128\n  time_signature: 4/4\n\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1 - 4:4] x4\n    kick 1:0 ff\n";
         let ast = parser::parse(source).expect("Failed to parse");
         let output = serialize(&ast);
-        // Note: format_bar_beat drops ":0" when subdivision is 0
+        // A zero subdivision is omitted from project positions.
         assert!(
             output.contains("[1:1 - 4:4]"),
             "pattern time_range should have both start and end:\n{}",
@@ -2256,7 +2536,7 @@ mod tests {
         let ast2 = parser::parse(&output).expect("Failed to re-parse");
         let pattern = &ast2.tracks[0].patterns[0];
         assert!(pattern.time_range.is_some());
-        let tr = pattern.time_range.unwrap();
+        let tr = pattern.time_range.clone().unwrap();
         assert_eq!(tr.start.bar, 1);
         assert_eq!(tr.end.bar, 4);
     }
@@ -2372,11 +2652,11 @@ mod tests {
 
     #[test]
     fn gain_ppq_roundtrip_and_cross_resolution_overlap() {
-        let source = "@project\n@master\n  gain_automation: linear ppq=48 [1:1 - 1:1:24] {1:1:0=1, 1:1:3=0}\n";
+        let source = "@project\n@master\n  gain_automation: linear ppq=48 [1:1 - 1:1+8th] {1:1=1, 1:1+1/16q=0}\n";
         let ast = parser::parse(source).unwrap();
         assert!(crate::validator::validate(&ast).is_ok());
         assert_eq!(parser::parse(&serialize(&ast)).unwrap(), ast);
-        let overlap = format!("{source}  gain_automation: step [1:1:1 - 1:2] {{1:1:1=1}}\n");
+        let overlap = format!("{source}  gain_automation: step [1:1+1/4q - 1:2] {{1:1+1/4q=1}}\n");
         assert!(crate::validator::validate(&parser::parse(&overlap).unwrap()).is_err());
         for resolution in ["0", "96001", "99999999999999999999999"] {
             assert!(
@@ -3223,7 +3503,7 @@ mod tests {
     #[test]
     fn chord_tokens_serialize_as_the_canonical_comma_form() {
         let source = format!(
-            "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n{CHORD_BODY}"
+            "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n{CHORD_BODY}"
         );
         let ast = parser::parse(&source).unwrap();
         let text = serialize(&ast);
@@ -3249,7 +3529,7 @@ mod tests {
 
     #[test]
     fn chord_at_an_explicit_beat_keeps_the_beat_prefix() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n    @2 [C4 E4] q mf\n    D4 q mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n    @2 [C4 E4] q mf\n    D4 q mf\n";
         let ast = parser::parse(source).unwrap();
         let text = serialize(&ast);
         assert!(text.contains("    @2 C4 q mf, E4 q mf\n"), "{text}");
@@ -3259,7 +3539,7 @@ mod tests {
 
     #[test]
     fn legacy_simultaneous_notes_serialize_as_the_canonical_comma_form() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n    @0.0 G4 q mf\n    D4 q mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n    @0.0 G4 q mf\n    D4 q mf\n";
         let ast = parser::parse(source).unwrap();
         let text = serialize(&ast);
         assert!(
@@ -3279,7 +3559,7 @@ mod tests {
 
     #[test]
     fn simultaneous_notes_with_different_dynamics_stay_separate() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n    @0.0 C4 q mf\n    @0.0 E4 q f\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n    @0.0 C4 q mf\n    @0.0 E4 q f\n";
         let ast = parser::parse(source).unwrap();
         let text = serialize(&ast);
         assert!(text.contains("    @0 C4 q mf\n"), "{text}");
@@ -3290,7 +3570,7 @@ mod tests {
 
     #[test]
     fn simultaneous_duplicate_pitches_never_serialize_as_one_comma_list() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n    @0.0 C4 q mf\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n    @0.0 C4 q mf\n    @0.0 C4 q mf\n    @0.0 E4 q mf\n";
         let ast = parser::parse(source).unwrap();
         let text = serialize(&ast);
         assert!(!text.contains("C4 q mf, C4"), "{text}");
@@ -3301,7 +3581,7 @@ mod tests {
 
     #[test]
     fn comma_list_stays_a_comma_list() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n    @0.0 G4 q mf, G5 q mf\n    A4 q mf, B4 q mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n    @0.0 G4 q mf, G5 q mf\n    A4 q mf, B4 q mf\n";
         let ast = parser::parse(source).unwrap();
         let text = serialize(&ast);
         assert!(text.contains("    @0 G4 q mf, G5 q mf\n"), "{text}");
@@ -3312,7 +3592,7 @@ mod tests {
 
     #[test]
     fn comma_members_that_differ_beyond_pitch_become_separate_lines() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n    @0.0 G4 q mf, G5 h mp articulation=legato\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n    @0.0 G4 q mf, G5 h mp articulation=legato\n";
         let ast = parser::parse(source).unwrap();
         let text = serialize(&ast);
         assert!(!text.contains("G4 q mf, G5"), "{text}");
@@ -3327,7 +3607,7 @@ mod tests {
 
     #[test]
     fn mixed_line_with_a_chord_member_expands_to_one_comma_list() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n    @0.0 [G4 G5] q mf, C4 q mf\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n    @0.0 [G4 G5] q mf, C4 q mf\n";
         let ast = parser::parse(source).unwrap();
         let text = serialize(&ast);
         assert!(
@@ -3339,7 +3619,7 @@ mod tests {
 
     #[test]
     fn comma_formatting_is_stable_when_run_twice() {
-        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1:0 - 3:1:0]\n    @0.0 [G4 G5] q mf, C4 q mf\n    @2 A4 h mp, B4 h mp\n";
+        let source = "@project\n  tempo: 120\n  time_signature: 4/4\n\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 3:1]\n    @0.0 [G4 G5] q mf, C4 q mf\n    @2 A4 h mp, B4 h mp\n";
         let once = serialize(&parser::parse(source).unwrap());
         let twice = serialize(&parser::parse(&once).unwrap());
         assert_eq!(once, twice);

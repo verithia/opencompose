@@ -1064,6 +1064,7 @@ fn note_events(notes: &[TakeNote]) -> Result<Vec<ast::NoteEvent>, String> {
     for note in notes {
         let beats = round_duration(note.duration_beats);
         events.push(ast::NoteEvent {
+            position: None,
             start_beat: note.start_beat,
             explicit_position: true,
             pitch: pitch_for_key(note.key)?,
@@ -1141,7 +1142,7 @@ fn commit(
                 hits: vec![],
                 color: None,
             });
-            place_clip(inner, &session.track, &pattern_name, *start, take)?;
+            place_clip(inner, &session.track, &pattern_name, start.clone(), take)?;
             pattern_name
         }
     };

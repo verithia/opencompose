@@ -67,7 +67,7 @@ fn gain_envelope_stale_revision_and_invalid_replacement_are_atomic() {
         if stale {
             edit.expected_revision = inner.revision.saturating_add(1);
         } else {
-            edit.replacement.time_range.end = edit.replacement.time_range.start;
+            edit.replacement.time_range.end = edit.replacement.time_range.start.clone();
         }
         assert!(replace_gain_automation_inner(&mut inner, edit).is_err());
         assert_eq!(inner.project, before);

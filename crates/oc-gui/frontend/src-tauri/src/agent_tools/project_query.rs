@@ -147,6 +147,9 @@ pub(crate) fn validation_value(result: oc_dsl::ai::ValidationResult) -> Value {
             payload["hint"] = json!(crate::ai::skill_hints::hint_text(skill));
         }
     }
+    if !result.warnings.is_empty() {
+        payload["warnings"] = json!(result.warnings);
+    }
     payload
 }
 #[cfg(test)]

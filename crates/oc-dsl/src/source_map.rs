@@ -314,23 +314,38 @@ pub struct ParsedDocument {
     project: Project,
     source: String,
     map: SourceMap,
+    warnings: Vec<crate::warning::ParseWarning>,
+    authoring_warnings: Vec<crate::warning::ParseWarning>,
 }
 impl ParsedDocument {
     pub(crate) fn new(
         project: Project,
         source: &str,
         map: SourceMap,
+        warning_hits: Vec<crate::warning::WarningHit>,
     ) -> Result<Self, SourceMapError> {
         let mut owned = String::new();
         owned
             .try_reserve_exact(source.len())
             .map_err(|_| SourceMapError::Allocation)?;
         owned.push_str(source);
+        let warnings = crate::warning::finish_warnings(source, warning_hits.clone());
+        let authoring_warnings = crate::warning::finish_strict_warnings(source, warning_hits);
         Ok(Self {
             project,
             source: owned,
             map,
+            warnings,
+            authoring_warnings,
         })
+    }
+    /// Non-fatal authoring warnings located in this document.
+    pub fn warnings(&self) -> &[crate::warning::ParseWarning] {
+        &self.warnings
+    }
+    /// Full handwritten authoring warnings, including wide exact denominators.
+    pub fn authoring_warnings(&self) -> &[crate::warning::ParseWarning] {
+        &self.authoring_warnings
     }
     /// Validate this exact AST while retaining check-emitted location subjects.
     pub fn validation_diagnostics(&self) -> Vec<crate::diagnostics::ValidationDiagnostic> {

@@ -21,7 +21,7 @@ fn project(fx: &str, note: &str) -> String {
 
 @track tone | preset: tone, instrument: synth/virtual_analog
   mix: vol=0dB
-  @phrase note [1:1:0 - 2:1:0]
+  @phrase note [1:1 - 2:1]
     {note} w f
 "#
     )

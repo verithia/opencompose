@@ -1415,7 +1415,7 @@ mod tests {
   source: soundfont
   program: 0
 @track keys | preset: font, instrument: piano/acoustic_grand
-  @phrase p [1:1:0 - 2:1:0]
+  @phrase p [1:1 - 2:1]
     C4 w mf
 "#;
 
