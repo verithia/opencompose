@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use oc_dsl::ast::*;
+use oc_dsl::position::{ExactMeterMap, Position};
 use oc_dsl::timing::ProjectClock;
+use oc_dsl::units::Rational;
 
 use super::{
     IgnoredEvent, ImportOptions, ImportResult, ImportStage, ImportSummary, ImportTrackSummary,
@@ -16,6 +18,37 @@ use super::{ImportLimit, ImportLimits, gm, smf};
 use std::cell::Cell;
 
 pub(crate) const TARGET_PPQ: u16 = 480;
+
+fn invalid_event(offset: usize, message: impl Into<String>) -> MidiError {
+    MidiError::InvalidEvent {
+        offset,
+        message: message.into(),
+    }
+}
+
+fn rational_tick(tick: u64, ppq: u16, offset: usize) -> Result<Rational, MidiError> {
+    if ppq == 0 {
+        return Err(invalid_event(offset, "MIDI import has a zero PPQ"));
+    }
+    Rational::new(tick as i128, i128::from(ppq))
+        .map_err(|error| invalid_event(offset, error.to_string()))
+}
+
+fn exact_project_position(
+    properties: &ProjectProperties,
+    quarter: Rational,
+    offset: usize,
+) -> Result<Position, MidiError> {
+    let meters = ExactMeterMap::from_properties(Some(properties));
+    let (bar, beat, residual) = meters
+        .bar_beat_floor(quarter)
+        .map_err(|message| invalid_event(offset, message))?;
+    if residual.is_zero() {
+        Ok(Position::new(bar, beat, 0))
+    } else {
+        Ok(Position::anchored_quarters(bar, beat, residual))
+    }
+}
 
 #[path = "dataset.rs"]
 mod dataset;
@@ -475,7 +508,7 @@ fn import_with_profile(
                 notes_end,
             )?)
         };
-        let lanes = build_lanes(&unit, &clock, &mut progress, notes_end, end)?;
+        let lanes = build_lanes(&unit, &project.properties, &mut progress, notes_end, end)?;
         prepared.push(PreparedUnit::Kept {
             unit,
             mapping,
@@ -544,7 +577,11 @@ fn import_with_profile(
                         target.phrases.push(phrase);
                     }
                     let mut merged = target.automation().cloned().collect::<Vec<_>>();
-                    merge_lanes(&mut merged, shift_lanes(lanes, offset, &clock)?);
+                    merge_lanes(
+                        &mut merged,
+                        shift_lanes(lanes, offset, &clock, &project.properties)?,
+                        &project.properties,
+                    );
                     target.set_automation_lanes(merged);
                     let (name, preset, instrument) = (
                         target.name.clone(),
@@ -1183,11 +1220,11 @@ fn build_properties(
         }
         keys.insert(event.tick, (event.sharps_flats, event.minor));
     }
-    let clock = ProjectClock::new(&properties).map_err(|message| MidiError::InvalidEvent {
+    ProjectClock::new(&properties).map_err(|message| MidiError::InvalidEvent {
         offset: clocks.first_offset(),
         message,
     })?;
-    let mut key_points: BTreeMap<(u32, u32, u32), KeyPoint> = BTreeMap::new();
+    let mut key_points: BTreeMap<u64, KeyPoint> = BTreeMap::new();
     for (source_tick, (sharps_flats, minor)) in keys {
         progress.check()?;
         let tick = ticks.convert(source_tick);
@@ -1196,16 +1233,9 @@ fn build_properties(
             properties.key = Some(key);
             continue;
         }
-        let position = clock
-            .bar_beat_floor_at_quarter(tick as f64 / f64::from(ticks.target_ppq))
-            .map_err(|message| MidiError::InvalidEvent {
-                offset: clocks.first_offset(),
-                message,
-            })?;
-        key_points.insert(
-            (position.bar, position.beat, position.subdivision),
-            KeyPoint { position, key },
-        );
+        let quarter = rational_tick(tick, ticks.target_ppq, clocks.first_offset())?;
+        let position = exact_project_position(&properties, quarter, clocks.first_offset())?;
+        key_points.insert(tick, KeyPoint { position, key });
     }
     properties.key_map = key_points.into_values().collect();
 
@@ -1239,16 +1269,11 @@ fn build_properties(
             properties.tempo = bpm;
             continue;
         }
-        let quarter = tick as f64 / f64::from(ticks.target_ppq);
-        let position = clock
-            .bar_beat_floor_at_quarter(quarter)
-            .map_err(|message| MidiError::InvalidEvent { offset, message })?;
-        let anchor = clock
-            .quarter_notes_at(&position)
-            .map_err(|message| MidiError::InvalidEvent { offset, message })?;
+        let quarter = rational_tick(tick, ticks.target_ppq, offset)?;
+        let position = exact_project_position(&properties, quarter, offset)?;
         tempo_points.push(TempoPoint {
             position,
-            offset_quarters: quarter - anchor,
+            offset_quarters: 0.0,
             bpm,
         });
     }
@@ -1667,7 +1692,8 @@ fn notes_to_phrase(
                 notes.len(),
             );
         }
-        let start = note.start_tick as f64 / f64::from(unit.ppq);
+        let start_quarter = rational_tick(note.start_tick, unit.ppq, 0)?;
+        let start = start_quarter.to_f64();
         let duration = (note.end_tick - note.start_tick) as f64 / f64::from(unit.ppq);
         last_quarter = last_quarter.max(
             start
@@ -1680,7 +1706,7 @@ fn notes_to_phrase(
         events.push(NoteEvent {
             start_beat: start,
             explicit_position: true,
-            position: None,
+            position: Some(Box::new(Position::from_quarters(start_quarter))),
             pitch: midi_to_pitch(note.key),
             duration: if unit.dataset {
                 dataset::notation_duration(duration)
@@ -1721,7 +1747,7 @@ fn notes_to_phrase(
 
 fn build_lanes(
     unit: &Unit,
-    clock: &ProjectClock,
+    properties: &ProjectProperties,
     progress: &mut Progress<'_>,
     start_fraction: f64,
     end_fraction: f64,
@@ -1745,10 +1771,10 @@ fn build_lanes(
             continue;
         };
         let value = ParamValue::Percentage(f64::from(cc.value) / 127.0 * 100.0);
-        lanes
-            .entry(param)
-            .or_default()
-            .insert(cc.tick, automation_point(clock, unit.ppq, cc.tick, value)?);
+        lanes.entry(param).or_default().insert(
+            cc.tick,
+            automation_point(properties, unit.ppq, cc.tick, value)?,
+        );
     }
     for bend in &unit.bends {
         progress.check()?;
@@ -1765,7 +1791,7 @@ fn build_lanes(
         lanes.entry("pitch_bend").or_default().insert(
             bend.tick,
             automation_point(
-                clock,
+                properties,
                 unit.ppq,
                 bend.tick,
                 ParamValue::Number(bend.semitones),
@@ -1787,7 +1813,7 @@ fn build_lanes(
         let value = ParamValue::Percentage(f64::from(pressure.value) / 127.0 * 100.0);
         lanes.entry("pressure").or_default().insert(
             pressure.tick,
-            automation_point(clock, unit.ppq, pressure.tick, value)?,
+            automation_point(properties, unit.ppq, pressure.tick, value)?,
         );
     }
     Ok(lanes
@@ -1803,27 +1829,15 @@ fn build_lanes(
 }
 
 fn automation_point(
-    clock: &ProjectClock,
+    properties: &ProjectProperties,
     ppq: u16,
     tick: u64,
     value: ParamValue,
 ) -> Result<AutomationPoint, MidiError> {
-    let quarter = tick as f64 / f64::from(ppq);
-    let floored = clock
-        .bar_beat_floor_at_quarter(quarter)
-        .map_err(|message| MidiError::InvalidEvent { offset: 0, message })?;
-    let beat = BarBeat::new(floored.bar, floored.beat, 0);
-    let base = clock
-        .quarter_notes_at(&beat)
-        .map_err(|message| MidiError::InvalidEvent { offset: 0, message })?;
-    let base_tick = (base * f64::from(ppq)).round() as u64;
-    let subdivision =
-        u32::try_from(tick.saturating_sub(base_tick)).map_err(|_| MidiError::InvalidEvent {
-            offset: 0,
-            message: "automation subdivision overflow".into(),
-        })?;
+    let quarter = rational_tick(tick, ppq, 0)?;
+    let position = exact_project_position(properties, quarter, 0)?;
     Ok(AutomationPoint {
-        position: BarBeat::new(floored.bar, floored.beat, subdivision),
+        position,
         value,
         curve: Curve::Linear,
         tension: None,
@@ -1831,37 +1845,63 @@ fn automation_point(
     })
 }
 
-fn merge_lanes(target: &mut Vec<AutomationLane>, lanes: Vec<AutomationLane>) {
+fn lane_point_quarter(
+    point: &Position,
+    ppq: u32,
+    properties: &ProjectProperties,
+) -> Option<Rational> {
+    if let Some(exact) = point.exact() {
+        let base = if exact.anchored {
+            ExactMeterMap::from_properties(Some(properties))
+                .anchor_quarters(point.bar, point.beat, 0)
+                .ok()?
+        } else {
+            Rational::zero()
+        };
+        return base.checked_add(exact.musical).ok();
+    }
+    let meters = ExactMeterMap::from_properties(Some(properties));
+    if ppq != 0 {
+        let anchor = meters.anchor_quarters(point.bar, point.beat, 0).ok()?;
+        let ticks = Rational::new(i128::from(point.subdivision), i128::from(ppq)).ok()?;
+        anchor.checked_add(ticks).ok()
+    } else {
+        meters
+            .anchor_quarters(point.bar, point.beat, point.subdivision)
+            .ok()
+    }
+}
+
+fn merge_lanes(
+    target: &mut Vec<AutomationLane>,
+    lanes: Vec<AutomationLane>,
+    properties: &ProjectProperties,
+) {
     for lane in lanes {
         if let Some(existing) = target
             .iter_mut()
             .find(|existing| existing.param == lane.param && existing.ppq == lane.ppq)
         {
-            let mut points: BTreeMap<(u32, u32, u32), AutomationPoint> = existing
-                .points
-                .drain(..)
-                .map(|point| {
-                    (
-                        (
-                            point.position.bar,
-                            point.position.beat,
-                            point.position.subdivision,
-                        ),
-                        point,
-                    )
-                })
-                .collect();
-            for point in lane.points {
-                points.insert(
-                    (
-                        point.position.bar,
-                        point.position.beat,
-                        point.position.subdivision,
-                    ),
-                    point,
+            let ppq = lane.ppq;
+            let mut merged: BTreeMap<String, (AutomationPoint, Option<Rational>)> = BTreeMap::new();
+            let all: Vec<AutomationPoint> = existing.points.drain(..).chain(lane.points).collect();
+            for point in all {
+                let quarter = lane_point_quarter(&point.position, ppq, properties);
+                let key = quarter.map_or_else(
+                    || point.position.canonical_project_text(Some(properties)),
+                    |value| format!("{}/{}", value.numerator(), value.denominator()),
                 );
+                merged.insert(key, (point, quarter));
             }
-            existing.points = points.into_values().collect();
+            let mut points: Vec<_> = merged.into_values().collect();
+            points.sort_by(|(_, left), (_, right)| match (left, right) {
+                (Some(left), Some(right)) => left
+                    .to_f64()
+                    .partial_cmp(&right.to_f64())
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                _ => std::cmp::Ordering::Equal,
+            });
+            existing.points = points.into_iter().map(|(point, _)| point).collect();
         } else {
             target.push(lane);
         }
@@ -1944,6 +1984,7 @@ fn shift_lanes(
     lanes: Vec<AutomationLane>,
     offset: f64,
     clock: &ProjectClock,
+    properties: &ProjectProperties,
 ) -> Result<Vec<AutomationLane>, MidiError> {
     let mut shifted = Vec::with_capacity(lanes.len());
     for mut lane in lanes {
@@ -1958,7 +1999,7 @@ fn shift_lanes(
             let tick = ((quarter + offset) * f64::from(TARGET_PPQ)).round();
             let tick = if tick <= 0.0 { 0 } else { tick as u64 };
             point.position =
-                automation_point(clock, TARGET_PPQ, tick, point.value.clone())?.position;
+                automation_point(properties, TARGET_PPQ, tick, point.value.clone())?.position;
         }
         shifted.push(lane);
     }

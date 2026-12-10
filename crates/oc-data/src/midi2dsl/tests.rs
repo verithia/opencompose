@@ -244,6 +244,52 @@ fn drum_offsets_preserve_one_tick_groove_and_exact_source_key_and_velocity() {
 }
 
 #[test]
+fn imported_positions_keep_exact_fractions_and_reopen_without_warnings() {
+    let data = fixture(
+        997,
+        Format::SingleTrack,
+        vec![vec![(487, on(0, 60, 91)), (720, off(0, 60))]],
+    );
+    let imported = import(&data);
+    let text = oc_dsl::serialize(&imported.project);
+    assert!(text.contains("@487/997q"), "{text}");
+    let (reopened, warnings) =
+        oc_dsl::parse_with_warnings(&text).expect("serialized project reopens");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reopened, imported.project);
+    assert_eq!(oc_dsl::serialize(&reopened), text);
+}
+
+#[test]
+fn imported_fractional_tempo_point_serializes_exactly_without_warning() {
+    let data = fixture(
+        997,
+        Format::Parallel,
+        vec![
+            vec![
+                (0, TrackEventKind::Meta(MetaMessage::Tempo(500_000.into()))),
+                (
+                    1234,
+                    TrackEventKind::Meta(MetaMessage::Tempo(1_000_000.into())),
+                ),
+            ],
+            vec![(487, on(0, 60, 91)), (720, off(0, 60))],
+        ],
+    );
+    let imported = import(&data);
+    validate_dataset_summary(&imported.summary).unwrap();
+    let point = &imported.project.properties.tempo_map[0];
+    assert_eq!(point.offset_quarters, 0.0);
+    let text = oc_dsl::serialize(&imported.project);
+    assert!(text.contains("1:2+237/997q = 60 bpm"), "{text}");
+    let (reopened, warnings) =
+        oc_dsl::parse_with_warnings(&text).expect("serialized project reopens");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reopened, imported.project);
+    assert_eq!(oc_dsl::serialize(&reopened), text);
+}
+
+#[test]
 fn shared_clock_preserves_fractional_tempo_and_meter_changes() {
     let data = fixture(
         480,
