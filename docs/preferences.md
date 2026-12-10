@@ -141,6 +141,15 @@ If you deny access, the folder's details say so and offer **Open Privacy
 settings**; allow OpenCompose under **Files and Folders** and choose **Scan
 again**.
 
+A plugin folder in one of those places is asked about once, in the background,
+when OpenCompose starts or when you add the folder. Its plugins are left out
+until you allow it, and nothing waits for your answer: the status bar shows
+**Plugins in Documents need access** (or the place the folder is in), and the
+folder reads **Needs access** on this page. Click the notice to come here; the
+folder's details offer **Open Privacy settings**. Once you allow the folder, at
+the prompt or in **Files and Folders**, its plugins are added without a restart.
+**Scan again** waits for your answer like a sound folder does.
+
 ## Storage
 
 The Storage page reads every size and count from the disk, so it shows what is

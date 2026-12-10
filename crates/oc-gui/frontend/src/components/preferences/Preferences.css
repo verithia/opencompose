@@ -658,5 +658,6 @@
 .preferences-folder-unreadable,
 .preferences-folder-refused { display: block; color: var(--warning, #d9a441); }
 .preferences-folder-privacy { margin-top: 2px; }
+.preferences-folder-access { color: var(--warning, #d9a441); }
 
 .preferences-folders-scan .onboarding-scan-phases { margin: 0; padding: 0; }

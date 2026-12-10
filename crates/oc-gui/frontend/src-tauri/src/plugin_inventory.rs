@@ -92,8 +92,69 @@ enum Refresh {
 }
 
 static HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
-static REFRESHING: AtomicBool = AtomicBool::new(false);
+static REFRESH: RefreshState = RefreshState::new();
 static AUTOMATIC_REFRESH: AtomicBool = AtomicBool::new(true);
+
+/// One background refresh at a time, and a second pass when the folders
+/// changed under the one that runs.
+///
+/// A plugin folder can become readable while a pass runs, when the user
+/// allows it at the system prompt. That pass left the folder out, yet the key
+/// it stores is taken at the end and already names the folder, so the stored
+/// list would look current without its plugins. A pass asked for meanwhile
+/// therefore runs again once the current one finishes.
+struct RefreshState {
+    running: AtomicBool,
+    again: AtomicBool,
+}
+
+impl RefreshState {
+    const fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            again: AtomicBool::new(false),
+        }
+    }
+
+    /// Claim the refresh; false when one already runs.
+    fn begin(&self) -> bool {
+        !self.running.swap(true, Ordering::AcqRel)
+    }
+
+    /// Ask for a pass that sees the folders as they are now. True when no
+    /// pass runs, so the caller starts one; otherwise the running pass
+    /// repeats.
+    fn request(&self) -> bool {
+        self.again.store(true, Ordering::Release);
+        !self.running.load(Ordering::Acquire)
+    }
+
+    /// Run passes until none was asked for during the last one. The first
+    /// pass is `first`; a repeated one scans afresh. `finished` hears each
+    /// pass's result once the refresh no longer reads as running.
+    fn run<T>(
+        &self,
+        first: Refresh,
+        pass: &mut dyn FnMut(Refresh) -> T,
+        finished: &mut dyn FnMut(T),
+    ) {
+        let mut mode = first;
+        loop {
+            self.again.store(false, Ordering::Release);
+            let result = pass(mode);
+            self.running.store(false, Ordering::Release);
+            finished(result);
+            if !self.again.load(Ordering::Acquire) || !self.begin() {
+                return;
+            }
+            mode = Refresh::Stale;
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+}
 
 fn served() -> &'static Mutex<Option<Served>> {
     static SERVED: OnceLock<Mutex<Option<Served>>> = OnceLock::new();
@@ -331,9 +392,17 @@ pub fn refresh_if_stale() {
     }
 }
 
+/// A plugin folder became readable: scan again, after the pass that runs now
+/// if there is one, even when the key already looks current.
+pub fn folders_changed() {
+    if REFRESH.request() {
+        start_refresh(Refresh::Stale);
+    }
+}
+
 /// Whether a background scan is running now.
 pub fn refreshing() -> bool {
-    REFRESHING.load(Ordering::Acquire)
+    REFRESH.running()
 }
 
 fn publish(cache: &CachedInventory) {
@@ -369,30 +438,36 @@ fn start_refresh(mode: Refresh) {
     if !AUTOMATIC_REFRESH.load(Ordering::Acquire) {
         return;
     }
-    if REFRESHING.swap(true, Ordering::AcqRel) {
-        return;
-    }
     let Some(app) = HANDLE.get().cloned() else {
-        REFRESHING.store(false, Ordering::Release);
         return;
     };
+    if !REFRESH.begin() {
+        return;
+    }
     std::thread::spawn(move || {
-        let started = std::time::Instant::now();
-        let plugins = match mode {
-            // The first scan is published by `cached_plugins`; readers that
-            // arrive while it runs wait for the same scan instead of starting
-            // a second one.
-            Refresh::Cold => oc_host::cached_plugins().to_vec(),
-            Refresh::Stale => scan(),
-        };
-        store(&plugins);
-        REFRESHING.store(false, Ordering::Release);
-        log::debug!(
-            "plugin inventory: refreshed {} entries in {:?}",
-            plugins.len(),
-            started.elapsed()
+        REFRESH.run(
+            mode,
+            &mut |mode| {
+                let started = std::time::Instant::now();
+                let plugins = match mode {
+                    // The first scan is published by `cached_plugins`;
+                    // readers that arrive while it runs wait for the same
+                    // scan instead of starting a second one.
+                    Refresh::Cold => oc_host::cached_plugins().to_vec(),
+                    Refresh::Stale => scan(),
+                };
+                store(&plugins);
+                log::debug!(
+                    "plugin inventory: refreshed {} entries in {:?}",
+                    plugins.len(),
+                    started.elapsed()
+                );
+                plugins.len()
+            },
+            &mut |count| {
+                let _ = app.emit(UPDATED_EVENT, count);
+            },
         );
-        let _ = app.emit(UPDATED_EVENT, plugins.len());
     });
 }
 
@@ -727,5 +802,48 @@ mod tests {
         );
         assert_eq!(cached.key, key);
         assert_eq!(served.len(), scanned.len());
+    }
+
+    #[test]
+    fn a_folder_opened_during_a_pass_scans_again_once_it_ends() {
+        let state = RefreshState::new();
+        assert!(state.begin());
+        let mut passes = Vec::new();
+        let mut finished = Vec::new();
+        state.run(
+            Refresh::Cold,
+            &mut |mode| {
+                passes.push(mode);
+                if passes.len() == 1 {
+                    // The user allows a folder while the first pass runs.
+                    assert!(!state.request(), "the running pass repeats instead");
+                }
+                passes.len()
+            },
+            &mut |pass| {
+                assert!(
+                    !state.running(),
+                    "a finished pass no longer reads as running"
+                );
+                finished.push(pass);
+            },
+        );
+        assert_eq!(passes, vec![Refresh::Cold, Refresh::Stale]);
+        assert_eq!(finished, vec![1, 2]);
+        assert!(!state.running());
+    }
+
+    #[test]
+    fn a_change_with_no_pass_running_starts_one_and_a_quiet_pass_runs_once() {
+        let state = RefreshState::new();
+        assert!(state.request(), "nothing runs: the caller starts a pass");
+        assert!(state.begin());
+        assert!(!state.begin(), "one pass at a time");
+        let mut passes = 0;
+        state.run(Refresh::Stale, &mut |_| passes += 1, &mut |_| {});
+        assert_eq!(
+            passes, 1,
+            "the request that started the pass is not a second one"
+        );
     }
 }

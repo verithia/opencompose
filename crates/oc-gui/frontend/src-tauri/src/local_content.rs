@@ -16,6 +16,7 @@ use serde::Serialize;
 use tauri::Emitter;
 
 use crate::content_library::{self, ContentLibrary};
+use crate::folder_access::Access;
 use crate::soundfont_store::{self, RootOrigin, SearchRoot};
 
 mod sound_walk;
@@ -74,6 +75,9 @@ pub struct SearchedFolder {
     /// The guarded location of the first refusal, which names the setting
     /// that lifts it.
     pub refused_area: Option<crate::folder_access::GuardedArea>,
+    /// The system is still asking the user about this folder, which lies in
+    /// this guarded location; it is skipped until they answer.
+    pub asking: Option<crate::folder_access::GuardedArea>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -217,17 +221,44 @@ fn bounded(mut items: Vec<FoundItem>) -> (Vec<FoundItem>, bool) {
     (items, truncated)
 }
 
+/// How a plugin folder the system guards reads in the folder list while the
+/// user has not allowed it. Nothing inside it is opened.
+fn blocked_plugin_folder(folder: &oc_host::PluginFolder, access: Access) -> Option<SearchedFolder> {
+    let (refused_area, asking) = match access {
+        Access::Open => return None,
+        Access::Refused(area) => (Some(area), None),
+        Access::Asking(area) => (None, Some(area)),
+    };
+    Some(SearchedFolder {
+        path: folder.path.clone(),
+        origin: folder.origin.into(),
+        exists: true,
+        count: 0,
+        library_id: None,
+        unreadable: 0,
+        refused: usize::from(refused_area.is_some()),
+        refused_area,
+        asking,
+    })
+}
+
 /// Plugins in `folders`. With an inventory, every plugin it lists is an item
 /// and a CLAP, VST3 or VST2 bundle it has no entry for is listed as unreadable;
-/// before the first scan, each bundle is one item named after its file.
+/// before the first scan, each bundle is one item named after its file. A
+/// folder `access` does not open is listed and left unread.
 fn plugin_summary(
     folders: &[oc_host::PluginFolder],
     inventory: Option<&[oc_host::PluginInfo]>,
+    access: &dyn Fn(&Path) -> Access,
 ) -> ContentSummary {
     let mut bundles: BTreeMap<PathBuf, &'static str> = BTreeMap::new();
     let mut searched = Vec::with_capacity(folders.len());
     for folder in folders {
         let path = Path::new(&folder.path);
+        if let Some(blocked) = blocked_plugin_folder(folder, access(path)) {
+            searched.push(blocked);
+            continue;
+        }
         let mut count = 0;
         for (bundle, format) in oc_host::discover_plugin_files_in(path) {
             if let Some(format) = plugin_format(format) {
@@ -244,6 +275,7 @@ fn plugin_summary(
             unreadable: 0,
             refused: 0,
             refused_area: None,
+            asking: None,
         });
     }
 
@@ -448,6 +480,7 @@ fn sound_summaries(
             unreadable: walked.unreadable,
             refused: walked.refused,
             refused_area: walked.refused_area,
+            asking: None,
         };
         instrument_folders.push(folder(walked.instruments.len()));
         sample_folders.push(folder(walked.samples.len()));
@@ -514,6 +547,7 @@ pub fn summary_with(progress: &dyn Fn(ScanProgressEvent)) -> LocalContentSummary
         plugins: plugin_summary(
             &oc_host::plugin_search_folders(),
             oc_host::published_plugins(),
+            &gate_access,
         ),
         instruments,
         samples,
@@ -550,7 +584,13 @@ pub fn listing() -> LocalContentSummary {
             |path| path,
         ),
         crate::plugin_inventory::refreshing(),
+        &gate_access,
     )
+}
+
+/// Whether a folder may be read now. Never waits for the user.
+fn gate_access(folder: &Path) -> Access {
+    oc_host::folder_access::gate().access(folder)
 }
 
 fn listing_from(
@@ -558,6 +598,7 @@ fn listing_from(
     plugin_folders: &[oc_host::PluginFolder],
     sound_roots: &[SoundRoot],
     scanning: bool,
+    access: &dyn Fn(&Path) -> Access,
 ) -> LocalContentSummary {
     // A folder nobody has counted yet is shown as present and empty; the
     // walk that follows the change fills it in.
@@ -570,6 +611,7 @@ fn listing_from(
         unreadable: 0,
         refused: 0,
         refused_area: None,
+        asking: None,
     };
     let counted = |folders: Option<&Vec<SearchedFolder>>, path: &str| {
         folders.and_then(|folders| folders.iter().find(|folder| folder.path == path).cloned())
@@ -577,8 +619,13 @@ fn listing_from(
     let plugin_folders = plugin_folders
         .iter()
         .map(|folder| {
+            // Access can change without a walk: the user answers a prompt.
+            if let Some(blocked) = blocked_plugin_folder(folder, access(Path::new(&folder.path))) {
+                return blocked;
+            }
             let origin = folder.origin.into();
             counted(last.map(|last| &last.plugins.folders), &folder.path)
+                .filter(|known| known.asking.is_none() && known.refused_area.is_none())
                 .map(|known| SearchedFolder { origin, ..known })
                 .unwrap_or_else(|| fresh(folder.path.clone(), origin, None))
         })
@@ -664,9 +711,53 @@ fn follow_plugin_scan(running: &dyn Fn() -> bool, progress: &dyn Fn(ScanProgress
     }
 }
 
+/// Ask about each plugin folder the system guards and wait for the answers,
+/// up to `budget` each, so a scan the user started includes a folder they
+/// allow now. A refusal is asked again and answers at once. The scan line
+/// says it waits for the user once a folder has not answered in
+/// `notice_after`.
+fn settle_plugin_folders(
+    folders: &[oc_host::PluginFolder],
+    gate: &oc_host::folder_access::Gate,
+    budget: Duration,
+    notice_after: Duration,
+    progress: &dyn Fn(ScanProgressEvent),
+) {
+    for folder in folders {
+        let path = Path::new(&folder.path);
+        let (Access::Asking(area) | Access::Refused(area)) = gate.access(path) else {
+            continue;
+        };
+        let notice = || {
+            progress(ScanProgressEvent {
+                phase: ScanPhase::Plugins,
+                done: 0,
+                total: 0,
+                current: Some(folder.path.clone()),
+                waiting: Some(ScanWait::Permission { area }),
+            })
+        };
+        let wait = oc_host::folder_access::Wait {
+            budget,
+            notice_after,
+            notice: &notice,
+        };
+        gate.wait(path, &wait);
+    }
+}
+
 /// Bring the plugin inventory up to date, then count everything. `rescan`
 /// inspects every bundle again, including quarantined ones.
 fn scan_with(rescan: bool, progress: &dyn Fn(ScanProgressEvent)) -> LocalContentSummary {
+    progress(plugin_progress(None));
+    // An allowed folder starts its own refresh, which the steps below follow.
+    settle_plugin_folders(
+        &oc_host::plugin_search_folders(),
+        oc_host::folder_access::gate(),
+        oc_host::folder_access::DIRECTORY_BUDGET,
+        oc_host::folder_access::WAIT_NOTICE,
+        progress,
+    );
     progress(plugin_progress(None));
     if rescan {
         // One pass at a time: a background refresh finishes first.
@@ -917,6 +1008,7 @@ mod tests {
                 folder(&scratch.0.join("Missing"), oc_host::FolderOrigin::Standard),
             ],
             None,
+            &|_| Access::Open,
         );
 
         assert_eq!(summary.total, 4);
@@ -938,6 +1030,144 @@ mod tests {
         assert!(!summary.folders[3].exists);
     }
 
+    /// A folder the user has not allowed is listed with its state, and
+    /// nothing inside it is read.
+    #[test]
+    fn a_guarded_plugin_folder_is_listed_but_not_read_until_allowed() {
+        use crate::folder_access::GuardedArea;
+        let scratch = Scratch::new("guarded");
+        let asking = scratch.dir("Asking");
+        scratch.file("Asking/Synth.clap", b"clap");
+        let refused = scratch.dir("Refused");
+        scratch.file("Refused/Echo.clap", b"clap");
+        let open = scratch.dir("Open");
+        scratch.file("Open/Delay.clap", b"clap");
+        let folders = [
+            folder(&asking, oc_host::FolderOrigin::User),
+            folder(&refused, oc_host::FolderOrigin::User),
+            folder(&open, oc_host::FolderOrigin::User),
+        ];
+        let access = |path: &Path| {
+            if path == asking {
+                Access::Asking(GuardedArea::Documents)
+            } else if path == refused {
+                Access::Refused(GuardedArea::Desktop)
+            } else {
+                Access::Open
+            }
+        };
+
+        let summary = plugin_summary(&folders, None, &access);
+        let names: Vec<&str> = summary
+            .items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Delay"]);
+        let states: Vec<_> = summary
+            .folders
+            .iter()
+            .map(|folder| {
+                (
+                    folder.count,
+                    folder.asking,
+                    folder.refused,
+                    folder.refused_area,
+                )
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                (0, Some(GuardedArea::Documents), 0, None),
+                (0, None, 1, Some(GuardedArea::Desktop)),
+                (1, None, 0, None),
+            ]
+        );
+
+        // The listing reports the answer as it is now, over the last walk.
+        let roots: Vec<SoundRoot> = Vec::new();
+        let listed = listing_from(
+            Some(&LocalContentSummary {
+                plugins: summary.clone(),
+                instruments: summary.clone(),
+                samples: summary,
+                scanning: false,
+            }),
+            &folders,
+            &roots,
+            false,
+            &|_| Access::Open,
+        );
+        let counts: Vec<_> = listed
+            .plugins
+            .folders
+            .iter()
+            .map(|folder| (folder.count, folder.asking, folder.refused_area))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![(0, None, None), (0, None, None), (1, None, None)]
+        );
+    }
+
+    /// A user-started scan waits for the prompt, saying so on the scan line,
+    /// and leaves an unguarded folder alone.
+    #[test]
+    fn a_scan_waits_for_the_answer_about_a_guarded_plugin_folder() {
+        use crate::folder_access::GuardedArea;
+        use oc_host::folder_access::Gate;
+        use std::sync::{Arc, mpsc};
+
+        let (allow, answer) = mpsc::channel::<()>();
+        let answer = Mutex::new(answer);
+        let gate = Gate::new(
+            Box::new(|folder: &Path| {
+                folder
+                    .starts_with("/qa/Documents")
+                    .then_some(GuardedArea::Documents)
+            }),
+            Arc::new(move |_: &Path| {
+                let _ = answer.lock().unwrap().recv();
+                Ok(())
+            }),
+        );
+        let folders = [
+            folder(
+                Path::new("/Library/Audio/Plug-Ins/CLAP"),
+                oc_host::FolderOrigin::Standard,
+            ),
+            folder(Path::new("/qa/Documents/CLAP"), oc_host::FolderOrigin::User),
+        ];
+        let events = Mutex::new(Vec::new());
+        let answering = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            allow.send(()).unwrap();
+        });
+        settle_plugin_folders(
+            &folders,
+            &gate,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            &|event| events.lock().unwrap().push(event),
+        );
+        answering.join().unwrap();
+
+        assert_eq!(gate.access(Path::new("/qa/Documents/CLAP")), Access::Open);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![ScanProgressEvent {
+                phase: ScanPhase::Plugins,
+                done: 0,
+                total: 0,
+                current: Some("/qa/Documents/CLAP".into()),
+                waiting: Some(ScanWait::Permission {
+                    area: GuardedArea::Documents
+                }),
+            }]
+        );
+    }
+
     #[test]
     fn after_a_scan_plugins_are_listed_and_unread_bundles_are_flagged() {
         let scratch = Scratch::new("inventory");
@@ -955,6 +1185,7 @@ mod tests {
         let summary = plugin_summary(
             &[folder(&root, oc_host::FolderOrigin::Standard)],
             Some(&inventory),
+            &|_| Access::Open,
         );
 
         assert_eq!(summary.total, 3);
@@ -1136,7 +1367,7 @@ mod tests {
 
         // Before any walk finished, every folder is listed as present and
         // not yet counted.
-        let first = listing_from(None, &plugins, &roots, true);
+        let first = listing_from(None, &plugins, &roots, true, &|_| Access::Open);
         assert!(first.scanning);
         assert_eq!(first.plugins.folders.len(), 2);
         assert_eq!(first.plugins.folders[1].origin, FolderOrigin::User);
@@ -1171,7 +1402,9 @@ mod tests {
             sound("soundfonts", FolderOrigin::Standard, None),
             sound("Pads", FolderOrigin::User, Some("lib-pads")),
         ];
-        let next = listing_from(Some(&walked), &plugins[..1], &roots, false);
+        let next = listing_from(Some(&walked), &plugins[..1], &roots, false, &|_| {
+            Access::Open
+        });
         assert_eq!(next.plugins.folders.len(), 1);
         assert_eq!(next.plugins.folders[0].count, 7);
         assert_eq!(next.plugins.total, 7);
@@ -1242,7 +1475,7 @@ mod tests {
     fn review_local_content_on_this_machine() {
         let started = std::time::Instant::now();
         let folders = oc_host::plugin_search_folders();
-        let plugins = plugin_summary(&folders, None);
+        let plugins = plugin_summary(&folders, None, &|_| Access::Open);
         let plugin_time = started.elapsed();
         let started = std::time::Instant::now();
         let roots = sound_roots(

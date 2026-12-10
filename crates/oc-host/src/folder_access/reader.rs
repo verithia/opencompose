@@ -1,11 +1,8 @@
 //! Directory listings with a deadline.
 //!
-//! A directory read is a system call with no timeout. A folder the operating
-//! system guards holds the call until the user answers a consent prompt, and
-//! a folder a file provider has to fetch holds it until the fetch ends; either
-//! may take minutes or never end. The scans read through a [`DirectoryReader`]
-//! so a held folder costs that folder, not the whole scan, and so the caller
-//! hears that a read is waiting while it waits.
+//! A scan reads through a [`DirectoryReader`] so a held folder costs that
+//! folder, not the whole scan, and so the caller hears that a read is waiting
+//! while it waits.
 //!
 //! Nothing cancels a system call that is waiting on the operating system. A
 //! read that outlives its budget keeps one thread until the call returns; its

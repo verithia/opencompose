@@ -1,58 +1,66 @@
-//! Folders the operating system guards behind the user's consent.
+//! The app's side of guarded folders: the setting that lifts a refusal, the
+//! event that reports an answer, and the plugin folders still waiting for one.
 //!
-//! On macOS, Documents, Desktop, Downloads and other volumes are readable only
-//! after the user answers a system prompt. The first read of such a folder
-//! waits inside the system call until the prompt is answered, and a refusal
-//! makes every later read fail with a permission error. The scans name these
-//! folders so the panel can say a wait is the user's prompt, not a slow disk,
-//! and can point a refusal at the setting that lifts it.
-//!
-//! The purpose strings the prompt shows live in the bundle's `Info.plist`.
+//! Which folders are guarded, and whether each may be read now, is owned by
+//! `oc_host::folder_access`; this module adapts it for the panels. The
+//! purpose strings the system prompt shows live in the bundle's `Info.plist`.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use tauri::Emitter;
 
-/// A location whose first read asks the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GuardedArea {
-    Documents,
-    Desktop,
-    Downloads,
-    /// An external or network drive.
-    Volume,
+pub use oc_host::folder_access::{Access, GuardedArea, guarded_area, is_refusal};
+
+/// Emitted when the user answers for a guarded folder.
+pub const ACCESS_EVENT: &str = "folder_access_changed";
+
+/// Ask about guarded plugin folders in the background instead of reading them
+/// on whichever thread needs them first, report every answer to the panels,
+/// and let an allowed plugin folder join the inventory. Called before
+/// anything reads a plugin folder, so the first answer is heard.
+pub fn watch(app: tauri::AppHandle) {
+    let gate = oc_host::folder_access::gate();
+    gate.set_listener(Arc::new(move |folder: &Path, access| {
+        log::info!("folder access: {} is {access:?}", folder.display());
+        if access == Access::Open {
+            crate::plugin_inventory::folders_changed();
+        }
+        let _ = app.emit(ACCESS_EVENT, ());
+    }));
+    gate.ask_in_background();
 }
 
-/// The guarded location `path` lies in, if any.
-pub fn guarded_area(path: &Path) -> Option<GuardedArea> {
-    guarded_area_under(path, dirs::home_dir().as_deref())
+/// A plugin folder that is skipped until the user allows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlockedFolder {
+    pub path: String,
+    pub access: Access,
 }
 
-fn guarded_area_under(path: &Path, home: Option<&Path>) -> Option<GuardedArea> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    if let Some(home) = home
-        && let Ok(relative) = path.strip_prefix(home)
-    {
-        let first = relative.components().next()?.as_os_str();
-        return match first.to_str()? {
-            "Documents" => Some(GuardedArea::Documents),
-            "Desktop" => Some(GuardedArea::Desktop),
-            "Downloads" => Some(GuardedArea::Downloads),
-            _ => None,
-        };
-    }
-    // `/Volumes/<name>` and below; the volume list itself is not guarded.
-    let mut components = path.strip_prefix("/Volumes").ok()?.components();
-    components.next().map(|_| GuardedArea::Volume)
+/// The plugin folders a guarded location keeps out of the inventory now.
+#[tauri::command(async)]
+pub fn blocked_plugin_folders() -> Vec<BlockedFolder> {
+    blocked(&oc_host::plugin_search_folders(), &|folder| {
+        oc_host::folder_access::gate().access(folder)
+    })
 }
 
-/// Whether a failed directory read was a refusal rather than a missing or
-/// broken folder.
-pub fn is_refusal(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::PermissionDenied
+fn blocked(
+    folders: &[oc_host::PluginFolder],
+    access: &dyn Fn(&Path) -> Access,
+) -> Vec<BlockedFolder> {
+    folders
+        .iter()
+        .filter_map(|folder| match access(Path::new(&folder.path)) {
+            Access::Open => None,
+            access => Some(BlockedFolder {
+                path: folder.path.clone(),
+                access,
+            }),
+        })
+        .collect()
 }
 
 /// The pane of the system settings that lists each app's folder access.
@@ -81,47 +89,6 @@ pub fn open_folder_privacy_settings() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn guarded_folders_are_named_by_where_they_lie() {
-        let home = PathBuf::from("/Users/qa");
-        let area = |path: &str| guarded_area_under(Path::new(path), Some(&home));
-        assert_eq!(
-            area("/Users/qa/Documents/MuseScore4/SoundFonts"),
-            Some(GuardedArea::Documents)
-        );
-        assert_eq!(area("/Users/qa/Documents"), Some(GuardedArea::Documents));
-        assert_eq!(area("/Users/qa/Desktop/kits"), Some(GuardedArea::Desktop));
-        assert_eq!(area("/Users/qa/Downloads"), Some(GuardedArea::Downloads));
-        assert_eq!(area("/Volumes/Studio/Fonts"), Some(GuardedArea::Volume));
-        assert_eq!(area("/Users/qa/Music/SoundFonts"), None);
-        assert_eq!(area("/Users/qa/DocumentsOld"), None);
-        assert_eq!(area("/Users/qa"), None);
-        assert_eq!(area("/Volumes"), None);
-        assert_eq!(area("/Library/Audio/Sounds/Banks"), None);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn only_macos_guards_folders() {
-        let home = PathBuf::from("/home/qa");
-        assert_eq!(
-            guarded_area_under(Path::new("/home/qa/Documents"), Some(&home)),
-            None
-        );
-    }
-
-    #[test]
-    fn a_permission_error_is_a_refusal_and_a_missing_folder_is_not() {
-        assert!(is_refusal(&std::io::Error::from(
-            std::io::ErrorKind::PermissionDenied
-        )));
-        assert!(!is_refusal(&std::io::Error::from(
-            std::io::ErrorKind::NotFound
-        )));
-    }
 
     /// The prompt shows these sentences; without them it cannot say why.
     #[test]
@@ -136,5 +103,48 @@ mod tests {
         ] {
             assert!(plist.contains(&format!("<key>{key}</key>")), "{key}");
         }
+    }
+
+    #[test]
+    fn only_plugin_folders_without_access_are_reported() {
+        let folders: Vec<oc_host::PluginFolder> = [
+            "/Library/Audio/Plug-Ins/VST3",
+            "/qa/Documents/VST3",
+            "/qa/Desktop/CLAP",
+        ]
+        .map(|path| oc_host::PluginFolder {
+            path: path.into(),
+            origin: oc_host::FolderOrigin::User,
+        })
+        .to_vec();
+        let reported = blocked(&folders, &|folder| {
+            if folder.starts_with("/qa/Documents") {
+                Access::Asking(GuardedArea::Documents)
+            } else if folder.starts_with("/qa/Desktop") {
+                Access::Refused(GuardedArea::Desktop)
+            } else {
+                Access::Open
+            }
+        });
+        assert_eq!(
+            reported,
+            vec![
+                BlockedFolder {
+                    path: "/qa/Documents/VST3".into(),
+                    access: Access::Asking(GuardedArea::Documents),
+                },
+                BlockedFolder {
+                    path: "/qa/Desktop/CLAP".into(),
+                    access: Access::Refused(GuardedArea::Desktop),
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&reported[0]).unwrap(),
+            serde_json::json!({
+                "path": "/qa/Documents/VST3",
+                "access": { "state": "asking", "area": "documents" }
+            })
+        );
     }
 }
