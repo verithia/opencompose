@@ -169,6 +169,11 @@ pub enum OutputSelector {
 }
 
 impl OutputSelector {
+    /// True for selectors that denote the main output port.
+    pub fn is_main_port(&self) -> bool {
+        matches!(self, Self::Main | Self::Output(1))
+    }
+
     /// Canonical spelling inside `out(...)`.
     pub fn canonical_selector(&self) -> String {
         match self {
@@ -434,7 +439,7 @@ impl Address {
     /// does not resolve yet.
     pub fn selects_non_main_output(&self) -> bool {
         self.output_selector()
-            .is_some_and(|selector| !matches!(selector, OutputSelector::Main))
+            .is_some_and(|selector| !selector.is_main_port())
     }
 
     /// Owner bus name for a bus target.

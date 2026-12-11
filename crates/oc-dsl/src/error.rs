@@ -38,6 +38,18 @@ pub enum ParseError {
     InvalidInstrumentPath(String),
 }
 
+/// Why a route destination cannot bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouteTargetErrorKind {
+    UnknownBus,
+    UnknownClip,
+    UnknownEffect,
+    AuxiliaryInputMissing,
+    AuxiliaryInputOutOfRange,
+    MidiInputMissing,
+    AudioKeyInputMissing,
+}
+
 /// Errors that occur during semantic validation
 #[derive(Debug, Error)]
 pub enum ValidationError {
@@ -168,10 +180,17 @@ pub enum ValidationError {
     #[error("Unknown route reference: '{route}' (in bus '{bus}')")]
     UnknownRoute { bus: String, route: String },
 
+    #[error("Unknown control source '{control_source}' (in control link '{link}')")]
+    UnknownControlLinkSource {
+        link: String,
+        control_source: String,
+    },
+
     #[error("Invalid route target '{target}' in {owner}: {reason}")]
     InvalidRouteTarget {
         owner: String,
         target: String,
+        kind: RouteTargetErrorKind,
         reason: String,
     },
 
@@ -232,6 +251,13 @@ pub enum ValidationError {
         owner: String,
         lane: String,
         reason: String,
+    },
+
+    #[error("Invalid automation lane '{lane}' in {owner}: {kind}")]
+    InvalidSlotAutomationLane {
+        owner: String,
+        lane: String,
+        kind: crate::automation::SlotLaneError,
     },
 
     #[error("Invalid address target '{target}' in {owner}: {reason}")]

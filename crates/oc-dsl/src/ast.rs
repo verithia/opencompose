@@ -3395,6 +3395,14 @@ pub struct Bus {
     pub input_routes: Vec<InputRoute>,
 }
 
+fn ordinary_route_target_names(entries: &[RouteEntry]) -> impl Iterator<Item = &str> {
+    entries.iter().filter_map(|entry| match &entry.destination {
+        RouteDestination::Master => Some("master"),
+        RouteDestination::Bus(name) => Some(name.as_str()),
+        RouteDestination::Sidechain { .. } => None,
+    })
+}
+
 impl Bus {
     /// Legacy string projection of ordinary bus/master route destinations.
     pub fn routes(&self) -> Vec<String> {
@@ -3403,13 +3411,7 @@ impl Bus {
 
     /// Borrowed ordinary route destination names in route order.
     pub fn route_target_names(&self) -> impl Iterator<Item = &str> {
-        self.route_entries
-            .iter()
-            .filter_map(|entry| match &entry.destination {
-                RouteDestination::Master => Some("master"),
-                RouteDestination::Bus(name) => Some(name.as_str()),
-                RouteDestination::Sidechain { .. } => None,
-            })
+        ordinary_route_target_names(&self.route_entries)
     }
 
     /// Number of ordinary bus/master route destinations without allocating.
@@ -3421,14 +3423,15 @@ impl Bus {
     }
 
     /// Replace the outgoing ordinary route list while preserving the map
-    /// controls and route name of each kept destination.
+    /// controls and route name of each kept destination. Sidechain receivers
+    /// stay in the bus because ordinary route names cannot address them.
     pub fn set_routes(&mut self, routes: impl IntoIterator<Item = String>) {
         let existing = std::mem::take(&mut self.route_entries);
         let mut kept = vec![false; existing.len()];
         let mut replaced = Vec::new();
         for name in routes {
             let matching = existing.iter().enumerate().find_map(|(index, entry)| {
-                if kept[index] {
+                if kept[index] || matches!(entry.destination, RouteDestination::Sidechain { .. }) {
                     return None;
                 }
                 let matches = match &entry.destination {
@@ -3443,6 +3446,11 @@ impl Bus {
                 replaced.push(existing[index].clone());
             } else {
                 replaced.push(RouteEntry::plain_name(&name));
+            }
+        }
+        for (index, entry) in existing.iter().enumerate() {
+            if !kept[index] && matches!(entry.destination, RouteDestination::Sidechain { .. }) {
+                replaced.push(entry.clone());
             }
         }
         self.route_entries = replaced;
@@ -3533,14 +3541,8 @@ impl<'de> Deserialize<'de> for Bus {
                 .collect()
         } else {
             if let Some(routes) = &wire.routes {
-                let derived: Vec<String> = wire
-                    .route_entries
-                    .iter()
-                    .filter_map(|entry| match &entry.destination {
-                        RouteDestination::Master => Some("master".to_string()),
-                        RouteDestination::Bus(name) => Some(name.clone()),
-                        RouteDestination::Sidechain { .. } => None,
-                    })
+                let derived: Vec<String> = ordinary_route_target_names(&wire.route_entries)
+                    .map(str::to_string)
                     .collect();
                 if routes != &derived {
                     return Err(serde::de::Error::custom(

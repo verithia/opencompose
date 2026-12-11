@@ -7,8 +7,11 @@ use oc_dsl::address::{
     parse_address, resolve_output_selector,
 };
 use oc_dsl::ast::{EffectType, LinkFormula, Project};
+use oc_dsl::automation::SlotLaneError;
 use oc_dsl::diagnostics::{ValidationDiagnostic, ValidationReport, ValidationWarningKind};
-use oc_dsl::error::{ParseError, PlaybackGap, RouteMapErrorKind, ValidationError};
+use oc_dsl::error::{
+    ParseError, PlaybackGap, RouteMapErrorKind, RouteTargetErrorKind, ValidationError,
+};
 use oc_dsl::source_map::{
     ParsedDocument, ReferenceKind, SourceLimits, SourceOwner, SourcePart, SourceSubject,
 };
@@ -379,6 +382,32 @@ fn output_selectors_resolve_aliases_and_refuse_undefined_outputs() {
             .canonical_text(),
         "clip(c).kit.out(\"Snare Top\").mix.vol"
     );
+
+    // `out(out1)` names the main port and resolves as main, not as a gap.
+    let main = parse_address("preset(p).out(main).fx1.factor").unwrap();
+    let out1 = parse_address("preset(p).out(out1).fx1.factor").unwrap();
+    assert_eq!(main.canonical_target(), out1.canonical_target());
+    assert!(!out1.selects_non_main_output());
+    let out1_source = "@project\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - gain: factor=1\n@bus b\n  automation: preset(p).out(out1).fx1.factor {1:1=0.5}\n";
+    let document = source_document(out1_source);
+    let diagnostics = document.validation_diagnostics();
+    assert!(
+        !diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.error,
+            ValidationError::NotYetPlayable {
+                form: PlaybackGap::OutputSelector,
+                ..
+            } | ValidationError::InvalidAddress { .. }
+        )),
+        "{diagnostics:?}"
+    );
+    assert!(diagnostics.iter().any(|diagnostic| matches!(
+        diagnostic.error,
+        ValidationError::NotYetPlayable {
+            form: PlaybackGap::TypedAutomationLane,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -503,17 +532,29 @@ fn undefined_and_replaced_forms_are_refused_with_typed_errors() {
     );
     assert_eq!((line, col), (3, 40), "{message}");
     assert!(message.contains("control_link_formula"), "{message}");
-    assert_eq!(
-        LinkFormula::ALL.map(LinkFormula::as_str),
-        [
-            "linear",
-            "inverse",
-            "exponential",
-            "logarithmic",
-            "midi_unit",
-            "midi_centered"
-        ]
-    );
+}
+
+#[test]
+fn link_formula_wire_names_match_the_gui_catalog_fixture() {
+    let fixture: Vec<String> = serde_json::from_str(include_str!(
+        "../../../oc-gui/frontend/src/data/control-link-formulas.json"
+    ))
+    .unwrap();
+    let wire_names: Vec<String> = LinkFormula::ALL
+        .iter()
+        .map(|formula| {
+            serde_json::to_value(formula)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(fixture, wire_names);
+}
+
+#[test]
+fn link_formula_serializes_inverse_and_loads_the_legacy_alias_in_project_json() {
     assert_eq!(
         serde_json::to_value(LinkFormula::Inverted).unwrap(),
         serde_json::json!("inverse")
@@ -522,10 +563,24 @@ fn undefined_and_replaced_forms_are_refused_with_typed_errors() {
         serde_json::from_value::<LinkFormula>(serde_json::json!("inverse")).unwrap(),
         LinkFormula::Inverted
     );
-    // Persisted project JSON may still carry the previous wire name.
     assert_eq!(
         serde_json::from_value::<LinkFormula>(serde_json::json!("inverted")).unwrap(),
         LinkFormula::Inverted
+    );
+
+    let source = "@project\n@bus hall\n@control_link l | from: cc(1)\n  -> target: bus(hall).vol, formula: inverse\n";
+    let project = parse(source).unwrap();
+    let mut json = serde_json::to_value(&project).unwrap();
+    json["properties"]["control_links"][0]["targets"][0]["formula"] = serde_json::json!("inverted");
+    let restored: Project = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        restored.properties.control_links[0].targets[0].formula,
+        LinkFormula::Inverted
+    );
+    let written = serde_json::to_value(&restored).unwrap();
+    assert_eq!(
+        written["properties"]["control_links"][0]["targets"][0]["formula"],
+        serde_json::json!("inverse")
     );
 }
 
@@ -797,7 +852,10 @@ fn sidechain_capability_and_alias_destinations_are_checked() {
     assert_located_error(bad_source, "bus(glue).fx1.sidechain2", |error| {
         matches!(
             error,
-            ValidationError::InvalidRouteTarget { target, .. } if target.contains("sidechain2")
+            ValidationError::InvalidRouteTarget {
+                kind: RouteTargetErrorKind::AuxiliaryInputOutOfRange,
+                ..
+            }
         )
     });
 
@@ -811,8 +869,10 @@ fn sidechain_capability_and_alias_destinations_are_checked() {
     assert_located_error(no_aux_source, "bus(glue).fx1.sidechain1", |error| {
         matches!(
             error,
-            ValidationError::InvalidRouteTarget { reason, .. }
-                if reason.contains("no auxiliary audio input")
+            ValidationError::InvalidRouteTarget {
+                kind: RouteTargetErrorKind::AuxiliaryInputMissing,
+                ..
+            }
         )
     });
 
@@ -1128,15 +1188,21 @@ fn control_source_clip_names_are_validated_without_pretending_to_be_tracks() {
     // Unknown declared control source remains a located diagnostic.
     let unknown_source = "@project\n@control_link l | from: missing\n  -> target: bus(hall).vol, formula: linear\n@bus hall\n";
     let unknown = parse(unknown_source).unwrap();
-    assert!(validate_report(&unknown).errors.iter().any(|error| matches!(
-        error,
-        ValidationError::InvalidValue { value, .. } if value.contains("unknown control source 'missing'")
-    )));
+    assert!(
+        validate_report(&unknown)
+            .errors
+            .iter()
+            .any(|error| matches!(
+                error,
+                ValidationError::UnknownControlLinkSource { link, control_source }
+                    if link == "l" && control_source == "missing"
+            ))
+    );
     assert_located_error(unknown_source, "missing", |error| {
         matches!(
             error,
-            ValidationError::InvalidValue { value, .. }
-                if value.contains("unknown control source 'missing'")
+            ValidationError::UnknownControlLinkSource { link, control_source }
+                if link == "l" && control_source == "missing"
         )
     });
 }
@@ -1698,6 +1764,84 @@ fn typed_alias_identities_resolve_before_comparison() {
 }
 
 #[test]
+fn non_main_outputs_still_run_effect_and_route_checks_before_the_gap() {
+    let fx_source = "@project\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - gain: factor=1\n@bus b\n  automation: preset(p).out(kick).fx9.factor {1:1=0.5}\n";
+    let document = source_document(fx_source);
+    let diagnostics = document.validation_diagnostics();
+    assert!(
+        diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.error,
+            ValidationError::InvalidAddress {
+                kind: AddressErrorKind::EffectPositionOutOfRange,
+                ..
+            }
+        )),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.error,
+            ValidationError::NotYetPlayable {
+                form: PlaybackGap::OutputSelector,
+                ..
+            }
+        )),
+        "{diagnostics:?}"
+    );
+    assert_located_error(fx_source, "preset(p).out(kick).fx9.factor", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidAddress {
+                kind: AddressErrorKind::EffectPositionOutOfRange,
+                ..
+            }
+        )
+    });
+
+    let route_source = "@project\n@audio_clip c [1:1 - 2:1] | track: t, file: \"a.wav\"\n@track t | instrument: audio/clip\n@bus b\n  automation: clip(c).lead.out(kick).mix.to(missing) {1:1=0.5}\n";
+    let document = source_document(route_source);
+    let diagnostics = document.validation_diagnostics();
+    assert!(
+        diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.error,
+            ValidationError::InvalidAddress {
+                kind: AddressErrorKind::UnknownBus,
+                ..
+            }
+        )),
+        "{diagnostics:?}"
+    );
+    assert_located_error(
+        route_source,
+        "clip(c).lead.out(kick).mix.to(missing)",
+        |error| {
+            matches!(
+                error,
+                ValidationError::InvalidAddress {
+                    kind: AddressErrorKind::UnknownBus,
+                    ..
+                }
+            )
+        },
+    );
+}
+
+#[test]
+fn legacy_mixer_volume_and_vol_lanes_share_one_identity() {
+    let source = "@project\n@track t | instrument: synth/lead\n  automation: volume [1:1 - 3:1] {1:1=0.5}\n  automation: vol [2:1 - 4:1] {2:1=0.5}\n";
+    let document = source_document(source);
+    let overlap = document
+        .validation_diagnostics()
+        .into_iter()
+        .find(|diagnostic| matches!(diagnostic.error, ValidationError::AutomationOverlap { .. }))
+        .unwrap_or_else(|| panic!("missing overlap: {:?}", document.validation_report()));
+    assert_eq!(
+        overlap.locate(&document),
+        Some(marker_position(source, "volume"))
+    );
+}
+
+#[test]
 fn legacy_effect_lane_and_typed_address_resolve_to_one_identity() {
     let source = "@project\n  tempo: 120\n@bus glue\n  routes: [master]\n  effects:\n    - duck | compression: ratio=2:1\n  automation: fx1.ratio [1:1 - 3:1] {1:1=2}\n  automation: bus(glue).fx1.ratio [2:1 - 4:1] {3:1=3}\n";
     let document = source_document(source);
@@ -1829,6 +1973,20 @@ fn bus_routes_have_one_stored_form_and_json_derives_routes() {
     assert_ne!(entries[0].level, entries[1].level);
     assert_eq!(entries[2].destination, RouteDestination::Master);
 
+    // Ordinary route replacement keeps sidechain receiver entries.
+    let mut with_sidechain = parse(
+        "@project\n@bus hall\n  effects:\n    - duck | compression: ratio=2:1\n@bus glue\n  routes: [master, bus(hall).fx(duck).sidechain1]\n",
+    )
+    .unwrap();
+    with_sidechain.buses[1].set_routes(vec!["master".into()]);
+    let entries = &with_sidechain.buses[1].route_entries;
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| matches!(entry.destination, RouteDestination::Sidechain { .. }))
+    );
+
     // Legacy JSON with only `routes` loads into the stored route entries.
     let legacy_json = serde_json::json!({
         "routes_explicit": true,
@@ -1925,15 +2083,24 @@ fn typed_slot_lane_validation_runs_through_the_address_resolver() {
     let source = "@project\n@bus hall\n  effects:\n    - gain: factor=1\n  automation: bus(hall).fx1.slot/wet {1:1=1.5}\n";
     let project = parse(source).unwrap();
     let report = validate_report(&project);
-    assert!(report.errors.iter().any(|error| matches!(
-        error,
-        ValidationError::InvalidAutomationLane { reason, .. } if reason.contains("slot/wet requires")
-    )), "{:?}", report.errors);
+    assert!(
+        report.errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidSlotAutomationLane {
+                kind: SlotLaneError::WetRequiresFraction,
+                ..
+            }
+        )),
+        "{:?}",
+        report.errors
+    );
     assert_located_error(source, "bus(hall).fx1.slot/wet", |error| {
         matches!(
             error,
-            ValidationError::InvalidAutomationLane { reason, .. }
-                if reason.contains("slot/wet requires")
+            ValidationError::InvalidSlotAutomationLane {
+                kind: SlotLaneError::WetRequiresFraction,
+                ..
+            }
         )
     });
     assert_eq!(

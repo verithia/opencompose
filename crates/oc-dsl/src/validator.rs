@@ -3,15 +3,15 @@
 use crate::address::{
     Address, AddressErrorKind, CanonicalEffect, CanonicalOutput, CanonicalOwner,
     CanonicalParameter, CanonicalPoint, CanonicalRouteDestination, CanonicalSidechainOwner,
-    CanonicalTarget, EffectSelector, MixCanonical, MixControl, OutputSelector, ParameterIdentity,
-    RouteDestination, RouteEntry, RouteScope, RouteTap, SidechainOwner,
+    CanonicalTarget, EffectSelector, MixCanonical, MixControl, ParameterIdentity, RouteDestination,
+    RouteEntry, RouteScope, RouteTap, SidechainOwner,
 };
 use crate::ast::*;
 use crate::diagnostics::{
     DiagnosticSubject, ValidationDiagnostic, ValidationReport, ValidationWarning,
     ValidationWarningKind,
 };
-use crate::error::{PlaybackGap, RouteMapErrorKind, ValidationError};
+use crate::error::{PlaybackGap, RouteMapErrorKind, RouteTargetErrorKind, ValidationError};
 use crate::source_map::{ReferenceKind, SourceOwner, SourcePart, SourceSubject};
 mod diagnostics;
 use diagnostics::Emissions;
@@ -1072,9 +1072,9 @@ fn validate_control_links(
                 {
                     emissions.push(
                         errors,
-                        ValidationError::InvalidValue {
-                            field: format!("control link '{}' source", link.name),
-                            value: format!("unknown control source '{name}'"),
+                        ValidationError::UnknownControlLinkSource {
+                            link: link.name.clone(),
+                            control_source: name.clone(),
                         },
                         SourceSubject {
                             owner: SourceOwner::ControlLink(index),
@@ -3087,6 +3087,7 @@ fn validate_input_routes(
                 errors.push(ValidationError::InvalidRouteTarget {
                     owner: owner.to_string(),
                     target: route.target.clone(),
+                    kind: RouteTargetErrorKind::UnknownEffect,
                     reason,
                 });
                 continue;
@@ -3110,6 +3111,7 @@ fn validate_input_routes(
                     errors.push(ValidationError::InvalidRouteTarget {
                         owner: owner.to_string(),
                         target: route.target.clone(),
+                        kind: RouteTargetErrorKind::MidiInputMissing,
                         reason: "device has no MIDI input".into(),
                     });
                 }
@@ -3148,6 +3150,7 @@ fn validate_input_routes(
                     errors.push(ValidationError::InvalidRouteTarget {
                         owner: owner.to_string(),
                         target: route.target.clone(),
+                        kind: RouteTargetErrorKind::AudioKeyInputMissing,
                         reason: format!("{effect_name} has no audio key input"),
                     });
                 }
@@ -3596,13 +3599,14 @@ fn validate_mix(
             .unwrap_or_else(|| CanonicalRouteDestination::Bus(send.target.clone()));
         destinations.push((send_index, destination_key));
         if let Some(destination) = &send.destination {
-            if let Err(reason) = validate_route_destination(project, destination) {
+            if let Err(issue) = validate_route_destination(project, destination) {
                 emissions.push(
                     errors,
                     ValidationError::InvalidRouteTarget {
                         owner: format!("track '{name}'"),
                         target: destination.canonical_text(),
-                        reason,
+                        kind: issue.kind,
+                        reason: issue.reason,
                     },
                     subject(ReferenceKind::SendDestination, send_index),
                 );
@@ -4563,7 +4567,21 @@ fn effective_bus_routes(bus: &Bus) -> &[RouteEntry] {
     &bus.route_entries
 }
 
-fn validate_sidechain_input(effect: &Effect, input: u32) -> Result<(), String> {
+struct RouteTargetIssue {
+    kind: RouteTargetErrorKind,
+    reason: String,
+}
+
+impl RouteTargetIssue {
+    fn new(kind: RouteTargetErrorKind, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            reason: reason.into(),
+        }
+    }
+}
+
+fn validate_sidechain_input(effect: &Effect, input: u32) -> Result<(), RouteTargetIssue> {
     let Some(device) = effect
         .effect_type
         .device_id()
@@ -4580,13 +4598,20 @@ fn validate_sidechain_input(effect: &Effect, input: u32) -> Result<(), String> {
         .count();
     if input as usize > aux_count {
         let name = effect.effect_type.lane_name();
-        return Err(if aux_count == 0 {
-            format!("effect '{name}' has no auxiliary audio input; sidechain{input} cannot bind")
-        } else {
+        if aux_count == 0 {
+            return Err(RouteTargetIssue::new(
+                RouteTargetErrorKind::AuxiliaryInputMissing,
+                format!(
+                    "effect '{name}' has no auxiliary audio input; sidechain{input} cannot bind"
+                ),
+            ));
+        }
+        return Err(RouteTargetIssue::new(
+            RouteTargetErrorKind::AuxiliaryInputOutOfRange,
             format!(
                 "effect '{name}' has {aux_count} auxiliary audio input(s); sidechain{input} is unavailable"
-            )
-        });
+            ),
+        ));
     }
     Ok(())
 }
@@ -4783,14 +4808,17 @@ fn clip_route_count(project: &Project, name: &str, destination: &str) -> Option<
 fn validate_route_destination(
     project: &Project,
     destination: &RouteDestination,
-) -> Result<(), String> {
+) -> Result<(), RouteTargetIssue> {
     match destination {
         RouteDestination::Master => Ok(()),
         RouteDestination::Bus(name) => {
             if project.buses.iter().any(|bus| &bus.name == name) {
                 Ok(())
             } else {
-                Err(format!("unknown bus '{name}'"))
+                Err(RouteTargetIssue::new(
+                    RouteTargetErrorKind::UnknownBus,
+                    format!("unknown bus '{name}'"),
+                ))
             }
         }
         RouteDestination::Sidechain {
@@ -4802,8 +4830,15 @@ fn validate_route_destination(
                 .buses
                 .iter()
                 .find(|bus| &bus.name == name)
-                .ok_or_else(|| format!("unknown bus '{name}'"))?;
-            let index = resolve_effect_index(&bus.effects, effect).map_err(|issue| issue.reason)?;
+                .ok_or_else(|| {
+                    RouteTargetIssue::new(
+                        RouteTargetErrorKind::UnknownBus,
+                        format!("unknown bus '{name}'"),
+                    )
+                })?;
+            let index = resolve_effect_index(&bus.effects, effect).map_err(|issue| {
+                RouteTargetIssue::new(RouteTargetErrorKind::UnknownEffect, issue.reason)
+            })?;
             validate_sidechain_input(&bus.effects[index], *input)
         }
         RouteDestination::Sidechain {
@@ -4811,7 +4846,10 @@ fn validate_route_destination(
             ..
         } => {
             if resolve_clip_reference(project, clip).is_none() {
-                return Err(format!("unknown clip '{clip}'"));
+                return Err(RouteTargetIssue::new(
+                    RouteTargetErrorKind::UnknownClip,
+                    format!("unknown clip '{clip}'"),
+                ));
             }
             Ok(())
         }
@@ -4924,10 +4962,7 @@ impl<'a> AddressResolver<'a> {
                 Ok(())
             }
             Address::PresetOutputEffect {
-                preset,
-                output,
-                parameter,
-                ..
+                preset, parameter, ..
             } => {
                 self.resolved_preset(preset)?;
                 if let ParameterIdentity::SchemaPath(path) = parameter
@@ -4937,9 +4972,6 @@ impl<'a> AddressResolver<'a> {
                         AddressErrorKind::EmptyParameter,
                         "parameter path is empty",
                     ));
-                }
-                if !matches!(output, OutputSelector::Main) {
-                    return Ok(());
                 }
                 let index = self
                     .resolve_address_effect(address)?
@@ -5050,23 +5082,12 @@ impl<'a> AddressResolver<'a> {
                 }
                 Ok(())
             }
-            Address::ClipMix {
-                clip,
-                output,
-                control,
-                ..
-            } => {
+            Address::ClipMix { clip, control, .. } => {
                 if resolve_clip_reference(self.project, clip).is_none() {
                     return Err(AddressIssue::new(
                         AddressErrorKind::UnknownClip,
                         format!("unknown clip '{clip}'"),
                     ));
-                }
-                if output
-                    .as_ref()
-                    .is_some_and(|selector| !matches!(selector, OutputSelector::Main))
-                {
-                    return Ok(());
                 }
                 if let MixControl::To { destination } = control {
                     if destination != "master"
@@ -5108,17 +5129,14 @@ impl<'a> AddressResolver<'a> {
                 Ok(())
             }
             Address::ClipOutputEffect {
-                clip,
-                output,
-                parameter,
-                ..
+                clip, parameter, ..
             } => {
-                if resolve_clip_reference(self.project, clip).is_none() {
+                let Some(reference) = resolve_clip_reference(self.project, clip) else {
                     return Err(AddressIssue::new(
                         AddressErrorKind::UnknownClip,
                         format!("unknown clip '{clip}'"),
                     ));
-                }
+                };
                 if let ParameterIdentity::SchemaPath(path) = parameter
                     && path.parts().is_empty()
                 {
@@ -5127,8 +5145,12 @@ impl<'a> AddressResolver<'a> {
                         "parameter path is empty",
                     ));
                 }
-                if !matches!(output, OutputSelector::Main) {
-                    return Ok(());
+                if let Some(track) = reference.label()
+                    && !track.effects.is_empty()
+                    && let Some(selector) = address.effect_selector()
+                {
+                    let index = resolve_effect_index(&track.effects, selector)?;
+                    validate_parameter_for_effect(&track.effects[index], parameter)?;
                 }
                 Ok(())
             }
@@ -5251,7 +5273,7 @@ fn resolved_destination_identity(
 /// A form the parser and formatter keep, but the current engine cannot play yet.
 fn address_playback_gap(address: &Address) -> Option<(PlaybackGap, String)> {
     if let Some(selector) = address.output_selector()
-        && !matches!(selector, OutputSelector::Main)
+        && !selector.is_main_port()
     {
         return Some((PlaybackGap::OutputSelector, selector.canonical_text()));
     }
@@ -5298,13 +5320,14 @@ fn validate_bus_routes(
                 }
             }
             RouteDestination::Sidechain { .. } => {
-                if let Err(reason) = validate_route_destination(project, &entry.destination) {
+                if let Err(issue) = validate_route_destination(project, &entry.destination) {
                     emissions.push(
                         errors,
                         ValidationError::InvalidRouteTarget {
                             owner: owner.clone(),
                             target: destination_text.clone(),
-                            reason,
+                            kind: issue.kind,
+                            reason: issue.reason,
                         },
                         subject(ReferenceKind::BusRoute, index),
                     );
@@ -5633,14 +5656,14 @@ fn validate_address_targets_and_spans(
                     && let Some(control) =
                         oc_device_schema::effect_slot::SlotControl::from_id(&path.joined())
                     && matches!(resolver.resolve_address_effect(address), Ok(Some(_)))
-                    && let Err(reason) = crate::automation::validate_slot_lane(lane, control)
+                    && let Err(kind) = crate::automation::validate_slot_lane_typed(lane, control)
                 {
                     emissions.push(
                         errors,
-                        ValidationError::InvalidAutomationLane {
+                        ValidationError::InvalidSlotAutomationLane {
                             owner: owner.label.clone(),
                             lane: lane.param.clone(),
-                            reason,
+                            kind,
                         },
                         lane_subject,
                     );

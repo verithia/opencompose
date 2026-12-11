@@ -52,6 +52,7 @@ pub(crate) fn validation_path(error: &ValidationError) -> String {
         ValidationError::UnknownBus { track, .. } => format!("track:{track}.mix"),
         ValidationError::UnknownPreset { owner, .. } => owner.clone(),
         ValidationError::UnknownRoute { bus, .. } => format!("bus:{bus}"),
+        ValidationError::UnknownControlLinkSource { link, .. } => format!("control_link:{link}"),
         ValidationError::InvalidValue { field, .. } => field.clone(),
         ValidationError::AutomationOverlap { path, .. } => path.clone(),
         ValidationError::NotYetPlayable { path, .. } => path.clone(),
