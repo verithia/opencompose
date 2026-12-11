@@ -820,8 +820,8 @@ the instrument. The SoundFont player reads `dynamic_layers: off` from it (see
 | `pan:` | `-1.0`…`1.0` | 0 |
 | `pan_law:` | `auto` or `balance` | auto |
 | `send(bus: level)` | `%`, number or dB, up to +12 dB | none |
-| `send(bus: level, pre)` / `post` | tap before or after the fader | post-fader |
-| `send(bus: level, pan: x)` | `-1.0`…`1.0` | 0 |
+| `send(bus: {level: level, tap: pre})` / `post` | tap before or after the fader | post-fader |
+| `send(bus: {level: level, pan: x})` | `-1.0`…`1.0` | 0 |
 | `send(owner.outN->bus: level)` | plugin auxiliary output, N ≥ 2 | n/a |
 | `output:` | bus name (exclusive main route) | master |
 | `polarity:` | `invert`, `normal`, `true`, `false` | normal |

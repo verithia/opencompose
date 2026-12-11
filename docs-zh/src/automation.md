@@ -363,7 +363,7 @@ Nothing was recorded: automation write is off.
 @control_link crossfade
   from: cc(74, 2)
   -> track: lead, param: fx1.factor, formula: midi_unit
-  -> track: return, param: fx1.factor, formula: inverted
+  -> track: return, param: fx1.factor, formula: inverse
 ```
 
 命名的 OpenSynth 预设可以保存一个效果架的控件。链接读取预设保存的宏，包括继承的值和音色文件：

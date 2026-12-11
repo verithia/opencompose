@@ -319,7 +319,7 @@ defensive fallback. Checked builds fail closed.
 
 ```ocp
 @track keys | instrument: synth/lead_square, color: "#ff8800"
-  mix: | vol: -6dB, pan: 0.25, send(space: -6dB, pre), send(delay: 25%, pan: -0.4), polarity: invert, display_name: "Keys Wide", solo_safe: true
+  mix: | vol: -6dB, pan: 0.25, send(space: {level: -6dB, tap: pre}), send(delay: {level: 25%, pan: -0.4}), polarity: invert, display_name: "Keys Wide", solo_safe: true
 
 @bus space
   vol: -3dB
@@ -331,8 +331,8 @@ defensive fallback. Checked builds fail closed.
 | Key | Values | Default |
 | --- | --- | --- |
 | `send(bus: <level>)` | percentage, linear number, or dB up to +12 dB | post-fader |
-| `send(bus: <level>, pre)` | `pre` or explicit `post` | `post` |
-| `send(bus: <level>, pan: <x>)` | signed number, `-1.0`…`1.0` | `0` (unity) |
+| `send(bus: {level: <level>, tap: pre})` | `pre` or explicit `post` | `post` |
+| `send(bus: {level: <level>, pan: <x>})` | signed number, `-1.0`…`1.0` | `0` (unity) |
 | `send(<owner>.outN->bus: <level>)` | plugin auxiliary output, `N >= 2` | channel tap |
 | `polarity:` | `invert`, `normal`, `true`, `false` | `normal` |
 | `display_name:` | quoted string, 1-64 chars | track name |

@@ -533,8 +533,8 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 | `pan:` | `-1.0`…`1.0` | 0 |
 | `pan_law:` | `auto` 或 `balance` | auto |
 | `send(bus: level)` | `%`、数字或 dB，最高 +12 dB | 无 |
-| `send(bus: level, pre)` / `post` | 推子前或推子后取信号 | 推子后 |
-| `send(bus: level, pan: x)` | `-1.0`…`1.0` | 0 |
+| `send(bus: {level: level, tap: pre})` / `post` | 推子前或推子后取信号 | 推子后 |
+| `send(bus: {level: level, pan: x})` | `-1.0`…`1.0` | 0 |
 | `send(owner.outN->bus: level)` | 插件辅助输出，N ≥ 2 | 不适用 |
 | `output:` | 总线名称（独占的主路由） | master |
 | `polarity:` | `invert`、`normal`、`true`、`false` | normal |

@@ -214,7 +214,7 @@ audible(track) = !track.mute
 
 ```ocp
 @track keys | instrument: synth/lead_square, color: "#ff8800"
-  mix: | vol: -6dB, pan: 0.25, send(space: -6dB, pre), send(delay: 25%, pan: -0.4), polarity: invert, display_name: "Keys Wide", solo_safe: true
+  mix: | vol: -6dB, pan: 0.25, send(space: {level: -6dB, tap: pre}), send(delay: {level: 25%, pan: -0.4}), polarity: invert, display_name: "Keys Wide", solo_safe: true
 
 @bus space
   vol: -3dB
@@ -226,8 +226,8 @@ audible(track) = !track.mute
 | 键 | 取值 | 默认值 |
 | --- | --- | --- |
 | `send(bus: <level>)` | 百分比、线性数值，或最高 +12 dB 的 dB 值 | 推子后 |
-| `send(bus: <level>, pre)` | `pre` 或显式的 `post` | `post` |
-| `send(bus: <level>, pan: <x>)` | 带符号数值，`-1.0`…`1.0` | `0`（单位增益） |
+| `send(bus: {level: <level>, tap: pre})` | `pre` 或显式的 `post` | `post` |
+| `send(bus: {level: <level>, pan: <x>})` | 带符号数值，`-1.0`…`1.0` | `0`（单位增益） |
 | `send(<owner>.outN->bus: <level>)` | 插件辅助输出，`N >= 2` | 通道取信号点 |
 | `polarity:` | `invert`、`normal`、`true`、`false` | `normal` |
 | `display_name:` | 带引号的字符串，1-64 个字符 | 轨道名 |

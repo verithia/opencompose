@@ -86,7 +86,7 @@ does not round the index or silently select a different bus. Omit the
 parameter to retain the host's default input selection.
 
 Sends without a source are channel sends. By default they tap post-fader and
-post-pan into a bus; `send(bus: <level>, pre)` taps before the fader and pan
+post-pan into a bus; `send(bus: {level: <level>, tap: pre})` taps before the fader and pan
 instead. Every send, including an auxiliary send, has its own `pan` balance at
 the bus input. The tap point, send law, pan law and loop rule are in
 `docs/mixer-routing.md`. Old projects keep the post-fader default and render
