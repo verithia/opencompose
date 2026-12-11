@@ -626,7 +626,7 @@ fn import_with_profile(
 
                     let mut track = Track {
                         name: track_name.clone(),
-                        channel: unit.channel,
+                        channel: unit.channel.map(|channel| channel + 1),
                         instrument,
                         preset,
                         engine: None,
@@ -1715,6 +1715,7 @@ fn notes_to_phrase(
             },
             dynamics: Some(velocity_to_dynamics(note.velocity)),
             velocity: Some(note.velocity.max(1)),
+            channel: None,
             articulation: None,
             vibrato: None,
             expression: None,
@@ -1735,6 +1736,7 @@ fn notes_to_phrase(
         playlist_lane: None,
         name,
         channel: None,
+        controllers: Vec::new(),
         pedals: Vec::new(),
         hairpins: Vec::new(),
         time_range: Some(TimeRange {

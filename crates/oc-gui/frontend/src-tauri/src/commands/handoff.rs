@@ -712,13 +712,13 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         use oc_dsl::ast::ParamValue::Percentage;
-        assert_eq!(midi_track.channel, Some(0));
+        assert_eq!(midi_track.channel, Some(1));
         assert_eq!(
             pedal_values(midi_track),
             [Percentage(100.0), Percentage(0.0)]
         );
         let controller_only = &inner.project.tracks[1];
-        assert_eq!(controller_only.channel, Some(1));
+        assert_eq!(controller_only.channel, Some(2));
         assert!(controller_only.phrases.is_empty());
         assert_eq!(
             pedal_values(controller_only),

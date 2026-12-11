@@ -838,7 +838,7 @@
 // Tracks
 // ---------------------------------------------------------------------------
 
-@track synth_pad | instrument: synth/pad_warm, preset: synth_pad, channel: 0
+@track synth_pad | instrument: synth/pad_warm, preset: synth_pad, channel: 1
   mix: | vol: -10dB, pan: -0.12, send(music_bus: 55%), send(space_bus: 18%)
   clip: pad_chords [1:1 - 9:1]
   clip: pad_chords [9:1 - 17:1]
@@ -848,7 +848,7 @@
   automation: volume {1:1=-10dB, 5:1=-8dB, 9:1=-6dB, 13:1=-9dB, 17:1=-7dB, 21:1=-5dB, 25:1=-8dB, 29:1=-6dB}
   automation: pan {1:1=-0.12, 9:1=0.18, 17:1=-0.2, 25:1=0.1, 29:1=-0.05}
 
-@track synth_lead | instrument: synth/lead_saw, preset: synth_lead, channel: 1
+@track synth_lead | instrument: synth/lead_saw, preset: synth_lead, channel: 2
   mix: | vol: -8dB, pan: 0.14, send(music_bus: 45%), send(space_bus: 14%)
   clip: lead_line [1:1 - 9:1]
   clip: lead_line [9:1 - 17:1]
@@ -858,7 +858,7 @@
   automation: volume {1:1=-8dB, 5:1=-6dB, 9:1=-4dB, 13:1=-7dB, 17:1=-5dB, 21:1=-3dB, 25:1=-7dB, 29:1=-5dB}
   automation: pan {1:1=0.14, 9:1=-0.16, 17:1=0.22, 25:1=-0.1, 29:1=0.08}
 
-@track synth_bass | instrument: synth/bass_sub, preset: synth_bass, channel: 2
+@track synth_bass | instrument: synth/bass_sub, preset: synth_bass, channel: 3
   mix: | vol: -7dB, pan: 0, send(music_bus: 35%)
   clip: bass_line [1:1 - 9:1]
   clip: bass_line [9:1 - 17:1]
@@ -868,7 +868,7 @@
   automation: volume {1:1=-7dB, 5:1=-5dB, 9:1=-4dB, 13:1=-6dB, 17:1=-4dB, 21:1=-3dB, 25:1=-6dB, 29:1=-4dB}
   automation: pan {1:1=0, 9:1=-0.04, 17:1=0.04, 25:1=0, 29:1=-0.02}
 
-@track synth_pluck | instrument: synth/pluck, preset: synth_pluck, channel: 3
+@track synth_pluck | instrument: synth/pluck, preset: synth_pluck, channel: 4
   mix: | vol: -12dB, pan: -0.28, send(music_bus: 40%), send(space_bus: 16%)
   clip: pluck_arp [1:1 - 9:1]
   clip: pluck_arp [9:1 - 17:1]
@@ -878,7 +878,7 @@
   automation: volume {1:1=-12dB, 5:1=-10dB, 9:1=-8dB, 13:1=-11dB, 17:1=-9dB, 21:1=-7dB, 25:1=-11dB, 29:1=-8dB}
   automation: pan {1:1=-0.28, 9:1=0.1, 17:1=-0.32, 25:1=0.06, 29:1=-0.18}
 
-@track synth_keys | instrument: synth/keys, preset: synth_keys, channel: 4
+@track synth_keys | instrument: synth/keys, preset: synth_keys, channel: 5
   mix: | vol: -11dB, pan: 0.26, send(music_bus: 30%), send(space_bus: 20%)
   clip: keys_chords [1:1 - 9:1]
   clip: keys_chords [9:1 - 17:1]
@@ -888,7 +888,7 @@
   automation: volume {1:1=-11dB, 5:1=-9dB, 9:1=-7dB, 13:1=-10dB, 17:1=-8dB, 21:1=-6dB, 25:1=-10dB, 29:1=-7dB}
   automation: pan {1:1=0.26, 9:1=-0.08, 17:1=0.3, 25:1=-0.04, 29:1=0.16}
 
-@track synth_arp | instrument: synth/arp, preset: synth_arp, channel: 5
+@track synth_arp | instrument: synth/arp, preset: synth_arp, channel: 6
   mix: | vol: -14dB, pan: -0.18, send(music_bus: 50%), send(space_bus: 10%)
   clip: arp_16 [1:1 - 9:1]
   clip: arp_16 [9:1 - 17:1]
@@ -898,7 +898,7 @@
   automation: volume {1:1=-14dB, 5:1=-12dB, 9:1=-10dB, 13:1=-13dB, 17:1=-11dB, 21:1=-9dB, 25:1=-13dB, 29:1=-10dB}
   automation: pan {1:1=-0.18, 9:1=0.12, 17:1=-0.24, 25:1=0.08, 29:1=-0.1}
 
-@track synth_brass | instrument: synth/brass, preset: synth_brass, channel: 6
+@track synth_brass | instrument: synth/brass, preset: synth_brass, channel: 7
   mix: | vol: -13dB, pan: 0.2, send(music_bus: 42%)
   clip: brass_stabs [1:1 - 9:1]
   clip: brass_stabs [9:1 - 17:1]
@@ -908,7 +908,7 @@
   automation: volume {1:1=-13dB, 5:1=-11dB, 9:1=-9dB, 13:1=-12dB, 17:1=-10dB, 21:1=-8dB, 25:1=-12dB, 29:1=-9dB}
   automation: pan {1:1=0.2, 9:1=-0.12, 17:1=0.24, 25:1=-0.08, 29:1=0.12}
 
-@track synth_texture | instrument: synth/texture, preset: synth_texture, channel: 7
+@track synth_texture | instrument: synth/texture, preset: synth_texture, channel: 8
   mix: | vol: -16dB, pan: 0.32, send(music_bus: 25%), send(space_bus: 35%)
   clip: texture_air [1:1 - 9:1]
   clip: texture_air [9:1 - 17:1]
@@ -918,7 +918,7 @@
   automation: volume {1:1=-16dB, 5:1=-14dB, 9:1=-12dB, 13:1=-15dB, 17:1=-13dB, 21:1=-11dB, 25:1=-15dB, 29:1=-12dB}
   automation: pan {1:1=0.32, 9:1=-0.2, 17:1=0.36, 25:1=-0.14, 29:1=0.22}
 
-@track piano | instrument: piano/acoustic_grand, preset: sf_piano, channel: 0
+@track piano | instrument: piano/acoustic_grand, preset: sf_piano, channel: 1
   mix: | vol: -8dB, pan: 0.08, send(inst_bus: 40%), send(space_bus: 12%)
   clip: keys_chords [1:1 - 9:1]
   clip: keys_chords [9:1 - 17:1]
@@ -928,7 +928,7 @@
   automation: volume {1:1=-8dB, 5:1=-6dB, 9:1=-5dB, 13:1=-7dB, 17:1=-5dB, 21:1=-4dB, 25:1=-7dB, 29:1=-5dB}
   automation: pan {1:1=0.08, 9:1=-0.1, 17:1=0.12, 25:1=-0.06, 29:1=0.04}
 
-@track electric_piano | instrument: piano/electric_piano, preset: sf_ep, channel: 1
+@track electric_piano | instrument: piano/electric_piano, preset: sf_ep, channel: 2
   mix: | vol: -11dB, pan: -0.22, send(inst_bus: 35%), send(space_bus: 16%)
   clip: ep_riff [1:1 - 9:1]
   clip: ep_riff [9:1 - 17:1]
@@ -938,7 +938,7 @@
   automation: volume {1:1=-11dB, 5:1=-9dB, 9:1=-7dB, 13:1=-10dB, 17:1=-8dB, 21:1=-6dB, 25:1=-10dB, 29:1=-7dB}
   automation: pan {1:1=-0.22, 9:1=0.14, 17:1=-0.26, 25:1=0.1, 29:1=-0.12}
 
-@track nylon_guitar | instrument: guitar/nylon_string, preset: sf_guitar, channel: 2
+@track nylon_guitar | instrument: guitar/nylon_string, preset: sf_guitar, channel: 3
   mix: | vol: -13dB, pan: 0.3, send(inst_bus: 32%), send(space_bus: 14%)
   clip: pluck_arp [1:1 - 9:1]
   clip: pluck_arp [9:1 - 17:1]
@@ -948,7 +948,7 @@
   automation: volume {1:1=-13dB, 5:1=-11dB, 9:1=-9dB, 13:1=-12dB, 17:1=-10dB, 21:1=-8dB, 25:1=-12dB, 29:1=-9dB}
   automation: pan {1:1=0.3, 9:1=-0.16, 17:1=0.34, 25:1=-0.1, 29:1=0.2}
 
-@track acoustic_bass | instrument: bass/acoustic, preset: sf_bass, channel: 3
+@track acoustic_bass | instrument: bass/acoustic, preset: sf_bass, channel: 4
   mix: | vol: -10dB, pan: -0.04, send(inst_bus: 30%)
   clip: bass_line [1:1 - 9:1]
   clip: bass_line [9:1 - 17:1]
@@ -958,7 +958,7 @@
   automation: volume {1:1=-10dB, 5:1=-8dB, 9:1=-6dB, 13:1=-9dB, 17:1=-7dB, 21:1=-5dB, 25:1=-9dB, 29:1=-6dB}
   automation: pan {1:1=-0.04, 9:1=0.06, 17:1=-0.08, 25:1=0.02, 29:1=-0.02}
 
-@track violin | instrument: strings/violin, preset: sf_violin, channel: 4
+@track violin | instrument: strings/violin, preset: sf_violin, channel: 5
   mix: | vol: -14dB, pan: 0.18, send(inst_bus: 38%), send(space_bus: 22%)
   clip: violin_line [1:1 - 9:1]
   clip: violin_line [9:1 - 17:1]
@@ -968,7 +968,7 @@
   automation: volume {1:1=-14dB, 5:1=-12dB, 9:1=-10dB, 13:1=-13dB, 17:1=-11dB, 21:1=-9dB, 25:1=-13dB, 29:1=-10dB}
   automation: pan {1:1=0.18, 9:1=-0.14, 17:1=0.22, 25:1=-0.08, 29:1=0.1}
 
-@track strings | instrument: strings/ensemble, preset: sf_strings, channel: 5
+@track strings | instrument: strings/ensemble, preset: sf_strings, channel: 6
   mix: | vol: -15dB, pan: -0.3, send(inst_bus: 36%), send(space_bus: 26%)
   clip: pad_chords [1:1 - 9:1]
   clip: pad_chords [9:1 - 17:1]
@@ -978,7 +978,7 @@
   automation: volume {1:1=-15dB, 5:1=-13dB, 9:1=-11dB, 13:1=-14dB, 17:1=-12dB, 21:1=-10dB, 25:1=-14dB, 29:1=-11dB}
   automation: pan {1:1=-0.3, 9:1=0.12, 17:1=-0.34, 25:1=0.06, 29:1=-0.18}
 
-@track brass | instrument: brass/section, preset: sf_brass, channel: 6
+@track brass | instrument: brass/section, preset: sf_brass, channel: 7
   mix: | vol: -12dB, pan: 0.24, send(inst_bus: 34%), send(space_bus: 12%)
   clip: brass_stabs [1:1 - 9:1]
   clip: brass_stabs [9:1 - 17:1]
@@ -988,7 +988,7 @@
   automation: volume {1:1=-12dB, 5:1=-10dB, 9:1=-8dB, 13:1=-11dB, 17:1=-9dB, 21:1=-7dB, 25:1=-11dB, 29:1=-8dB}
   automation: pan {1:1=0.24, 9:1=-0.1, 17:1=0.28, 25:1=-0.06, 29:1=0.14}
 
-@track flute | instrument: woodwind/flute, preset: sf_flute, channel: 7
+@track flute | instrument: woodwind/flute, preset: sf_flute, channel: 8
   mix: | vol: -15dB, pan: -0.26, send(inst_bus: 28%), send(space_bus: 18%)
   clip: lead_line [1:1 - 9:1]
   clip: lead_line [9:1 - 17:1]
@@ -998,7 +998,7 @@
   automation: volume {1:1=-15dB, 5:1=-13dB, 9:1=-11dB, 13:1=-14dB, 17:1=-12dB, 21:1=-10dB, 25:1=-14dB, 29:1=-11dB}
   automation: pan {1:1=-0.26, 9:1=0.1, 17:1=-0.3, 25:1=0.04, 29:1=-0.14}
 
-@track kit_house_track | instrument: drums/drumkit, preset: kit_house, channel: 9
+@track kit_house_track | instrument: drums/drumkit, preset: kit_house, channel: 10
   mix: | vol: -4dB, pan: 0, send(drum_bus: 65%), send(space_bus: 6%)
   clip: drum_house [1:1 - 5:1]
   clip: drum_house [5:1 - 9:1]
@@ -1009,7 +1009,7 @@
   clip: drum_house [25:1 - 29:1]
   clip: drum_house [29:1 - 33:1]
 
-@track kit_break_track | instrument: drums/drumkit, preset: kit_break, channel: 9
+@track kit_break_track | instrument: drums/drumkit, preset: kit_break, channel: 10
   mix: | vol: -6dB, pan: 0.08, send(drum_bus: 60%), send(space_bus: 8%)
   clip: drum_break [1:1 - 5:1]
   clip: drum_break [5:1 - 9:1]
@@ -1020,7 +1020,7 @@
   clip: drum_break [25:1 - 29:1]
   clip: drum_break [29:1 - 33:1]
 
-@track kit_hats_track | instrument: drums/drumkit, preset: kit_hats, channel: 9
+@track kit_hats_track | instrument: drums/drumkit, preset: kit_hats, channel: 10
   mix: | vol: -9dB, pan: -0.16, send(drum_bus: 55%), send(space_bus: 10%)
   clip: drum_hats [1:1 - 5:1]
   clip: drum_hats [5:1 - 9:1]
@@ -1031,7 +1031,7 @@
   clip: drum_hats [25:1 - 29:1]
   clip: drum_hats [29:1 - 33:1]
 
-@track kit_perc_track | instrument: drums/drumkit, preset: kit_perc, channel: 9
+@track kit_perc_track | instrument: drums/drumkit, preset: kit_perc, channel: 10
   mix: | vol: -8dB, pan: 0.22, send(drum_bus: 50%), send(space_bus: 12%)
   clip: drum_perc [1:1 - 5:1]
   clip: drum_perc [5:1 - 9:1]
