@@ -100,6 +100,7 @@ kick 1:0 mf
         events: phrase.events,
         pedals: vec![],
         hairpins: vec![],
+        controllers: Vec::new(),
         hits: vec![],
     };
     project.patterns.push(pattern);

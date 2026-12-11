@@ -109,6 +109,7 @@ fn preset(name: &str, source: &str, plugin: &str) -> ast::PresetDef {
         params: Vec::new(),
         effects: Vec::new(),
         extends: None,
+        bend_range: None,
     }
 }
 

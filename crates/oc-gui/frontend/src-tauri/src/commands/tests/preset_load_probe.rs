@@ -70,6 +70,7 @@ fn with_hosted_presets(mut project: oc_dsl::ast::Project) -> oc_dsl::ast::Projec
         patch: Some("Init".into()),
         file: None,
         extends: None,
+        bend_range: None,
         root_note: None,
         params: vec![],
         effects: vec![],
@@ -89,6 +90,7 @@ fn with_hosted_presets(mut project: oc_dsl::ast::Project) -> oc_dsl::ast::Projec
             patch: None,
             file: None,
             extends: None,
+            bend_range: None,
             root_note: None,
             params: (0..2623)
                 .map(|param| {

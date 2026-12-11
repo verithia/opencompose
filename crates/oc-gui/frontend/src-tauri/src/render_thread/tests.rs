@@ -2960,6 +2960,7 @@ fn patterns_on_one_track_have_independent_sources_and_sum_into_mixer() {
             events: phrase.events.clone(),
             pedals: phrase.pedals.clone(),
             hairpins: Vec::new(),
+            controllers: Vec::new(),
             hits: vec![],
             color: None,
         });

@@ -176,6 +176,7 @@ pub fn add_note(
             },
             dynamics: dynamics.as_deref().map(parse_dynamics).transpose()?,
             velocity: None,
+            channel: None,
             articulation: None,
             vibrato: None,
             expression: None,
@@ -280,6 +281,7 @@ pub fn add_phrase(
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         channel: None,
     };
     track.phrases.push(phrase);
@@ -1262,6 +1264,7 @@ pub(crate) fn add_pattern_note_at(
             expression: None,
             pitch_bend: None,
             velocity: None,
+            channel: None,
             muted: false,
             grace: false,
             text: None,
@@ -2469,6 +2472,7 @@ pub fn add_pattern(
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         hits: vec![],
         color: None,
     };
@@ -2904,6 +2908,7 @@ pub(crate) fn add_pattern_hit_at(
         position: BeatPosition { beat, subdivision },
         dynamics: dynamics.map(parse_dynamics).transpose()?,
         velocity: None,
+        channel: None,
         articulation: None,
         modifiers,
     };

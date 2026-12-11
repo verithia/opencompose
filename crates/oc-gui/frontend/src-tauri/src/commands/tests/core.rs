@@ -2071,6 +2071,7 @@ fn multi_block_remove_is_one_undo_step_and_restores_everything() {
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         channel: None,
     });
     keys.phrases.push(ast::Phrase {
@@ -2083,6 +2084,7 @@ fn multi_block_remove_is_one_undo_step_and_restores_everything() {
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         channel: None,
     });
     for (start, end) in [(1u32, 3u32), (5, 7), (9, 11)] {
@@ -2105,6 +2107,7 @@ fn multi_block_remove_is_one_undo_step_and_restores_everything() {
             end: ast::BarBeat::new(2, 1, 0),
         }),
         repeat: 1,
+        controllers: Vec::new(),
         hits: vec![],
     });
     inner.project.tracks.push(keys);
@@ -2121,6 +2124,7 @@ fn multi_block_remove_is_one_undo_step_and_restores_everything() {
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         hits: vec![],
         color: None,
     });
@@ -2287,6 +2291,7 @@ fn test_plugin_render_warnings_for_missing_vst3_preset_plugin() {
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
     let mut track = make_track("Lead");
     track.preset = Some("VST Synth".to_string());
@@ -2369,6 +2374,7 @@ fn compatibility_report_rejects_version_architecture_and_state_abi_mismatch() {
         ],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
     let plugins = vec![oc_host::PluginInfo {
         id: "org.example.synth".into(),
@@ -2562,6 +2568,7 @@ fn test_apply_preset_params_rejects_invalid_batch_without_partial_mutation() {
         )],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
 
     let result = apply_preset_params(
@@ -2604,6 +2611,7 @@ fn test_apply_preset_params_updates_existing_param() {
         )],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
 
     apply_preset_params(
@@ -2646,6 +2654,7 @@ fn test_apply_preset_params_removes_param_with_none() {
         ],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
 
     apply_preset_params(
@@ -2675,6 +2684,7 @@ fn test_apply_preset_params_adds_multiple_params_atomically() {
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
 
     apply_preset_params(
@@ -2725,6 +2735,7 @@ fn test_write_plugin_state_file_updates_preset_path() {
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
     let path = std::env::temp_dir().join(format!(
         "opencompose-test-state-{}.clapstate",
@@ -2775,6 +2786,7 @@ fn test_write_plugin_state_file_failure_does_not_mutate_preset() {
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
     let dir_path = std::env::temp_dir().to_string_lossy().to_string();
 
@@ -2813,6 +2825,7 @@ fn test_embed_plugin_state_updates_preset_hex_and_clears_file() {
         ],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
 
     embed_plugin_state_and_update_preset(
@@ -2888,6 +2901,7 @@ fn test_embed_vst3_state_updates_vst3_params() {
         ],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
 
     embed_plugin_state_and_update_preset(

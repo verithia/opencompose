@@ -1970,6 +1970,7 @@ fn preset(name: &str, source: &str, plugin: Option<&str>) -> PresetDef {
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     }
 }
 
@@ -2008,6 +2009,7 @@ fn pattern_with_preset(preset_name: Option<&str>) -> PatternDef {
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         hits: vec![],
         color: None,
     }

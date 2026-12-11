@@ -622,6 +622,7 @@ mod tests {
             ],
             effects: vec![],
             extends: None,
+            bend_range: None,
         }
     }
 

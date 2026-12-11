@@ -20,6 +20,7 @@ fn phrase_and_clip_have_identical_automation_tie_order() {
         events: phrase.events,
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         hits: vec![],
         color: None,
     });
@@ -111,6 +112,7 @@ fn explicit_drum_microtiming_integrates_before_tempo_conversion() {
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         hits,
         color: None,
     });
@@ -170,6 +172,7 @@ kick 3:0 mf
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         hits,
         color: None,
     });

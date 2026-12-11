@@ -201,6 +201,7 @@ pub fn add_preset_inner(
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
     resync_with_undo(
         inner,

@@ -122,6 +122,7 @@ pub(super) fn drum_pattern(unit: &Unit, clock: &ProjectClock) -> Result<Pattern,
             },
             dynamics: Some(velocity_to_dynamics(note.velocity)),
             velocity: Some(note.velocity),
+            channel: None,
             articulation: None,
             modifiers,
         });
@@ -136,6 +137,7 @@ pub(super) fn drum_pattern(unit: &Unit, clock: &ProjectClock) -> Result<Pattern,
             end: BarBeat::new(end, 1, 0),
         }),
         repeat: 1,
+        controllers: Vec::new(),
         hits,
     })
 }

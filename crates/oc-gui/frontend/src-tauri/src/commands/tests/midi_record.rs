@@ -30,6 +30,7 @@ fn existing_note(start: f64, key: u8) -> ast::NoteEvent {
         },
         dynamics: None,
         velocity: Some(64),
+        channel: None,
         articulation: None,
         vibrato: None,
         expression: None,
@@ -71,6 +72,7 @@ fn state() -> AppState {
             events: vec![existing_note(0.5, 67)],
             pedals: vec![],
             hairpins: Vec::new(),
+            controllers: Vec::new(),
             hits: vec![],
             color: None,
         });

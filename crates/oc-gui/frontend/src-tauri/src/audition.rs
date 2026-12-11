@@ -301,6 +301,7 @@ pub(crate) fn factory_preset(
         params: params.to_vec(),
         effects: effects.to_vec(),
         extends: None,
+        bend_range: None,
     }
 }
 

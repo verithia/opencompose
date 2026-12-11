@@ -1218,6 +1218,7 @@ pub(crate) fn add_instrument_track_inner(
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
     let mut track = new_track(&track_name, &instrument_category, &instrument_name);
     track.preset = Some(preset_name);

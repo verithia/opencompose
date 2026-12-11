@@ -1071,6 +1071,7 @@ fn note_events(notes: &[TakeNote]) -> Result<Vec<ast::NoteEvent>, String> {
             duration: crate::commands::notes::editor_duration(beats)?,
             dynamics: None,
             velocity: Some(note.velocity),
+            channel: None,
             articulation: None,
             vibrato: None,
             expression: None,
@@ -1139,6 +1140,7 @@ fn commit(
                 events,
                 pedals: vec![],
                 hairpins: Vec::new(),
+                controllers: Vec::new(),
                 hits: vec![],
                 color: None,
             });
@@ -1791,6 +1793,7 @@ mod tests {
             events: vec![],
             pedals: vec![],
             hairpins: Vec::new(),
+            controllers: Vec::new(),
             hits: vec![],
             color: None,
         });

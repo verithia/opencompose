@@ -345,6 +345,7 @@ fn test_project_compatibility_reports_missing_external_resources() {
         )],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
 
     let report = build_project_compatibility_report(
@@ -390,6 +391,7 @@ fn test_project_compatibility_rejects_sitala_without_captured_kit_state() {
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     });
     let plugins = vec![oc_host::PluginInfo {
         id: "vst3:sitala".to_string(),
@@ -737,6 +739,7 @@ fn move_phrase_between_tracks_keeps_duration_and_events() {
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         channel: None,
     });
     project.tracks.push(from);
@@ -777,6 +780,7 @@ fn move_phrase_between_tracks_rejects_an_unknown_track() {
         events: vec![],
         pedals: vec![],
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         channel: None,
     });
     project.tracks.push(track);
@@ -798,6 +802,7 @@ fn move_inline_pattern_between_tracks_keeps_repeat_and_hits() {
             end: ast::BarBeat::new(2, 1, 0),
         }),
         repeat: 4,
+        controllers: Vec::new(),
         hits: vec![ast::HitEvent {
             drum: "kick".to_string(),
             position: ast::BeatPosition {
@@ -806,6 +811,7 @@ fn move_inline_pattern_between_tracks_keeps_repeat_and_hits() {
             },
             dynamics: None,
             velocity: None,
+            channel: None,
             articulation: None,
             modifiers: vec![],
         }],
@@ -843,6 +849,7 @@ fn move_inline_pattern_rejects_a_missing_range() {
         name: "main_beat".to_string(),
         time_range: None,
         repeat: 1,
+        controllers: Vec::new(),
         hits: vec![],
     });
     project.tracks.push(track);
@@ -1428,6 +1435,7 @@ fn preset(name: &str, source: &str, plugin: &str) -> ast::PresetDef {
         params: Vec::new(),
         effects: Vec::new(),
         extends: None,
+        bend_range: None,
     }
 }
 

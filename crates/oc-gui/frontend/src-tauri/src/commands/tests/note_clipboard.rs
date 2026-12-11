@@ -69,6 +69,7 @@ fn plain_note(start_beat: f64) -> NoteEvent {
         },
         dynamics: None,
         velocity: None,
+        channel: None,
         articulation: None,
         vibrato: None,
         expression: None,

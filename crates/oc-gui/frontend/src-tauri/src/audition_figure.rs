@@ -131,6 +131,7 @@ pub(crate) fn phrase_events_in(drums: bool, semitones: i16) -> Vec<NoteEvent> {
             },
             dynamics: None,
             velocity: Some(velocity),
+            channel: None,
             articulation: None,
             vibrato: None,
             expression: None,
