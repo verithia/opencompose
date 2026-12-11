@@ -263,37 +263,63 @@ static DRUMS: Patch = Patch {
     sound: Sound::DrumKit,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InstrumentFamily {
+#[derive(Clone, Copy)]
+enum SourceTemplate {
     Audio,
-    Keys,
-    Bass,
-    Strings,
-    Guitar,
-    Brass,
-    Lead,
-    Drums,
+    Patch(&'static Patch),
     Unknown,
 }
 
-fn instrument_family(instrument: &InstrumentPath) -> InstrumentFamily {
+/// Single owner for mapping an instrument path category to its default patch
+/// source template. Patch/source-capability queries derive from this mapping.
+fn source_template(instrument: &InstrumentPath) -> SourceTemplate {
     match instrument.category.trim().to_ascii_lowercase().as_str() {
-        "audio" => InstrumentFamily::Audio,
-        "piano" | "keys" => InstrumentFamily::Keys,
-        "bass" => InstrumentFamily::Bass,
-        "organ" | "strings" | "pad" | "vocal" | "woodwinds" => InstrumentFamily::Strings,
-        "guitar" | "percussion" => InstrumentFamily::Guitar,
-        "brass" => InstrumentFamily::Brass,
-        "lead" | "synth" | "fx" => InstrumentFamily::Lead,
-        "drums" | "drumkit" | "kit" => InstrumentFamily::Drums,
-        _ => InstrumentFamily::Unknown,
+        "audio" => SourceTemplate::Audio,
+        "piano" | "keys" => SourceTemplate::Patch(&KEYS),
+        "bass" => SourceTemplate::Patch(&BASS),
+        "organ" | "strings" | "pad" | "vocal" | "woodwinds" => SourceTemplate::Patch(&STRINGS),
+        "guitar" | "percussion" => SourceTemplate::Patch(&GUITAR),
+        "brass" => SourceTemplate::Patch(&BRASS),
+        "lead" | "synth" | "fx" => SourceTemplate::Patch(&LEAD),
+        "drums" | "drumkit" | "kit" => SourceTemplate::Patch(&DRUMS),
+        _ => SourceTemplate::Unknown,
     }
+}
+
+/// True when the instrument path names a drum family, independent of preset.
+pub fn is_drum_instrument(instrument: &InstrumentPath) -> bool {
+    matches!(
+        source_template(instrument),
+        SourceTemplate::Patch(patch) if matches!(patch.sound, Sound::DrumKit)
+    )
 }
 
 /// Plugin the default patch for a bare instrument family uses, without adding
 /// it to a document. Validation needs it to know what the track will play.
 pub fn default_patch_plugin(instrument: &InstrumentPath) -> Option<&'static str> {
     patch_for(instrument).map(|patch| patch.plugin)
+}
+
+/// The default preset a bare instrument family receives without adding it to a
+/// document. Boundaries can materialize the same source when they need a preset
+/// to carry a property such as `bend_range:`.
+pub fn default_preset_definition(instrument: &InstrumentPath) -> Option<PresetDef> {
+    let patch = patch_for(instrument)?;
+    Some(PresetDef {
+        name: patch.name.to_string(),
+        source: Some("builtin".into()),
+        plugin: Some(patch.plugin.into()),
+        program: None,
+        patch: None,
+        file: None,
+        root_note: None,
+        params: params(patch),
+        effects: Vec::new(),
+        extends: None,
+        create_from: None,
+        state: None,
+        bend_range: None,
+    })
 }
 
 /// What kind of sound source a track or pattern plays.
@@ -311,14 +337,23 @@ pub enum SourceKind {
     MidiSource,
 }
 
+impl Patch {
+    fn source_kind(&self) -> SourceKind {
+        match self.sound {
+            Sound::DrumKit => SourceKind::DrumKit,
+            Sound::Synth(_) => SourceKind::PitchedSynth,
+        }
+    }
+}
+
 /// Classify a source from its instrument and resolved preset metadata.
 pub fn source_kind(
     project: &Project,
     preset_name: Option<&str>,
     instrument: &InstrumentPath,
 ) -> SourceKind {
-    let family = instrument_family(instrument);
-    if family == InstrumentFamily::Audio {
+    let template = source_template(instrument);
+    if matches!(template, SourceTemplate::Audio) {
         return SourceKind::Audio;
     }
     if instrument.is_midi_only() {
@@ -339,16 +374,10 @@ pub fn source_kind(
             return SourceKind::MidiSource;
         }
     }
-    match family {
-        InstrumentFamily::Drums => SourceKind::DrumKit,
-        InstrumentFamily::Keys
-        | InstrumentFamily::Bass
-        | InstrumentFamily::Strings
-        | InstrumentFamily::Guitar
-        | InstrumentFamily::Brass
-        | InstrumentFamily::Lead => SourceKind::PitchedSynth,
-        InstrumentFamily::Audio => SourceKind::Audio,
-        InstrumentFamily::Unknown => SourceKind::MidiSource,
+    match template {
+        SourceTemplate::Audio => SourceKind::Audio,
+        SourceTemplate::Patch(patch) => patch.source_kind(),
+        SourceTemplate::Unknown => SourceKind::MidiSource,
     }
 }
 
@@ -477,23 +506,16 @@ pub(crate) fn track_instrument<'a>(
 
 fn known(instrument: &InstrumentPath) -> bool {
     !matches!(
-        instrument_family(instrument),
-        InstrumentFamily::Unknown | InstrumentFamily::Audio
+        source_template(instrument),
+        SourceTemplate::Unknown | SourceTemplate::Audio
     )
 }
 
 fn patch_for(instrument: &InstrumentPath) -> Option<&'static Patch> {
-    let patch = match instrument_family(instrument) {
-        InstrumentFamily::Keys => &KEYS,
-        InstrumentFamily::Bass => &BASS,
-        InstrumentFamily::Strings => &STRINGS,
-        InstrumentFamily::Guitar => &GUITAR,
-        InstrumentFamily::Brass => &BRASS,
-        InstrumentFamily::Lead => &LEAD,
-        InstrumentFamily::Drums => &DRUMS,
-        InstrumentFamily::Audio | InstrumentFamily::Unknown => return None,
-    };
-    Some(patch)
+    match source_template(instrument) {
+        SourceTemplate::Patch(patch) => Some(patch),
+        SourceTemplate::Audio | SourceTemplate::Unknown => None,
+    }
 }
 
 /// Reuse an identical preset already in the document; otherwise add one under a

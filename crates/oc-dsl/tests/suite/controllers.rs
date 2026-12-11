@@ -854,6 +854,20 @@ fn controller_tie_order_needs_no_epsilon_tolerance() {
 }
 
 #[test]
+fn triplet_cursor_tie_against_explicit_one_orders_controller_first() {
+    let source = "@project\n@track lead | instrument: synth/lead\n  @phrase p [1:1 - 2:1]\n    C4 16tht\n    D4 16tht\n    E4 16tht\n    F4 16tht\n    G4 16tht\n    A4 16tht\n    B4 q\n    @1 cc64 127\n";
+    let project = parse(source).unwrap();
+    let text = serialize(&project);
+    let body: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("cc64") || line.contains("B4"))
+        .collect();
+    assert_eq!(body, vec!["    @1 cc64 127", "    B4 q"], "{text}");
+    let once = serialize(&parse(&text).unwrap());
+    assert_eq!(once, text, "formatting stays byte-stable");
+}
+
+#[test]
 fn non_positive_bend_ranges_are_validation_errors() {
     for range in [0.0, -1.0, 97.0] {
         let mut project =

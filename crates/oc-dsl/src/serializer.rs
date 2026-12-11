@@ -1310,13 +1310,21 @@ fn push_note_group_line(
     out.push('\n');
 }
 
+const EVENT_TIE_TOLERANCE: f64 = 1e-9;
+
+fn controller_precedes_event(controller_start: f64, event_start: f64) -> bool {
+    (controller_start - event_start).abs() <= EVENT_TIE_TOLERANCE || controller_start < event_start
+}
+
 fn serialize_event_stream(events: &[NoteEvent], controllers: &[ControllerEvent], out: &mut String) {
     let mut sequential_beat = 0.0;
     let mut index = 0;
     let mut controller_index = 0;
     while index < events.len() || controller_index < controllers.len() {
         let emit_controller = match (events.get(index), controllers.get(controller_index)) {
-            (Some(event), Some(controller)) => controller.start_beat <= event.start_beat,
+            (Some(event), Some(controller)) => {
+                controller_precedes_event(controller.start_beat, event.start_beat)
+            }
             (None, Some(_)) => true,
             _ => false,
         };

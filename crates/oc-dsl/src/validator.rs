@@ -890,6 +890,16 @@ fn validate_preset(
             ),
         });
     }
+    if preset
+        .params
+        .iter()
+        .any(|(key, _)| key == "midi_bend_range")
+    {
+        errors.push(ValidationError::InvalidValue {
+            field: format!("preset '{}'.params.midi_bend_range", preset.name),
+            value: "set the preset's bend_range: instead".into(),
+        });
+    }
     validate_params(&format!("preset '{}'", preset.name), &preset.params, errors);
     if crate::serializer::is_kit_preset(preset) {
         validate_kit(preset, errors);
@@ -2204,6 +2214,12 @@ fn validate_track(
     );
     validate_hairpins(track, project, properties, errors);
     if let Some(params) = &track.engine_params {
+        if params.iter().any(|(key, _)| key == "midi_bend_range") {
+            errors.push(ValidationError::InvalidValue {
+                field: format!("track '{}'.engine_params.midi_bend_range", track.name),
+                value: "set the preset's bend_range: instead".into(),
+            });
+        }
         validate_params(
             &format!("track '{}'.engine_params", track.name),
             params,
