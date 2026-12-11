@@ -261,7 +261,8 @@ control_source_prop = {
 control_source_unknown_prop = { identifier ~ ":" ~ control_formula_value }
 
 control_from_prop = { "from" ~ ":" ~ control_tap }
-control_tap = { ("track" | "sidechain") ~ "(" ~ name ~ ")" | name }
+control_tap = { address | legacy_control_tap }
+legacy_control_tap = { ("track" | "sidechain") ~ "(" ~ name ~ ")" | name }
 
 control_attack_prop  = { "attack" ~ ":" ~ time_value }
 control_release_prop = { "release" ~ ":" ~ time_value }
@@ -294,10 +295,11 @@ control_link_content = {
 }
 
 control_link_source = { "from:" ~ control_link_source_value }
-control_link_source_value = { control_link_cc | control_link_macro | control_link_lane }
+control_link_source_value = { control_link_cc | control_link_macro | control_link_lane | control_link_declared }
 control_link_cc = { "cc" ~ "(" ~ integer ~ ("," ~ integer)? ~ ")" }
 control_link_macro = { "macro" ~ "(" ~ integer ~ ("," ~ name)? ~ ")" }
 control_link_lane = { "lane" ~ "(" ~ name ~ "," ~ name ~ ")" }
+control_link_declared = { name }
 
 // `->` is the fan-out row; its properties are a comma-separated list.
 control_link_target = { "->" ~ control_link_target_body }
@@ -305,19 +307,23 @@ control_link_target_body = {
     control_link_target_item ~ ("," ~ control_link_target_item)*
 }
 control_link_target_item = {
+    control_link_target_address_prop |
     control_link_track_prop |
     control_link_param_prop |
     control_link_formula_prop |
     automation_value_mapping |
-    control_link_smoothing
+    control_link_smoothing |
+    control_link_amount_prop
 }
+control_link_target_address_prop = { "target:" ~ address }
 control_link_track_prop = { "track:" ~ name }
 control_link_param_prop = { "param:" ~ control_link_param }
 control_link_formula_prop = { "formula:" ~ control_link_formula }
 control_link_param = { string_literal | control_link_param_key }
 control_link_param_key = @{ (ASCII_ALPHANUMERIC | "_" | "." | "-")+ }
 control_link_smoothing = { "smoothing:" ~ time_value }
-control_link_formula = @{ "linear" | "inverted" | "exponential" | "logarithmic" | "midi_unit" | "midi_centered" }
+control_link_amount_prop = { "amount:" ~ (percentage | number) }
+control_link_formula = @{ "linear" | "inverted" | "inverse" | "exponential" | "logarithmic" | "midi_unit" | "midi_centered" }
 
 // === Vocal Tune (stored per-note tuning decisions) ===
 
@@ -647,11 +653,16 @@ volume_prop = { "volume:" ~ db_value }
 pan_prop  = { "pan:" ~ signed_number }
 pan_law_prop = { "pan_law:" ~ pan_law_value }
 pan_law_value = { "auto" | "balance" }
-send_prop = { "send" ~ "(" ~ aux_source? ~ name ~ ":" ~ send_level ~ send_extra* ~ ")" }
+send_prop = { "send" ~ "(" ~ aux_source? ~ send_destination ~ ":" ~ (send_level | route_map) ~ send_extra* ~ ")" }
+send_destination = _{ route_destination }
 send_level = { db_value | percentage | number }
-send_extra = { "," ~ (send_tap | send_pan) }
-send_tap = { "pre" | "post" }
-send_pan = { "pan:" ~ signed_number }
+send_extra = { "," ~ (send_tap | send_tap_prop | send_pan | send_layout | send_scope | send_name) }
+send_tap = @{ ("pre" | "post") ~ !(ASCII_ALPHANUMERIC | "_") }
+send_tap_prop = { "tap" ~ ":" ~ route_tap_value }
+send_pan = { "pan" ~ ":" ~ signed_number }
+send_layout = { "layout" ~ ":" ~ name }
+send_scope = { "scope" ~ ":" ~ route_scope_value }
+send_name = { "name" ~ ":" ~ name }
 aux_source = { aux_ref ~ "->" }
 aux_ref = { name ~ "." ~ "out" ~ integer }
 track_mute_flag = @{ "mute" ~ !(ASCII_ALPHANUMERIC | "_") }
@@ -996,13 +1007,16 @@ hit_articulation_value = @{
 // === Automation ===
 
 automation_line = {
-    "automation:" ~ automation_target ~ automation_attr* ~ "{" ~ automation_points ~ "}"
+    "automation:" ~ automation_target ~ automation_tail* ~ "{" ~ automation_points ~ "}"
 }
 
-// `<effect>.<parameter>` addresses an effect; a bare name is an instrument lane.
-automation_target = @{ identifier ~ ("." ~ identifier)? }
+// Typed address targets and the pre-clip owner-relative lane spelling.
+automation_target = { address | legacy_automation_target }
+legacy_automation_target = @{ identifier ~ ("." ~ identifier)? }
+automation_tail = _{ automation_attr | "," }
 
 automation_attr = _{
+    automation_hold |
     automation_playlist_lane |
     automation_ppq |
     automation_time_range |
@@ -1020,6 +1034,7 @@ automation_attr = _{
 }
 
 automation_playlist_lane = { "playlist_lane=" ~ integer }
+automation_hold = { "hold" ~ !(ASCII_ALPHANUMERIC | "_") }
 automation_ppq = { "[" ~ "ppq=" ~ integer ~ "]" }
 
 // `[start - end]` makes the lane a clip that writes only inside the span.
@@ -1123,8 +1138,28 @@ bus_content = {
 }
 
 routes_line = {
-    "routes:" ~ "[" ~ name_list? ~ "]"
+    "routes:" ~ "[" ~ route_list? ~ "]"
 }
+route_list = { route_item ~ ("," ~ route_item)* }
+route_item = { route_destination ~ (":" ~ (route_level_value | route_map))? }
+route_destination = ${ route_destination_root ~ address_segment* }
+route_destination_root = _{ route_bus_root | route_clip_root | master_root | route_bare_bus }
+route_bus_root = { "bus" ~ "(" ~ address_name ~ ")" }
+route_clip_root = { "clip" ~ "(" ~ address_name ~ ")" }
+route_bare_bus = { string_literal | address_ident }
+route_level_value = { db_value | percentage | number }
+route_map = { "{" ~ (route_map_entry ~ ("," ~ route_map_entry)*)? ~ "}" }
+route_map_entry = _{ route_level_prop | route_tap_prop | route_pan_prop | route_layout_prop | route_scope_prop | route_name_prop }
+route_level_prop = { "level" ~ ":" ~ route_level_value }
+route_tap_prop = { "tap" ~ ":" ~ route_tap_value }
+route_tap_value = @{ identifier ~ !(ASCII_ALPHANUMERIC | "_") }
+route_pan_prop = { "pan" ~ ":" ~ signed_number }
+route_layout_prop = { "layout" ~ ":" ~ name }
+route_scope_prop = { "scope" ~ ":" ~ route_scope_value }
+route_scope_value = { route_scope_placement | route_scope_word }
+route_scope_placement = { "placement" ~ "(" ~ name ~ ")" }
+route_scope_word = @{ identifier ~ !(ASCII_ALPHANUMERIC | "_") }
+route_name_prop = { "name" ~ ":" ~ name }
 
 // One route into a device input of the owner's effect chain. The kind is
 // `audio` when omitted; `control` carries a @control_source reading and is
@@ -1207,6 +1242,29 @@ key_value_pair = {
 
 // Physical plugin parameter namespaces (including numbered modulation slots).
 param_key = @{ identifier ~ ("." ~ (ASCII_ALPHANUMERIC | "_")+)* }
+
+// === Typed Addresses ===
+//
+// Compound atomic so no implicit whitespace or comments appear inside one
+// address. A quoted name keeps spaces and punctuation; hosted parameters bind
+// by `#id` and keep their label display-only.
+
+address = ${ address_root ~ address_segment* }
+address_root = _{ preset_root | clip_root | bus_root | master_root }
+preset_root = { "preset" ~ "(" ~ address_name ~ ")" }
+clip_root = { "clip" ~ "(" ~ address_name ~ ")" }
+bus_root = { "bus" ~ "(" ~ address_name ~ ")" }
+master_root = { "master" ~ !(ASCII_ALPHANUMERIC | "_" | "/" | "-") }
+address_name = _{ string_literal | address_ident }
+address_ident = @{ (ASCII_ALPHA | "_" | "/") ~ (ASCII_ALPHANUMERIC | "_" | "/" | "-")* }
+address_segment = _{ "." ~ address_part }
+address_part = _{ address_hosted_param | address_out_segment | address_fx_segment | address_to_segment | address_name }
+address_hosted_param = { string_literal ~ "#" ~ integer }
+address_out_segment = { "out" ~ "(" ~ address_out_selector ~ ")" }
+address_out_selector = _{ string_literal | address_ident | integer }
+address_fx_segment = { "fx" ~ address_fx_position | "fx" ~ "(" ~ address_name ~ ")" }
+address_fx_position = @{ ASCII_DIGIT+ }
+address_to_segment = { "to" ~ "(" ~ address_name ~ ("#" ~ address_name)? ~ ")" }
 
 // === Primitive Value Types ===
 

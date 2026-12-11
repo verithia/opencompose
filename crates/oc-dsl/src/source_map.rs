@@ -50,6 +50,8 @@ pub enum ReferenceKind {
     BusRoute,
     GroupMember,
     ControlTap,
+    AutomationTarget,
+    ControlLinkTarget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -350,6 +352,14 @@ impl ParsedDocument {
     /// Validate this exact AST while retaining check-emitted location subjects.
     pub fn validation_diagnostics(&self) -> Vec<crate::diagnostics::ValidationDiagnostic> {
         crate::validator::validate_diagnostics(&self.project)
+    }
+    /// Validate this exact AST, keeping both errors and non-fatal warnings.
+    pub fn validation_report(&self) -> crate::diagnostics::ValidationReport {
+        crate::validator::validate_report(&self.project)
+    }
+    /// Non-fatal validation warnings for this exact AST.
+    pub fn validation_warnings(&self) -> Vec<crate::diagnostics::ValidationWarning> {
+        self.validation_report().warnings
     }
     /// The parsed project.
     pub fn project(&self) -> &Project {

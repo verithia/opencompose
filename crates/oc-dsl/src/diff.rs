@@ -1199,6 +1199,7 @@ mod tests {
             });
             project.buses.push(Bus {
                 routes_explicit: false,
+                route_entries: Vec::new(),
                 name: name.into(),
                 routes: Vec::new(),
                 effects: Vec::new(),

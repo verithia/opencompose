@@ -140,7 +140,8 @@ pub fn normalize_control(source: &ControlLinkSource, raw: f64) -> f64 {
         ControlLinkSource::MidiCc { .. } => (raw / 127.0).clamp(0.0, 1.0),
         ControlLinkSource::Macro { .. }
         | ControlLinkSource::PresetMacro { .. }
-        | ControlLinkSource::Lane { .. } => raw.clamp(0.0, 1.0),
+        | ControlLinkSource::Lane { .. }
+        | ControlLinkSource::ControlSource { .. } => raw.clamp(0.0, 1.0),
     }
 }
 
@@ -153,7 +154,9 @@ mod tests {
         ControlLinkTarget {
             track: "Lead".into(),
             param: param.into(),
+            address: None,
             formula,
+            amount: None,
             value_mapping: None,
             smoothing_ms,
         }

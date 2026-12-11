@@ -231,6 +231,7 @@ fn insert_link(inner: &mut AppStateInner, source: ControlLinkSource) -> usize {
             format!("macro{index}_{}", sanitize(preset))
         }
         ControlLinkSource::Lane { track, .. } => format!("lane_{}", sanitize(track)),
+        ControlLinkSource::ControlSource { name } => format!("source_{}", sanitize(name)),
     };
     let mut name = base.clone();
     let mut suffix = 2;

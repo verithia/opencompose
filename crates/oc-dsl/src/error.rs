@@ -231,4 +231,39 @@ pub enum ValidationError {
         lane: String,
         reason: String,
     },
+
+    #[error("Invalid address target '{target}' in {owner}: {reason}")]
+    InvalidAddress {
+        owner: String,
+        target: String,
+        reason: String,
+    },
+
+    #[error("Invalid route map on '{destination}' in {owner}: {reason}")]
+    InvalidRouteMap {
+        owner: String,
+        destination: String,
+        reason: String,
+    },
+
+    #[error("Duplicate route destination '{destination}' in {owner}: {reason}")]
+    DuplicateRouteDestination {
+        owner: String,
+        destination: String,
+        reason: String,
+    },
+
+    #[error("Duplicate route name '{name}' in {owner}")]
+    DuplicateRouteName { owner: String, name: String },
+
+    #[error(
+        "Automation overlap in {owner}: lanes {first} and {second} overlap on '{target}'{aliases}; one target is driven by one lane at a time"
+    )]
+    AutomationOverlap {
+        owner: String,
+        target: String,
+        first: String,
+        second: String,
+        aliases: String,
+    },
 }

@@ -89,7 +89,9 @@ fn target(track: &str, param: &str, formula: LinkFormula, smoothing_ms: u32) -> 
     ControlLinkTarget {
         track: track.into(),
         param: param.into(),
+        address: None,
         formula,
+        amount: None,
         value_mapping: None,
         smoothing_ms,
     }

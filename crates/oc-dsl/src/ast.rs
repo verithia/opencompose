@@ -10,6 +10,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::address::{
+    Address, ControlTapAddress, ParameterIdentity, RouteDestination, RouteEntry, RouteScope,
+    RouteTap,
+};
 use crate::position::Position;
 
 // ============================================================================
@@ -1831,6 +1835,34 @@ pub struct Send {
     /// Balance at the bus input, -1.0 (left) to 1.0 (right); 0.0 is unity.
     #[serde(default)]
     pub pan: f64,
+    /// Typed route destination when the send uses an address; plain bus sends
+    /// keep the legacy `target` projection and leave this absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<RouteDestination>,
+    /// Declared tap point; `pre_fader` stays the engine projection for the
+    /// existing post/pre paths.
+    #[serde(default)]
+    pub tap: RouteTap,
+    /// Declared layout map name, or None for the source layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// Receiver scope for a sidechain route.
+    #[serde(default)]
+    pub scope: RouteScope,
+    /// Route identity when two routes share a destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Send {
+    /// Effective tap point, keeping the legacy `pre_fader` projection aligned
+    /// with programmatic AST edits that only set `pre_fader`.
+    pub fn effective_tap(&self) -> RouteTap {
+        match self.tap {
+            RouteTap::Post if self.pre_fader => RouteTap::Pre,
+            tap => tap,
+        }
+    }
 }
 
 /// A plugin output bus named as `<owner>.outN` on the hosting track.
@@ -2648,6 +2680,9 @@ pub struct ControlSource {
     pub name: String,
     /// Track whose post-insert, pre-fader audio feeds the detector.
     pub source_track: String,
+    /// Typed output tap address for the pre-clip-model forms that resolve now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap: Option<ControlTapAddress>,
     /// One-pole attack time constant in seconds.
     pub attack: f64,
     /// One-pole release time constant in seconds.
@@ -2775,6 +2810,8 @@ pub enum ControlLinkSource {
     PresetMacro { preset: String, index: u8 },
     /// An automation lane on a track; its normalized value is the control.
     Lane { track: String, param: String },
+    /// A declared `@control_source` consumed by name.
+    ControlSource { name: String },
 }
 
 fn default_midi_channel() -> u8 {
@@ -2916,11 +2953,19 @@ impl std::str::FromStr for LinkFormula {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct ControlLinkTarget {
     /// Track that owns the parameter, or a bus for an effect lane link.
+    /// This is the legacy projection used by existing engine readers; the
+    /// typed `address` is authoritative when present.
     pub track: String,
     /// Parameter key: an engine parameter or a hosted plugin parameter name.
     pub param: String,
+    /// Typed address target written as `target:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<Address>,
     #[serde(default)]
     pub formula: LinkFormula,
+    /// Optional modulation amount from the spec's control-link row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
     /// Transfer the formula's normalized output to a mixer effect's units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_mapping: Option<AutomationValueMapping>,
@@ -2932,12 +2977,16 @@ pub struct ControlLinkTarget {
 impl ControlLinkTarget {
     /// Whether a link can drive an effect on a track or bus.
     pub fn is_mixer_effect_target(&self, source: &ControlLinkSource) -> bool {
+        let is_effect_target = match &self.address {
+            Some(address) => address.effect_selector().is_some(),
+            None => crate::automation::effect_lane(&self.param).is_some(),
+        };
         matches!(
             source,
             ControlLinkSource::Lane { .. }
                 | ControlLinkSource::MidiCc { .. }
                 | ControlLinkSource::PresetMacro { .. }
-        ) && crate::automation::effect_lane(&self.param).is_some()
+        ) && is_effect_target
     }
 
     /// Validate a target transfer independently of its current lane content.
@@ -2946,10 +2995,16 @@ impl ControlLinkTarget {
         let Some(mapping) = self.value_mapping else {
             return Ok(());
         };
-        if !self.is_mixer_effect_target(source)
-            || crate::automation::effect_lane(&self.param)
-                .is_none_or(|(_, param)| param == SlotControl::ENABLED_ID)
-        {
+        let parameter_is_enabled = match &self.address {
+            Some(address) => matches!(
+                address.parameter_identity(),
+                Some(ParameterIdentity::SchemaPath(parts))
+                    if parts.join(".") == SlotControl::ENABLED_ID
+            ),
+            None => crate::automation::effect_lane(&self.param)
+                .is_some_and(|(_, param)| param == SlotControl::ENABLED_ID),
+        };
+        if !self.is_mixer_effect_target(source) || parameter_is_enabled {
             return Err(
                 "value mapping requires a control source for a numeric mixer effect parameter"
                     .into(),
@@ -2996,7 +3051,13 @@ pub struct AutomationLane {
     /// Value transfer after conversion to the recipient domain and interpolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_mapping: Option<AutomationValueMapping>,
-    pub param: String, // parameter name
+    pub param: String, // parameter name or legacy lane spelling
+    /// Typed address target when the lane is written with an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<Address>,
+    /// `hold` retains the terminal curve value across later occurrences.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hold: bool,
     /// Original arrangement row of a scoped automation clip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playlist_lane: Option<std::num::NonZeroU16>,
@@ -3318,10 +3379,16 @@ pub enum GainInterpolation {
 pub struct Bus {
     pub name: String,
     /// Outgoing bus/master targets. Empty means master for compatibility.
+    /// This is the projection existing engine and GUI readers use; routes with
+    /// map controls or sidechain receivers also live in `route_entries`.
     pub routes: Vec<String>,
     /// True when the document writes `routes:`; distinguishes omitted from `routes: []`.
     #[serde(default)]
     pub routes_explicit: bool,
+    /// Typed route list when any item carries map controls, a name or a
+    /// sidechain receiver. Empty for plain legacy route lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_entries: Vec<RouteEntry>,
     pub effects: Vec<Effect>,
     #[serde(default)]
     pub gain_automation: Vec<GainAutomation>,
@@ -3344,6 +3411,7 @@ impl PartialEq for Bus {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
             && self.routes == other.routes
+            && self.route_entries == other.route_entries
             && (self.routes_explicit == other.routes_explicit || !self.routes.is_empty())
             && self.effects == other.effects
             && self.gain_automation == other.gain_automation

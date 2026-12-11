@@ -34,6 +34,7 @@
 //! assert_eq!(project.tracks[0].phrases[0].events.len(), 3);
 //! ```
 
+pub mod address;
 pub mod ai;
 pub mod arrangement;
 pub mod ast;

@@ -115,6 +115,7 @@ fn test_apply_bus_mix_updates_only_the_named_bus() {
     project.buses = vec![
         ast::Bus {
             routes_explicit: false,
+            route_entries: Vec::new(),
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "reverb".to_string(),
@@ -127,6 +128,7 @@ fn test_apply_bus_mix_updates_only_the_named_bus() {
         },
         ast::Bus {
             routes_explicit: false,
+            route_entries: Vec::new(),
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "delay".to_string(),
@@ -160,6 +162,11 @@ fn test_remove_bus_references_cleans_tracks_and_bus_routes() {
             source: None,
             pre_fader: false,
             pan: 0.0,
+            destination: None,
+            tap: Default::default(),
+            layout: None,
+            scope: Default::default(),
+            name: None,
         },
         ast::Send {
             target: "delay".to_string(),
@@ -167,12 +174,18 @@ fn test_remove_bus_references_cleans_tracks_and_bus_routes() {
             source: None,
             pre_fader: false,
             pan: 0.0,
+            destination: None,
+            tap: Default::default(),
+            layout: None,
+            scope: Default::default(),
+            name: None,
         },
     ];
     project.tracks.push(track);
     project.buses = vec![
         ast::Bus {
             routes_explicit: false,
+            route_entries: Vec::new(),
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "reverb".to_string(),
@@ -185,6 +198,7 @@ fn test_remove_bus_references_cleans_tracks_and_bus_routes() {
         },
         ast::Bus {
             routes_explicit: false,
+            route_entries: Vec::new(),
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "delay".to_string(),
@@ -211,6 +225,7 @@ fn test_remove_bus_references_rejects_unknown_bus_without_mutation() {
     let mut project = default_project();
     project.buses.push(ast::Bus {
         routes_explicit: false,
+        route_entries: Vec::new(),
         gain_automation: Vec::new(),
         automation: Vec::new(),
         name: "reverb".to_string(),
@@ -236,6 +251,7 @@ fn test_set_bus_routes_accepts_dag_and_rejects_cycle_without_mutation() {
     project.buses = vec![
         ast::Bus {
             routes_explicit: false,
+            route_entries: Vec::new(),
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "room".to_string(),
@@ -248,6 +264,7 @@ fn test_set_bus_routes_accepts_dag_and_rejects_cycle_without_mutation() {
         },
         ast::Bus {
             routes_explicit: false,
+            route_entries: Vec::new(),
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "glue".to_string(),
@@ -275,6 +292,7 @@ fn test_send_mutations_reject_a_cyclic_bus_graph() {
     project.buses = vec![
         ast::Bus {
             routes_explicit: false,
+            route_entries: Vec::new(),
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "room".to_string(),
@@ -287,6 +305,7 @@ fn test_send_mutations_reject_a_cyclic_bus_graph() {
         },
         ast::Bus {
             routes_explicit: false,
+            route_entries: Vec::new(),
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "glue".to_string(),

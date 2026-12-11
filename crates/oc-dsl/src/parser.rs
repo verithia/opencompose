@@ -13,6 +13,10 @@ use std::collections::HashSet;
 use pest::Parser;
 use pest_derive::Parser;
 
+use crate::address::{
+    ControlTapAddress, RouteDestination, RouteEntry, RouteLevel, RouteScope, RouteTap,
+    SidechainOwner,
+};
 use crate::ast::*;
 use crate::error::ParseError;
 use crate::position::{Position, PositionContext, parse_position_inner};
@@ -476,6 +480,59 @@ fn parse_time_range(pair: &Pair, env: &ParseEnv) -> Result<TimeRange, ParseError
 
 fn parse_time_range_pair(pair: Pair, env: &ParseEnv) -> Result<TimeRange, ParseError> {
     parse_time_range(&pair, env)
+}
+
+/// Locate an address parse failure inside one compound-atomic token. Address
+/// tokens cannot contain a newline, so only the column advances.
+fn located_address_error(pair: &Pair, error: crate::address::AddressParseError) -> ParseError {
+    let (line, col) = pair.line_col();
+    let raw = pair.as_str();
+    let offset = error.byte_offset.min(raw.len());
+    let offset = if raw.is_char_boundary(offset) {
+        offset
+    } else {
+        let mut next = offset;
+        while next < raw.len() && !raw.is_char_boundary(next) {
+            next += 1;
+        }
+        next
+    };
+    let col = col + raw[..offset].chars().count();
+    ParseError::Syntax {
+        line,
+        col,
+        message: error.message,
+    }
+}
+
+fn child_address_pair<'a>(pair: &Pair<'a>) -> Option<Pair<'a>> {
+    if pair.as_rule() == Rule::address {
+        return Some(pair.clone());
+    }
+    pair.clone()
+        .into_inner()
+        .find(|child| child.as_rule() == Rule::address)
+}
+
+fn parse_address_from(pair: &Pair) -> Result<crate::address::Address, ParseError> {
+    let address = child_address_pair(pair).unwrap_or_else(|| pair.clone());
+    crate::address::parse_address(address.as_str())
+        .map_err(|error| located_address_error(&address, error))
+}
+
+fn parse_route_destination_from(
+    pair: &Pair,
+) -> Result<crate::address::RouteDestination, ParseError> {
+    let destination = if pair.as_rule() == Rule::route_destination {
+        pair.clone()
+    } else {
+        pair.clone()
+            .into_inner()
+            .find(|child| child.as_rule() == Rule::route_destination)
+            .unwrap_or_else(|| pair.clone())
+    };
+    crate::address::parse_route_destination(destination.as_str())
+        .map_err(|error| located_address_error(&destination, error))
 }
 
 /// Whether a complete parameter key can be written without escaping in DSL.
@@ -2707,6 +2764,7 @@ const CONTROL_SOURCE_FIELDS: &str =
 
 struct ControlSourceDraft {
     source_track: Option<String>,
+    tap: Option<ControlTapAddress>,
     attack: Option<f64>,
     release: Option<f64>,
     lfo: Option<ControlLfo>,
@@ -2722,6 +2780,7 @@ fn parse_control_source(pair: Pair) -> Result<ControlSource, ParseError> {
     let mut name = String::new();
     let mut draft = ControlSourceDraft {
         source_track: None,
+        tap: None,
         attack: None,
         release: None,
         lfo: None,
@@ -2762,6 +2821,7 @@ fn parse_control_source(pair: Pair) -> Result<ControlSource, ParseError> {
     Ok(ControlSource {
         name,
         source_track,
+        tap: draft.tap,
         attack,
         release,
         lfo: draft.lfo,
@@ -2797,10 +2857,13 @@ fn apply_control_source_prop(
     match field.as_rule() {
         Rule::control_from_prop => {
             let tap = field.clone().into_inner().next().expect("control tap");
-            let Some(track) = parse_control_tap(tap) else {
-                return Err(unsupported(field, "`from:` needs a track name".to_string()));
-            };
-            draft.source_track = Some(track);
+            match parse_control_tap(tap) {
+                Ok((track, address)) => {
+                    draft.source_track = Some(track);
+                    draft.tap = address;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Rule::control_attack_prop => {
             draft.attack = Some(parse_time_value(field.into_inner().next().unwrap()));
@@ -2850,10 +2913,36 @@ fn apply_control_source_prop(
     Ok(())
 }
 
-fn parse_control_tap(pair: Pair) -> Option<String> {
-    pair.into_inner()
-        .find(|inner| matches!(inner.as_rule(), Rule::identifier | Rule::string_literal))
-        .map(name_of)
+fn parse_control_tap(pair: Pair) -> Result<(String, Option<ControlTapAddress>), ParseError> {
+    let (line, col) = pair.line_col();
+    let inner = pair.into_inner().next().expect("control tap");
+    match inner.as_rule() {
+        Rule::address => {
+            let tap = crate::address::parse_tap_address(inner.as_str())
+                .map_err(|error| located_address_error(&inner, error))?;
+            let source_track = match &tap {
+                ControlTapAddress::Clip { clip, .. } => clip.clone(),
+            };
+            Ok((source_track, Some(tap)))
+        }
+        Rule::legacy_control_tap => {
+            let name = inner
+                .into_inner()
+                .find(|value| matches!(value.as_rule(), Rule::identifier | Rule::string_literal))
+                .map(name_of)
+                .ok_or_else(|| ParseError::Syntax {
+                    line,
+                    col,
+                    message: "`from:` needs a track name".into(),
+                })?;
+            Ok((name, None))
+        }
+        _ => Err(ParseError::Syntax {
+            line,
+            col,
+            message: "`from:` needs a track name or a clip output tap".into(),
+        }),
+    }
 }
 
 fn parse_control_lfo(pair: Pair) -> Result<Option<ControlLfo>, ParseError> {
@@ -3374,6 +3463,211 @@ fn parse_route_line(pair: Pair) -> Result<InputRoute, ParseError> {
     })
 }
 
+#[derive(Default)]
+struct RouteMapValues {
+    level: Option<RouteLevel>,
+    tap: Option<RouteTap>,
+    pan: Option<f64>,
+    layout: Option<String>,
+    scope: Option<RouteScope>,
+    name: Option<String>,
+}
+
+fn parse_route_level_value(pair: Pair) -> RouteLevel {
+    let value = if pair.as_rule() == Rule::route_level_value || pair.as_rule() == Rule::send_level {
+        pair.into_inner().next().expect("route level value")
+    } else {
+        pair
+    };
+    match value.as_rule() {
+        Rule::db_value => RouteLevel {
+            amount: 10.0_f64.powf(parse_db_value(value) / 20.0),
+            percent: None,
+        },
+        Rule::percentage => {
+            let percent = parse_percentage(value);
+            RouteLevel {
+                amount: percent / 100.0,
+                percent: Some(percent),
+            }
+        }
+        _ => RouteLevel {
+            amount: value.as_str().parse::<f64>().unwrap_or(0.0),
+            percent: None,
+        },
+    }
+}
+
+fn parse_route_scope_value(pair: Pair) -> Result<RouteScope, ParseError> {
+    let fallback = pair.clone();
+    let inner = pair.into_inner().next().unwrap_or(fallback);
+    match inner.as_rule() {
+        Rule::route_scope_placement => {
+            let name = inner
+                .into_inner()
+                .find(|value| matches!(value.as_rule(), Rule::identifier | Rule::string_literal))
+                .map(name_of)
+                .unwrap_or_default();
+            Ok(RouteScope::Placement(name))
+        }
+        Rule::route_scope_word | Rule::identifier => {
+            let (line, col) = inner.line_col();
+            if inner.as_str() == "all" {
+                Ok(RouteScope::All)
+            } else {
+                Err(ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!(
+                        "unknown route scope `{}`; write `all` or `placement(<name>)`",
+                        inner.as_str()
+                    ),
+                })
+            }
+        }
+        _ => Ok(RouteScope::All),
+    }
+}
+
+fn parse_route_map(pair: Pair) -> Result<RouteMapValues, ParseError> {
+    let mut values = RouteMapValues::default();
+    let mut seen = HashSet::new();
+    let entries: Vec<Pair> = pair
+        .into_inner()
+        .flat_map(|child| {
+            if child.as_rule() == Rule::route_map_entry {
+                child.into_inner().collect::<Vec<_>>()
+            } else {
+                vec![child]
+            }
+        })
+        .collect();
+    for entry in entries {
+        let key = match entry.as_rule() {
+            Rule::route_level_prop => "level",
+            Rule::route_tap_prop => "tap",
+            Rule::route_pan_prop => "pan",
+            Rule::route_layout_prop => "layout",
+            Rule::route_scope_prop => "scope",
+            Rule::route_name_prop => "name",
+            _ => continue,
+        };
+        mark_once(&mut seen, &entry, key)?;
+        let (line, col) = entry.line_col();
+        let value = entry.into_inner().next();
+        match key {
+            "level" => {
+                values.level = Some(parse_route_level_value(value.expect("route level")));
+            }
+            "tap" => {
+                let raw = value.expect("route tap");
+                let keyword = raw.as_str();
+                values.tap =
+                    Some(
+                        RouteTap::from_keyword(keyword).ok_or_else(|| ParseError::Syntax {
+                            line,
+                            col,
+                            message: format!(
+                                "unknown route tap `{keyword}`; write `post`, `pre` or `pre_fx`"
+                            ),
+                        })?,
+                    );
+            }
+            "pan" => {
+                let value = value.expect("route pan");
+                let raw_owned = value.as_str().to_string();
+                let raw = value
+                    .into_inner()
+                    .next()
+                    .map(|n| n.as_str().to_string())
+                    .unwrap_or(raw_owned);
+                values.pan = Some(raw.parse::<f64>().unwrap_or(0.0));
+            }
+            "layout" => {
+                values.layout = value.map(name_of);
+            }
+            "scope" => {
+                values.scope = Some(parse_route_scope_value(value.expect("route scope"))?);
+            }
+            "name" => {
+                values.name = value.map(name_of);
+            }
+            _ => {}
+        }
+    }
+    Ok(values)
+}
+
+fn apply_route_map(values: RouteMapValues, entry: &mut RouteEntry) {
+    if let Some(level) = values.level {
+        entry.level = level;
+    }
+    if let Some(tap) = values.tap {
+        entry.tap = tap;
+    }
+    if let Some(pan) = values.pan {
+        entry.pan = pan;
+    }
+    if let Some(layout) = values.layout {
+        entry.layout = Some(layout);
+    }
+    if let Some(scope) = values.scope {
+        entry.scope = scope;
+    }
+    if let Some(name) = values.name {
+        entry.name = Some(name);
+    }
+}
+
+fn parse_route_item(pair: Pair) -> Result<RouteEntry, ParseError> {
+    let mut parts = pair.into_inner();
+    let destination_pair = parts.next().expect("route destination");
+    let destination = parse_route_destination_from(&destination_pair)?;
+    let mut entry = RouteEntry::plain(destination);
+    if let Some(value) = parts.next() {
+        match value.as_rule() {
+            Rule::route_level_value => entry.level = parse_route_level_value(value),
+            Rule::route_map => {
+                let values = parse_route_map(value)?;
+                apply_route_map(values, &mut entry);
+            }
+            _ => {}
+        }
+    }
+    Ok(entry)
+}
+
+fn route_projection(entry: &RouteEntry) -> Option<String> {
+    match &entry.destination {
+        RouteDestination::Master => Some("master".to_string()),
+        RouteDestination::Bus(name) => Some(name.clone()),
+        RouteDestination::Sidechain { .. } => None,
+    }
+}
+
+fn parse_routes_line(pair: Pair) -> Result<(Vec<String>, Vec<RouteEntry>), ParseError> {
+    let mut entries = Vec::new();
+    for child in pair.into_inner() {
+        if child.as_rule() == Rule::route_list {
+            for item in child.into_inner() {
+                if item.as_rule() == Rule::route_item {
+                    entries.push(parse_route_item(item)?);
+                }
+            }
+        }
+    }
+    let all_plain = entries.iter().all(|entry| {
+        entry.is_plain()
+            && matches!(
+                entry.destination,
+                RouteDestination::Bus(_) | RouteDestination::Master
+            )
+    });
+    let routes: Vec<String> = entries.iter().filter_map(route_projection).collect();
+    let route_entries = if all_plain { Vec::new() } else { entries };
+    Ok((routes, route_entries))
+}
+
 fn parse_mix_line(
     pair: Pair,
     mix: &mut MixState,
@@ -3438,10 +3732,14 @@ fn apply_mix_property(
         }
         Rule::send_prop => {
             let mut source = None;
-            let mut target = String::new();
+            let mut destination = RouteDestination::Bus(String::new());
             let mut amount = 0.0;
             let mut pre_fader = false;
+            let mut tap = RouteTap::Post;
             let mut pan = 0.0;
+            let mut layout = None;
+            let mut scope = RouteScope::All;
+            let mut name = None;
             for part in inner.into_inner() {
                 match part.as_rule() {
                     Rule::aux_source => {
@@ -3459,16 +3757,34 @@ fn apply_mix_property(
                         }
                         source = Some(SendSource { owner, output });
                     }
-                    Rule::identifier | Rule::string_literal if target.is_empty() => {
-                        target = name_of(part);
+                    Rule::route_destination => {
+                        destination = parse_route_destination_from(&part)?;
                     }
                     Rule::send_level => {
-                        let value = part.into_inner().next().unwrap();
-                        amount = match value.as_rule() {
-                            Rule::percentage => parse_percentage(value) / 100.0,
-                            Rule::db_value => 10.0_f64.powf(parse_db_value(value) / 20.0),
-                            _ => value.as_str().parse::<f64>().unwrap_or(0.0),
-                        };
+                        let level = parse_route_level_value(part);
+                        amount = level.amount;
+                    }
+                    Rule::route_map => {
+                        let values = parse_route_map(part)?;
+                        if let Some(level) = values.level {
+                            amount = level.amount;
+                        }
+                        if let Some(value) = values.tap {
+                            tap = value;
+                            pre_fader = value == RouteTap::Pre;
+                        }
+                        if let Some(value) = values.pan {
+                            pan = value;
+                        }
+                        if values.layout.is_some() {
+                            layout = values.layout;
+                        }
+                        if let Some(value) = values.scope {
+                            scope = value;
+                        }
+                        if values.name.is_some() {
+                            name = values.name;
+                        }
                     }
                     Rule::send_extra => {
                         let Some(extra) = part.into_inner().next() else {
@@ -3477,10 +3793,41 @@ fn apply_mix_property(
                         match extra.as_rule() {
                             Rule::send_tap => {
                                 pre_fader = extra.as_str() == "pre";
+                                tap = if pre_fader {
+                                    RouteTap::Pre
+                                } else {
+                                    RouteTap::Post
+                                };
+                            }
+                            Rule::send_tap_prop => {
+                                let value = extra.into_inner().next().expect("send tap value");
+                                let keyword = value.as_str();
+                                tap = RouteTap::from_keyword(keyword).ok_or_else(|| {
+                                    let (line, col) = value.line_col();
+                                    ParseError::Syntax {
+                                        line,
+                                        col,
+                                        message: format!(
+                                            "unknown send tap `{keyword}`; write `post`, `pre` or `pre_fx`"
+                                        ),
+                                    }
+                                })?;
+                                pre_fader = tap == RouteTap::Pre;
                             }
                             Rule::send_pan => {
                                 let number = extra.into_inner().next().unwrap();
                                 pan = number.as_str().parse::<f64>().unwrap_or(0.0);
+                            }
+                            Rule::send_layout => {
+                                layout = extra.into_inner().next().map(name_of);
+                            }
+                            Rule::send_scope => {
+                                scope = parse_route_scope_value(
+                                    extra.into_inner().next().expect("send scope"),
+                                )?;
+                            }
+                            Rule::send_name => {
+                                name = extra.into_inner().next().map(name_of);
                             }
                             _ => {}
                         }
@@ -3488,12 +3835,29 @@ fn apply_mix_property(
                     _ => {}
                 }
             }
+            let (target, stored_destination) = match destination {
+                RouteDestination::Bus(bus) if bus != "master" => (bus, None),
+                RouteDestination::Master => ("master".to_string(), Some(RouteDestination::Master)),
+                RouteDestination::Bus(bus) => (bus.clone(), Some(RouteDestination::Bus(bus))),
+                RouteDestination::Sidechain { ref owner, .. } => {
+                    let projected = match owner {
+                        SidechainOwner::Bus(bus) => bus.clone(),
+                        SidechainOwner::Clip { clip, .. } => clip.clone(),
+                    };
+                    (projected, Some(destination))
+                }
+            };
             mix.sends.push(Send {
                 target,
                 amount,
                 source,
                 pre_fader,
                 pan,
+                destination: stored_destination,
+                tap,
+                layout,
+                scope,
+                name,
             });
         }
         Rule::display_name_prop => {
@@ -4874,6 +5238,8 @@ fn parse_drum_articulation(pair: Pair) -> Result<DrumArticulation, ParseError> {
 
 fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseError> {
     let mut param = String::new();
+    let mut address = None;
+    let mut hold = false;
     let mut playlist_lane = None;
     let mut time_range = None;
     let mut muted = false;
@@ -4887,7 +5253,22 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
-            Rule::automation_target => param = inner.as_str().to_string(),
+            Rule::automation_target => {
+                if let Some(target) = child_address_pair(&inner) {
+                    let parsed = parse_address_from(&target)?;
+                    param = parsed.canonical_text();
+                    address = Some(parsed);
+                } else {
+                    let legacy = inner
+                        .clone()
+                        .into_inner()
+                        .find(|child| child.as_rule() == Rule::legacy_automation_target);
+                    param = legacy
+                        .map(|pair| pair.as_str().to_string())
+                        .unwrap_or_else(|| inner.as_str().trim().to_string());
+                }
+            }
+            Rule::automation_hold => hold = true,
             Rule::automation_time_range => {
                 if !inner.as_str().contains(" - ") {
                     let (line, col) = inner.line_col();
@@ -4989,6 +5370,8 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
         preserve_discontinuities,
         value_mapping,
         param,
+        address,
+        hold,
         playlist_lane,
         time_range,
         muted,
@@ -5119,6 +5502,10 @@ fn parse_control_link_source(pair: Pair) -> Result<ControlLinkSource, ParseError
             let param = names.next().unwrap_or_default();
             Ok(ControlLinkSource::Lane { track, param })
         }
+        Rule::control_link_declared => {
+            let name = value.into_inner().next().map(name_of).unwrap_or_default();
+            Ok(ControlLinkSource::ControlSource { name })
+        }
         other => Err(ParseError::Syntax {
             line: 0,
             col: 0,
@@ -5139,7 +5526,9 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
         })?;
     let mut track = String::new();
     let mut param = String::new();
+    let mut address = None;
     let mut formula = LinkFormula::Linear;
+    let mut amount = None;
     let mut value_mapping = None;
     let mut smoothing_ms = 0u32;
     let mut seen = HashSet::new();
@@ -5150,11 +5539,13 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
             item
         };
         let key = match inner.as_rule() {
+            Rule::control_link_target_address_prop => Some("target"),
             Rule::control_link_track_prop => Some("track"),
             Rule::control_link_param_prop => Some("param"),
             Rule::control_link_formula_prop => Some("formula"),
             Rule::automation_value_mapping => Some("mapping"),
             Rule::control_link_smoothing => Some("smoothing"),
+            Rule::control_link_amount_prop => Some("amount"),
             _ => None,
         };
         if let Some(key) = key {
@@ -5162,6 +5553,9 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
         }
         let item_line = inner.line_col();
         match inner.as_rule() {
+            Rule::control_link_target_address_prop => {
+                address = Some(parse_address_from(&inner)?);
+            }
             Rule::control_link_track_prop => {
                 track = inner.into_inner().next().map(name_of).unwrap_or_default();
             }
@@ -5175,13 +5569,17 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
             }
             Rule::control_link_formula_prop => {
                 let value = inner.into_inner().next().expect("formula value");
-                formula = value.as_str().parse::<LinkFormula>().map_err(|message| {
-                    ParseError::Syntax {
-                        line: item_line.0,
-                        col: item_line.1,
-                        message,
-                    }
-                })?;
+                let raw = value.as_str();
+                formula = if raw == "inverse" {
+                    LinkFormula::Inverted
+                } else {
+                    raw.parse::<LinkFormula>()
+                        .map_err(|message| ParseError::Syntax {
+                            line: item_line.0,
+                            col: item_line.1,
+                            message,
+                        })?
+                };
             }
             Rule::automation_value_mapping => {
                 value_mapping = Some(parse_automation_mapping(inner));
@@ -5197,20 +5595,53 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
                     })?;
                 smoothing_ms = (parse_time_value(value) * 1000.0).round().max(0.0) as u32;
             }
+            Rule::control_link_amount_prop => {
+                let value = inner.into_inner().next().expect("amount value");
+                amount = Some(match value.as_rule() {
+                    Rule::percentage => parse_percentage(value) / 100.0,
+                    _ => value.as_str().parse::<f64>().unwrap_or(0.0),
+                });
+            }
             _ => {}
         }
     }
-    if !seen.contains("track") || !seen.contains("param") || !seen.contains("formula") {
-        return Err(ParseError::Syntax {
-            line,
-            col,
-            message: "a @control_link row needs `track:`, `param:` and `formula:`".into(),
-        });
+    if let Some(parsed) = address {
+        if seen.contains("track") || seen.contains("param") {
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message:
+                    "a @control_link row uses either `target:` or `track:` and `param:`, not both"
+                        .into(),
+            });
+        }
+        if !seen.contains("formula") {
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: "a @control_link target row needs `target:` and `formula:`".into(),
+            });
+        }
+        let (projected_track, projected_param) = parsed.control_link_projection();
+        track = projected_track;
+        param = projected_param;
+        address = Some(parsed);
+    } else {
+        if !seen.contains("track") || !seen.contains("param") || !seen.contains("formula") {
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: "a @control_link row needs `track:`, `param:` and `formula:`".into(),
+            });
+        }
+        address = None;
     }
     Ok(ControlLinkTarget {
         track,
         param,
+        address,
         formula,
+        amount,
         value_mapping,
         smoothing_ms,
     })
@@ -5361,6 +5792,7 @@ struct BusDraft {
     name: String,
     routes: Vec<String>,
     routes_explicit: bool,
+    route_entries: Vec<RouteEntry>,
     effects: Vec<Effect>,
     gain_automation: Vec<GainAutomation>,
     automation: Vec<AutomationLane>,
@@ -5391,16 +5823,9 @@ fn apply_bus_prop(
         }
         Rule::routes_line => {
             draft.routes_explicit = true;
-            for r in prop.into_inner() {
-                if r.as_rule() == Rule::name_list {
-                    for id in r.into_inner() {
-                        if id.as_rule() == Rule::identifier || id.as_rule() == Rule::string_literal
-                        {
-                            draft.routes.push(name_of(id));
-                        }
-                    }
-                }
-            }
+            let (routes, route_entries) = parse_routes_line(prop)?;
+            draft.routes.extend(routes);
+            draft.route_entries.extend(route_entries);
         }
         Rule::track_mute_flag => {
             draft.mute = true;
@@ -5423,6 +5848,7 @@ fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
         name: String::new(),
         routes: Vec::new(),
         routes_explicit: false,
+        route_entries: Vec::new(),
         effects: Vec::new(),
         gain_automation: Vec::new(),
         automation: Vec::new(),
@@ -5459,6 +5885,7 @@ fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
         name: draft.name,
         routes: draft.routes,
         routes_explicit: draft.routes_explicit,
+        route_entries: draft.route_entries,
         effects: draft.effects,
         gain_automation: draft.gain_automation,
         automation: draft.automation,

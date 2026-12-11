@@ -139,8 +139,71 @@ pub fn effect_lane(param: &str) -> Option<(&str, &str)> {
     param.split_once('.')
 }
 
+/// Resolve an address effect selector (position or declared label) against one
+/// owner's declared effects.
+pub fn resolve_effect_selector(
+    effects: &[Effect],
+    selector: &crate::address::EffectSelector,
+) -> Result<usize, String> {
+    use crate::address::EffectSelector;
+    match selector {
+        EffectSelector::Position(index) => {
+            if *index == 0 || *index > effects.len() {
+                return Err(format!(
+                    "effect index {index} is out of range; the chain has {} effect(s)",
+                    effects.len()
+                ));
+            }
+            Ok(*index - 1)
+        }
+        EffectSelector::Label(label) => {
+            let matches: Vec<usize> = effects
+                .iter()
+                .enumerate()
+                .filter(|(_, effect)| effect.label.as_deref() == Some(label.as_str()))
+                .map(|(index, _)| index)
+                .collect();
+            match matches.as_slice() {
+                [index] => Ok(*index),
+                [] if effects.is_empty() => Err(format!(
+                    "unknown effect label `fx({label})`; the chain has no effects"
+                )),
+                [] => {
+                    let labels: Vec<&str> = effects
+                        .iter()
+                        .filter_map(|effect| effect.label.as_deref())
+                        .collect();
+                    if labels.is_empty() {
+                        Err(format!(
+                            "unknown effect label `fx({label})`; the chain has no labelled effects"
+                        ))
+                    } else {
+                        Err(format!(
+                            "unknown effect label `fx({label})`; labelled effects: {}",
+                            labels.join(", ")
+                        ))
+                    }
+                }
+                matches => Err(format!(
+                    "effect label `fx({label})` matches {} chain entries; labels must be unique",
+                    matches.len()
+                )),
+            }
+        }
+    }
+}
+
 /// Resolve a lane target against one owner's declared effects.
 pub fn resolve_effect(effects: &[Effect], target: &str) -> Result<usize, String> {
+    if let Some(label) = target
+        .strip_prefix("fx(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return resolve_effect_selector(
+            effects,
+            &crate::address::EffectSelector::Label(label.to_string()),
+        );
+    }
     if let Some(rest) = target.strip_prefix("fx")
         && !rest.is_empty()
         && rest.bytes().all(|byte| byte.is_ascii_digit())

@@ -563,6 +563,11 @@ pub(crate) fn apply_add_send(
         source,
         pre_fader: pre_fader.unwrap_or(false),
         pan: pan.unwrap_or(0.0).clamp(-1.0, 1.0),
+        destination: None,
+        tap: Default::default(),
+        layout: None,
+        scope: Default::default(),
+        name: None,
     });
     Ok(())
 }
@@ -1122,6 +1127,7 @@ pub(crate) fn apply_add_bus(
     }
     project.buses.push(ast::Bus {
         routes_explicit: !routes.is_empty(),
+        route_entries: Vec::new(),
         gain_automation: Vec::new(),
         automation: Vec::new(),
         name: name.clone(),

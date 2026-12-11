@@ -9,6 +9,8 @@ use crate::source_map::{
 struct Fields {
     named: bool,
     bus_routes: usize,
+    automation_targets: usize,
+    control_targets: usize,
 }
 
 pub(super) struct Recorder<'a> {
@@ -147,6 +149,9 @@ impl<'a> Recorder<'a> {
                 }
                 Rule::track_header
                 | Rule::track_prop_list
+                | Rule::track_content
+                | Rule::master_content
+                | Rule::control_link_content
                 | Rule::bus_header
                 | Rule::bus_prop_list
                 | Rule::pattern_inline_props
@@ -196,16 +201,54 @@ impl<'a> Recorder<'a> {
                     }
                 }
                 Rule::control_from_prop => {
-                    if let Some(tap) = child.into_inner().next()
-                        && let Some(value) = tap.into_inner().next()
+                    if let Some(tap) = child.into_inner().next() {
+                        let value = find_control_tap_value(tap);
+                        if let Some(value) = value {
+                            self.insert(
+                                owner,
+                                SourcePart::Reference {
+                                    kind: ReferenceKind::ControlTap,
+                                    occurrence: 0,
+                                },
+                                &value,
+                            );
+                        }
+                    }
+                }
+                Rule::automation_line => {
+                    if let Some(target) = child
+                        .clone()
+                        .into_inner()
+                        .find(|inner| inner.as_rule() == Rule::automation_target)
+                    {
+                        let occurrence = state.automation_targets;
+                        state.automation_targets += 1;
+                        self.insert(
+                            owner,
+                            SourcePart::Reference {
+                                kind: ReferenceKind::AutomationTarget,
+                                occurrence,
+                            },
+                            &target,
+                        );
+                    }
+                }
+                Rule::control_link_target => {
+                    let occurrence = state.control_targets;
+                    state.control_targets += 1;
+                    if let Some(address) = child
+                        .clone()
+                        .into_inner()
+                        .flatten()
+                        .find(|inner| inner.as_rule() == Rule::address)
                     {
                         self.insert(
                             owner,
                             SourcePart::Reference {
-                                kind: ReferenceKind::ControlTap,
-                                occurrence: 0,
+                                kind: ReferenceKind::ControlLinkTarget,
+                                occurrence,
                             },
-                            &value,
+                            &address,
                         );
                     }
                 }
@@ -217,6 +260,17 @@ impl<'a> Recorder<'a> {
                     };
                     if let Some(list) = child.into_inner().next() {
                         for (index, value) in list.into_inner().enumerate() {
+                            let value = if kind == ReferenceKind::BusRoute
+                                && value.as_rule() == Rule::route_item
+                            {
+                                value
+                                    .clone()
+                                    .into_inner()
+                                    .find(|inner| inner.as_rule() == Rule::route_destination)
+                                    .unwrap_or(value)
+                            } else {
+                                value
+                            };
                             let occurrence = if kind == ReferenceKind::BusRoute {
                                 let index = state.bus_routes;
                                 state.bus_routes += 1;
@@ -246,6 +300,17 @@ impl<'a> Recorder<'a> {
         }
         self.map.finish();
         Ok(self.map)
+    }
+}
+
+fn find_control_tap_value(pair: Pair<'_>) -> Option<Pair<'_>> {
+    match pair.as_rule() {
+        Rule::address => Some(pair),
+        Rule::legacy_control_tap => pair
+            .into_inner()
+            .find(|inner| matches!(inner.as_rule(), Rule::identifier | Rule::string_literal)),
+        Rule::control_tap => pair.into_inner().next().and_then(find_control_tap_value),
+        _ => pair.into_inner().next().and_then(find_control_tap_value),
     }
 }
 
