@@ -66,6 +66,7 @@ pub mod automation;
 #[cfg(feature = "plugin-host")]
 pub mod block_source;
 pub mod block_workers;
+mod channel_plan;
 pub mod clip_lane;
 mod clip_pcm;
 pub mod control_link;

@@ -106,9 +106,9 @@ pub enum HostedInputError {
         source: ParameterErrorKind,
     },
     #[error(
-        "{origin} parameter 'midi_bend_range' is no longer accepted; set the preset's bend_range: instead"
+        "{origin} parameter 'midi_bend_range' is unsupported; set the preset's bend_range: instead"
     )]
-    LegacyMidiBendRange { origin: String },
+    MidiBendRangeUnsupported { origin: String },
 }
 
 fn annotate(
@@ -120,15 +120,10 @@ fn annotate(
     if let Some(parameter) = classify_host_parameter(format, name)? {
         return Ok(AssignmentAnnotation::Host(parameter));
     }
-    if matches!(origin, AssignmentOrigin::TrackOverride(_)) {
-        match name {
-            "midi_program" => {
-                return Ok(AssignmentAnnotation::Engine(
-                    KnownEngineConsumer::MidiProgram,
-                ));
-            }
-            _ => {}
-        }
+    if matches!(origin, AssignmentOrigin::TrackOverride(_)) && name == "midi_program" {
+        return Ok(AssignmentAnnotation::Engine(
+            KnownEngineConsumer::MidiProgram,
+        ));
     }
     if let Some(candidate) = crate::render_control::classify_profile_assignment(name, value) {
         return Ok(AssignmentAnnotation::ProfileCandidate(candidate));
@@ -145,8 +140,8 @@ pub fn assemble_hosted_parameters<'a>(
             .map_err(HostedInputError::PresetResolution)?;
     let mut authored = Vec::new();
     let mut push = |name: &'a str, value: &'a ParamValue, origin: AssignmentOrigin<'a>| {
-        if matches!(origin, AssignmentOrigin::TrackOverride(_)) && name == "midi_bend_range" {
-            return Err(HostedInputError::LegacyMidiBendRange {
+        if name == "midi_bend_range" {
+            return Err(HostedInputError::MidiBendRangeUnsupported {
                 origin: origin.describe(),
             });
         }

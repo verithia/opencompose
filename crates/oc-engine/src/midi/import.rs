@@ -431,6 +431,15 @@ fn import_with_profile(
         dataset::validate_clocks(&clocks)?;
     }
     let units = make_units(&tracks, options, &mut tick_map, &mut progress)?;
+    for unit in &units {
+        if unit.mixed_bend_range {
+            warnings.push(format!(
+                "Track {} has mixed MIDI bend ranges; the default {} st bend range applies",
+                unit.source_track + 1,
+                oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES
+            ));
+        }
+    }
     progress.stage(ImportStage::Tracks, TRACK_END);
     progress.check()?;
 
@@ -926,7 +935,18 @@ fn read_track(
                             100 => control.1 = value,
                             6 => {
                                 if *control == (0, 0) {
-                                    track.bend_ranges.insert(channel, f64::from(value.max(1)));
+                                    let raw = f64::from(value.max(1));
+                                    let range = if raw > oc_dsl::midi::BEND_RANGE_MAX_SEMITONES {
+                                        track.ignore("bend_range_clamped");
+                                        warnings.push(format!(
+                                            "Clamped bend range {raw} st to {} st at tick {tick}",
+                                            oc_dsl::midi::BEND_RANGE_MAX_SEMITONES
+                                        ));
+                                        oc_dsl::midi::BEND_RANGE_MAX_SEMITONES
+                                    } else {
+                                        raw
+                                    };
+                                    track.bend_ranges.insert(channel, range);
                                     *control = (127, 127);
                                 } else {
                                     track.ignore("cc_6");
@@ -1335,6 +1355,7 @@ struct Unit {
     pressures: Vec<PressureTick>,
     program: Option<u8>,
     bend_range: Option<f64>,
+    mixed_bend_range: bool,
     ignored: Vec<IgnoredEvent>,
     has_clock: bool,
     channel_events: bool,
@@ -1633,17 +1654,41 @@ fn build_unit(
                 .iter()
                 .find_map(|channel| track.programs.get(channel).copied())
         });
-    let bend_range = channel
-        .and_then(|channel| track.bend_ranges.get(&channel).copied())
-        .or_else(|| {
-            let mut ranges = channels
-                .iter()
-                .filter_map(|channel| track.bend_ranges.get(channel).copied());
-            let first = ranges.next()?;
-            ranges
-                .all(|range| (range - first).abs() < f64::EPSILON)
-                .then_some(first)
+    let default_bend_range = oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES;
+    let selected_ranges: Vec<f64> = if let Some(channel) = channel {
+        vec![
+            track
+                .bend_ranges
+                .get(&channel)
+                .copied()
+                .unwrap_or(default_bend_range),
+        ]
+    } else {
+        channels
+            .iter()
+            .map(|channel| {
+                track
+                    .bend_ranges
+                    .get(channel)
+                    .copied()
+                    .unwrap_or(default_bend_range)
+            })
+            .collect()
+    };
+    let first_range = selected_ranges.first().copied();
+    let mixed_bend_range = first_range.is_some_and(|first| {
+        selected_ranges
+            .iter()
+            .any(|range| (range - first).abs() > f64::EPSILON)
+    });
+    let bend_range = if mixed_bend_range { None } else { first_range };
+    let mut ignored = ignored;
+    if mixed_bend_range {
+        ignored.push(IgnoredEvent {
+            kind: "mixed_bend_range".into(),
+            count: 1,
         });
+    }
     let primary_channel = channel
         .or_else(|| {
             track
@@ -1669,6 +1714,7 @@ fn build_unit(
         pressures,
         program,
         bend_range,
+        mixed_bend_range,
         ignored,
         has_clock: track.has_clock && channel.is_none(),
         channel_events,
@@ -2113,10 +2159,10 @@ fn unique_phrase_name(track: &Track, progress: &Progress<'_>) -> Result<String, 
 
 /// Persist an imported file's MIDI bend range on the track's preset.
 ///
-/// The preset `bend_range:` key is the single owner of the range. An existing
-/// preset that already resolves to the imported range is kept; otherwise a
-/// sibling preset copies its resolved fields and overrides the range, or a fresh
-/// SoundFont preset carries the imported program and range.
+/// `bend_range:` is the single owner of the range. Only a non-default range
+/// needs a preset: an existing preset is extended by a child that sets only
+/// `bend_range:`, while a track without a preset receives the same default
+/// source it would have had from the instrument family boundary.
 fn ensure_import_bend_range(
     project: &mut Project,
     track_index: usize,
@@ -2127,6 +2173,9 @@ fn ensure_import_bend_range(
     let Some(range) = bend_range.filter(|range| range.is_finite() && *range > 0.0) else {
         return Ok(());
     };
+    if (range - oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES).abs() <= f64::EPSILON {
+        return Ok(());
+    }
     let current = project.tracks[track_index].preset.clone();
     if let Some(name) = &current
         && (oc_dsl::preset::bend_range_semitones(&project.presets, Some(name)) - range).abs()
@@ -2145,19 +2194,30 @@ fn ensure_import_bend_range(
         &used,
         progress,
     )?;
-    let mut definition = current
-        .as_deref()
-        .and_then(|parent| oc_dsl::preset::resolve_preset(&project.presets, parent).ok())
-        .unwrap_or_else(|| {
-            let instrument = project.tracks[track_index].instrument.clone();
-            let program = program
-                .or_else(|| gm::instrument_gm_program(&instrument))
-                .unwrap_or(0);
-            PresetDef {
+    let definition = if let Some(parent) = current {
+        PresetDef {
+            name: name.clone(),
+            source: None,
+            plugin: None,
+            program: None,
+            patch: None,
+            file: None,
+            root_note: None,
+            params: Vec::new(),
+            effects: Vec::new(),
+            extends: Some(parent),
+            create_from: None,
+            state: None,
+            bend_range: Some(range),
+        }
+    } else {
+        let instrument = project.tracks[track_index].instrument.clone();
+        let mut definition = oc_dsl::instruments::default_preset_definition(&instrument)
+            .unwrap_or_else(|| PresetDef {
                 name: String::new(),
-                source: Some("soundfont".into()),
+                source: None,
                 plugin: None,
-                program: Some(program),
+                program: program.or_else(|| gm::instrument_gm_program(&instrument)),
                 patch: None,
                 file: None,
                 root_note: None,
@@ -2167,11 +2227,11 @@ fn ensure_import_bend_range(
                 create_from: None,
                 state: None,
                 bend_range: None,
-            }
-        });
-    definition.name = name.clone();
-    definition.extends = None;
-    definition.bend_range = Some(range);
+            });
+        definition.name = name.clone();
+        definition.bend_range = Some(range);
+        definition
+    };
     project.presets.push(definition);
     project.tracks[track_index].preset = Some(name);
     Ok(())

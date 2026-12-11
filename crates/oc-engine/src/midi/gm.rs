@@ -19,7 +19,7 @@ pub(crate) fn instrument_gm_program(path: &InstrumentPath) -> Option<u8> {
 }
 
 pub(crate) fn is_drum_instrument(path: &InstrumentPath) -> bool {
-    path.category == "drums"
+    oc_dsl::instruments::is_drum_instrument(path)
 }
 
 pub(crate) fn drum_name_to_midi(name: &str) -> u8 {

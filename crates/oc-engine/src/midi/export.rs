@@ -272,67 +272,12 @@ fn resolve_export_channel(channel: u8, context: &str) -> Result<u8, MidiError> {
     }
 }
 
-fn record_authored_channel(
-    channel: Option<u8>,
-    context: &str,
-    used: &mut BTreeSet<u8>,
-) -> Result<(), MidiError> {
-    if let Some(channel) = channel {
-        resolve_export_channel(channel, context)?;
-        used.insert(channel);
-    }
-    Ok(())
-}
-
-fn collect_track_authored_channels(
-    project: &Project,
-    track: &Track,
-    used: &mut BTreeSet<u8>,
-) -> Result<(), MidiError> {
-    record_authored_channel(track.channel, &format!("track '{}'", track.name), used)?;
-    for phrase in &track.phrases {
-        record_authored_channel(phrase.channel, &format!("phrase '{}'", phrase.name), used)?;
-        for note in &phrase.events {
-            record_authored_channel(note.channel, "phrase note", used)?;
-        }
-    }
-    for pattern in &track.patterns {
-        for hit in &pattern.hits {
-            record_authored_channel(hit.channel, "drum hit", used)?;
-        }
-    }
-    let mut record_pattern = |pattern: &PatternDef, context: &str| -> Result<(), MidiError> {
-        for note in &pattern.events {
-            record_authored_channel(note.channel, context, used)?;
-        }
-        for hit in &pattern.hits {
-            record_authored_channel(hit.channel, context, used)?;
-        }
-        Ok(())
-    };
-    for clip in track.pattern_clips() {
-        if let Some(pattern) = project
-            .patterns
-            .iter()
-            .find(|pattern| pattern.name == clip.pattern)
-        {
-            record_pattern(pattern, &format!("pattern '{}'", pattern.name))?;
-        }
-    }
-    for pattern in &track.inline_patterns {
-        record_pattern(pattern, &format!("pattern '{}'", pattern.name))?;
-    }
-    Ok(())
-}
-
 fn assign_channels(
     project: &Project,
     selected: &[usize],
     overrides: &[ChannelAssignment],
 ) -> Result<BTreeMap<usize, u8>, MidiError> {
-    let selected_set: BTreeSet<usize> = selected.iter().copied().collect();
-    let mut assigned = BTreeMap::new();
-    let mut used = BTreeSet::new();
+    let mut explicit = BTreeMap::new();
     for assignment in overrides {
         if assignment.track >= project.tracks.len() {
             return Err(MidiError::InvalidExport {
@@ -340,63 +285,10 @@ fn assign_channels(
             });
         }
         resolve_export_channel(assignment.channel, "channel override")?;
-        assigned.insert(assignment.track, assignment.channel);
-        if selected_set.contains(&assignment.track) {
-            used.insert(assignment.channel);
-        }
+        explicit.insert(assignment.track, assignment.channel);
     }
-    for &index in selected {
-        if assigned.contains_key(&index) {
-            continue;
-        }
-        let track = &project.tracks[index];
-        if let Some(channel) = track.channel {
-            resolve_export_channel(channel, &format!("track '{}'", track.name))?;
-            assigned.insert(index, channel);
-            used.insert(channel);
-        }
-    }
-    for &index in selected {
-        collect_track_authored_channels(project, &project.tracks[index], &mut used)?;
-    }
-    let mut melodic = 0_usize;
-    for &index in selected {
-        if assigned.contains_key(&index) {
-            continue;
-        }
-        let track = &project.tracks[index];
-        let channel = if gm::is_drum_instrument(&track.instrument) {
-            oc_dsl::midi::DRUM_CHANNEL
-        } else {
-            let mut attempts = 0_usize;
-            loop {
-                if attempts >= usize::from(oc_dsl::midi::CHANNEL_MAX) - 1 {
-                    return Err(MidiError::InvalidExport {
-                        message: format!("track '{}' has no free melodic MIDI channel", track.name),
-                    });
-                }
-                let candidate = melodic_channel(melodic);
-                melodic += 1;
-                attempts += 1;
-                if !used.contains(&candidate) {
-                    break candidate;
-                }
-            }
-        };
-        assigned.insert(index, channel);
-        used.insert(channel);
-    }
-    Ok(assigned)
-}
-
-fn melodic_channel(index: usize) -> u8 {
-    let offset = index % (usize::from(oc_dsl::midi::CHANNEL_MAX) - 1);
-    let channel = offset as u8 + oc_dsl::midi::CHANNEL_MIN;
-    if channel >= oc_dsl::midi::DRUM_CHANNEL {
-        channel + 1
-    } else {
-        channel
-    }
+    crate::channel_plan::resolve_track_channels(project, selected, &explicit)
+        .map_err(|message| MidiError::InvalidExport { message })
 }
 
 fn track_program(track: &Track) -> Option<u8> {

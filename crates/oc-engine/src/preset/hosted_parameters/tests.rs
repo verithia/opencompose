@@ -244,9 +244,25 @@ fn hosted_input_refuses_legacy_midi_bend_range_track_override() {
     let error = assemble_hosted_parameters(input(&project, "tone")).unwrap_err();
     assert!(matches!(
         error,
-        HostedInputError::LegacyMidiBendRange { ref origin } if origin == "track 'lead'"
+        HostedInputError::MidiBendRangeUnsupported { ref origin } if origin == "track 'lead'"
     ));
     assert!(error.to_string().contains("bend_range:"));
+
+    let preset_project = oc_dsl::parse(
+        r#"@project
+@preset tone
+  source: clap
+  plugin: "fixture"
+  params: {midi_bend_range: 12}
+@track lead | instrument: synth/lead_saw, preset: tone
+"#,
+    )
+    .unwrap();
+    let error = assemble_hosted_parameters(input(&preset_project, "tone")).unwrap_err();
+    assert!(matches!(
+        error,
+        HostedInputError::MidiBendRangeUnsupported { ref origin } if origin == "preset 'tone'"
+    ));
 }
 
 #[test]

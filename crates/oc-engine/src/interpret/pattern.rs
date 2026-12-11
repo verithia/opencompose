@@ -1,6 +1,30 @@
 //! Phrase, pattern and clip visitors.
 
 use super::*;
+use std::collections::BTreeSet;
+
+fn resolved_note_channel(note: &NoteEvent, inherited: u8) -> Result<u8, String> {
+    match note.channel {
+        Some(public) => public_to_wire_channel(public),
+        None => Ok(inherited),
+    }
+}
+
+/// Channels used by the sounding notes of a container. Pedal and phrase-level
+/// control events follow these channels when notes override `ch=`.
+fn container_note_channels(events: &[NoteEvent], inherited: u8) -> Result<Vec<u8>, String> {
+    let mut channels = BTreeSet::new();
+    for note in events {
+        if note.muted || note.modifiers.iter().any(|(key, _)| key == "rest") {
+            continue;
+        }
+        channels.insert(resolved_note_channel(note, inherited)?);
+    }
+    if channels.is_empty() {
+        channels.insert(inherited);
+    }
+    Ok(channels.into_iter().collect())
+}
 
 /// Move a written MIDI key by a pattern's `transpose`.
 ///
@@ -70,6 +94,7 @@ pub(super) fn interpret_phrase(
         .transpose()?
         .unwrap_or(0.0);
     let mut last_note_off = 0u64;
+    let control_channels = container_note_channels(&phrase.events, channel)?;
     // A hairpin carries the level of the notes it spans; the mark itself
     // becomes a gain ramp on the track, not a per-note velocity ladder.
     let hairpin_levels: HashMap<usize, u8> = oc_dsl::dynamics::expand_phrase_with(phrase, clock)?
@@ -80,15 +105,18 @@ pub(super) fn interpret_phrase(
     if hairpin_cc11 {
         for expansion in oc_dsl::dynamics::expand_phrase_with(phrase, clock)? {
             for (quarter, value) in expansion.expression_points() {
-                events.push(MidiEvent {
-                    time_samples: clock.sample_at_quarter(quarter, settings.sample_rate)?,
-                    event: MidiMessage::ControlChange {
-                        channel,
-                        controller: 11,
-                        value,
-                    },
-                    track_index,
-                });
+                let time_samples = clock.sample_at_quarter(quarter, settings.sample_rate)?;
+                for control_channel in &control_channels {
+                    events.push(MidiEvent {
+                        time_samples,
+                        event: MidiMessage::ControlChange {
+                            channel: *control_channel,
+                            controller: 11,
+                            value,
+                        },
+                        track_index,
+                    });
+                }
             }
         }
     }
@@ -193,7 +221,7 @@ pub(super) fn interpret_phrase(
                 note_event.articulation,
                 articulation_occurrence,
                 profile,
-                channel,
+                note_channel,
                 track_index,
                 note_on_time,
                 events,
@@ -270,7 +298,7 @@ pub(super) fn interpret_phrase(
         0.0,
         0.0,
         None,
-        channel,
+        &control_channels,
         track_index,
         clock,
         settings,
@@ -288,7 +316,7 @@ pub(super) fn interpret_phrase(
             .transpose()?
             .unwrap_or(last_note_off);
         emit_pedal_lift(
-            channel,
+            &control_channels,
             track_index,
             phrase_end.max(last_note_off).max(last_down),
             events,
@@ -389,7 +417,7 @@ fn emit_pedal_marks(
     content_offset: f64,
     loop_quarters: f64,
     clip_end: Option<f64>,
-    channel: u8,
+    channels: &[u8],
     track_index: usize,
     clock: &oc_dsl::timing::ProjectClock,
     settings: &InterpretSettings,
@@ -423,34 +451,38 @@ fn emit_pedal_marks(
         .last()
         .and_then(|&(sample, down)| down.then_some(sample));
     for (time_samples, down) in marks {
-        events.push(MidiEvent {
-            time_samples,
-            event: MidiMessage::ControlChange {
-                channel,
-                controller: 64,
-                value: if down { 127 } else { 0 },
-            },
-            track_index,
-        });
+        for channel in channels {
+            events.push(MidiEvent {
+                time_samples,
+                event: MidiMessage::ControlChange {
+                    channel: *channel,
+                    controller: 64,
+                    value: if down { 127 } else { 0 },
+                },
+                track_index,
+            });
+        }
     }
     Ok(last_down)
 }
 
 fn emit_pedal_lift(
-    channel: u8,
+    channels: &[u8],
     track_index: usize,
     time_samples: u64,
     events: &mut Vec<MidiEvent>,
 ) {
-    events.push(MidiEvent {
-        time_samples,
-        event: MidiMessage::ControlChange {
-            channel,
-            controller: 64,
-            value: 0,
-        },
-        track_index,
-    });
+    for channel in channels {
+        events.push(MidiEvent {
+            time_samples,
+            event: MidiMessage::ControlChange {
+                channel: *channel,
+                controller: 64,
+                value: 0,
+            },
+            track_index,
+        });
+    }
 }
 
 // Pipeline context passed straight through from the caller.
@@ -601,6 +633,7 @@ pub(super) fn interpret_pattern_def(
     // A pattern hairpin carries the level of the notes it spans, exactly as a
     // phrase mark does. The mark is relative to the pattern's content, so a
     // slipped head drops the marks it hides.
+    let control_channels = container_note_channels(&pat_def.events, channel)?;
     let hairpin_levels: HashMap<usize, u8> =
         oc_dsl::dynamics::expand_pattern_with(pat_def, clock, 0.0, None, Some(content_offset))?
             .into_iter()
@@ -718,7 +751,7 @@ pub(super) fn interpret_pattern_def(
                     effective.articulation,
                     articulation_occurrence,
                     profile,
-                    channel,
+                    note_channel,
                     track_index,
                     note_on,
                     events,
@@ -840,7 +873,7 @@ pub(super) fn interpret_pattern_def(
         content_offset,
         loop_quarters,
         clip_end,
-        channel,
+        &control_channels,
         track_index,
         clock,
         settings,
@@ -849,7 +882,12 @@ pub(super) fn interpret_pattern_def(
         events,
     )?;
     if let Some(last_down) = last_pedal_down {
-        emit_pedal_lift(channel, track_index, last_off.max(last_down), events);
+        emit_pedal_lift(
+            &control_channels,
+            track_index,
+            last_off.max(last_down),
+            events,
+        );
     }
     Ok(())
 }

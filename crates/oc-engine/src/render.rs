@@ -777,7 +777,7 @@ fn render_to_buffer_per_track_raw(
         }
         let mut renderer = SoundFontRenderer::new(sample_rate, soundfont_path)?;
         renderer.apply_preset_output(preset);
-        if track.instrument.category == "drums" {
+        if oc_dsl::instruments::is_drum_instrument(&track.instrument) {
             renderer.enable_drum_channel();
         }
         let dynamic_layers = crate::preset::dynamic_layers_enabled(preset, track);

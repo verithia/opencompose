@@ -1,5 +1,6 @@
 //! Application MIDI pipeline tests. Fixtures are generated in code.
 
+use std::path::Path;
 use std::time::Instant;
 
 use midly::num::{u4, u7, u24, u28};
@@ -1781,6 +1782,173 @@ fn import_dsl_export_keeps_the_files_midi_channels() {
         [0, 2].into_iter().collect(),
         "export keeps the original file's wire channels"
     );
+}
+
+fn rpn_bend_fixture(range: u8) -> Vec<u8> {
+    smf_bytes(
+        Format::SingleTrack,
+        480,
+        vec![vec![
+            (0, program(0, 0)),
+            (0, cc(0, 101, 0)),
+            (0, cc(0, 100, 0)),
+            (0, cc(0, 6, range)),
+            (0, cc(0, 101, 127)),
+            (0, cc(0, 100, 127)),
+            (0, note_on(0, 60, 100)),
+            (480, note_off(0, 60)),
+            (480, end_of_track()),
+        ]],
+    )
+}
+
+#[test]
+fn import_with_default_bend_range_writes_no_preset() {
+    let result = import(&rpn_bend_fixture(2));
+    assert!(
+        result.project.presets.is_empty(),
+        "a default-range file must not add a preset: {:?}",
+        result.project.presets
+    );
+    assert!(result.project.tracks[0].preset.is_none());
+    assert!(!oc_dsl::serialize(&result.project).contains("bend_range:"));
+}
+
+#[test]
+fn twelve_semitone_import_keeps_the_track_source_and_renders_without_a_soundfont() {
+    let result = import(&rpn_bend_fixture(12));
+    let track = &result.project.tracks[0];
+    let preset_name = track.preset.as_deref().expect("bend-range preset");
+    let preset = oc_dsl::preset::resolve_preset(&result.project.presets, preset_name).unwrap();
+    assert_eq!(preset.source.as_deref(), Some("builtin"));
+    assert_eq!(preset.plugin.as_deref(), Some("builtin.open_synth"));
+    assert_eq!(preset.bend_range, Some(12.0));
+    oc_dsl::validate(&result.project).expect("imported project validates");
+    let audio = oc_engine::render::render_to_buffer(
+        &result.project,
+        Path::new("/nonexistent/unused.sf2"),
+        48_000,
+    )
+    .expect("builtin source renders without a SoundFont");
+    assert!(
+        audio.iter().any(|sample| sample.abs() > 1e-6),
+        "imported builtin source was silent"
+    );
+}
+
+#[test]
+fn append_bend_range_extends_the_existing_preset() {
+    let base = parsed_project(
+        r#"@project "Append bend"
+  tempo: 120
+@preset lead
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {amp.attack: 0.1}
+@track Piano | preset: lead, instrument: piano/acoustic_grand
+  @phrase intro [1:1 - 1:2]
+    C4 q
+"#,
+    );
+    let before = base.clone();
+    let options = ImportOptions {
+        mappings: vec![TrackMapping {
+            source_track: 0,
+            channel: None,
+            target: TrackTarget::ExistingTrack(0),
+            name: None,
+        }],
+        ..ImportOptions::default()
+    };
+    let result = import_smf(
+        &rpn_bend_fixture(12),
+        Some("take".into()),
+        &options,
+        Some(&base),
+    )
+    .unwrap();
+    oc_dsl::validate(&result.project).unwrap();
+    let child_name = result.project.tracks[0]
+        .preset
+        .as_deref()
+        .expect("track preset");
+    assert_ne!(child_name, "lead");
+    let child = result
+        .project
+        .presets
+        .iter()
+        .find(|preset| preset.name == child_name)
+        .expect("child preset");
+    assert_eq!(child.extends.as_deref(), Some("lead"));
+    assert_eq!(child.bend_range, Some(12.0));
+    assert!(child.source.is_none());
+    assert!(child.params.is_empty());
+    let parent = result
+        .project
+        .presets
+        .iter()
+        .find(|preset| preset.name == "lead")
+        .expect("parent preset");
+    assert_eq!(parent.bend_range, None);
+    assert!(parent.params.iter().any(|(key, _)| key == "amp.attack"));
+    assert_eq!(base, before);
+}
+
+#[test]
+fn out_of_range_rpn_bend_range_is_clamped_and_reported() {
+    let result = import(&rpn_bend_fixture(120));
+    assert!(
+        result
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Clamped bend range 120 st to 96 st")),
+        "{:?}",
+        result.summary.warnings
+    );
+    let track = &result.project.tracks[0];
+    let preset_name = track.preset.as_deref().expect("clamped bend preset");
+    let preset = oc_dsl::preset::resolve_preset(&result.project.presets, preset_name).unwrap();
+    assert_eq!(preset.bend_range, Some(96.0));
+    oc_dsl::validate(&result.project).expect("clamped range validates");
+}
+
+#[test]
+fn mixed_bend_ranges_in_one_unit_are_reported() {
+    let fixture = smf_bytes(
+        Format::SingleTrack,
+        480,
+        vec![vec![
+            (0, program(0, 0)),
+            (0, cc(0, 101, 0)),
+            (0, cc(0, 100, 0)),
+            (0, cc(0, 6, 2)),
+            (0, cc(0, 101, 127)),
+            (0, cc(0, 100, 127)),
+            (0, cc(1, 101, 0)),
+            (0, cc(1, 100, 0)),
+            (0, cc(1, 6, 12)),
+            (0, cc(1, 101, 127)),
+            (0, cc(1, 100, 127)),
+            (0, note_on(0, 60, 100)),
+            (0, note_on(1, 64, 100)),
+            (480, note_off(0, 60)),
+            (480, note_off(1, 64)),
+            (480, end_of_track()),
+        ]],
+    );
+    let result = import(&fixture);
+    assert!(
+        result
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("mixed MIDI bend ranges")),
+        "{:?}",
+        result.summary.warnings
+    );
+    assert!(result.project.tracks[0].preset.is_none());
+    assert!(result.project.presets.is_empty());
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! that any backend engine can consume.
 
 use oc_dsl::ast::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::render_control::InstrumentProfile;
 
@@ -67,15 +67,22 @@ impl Default for InterpretSettings {
     }
 }
 
-/// Legacy public default channel for a track that does not state `ch:`.
+/// Public default channel for a track that does not state `ch:`.
+///
+/// Drum tracks default to the drum channel. Melodic tracks derive from their
+/// project index across the 15 melodic channels, skipping the drum channel and
+/// wrapping above 15 tracks.
 pub fn default_public_channel(track_index: usize, is_drum: bool) -> u8 {
     if is_drum {
         return oc_dsl::midi::DRUM_CHANNEL;
     }
-    let wire = u8::try_from(track_index)
-        .unwrap_or(oc_dsl::midi::WIRE_CHANNEL_MAX)
-        .min(oc_dsl::midi::WIRE_CHANNEL_MAX);
-    oc_dsl::midi::wire_to_channel(wire).unwrap_or(oc_dsl::midi::DEFAULT_CHANNEL)
+    let offset = track_index % (usize::from(oc_dsl::midi::CHANNEL_MAX) - 1);
+    let channel = offset as u8 + oc_dsl::midi::CHANNEL_MIN;
+    if channel >= oc_dsl::midi::DRUM_CHANNEL {
+        channel + 1
+    } else {
+        channel
+    }
 }
 
 /// Convert one public 1–16 channel to its zero-based wire channel.
@@ -181,14 +188,15 @@ fn try_interpret_with_setup(
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
     let project_swing = project.properties.swing;
     let section_flags = section::table(project, &clock)?;
+    let selected_tracks: Vec<usize> = (0..project.tracks.len()).collect();
+    let channel_plan =
+        crate::channel_plan::resolve_track_channels(project, &selected_tracks, &BTreeMap::new())?;
 
     for (track_idx, track) in project.tracks.iter().enumerate() {
         if track.performance.is_some() {
             return Err("performance timeline playback is not yet qualified; refusing silent or doubled rendering".into());
         }
-        let public_channel = track.channel.unwrap_or_else(|| {
-            default_public_channel(track_idx, track.instrument.category == "drums")
-        });
+        let public_channel = channel_plan[&track_idx];
         let channel = public_to_wire_channel(public_channel)?;
 
         // Resolve GM program: preset takes priority over instrument path
@@ -488,7 +496,7 @@ fn drum_events_dump(events: &[MidiEvent], project: &Project) -> Option<String> {
     let track_index = project
         .tracks
         .iter()
-        .position(|track| track.instrument.category == "drums")?;
+        .position(|track| oc_dsl::instruments::is_drum_instrument(&track.instrument))?;
     let drum_events: Vec<_> = events
         .iter()
         .filter(|event| event.track_index == track_index)

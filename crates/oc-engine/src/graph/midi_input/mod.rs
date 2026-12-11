@@ -23,14 +23,16 @@ fn source_events(project: &Project, name: &str, sample_rate: u32) -> Result<Vec<
         return Ok(Vec::new());
     }
     let mut source = project.clone();
+    let selected: Vec<usize> = (0..project.tracks.len()).collect();
+    let plan = crate::channel_plan::resolve_track_channels(
+        project,
+        &selected,
+        &std::collections::BTreeMap::new(),
+    )?;
+    let public_channel = plan[&index];
     let mut track = source.tracks.remove(index);
     // Projection retains the public channel the full score assigns to this track.
-    track
-        .channel
-        .get_or_insert(interpret::default_public_channel(
-            index,
-            track.instrument.category == "drums",
-        ));
+    track.channel.get_or_insert(public_channel);
     source.tracks = vec![track];
     let settings = InterpretSettings {
         sample_rate,
