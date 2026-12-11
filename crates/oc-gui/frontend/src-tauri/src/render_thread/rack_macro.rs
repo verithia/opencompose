@@ -154,7 +154,7 @@ mod tests {
     C4 w
 @control_link amount
   from: macro(8, controls)
-  -> track: lead param: fx1.factor formula: linear
+  -> track: lead, param: fx1.factor, formula: linear
 "#;
 
     fn change(project: &Project) -> (Project, RackMacroEdit) {

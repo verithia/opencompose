@@ -20,6 +20,8 @@ const PANEL_URI: &str = "http://opencompose.local/lv2/fixture/gain";
 
 fn preset(name: &str, source: &str, plugin: &str) -> ast::PresetDef {
     ast::PresetDef {
+        create_from: None,
+        state: None,
         name: name.to_string(),
         source: Some(source.to_string()),
         plugin: Some(plugin.to_string()),

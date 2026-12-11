@@ -10,7 +10,7 @@ VST3 and AudioUnit. A VST2 plugin is a first-class preset source and effect:
 
 @track lead | preset: bass
   effects:
-    - plugin:"vst2.vst2:comp_3"
+    - plugin("vst2.vst2:comp_3")
 ```
 
 The `plugin:` value is the same identifier any other format uses: the scanner
@@ -85,7 +85,7 @@ synth flag as fallback) and a state fingerprint in `state_abi`.
 Native-architecture VST2 plugins process in the host. A VST2 instrument with
 several outputs exposes one port containing consecutive channel pairs. A
 track's `pair: 1` selects the second pair as its main output. A mixer send
-such as `send(drums.out4->room=100%)` taps the fourth pair. Both are read
+such as `send(drums.out4->room: 100%)` taps the fourth pair. Both are read
 from one processing call for the instrument block.
 
 An insert with one input channel receives the average of the track's left

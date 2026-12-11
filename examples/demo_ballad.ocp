@@ -9,7 +9,7 @@
   key: A minor
 
 @track piano | instrument: piano/acoustic_grand
-  mix: vol=-3dB, pan=0, send(hall_reverb=25%)
+  mix: | vol: -3dB, pan: 0, send(hall_reverb: 25%)
 
   @phrase intro [1:1 - 5:1]
     A3  q   mp
@@ -45,7 +45,7 @@
     B3  q   pp  articulation=legato
 
 @track cello | instrument: strings/cello
-  mix: vol=-6dB, pan=-0.15, send(hall_reverb=40%)
+  mix: | vol: -6dB, pan: -0.15, send(hall_reverb: 40%)
 
   @phrase intro [1:1 - 5:1]
     A2  w   p   articulation=sustained
@@ -69,7 +69,7 @@
     C3  w   p   expression={dynamics: mp->p}
 
 @track strings_pad | instrument: strings/section
-  mix: vol=-10dB, pan=0, send(hall_reverb=60%)
+  mix: | vol: -10dB, pan: 0, send(hall_reverb: 60%)
 
   @phrase verse_bg [5:1 - 12:4]
     A3  w   pp  articulation=sustained

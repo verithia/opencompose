@@ -68,7 +68,7 @@ fn cli_render_vocoder_reads_the_routed_modulator_without_mixing_it() {
   effects:
     - vocoder: bands=24, mix=100%{route}
 @track voice | instrument: audio/clip
-  mix: output=sink
+  mix: | output: sink
 @bus sink
   effects:
     - gain: factor=0

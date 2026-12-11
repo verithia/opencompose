@@ -23,13 +23,13 @@ track index clamped to 15, or channel 9 for `drums/*` tracks.
 
 ```ocp
 @track Kit | preset: kontakt, instrument: keys/kontakt
-  mix: send(kit.out3 -> drums = 100%)
+  mix: | send(kit.out3 -> drums: 100%)
 
 @bus drums
   routes: [master]
 ```
 
-`send(<owner>.outN -> <bus> = <level>)` extends the existing send with a source:
+`send(<owner>.outN-><bus>: <level>)` extends the existing send with a source:
 
 - `<owner>` is the hosting track's name or its preset name.
 - `outN` is a 1-based output bus, `N >= 2`; `out1` is the track's main output and
@@ -86,7 +86,7 @@ does not round the index or silently select a different bus. Omit the
 parameter to retain the host's default input selection.
 
 Sends without a source are channel sends. By default they tap post-fader and
-post-pan into a bus; `send(bus = <level>, pre)` taps before the fader and pan
+post-pan into a bus; `send(bus: <level>, pre)` taps before the fader and pan
 instead. Every send, including an auxiliary send, has its own `pan` balance at
 the bus input. The tap point, send law, pan law and loop rule are in
 `docs/mixer-routing.md`. Old projects keep the post-fader default and render

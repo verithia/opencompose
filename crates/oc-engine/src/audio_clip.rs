@@ -1,7 +1,7 @@
 //! Audio-clip media: symphonia decode, stereo downmix and band-limited resampling.
 //! Runs on the offline/worker render path; the audio callback never calls this.
 
-use crate::clip_pcm::ClipPreparationError;
+use crate::clip_pcm::{ClipPreparationError, PcmPlacement};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -489,16 +489,24 @@ pub(crate) fn clip_playback_pcm(
     clip: &AudioClip,
     sample_rate: u32,
     root: Option<&Path>,
-) -> Result<(crate::derived_cache::StretchKey, crate::clip_pcm::ClipPcm), String> {
+) -> Result<
+    (
+        crate::derived_cache::StretchKey,
+        crate::clip_pcm::ClipPcm,
+        SourceClock,
+    ),
+    String,
+> {
     use crate::clip_pcm::ClipPcm;
 
     let quality = crate::resample::render_quality(project);
     let (media, samples) =
         project_rate_pcm(cache, clip, sample_rate, quality, root, Default::default())?;
     let plan = crate::stretch::resolve(project, clip, sample_rate, samples.frames())?;
+    let clock = SourceClock::from_plan(&plan, sample_rate);
     let key = crate::derived_cache::StretchKey::for_plan(&media, sample_rate, &plan, quality);
     if plan.is_bypass() {
-        return Ok((key, samples));
+        return Ok((key, samples, clock));
     }
     let bytes = plan
         .output_frames(samples.frames(), sample_rate)
@@ -514,17 +522,12 @@ pub(crate) fn clip_playback_pcm(
                     clip.name
                 )
             })?;
-            return Ok(derived.spool_stretch(
-                dir,
-                key,
-                &samples,
-                &plan,
-                quality,
-                Default::default(),
-            )?);
+            let (key, pcm) =
+                derived.spool_stretch(dir, key, &samples, &plan, quality, Default::default())?;
+            return Ok((key, pcm, clock));
         }
     };
-    Ok((key, pcm))
+    Ok((key, pcm, clock))
 }
 
 /// Mix one clip into an interleaved stereo track buffer, sample-accurate at its start.
@@ -634,10 +637,11 @@ fn mix_into_track_at(
     let tuned = crate::vocal_tune::render_window_with_key(project, clip, sample_rate, root)?;
     let mut mono_source = false;
     match &tuned {
-        Some((_, window)) => {
+        Some((key, window)) => {
             if harmony.is_some() {
                 mono_source = crate::vocal_harmony::is_mono(window);
             }
+            let timing = key.window_timing(sample_rate);
             mix_window(
                 (buffer_start, buffer),
                 project,
@@ -645,11 +649,13 @@ fn mix_into_track_at(
                 sample_rate,
                 window,
                 0,
+                &timing,
                 None,
             )?;
         }
         None => {
-            let (key, audio) = clip_playback_pcm(cache, derived, project, clip, sample_rate, root)?;
+            let (key, audio, clock) =
+                clip_playback_pcm(cache, derived, project, clip, sample_rate, root)?;
             let media_frames = audio.frames();
             let offset = (clip.offset_seconds * f64::from(sample_rate)).round() as usize;
             if offset >= media_frames {
@@ -668,6 +674,7 @@ fn mix_into_track_at(
                 sample_rate,
                 key.media,
                 audio,
+                clock,
             )?
             .mix_into(buffer_start, buffer)?;
         }
@@ -678,10 +685,15 @@ fn mix_into_track_at(
         return Ok(());
     };
     let lead = tuned.as_ref().map(|(key, window)| (key, window.as_slice()));
-    if let Some(window) =
-        crate::vocal_harmony::render_harmony_window(project, clip, sample_rate, root, lead)?
-    {
+    if let Some((key, window)) = crate::vocal_harmony::render_harmony_window_with_key(
+        project,
+        clip,
+        sample_rate,
+        root,
+        lead,
+    )? {
         let pan = crate::vocal_harmony::pan_gains(harmony.pan, mono_source);
+        let timing = key.window_timing(sample_rate);
         mix_window(
             (buffer_start, buffer),
             project,
@@ -689,6 +701,7 @@ fn mix_into_track_at(
             sample_rate,
             &window,
             0,
+            &timing,
             Some(pan),
         )?;
     }
@@ -698,6 +711,7 @@ fn mix_into_track_at(
 /// Add the audible overlap to a buffer with an absolute timeline origin.
 ///
 /// `pan` is the extra per-channel balance of a second voice; `None` is unity.
+#[allow(clippy::too_many_arguments)]
 fn mix_window(
     destination: (u64, &mut [f32]),
     project: &Project,
@@ -705,6 +719,7 @@ fn mix_window(
     sample_rate: u32,
     audio: &[f32],
     offset: usize,
+    timing: &WindowTiming,
     pan: Option<(f32, f32)>,
 ) -> Result<(), String> {
     let (start, length) = range_frames(project, clip, sample_rate)
@@ -732,13 +747,14 @@ fn mix_window(
     let last = buffer_end.saturating_sub(start).min(frames as u64) as usize;
     for frame in first..last {
         let destination = (start + frame as u64 - buffer_start) as usize * 2;
-        let envelope = clip_gain(gain, fades, frame, frames, &points);
-        let source = offset
-            + if loop_frames > 0 {
-                frame % loop_frames
-            } else {
-                frame
-            };
+        let local = if loop_frames > 0 {
+            frame % loop_frames
+        } else {
+            frame
+        };
+        let source_seconds = original_file_seconds(local, timing.placement, &timing.clock);
+        let envelope = clip_gain(gain, fades, frame, frames, &points, source_seconds);
+        let source = offset + local;
         buffer[destination] += audio[source * 2] * envelope * left;
         buffer[destination + 1] += audio[source * 2 + 1] * envelope * right;
     }
@@ -833,6 +849,7 @@ pub(crate) fn clip_gain(
     frame: usize,
     frames: usize,
     points: &ClipGainEnvelope,
+    source_seconds: f64,
 ) -> f32 {
     let mut envelope = gain;
     if frame < fades.fade_in {
@@ -865,7 +882,128 @@ pub(crate) fn clip_gain(
             envelope *= (phase * std::f32::consts::FRAC_PI_2).sin();
         }
     }
-    envelope * points.factor(frame, frames)
+    envelope * points.factor(source_seconds)
+}
+
+/// Converts processed-media frames back to original-file seconds.
+///
+/// The processed timeline has already gone through pitch and stretch/warp for
+/// the clip; placement offset, loop and reverse are applied separately by
+/// [`original_file_seconds`].
+#[derive(Clone, Debug)]
+pub(crate) struct SourceClock {
+    /// Output frames per stretcher-input frame.
+    ratio: f64,
+    /// Original-file frames per stretcher-input frame after the pitch step.
+    pitch_factor: f64,
+    /// Cumulative `(input_end, output_end)` warp boundaries, empty without warp.
+    warp: Vec<(usize, usize)>,
+    sample_rate: u32,
+}
+
+impl SourceClock {
+    pub(crate) fn bypass(sample_rate: u32) -> Self {
+        Self {
+            ratio: 1.0,
+            pitch_factor: 1.0,
+            warp: Vec::new(),
+            sample_rate,
+        }
+    }
+
+    pub(crate) fn from_plan(plan: &crate::stretch::StretchPlan, sample_rate: u32) -> Self {
+        let pitch_factor = if plan.is_linked() {
+            1.0
+        } else {
+            plan.pitch_ratio
+        };
+        Self {
+            ratio: plan.ratio,
+            pitch_factor,
+            warp: plan.warp.clone(),
+            sample_rate,
+        }
+    }
+
+    pub(crate) fn from_stretch_key(
+        key: &crate::derived_cache::StretchKey,
+        sample_rate: u32,
+    ) -> Self {
+        let pitch_factor = if key.mode == oc_dsl::ast::StretchMode::Varispeed || key.pitch_rate == 0
+        {
+            1.0
+        } else {
+            f64::from(sample_rate) / f64::from(key.pitch_rate)
+        };
+        Self {
+            ratio: f64::from_bits(key.ratio_bits),
+            pitch_factor,
+            warp: key.warp.clone(),
+            sample_rate,
+        }
+    }
+
+    fn stretcher_input_frame(&self, processed_frame: f64) -> f64 {
+        if self.warp.is_empty() {
+            if self.ratio == 0.0 {
+                return 0.0;
+            }
+            return processed_frame / self.ratio;
+        }
+        let mut previous_input = 0.0;
+        let mut previous_output = 0.0;
+        for &(input_end, output_end) in &self.warp {
+            let input_end = input_end as f64;
+            let output_end = output_end as f64;
+            if processed_frame <= output_end {
+                let span = output_end - previous_output;
+                if span <= 0.0 {
+                    return input_end;
+                }
+                let fraction = ((processed_frame - previous_output) / span).clamp(0.0, 1.0);
+                return previous_input + fraction * (input_end - previous_input);
+            }
+            previous_input = input_end;
+            previous_output = output_end;
+        }
+        previous_input
+    }
+
+    fn original_seconds(&self, processed_frame: f64) -> f64 {
+        if self.sample_rate == 0 {
+            return 0.0;
+        }
+        self.stretcher_input_frame(processed_frame) * self.pitch_factor
+            / f64::from(self.sample_rate)
+    }
+}
+
+/// Placement metadata for one playback-order window whose local frame zero maps
+/// through `placement` and whose processed frames map through `clock`.
+#[derive(Clone, Debug)]
+pub(crate) struct WindowTiming {
+    pub(crate) clock: SourceClock,
+    pub(crate) placement: PcmPlacement,
+}
+
+/// One conversion from a destination clip frame to original-file seconds.
+pub(crate) fn original_file_seconds(
+    destination_frame: usize,
+    placement: PcmPlacement,
+    clock: &SourceClock,
+) -> f64 {
+    let logical = if placement.loop_frames > 0 {
+        destination_frame % placement.loop_frames
+    } else {
+        destination_frame
+    };
+    let slice = placement.slice_frames();
+    let processed = if placement.reverse {
+        placement.offset + slice.saturating_sub(1 + logical)
+    } else {
+        placement.offset + logical
+    };
+    clock.original_seconds(processed as f64)
 }
 
 /// Clip envelope prepared in its interpolation domain before mixing samples.
@@ -888,23 +1026,23 @@ impl ClipGainEnvelope {
         }
     }
 
-    fn factor(&self, frame: usize, frames: usize) -> f32 {
+    /// Evaluate the envelope at original-file seconds.
+    fn factor(&self, source_seconds: f64) -> f32 {
         let Some(first) = self.points.first() else {
             return 1.0;
         };
-        let position = frame as f64 / frames.max(1) as f64;
-        let value = if position <= first.0 {
+        let value = if source_seconds <= first.0 {
             first.1
         } else {
             let last = self.points.last().unwrap_or(first);
             self.points
                 .windows(2)
-                .find(|pair| position <= pair[1].0)
+                .find(|pair| source_seconds <= pair[1].0)
                 .map_or(last.1, |pair| {
                     let (left, right) = (pair[0], pair[1]);
                     let span = right.0 - left.0;
                     let blend = if span > 0.0 {
-                        (position - left.0) / span
+                        (source_seconds - left.0) / span
                     } else {
                         1.0
                     };
@@ -1010,7 +1148,7 @@ mod tests {
         assert_eq!(oc_dsl::parse(&serialized).unwrap(), project);
         let clip = project.audio_clip(0).unwrap();
         let fades = ClipFades::new(clip, 1_000);
-        let gain = |frame| clip_gain(1.0, fades, frame, 100, &Default::default());
+        let gain = |frame| clip_gain(1.0, fades, frame, 100, &Default::default(), 0.0);
         assert_eq!(gain(0), 0.0);
         assert!((gain(5) - 0.25).abs() < 1e-6);
         assert_eq!(gain(12), 1.0);
@@ -1028,6 +1166,7 @@ mod tests {
         use super::mix_into_track;
 
         const RATE: u32 = 48_000;
+
         const FRAMES: usize = 28_000;
 
         let directory = tempfile::tempdir().unwrap();
@@ -1244,6 +1383,18 @@ mod tests {
 
     const RATE: u32 = 48_000;
 
+    fn bypass_timing(offset: usize, frames: usize) -> WindowTiming {
+        WindowTiming {
+            clock: SourceClock::bypass(RATE),
+            placement: PcmPlacement {
+                offset,
+                loop_frames: 0,
+                frames,
+                reverse: false,
+            },
+        }
+    }
+
     /// Fresh directory for one case; the caller removes it.
     fn temp_dir(tag: &str) -> PathBuf {
         oc_test_support::temp_dir("opencompose-clip-media", tag)
@@ -1407,7 +1558,18 @@ mod tests {
             .map(|index| ((index as f32 * 0.017).sin()) * 0.7)
             .collect();
         let mut mixed = vec![0.0_f32; (start as usize + frames) * 2];
-        mix_window((0, &mut mixed), &project, clip, RATE, &media, offset, None).unwrap();
+        let timing = bypass_timing(offset, frames);
+        mix_window(
+            (0, &mut mixed),
+            &project,
+            clip,
+            RATE,
+            &media,
+            offset,
+            &timing,
+            None,
+        )
+        .unwrap();
 
         let gain = 10.0_f32.powf(clip.gain_db as f32 / 20.0);
         let fade_in = (clip.fade_in_seconds * f64::from(RATE)) as usize;
@@ -1435,6 +1597,7 @@ mod tests {
             RATE,
             &media,
             offset,
+            &timing,
             None,
         )
         .unwrap();
@@ -1452,7 +1615,7 @@ mod tests {
     /// shape of the envelope is readable straight from the buffer.
     fn render_envelope(envelope: Option<&str>, interpolation: &str) -> Vec<f32> {
         let line = envelope
-            .map(|points| format!("  gain_envelope: {points}\n"))
+            .map(|points| format!("  gain_envelope:\n{points}"))
             .unwrap_or_default();
         let text = format!(
             "@project \"Envelope\"\n  tempo: 120\n@audio_clip clip [1:1 - 2:1] | track: tape\n  file: \"clip.wav\"\n{line}{interpolation}@track tape | instrument: audio/clip\n"
@@ -1463,14 +1626,25 @@ mod tests {
         let frames = length as usize;
         let media = vec![0.5_f32; frames * 2];
         let mut mixed = vec![0.0_f32; (start as usize + frames) * 2];
-        mix_window((0, &mut mixed), &project, clip, RATE, &media, 0, None).unwrap();
+        let timing = bypass_timing(0, frames);
+        mix_window(
+            (0, &mut mixed),
+            &project,
+            clip,
+            RATE,
+            &media,
+            0,
+            &timing,
+            None,
+        )
+        .unwrap();
         let begin = start as usize * 2;
         mixed[begin..begin + frames * 2].to_vec()
     }
 
     #[test]
     fn a_gain_envelope_renders_quieter_in_the_middle_than_at_the_ends() {
-        let mixed = render_envelope(Some("0:0dB, 0.5:-6dB, 1:0dB"), "");
+        let mixed = render_envelope(Some("    @0s 0dB\n    @1s -6dB\n    @2s 0dB\n"), "");
         let frames = mixed.len() / 2;
         let head = mixed[0];
         let middle = mixed[(frames / 2) * 2];
@@ -1488,13 +1662,162 @@ mod tests {
 
     #[test]
     fn linear_amplitude_gain_envelope_renders_a_linear_ramp() {
-        let points = Some("0:-24.082399653118497dB, 1:0dB");
+        let points = Some("    @0s -24.082399653118497dB\n    @2s 0dB\n");
         let linear = render_envelope(points, "  gain_envelope_interpolation: linear_amplitude\n");
         let decibels = render_envelope(points, "");
         let midpoint = linear.len() / 2;
         assert!((linear[0] - 0.03125).abs() < 1e-6);
         assert!((linear[midpoint] - 0.265625).abs() < 1e-6);
         assert!((decibels[midpoint] - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gain_envelope_points_are_original_file_seconds() {
+        let text = "@project \"Envelope seconds\"\n  tempo: 120\n@audio_clip clip [1:1 - 3:1] | track: tape\n  file: \"clip.wav\"\n  gain_envelope:\n    @0s 0dB\n    @1s -60dB\n    @4s 0dB\n@track tape | instrument: audio/clip\n";
+        let project = oc_dsl::parse(text).unwrap();
+        oc_dsl::validate(&project).unwrap();
+        let clip = project.audio_clip(0).unwrap();
+        let (start, length) = range_frames(&project, clip, RATE).unwrap();
+        let frames = length as usize;
+        assert_eq!(frames, (RATE as usize) * 4);
+        let media = vec![0.5_f32; frames * 2];
+        let mut mixed = vec![0.0_f32; (start as usize + frames) * 2];
+        let timing = bypass_timing(0, frames);
+        mix_window(
+            (0, &mut mixed),
+            &project,
+            clip,
+            RATE,
+            &media,
+            0,
+            &timing,
+            None,
+        )
+        .unwrap();
+        let begin = start as usize * 2;
+        let at = |seconds: f64| {
+            let frame = (seconds * f64::from(RATE)).round() as usize;
+            mixed[begin + frame.min(frames - 1) * 2]
+        };
+        assert!(at(0.0).abs() > 0.4, "head {}", at(0.0));
+        assert!(
+            at(1.0).abs() < 0.002,
+            "@1s should attenuate the four-second file at one second, got {}",
+            at(1.0)
+        );
+        assert!(at(4.0).abs() > 0.4, "tail {}", at(4.0));
+    }
+
+    fn write_constant_clip_wav(path: &std::path::Path, seconds: f64, rate: u32) {
+        let frames = (seconds * f64::from(rate)).round() as usize;
+        let mut writer = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: rate,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for _ in 0..frames {
+            writer.write_sample(0.5_f32).unwrap();
+            writer.write_sample(0.5_f32).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    fn render_clip_lane(project: &Project, directory: &std::path::Path) -> Vec<f32> {
+        let frames = 8 * RATE as usize;
+        let lanes = crate::clip_lane::ClipLanes::load(project, RATE, Some(directory)).unwrap();
+        let mut tracks = vec![vec![0.0_f32; frames * 2]];
+        lanes.mix_into(0, &mut tracks).unwrap();
+        tracks.remove(0)
+    }
+
+    fn stretched_envelope_clip(reverse: bool) -> String {
+        let reverse = if reverse { "\n  reverse: true" } else { "" };
+        format!(
+            "@project \"Stretch envelope\"\n  tempo: 120\n@audio_clip clip [1:1 - 9:1] | track: tape\n  file: \"clip.wav\"\n  stretch: 2{reverse}\n  gain_envelope:\n    @0s 0dB\n    @1s -60dB\n    @2s 0dB\n    @4s 0dB\n@track tape | instrument: audio/clip\n"
+        )
+    }
+
+    fn sample_at_seconds(buffer: &[f32], seconds: f64) -> f32 {
+        let frame = (seconds * f64::from(RATE)).round() as usize;
+        buffer[frame * 2]
+    }
+
+    #[test]
+    fn clip_lane_envelope_stretch_maps_output_seconds_to_file_seconds() {
+        let directory = tempfile::tempdir().unwrap();
+        write_constant_clip_wav(&directory.path().join("clip.wav"), 4.0, RATE);
+        let project = oc_dsl::parse(&stretched_envelope_clip(false)).unwrap();
+        let buffer = render_clip_lane(&project, directory.path());
+        assert!(sample_at_seconds(&buffer, 0.0).abs() > 0.4);
+        assert!(
+            sample_at_seconds(&buffer, 2.0).abs() < 0.002,
+            "file second 1 plays at output second 2"
+        );
+        assert!(
+            sample_at_seconds(&buffer, 4.0).abs() > 0.4,
+            "file second 2 plays at output second 4"
+        );
+        assert!(sample_at_seconds(&buffer, 6.0).abs() > 0.4);
+    }
+
+    #[test]
+    fn clip_lane_envelope_reverse_maps_the_played_source_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        write_constant_clip_wav(&directory.path().join("clip.wav"), 4.0, RATE);
+        let project = oc_dsl::parse(&stretched_envelope_clip(true)).unwrap();
+        let buffer = render_clip_lane(&project, directory.path());
+        assert!(sample_at_seconds(&buffer, 2.0).abs() > 0.4);
+        assert!(
+            sample_at_seconds(&buffer, 6.0).abs() < 0.002,
+            "reversed file second 1 plays at output second 6"
+        );
+        assert!(sample_at_seconds(&buffer, 0.0).abs() > 0.4);
+    }
+
+    #[test]
+    fn gain_envelope_holds_nearest_point_before_first_and_after_last() {
+        let text = "@project \"Hold\"\n  tempo: 120\n@audio_clip clip [1:1 - 3:1] | track: tape\n  file: \"clip.wav\"\n  gain_envelope:\n    @1s -6dB\n    @2s -12dB\n@track tape | instrument: audio/clip\n";
+        let project = oc_dsl::parse(text).unwrap();
+        oc_dsl::validate(&project).unwrap();
+        let clip = project.audio_clip(0).unwrap();
+        let (start, length) = range_frames(&project, clip, RATE).unwrap();
+        let frames = length as usize;
+        assert_eq!(frames, 4 * RATE as usize);
+        let media = vec![0.5_f32; frames * 2];
+        let mut mixed = vec![0.0_f32; (start as usize + frames) * 2];
+        let timing = bypass_timing(0, frames);
+        mix_window(
+            (0, &mut mixed),
+            &project,
+            clip,
+            RATE,
+            &media,
+            0,
+            &timing,
+            None,
+        )
+        .unwrap();
+        let begin = start as usize * 2;
+        let at = |seconds: f64| {
+            let frame = (seconds * f64::from(RATE)).round() as usize;
+            mixed[begin + frame.min(frames - 1) * 2]
+        };
+        let expected = |db: f32| 0.5 * 10.0_f32.powf(db / 20.0);
+        assert!(
+            (at(0.5) - expected(-6.0)).abs() < 1e-4,
+            "before the first point must hold -6 dB: {}",
+            at(0.5)
+        );
+        assert!(
+            (at(3.0) - expected(-12.0)).abs() < 1e-4,
+            "after the last point must hold -12 dB: {}",
+            at(3.0)
+        );
     }
 
     #[test]
@@ -1511,7 +1834,8 @@ mod tests {
                 super::ClipFades::default(),
                 123,
                 1000,
-                &Default::default()
+                &Default::default(),
+                0.0,
             )
             .to_bits()
                 == 1.0_f32.to_bits(),

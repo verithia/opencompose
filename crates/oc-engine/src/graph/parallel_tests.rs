@@ -54,8 +54,7 @@ fn layout(seed: u64) -> (Project, Vec<(String, u32)>) {
     let mut rng = Lcg(seed);
     let buses = 6 + rng.below(14) as usize;
     let tracks = 3 + rng.below(5) as usize;
-    let mut text =
-        String::from("@project\n  tempo: 128\n  tempo_map:\n    2:1 + 0.1875q = 97 bpm\n");
+    let mut text = String::from("@project\n  tempo: 128\n    @2:1+3/16q 97\n");
     for track in 0..tracks {
         let target = rng.below(buses as u64);
         writeln!(text, "@track t{track} | instrument: audio/clip").unwrap();
@@ -76,9 +75,9 @@ fn layout(seed: u64) -> (Project, Vec<(String, u32)>) {
         }
         if rng.below(2) == 0 {
             let send = rng.below(buses as u64);
-            writeln!(text, "  mix: output=b{target}, send(b{send}=35%)").unwrap();
+            writeln!(text, "  mix: | output: b{target}, send(b{send}: 35%)").unwrap();
         } else {
-            writeln!(text, "  mix: output=b{target}").unwrap();
+            writeln!(text, "  mix: | output: b{target}").unwrap();
         }
     }
     let mut latent = Vec::new();
@@ -218,9 +217,7 @@ fn worker_blocks_match_the_serial_block_bit_for_bit_on_random_layouts() {
 #[test]
 fn buses_are_ranked_by_the_costliest_path_to_the_master() {
     let project = oc_dsl::parse(
-        "@project\n@track t | instrument: audio/clip\n  mix: output=head\n\
-         @bus head\n  routes: [tail]\n@bus wide\n  routes: [master]\n\
-         @bus tail\n  routes: [master]\n",
+        "@project\n@track t | instrument: audio/clip\n  mix: | output: head\n@bus head\n  routes: [tail]\n@bus wide\n  routes: [master]\n@bus tail\n  routes: [master]\n",
     )
     .unwrap();
     let mut graph = AudioGraph::from_project(&project, RATE);
@@ -337,25 +334,25 @@ fn flow_layout(seed: u64) -> (Project, Vec<(String, u32)>) {
         .unwrap();
         let mut mix = Vec::new();
         if rng.below(4) != 0 {
-            mix.push(format!("output=b{}", rng.below(buses as u64)));
+            mix.push(format!("output: b{}", rng.below(buses as u64)));
         }
         for _ in 0..rng.below(3) {
             let tap = if rng.below(2) == 0 { ", pre" } else { "" };
             mix.push(format!(
-                "send(b{}={}%{tap})",
+                "send(b{}: {}%{tap})",
                 rng.below(buses as u64),
                 10 + rng.below(80)
             ));
         }
         if rng.below(4) == 0 {
-            mix.push("polarity=invert".into());
+            mix.push("polarity: invert".into());
         }
         mix.push(format!(
-            "vol=-{}dB, pan={}",
+            "vol: -{}dB, pan: {}",
             rng.below(12),
             rng.below(21) as f64 / 10.0 - 1.0
         ));
-        writeln!(text, "  mix: {}", mix.join(", ")).unwrap();
+        writeln!(text, "  mix: | {}", mix.join(", ")).unwrap();
     }
     let mut latent = Vec::new();
     for bus in 0..buses {
@@ -662,8 +659,7 @@ fn a_project_without_tracks_schedules_an_empty_block() {
 #[test]
 fn a_single_chain_runs_on_the_render_thread_alone() {
     let chain = oc_dsl::parse(
-        "@project\n@track lead | instrument: audio/clip\n  mix: output=b0\n\
-         @bus b0\n  routes: [b1]\n@bus b1\n  routes: [master]\n",
+        "@project\n@track lead | instrument: audio/clip\n  mix: | output: b0\n@bus b0\n  routes: [b1]\n@bus b1\n  routes: [master]\n",
     )
     .unwrap();
     let mut graph = AudioGraph::from_project(&chain, RATE);

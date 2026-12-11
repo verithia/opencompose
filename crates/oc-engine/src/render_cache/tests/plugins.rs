@@ -88,7 +88,7 @@ fn master_insert_sidecar_replacement_invalidates_cached_audio() {
     C4 q
 @master
   effects:
-    - plugin:"vst3.test.fake.effect": vst3_state_file="insert.bin"
+    - plugin("vst3.test.fake.effect"): vst3_state_file="insert.bin"
 "#,
     )
     .unwrap();

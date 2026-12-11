@@ -49,9 +49,8 @@ fn project_text() -> &'static str {
   file: "ref.wav"
 @audio_clip take [1:1 - 5:1] | track: take
   file: "take.wav"
-@track ref | instrument: audio/clip
+@track ref | instrument: audio/clip, mute
 @track take | instrument: audio/clip
-  mix: solo=true
 "#
 }
 

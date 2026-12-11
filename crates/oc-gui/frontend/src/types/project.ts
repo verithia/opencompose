@@ -36,6 +36,8 @@ export interface Project {
 // Preset Definition
 // ============================================================================
 
+export type CreateFrom = { native: string } | { file: string };
+
 export interface PresetDef {
   name: string;
   source: string | null;
@@ -47,6 +49,10 @@ export interface PresetDef {
   extends: string | null;
   params: [string, ParamValue][];
   effects: Effect[];
+  /** Authored native preset selector; saving never rewrites it. */
+  create_from?: CreateFrom | null;
+  /** Pinned native state resource path beside create_from. */
+  state?: string | null;
 }
 
 export type PictureRate = "24000/1001" | "24" | "25" | "30000/1001" | "30" | "48000/1001" | "48" | "50" | "60000/1001" | "60";
@@ -163,7 +169,7 @@ export interface ControlLink {
 /** Project-owned audio placement on a track, in the same range grammar as clips. */
 /** One point of a clip's optional gain envelope. */
 export interface GainEnvelopePoint {
-  /** Normalised clip position; 0 is the head and 1 the tail. */
+  /** Original-file time in seconds. */
   position: number;
   /** Relative gain in dB; 0 leaves the clip gain unchanged. */
   gain_db: number;
@@ -357,6 +363,8 @@ export interface Send {
 // ============================================================================
 
 export interface Effect {
+  /** Optional label used by addresses and automation. */
+  label?: string | null;
   effect_type: EffectType;
   params: [string, ParamValue][];
   /** Takes the effect out of the chain: no processing and no latency. */
@@ -753,6 +761,8 @@ export interface AutomationPoint {
 export interface Bus {
   name: string;
   routes: string[];
+  /** True when the document wrote a routes list, preserving `routes: []`. */
+  routes_explicit?: boolean;
   effects: Effect[];
   gain_automation?: GainAutomation[];
   automation?: AutomationLane[];
@@ -787,7 +797,7 @@ export interface Master {
   input_routes?: InputRoute[];
 }
 
-/** A named point on the timeline, written as `@marker "name" at 9:1`. */
+/** A named point on the timeline, written as `@marker "name" @9:1`. */
 export interface Marker {
   name: string;
   position: BarBeat;

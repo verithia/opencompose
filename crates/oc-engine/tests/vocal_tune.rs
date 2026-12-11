@@ -48,7 +48,7 @@ fn write_take(dir: &Path) {
 
 fn project_text(block: &str) -> String {
     format!(
-        "@project \"Vocal tune\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"take.wav\"\n{block}@track vocal | instrument: audio/clip\n  mix: vol=0dB\n"
+        "@project \"Vocal tune\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"take.wav\"\n{block}@track vocal | instrument: audio/clip\n  mix: | vol: 0dB\n"
     )
 }
 
@@ -72,7 +72,7 @@ fn analysis_of(project: &Project, root: &Path, output: &Path) -> ClipAnalysis {
 }
 
 fn block(amount: &str, notes: &str) -> String {
-    format!("@vocal_tune lead_tune | clip: lead\n  amount: {amount}\n  notes:\n{notes}")
+    format!("@vocal_tune lead_tune | clip: lead\n  amount: {amount}\n{notes}")
 }
 
 fn render(project: &Project, root: &Path) -> Result<Vec<f32>, String> {
@@ -108,7 +108,7 @@ fn zero_amount_block_renders_byte_identically() {
     let second = analysis.analysis.notes[1].start_s;
     let with_block = parse(&project_text(&block(
         "0%",
-        &format!("    - at={first:.3}s tgt=A4\n    - at={second:.3}s tgt=+2st\n"),
+        &format!("    @{first:.3}s A4\n    @{second:.3}s +2st\n"),
     )));
     let left = render(&with_block, &dir).unwrap();
     let right = render(&without, &dir).unwrap();
@@ -133,7 +133,7 @@ fn a_non_zero_amount_is_baked_by_the_render_path() {
     let first = analysis.analysis.notes[0].start_s;
     let project = parse(&project_text(&block(
         "100%",
-        &format!("    - at={first:.3}s tgt=+100ct\n"),
+        &format!("    @{first:.3}s +100ct\n"),
     )));
     let tuned = render(&project, &dir).unwrap();
     assert!(tuned.iter().all(|sample| sample.is_finite()));
@@ -149,7 +149,7 @@ fn a_non_zero_amount_is_baked_by_the_render_path() {
     // The same block with no shift keeps the render bit-identical.
     let zero = parse(&project_text(&block(
         "0%",
-        &format!("    - at={first:.3}s tgt=+100ct\n"),
+        &format!("    @{first:.3}s +100ct\n"),
     )));
     assert_same_samples(&render(&zero, &dir).unwrap(), &plain, "amount=0 render");
 
@@ -195,7 +195,7 @@ fn a_stale_anchor_renders_dry_and_warns() {
     let dir = temp_dir("render-stale");
     write_take(&dir);
     let without = parse(&project_text(""));
-    let project = parse(&project_text(&block("100%", "    - at=1.500s tgt=A4\n")));
+    let project = parse(&project_text(&block("100%", "    @1.500s A4\n")));
     oc_engine::render_warnings::clear();
     let tuned = render(&project, &dir).unwrap();
     let warnings = oc_engine::render_warnings::take();
@@ -230,10 +230,7 @@ fn zero_amount_bake_is_sample_exact_and_reuses_its_cache() {
         .collect();
     let text = project_text(&block(
         "0%",
-        &format!(
-            "    - at={:.3}s tgt=A4\n    - at={:.3}s tgt=+2st\n",
-            anchors[0], anchors[1]
-        ),
+        &format!("    @{:.3}s A4\n    @{:.3}s +2st\n", anchors[0], anchors[1]),
     ));
     std::fs::write(&source, &text).unwrap();
     let project = parse(&text);
@@ -271,7 +268,7 @@ fn zero_amount_bake_is_sample_exact_and_reuses_its_cache() {
     let again = vocal_tune::apply(&project, &source, "lead", RATE, Some(&out)).unwrap();
     assert!(again.baked.unwrap().from_cache);
 
-    let edited = text.replace("tgt=A4", "tgt=A#4");
+    let edited = text.replace(" A4\n", " A#4\n");
     let edited_path = dir.join("edited.ocp");
     std::fs::write(&edited_path, &edited).unwrap();
     let edited_project = parse(&edited);
@@ -296,7 +293,7 @@ fn a_stale_anchor_warns_and_does_not_retarget() {
     let dir = temp_dir("stale");
     write_take(&dir);
     let source = dir.join("song.ocp");
-    let text = project_text(&block("100%", "    - at=1.500s tgt=A4\n"));
+    let text = project_text(&block("100%", "    @1.500s A4\n"));
     std::fs::write(&source, &text).unwrap();
     let project = parse(&text);
     let out = dir.join("out.ocp");
@@ -350,6 +347,7 @@ fn target_helpers_hold_their_octave_convention() {
         voiced_ratio: 1.0,
     };
     let note = oc_dsl::ast::VocalTuneNote {
+        authored_position: None,
         at: 0.0,
         target: Some(oc_dsl::ast::VocalTarget::Pitch(69)),
         amount: None,
@@ -364,4 +362,121 @@ fn target_helpers_hold_their_octave_convention() {
     assert!((resolved.shift_cents.unwrap() - 1_200.0).abs() < 1e-9);
     assert!((resolved.resulting_hz.unwrap() - 440.0).abs() < 1e-6);
     assert!(resolved.warnings.is_empty());
+}
+
+#[test]
+fn a_tuned_clip_envelope_uses_original_file_seconds_through_offset() {
+    init_cache();
+    let dir = temp_dir("tuned-envelope-offset");
+    write_take(&dir);
+    let project = |envelope: &str| {
+        parse(&format!(
+            "@project \"Vocal tune\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"take.wav\"\n  offset: 0.25s\n{envelope}@vocal_tune lead_tune | clip: lead\n  amount: 0%\n@track vocal | instrument: audio/clip\n"
+        ))
+    };
+    let envelope = "  gain_envelope:\n    @0s 0dB\n    @0.25s -60dB\n    @0.5s 0dB\n";
+    let with_envelope = project(envelope);
+    let without_envelope = project("");
+    let render = |project: &Project| {
+        let mut buffer = vec![0.0_f32; RATE as usize * 2 * 2];
+        audio_clip::mix_into_track(
+            &mut buffer,
+            project,
+            project.audio_clip(0).unwrap(),
+            RATE,
+            Some(&dir),
+        )
+        .unwrap();
+        buffer
+    };
+    let with = render(&with_envelope);
+    let without = render(&without_envelope);
+    let rms = |samples: &[f32]| {
+        let window = &samples[..4_800 * 2];
+        (window.iter().map(|value| value * value).sum::<f32>() / window.len() as f32).sqrt()
+    };
+    assert!(
+        rms(&without) > 0.1,
+        "the fixture window starts inside the tone"
+    );
+    assert!(
+        rms(&with) < rms(&without) * 0.05,
+        "offset 0.25s must place the -60 dB point at the clip head: {} vs {}",
+        rms(&with),
+        rms(&without)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn render_tuned_clip(project: &Project, dir: &Path, frames: usize) -> Vec<f32> {
+    let mut buffer = vec![0.0_f32; frames * 2];
+    audio_clip::mix_into_track(
+        &mut buffer,
+        project,
+        project.audio_clip(0).unwrap(),
+        RATE,
+        Some(dir),
+    )
+    .unwrap();
+    buffer
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|value| value * value).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+#[test]
+fn a_tuned_reversed_clip_envelope_uses_the_reversed_source_frame() {
+    init_cache();
+    let dir = temp_dir("tuned-envelope-reverse");
+    write_take(&dir);
+    let project = |envelope: &str| {
+        parse(&format!(
+            "@project \"Vocal tune\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"take.wav\"\n  reverse: true\n{envelope}@vocal_tune lead_tune | clip: lead\n  amount: 0%\n@track vocal | instrument: audio/clip\n"
+        ))
+    };
+    let envelope = "  gain_envelope:\n    @0s 0dB\n    @1s 0dB\n    @2s -60dB\n";
+    let with = render_tuned_clip(&project(envelope), &dir, RATE as usize * 2);
+    let without = render_tuned_clip(&project(""), &dir, RATE as usize * 2);
+    let head = RATE as usize / 10 * 2;
+    assert!(rms(&without[..head]) > 0.1, "reversed take starts loud");
+    assert!(
+        rms(&with[..head]) < rms(&without[..head]) * 0.05,
+        "the reversed clip head must evaluate @2s: {} vs {}",
+        rms(&with[..head]),
+        rms(&without[..head])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_tuned_stretched_clip_envelope_uses_the_stretch_ratio() {
+    init_cache();
+    let dir = temp_dir("tuned-envelope-stretch");
+    write_take(&dir);
+    let project = |envelope: &str| {
+        parse(&format!(
+            "@project \"Vocal tune\"\n  tempo: 120\n@audio_clip lead [1:1 - 3:1] | track: vocal\n  file: \"take.wav\"\n  stretch: 2\n{envelope}@vocal_tune lead_tune | clip: lead\n  amount: 0%\n@track vocal | instrument: audio/clip\n"
+        ))
+    };
+    let envelope = "  gain_envelope:\n    @0s 0dB\n    @1.5s -60dB\n    @2s 0dB\n";
+    let frames = RATE as usize * 4;
+    let with = render_tuned_clip(&project(envelope), &dir, frames);
+    let without = render_tuned_clip(&project(""), &dir, frames);
+    let window_rms = |buffer: &[f32]| {
+        let center = (3.0 * f64::from(RATE)) as usize;
+        let span = (0.05 * f64::from(RATE)) as usize;
+        rms(&buffer[(center - span) * 2..(center + span) * 2])
+    };
+    assert!(
+        window_rms(&without) > 0.1,
+        "the stretched tone is loud at output 3s"
+    );
+    assert!(
+        window_rms(&with) < window_rms(&without) * 0.05,
+        "output 3s must map to file 1.5s under stretch 2: {} vs {}",
+        window_rms(&with),
+        window_rms(&without)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

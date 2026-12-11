@@ -20,7 +20,7 @@ const BAR: usize = 4 * QUARTER;
 
 /// The armed audio track with a quieter mix, as a proposal would send it.
 const VOX_QUIETER: &str = r#"@track vox | instrument: audio/input
-  mix: vol=-6dB
+  mix: | vol: -6dB
 "#;
 
 fn backend() -> Arc<FakeBackend> {

@@ -1,8 +1,8 @@
 # Tempo, meter and swing
 
 The project clock converts written positions to seconds. Three kinds of
-declaration feed it: the header values `tempo:` and `time_signature:`, the
-change points in `tempo_map:` and `time_sig_map:`, and `swing:`. You write all
+declaration feed it: the header values `tempo:` and `time_signature:`, their
+change position lines, and `swing:`. You write all
 of them in the project file. The interpreter reads them and never rewrites the
 notes.
 
@@ -22,17 +22,15 @@ bar 1 and of every later bar until a change point sets another one.
 ```ocp
 @project "Clock"
   tempo: 120
+    @9:1 90
+    @17:1 132
   time_signature: 4/4
-  tempo_map:
-    9:1 = 90 bpm
-    17:1 = 132 bpm
-  time_sig_map:
-    25:1 = 3/4
+    @25:1 3/4
 ```
 
-A `tempo_map` point is `bar:beat = bpm`, and the `bpm` suffix is optional. A
-`time_sig_map` point is `bar:beat = numerator/denominator`. Each point goes on
-its own line, indented deeper than its key; commas do not separate points. Both
+A tempo change is a position line such as `@9:1 90` under `tempo:`, and a
+meter change is `@25:1 3/4` under `time_signature:`. Each point goes on its own
+line, indented deeper than its start value; commas do not separate points. Both
 maps use absolute positions. List the points in timeline order, with no
 position used twice. A point at `1:1` replaces the header value.
 
@@ -43,9 +41,8 @@ The loader enforces these rules:
   ramps. Write a gradual change as a series of points.
 - A map with an ambiguous or out-of-order position is rejected when the file is
   parsed. The loader neither repairs nor sorts it.
-- When a tempo change falls between grid positions, its `tempo_map` point can
-  carry a residual offset inside its subdivision (`offset_quarters` in the JSON
-  export).
+- When a tempo change falls between grid positions, write the residual term in
+  its position expression, for example `@1:1+1/8q 60`.
 
 A meter change affects bar arithmetic only. A beat is the meter's denominator
 note (a quarter in 4/4, an eighth in 6/8), and a subdivision is a quarter of
@@ -58,7 +55,7 @@ note is two quarter notes in every meter.
   shortens or lengthens everything after it.
 - Section spans in the arrangement are bar positions. A meter change therefore
   changes how many bars a section occupies and how long the render is.
-- MIDI export writes `tempo_map` as tempo events and `time_sig_map` as
+- MIDI export writes tempo changes as tempo events and meter changes as
   time-signature events, so the exported file keeps the mapped clock.
 - Hosted plugins that ask for musical time receive the mapped positions. A
   project with a tempo map plays through the AU path. The VST3 path takes its

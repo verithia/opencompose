@@ -8,8 +8,8 @@ const SOURCE: &str = r##"@ocp "0.2.0"
   tempo: 120
   time_signature: 4/4
 
-@track keys | instrument: synth/lead_square
-  mix: vol=-6dB, pan=0.25, send(space=-6dB, pre), send(delay=25%), polarity=invert, display_name="Keys Wide", color="#ff8800", solo_safe=true
+@track keys | instrument: synth/lead_square, color: "#ff8800"
+  mix: | vol: -6dB, pan: 0.25, send(space: -6dB, pre), send(delay: 25%), polarity: invert, display_name: "Keys Wide", solo_safe: true
   @phrase line [1:1 - 2:1]
     C4 w mf
 
@@ -40,10 +40,10 @@ fn sends_and_overrides_round_trip_through_fmt_and_validate() {
     let text = oc_dsl::serialize(&project);
     for expected in [
         "pre",
-        "polarity=invert",
-        "display_name=\"Keys Wide\"",
-        "color=\"#ff8800\"",
-        "solo_safe=true",
+        "polarity: invert",
+        "display_name: \"Keys Wide\"",
+        "color: \"#ff8800\"",
+        "solo_safe: true",
     ] {
         assert!(text.contains(expected), "missing {expected} in:\n{text}");
     }
@@ -73,7 +73,7 @@ fn json_export_carries_sends_polarity_and_overrides() {
 #[test]
 fn v02_documents_without_new_keys_keep_their_defaults() {
     let project = oc_dsl::parse(
-        "@project \"legacy\"\n  tempo: 120\n@track keys | instrument: piano/acoustic_grand\n  mix: send(reverb=25%)\n@bus reverb\n  routes: [master]\n",
+        "@project \"legacy\"\n  tempo: 120\n@track keys | instrument: piano/acoustic_grand\n  mix: | send(reverb: 25%)\n@bus reverb\n  routes: [master]\n",
     )
     .unwrap();
     let send = &project.tracks[0].mix.sends[0];
@@ -99,42 +99,46 @@ fn v02_documents_without_new_keys_keep_their_defaults() {
 
 #[test]
 fn bus_return_fader_mute_and_solo_round_trip_through_dsl_and_json() {
-    let source = "@ocp \"0.2.0\"\n@project \"bus strip\"\n  tempo: 120\n\
-        @bus glue\n  mix: vol=-4.5dB, mute=true, solo=true\n  routes: [master]\n\
-        @bus room\n  routes: [master]\n";
+    let source = "@ocp \"0.2.0\"\n@project \"bus strip\"\n  tempo: 120\n@bus glue | vol: -4.5dB, routes: [master], mute\n@bus room | routes: [master]\n";
     let project = oc_dsl::parse(source).unwrap();
     oc_dsl::validate(&project).unwrap();
     let glue = &project.buses[0];
     assert!((glue.volume_db - -4.5).abs() < 1e-12);
     assert!(glue.mute);
-    assert!(glue.solo);
+    assert!(!glue.solo, "solo is preview state and never read from text");
+    assert!(glue.routes_explicit);
     assert_eq!(project.buses[1].volume_db, 0.0);
     assert!(!project.buses[1].mute && !project.buses[1].solo);
 
     let value = serde_json::to_value(&project).unwrap();
     assert_eq!(value["buses"][0]["volume_db"], -4.5);
     assert_eq!(value["buses"][0]["mute"], true);
-    assert_eq!(value["buses"][0]["solo"], true);
+    assert_eq!(value["buses"][0]["solo"], false);
 
     let text = oc_dsl::serialize(&project);
     assert!(
-        text.contains("mix: vol=-4.5dB, mute=true, solo=true"),
+        text.contains("@bus glue | vol: -4.5dB, routes: [master], mute"),
         "{text}"
     );
+    assert!(!text.contains("solo"), "{text}");
     let reopened = oc_dsl::parse(&text).unwrap();
+    assert_eq!(project, reopened);
+
+    let mut soloed = project.clone();
+    soloed.buses[0].solo = true;
+    let solo_text = oc_dsl::serialize(&soloed);
+    assert!(!solo_text.contains("solo"), "{solo_text}");
+    assert!(!oc_dsl::parse(&solo_text).unwrap().buses[0].solo);
     assert_eq!(
-        serde_json::to_value(&project).unwrap(),
-        serde_json::to_value(&reopened).unwrap()
+        serde_json::to_value(&soloed).unwrap()["buses"][0]["solo"],
+        true,
+        "JSON keeps preview solo state"
     );
-    // The untouched bus keeps its legacy spelling.
-    assert!(!text.contains("@bus room\n  mix:"));
 }
 
 #[test]
 fn per_send_pan_round_trips_and_validates() {
-    let source = "@ocp \"0.2.0\"\n@project \"send pan\"\n  tempo: 120\n\
-        @track keys | instrument: synth/lead_square\n  mix: send(space=50%, pan=-0.35), send(delay=+6dB, pre, pan=0.75)\n\
-        @bus space\n  routes: [master]\n@bus delay\n  routes: [master]\n";
+    let source = "@ocp \"0.2.0\"\n@project \"send pan\"\n  tempo: 120\n@track keys | instrument: synth/lead_square\n  mix: | send(space: 50%, pan: -0.35), send(delay: +6dB, pre, pan: 0.75)\n@bus space\n  routes: [master]\n@bus delay\n  routes: [master]\n";
     let project = oc_dsl::parse(source).unwrap();
     oc_dsl::validate(&project).unwrap();
     let sends = &project.tracks[0].mix.sends;
@@ -150,8 +154,8 @@ fn per_send_pan_round_trips_and_validates() {
     assert_eq!(value["tracks"][0]["mix"]["sends"][1]["pan"], 0.75);
 
     let text = oc_dsl::serialize(&project);
-    assert!(text.contains("send(space=50%, pan=-0.35)"), "{text}");
-    assert!(text.contains("pre, pan=0.75)"), "{text}");
+    assert!(text.contains("send(space: 50%, pan: -0.35)"), "{text}");
+    assert!(text.contains("pre, pan: 0.75)"), "{text}");
     let reopened = oc_dsl::parse(&text).unwrap();
     assert_eq!(
         serde_json::to_value(&project).unwrap(),
@@ -159,7 +163,7 @@ fn per_send_pan_round_trips_and_validates() {
     );
 
     let outside = oc_dsl::parse(
-        "@project\n  tempo: 120\n@track t | instrument: synth/lead_square\n  mix: send(space=50%, pan=1.5)\n@bus space\n",
+        "@project\n  tempo: 120\n@track t | instrument: synth/lead_square\n  mix: | send(space: 50%, pan: 1.5)\n@bus space\n",
     )
     .unwrap();
     assert!(
@@ -171,14 +175,14 @@ fn per_send_pan_round_trips_and_validates() {
 #[test]
 fn send_amount_ceiling_is_twelve_db() {
     let at_ceiling = oc_dsl::parse(
-        "@project\n  tempo: 120\n@track t | instrument: synth/lead_square\n  mix: send(space=+12dB)\n@bus space\n",
+        "@project\n  tempo: 120\n@track t | instrument: synth/lead_square\n  mix: | send(space: +12dB)\n@bus space\n",
     )
     .unwrap();
     assert!(oc_dsl::validate(&at_ceiling).is_ok());
     assert!((at_ceiling.tracks[0].mix.sends[0].amount - 10.0_f64.powf(12.0 / 20.0)).abs() < 1e-12);
 
     let above = oc_dsl::parse(
-        "@project\n  tempo: 120\n@track t | instrument: synth/lead_square\n  mix: send(space=+13dB)\n@bus space\n",
+        "@project\n  tempo: 120\n@track t | instrument: synth/lead_square\n  mix: | send(space: +13dB)\n@bus space\n",
     )
     .unwrap();
     assert!(
@@ -192,10 +196,7 @@ fn latency_compensation_policy_round_trips_and_defaults_to_on() {
     use oc_dsl::ast::LatencyCompensation;
 
     let project = oc_dsl::parse(
-        "@ocp \"0.2.0\"\n@project \"pdc\"\n  tempo: 120\n\
-         @track keys | instrument: keys/piano\n  mix: pdc=when_recording\n\
-         @track pad | instrument: keys/piano\n  mix: pdc=off\n\
-         @track bass | instrument: keys/piano\n",
+        "@ocp \"0.2.0\"\n@project \"pdc\"\n  tempo: 120\n@track keys | instrument: keys/piano\n  mix: | pdc: when_recording\n@track pad | instrument: keys/piano\n  mix: | pdc: off\n@track bass | instrument: keys/piano\n",
     )
     .unwrap();
     oc_dsl::validate(&project).unwrap();
@@ -217,9 +218,9 @@ fn latency_compensation_policy_round_trips_and_defaults_to_on() {
     assert!(LatencyCompensation::Off.bypasses(false));
 
     let text = oc_dsl::serialize(&project);
-    assert!(text.contains("pdc=when_recording"), "{text}");
-    assert!(text.contains("pdc=off"), "{text}");
-    assert_eq!(text.matches("pdc=").count(), 2, "{text}");
+    assert!(text.contains("pdc: when_recording"), "{text}");
+    assert!(text.contains("pdc: off"), "{text}");
+    assert_eq!(text.matches("pdc:").count(), 2, "{text}");
     let reopened = oc_dsl::parse(&text).unwrap();
     assert_eq!(
         serde_json::to_value(&project).unwrap(),
@@ -239,10 +240,7 @@ fn latency_compensation_policy_round_trips_and_defaults_to_on() {
 #[test]
 fn manual_latency_offset_round_trips_and_defaults_to_zero() {
     let project = oc_dsl::parse(
-        "@ocp \"0.2.0\"\n@project \"offset\"\n  tempo: 120\n\
-         @track early | instrument: keys/piano\n  mix: latency=-128\n\
-         @track late | instrument: keys/piano\n  mix: latency=+512\n\
-         @track plain | instrument: keys/piano\n",
+        "@ocp \"0.2.0\"\n@project \"offset\"\n  tempo: 120\n@track early | instrument: keys/piano\n  mix: | latency: -128\n@track late | instrument: keys/piano\n  mix: | latency: +512\n@track plain | instrument: keys/piano\n",
     )
     .unwrap();
     oc_dsl::validate(&project).unwrap();
@@ -254,9 +252,9 @@ fn manual_latency_offset_round_trips_and_defaults_to_zero() {
     );
 
     let text = oc_dsl::serialize(&project);
-    assert!(text.contains("latency=-128"), "{text}");
-    assert!(text.contains("latency=512"), "{text}");
-    assert_eq!(text.matches("latency=").count(), 2, "{text}");
+    assert!(text.contains("latency: -128"), "{text}");
+    assert!(text.contains("latency: 512"), "{text}");
+    assert_eq!(text.matches("latency:").count(), 2, "{text}");
     let reopened = oc_dsl::parse(&text).unwrap();
     assert_eq!(
         serde_json::to_value(&project).unwrap(),

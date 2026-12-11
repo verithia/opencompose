@@ -34,7 +34,7 @@ fn project_text(volume_db: f64, pan: f64) -> String {
   program: 0
 
 @track keys | preset: tone, instrument: piano/acoustic_grand
-  mix: vol={volume_db}dB, pan={pan}
+  mix: | vol: {volume_db}dB, pan: {pan}
   @phrase held [1:1 - 2:1]
     C4 w mf
 "#

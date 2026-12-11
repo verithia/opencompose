@@ -111,12 +111,10 @@ const REPEATED_CLOCK: &str = r#"@ocp "0.2.0"
 
 @project "repeated clock"
   tempo: 100
+    @7:1 88
+    @9:1 104
   time_signature: 4/4
-  tempo_map:
-    7:1 = 88
-    9:1 = 104
-  time_sig_map:
-    9:1 = 3/4
+    @9:1 3/4
 
 @preset keys
   source: soundfont
@@ -142,11 +140,10 @@ const TWO_TEMPO_POINTS: &str = r#"@ocp "0.2.0"
 
 @project "two tempo points"
   tempo: 60
+    @1:1 60
+    @2:1 60
+    @3:1 120
   time_signature: 4/4
-  tempo_map:
-    1:1 = 60
-    2:1 = 60
-    3:1 = 120
 
 @preset keys
   source: soundfont

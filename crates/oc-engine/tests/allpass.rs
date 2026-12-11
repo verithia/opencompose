@@ -65,7 +65,7 @@ fn allpass_real_audio_region_end_impulse_renders_its_declared_tail_at_8khz() {
     }
     writer.finalize().unwrap();
     std::fs::write(root.join("regions.json"), r#"{"sample_rate":8000,"regions":[{"file":"impulse.wav","region":{"timeline_start":0,"source_start":0,"length":8000,"gain":1.0,"envelope":[]}}]}"#).unwrap();
-    let project = oc_dsl::parse("@project\n@preset input\n  source: builtin\n  plugin: \"builtin.audio_regions\"\n  params: {audio_region_state_file: \"regions.json\"}\n@track input | preset: input\n  mix: pan_law=balance\n  effects:\n    - allpass: coefficient=0.999\n").unwrap();
+    let project = oc_dsl::parse("@project\n@preset input\n  source: builtin\n  plugin: \"builtin.audio_regions\"\n  params: {audio_region_state_file: \"regions.json\"}\n@track input | preset: input\n  mix: | pan_law: balance\n  effects:\n    - allpass: coefficient=0.999\n").unwrap();
     let mut cache = oc_engine::render_cache::RenderCache::new();
     cache.set_resource_root(Some(root));
     let audio = cache

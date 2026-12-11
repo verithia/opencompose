@@ -209,7 +209,7 @@ fn a_later_lane_with_an_aux_return_keeps_the_block_scheduled() {
         "@project\n  tempo: 120\n@preset gated\n  source: vst3\n  plugin: \"test.fake.note_gated\"\n\
          @preset split\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n\
          @track lead | preset: gated, instrument: keys/kontakt\n  @phrase a [1:1 - 2:1]\n    C4 w\n\
-         @track host | preset: split, instrument: synth/pad\n  mix: send(host.out2->drums=100%)\n\
+         @track host | preset: split, instrument: synth/pad\n  mix: | send(host.out2->drums: 100%)\n\
          \x20 @phrase b [3:1 - 4:1]\n    E4 w\n@bus drums\n  routes: [master]\n",
     )
     .unwrap();

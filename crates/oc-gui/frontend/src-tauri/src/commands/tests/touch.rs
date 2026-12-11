@@ -17,6 +17,7 @@ fn touch_inner() -> AppStateInner {
     let mut inner = test_state();
     let mut track = make_track("Lead");
     track.effects = vec![Effect {
+        label: None,
         effect_type: EffectType::Gain,
         params: vec![("factor".into(), ParamValue::Number(1.0))],
         bypass: false,
@@ -76,7 +77,7 @@ fn owned_preset_macro_preview_does_not_edit_the_document_and_retires_after_save(
     C4 w
 @control_link Drive
   from: macro(8, Controls)
-  -> track: Lead param: fx1.factor formula: linear
+  -> track: Lead, param: fx1.factor, formula: linear
 "#,
     )
     .unwrap();

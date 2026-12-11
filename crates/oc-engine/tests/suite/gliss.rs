@@ -29,9 +29,9 @@ fn tempo_project(tempo: &str, tempo_map: &str, phrase: &str) -> Project {
     oc_dsl::parse(&format!(
         r#"@project "Gliss"
   tempo: {tempo}
+{tempo_map}
   time_signature: 4/4
   key: C major
-{tempo_map}
 @preset tone
   source: builtin
   plugin: "builtin.open_synth"
@@ -388,10 +388,7 @@ fn window_at(windows: &[(f64, Option<f64>)], seconds: f64) -> (f64, f64) {
 #[cfg(feature = "plugin-host")]
 fn a_slide_follows_the_tempo_map_clock() {
     let phrase = "    A4 h mf gliss\n    E5 h mf\n";
-    let mapped = f0_windows(
-        &tempo_project("120", "  tempo_map:\n    1:2 = 60 bpm\n", phrase),
-        "mapped",
-    );
+    let mapped = f0_windows(&tempo_project("120", "    @1:2 60\n", phrase), "mapped");
     let flat = f0_windows(&tempo_project("120", "", phrase), "flat");
 
     // Both takes are at quarter 0.8 by 0.4 s, so the change itself is the only

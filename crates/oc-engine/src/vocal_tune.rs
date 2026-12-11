@@ -2159,6 +2159,7 @@ mod tests {
 
     fn note(at: f64, target: VocalTarget) -> VocalTuneNote {
         VocalTuneNote {
+            authored_position: None,
             at,
             target: Some(target),
             amount: None,

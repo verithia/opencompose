@@ -94,7 +94,7 @@
 @track bass | instrument: synth/bass
   effects:
     - compression: threshold=-18dB, ratio=4
-    - plugin:"vst3.MyCompressor"
+    - plugin("vst3.MyCompressor")
   automation: compression.threshold {1:1=-24dB, 3:1=-6dB}
   automation: fx2.Mix [ppq=480] smoothing=25ms {1:1=50%, 5:1=80% curve=smooth}
 
@@ -326,8 +326,8 @@ Nothing was recorded: automation write is off.
 ```ocp
 @control_link drive
   from: cc(74)
-  -> track: lead param: filter.cutoff formula: midi_unit smoothing: 8ms
-  -> track: lead param: output.gain formula: exponential
+  -> track: lead, param: filter.cutoff, formula: midi_unit, smoothing: 8ms
+  -> track: lead, param: output.gain, formula: exponential
 ```
 
 `from:` 接受三种来源：
@@ -343,8 +343,8 @@ Nothing was recorded: automation write is off.
 ```ocp
 @control_link echo_feedback
   from: lane(feedback_control, "fx1.factor")
-  -> track: echo_left param: fx1.Feedback formula: linear
-  -> track: echo_right param: fx1.Feedback formula: linear
+  -> track: echo_left, param: fx1.Feedback, formula: linear
+  -> track: echo_right, param: fx1.Feedback, formula: linear
 ```
 
 目标收到的值位于其效果器的自动化范围内：托管效果器为 0 到 1。对使用物理单位的内置参数，加上与自动化轨道相同的 `mapping(...)`。映射在公式之后、目标平滑之前运行。下面这个链接覆盖 EQ 的整个频率范围：
@@ -352,7 +352,7 @@ Nothing was recorded: automation write is off.
 ```ocp
 @control_link brightness
   from: lane(brightness_control, "fx1.factor")
-  -> track: return param: fx1.high_cut_freq formula: linear mapping(exponential, curvature=6.907755278982137, scale=19980, offset=20)
+  -> track: return, param: fx1.high_cut_freq, formula: linear, mapping(exponential, curvature=6.907755278982137, scale=19980, offset=20)
 ```
 
 一个目标只能接受一个链接或它自己的自动化，不能两者兼有。音频图会检查映射后的范围，并拒绝第二个写入者。
@@ -362,8 +362,8 @@ Nothing was recorded: automation write is off.
 ```ocp
 @control_link crossfade
   from: cc(74, 2)
-  -> track: lead param: fx1.factor formula: midi_unit
-  -> track: return param: fx1.factor formula: inverted
+  -> track: lead, param: fx1.factor, formula: midi_unit
+  -> track: return, param: fx1.factor, formula: inverted
 ```
 
 命名的 OpenSynth 预设可以保存一个效果架的控件。链接读取预设保存的宏，包括继承的值和音色文件：
@@ -376,8 +376,8 @@ Nothing was recorded: automation write is off.
 
 @control_link feedback
   from: macro(8, RackControls)
-  -> track: echo_left param: fx1.Feedback formula: linear
-  -> track: echo_right param: fx1.Feedback formula: linear
+  -> track: echo_left, param: fx1.Feedback, formula: linear
+  -> track: echo_right, param: fx1.Feedback, formula: linear
 ```
 
 要改变数值，编辑该预设或其 `params:` 中的宏。对随时间变化的控制，请用 `lane(track, param)` 来源。不带预设的 `macro(index)` 链接仍可加载，并保持原有写法。

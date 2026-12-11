@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 fn checked_builtin_sidechain_drives_compressor_and_rejects_ignored_keys() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
     let mut effect = Effect {
+        label: None,
         effect_type: EffectType::Compression,
         params: vec![
             ("threshold".into(), ParamValue::Db(-24.0)),
@@ -65,6 +66,7 @@ fn checked_builtin_sidechain_drives_compressor_and_rejects_ignored_keys() {
 fn checked_dynamic_eq_sidechain_routes_the_key_into_the_detector() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
     let effect = Effect {
+        label: None,
         effect_type: EffectType::DynamicEq,
         params: vec![
             ("band1_enabled".into(), ParamValue::Bool(true)),
@@ -197,6 +199,7 @@ fn previously_dsp_less_mixer_effects_now_change_graph_output() {
     ];
     for (effect_type, params) in cases {
         let effect = Effect {
+            label: None,
             effect_type: effect_type.clone(),
             params,
             bypass: false,
@@ -233,6 +236,7 @@ fn previously_dsp_less_mixer_effects_now_change_graph_output() {
 fn resonance_chain_reports_the_stft_latency() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
     let effect = Effect {
+        label: None,
         effect_type: EffectType::Resonance,
         params: Vec::new(),
         bypass: false,
@@ -242,6 +246,7 @@ fn resonance_chain_reports_the_stft_latency() {
     assert_eq!(chain.latency_samples(), 2_304);
 
     let bypass = Effect {
+        label: None,
         effect_type: EffectType::Resonance,
         params: vec![("mix".into(), ParamValue::Percentage(0.0))],
         bypass: false,
@@ -256,6 +261,7 @@ fn a_bypassed_effect_is_absent_from_the_render_and_the_latency() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
 
     let effect = Effect {
+        label: None,
         effect_type: EffectType::Compression,
         params: vec![
             ("threshold".into(), ParamValue::Db(-45.0)),
@@ -315,12 +321,14 @@ fn bypassing_an_effect_recomputes_the_chain_latency() {
     use oc_dsl::ast::{Effect, EffectType};
 
     let resonance = Effect {
+        label: None,
         effect_type: EffectType::Resonance,
         params: Vec::new(),
         bypass: false,
         sidechain_source: None,
     };
     let gain = Effect {
+        label: None,
         effect_type: EffectType::Gain,
         params: Vec::new(),
         bypass: false,
@@ -353,6 +361,7 @@ fn a_chain_where_every_effect_is_bypassed_equals_a_dry_render() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
 
     let effect = |effect_type: EffectType, params: Vec<(String, ParamValue)>| Effect {
+        label: None,
         effect_type,
         params,
         bypass: true,
@@ -396,6 +405,7 @@ fn a_chain_where_every_effect_is_bypassed_equals_a_dry_render() {
 fn tuner_chain_reports_the_psola_delay() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
     let effect = Effect {
+        label: None,
         effect_type: EffectType::Tuner,
         params: Vec::new(),
         bypass: false,
@@ -405,6 +415,7 @@ fn tuner_chain_reports_the_psola_delay() {
     assert_eq!(chain.latency_samples(), 1_920);
 
     let low = Effect {
+        label: None,
         effect_type: EffectType::Tuner,
         params: vec![("mode".into(), ParamValue::String("Low Latency".into()))],
         bypass: false,
@@ -414,6 +425,7 @@ fn tuner_chain_reports_the_psola_delay() {
     assert_eq!(chain.latency_samples(), 960);
 
     let bypass = Effect {
+        label: None,
         effect_type: EffectType::Tuner,
         params: vec![("amount".into(), ParamValue::Percentage(0.0))],
         bypass: false,
@@ -444,6 +456,7 @@ fn deesser_changes_graph_output() {
     )];
     for (effect_type, params, frequency) in cases {
         let effect = Effect {
+            label: None,
             effect_type: effect_type.clone(),
             params,
             bypass: false,
@@ -478,6 +491,7 @@ fn deesser_changes_graph_output() {
 fn multiband_changes_graph_output() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
     let effect = Effect {
+        label: None,
         effect_type: EffectType::Multiband,
         params: vec![
             ("crossover_1".into(), ParamValue::Frequency(500.0)),
@@ -514,6 +528,7 @@ fn multiband_changes_graph_output() {
 fn reverb_pro_controls_change_graph_output() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
     let effect = Effect {
+        label: None,
         effect_type: EffectType::Reverb,
         params: vec![
             ("decay".into(), ParamValue::Time(2.4)),
@@ -846,8 +861,7 @@ fn a_rhythmic_gain_jump_keeps_its_sample_across_blocks_tempo_changes_and_seek() 
     let project = oc_dsl::parse(
         r#"@project
   tempo: 120
-  tempo_map:
-    1:3 = 60 bpm
+    @1:3 60
 @track carrier | instrument: audio/clip
   effects:
     - gain: factor=1
@@ -926,8 +940,7 @@ fn a_rhythmic_gain_and_its_depth_automate_independently() {
 
 #[test]
 fn mapped_effect_splits_mid_block_at_a_tempo_change() {
-    let project =
-        oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:3 60\n").unwrap();
     let (mut chain, seen) = recording_chain();
     let mut buffer = vec![0.0; 128 * 2];
     chain.process_with_transport(
@@ -953,7 +966,7 @@ fn mapped_effect_splits_mid_block_at_a_tempo_change() {
 #[test]
 fn mapped_effect_splits_mid_block_at_a_meter_change() {
     let project =
-        oc_dsl::parse("@project\n  tempo: 120\n  time_sig_map:\n    2:1 = 3/4\n").unwrap();
+        oc_dsl::parse("@project\n  tempo: 120\n  time_signature: 4/4\n    @2:1 3/4\n").unwrap();
     let (mut chain, seen) = recording_chain();
     let mut buffer = vec![0.0; 128 * 2];
     chain.process_with_transport(
@@ -973,10 +986,9 @@ fn mapped_effect_splits_mid_block_at_a_meter_change() {
 
 #[test]
 fn mapped_effect_applies_a_boundary_change_to_the_next_block_only() {
-    let project = oc_dsl::parse(
-        "@project\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n  time_sig_map:\n    2:1 = 3/4\n",
-    )
-    .unwrap();
+    let project =
+        oc_dsl::parse("@project\n  tempo: 120\n    @1:3 60\n  time_signature: 4/4\n    @2:1 3/4\n")
+            .unwrap();
     let (mut chain, seen) = recording_chain();
     let mut buffer = vec![0.0; 128 * 2];
     // The first call ends exactly at the tempo change, so it keeps the old
@@ -1009,10 +1021,9 @@ fn mapped_effect_applies_a_boundary_change_to_the_next_block_only() {
 
 #[test]
 fn mapped_effect_splits_when_tempo_and_meter_change_together() {
-    let project = oc_dsl::parse(
-        "@project\n  tempo: 120\n  tempo_map:\n    2:1 = 60 bpm\n  time_sig_map:\n    2:1 = 3/4\n",
-    )
-    .unwrap();
+    let project =
+        oc_dsl::parse("@project\n  tempo: 120\n    @2:1 60\n  time_signature: 4/4\n    @2:1 3/4\n")
+            .unwrap();
     let (mut chain, seen) = recording_chain();
     let mut buffer = vec![0.0; 128 * 2];
     chain.process_with_transport(
@@ -1031,8 +1042,7 @@ fn mapped_effect_splits_when_tempo_and_meter_change_together() {
 
 #[test]
 fn mapped_effect_applies_a_first_sample_change_to_that_block() {
-    let project =
-        oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:2 = 60 bpm\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:2 60\n").unwrap();
     let (mut chain, seen) = recording_chain();
     let mut buffer = vec![0.0; 128 * 2];
     chain.process_with_transport(
@@ -1052,13 +1062,15 @@ fn mapped_effect_ramp_keeps_contiguous_monotonic_blocks() {
     for beat in 1..=4u32 {
         for step in 1..=3u32 {
             let bpm = 110 + (beat - 1) * 3 + step;
-            map.push_str(&format!(
-                "    1:{beat} + {}q = {bpm} bpm\n",
-                f64::from(step) * 0.0625
-            ));
+            let offset = match step {
+                1 => "1/16q",
+                2 => "1/8q",
+                _ => "3/16q",
+            };
+            map.push_str(&format!("    @1:{beat}+{offset} {bpm}\n"));
         }
     }
-    let project = oc_dsl::parse(&format!("@project\n  tempo: 120\n  tempo_map:\n{map}")).unwrap();
+    let project = oc_dsl::parse(&format!("@project\n  tempo: 120\n{map}")).unwrap();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).expect("valid ramp");
     let (mut chain, seen) = recording_chain();
     let frames = 48_000;
@@ -1097,7 +1109,7 @@ fn mapped_effect_ramp_keeps_contiguous_monotonic_blocks() {
 fn mapped_effect_sees_the_same_calls_in_streaming_chunks_as_in_one_pass() {
     // Changes deliberately fall between span boundaries.
     let project = oc_dsl::parse(
-        "@project\n  tempo: 120\n  tempo_map:\n    1:2 + 0.1875q = 97 bpm\n    2:3 = 141 bpm\n  time_sig_map:\n    3:1 = 7/8\n",
+        "@project\n  tempo: 120\n    @1:2+3/16q 97\n    @2:3 141\n  time_signature: 4/4\n    @3:1 7/8\n",
     )
     .unwrap();
     let rate = 48_000;
@@ -1141,8 +1153,7 @@ fn mapped_effect_sees_the_same_calls_in_streaming_chunks_as_in_one_pass() {
 
 #[test]
 fn mapped_effect_reports_latency_without_changing_clock_blocks() {
-    let project =
-        oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:3 60\n").unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut chain = EffectChain {
         ramps: Vec::new(),
@@ -1169,8 +1180,7 @@ fn mapped_effect_reports_latency_without_changing_clock_blocks() {
 fn hosted_vst3_effect_receives_split_clock_blocks() {
     use oc_host::vst3_instance::test_support::{FakeControl, fake_effect_instance};
 
-    let project =
-        oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n    @1:3 60\n").unwrap();
     let control = Arc::new(FakeControl::default());
     let instance = fake_effect_instance(&control, 2, 512);
     let mut chain = EffectChain {
@@ -1206,6 +1216,7 @@ fn the_streaming_chain_refuses_an_instrument_insert() {
     use oc_dsl::ast::{Effect, EffectType};
 
     let effect = Effect {
+        label: None,
         effect_type: EffectType::Plugin("test.fake.two_bus".into()),
         params: Vec::new(),
         bypass: false,
@@ -1226,6 +1237,7 @@ fn the_streaming_chain_still_loads_a_stereo_insert() {
     use oc_dsl::ast::{Effect, EffectType};
 
     let effect = Effect {
+        label: None,
         effect_type: EffectType::Plugin("test.fake.effect".into()),
         params: Vec::new(),
         bypass: false,
@@ -1289,14 +1301,7 @@ fn sidechain_wrapper_aligns_detector_impulse_to_main_path_latency() {
 #[test]
 fn sidechain_alignment_applies_at_a_nested_bus_and_the_master() {
     let project = oc_dsl::parse(
-        "@project\n\
-         @track detector | instrument: keys/piano\n  mix: output=zkey\n\
-         @track carrier | instrument: keys/piano\n  mix: output=source\n\
-         @bus zkey\n  routes: [sink]\n\
-         @bus sink\n  routes: [master]\n  effects:\n    - gain: factor=0\n\
-         @bus source\n  routes: [receiver]\n\
-         @bus receiver\n  routes: [mixdown]\n\
-         @bus mixdown\n  routes: [master]\n",
+        "@project\n@track detector | instrument: keys/piano\n  mix: | output: zkey\n@track carrier | instrument: keys/piano\n  mix: | output: source\n@bus zkey\n  routes: [sink]\n@bus sink\n  routes: [master]\n  effects:\n    - gain: factor=0\n@bus source\n  routes: [receiver]\n@bus receiver\n  routes: [mixdown]\n@bus mixdown\n  routes: [master]\n",
     )
     .unwrap();
     for key in ["detector", "zkey"] {
@@ -1385,10 +1390,7 @@ fn sidechain_alignment_does_not_replay_old_samples_after_reset() {
 #[test]
 fn an_empty_track_buffer_is_inert_in_the_mix() {
     let project = oc_dsl::parse(
-        "@project\n\
-             @track a | instrument: keys/piano\n  mix: vol=-3dB, pan=-20\n\
-             @track b | instrument: keys/piano\n  mix: vol=-6dB, pan=30, send(space=-9dB)\n\
-             @bus space\n  routes: [master]\n",
+        "@project\n@track a | instrument: keys/piano\n  mix: | vol: -3dB, pan: -20\n@track b | instrument: keys/piano\n  mix: | vol: -6dB, pan: 30, send(space: -9dB)\n@bus space\n  routes: [master]\n",
     )
     .unwrap();
     let frames = 64;
@@ -1423,11 +1425,9 @@ fn an_empty_track_buffer_is_inert_in_the_mix() {
 #[test]
 fn a_key_reads_the_source_post_insert_pre_fader_and_pre_mute_tap() {
     fn project(mute: bool) -> oc_dsl::ast::Project {
+        let mute_flag = if mute { ", mute" } else { "" };
         oc_dsl::parse(&format!(
-                "@project\n\
-                 @bus glue\n  routes: [master]\n  effects:\n    - compression: threshold=-24dB, ratio=4:1, sidechain=source\n\
-                 @track source | instrument: keys/piano\n  mix: vol=-12dB, mute={mute}\n  effects:\n    - gain: factor=0.5\n\
-                 @track consumer | instrument: keys/piano\n  effects:\n    - compression: threshold=-24dB, ratio=4:1, sidechain=source\n"
+                "@project\n@bus glue\n  routes: [master]\n  effects:\n    - compression: threshold=-24dB, ratio=4:1, sidechain=source\n@track source | instrument: keys/piano{mute_flag}\n  mix: | vol: -12dB\n  effects:\n    - gain: factor=0.5\n@track consumer | instrument: keys/piano\n  effects:\n    - compression: threshold=-24dB, ratio=4:1, sidechain=source\n"
             ))
             .unwrap()
     }
@@ -1594,7 +1594,7 @@ fn send_pan_is_unity_at_centre_and_width_aware_elsewhere() {
 #[test]
 fn mixer_state_patch_updates_bus_return_fader_mute_and_solo() {
     let project = oc_dsl::parse(
-            "@project\n@bus glue\n  routes: [master]\n@track a | instrument: keys/piano\n  mix: send(glue=50%)\n",
+            "@project\n@bus glue\n  routes: [master]\n@track a | instrument: keys/piano\n  mix: | send(glue: 50%)\n",
         )
         .unwrap();
     let mut patched = AudioGraph::from_project(&project, 48000);
@@ -1915,7 +1915,7 @@ fn pdc_aligns_unequal_direct_track_latencies() {
 
 #[test]
 fn exclusive_output_has_no_parallel_dry_path_and_keeps_bus_latency() {
-    let project = oc_dsl::parse("@project\n  tempo: 120\n@track keys | instrument: piano/acoustic_grand\n  mix: output=fx\n@bus fx\n  routes: [master]\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n@track keys | instrument: piano/acoustic_grand\n  mix: | output: fx\n@bus fx\n  routes: [master]\n").unwrap();
     let mut graph = AudioGraph::from_project(&project, 48000);
     graph
         .bus_chains
@@ -2115,7 +2115,7 @@ fn nested_bus_routes_process_source_before_target_with_pdc_and_tails() {
 fn ducked_send_rides_the_existing_reverb_return_and_releases() {
     fn project(depth_db: f64) -> oc_dsl::ast::Project {
         oc_dsl::parse(&format!(
-                "@project\n  tempo: 120\n  time_signature: 4/4\n\n@bus verb\n  routes: [master]\n  effects:\n    - reverb: decay=2s, mix=100%, predelay=0ms\n    - ducked_send: predelay=30ms, depth={depth_db}dB, attack=20ms, release=300ms, threshold=-45dB, width=100%, sidechain=Voice\n\n@track Voice | instrument: keys/piano\n  mix: output=verb\n"
+                "@project\n  tempo: 120\n  time_signature: 4/4\n\n@bus verb\n  routes: [master]\n  effects:\n    - reverb: decay=2s, mix=100%, predelay=0ms\n    - ducked_send: predelay=30ms, depth={depth_db}dB, attack=20ms, release=300ms, threshold=-45dB, width=100%, sidechain=Voice\n\n@track Voice | instrument: keys/piano\n  mix: | output: verb\n"
             ))
             .unwrap()
     }
@@ -2516,7 +2516,7 @@ fn meters_read_track_bus_and_master_gain_reduction() {
         r#"@project
   tempo: 120
 @track keys | instrument: piano/acoustic_grand
-  mix: send(fx=100%)
+  mix: | send(fx: 100%)
   effects:
     - compression: threshold=-30dB, ratio=8:1, attack=1ms
 @bus fx
@@ -2644,12 +2644,11 @@ fn unmuting_resumes_in_phase_with_a_never_muted_reference() {
 /// flag, and the soloed track still reaches the master.
 #[test]
 fn a_soloed_other_track_meters_this_one_at_zero() {
-    let project = oc_dsl::parse(
-        "@project\n\
-             @track a | instrument: keys/piano\n\
-             @track b | instrument: keys/piano\n  mix: solo=true\n",
+    let mut project = oc_dsl::parse(
+        "@project\n@track a | instrument: keys/piano\n@track b | instrument: keys/piano\n",
     )
     .unwrap();
+    project.tracks[1].mix.solo = true;
     let mut graph = AudioGraph::from_project(&project, 48_000);
     assert!(graph.track_is_silenced(0));
     let mut tracks = vec![vec![0.5_f32; 9_600], vec![0.5_f32; 9_600]];
@@ -2787,9 +2786,10 @@ fn first_stereo_audio_after_silent_blocks_uses_balance_at_unity() {
 
 #[test]
 fn explicit_balance_keeps_dual_mono_at_unity_from_the_first_block() {
-    let project =
-        oc_dsl::parse("@project\n@track stem | instrument: audio/clip\n  mix: pan_law=balance\n")
-            .unwrap();
+    let project = oc_dsl::parse(
+        "@project\n@track stem | instrument: audio/clip\n  mix: | pan_law: balance\n",
+    )
+    .unwrap();
     let mut graph = AudioGraph::from_project(&project, 48_000);
     graph.set_track_widths(&[SourceWidth::Mono]);
     let mut tracks = vec![vec![0.5, 0.5, 0.25, 0.25]];
@@ -3145,7 +3145,7 @@ fn pdc_refuses_a_later_destination_with_a_diagnostic_and_stays_aligned() {
 #[test]
 fn when_recording_bypass_drops_only_the_recording_paths_delay() {
     let project = oc_dsl::parse(
-            "@project\n  tempo: 120\n@track a | instrument: keys/piano\n  mix: pdc=when_recording\n@track b | instrument: keys/piano\n",
+            "@project\n  tempo: 120\n@track a | instrument: keys/piano\n  mix: | pdc: when_recording\n@track b | instrument: keys/piano\n",
         )
         .unwrap();
     let frames = 1_200;
@@ -3479,7 +3479,7 @@ fn manual_offset_is_clamped_to_the_plan_delay_budget() {
 #[test]
 fn manual_offset_survives_the_when_recording_bypass() {
     let project = oc_dsl::parse(
-            "@project\n  tempo: 120\n@track a | instrument: keys/piano\n  mix: pdc=when_recording, latency=128\n@track b | instrument: keys/piano\n",
+            "@project\n  tempo: 120\n@track a | instrument: keys/piano\n  mix: | pdc: when_recording, latency: 128\n@track b | instrument: keys/piano\n",
         )
         .unwrap();
     let frames = 1_200;
@@ -3578,17 +3578,17 @@ const SOLO_MODES_FIXTURE: &str = r#"@ocp "0.2.0"
 @master
 
 @track src_a | preset: tone_a, instrument: synth/lead_square
-  mix: output = bus_a, send(reverb = -6dB, pre)
+  mix: | output: bus_a, send(reverb: -6dB, pre)
   @phrase src_a [1:1 - 2:1]
     C4 w mf
 
 @track src_b | preset: tone_b, instrument: synth/lead_square
-  mix: output = main, send(reverb = -6dB, post)
+  mix: | output: main, send(reverb: -6dB, post)
   @phrase src_b [1:1 - 2:1]
     E4 w mf
 
 @track src_c | preset: tone_c, instrument: synth/lead_square
-  mix: output = reverb
+  mix: | output: reverb
   @phrase src_c [1:1 - 2:1]
     G4 w mf
 
@@ -3897,7 +3897,7 @@ fn a_missing_insert_sidecar_leaves_other_live_chains_unchanged() {
     - gain: factor=0.25
 @master
   effects:
-    - plugin:"vst3.test.fake.effect": state_file="missing.bank"
+    - plugin("vst3.test.fake.effect"): state_file="missing.bank"
 "#,
     )
     .unwrap();
@@ -3954,6 +3954,7 @@ fn a_shape_change_rebuilds_only_its_own_chain() {
 
     let mut next = project.clone();
     next.tracks[0].effects.push(oc_dsl::ast::Effect {
+        label: None,
         effect_type: oc_dsl::ast::EffectType::Limiter,
         params: Vec::new(),
         bypass: false,
@@ -4050,21 +4051,21 @@ fn a_streaming_graph_build_reports_each_hosted_plugin_it_loads() {
   source: builtin
   plugin: "builtin.test_tone"
 @track lead | preset: tone, instrument: synth/lead_square
-  mix: send(glue=100%)
+  mix: | send(glue: 100%)
   effects:
-    - plugin:"test.fake.effect"
+    - plugin("test.fake.effect")
     - gain: factor=0.5
-    - plugin:"test.fake.effect"
+    - plugin("test.fake.effect")
 @track pad | preset: tone, instrument: synth/pad
   effects:
-    - plugin:"test.fake.effect": bypass=true
+    - plugin("test.fake.effect"): bypass=true
 @bus glue
   routes: [master]
   effects:
-    - plugin:"test.fake.effect"
+    - plugin("test.fake.effect")
 @master
   effects:
-    - plugin:"test.fake.effect"
+    - plugin("test.fake.effect")
 "#,
     )
     .unwrap();

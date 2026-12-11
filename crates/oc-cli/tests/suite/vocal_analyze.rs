@@ -31,7 +31,7 @@ fn project_text() -> &'static str {
 @audio_clip lead [1:1 - 2:1] | track: vocal
   file: "take.wav"
 @track vocal | instrument: audio/clip
-  mix: vol=0dB
+  mix: | vol: 0dB
 "#
 }
 

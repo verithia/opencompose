@@ -27,11 +27,19 @@ import {
 } from "../utils/clipContent";
 import { patternHitOnsets } from "../utils/drumkit";
 import { ownerAutomationLanes } from "../utils/automationTarget";
-import { CLIP_GAIN_MAX_DB, CLIP_GAIN_MIN_DB, formatClipGain } from "../utils/waveform";
+import {
+  CLIP_GAIN_MAX_DB,
+  CLIP_GAIN_MIN_DB,
+  clipEnvelopeSourceBounds,
+  clipEnvelopeTimingFor,
+  clipEnvelopeTimingReady,
+  formatClipGain,
+} from "../utils/waveform";
 import { createProjectClock } from "../utils/projectClock";
 import { BLOCK_POSITION_QUARTERS } from "./grid";
 import { withUndoGesture } from "./gesture";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
+import { peaksFor } from "./audioPeaks";
 import { i18n } from "./i18n";
 import { bounceStore } from "./bounce";
 import { panelStore } from "./panels";
@@ -748,6 +756,13 @@ function audioMenu(ref: ClipRef): ContextMenuItem[] {
   const loop = clip.loop_seconds ?? 0;
   const loopReason = audioClipLoopReason(clip, clipSeconds);
   const hasEnvelope = (clip.gain_envelope?.length ?? 0) > 0;
+  const pyramid = peaksFor(clip.file);
+  const mediaSeconds = pyramid ? pyramid.frames / pyramid.sample_rate : 0;
+  const envelopeBounds = clipEnvelopeSourceBounds(
+    clipEnvelopeTimingFor(clip, clipSeconds, mediaSeconds),
+  );
+  const envelopeWindowValid = clipEnvelopeTimingReady(clip, clipSeconds, mediaSeconds)
+    && envelopeBounds.end > envelopeBounds.start + 1e-9;
   const document = store.documentIdentity();
   const revision = store.projectRevision;
   const clipName = clip.name;
@@ -805,8 +820,10 @@ function audioMenu(ref: ClipRef): ContextMenuItem[] {
       label: hasEnvelope
         ? i18n.t("menu.clip.editGainEnvelope")
         : i18n.t("menu.clip.addGainEnvelope"),
+      disabled: !envelopeWindowValid,
+      hint: envelopeWindowValid ? undefined : i18n.t("menu.clip.previewNoLength"),
       onSelect: () => {
-        if (!targetsClip()) return;
+        if (!targetsClip() || !envelopeWindowValid) return;
         if (hasEnvelope) {
           gainEnvelopeWindow.open(index, "env");
           return;
@@ -814,8 +831,8 @@ function audioMenu(ref: ClipRef): ContextMenuItem[] {
         void withUndoGesture("project", () =>
           store.setAudioClipEnvelope(index, {
             gain_envelope: [
-              { position: 0, gain_db: 0 },
-              { position: 1, gain_db: 0 },
+              { position: envelopeBounds.start, gain_db: 0 },
+              { position: envelopeBounds.end, gain_db: 0 },
             ],
           }),
         ).then((applied) => {

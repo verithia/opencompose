@@ -363,6 +363,19 @@ pub fn render_harmony_window(
     root: Option<&Path>,
     lead: Option<(&VocalAnalysisKey, &[f32])>,
 ) -> Result<Option<Vec<f32>>, String> {
+    Ok(
+        render_harmony_window_with_key(project, clip, sample_rate, root, lead)?
+            .map(|(_, samples)| samples),
+    )
+}
+
+pub(crate) fn render_harmony_window_with_key(
+    project: &Project,
+    clip: &AudioClip,
+    sample_rate: u32,
+    root: Option<&Path>,
+    lead: Option<(&VocalAnalysisKey, &[f32])>,
+) -> Result<Option<(VocalAnalysisKey, Vec<f32>)>, String> {
     let Some(harmony) = harmony_for_clip(project, clip) else {
         return Ok(None);
     };
@@ -389,7 +402,7 @@ pub fn render_harmony_window(
         ));
     }
     let bake_key = HarmonyKey::new(
-        crate::vocal_tune::BakeKey::new(key, tune.unwrap_or(&VocalTune::default()), None),
+        crate::vocal_tune::BakeKey::new(key.clone(), tune.unwrap_or(&VocalTune::default()), None),
         harmony,
     );
     let frames = window.len() / 2;
@@ -397,7 +410,7 @@ pub fn render_harmony_window(
     if let Some(path) = &cached
         && let Some(samples) = crate::vocal_tune::read_baked(path, frames, sample_rate)
     {
-        return Ok(Some(samples));
+        return Ok(Some((key, samples)));
     }
     let analysis = crate::vocal_analysis::analyze_clip(
         project,
@@ -431,7 +444,7 @@ pub fn render_harmony_window(
             crate::vocal_cache::after_write(path);
         }
     }
-    Ok(Some(samples))
+    Ok(Some((key, samples)))
 }
 
 /// True for a window whose two channels carry the same signal.

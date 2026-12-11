@@ -39,13 +39,11 @@ const GROUPED: &str = r#"@ocp "0.2.0"
     @2 E4 q mf
     @3 F4 q mf
 
-@group g1 {
-  members: c1, c2
-}
+@group g1 | members: [c1, c2]
 
 @track keys | instrument: piano/acoustic_grand
-  clip: riff [2:1 - 6:1] id: c1
-  clip: riff [6:1 - 10:1] id: c2
+  clip: riff [2:1 - 6:1], id: c1
+  clip: riff [6:1 - 10:1], id: c2
 "#;
 
 #[test]
@@ -88,7 +86,10 @@ fn grouping_then_ungrouping_restores_the_plain_bytes() {
     let mut project = parse(PLAIN).expect("plain fixture parses");
     groups::group_clips(&mut project, &[(0, 0), (0, 1)]).expect("two clips group");
     let grouped = serialize(&project);
-    assert!(grouped.contains("@group g1 {"), "{grouped}");
+    assert!(
+        grouped.contains("@group g1 | members: [c1, c2]"),
+        "{grouped}"
+    );
     assert!(grouped.contains("id: c1"), "{grouped}");
 
     let ids = project.groups[0].members.clone();
@@ -176,7 +177,7 @@ fn a_three_member_group_keeps_the_survivors_when_one_is_removed() {
 
 #[test]
 fn a_dangling_member_is_refused_with_a_sentence() {
-    let source = GROUPED.replace("members: c1, c2", "members: c1, c9");
+    let source = GROUPED.replace("members: [c1, c2]", "members: [c1, c9]");
     let project = parse(&source).expect("the text parses");
     let errors = oc_dsl::validate(&project).expect_err("a member with no clip must be refused");
     let text = errors
@@ -190,7 +191,7 @@ fn a_dangling_member_is_refused_with_a_sentence() {
 
 #[test]
 fn a_group_below_two_members_is_refused() {
-    let source = GROUPED.replace("members: c1, c2", "members: c1");
+    let source = GROUPED.replace("members: [c1, c2]", "members: [c1]");
     let project = parse(&source).expect("the text parses");
     let errors = oc_dsl::validate(&project).expect_err("one member must be refused");
     let text = errors
@@ -204,7 +205,7 @@ fn a_group_below_two_members_is_refused() {
 #[test]
 fn a_repeated_member_and_a_repeated_group_identifier_are_refused() {
     let repeated_member =
-        parse(&GROUPED.replace("members: c1, c2", "members: c1, c1")).expect("the text parses");
+        parse(&GROUPED.replace("members: [c1, c2]", "members: [c1, c1]")).expect("the text parses");
     let text = oc_dsl::validate(&repeated_member)
         .expect_err("a repeated member must be refused")
         .iter()

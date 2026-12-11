@@ -20,6 +20,7 @@ fn inner_with_eq() -> AppStateInner {
     let mut inner = test_state();
     let mut track = make_track("Bus");
     track.effects.push(ast::Effect {
+        label: None,
         effect_type: ast::EffectType::Eq,
         params: vec![],
         bypass: false,

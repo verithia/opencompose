@@ -555,6 +555,23 @@ pub struct PresetDef {
     pub effects: Vec<Effect>,
     /// Inherit from another preset (overrides are applied on top)
     pub extends: Option<String>,
+    /// Authored native preset selector. Saving never rewrites this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_from: Option<CreateFrom>,
+    /// Pinned resource path for the preset's captured native state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+/// Authored source selector for a native preset carried by `create_from:`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CreateFrom {
+    /// Factory or library preset named by the host.
+    Native(String),
+    /// Native preset file path.
+    File(String),
 }
 
 // ============================================================================
@@ -687,14 +704,18 @@ pub const MAX_PITCH_SEMITONES: f64 = 24.0;
 /// compensation a clip asks for when it preserves formants while its pitch moves.
 pub const MAX_FORMANT_SEMITONES: f64 = 12.0;
 
-/// One point of a clip's optional gain envelope. `position` is normalised to
-/// the clip length (0 = head, 1 = tail); `gain_db` is relative to the clip's
-/// static `gain_db` (0 dB leaves it unchanged).
+/// One point of a clip's optional gain envelope. `position` is in
+/// original-file seconds; `gain_db` is relative to the clip's static `gain_db`
+/// (0 dB leaves it unchanged).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct GainEnvelopePoint {
+    /// Position in original-file seconds.
     pub position: f64,
     pub gain_db: f64,
+    /// Authored source-time position when the point was parsed from text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_position: Option<Box<Position>>,
 }
 
 /// Interpolation between the decibel-valued points of an audio clip envelope.
@@ -1334,7 +1355,7 @@ pub enum VocalSnapPolicy {
     Scale,
     /// The reference clip where a note corresponds, the scale elsewhere.
     Reference,
-    /// No automatic target: only stored `tgt=` decisions move a note.
+    /// No automatic target: only stored tune targets move a note.
     Off,
 }
 
@@ -1386,6 +1407,9 @@ pub enum VocalTarget {
 pub struct VocalTuneNote {
     /// Stable anchor: the detected onset this override was authored against.
     pub at: f64,
+    /// Authored source-time position when written as a point line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_position: Option<Box<Position>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<VocalTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1834,6 +1858,9 @@ impl SendSource {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Effect {
+    /// Optional label used by addresses and automation (`fx(label)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub effect_type: EffectType,
     pub params: Vec<(String, ParamValue)>,
     /// Takes the effect out of the chain unless an enable lane drives the slot.
@@ -3286,12 +3313,15 @@ pub enum GainInterpolation {
 }
 
 /// A bus groups multiple tracks for shared processing.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Bus {
     pub name: String,
     /// Outgoing bus/master targets. Empty means master for compatibility.
     pub routes: Vec<String>,
+    /// True when the document writes `routes:`; distinguishes omitted from `routes: []`.
+    #[serde(default)]
+    pub routes_explicit: bool,
     pub effects: Vec<Effect>,
     #[serde(default)]
     pub gain_automation: Vec<GainAutomation>,
@@ -3308,6 +3338,21 @@ pub struct Bus {
     /// Device-input routes owned by this bus's effect chain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_routes: Vec<InputRoute>,
+}
+
+impl PartialEq for Bus {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.routes == other.routes
+            && (self.routes_explicit == other.routes_explicit || !self.routes.is_empty())
+            && self.effects == other.effects
+            && self.gain_automation == other.gain_automation
+            && self.automation == other.automation
+            && self.volume_db == other.volume_db
+            && self.mute == other.mute
+            && self.solo == other.solo
+            && self.input_routes == other.input_routes
+    }
 }
 
 /// Master output configuration
@@ -3348,7 +3393,7 @@ pub struct Section {
     pub flags: Option<Articulation>,
 }
 
-/// A named point on the timeline, written as `@marker "name" at 9:1`.
+/// A named point on the timeline, written as `@marker "name" @9:1`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Marker {

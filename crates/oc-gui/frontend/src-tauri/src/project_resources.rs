@@ -731,7 +731,7 @@ mod tests {
     C4 q
 @master
   effects:
-    - plugin:"vst3.test.fake.effect": state_file="insert.bank"
+    - plugin("vst3.test.fake.effect"): state_file="insert.bank"
 "#,
         )
         .unwrap();

@@ -80,14 +80,14 @@ pub fn complete(source: &str, project: &Option<Project>, pos: Position) -> Vec<C
 fn keyword_completions() -> Vec<CompletionItem> {
     vec![
         ("@project", "Project header", "@project \"${1:Name}\"\n  tempo: ${2:120}\n  time_signature: ${3:4/4}\n  key: ${4:C major}"),
-        ("@track", "Track definition", "@track ${1:name} | instrument: ${2:piano/acoustic_grand}\n  mix: vol=${3:0}dB, pan=${4:0}"),
-        ("@track (preset)", "Track with preset", "@track ${1:name} | preset: ${2:preset_name}\n  mix: vol=${3:0}dB, pan=${4:0}"),
-        ("@phrase", "Phrase block", "@phrase ${1:name} [${2:1}:1:0 - ${3:4}:4:0]"),
-        ("@pattern", "Drum pattern", "@pattern ${1:name} [${2:1}:1:0] x${3:4}"),
+        ("@track", "Track definition", "@track ${1:name} | instrument: ${2:piano/acoustic_grand}\n  mix: | vol: ${3:0}dB, pan: ${4:0}"),
+        ("@track (preset)", "Track with preset", "@track ${1:name} | preset: ${2:preset_name}\n  mix: | vol: ${3:0}dB, pan: ${4:0}"),
+        ("@phrase", "Phrase block", "@phrase ${1:name} [${2:1}:1 - ${3:4}:4]"),
+        ("@pattern", "Drum pattern", "@pattern ${1:name} [${2:1}:1 - ${3:2}:1], x${4:4}"),
         ("@preset", "Sound preset", "@preset ${1:name}\n  source: ${2:soundfont}\n  program: ${3:0}"),
-        ("@bus", "Effect bus", "@bus ${1:name}\n  routes: [${2:track1}]\n  effects:\n    - reverb: decay=${3:2}s, mix=${4:30}%"),
+        ("@bus", "Effect bus", "@bus ${1:name} | routes: [${2:track1}]\n  effects:\n    - reverb: decay=${3:2}s, mix=${4:30}%"),
         ("@master", "Master chain", "@master\n  effects:\n    - limiter: ceiling=-0.3dB"),
-        ("@section", "Section marker", "@section ${1:name} [${2:1}:1:0 - ${3:8}:4:0]\n  label: \"${4:Description}\""),
+        ("@section", "Section marker", "@section ${1:name} [${2:1}:1 - ${3:8}:1] | label: \"${4:Description}\""),
     ].into_iter().map(|(label, detail, snippet)| CompletionItem {
         label: label.to_string(),
         kind: Some(CompletionItemKind::KEYWORD),

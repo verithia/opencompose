@@ -90,7 +90,7 @@ fn sequence(notes: &[(f64, f64)], amplitude: f64) -> Vec<f64> {
 
 fn project_text(block: &str, end_bar: u32) -> String {
     format!(
-        "@project \"Vocal shift\"\n  tempo: 120\n@audio_clip lead [1:1 - {end_bar}:1] | track: vocal\n  file: \"take.wav\"\n{block}@track vocal | instrument: audio/clip\n  mix: vol=0dB\n"
+        "@project \"Vocal shift\"\n  tempo: 120\n@audio_clip lead [1:1 - {end_bar}:1] | track: vocal\n  file: \"take.wav\"\n{block}@track vocal | instrument: audio/clip\n  mix: | vol: 0dB\n"
     )
 }
 
@@ -119,7 +119,7 @@ fn analysis_of(project: &Project, dir: &Path) -> ClipAnalysis {
 }
 
 fn block(amount: &str, notes: &str) -> String {
-    format!("@vocal_tune lead_tune | clip: lead\n  amount: {amount}\n  notes:\n{notes}")
+    format!("@vocal_tune lead_tune | clip: lead\n  amount: {amount}\n{notes}")
 }
 
 /// Bake the block through the real pipeline and return the baked samples.
@@ -312,10 +312,7 @@ fn a_hundred_cent_correction_lands_within_two_cents() {
     let analysis = analysis_of(&parse(&project_text("", 2)), &dir);
     let anchor = onsets(&analysis)[0];
     let target = 220.0 * 2f64.powf(100.0 / 1_200.0);
-    let text = project_text(
-        &block("100%", &format!("    - at={anchor:.3}s tgt=+100ct\n")),
-        2,
-    );
+    let text = project_text(&block("100%", &format!("    @{anchor:.3}s +100ct\n")), 2);
 
     let (baked, applied) = bake(&dir, &text, "hundred");
     assert_finite(&baked, "hundred");
@@ -362,15 +359,13 @@ fn eight_detuned_notes_land_within_five_cents() {
     for (index, anchor) in onsets(&analysis).iter().enumerate() {
         let degree = index + 1;
         if degree <= 7 {
-            notes.push_str(&format!("    - at={anchor:.3}s tgt={degree}@4\n"));
+            notes.push_str(&format!("    @{anchor:.3}s {degree}@4\n"));
         } else {
-            notes.push_str(&format!("    - at={anchor:.3}s tgt=1@5\n"));
+            notes.push_str(&format!("    @{anchor:.3}s 1@5\n"));
         }
     }
     let text = project_text(
-        &format!(
-            "@vocal_tune lead_tune | clip: lead\n  scale: C major\n  amount: 100%\n  notes:\n{notes}"
-        ),
+        &format!("@vocal_tune lead_tune | clip: lead\n  scale: C major\n  amount: 100%\n{notes}"),
         4,
     );
     let (baked, applied) = bake(&dir, &text, "scale");
@@ -404,10 +399,7 @@ fn vibrato_survives_the_pipeline() {
     write_take(&dir, &samples);
     let analysis = analysis_of(&parse(&project_text("", 2)), &dir);
     let anchor = onsets(&analysis)[0];
-    let text = project_text(
-        &block("100%", &format!("    - at={anchor:.3}s tgt=+100ct\n")),
-        2,
-    );
+    let text = project_text(&block("100%", &format!("    @{anchor:.3}s +100ct\n")), 2);
     let source_window = window_of(&dir, &text);
     let (baked, _) = bake(&dir, &text, "vibrato");
     assert_finite(&baked, "vibrato");
@@ -440,10 +432,7 @@ fn sidebands_after_the_bake_stay_below_the_budget() {
     write_take(&dir, &samples);
     let analysis = analysis_of(&parse(&project_text("", 2)), &dir);
     let anchor = onsets(&analysis)[0];
-    let text = project_text(
-        &block("100%", &format!("    - at={anchor:.3}s tgt=+100ct\n")),
-        2,
-    );
+    let text = project_text(&block("100%", &format!("    @{anchor:.3}s +100ct\n")), 2);
     let (baked, _) = bake(&dir, &text, "sidebands");
 
     let note = &analysis.analysis.notes[0];
@@ -471,10 +460,7 @@ fn only_the_shifted_note_moves() {
     let notes = &analysis.analysis.notes;
     assert!(notes.len() >= 2, "detected {}", notes.len());
     let text = project_text(
-        &block(
-            "100%",
-            &format!("    - at={:.3}s tgt=+100ct\n", notes[1].start_s),
-        ),
+        &block("100%", &format!("    @{:.3}s +100ct\n", notes[1].start_s)),
         3,
     );
     let window = window_of(&dir, &text);
@@ -517,10 +503,7 @@ fn a_low_confidence_or_bypassed_note_passes_through_dry() {
     let analysis = analysis_of(&parse(&project_text("", 2)), &dir);
     let anchor = onsets(&analysis)[0];
     let text = project_text(
-        &block(
-            "100%",
-            &format!("    - at={anchor:.3}s tgt=+100ct bypass=true\n"),
-        ),
+        &block("100%", &format!("    @{anchor:.3}s +100ct bypass=true\n")),
         2,
     );
     let window = window_of(&dir, &text);
@@ -554,7 +537,7 @@ fn a_shifted_note_boundary_stays_within_the_click_budget() {
         &block(
             "100%",
             &format!(
-                "    - at={:.3}s tgt=+100ct\n    - at={:.3}s tgt=-100ct\n",
+                "    @{:.3}s +100ct\n    @{:.3}s -100ct\n",
                 notes[0].start_s, notes[1].start_s
             ),
         ),
@@ -737,7 +720,7 @@ fn a_formant_block_moves_f1_f2_and_keeps_the_pitch() {
     println!("measuring {from:.3}..{to:.3}s");
     let mut overrides = String::new();
     for note in &analysis.analysis.notes {
-        overrides.push_str(&format!("    - at={:.3}s tgt=+0ct\n", note.start_s));
+        overrides.push_str(&format!("    @{:.3}s +0ct\n", note.start_s));
     }
     let source = mono_window(&take);
     let source_from = (from * f64::from(RATE)) as usize;
@@ -748,7 +731,7 @@ fn a_formant_block_moves_f1_f2_and_keeps_the_pitch() {
     for requested in [-150.0_f64, 150.0] {
         let text = project_text(
             &format!(
-                "@vocal_tune lead_tune | clip: lead\n  formant: {requested:+.0}ct\n  amount: 100%\n  notes:\n{overrides}"
+                "@vocal_tune lead_tune | clip: lead\n  formant: {requested:+.0}ct\n  amount: 100%\n{overrides}"
             ),
             2,
         );
@@ -801,14 +784,12 @@ fn formant_zero_renders_like_a_block_without_the_field() {
     let anchor = analysis.analysis.notes[0].start_s;
     let with_field = project_text(
         &format!(
-            "@vocal_tune lead_tune | clip: lead\n  formant: 0ct\n  amount: 100%\n  notes:\n    - at={anchor:.3}s tgt=+100ct\n"
+            "@vocal_tune lead_tune | clip: lead\n  formant: 0ct\n  amount: 100%\n    @{anchor:.3}s +100ct\n"
         ),
         2,
     );
     let without = project_text(
-        &format!(
-            "@vocal_tune lead_tune | clip: lead\n  amount: 100%\n  notes:\n    - at={anchor:.3}s tgt=+100ct\n"
-        ),
+        &format!("@vocal_tune lead_tune | clip: lead\n  amount: 100%\n    @{anchor:.3}s +100ct\n"),
         2,
     );
     let (zero, _) = bake(&dir, &with_field, "zero-field");
@@ -833,7 +814,7 @@ fn formant_decisions_rebake_and_are_deterministic() {
     let block = |formant: f64| {
         project_text(
             &format!(
-                "@vocal_tune lead_tune | clip: lead\n  formant: {formant:+.0}ct\n  amount: 100%\n  notes:\n    - at={anchor:.3}s tgt=+0ct\n"
+                "@vocal_tune lead_tune | clip: lead\n  formant: {formant:+.0}ct\n  amount: 100%\n    @{anchor:.3}s +0ct\n"
             ),
             2,
         )
@@ -871,7 +852,7 @@ fn a_formant_request_above_the_cap_clamps_with_a_warning() {
     let text = |formant: f64| {
         project_text(
             &format!(
-                "@vocal_tune lead_tune | clip: lead\n  formant: {formant:+.0}ct\n  amount: 100%\n  notes:\n    - at={anchor:.3}s tgt=+0ct\n"
+                "@vocal_tune lead_tune | clip: lead\n  formant: {formant:+.0}ct\n  amount: 100%\n    @{anchor:.3}s +0ct\n"
             ),
             2,
         )
@@ -1042,7 +1023,7 @@ fn a_per_note_vibrato_override_changes_only_that_note() {
     let text = |block_mode: &str, anchor: f64, note_mode: &str| {
         project_text(
             &format!(
-                "@vocal_tune lead_tune | clip: lead\n  vibrato: {block_mode}\n  snap: off\n  amount: 100%\n  notes:\n    - at={anchor:.3}s vibrato={note_mode}\n"
+                "@vocal_tune lead_tune | clip: lead\n  vibrato: {block_mode}\n  snap: off\n  amount: 100%\n    @{anchor:.3}s vibrato={note_mode}\n"
             ),
             2,
         )

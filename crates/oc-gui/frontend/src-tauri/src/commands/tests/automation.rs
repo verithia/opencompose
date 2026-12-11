@@ -166,7 +166,7 @@ fn a_stopped_transport_does_not_claim_a_driven_value() {
 #[test]
 fn a_muted_owner_does_not_claim_a_driven_value() {
     let inner = playing(
-        "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  mix: mute=true\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1, 1:2=0.5}\n",
+        "@project \"auto\"\n  tempo: 120\n@track t | instrument: piano/acoustic_grand, mute\n  effects:\n    - gain: factor=1\n  automation: gain.factor {1:1=1, 1:2=0.5}\n",
     );
     let answer = readout(&inner, "track:0", EFFECT_LANE, 0.5);
     assert_eq!(reason(&answer), "track 't' is muted");
@@ -519,7 +519,7 @@ fn an_unknown_effect_parameter_is_refused_before_any_point() {
 
     // A chain entry that is a plugin has no device schema to validate against.
     let mut plugin = state(
-        "@project \"write\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - plugin:\"vst3.fixture\"\n",
+        "@project \"write\"\n  tempo: 120\n  time_signature: 4/4\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - plugin(\"vst3.fixture\")\n",
     );
     let error = begin_effect_param_write_inner(&mut plugin, "track:0", 0, "Mix").unwrap_err();
     assert!(error.contains("use its own panel"), "{error}");
@@ -642,7 +642,7 @@ fn exponential_coefficient_edit_rejects_invalid_input_without_losing_previous_sh
     );
 }
 
-const HIGH_PPQ: &str = "@project\n  time_signature: 7/8\n  time_sig_map:\n    3:1 = 3/4\n@track t | instrument: synth/keys\n  effects:\n    - gain: factor=1\n  automation: gain.factor [ppq=96000] {1:1=0, 1:1+16th=0.25 curve=exponential curvature=-4, 1:2=0.5, 1:2+16th=0.75}\n";
+const HIGH_PPQ: &str = "@project\n  time_signature: 7/8\n    @3:1 3/4\n@track t | instrument: synth/keys\n  effects:\n    - gain: factor=1\n  automation: gain.factor [ppq=96000] {1:1=0, 1:1+16th=0.25 curve=exponential curvature=-4, 1:2=0.5, 1:2+16th=0.75}\n";
 
 #[test]
 fn high_ppq_point_add_orders_on_ticks_and_move_preserves_original_index_across_meter() {

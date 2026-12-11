@@ -171,19 +171,19 @@ fn check_canonical(name: &str, source: &str) {
 
 /// Length and FNV-1a fingerprint of the canonical text of every shipped project.
 const CANONICAL: &[(&str, usize, u64)] = &[
-    ("au_dls_piano.ocp", 336, 0x8dc4_daba_c700_82df),
-    ("demo_ballad.ocp", 1871, 0x9ce9_a0cd_e3aa_9d42),
-    ("demo_electronic.ocp", 2575, 0xc1ee_bdf6_ee31_c0e5),
-    ("demo_full_featured.ocp", 11870, 0x1e33_e7df_a600_4845),
-    ("demo_orchestral.ocp", 3985, 0x1d3f_1ad1_af08_46cb),
-    ("demo_presets.ocp", 1821, 0x566c_0f41_c393_5ff5),
-    ("dynamic_eq.ocp", 1230, 0xa4da_0621_87d2_0beb),
-    ("free_clap_plugins.ocp", 2179, 0x5132_7949_ed7d_477d),
-    ("free_plugin_warning_cases.ocp", 2427, 0xe8e9_d377_a619_b0c1),
+    ("au_dls_piano.ocp", 335, 0x678a_dc6e_8ae4_b83d),
+    ("demo_ballad.ocp", 1884, 0x0046_ba4c_1608_97fd),
+    ("demo_electronic.ocp", 2589, 0x8da7_dee0_0db7_610e),
+    ("demo_full_featured.ocp", 11889, 0x64b1_0a92_45da_f542),
+    ("demo_orchestral.ocp", 4021, 0x3dfd_97a1_4665_0488),
+    ("demo_presets.ocp", 1831, 0x31d6_c94d_8e9e_ce2d),
+    ("dynamic_eq.ocp", 1232, 0x2ffd_ae48_1a96_767a),
+    ("free_clap_plugins.ocp", 2184, 0x9399_6b1a_5995_a148),
+    ("free_plugin_warning_cases.ocp", 2439, 0x1acd_6e24_4ee9_8c34),
     ("opensynth.ocp", 3553, 0xa32d_ed2d_090e_a8a6),
     ("opensynth_hot.ocp", 3582, 0x5886_9f9b_555f_c2fd),
-    ("opensynth_showcase.ocp", 2675, 0x70c3_cdb8_2000_d225),
-    ("tests/reused_clap_preset.ocp", 404, 0xd1ce_61f9_530e_c7fb),
+    ("opensynth_showcase.ocp", 2682, 0x546f_ccb2_71b1_3de1),
+    ("tests/reused_clap_preset.ocp", 411, 0x7e92_eb1c_6b6e_8ef1),
 ];
 
 const GATE_FIXTURES: [&str; 2] = ["opensynth.ocp", "opensynth_hot.ocp"];
@@ -304,7 +304,7 @@ const THREE_STORES: &str = r#"@ocp "0.2.0"
   file: "media/tail.wav"
 
 @track tape | instrument: audio/clip
-  mix: vol=-6dB
+  mix: | vol: -6dB
 
 @track lead | instrument: synth/virtual_analog
   automation: delay.mix {1:1=18%, 3:1=32%}

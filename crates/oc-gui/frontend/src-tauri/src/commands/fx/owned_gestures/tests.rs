@@ -157,6 +157,7 @@ fn owned_effect_structural_dsl_publication_succeeds_while_expiring_old_membershi
     let owner = inner.undo.begin_owned_gesture(UndoScope::Preset).unwrap();
     let mut candidate = inner.project.clone();
     candidate.presets[0].effects.push(ast::Effect {
+        label: None,
         effect_type: ast::EffectType::Reverb,
         params: Vec::new(),
         bypass: false,

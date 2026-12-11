@@ -428,9 +428,7 @@ mod tests {
 
     fn project(span: &str, effects: &str) -> String {
         format!(
-            "@project \"Leveler bake\"\n  tempo: 120\n\
-@audio_clip take [{span}] | track: vocal\n  file: \"take.wav\"\n\
-@track vocal | instrument: audio/clip\n  mix: vol=0dB\n{effects}"
+            "@project \"Leveler bake\"\n  tempo: 120\n@audio_clip take [{span}] | track: vocal\n  file: \"take.wav\"\n@track vocal | instrument: audio/clip\n  mix: | vol: 0dB\n{effects}"
         )
     }
 

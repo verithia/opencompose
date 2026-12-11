@@ -400,10 +400,9 @@ fn a_repeat_holding_a_tempo_change_reports_the_played_seconds() {
 
 @project "repeat tempo"
   tempo: 120
+    @3:1 240
+    @7:1 60
   time_signature: 4/4
-  tempo_map:
-    3:1 = 240
-    7:1 = 60
 
 @track pad | instrument: synth/pad
   @phrase held [1:1 - 2:1]

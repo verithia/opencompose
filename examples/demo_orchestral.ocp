@@ -17,7 +17,7 @@
 // --- STRINGS ---
 
 @track violins | instrument: strings/violin_section
-  mix: vol=-4dB, pan=-0.3, send(concert_hall=45%)
+  mix: | vol: -4dB, pan: -0.3, send(concert_hall: 45%)
 
   @phrase intro [1:1 - 9:1]
     D5  h.  pp  articulation=sul_tasto
@@ -64,7 +64,7 @@
     A5  h.  ff  articulation=sustained expression={dynamics: ff->f}
 
 @track violas | instrument: strings/viola_section
-  mix: vol=-6dB, pan=-0.1, send(concert_hall=45%)
+  mix: | vol: -6dB, pan: -0.1, send(concert_hall: 45%)
 
   @phrase intro [1:1 - 9:1]
     A3  h.  pp  articulation=sustained
@@ -84,7 +84,7 @@
     C#4 h.  mf  expression={dynamics: mp->mf}
 
 @track celli | instrument: strings/cello_section
-  mix: vol=-5dB, pan=0.1, send(concert_hall=45%)
+  mix: | vol: -5dB, pan: 0.1, send(concert_hall: 45%)
 
   @phrase intro [1:1 - 9:1]
     D3  h.  pp  articulation=sustained
@@ -106,7 +106,7 @@
 // --- WOODWINDS ---
 
 @track flute | instrument: woodwinds/flute
-  mix: vol=-8dB, pan=0.25, send(concert_hall=50%)
+  mix: | vol: -8dB, pan: 0.25, send(concert_hall: 50%)
 
   @phrase main_theme [9:1 - 17:1]
     D6  q   mf  articulation=tenuto
@@ -132,7 +132,7 @@
     E6  h.  mf  expression={dynamics: f->mf}
 
 @track clarinet | instrument: woodwinds/clarinet
-  mix: vol=-8dB, pan=-0.25, send(concert_hall=50%)
+  mix: | vol: -8dB, pan: -0.25, send(concert_hall: 50%)
 
   @phrase main_theme [9:1 - 17:1]
     F#4 h.  mf  articulation=legato
@@ -158,7 +158,7 @@
 // --- BRASS ---
 
 @track french_horn | instrument: brass/french_horn
-  mix: vol=-7dB, pan=0.2, send(concert_hall=55%)
+  mix: | vol: -7dB, pan: 0.2, send(concert_hall: 55%)
 
   @phrase main_theme [9:1 - 17:1]
     rest h.
@@ -181,9 +181,9 @@
 // --- PERCUSSION ---
 
 @track timpani | instrument: percussion/timpani
-  mix: vol=-6dB, pan=0.05, send(concert_hall=40%)
+  mix: | vol: -6dB, pan: 0.05, send(concert_hall: 40%)
 
-  @pattern main_rhythm [9:1 - 10:1] x8
+  @pattern main_rhythm [9:1 - 10:1], x8
     kick  1:0  f   articulation=accent
     rest  2:0
     kick  3:0  mp

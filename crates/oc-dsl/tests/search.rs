@@ -17,7 +17,7 @@ const FIXTURE: &str = r#"@project "Search Fixture"
 @section chorus [1:1 - 9:1]
   label: "Big Chorus"
 
-@marker "Drop Two" at 9:1
+@marker "Drop Two" @9:1
 
 @bus reverb
   effects:

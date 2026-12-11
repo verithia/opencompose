@@ -196,7 +196,7 @@ fn lv2_effect_is_exact_at_unity_and_silent_at_zero() {
     bundle_root();
     let dry = render(&builtin_project(""));
     let unity = render(&builtin_project(&format!(
-        "  effects:\n    - plugin:\"lv2.{GAIN_URI}\": gain=1.0\n"
+        "  effects:\n    - plugin(\"lv2.{GAIN_URI}\"): gain=1.0\n"
     )));
     assert_eq!(dry.len(), unity.len());
     if let Some((index, (a, b))) = dry
@@ -209,7 +209,7 @@ fn lv2_effect_is_exact_at_unity_and_silent_at_zero() {
     }
 
     let silent = render(&builtin_project(&format!(
-        "  effects:\n    - plugin:\"lv2.{GAIN_URI}\": gain=0.0\n"
+        "  effects:\n    - plugin(\"lv2.{GAIN_URI}\"): gain=0.0\n"
     )));
     assert!(
         silent.iter().all(|sample| sample.abs() < 1e-9),

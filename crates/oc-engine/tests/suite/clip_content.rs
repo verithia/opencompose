@@ -65,7 +65,7 @@ fn a_pattern_clip_without_slip_plays_its_pattern_from_the_clip_start() {
 
 #[test]
 fn a_slipped_pattern_clip_starts_at_the_offset_and_keeps_its_range() {
-    let project = riff("  clip: riff [2:1 - 6:1] offset: 1q\n");
+    let project = riff("  clip: riff [2:1 - 6:1], offset: 1q\n");
     let clip = &project.tracks[0].pattern_clip(0).unwrap();
     assert!((clip.offset_quarters - 1.0).abs() < 1e-9);
     let onsets = onsets(&try_interpret(&project, &settings()).unwrap());
@@ -78,14 +78,14 @@ fn a_slipped_pattern_clip_starts_at_the_offset_and_keeps_its_range() {
 
 #[test]
 fn a_slip_past_the_content_plays_nothing() {
-    let project = riff("  clip: riff [2:1 - 6:1] offset: 4.5q\n");
+    let project = riff("  clip: riff [2:1 - 6:1], offset: 4.5q\n");
     let onsets = onsets(&try_interpret(&project, &settings()).unwrap());
     assert!(onsets.is_empty(), "{onsets:?}");
 }
 
 #[test]
 fn a_slip_that_starts_inside_a_note_drops_that_note() {
-    let project = riff("  clip: riff [2:1 - 6:1] offset: 0.5q\n");
+    let project = riff("  clip: riff [2:1 - 6:1], offset: 0.5q\n");
     let onsets = onsets(&try_interpret(&project, &settings()).unwrap());
     // The C4 begins at content beat 0, inside the hidden head, so it is silent.
     assert_eq!(onsets, vec![(108_000, 62), (132_000, 64), (156_000, 65)]);
@@ -110,7 +110,7 @@ fn a_drum_hit_in_the_hidden_head_is_silent() {
     snare 4:0 ff
 
 @track drums | instrument: drumkit, preset: basic
-  clip: beat [1:1 - 2:1] offset: 1q
+  clip: beat [1:1 - 2:1], offset: 1q
 "#,
     );
     let onsets = onsets(&try_interpret(&project, &settings()).unwrap());
@@ -131,7 +131,7 @@ fn a_looped_pattern_clip_repeats_its_content_for_the_clip_length() {
     @1 D4 q mf
 
 @track keys | instrument: piano/acoustic_grand
-  clip: two [1:1 - 2:1] loop: 2q
+  clip: two [1:1 - 2:1], loop: 2q
 "#;
     let project = project(text);
     let onsets = onsets(&try_interpret(&project, &settings()).unwrap());
@@ -154,7 +154,7 @@ fn a_loop_excludes_the_note_at_the_source_window_end() {
     @1 D4 q mf
 
 @track keys | instrument: piano/acoustic_grand
-  clip: two [1:1 - 1:3] loop: 1q
+  clip: two [1:1 - 1:3], loop: 1q
 "#;
     let project = project(text);
     let onsets = onsets(&try_interpret(&project, &settings()).unwrap());
@@ -164,7 +164,7 @@ fn a_loop_excludes_the_note_at_the_source_window_end() {
 
 #[test]
 fn a_slipped_loop_repeats_only_its_source_window_through_the_partial_final_cycle() {
-    let project = riff("  clip: riff [1:1 - 2:1] offset: 1q loop: 1.5q\n");
+    let project = riff("  clip: riff [1:1 - 2:1], offset: 1q, loop: 1.5q\n");
     let events = try_interpret(&project, &settings()).unwrap();
     // Only D4 and E4 start in [1, 2.5). The last E4 would start at the
     // placement's exclusive end, four quarters into the timeline.
@@ -191,7 +191,7 @@ fn a_loop_clamps_a_note_at_the_placement_end() {
     C4 h. mf
 
 @track keys | instrument: piano/acoustic_grand
-  clip: long [1:1 - 1:3] loop: 1q
+  clip: long [1:1 - 1:3], loop: 1q
 "#;
     let project = project(text);
     let events = try_interpret(&project, &settings()).unwrap();
@@ -220,7 +220,7 @@ fn shifted_loop_hits_keep_positive_gates_inside_the_final_clip_edge() {
     kick 3:1 mf
 
 @track drums | instrument: drums/acoustic_kit
-  clip: beat [1:1 - 1:3] offset: 0.5q loop: 1.625q
+  clip: beat [1:1 - 1:3], offset: 0.5q, loop: 1.625q
 "#,
     );
     let events = try_interpret(&project, &settings()).unwrap();

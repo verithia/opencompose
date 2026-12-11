@@ -264,9 +264,9 @@ mod tests {
         }
         for effects_on_preset in [false, true] {
             let source = if effects_on_preset {
-                "@project\n@preset tone\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  effects:\n    - gain: factor=1\n@track t | preset: tone, instrument: audio/clip\n  mix: pan=0.4\n"
+                "@project\n@preset tone\n  source: builtin\n  plugin: \"builtin.test_tone\"\n  effects:\n    - gain: factor=1\n@track t | preset: tone, instrument: audio/clip\n  mix: | pan: 0.4\n"
             } else {
-                "@project\n@track t | instrument: audio/clip\n  mix: pan=0.4\n  effects:\n    - gain: factor=1\n"
+                "@project\n@track t | instrument: audio/clip\n  mix: | pan: 0.4\n  effects:\n    - gain: factor=1\n"
             };
             let project = oc_dsl::parse(source).unwrap();
             let graph = || {
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn unisolated_clap_skips_the_speculative_prefix_before_touching_an_instance() {
-        let project = oc_dsl::parse("@project\n@preset synth\n  source: clap\n  plugin: \"test.fixture.clap.silent\"\n@track live | preset: synth, instrument: synth/lead_square\n  mix: pan_law=balance\n  @phrase p [1:1 - 10:1]\n    C4 w\n@track other | instrument: audio/clip\n").unwrap();
+        let project = oc_dsl::parse("@project\n@preset synth\n  source: clap\n  plugin: \"test.fixture.clap.silent\"\n@track live | preset: synth, instrument: synth/lead_square\n  mix: | pan_law: balance\n  @phrase p [1:1 - 10:1]\n    C4 w\n@track other | instrument: audio/clip\n").unwrap();
         assert!(has_unisolated_clap(&project, &[0]).unwrap());
         assert!(!has_unisolated_clap(&project, &[1]).unwrap());
         let mut cache = RenderCache::new();
@@ -357,7 +357,7 @@ mod tests {
                 "test counting bias"
             }
         }
-        let project = oc_dsl::parse("@project\n@bus room\n  routes: [master]\n@track t | instrument: audio/clip\n  mix: send(room=50%)\n").unwrap();
+        let project = oc_dsl::parse("@project\n@bus room\n  routes: [master]\n@track t | instrument: audio/clip\n  mix: | send(room: 50%)\n").unwrap();
         let track_calls = Arc::new(AtomicUsize::new(0));
         let bus_calls = Arc::new(AtomicUsize::new(0));
         let master_calls = Arc::new(AtomicUsize::new(0));
@@ -405,7 +405,7 @@ mod tests {
     }
     #[test]
     fn width_witness_omits_unrelated_native_graph_preparation() {
-        let project = oc_dsl::parse("@project\n@bus native\n  effects:\n    - plugin:\"vst3.test.unavailable\"\n@track t | instrument: audio/clip\n").unwrap();
+        let project = oc_dsl::parse("@project\n@bus native\n  effects:\n    - plugin(\"vst3.test.unavailable\")\n@track t | instrument: audio/clip\n").unwrap();
         let mut prefix = RenderCache::new();
         prefix.track_buffers = vec![Some(vec![0.1; 128])];
         prefix.full_mix_widths = vec![SourceWidth::Mono];

@@ -110,6 +110,7 @@ pub(crate) fn add_effect_inner(
     effect_type: &str,
 ) -> Result<(), String> {
     let effect = ast::Effect {
+        label: None,
         effect_type: parse_effect_type(effect_type)?,
         params: vec![],
         bypass: false,

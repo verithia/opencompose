@@ -14,11 +14,11 @@ const PROJECT: &str = r#"@ocp "0.2.0"
   params: {frequency: 220, amplitude: 0.35, waveform: 0}
 
 @bus space
-  mix: vol=-4.5dB
+  vol: -4.5dB
   routes: [master]
 
 @track lead | preset: tone, instrument: synth/lead_square
-  mix: vol=-6.2dB, pan=0.35, send(space=-6dB, pre), polarity=invert
+  mix: | vol: -6.2dB, pan: 0.35, send(space: -6dB, pre), polarity: invert
   @phrase line [1:1 - 2:1]
     C4 8th mf
     E4 8th mf

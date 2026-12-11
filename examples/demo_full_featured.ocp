@@ -4,8 +4,7 @@
   tempo: 110
   time_signature: 4/4
   key: Bb minor
-  key_map:
-    17:1 = Db major
+    @17:1 Db major
 
 @preset lush_pad
   source: soundfont
@@ -83,7 +82,7 @@
 @section chorus [17:1 - 25:1]
   label: "Chorus — all instruments, brass stab, modulation to Db major"
 
-@pattern brass_chorus_hits | instrument: brass/brass_section, preset: brass_stab, transpose: 0, color: "#ffcc00"
+@pattern brass_chorus_hits | instrument: brass/brass_section, preset: brass_stab, transpose: 0st, color: "#ffcc00"
   events:
     Bb4 8th ff articulation=marcato text="Hit!"
     rest 8th
@@ -144,7 +143,7 @@
     hihat   4:2  mf  articulation=open
 
 @track pad | preset: lush_pad, instrument: piano/acoustic_grand
-  mix: vol=-4dB, send(mix_bus=55%)
+  mix: | vol: -4dB, send(mix_bus: 55%)
   @phrase intro_pad [1:1 - 9:1]
     Bb3 w mp articulation=sustained
     Db4 w mp expression={dynamics: mp->mf}
@@ -187,7 +186,7 @@
   automation: brightness {1:1=20%, 4:1=50%, 8:1=30%, 12:1=60%, 16:1=40%}
 
 @track lead | preset: aggressive_lead, instrument: piano/acoustic_grand
-  mix: vol=-6dB, pan=0.15, send(mix_bus=40%)
+  mix: | vol: -6dB, pan: 0.15, send(mix_bus: 40%)
   @phrase intro_arp [5:1 - 9:1]
     Bb4 8th mf articulation=staccato
     Db5 8th mf articulation=staccato
@@ -246,7 +245,7 @@
   automation: filter_cutoff {5:1=30%, 6:1=60%, 7:1=80%, 8:1=50%, 17:1=40%, 20:1=90%, 24:1=60%}
 
 @track surge_synth | preset: surge_lead, instrument: piano/acoustic_grand
-  mix: vol=-8dB, pan=-0.2, send(mix_bus=30%)
+  mix: | vol: -8dB, pan: -0.2, send(mix_bus: 30%)
   @phrase surge_melody [17:1 - 25:1]
     Bb4 8th f articulation=staccato
     rest 8th
@@ -277,7 +276,7 @@
     Bb4 h. mf
 
 @track bass | preset: punchy_bass, instrument: bass/electric_bass
-  mix: vol=-2.7dB, send(drum_bus=70%)
+  mix: | vol: -2.7dB, send(drum_bus: 70%)
   effects:
     - compression: sidechain=drums, ratio=3:1, threshold=-8dB
   @phrase verse_bass [9:1 - 17:1]
@@ -345,7 +344,7 @@
     Bb1 w ff articulation=accent
 
 @track drums | preset: tight_drums, instrument: drums/acoustic_kit
-  mix: vol=-1dB, send(drum_bus=85%)
+  mix: | vol: -1dB, send(drum_bus: 85%)
   clip: drums_verse_beat [9:1 - 10:1]
   clip: drums_verse_beat [10:1 - 11:1]
   clip: drums_verse_beat [11:1 - 12:1]
@@ -373,13 +372,13 @@
     crash 4:0 ff
 
 @track brass | instrument: brass/brass_section
-  mix: vol=-5dB, pan=0.05, send(mix_bus=35%)
+  mix: | vol: -5dB, pan: 0.05, send(mix_bus: 35%)
   clip: brass_chorus_hits [17:1 - 25:1]
 
 @track guitar | preset: clean_guitar, instrument: guitar/electric
-  mix: vol=-8dB, pan=-0.25, send(mix_bus=15%)
+  mix: | vol: -8dB, pan: -0.25, send(mix_bus: 15%)
   effects:
-    - plugin:org.chowdsp.ChowMultiTool
+    - plugin("org.chowdsp.ChowMultiTool")
   @phrase verse_gtr [9:1 - 17:1]
     Bb3 8th mp articulation=palm_mute
     Bb3 8th mp articulation=palm_mute
@@ -399,7 +398,7 @@
     rest 2w
 
 @track keys | preset: lofi_keys, instrument: piano/electric_piano
-  mix: vol=-12dB, pan=0.2
+  mix: | vol: -12dB, pan: 0.2
   @phrase verse_keys [9:1 - 17:1]
     Bb3 q mp
     Db4 q mp articulation=legato

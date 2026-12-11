@@ -97,7 +97,7 @@ amount   = 10 ^ (level_db / 20)
 
 引擎以 `f32` 混音，内部不削波，WAV 写入器只在最后转换时限幅。发送最高可以到 +12 dB，但总线返回信号经过自身推子后必须保持在 0 dBFS 或以下。高于单位增益的发送用来更猛地推动总线效果器（饱和器或压缩器的输入），再在总线返回推子上把电平拉回来。校验器和界面会拒绝高于 +12 dB 的发送，所以每个发送的最坏情况是 +12 dB。
 
-在轨道上，`mix: pan_law=balance` 即使两个声道采样完全相同也使用立体声平衡。居中时两个声道都保持单位增益。对齐分轨导入会为立体声 WAV 设置这一项。默认值 `pan_law=auto` 会检测插入效果器之后音频的声道宽度。
+在轨道上，`mix: | pan_law: balance` 即使两个声道采样完全相同也使用立体声平衡。居中时两个声道都保持单位增益。对齐分轨导入会为立体声 WAV 设置这一项。默认值 `pan_law: auto` 会检测插入效果器之后音频的声道宽度。
 
 ## 每个发送的声像
 
@@ -213,11 +213,11 @@ audible(track) = !track.mute
 ## DSL
 
 ```ocp
-@track keys | instrument: synth/lead_square
-  mix: vol=-6dB, pan=0.25, send(space=-6dB, pre), send(delay=25%, pan=-0.4), polarity=invert, display_name="Keys Wide", color="#ff8800", solo_safe=true
+@track keys | instrument: synth/lead_square, color: "#ff8800"
+  mix: | vol: -6dB, pan: 0.25, send(space: -6dB, pre), send(delay: 25%, pan: -0.4), polarity: invert, display_name: "Keys Wide", solo_safe: true
 
 @bus space
-  mix: vol=-3dB, mute=false, solo=true
+  vol: -3dB
   routes: [master]
 @bus delay
   routes: [master]
@@ -225,17 +225,16 @@ audible(track) = !track.mute
 
 | 键 | 取值 | 默认值 |
 | --- | --- | --- |
-| `send(bus=<level>)` | 百分比、线性数值，或最高 +12 dB 的 dB 值 | 推子后 |
-| `send(bus=<level>, pre)` | `pre` 或显式的 `post` | `post` |
-| `send(bus=<level>, pan=<x>)` | 带符号数值，`-1.0`…`1.0` | `0`（单位增益） |
-| `send(<owner>.outN->bus=<level>)` | 插件辅助输出，`N >= 2` | 通道取信号点 |
-| `polarity=` | `invert`、`normal`、`true`、`false` | `normal` |
-| `display_name=` | 带引号的字符串，1-64 个字符 | 轨道名 |
-| `color=` | 带引号的 CSS 颜色，1-64 个字符 | 通道条调色板 |
-| `solo_safe=` | `true` / `false` | `false` |
-| 总线 `mix: vol=<dB>` | −120…+24 dB | `0` dB |
-| 总线 `mix: mute=true` | 布尔值 | `false` |
-| 总线 `mix: solo=true` | 布尔值 | `false` |
+| `send(bus: <level>)` | 百分比、线性数值，或最高 +12 dB 的 dB 值 | 推子后 |
+| `send(bus: <level>, pre)` | `pre` 或显式的 `post` | `post` |
+| `send(bus: <level>, pan: <x>)` | 带符号数值，`-1.0`…`1.0` | `0`（单位增益） |
+| `send(<owner>.outN->bus: <level>)` | 插件辅助输出，`N >= 2` | 通道取信号点 |
+| `polarity:` | `invert`、`normal`、`true`、`false` | `normal` |
+| `display_name:` | 带引号的字符串，1-64 个字符 | 轨道名 |
+| `color:` | 带引号的 CSS 颜色，1-64 个字符 | 通道条调色板 |
+| `solo_safe:` | `true` / `false` | `false` |
+| 总线头部 `vol:` | −120…+24 dB | `0` dB |
+| 总线头部 `mute` | 旗标 | 无 |
 
 所有键都是可选的。不含这些键的 v0.2 文件解析为旧状态：推子后发送、无发送声像、单位增益的总线返回、无静音或独奏、无极性反转、无覆盖设置。`fmt` 只在键与默认值不同时才写出它，所以旧文件可以逐字节往返。
 
@@ -331,7 +330,7 @@ delay(src -> dst) = latency(dst) - latency(src)       # never negative
 
 如果一条路由的目标已经带有比源更多的延迟，源无法补上这个差。计划不会悄悄截断它，而是记录一条 `LatencyDiagnostic { source, destination, delta }`，其中 `delta` 为 `latency(source) - latency(destination)`。渲染会把它作为警告带出，`AudioGraph::validate_latency_compensation()` 会把它作为类型化错误交给校验器。目标自身的参考会吸收这个差，所以无论哪种情况，主输出混音都保持采样对齐。
 
-每个通道用 `mix: pdc=on | off | when_recording` 选择策略：
+每个通道用 `mix: | pdc: on | off | when_recording` 选择策略：
 
 | 策略 | 行为 |
 | --- | --- |
@@ -343,7 +342,7 @@ delay(src -> dst) = latency(dst) - latency(src)       # never negative
 
 ### 手动延迟偏移
 
-`mix: latency=<samples>` 为轨道声明额外的输出延迟，单位是采样数，可正可负。它会加到轨道报告的延迟上：
+`mix: | latency: <samples>` 为轨道声明额外的输出延迟，单位是采样数，可正可负。它会加到轨道报告的延迟上：
 
 ```
 effective(track) = reported(track) + latency_offset
@@ -354,7 +353,7 @@ delay(src -> dst) = max(0, latency(dst) - effective(src))
 
 偏移只重新分配计划已经施加的延迟。它在轨道的各条主输出路由上被限制在 `-reported <= offset <= min(destination_reference - reported)` 之内。在这个范围内，每条路由的补偿都保持在 `[0, pre_master_latency_samples]` 中：延迟线不会变长，主输出参考不会移动，渲染长度也不会改变。超出范围的请求值会被截断，每条轨道给出一次警告，读数会同时报告两个数值。插件辅助输出绕过轨道输出，所以它们既不限制偏移，也不受偏移影响。
 
-偏移属于声明的延迟，所以当 `pdc=off` 或 `when_recording` 取消补偿时它仍然生效；这些过程只是不延迟路由。`AudioGraph::latency_readout()` 为每条轨道报告三部分：
+偏移属于声明的延迟，所以当 `pdc: off` 或 `when_recording` 取消补偿时它仍然生效；这些过程只是不延迟路由。`AudioGraph::latency_readout()` 为每条轨道报告三部分：
 
 - 报告的延迟；
 - 请求的和实际应用的手动偏移；
@@ -370,7 +369,7 @@ delay(src -> dst) = max(0, latency(dst) - effective(src))
 @bus wet
   routes: [master]
   effects:
-    - plugin:"vst2.vendor.effect": state_file="wet.fxb", host_recreate_on_rewind=true
+    - plugin("vst2.vendor.effect"): state_file="wet.fxb", host_recreate_on_rewind=true
 ```
 
 播放会等新实例就绪后再发送音频。正常播放和向前定位保留当前实例。

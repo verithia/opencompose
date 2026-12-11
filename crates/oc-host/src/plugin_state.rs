@@ -600,6 +600,8 @@ mod tests {
 
     fn vst2_preset() -> PresetDef {
         PresetDef {
+            create_from: None,
+            state: None,
             name: "Halcyon".to_string(),
             source: Some("vst2".to_string()),
             plugin: Some("vst2:halcyon_2".to_string()),

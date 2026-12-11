@@ -180,7 +180,7 @@ fn clip_respects_track_gain_and_bus_effects() {
 @audio_clip hit [2:1 - 3:1] | track: tape
   file: "hit.wav"
 @track tape | instrument: audio/clip
-  mix: vol=-6dB, output=group
+  mix: | vol: -6dB, output: group
 @bus group
   routes: [master]
   effects:
@@ -382,7 +382,7 @@ fn stereo_clip_hard_left_keeps_the_left_channel_at_unity() {
 @audio_clip hit [2:1 - 3:1] | track: tape
   file: "stereo.wav"
 @track tape | instrument: audio/clip
-  mix: vol=0dB, pan=-1
+  mix: | vol: 0dB, pan: -1
 "#;
     let project = oc_dsl::parse(text).unwrap();
     oc_dsl::validate(&project).unwrap();

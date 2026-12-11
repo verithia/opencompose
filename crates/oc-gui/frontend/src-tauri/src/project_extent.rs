@@ -54,10 +54,9 @@ pub(crate) mod tests {
 
 @project "repeat tempo"
   tempo: 120
+    @3:1 240
+    @7:1 60
   time_signature: 4/4
-  tempo_map:
-    3:1 = 240
-    7:1 = 60
 
 @preset native
   source: builtin
@@ -75,8 +74,7 @@ pub(crate) mod tests {
 
     #[test]
     fn extent_uses_the_project_clock_and_rejects_invalid_or_unbounded_ranges() {
-        let mut project =
-            oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    2:1 = 60 bpm\n").unwrap();
+        let mut project = oc_dsl::parse("@project\n  tempo: 120\n    @2:1 60\n").unwrap();
         assert_eq!(section_seconds(&project).unwrap(), 0.0);
         add_section(&mut project, 3);
         assert_eq!(section_seconds(&project).unwrap(), 6.0);

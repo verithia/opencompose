@@ -168,6 +168,7 @@ fn mixer_and_effect_edits_during_save_as_warm_up_load_the_copied_media_once() {
     }));
     check_save_as_before_warm_up(Some(|inner| {
         inner.project.tracks[0].effects.push(oc_dsl::ast::Effect {
+            label: None,
             effect_type: oc_dsl::ast::EffectType::Gain,
             params: vec![("factor".into(), oc_dsl::ast::ParamValue::Number(0.5))],
             bypass: false,

@@ -350,7 +350,7 @@ fn a_loop_seam_cuts_each_pattern_ramp_at_its_own_repetition() {
     @6 B4 w f
 
 @track strings | instrument: strings/violin
-  clip: line [1:1 - 3:1] offset: 2q loop: 4q
+  clip: line [1:1 - 3:1], offset: 2q, loop: 4q
 "#;
     let project = oc_dsl::parse(source).expect("the looped swell parses");
     let expanded = oc_dsl::dynamics::expand(&project).expect("both repetitions expand");

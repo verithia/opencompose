@@ -1083,6 +1083,7 @@ mod tests {
 
     fn plugin_effect() -> Effect {
         Effect {
+            label: None,
             effect_type: EffectType::Plugin("vst3.test.fake".into()),
             params: Vec::new(),
             bypass: false,
@@ -1332,7 +1333,7 @@ mod tests {
     /// 120 bpm and 48 000 at 60 bpm.
     #[test]
     fn lfo_note_speed_follows_a_tempo_map() {
-        let source = "@project \"auto\"\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n";
+        let source = "@project \"auto\"\n  tempo: 120\n    @1:3 60\n";
         let lane = wobble_lane(LfoSpeed::Note {
             numerator: 1,
             denominator: 4,

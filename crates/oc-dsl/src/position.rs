@@ -706,17 +706,23 @@ fn format_musical_unit_term(quarters: Rational) -> String {
 }
 
 fn append_residual(text: &mut String, residual: Rational) {
+    text.push_str(&format_quarter_residual(residual));
+}
+
+/// Canonical signed residual term for a quarter offset: largest exact unit,
+/// else the exact `a/bq` fraction.
+pub(crate) fn format_quarter_residual(residual: Rational) -> String {
     if residual.is_zero() {
-        return;
+        return String::new();
     }
     let negative = residual.is_negative();
     let magnitude = residual.abs().unwrap_or(residual);
     let (unit, count) = largest_exact_unit(magnitude);
     let sign = if negative { '-' } else { '+' };
     if count == 1 {
-        text.push_str(&format!("{sign}{unit}"));
+        format!("{sign}{unit}")
     } else {
-        text.push_str(&format!("{sign}{count}*{unit}"));
+        format!("{sign}{count}*{unit}")
     }
 }
 

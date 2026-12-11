@@ -414,13 +414,13 @@ mod tests {
             r#"@project
 @track vocal | instrument: audio/clip
   effects:
-    - plugin:"vst2.fixture": vst2_state_file="track.bank"
+    - plugin("vst2.fixture"): vst2_state_file="track.bank"
 @bus mix
   effects:
-    - plugin:"vst3.fixture": plugin_state_file="bus.bank"
+    - plugin("vst3.fixture"): plugin_state_file="bus.bank"
 @master
   effects:
-    - plugin:"clap.fixture": state_file="master.bank"
+    - plugin("clap.fixture"): state_file="master.bank"
 "#,
         )
         .unwrap();

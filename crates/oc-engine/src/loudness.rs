@@ -502,6 +502,7 @@ mod tests {
         let pinned = preset("output.loudness_trim_db: 1");
         let mut hosted = first.clone();
         hosted.effects.push(oc_dsl::ast::Effect {
+            label: None,
             effect_type: oc_dsl::ast::EffectType::Plugin("external.effect".into()),
             params: Vec::new(),
             bypass: false,

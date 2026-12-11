@@ -1094,7 +1094,7 @@ fn pitch_plus_twelve_doubles_the_fundamental_and_keeps_the_length() {
     let root = temp_dir("pitch-up");
     let signal = GoldenSignal::tone(2.0, 440.0, 0.4);
     signal.write(&root.join("tone.wav"));
-    let project = clip_project("[2:1 - 5:1]", "  file: \"tone.wav\"\n  pitch: 12");
+    let project = clip_project("[2:1 - 5:1]", "  file: \"tone.wav\"\n  pitch: 12st");
     let rendered = render(&root, &project);
     let start = 2 * RATE as usize;
     let frames = 2 * RATE as usize;
@@ -1113,7 +1113,7 @@ fn pitch_minus_twelve_halves_the_fundamental_and_keeps_the_length() {
     let root = temp_dir("pitch-down");
     let signal = GoldenSignal::tone(2.0, 440.0, 0.4);
     signal.write(&root.join("tone.wav"));
-    let project = clip_project("[2:1 - 5:1]", "  file: \"tone.wav\"\n  pitch: -12");
+    let project = clip_project("[2:1 - 5:1]", "  file: \"tone.wav\"\n  pitch: -12st");
     let rendered = render(&root, &project);
     let start = 2 * RATE as usize;
     let frames = 2 * RATE as usize;
@@ -1132,7 +1132,7 @@ fn pitch_plus_five_is_a_fractional_ratio() {
     let root = temp_dir("pitch-five");
     let signal = GoldenSignal::tone(2.0, 440.0, 0.4);
     signal.write(&root.join("tone.wav"));
-    let project = clip_project("[2:1 - 5:1]", "  file: \"tone.wav\"\n  pitch: 5");
+    let project = clip_project("[2:1 - 5:1]", "  file: \"tone.wav\"\n  pitch: 5st");
     let rendered = render(&root, &project);
     let start = 2 * RATE as usize;
     let frames = 2 * RATE as usize;
@@ -1159,7 +1159,7 @@ fn pitch_zero_renders_bit_identically_to_the_parent() {
         "  file: \"hits.wav\"\n  stretch: 1.25\n  mode: musical",
     ] {
         let plain = clip_project("[2:1 - 5:1]", properties);
-        let zero = clip_project("[2:1 - 5:1]", &format!("{properties}\n  pitch: 0"));
+        let zero = clip_project("[2:1 - 5:1]", &format!("{properties}\n  pitch: 0st"));
         let expected = mix_cold(&root, &plain);
         let actual = mix_cold(&root, &zero);
         assert_bit_identical(&expected, &actual, properties);
@@ -1174,7 +1174,7 @@ fn pitch_and_stretch_compose_to_the_stretched_length() {
     signal.write(&root.join("tone.wav"));
     let project = clip_project(
         "[2:1 - 5:1]",
-        "  file: \"tone.wav\"\n  stretch: 1.25\n  pitch: 5",
+        "  file: \"tone.wav\"\n  stretch: 1.25\n  pitch: 5st",
     );
     let rendered = mix_cold(&root, &project);
     let start = 2 * RATE as usize;
@@ -1198,7 +1198,7 @@ fn editing_the_pitch_rebakes_only_that_clip() {
     let plain = clip_project("[2:1 - 3:1]", "  file: \"tone.wav\"\n  stretch: 1.5");
     let pitched = clip_project(
         "[2:1 - 3:1]",
-        "  file: \"tone.wav\"\n  stretch: 1.5\n  pitch: 5",
+        "  file: \"tone.wav\"\n  stretch: 1.5\n  pitch: 5st",
     );
     let cache = MediaCache::new(None, 64 * 1024 * 1024, 0);
     let derived = DerivedCache::new(None, 64 * 1024 * 1024, 0);
@@ -1227,7 +1227,7 @@ fn editing_the_pitch_rebakes_only_that_clip() {
 #[test]
 fn a_pitched_clip_needs_audible_media() {
     let root = temp_dir("pitch-missing");
-    let project = clip_project("[2:1 - 4:1]", "  file: \"absent.wav\"\n  pitch: 12");
+    let project = clip_project("[2:1 - 4:1]", "  file: \"absent.wav\"\n  pitch: 12st");
     let error = audio_clip::validate(&project, Some(&root)).unwrap_err();
     assert!(error.contains("audio clip 'hit'"), "{error}");
     assert!(error.contains("absent.wav"), "{error}");
@@ -1243,7 +1243,7 @@ fn a_pitched_clip_has_no_step_or_spill_at_its_boundaries() {
     signal.write(&root.join("tone.wav"));
     let project = clip_project(
         "[2:1 - 5:1]",
-        "  file: \"tone.wav\"\n  pitch: 12\n  fade_in: 5ms\n  fade_out: 5ms",
+        "  file: \"tone.wav\"\n  pitch: 12st\n  fade_in: 5ms\n  fade_out: 5ms",
     );
     let rendered = render(&root, &project);
     let start = 2 * RATE as usize;

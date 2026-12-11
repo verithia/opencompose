@@ -11,7 +11,7 @@ fn live_midi_cc_reaches_mixer_effects_without_an_audition_or_take() {
   source: builtin
   plugin: "builtin.test_tone"
 @track lead | preset: tone, instrument: synth/lead
-  mix: output=return
+  mix: | output: return
   effects:
     - gain: factor=1
   @phrase p [1:1 - 2:1]
@@ -22,8 +22,8 @@ fn live_midi_cc_reaches_mixer_effects_without_an_audition_or_take() {
     - gain: factor=1
 @control_link performance
   from: cc(74, 2)
-  -> track: lead param: fx1.factor formula: midi_unit
-  -> track: return param: fx1.factor formula: midi_centered
+  -> track: lead, param: fx1.factor, formula: midi_unit
+  -> track: return, param: fx1.factor, formula: midi_centered
 "#,
     )
     .unwrap();
@@ -154,7 +154,7 @@ fn streaming_insert_sidecars_are_loaded_from_each_projects_own_directory() {
   source: builtin
   plugin: "builtin.test_tone"
   effects:
-    - plugin:"vst3.test.fake.effect": state_file="source.bank"
+    - plugin("vst3.test.fake.effect"): state_file="source.bank"
 @track lead | preset: tone, instrument: synth/lead
   @phrase notes [1:1 - 2:1]
     C4 q
@@ -195,8 +195,7 @@ fn performance_stream_preserves_schedule_and_seek_history() {
     use super::*;
     let project = oc_dsl::parse(r#"@project
   tempo: 120
-  tempo_map:
-    1:2 = 90 bpm
+    @1:2 90
 @preset tone
   source: builtin
   plugin: "builtin.open_synth"
@@ -269,6 +268,7 @@ fn muted_source_pruning_keeps_sidechain_and_duration() {
     assert_eq!(state.source_tracks, vec![1]);
     assert_eq!(state.total_frames, duration);
     project.tracks[1].effects.push(oc_dsl::ast::Effect {
+        label: None,
         effect_type: oc_dsl::ast::EffectType::Compression,
         params: vec![],
         bypass: false,
@@ -468,12 +468,12 @@ fn offline_render(project: &Project, root: &std::path::Path) -> Vec<f32> {
 /// so the master carries the auxiliary return alone.
 fn fake_aux_project(plugin: &str, output: usize, mute_main: bool) -> Project {
     let mix = if mute_main {
-        format!("output = sink, send(host.out{output}->drums=100%)")
+        format!("output: sink, send(host.out{output}->drums: 100%)")
     } else {
-        format!("send(host.out{output}->drums=100%)")
+        format!("send(host.out{output}->drums: 100%)")
     };
     let mut text = format!(
-        "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"{plugin}\"\n@track host | preset: fake, instrument: keys/kontakt\n  mix: {mix}\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus drums\n  routes: [master]\n"
+        "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"{plugin}\"\n@track host | preset: fake, instrument: keys/kontakt\n  mix: | {mix}\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus drums\n  routes: [master]\n"
     );
     if mute_main {
         text.push_str("@bus sink\n  effects:\n    - gain: factor=0.0\n  routes: [master]\n");
@@ -597,7 +597,7 @@ fn streaming_delays_an_aux_pair_past_a_latent_lane_chain() {
     // Lookahead compression on the preset lives in the lane chain. The aux
     // return bypasses that chain, so its samples must be delayed by the
     // chain latency to land where the graph's PDC assumes they arrive.
-    let text = "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n  effects:\n    - compression: lookahead=10ms\n@track host | preset: fake, instrument: keys/kontakt\n  mix: send(host.out2->drums=100%)\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus drums\n  routes: [master]\n";
+    let text = "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n  effects:\n    - compression: lookahead=10ms\n@track host | preset: fake, instrument: keys/kontakt\n  mix: | send(host.out2->drums: 100%)\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus drums\n  routes: [master]\n";
     let project = oc_dsl::parse(text).unwrap();
     let mut state = RenderState::new(48_000);
     state.load_project(&project, PathBuf::new()).unwrap();
@@ -1816,6 +1816,7 @@ fn intel_vst2_insert_streams_through_the_device_ring() {
 
     let mut wet = tone_project();
     wet.tracks[0].effects.push(oc_dsl::ast::Effect {
+        label: None,
         effect_type: oc_dsl::ast::EffectType::Plugin(format!("vst2.{fixture}")),
         params: vec![("Gain".into(), oc_dsl::ast::ParamValue::Number(0.25))],
         bypass: false,
@@ -1863,6 +1864,7 @@ fn intel_vst2_original_insert_state_matches_offline_audio() {
     assert!(dry_error < 1e-6, "dry source maximum error: {dry_error}");
     let mut project = dry_project;
     project.tracks[0].effects.push(oc_dsl::ast::Effect {
+        label: None,
         effect_type: oc_dsl::ast::EffectType::Plugin(format!("vst2.{plugin}")),
         params: vec![("state_hex".into(), oc_dsl::ast::ParamValue::String(state))],
         bypass: false,
@@ -1909,7 +1911,7 @@ fn intel_vst2_insert_midi_reaches_the_first_streamed_block() {
   automation: volume {{1:1=1}}
 @track carrier | instrument: audio/clip
   effects:
-    - plugin:"vst2.{plugin}"
+    - plugin("vst2.{plugin}")
 @audio_clip input [1:1 - 2:1] | track: carrier
   file: "clip.wav"
   gain: 20dB
@@ -1965,7 +1967,7 @@ fn intel_vst2_instrument_stream_matches_offline_midi_render() {
 
 fn vst2_multi_output_project(fixture: &str) -> Project {
     oc_dsl::parse(&format!(
-        "@project\n  tempo: 120\n@preset tone\n  source: vst2\n  plugin: \"{fixture}\"\n@track lead | preset: tone, instrument: synth/lead, pair: 1\n  mix: send(lead.out4->drums=100%)\n  @phrase p [1:1 - 1:2]\n    C4 q ff\n@bus drums\n  routes: [master]\n"
+        "@project\n  tempo: 120\n@preset tone\n  source: vst2\n  plugin: \"{fixture}\"\n@track lead | preset: tone, instrument: synth/lead, pair: 1\n  mix: | send(lead.out4->drums: 100%)\n  @phrase p [1:1 - 1:2]\n    C4 q ff\n@bus drums\n  routes: [master]\n"
     ))
     .unwrap()
 }
@@ -2024,6 +2026,7 @@ fn intel_vst3_insert_stream_matches_offline_and_rewind() {
     let dry_pcm = offline_render(&dry, root);
     let mut wet = dry;
     wet.tracks[0].effects.push(oc_dsl::ast::Effect {
+        label: None,
         effect_type: oc_dsl::ast::EffectType::Plugin(format!("vst3.{plugin}")),
         params: vec![("Gain".into(), oc_dsl::ast::ParamValue::Number(0.25))],
         bypass: false,
@@ -2866,7 +2869,7 @@ fn unmute_pruned_track_run() -> Option<String> {
     use super::*;
     let sample_rate = 48_000;
     let handle = RenderThreadHandle::spawn(sample_rate);
-    let project = oc_dsl::parse("@project\n@preset tone\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@track lead | preset: tone, instrument: synth/lead\n  @phrase p [1:1 - 9:1]\n    C4 w mf\n@track pad | preset: tone, instrument: synth/lead\n  mix: mute=true\n  @phrase p [1:1 - 9:1]\n    C3 w mf\n").unwrap();
+    let project = oc_dsl::parse("@project\n@preset tone\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@track lead | preset: tone, instrument: synth/lead\n  @phrase p [1:1 - 9:1]\n    C4 w mf\n@track pad | preset: tone, instrument: synth/lead, mute\n  @phrase p [1:1 - 9:1]\n    C3 w mf\n").unwrap();
     handle.send(RenderCommand::ProjectChanged {
         root: None,
         project: Box::new(project.clone()),
@@ -3254,7 +3257,7 @@ fn native_review_stream_latency_and_replay() {
 
 #[test]
 fn streaming_source_controls_do_not_duplicate_mixer_gain_and_pan() {
-    let project = oc_dsl::parse("@project\n@preset p\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@track t | preset: p, instrument: synth/lead\n  mix: vol=-9dB, pan=-0.5\n  @phrase p [1:1 - 2:1]\n    @0 C4 q v=90\n").unwrap();
+    let project = oc_dsl::parse("@project\n@preset p\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@track t | preset: p, instrument: synth/lead\n  mix: | vol: -9dB, pan: -0.5\n  @phrase p [1:1 - 2:1]\n    @0 C4 q v=90\n").unwrap();
     let mut state = super::RenderState::new(48000);
     state
         .load_project(&project, std::path::PathBuf::new())
@@ -3650,8 +3653,7 @@ fn soundfont_seek_and_restart_match_continuous_render() {
     let project = oc_dsl::parse(
         r#"@project
   tempo: 120
-  tempo_map:
-    1:3 = 60 bpm
+    @1:3 60
 @track a | instrument: piano/acoustic_grand
   automation: sustain {1:1=true, 1:4=false}
   automation: expression {1:1=100%, 1:3=40%, 2:1=80%}
@@ -3819,7 +3821,7 @@ fn failed_replacement_never_commits_partial_render_state() {
     assert_eq!(state.num_tracks, 0);
     assert_eq!(state.total_frames, duration);
     let effect = oc_dsl::parse(
-        "@project\n@master\n  effects:\n    - plugin:vst3.pgen_missing_effect_for_test: mix=1\n",
+        "@project\n@master\n  effects:\n    - plugin(\"vst3.pgen_missing_effect_for_test\"): mix=1\n",
     )
     .unwrap();
     let error = state.load_project(&effect, PathBuf::new()).unwrap_err();
@@ -3830,9 +3832,7 @@ fn failed_replacement_never_commits_partial_render_state() {
 #[test]
 fn streaming_graph_seek_uses_absolute_mapped_automation_time() {
     let project = oc_dsl::parse(
-        "@project\n  tempo: 120\n  tempo_map:\n    1:3 = 60 bpm\n\
-             @track a | instrument: piano/acoustic_grand\n\
-             @master\n  gain_automation: linear [1:1 - 3:1] {1:1=0, 3:1=1}\n",
+        "@project\n  tempo: 120\n    @1:3 60\n@track a | instrument: piano/acoustic_grand\n@master\n  gain_automation: linear [1:1 - 3:1] {1:1=0, 3:1=1}\n",
     )
     .unwrap();
     let clock = Arc::new(ProjectClock::new(&project.properties).unwrap());
@@ -6281,8 +6281,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
     let project = oc_dsl::parse(
         r#"@project "Workers"
   tempo: 124
-  tempo_map:
-    2:1 + 0.1875q = 97 bpm
+    @2:1+3/16q 97
 @preset thump
   source: builtin
   plugin: "builtin.open_synth"
@@ -6292,7 +6291,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
   plugin: "builtin.open_synth"
   params: {synth_version: 2, osc.a.waveform: 1, filter.cutoff: 2400Hz, amp.release: 0.2s, output.gain: 0.3}
 @track kick | instrument: synth/virtual_analog, preset: thump
-  mix: output=drums
+  mix: | output: drums
   @phrase beat [1:1 - 4:1]
     C1 q ff
     rest q
@@ -6310,7 +6309,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
 @track bass | instrument: synth/virtual_analog, preset: saw
   effects:
     - compression: threshold=-24dB, ratio=4:1, attack=2ms, release=60ms, sidechain=kick
-  mix: output=music
+  mix: | output: music
   @phrase line [1:1 - 4:1]
     C2 q f
     E2 q f
@@ -6324,7 +6323,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
 @track lead | instrument: synth/virtual_analog, preset: saw
   effects:
     - gain: factor=0.6
-  mix: output=music, send(space=30%)
+  mix: | output: music, send(space: 30%)
   @phrase motif [1:1 - 4:1]
     C4 8th f
     D4 8th f
@@ -6338,7 +6337,7 @@ fn block_workers_stream_the_same_audio_as_one_thread() {
     D4 h mf
     C4 h mf
 @track pad | instrument: synth/virtual_analog, preset: thump
-  mix: output=music
+  mix: | output: music
   @phrase bed [1:1 - 4:1]
     C3 w mp
     |
@@ -6425,7 +6424,7 @@ fn lanes_scheduled_with_the_graph_stream_the_same_audio_as_one_thread() {
   file: "clip.wav"
   gain: -6dB
 @track kick | instrument: synth/virtual_analog, preset: thump
-  mix: output=drums, send(space=20%, pre)
+  mix: | output: drums, send(space: 20%, pre)
   @phrase beat [1:1 - 4:1]
     C1 q ff
     rest q
@@ -6437,7 +6436,7 @@ fn lanes_scheduled_with_the_graph_stream_the_same_audio_as_one_thread() {
 @track bass | instrument: synth/virtual_analog, preset: saw
   effects:
     - gain: factor=0.7
-  mix: output=music, polarity=invert, vol=-3dB, pan=-0.4
+  mix: | output: music, polarity: invert, vol: -3dB, pan: -0.4
   @phrase line [1:1 - 4:1]
     C2 q f
     E2 q f
@@ -6446,7 +6445,7 @@ fn lanes_scheduled_with_the_graph_stream_the_same_audio_as_one_thread() {
     |
     A1 w f
 @track lead | instrument: synth/virtual_analog, preset: saw
-  mix: send(space=30%), pan=0.5
+  mix: | send(space: 30%), pan: 0.5
   @phrase motif [1:1 - 4:1]
     C4 8th f
     D4 8th f
@@ -6456,7 +6455,7 @@ fn lanes_scheduled_with_the_graph_stream_the_same_audio_as_one_thread() {
     |
     E4 w mf
 @track tape | instrument: audio/clip
-  mix: output=music
+  mix: | output: music
 @bus drums
   routes: [glue]
   effects:

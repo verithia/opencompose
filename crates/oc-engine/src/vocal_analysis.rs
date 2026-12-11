@@ -101,6 +101,19 @@ impl VocalAnalysisKey {
         format!("{:032x}.ocn", Md5::digest(self.stamp().as_bytes()))
     }
 
+    /// Timing map from destination clip frames of this window to file seconds.
+    pub(crate) fn window_timing(&self, sample_rate: u32) -> crate::audio_clip::WindowTiming {
+        crate::audio_clip::WindowTiming {
+            clock: crate::audio_clip::SourceClock::from_stretch_key(&self.stretch, sample_rate),
+            placement: crate::clip_pcm::PcmPlacement {
+                offset: self.offset_frames as usize,
+                loop_frames: 0,
+                frames: self.length_frames as usize,
+                reverse: self.reverse,
+            },
+        }
+    }
+
     /// First 64 bits of the key, embedded so an explicit `--output` file can
     /// be validated even when its name is user-chosen.
     pub fn hash(&self) -> u64 {
@@ -173,7 +186,7 @@ pub fn clip_stereo_playback(
     target_rate: u32,
     root: Option<&Path>,
 ) -> Result<(VocalAnalysisKey, Vec<f32>), String> {
-    let (stretch, playback) = audio_clip::clip_playback_pcm(
+    let (stretch, playback, _clock) = audio_clip::clip_playback_pcm(
         crate::media_cache::shared(),
         crate::derived_cache::shared(),
         project,

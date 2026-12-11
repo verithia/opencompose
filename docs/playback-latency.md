@@ -833,9 +833,9 @@ cannot bound rather than truncating a tail it cannot see.
 
 The switch is per plugin and defaults to enabled:
 
-- a track's instrument: `mix: smart_disable=false`;
+- a track's instrument: `mix: | smart_disable: false`;
 - one hosted insert effect: `smart_disable=false` in the effect's parameter
-  list, for example `- plugin:"vendor.reverb": smart_disable=false`.
+  list, for example `- plugin("vendor.reverb"): smart_disable=false`.
 
 The effect key is reserved and never reaches the plugin. Pausing a track keeps
 that track's other plugins running; the switch is not a solo/mute style gate.

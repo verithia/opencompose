@@ -281,7 +281,7 @@ fn imported_fractional_tempo_point_serializes_exactly_without_warning() {
     let point = &imported.project.properties.tempo_map[0];
     assert_eq!(point.offset_quarters, 0.0);
     let text = oc_dsl::serialize(&imported.project);
-    assert!(text.contains("1:2+237/997q = 60 bpm"), "{text}");
+    assert!(text.contains("@1:2+237/997q 60"), "{text}");
     let (reopened, warnings) =
         oc_dsl::parse_with_warnings(&text).expect("serialized project reopens");
     assert!(warnings.is_empty(), "{warnings:?}");

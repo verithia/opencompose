@@ -680,7 +680,7 @@ fn split_preserves_all_curve_kinds_across_tempo_sample_rates_and_units() {
                 )
             };
             let source = format!(
-                "@project\n  tempo: 120\n  tempo_map:\n    1:2 = 60 bpm\n@track t | instrument: synth/keys\n  effects:\n    - {effect}\n  automation: {parameter} [1:1 - 2:1] {{{points}}}\n"
+                "@project\n  tempo: 120\n    @1:2 60\n@track t | instrument: synth/keys\n  effects:\n    - {effect}\n  automation: {parameter} [1:1 - 2:1] {{{points}}}\n"
             );
             let mut project = oc_dsl::parse(&source).unwrap();
             let original = project.tracks[0].automation().next().unwrap().clone();

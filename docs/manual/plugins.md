@@ -160,8 +160,8 @@ The plugin browser shows each plugin's id. The ids have these forms:
 
 In a track's effect list, a format prefix (`clap.`, `vst3.`, `vst2.`, `au.` or
 `lv2.`) in front of the id limits the lookup to that format, for example
-`- plugin:"vst2.vst2:surge_xt"` or
-`- plugin:"lv2.http://example.org/lv2/gain"`. Without a prefix, the id can
+`- plugin("vst2.vst2:surge_xt")` or
+`- plugin("lv2.http://example.org/lv2/gain")`. Without a prefix, the id can
 match a plugin of any format. The full grammar is in [The .ocp file](dsl.md).
 
 ## Load and save Kontakt state

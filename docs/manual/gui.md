@@ -337,7 +337,7 @@ height. The sticky header shows the tempo and meter at the playhead.
   the selection.
 
 Every edit is one undo entry and one dirty change. The maps are saved in `.ocp`
-as `tempo_map` and `time_sig_map`, and the transport, the grid and clip
+as position lines under `tempo:` and `time_signature:`, and the transport, the grid and clip
 placement all resolve positions through them.
 
 ## Piano roll

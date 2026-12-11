@@ -68,6 +68,7 @@ fn duplicate_is_a_real_copy_and_editing_it_leaves_the_original_alone() {
         .unwrap();
     project.presets[index].params[0].1 = ParamValue::Number(0.9);
     project.presets[index].effects.push(oc_dsl::ast::Effect {
+        label: None,
         effect_type: oc_dsl::ast::EffectType::Delay,
         params: vec![],
         bypass: false,
@@ -222,6 +223,7 @@ fn a_loaded_patch_keeps_its_name_and_provenance_through_an_ocp_round_trip() {
         Some("Warm Pad"),
         vec![("filter.cutoff".into(), Some("4200".into()))],
         vec![oc_dsl::ast::Effect {
+            label: None,
             effect_type: oc_dsl::ast::EffectType::Delay,
             params: vec![("time".into(), ParamValue::Time(0.25))],
             bypass: false,
@@ -288,6 +290,7 @@ fn rename_rewrites_track_pattern_and_extends_references() {
 fn load_replaces_params_effects_and_provenance() {
     let mut project = project();
     let effects = vec![oc_dsl::ast::Effect {
+        label: None,
         effect_type: oc_dsl::ast::EffectType::Delay,
         params: vec![("time".into(), ParamValue::Time(0.25))],
         bypass: false,

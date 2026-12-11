@@ -109,6 +109,8 @@ fn octave_minus_one_survives_dsl_chords_and_json_project_boundaries() {
     }
     let mut preset_project = project.clone();
     let mut preset = crate::ast::PresetDef {
+        create_from: None,
+        state: None,
         name: "sample".into(),
         source: Some("sample".into()),
         plugin: None,
@@ -144,7 +146,7 @@ fn octave_minus_one_survives_dsl_chords_and_json_project_boundaries() {
 
 #[test]
 fn vocal_pitch_targets_validate_their_midi_domain_not_scientific_octave() {
-    let source = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n  notes:\n    - at=0s tgt=C-1\n@track vocal | instrument: audio/clip\n";
+    let source = "@project\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"lead.wav\"\n@vocal_tune t | clip: lead\n    @0s C-1\n@track vocal | instrument: audio/clip\n";
     let mut project = crate::parse(source).unwrap();
     for midi in [0, 127] {
         project.properties.vocal_tunes[0].notes[0].target =

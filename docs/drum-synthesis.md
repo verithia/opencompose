@@ -72,7 +72,7 @@ and falls through to the pad name, then to the note.
 
 The targets above are ~7 dB below where the voices would sit if each were
 normalised to 0 dBFS, which leaves room for four pads to hit on the same beat
-without the bus compressor working for a living. `mix: vol=` on the track and the
+without the bus compressor working for a living. `mix: | vol:` on the track and the
 kit's `max_voices` change nothing about the targets.
 
 ## What is deliberately not here

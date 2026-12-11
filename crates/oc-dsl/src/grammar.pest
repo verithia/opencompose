@@ -36,13 +36,21 @@ version_line = { "@ocp" ~ string_literal }
 
 project_header = {
     "@project" ~ string_literal? ~
+    ("|" ~ project_property_list)? ~
     project_property*
 }
 
-project_property = {
+// An `@` position marker touches its operand; no space or comment may follow it.
+at_sign = @{ "@" ~ !(" " | "\t" | "\r" | "\n" | "/") }
+
+project_property_list = { project_header_property ~ ("," ~ project_header_property)* }
+
+project_header_property = _{
     tempo_prop |
     time_sig_prop |
     key_prop |
+    key_map_header |
+    refused_bare_key_prop |
     swing_prop |
     swing_subdivision_prop |
     solo_mode_prop |
@@ -51,23 +59,32 @@ project_property = {
     live_resample_prop |
     automation_normalization_prop |
     picture_clock_prop |
-    tempo_map_prop |
-    time_sig_map_prop |
-    playlist_rows_prop |
-    key_map_prop
+    playlist_rows_prop
 }
+
+project_property = {
+    project_header_property |
+    project_point_line
+}
+
+project_point_line = { at_sign ~ !project_block_keyword ~ position_expr ~ project_point_value }
+project_block_keyword = _{
+    ("project" | "audio_clip" | "vocal_tune" | "vocal_harmony" | "control_source" | "control_link" | "kit" | "preset" | "pattern" | "track" | "bus" | "master" | "section" | "marker" | "group") ~
+    !(ASCII_ALPHANUMERIC | "_")
+}
+project_point_value = _{ time_signature | key_signature | tempo_point_value }
+tempo_point_value = ${ number ~ unit_gap ~ (("bpm" ~ unit_end) | unit_end) }
 
 picture_clock_prop = { "picture_clock:" ~ "{" ~ "rate:" ~ string_literal ~ "," ~ "origin:" ~ string_literal ~ "}" }
 
 playlist_rows_prop = { "playlist_rows:" ~ playlist_row_name+ }
 playlist_row_name = { integer ~ "=" ~ string_literal }
 
-key_map_prop = { "key_map:" ~ key_map_point* }
-key_map_point = { position_expr ~ "=" ~ key_signature }
-
-tempo_prop     = { "tempo:" ~ number }
+tempo_prop     = { "tempo:" ~ tempo_point_value }
 time_sig_prop  = { "time_signature:" ~ time_signature }
 key_prop       = { "key:" ~ key_signature }
+key_map_header = { "key:" ~ &project_point_line }
+refused_bare_key_prop = @{ "key:" ~ (!("\r" | "\n") ~ ANY)* }
 swing_prop     = { "swing:" ~ percentage }
 swing_subdivision_prop = { "swing_subdivision:" ~ swing_subdivision_value }
 swing_subdivision_value = @{ "8th" | "16th" }
@@ -110,13 +127,6 @@ export_resample_prop = { "resample:" ~ resample_step }
 live_resample_prop = { "live_resample:" ~ resample_step }
 resample_step = @{ "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" }
 
-tempo_map_prop = { "tempo_map:" ~ tempo_map_point* }
-tempo_map_point = { position_expr ~ tempo_position_offset? ~ "=" ~ number ~ "bpm"? }
-tempo_position_offset = { "+" ~ number ~ "q" }
-
-time_sig_map_prop = { "time_sig_map:" ~ time_sig_map_point* }
-time_sig_map_point = { position_expr ~ "=" ~ time_signature }
-
 top_level_block = {
     control_link_block |
     control_source_block |
@@ -139,13 +149,16 @@ top_level_block = {
 
 audio_clip_block = {
     "@audio_clip" ~ name ~ time_range ~
-    "|" ~ audio_clip_track_prop ~
+    ("|" ~ audio_clip_prop_list)? ~
     audio_clip_content*
 }
 
-audio_clip_track_prop = { "track:" ~ name }
+audio_clip_prop_list = { audio_clip_prop ~ ("," ~ audio_clip_prop)* }
 
-audio_clip_content = {
+refused_audio_clip_muted_prop = @{ "muted:" ~ (!("\r" | "\n") ~ ANY)* }
+
+audio_clip_prop = _{
+    audio_clip_track_prop |
     audio_clip_file_prop |
     playlist_lane_prop |
     audio_clip_placement_start_prop |
@@ -155,7 +168,6 @@ audio_clip_content = {
     audio_clip_stereo_offset_prop |
     audio_clip_loop_prop |
     audio_clip_gain_prop |
-    audio_clip_gain_envelope_prop |
     audio_clip_gain_interpolation_prop |
     audio_clip_fade_in_prop |
     audio_clip_fade_out_prop |
@@ -170,13 +182,20 @@ audio_clip_content = {
     audio_clip_tempo_follow_prop |
     audio_clip_pitch_prop |
     audio_clip_formant_prop |
-    audio_clip_warp_prop |
     audio_clip_preserve_formants_prop |
     audio_clip_take_group_prop |
     audio_clip_take_prop |
-    audio_clip_muted_prop
+    audio_clip_mute_flag |
+    refused_audio_clip_muted_prop
 }
 
+audio_clip_content = {
+    audio_clip_prop |
+    audio_clip_gain_envelope_prop |
+    audio_clip_warp_prop
+}
+
+audio_clip_track_prop = { "track:" ~ name }
 audio_clip_file_prop     = { "file:" ~ string_literal }
 playlist_lane_prop = { "playlist_lane:" ~ integer }
 audio_clip_placement_start_prop = { "placement_start:" ~ signed_time_value }
@@ -188,10 +207,10 @@ audio_clip_offset_prop   = { "offset:" ~ time_value }
 audio_clip_stereo_offset_prop = { "stereo_offset:" ~ signed_time_value }
 audio_clip_loop_prop     = { "loop:" ~ time_value }
 audio_clip_gain_prop     = { "gain:" ~ db_value }
-audio_clip_gain_envelope_prop = { "gain_envelope:" ~ gain_envelope_point ~ ("," ~ gain_envelope_point)* }
+audio_clip_gain_envelope_prop = { "gain_envelope:" ~ gain_envelope_point_line+ }
+gain_envelope_point_line = { at_sign ~ source_time_expr ~ db_value }
 audio_clip_gain_interpolation_prop = { "gain_envelope_interpolation:" ~ audio_clip_gain_interpolation }
 audio_clip_gain_interpolation = { "decibels" | "linear_amplitude" }
-gain_envelope_point      = { number ~ ":" ~ db_value }
 audio_clip_fade_in_prop  = { "fade_in:" ~ time_value }
 audio_clip_fade_out_prop = { "fade_out:" ~ time_value }
 audio_clip_fade_in_curve_prop = { "fade_in_curve:" ~ audio_clip_bezier }
@@ -204,13 +223,14 @@ audio_clip_stretch_prop  = { "stretch:" ~ number }
 audio_clip_stretch_mode_prop = { "mode:" ~ audio_clip_stretch_mode }
 audio_clip_bypass_processing_prop = { "bypass_processing:" ~ boolean }
 audio_clip_tempo_follow_prop = { "tempo_follow:" ~ boolean }
-audio_clip_pitch_prop    = { "pitch:" ~ signed_number }
+audio_clip_pitch_prop    = { "pitch:" ~ pitch_offset_token }
+pitch_offset_token = @{ (!( " " | "\t" | "\r" | "\n" | "," | "|" | "{" | "}" ) ~ ANY)+ }
 audio_clip_warp_prop = { "warp:" ~ time_value ~ "->" ~ time_value }
 audio_clip_formant_prop = { "formant:" ~ signed_number }
 audio_clip_preserve_formants_prop = { "preserve_formants:" ~ boolean }
 audio_clip_take_group_prop = { "take_group:" ~ string_literal }
 audio_clip_take_prop     = { "take:" ~ integer }
-audio_clip_muted_prop    = { "muted:" ~ boolean }
+audio_clip_mute_flag     = @{ "mute" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 audio_clip_stretch_mode = @{ "off" | "percussive" | "musical" | "varispeed" }
 
@@ -248,7 +268,7 @@ control_release_prop = { "release" ~ ":" ~ time_value }
 
 control_lfo_prop = { "lfo" ~ ":" ~ control_lfo }
 control_lfo = { "none" | control_lfo_shape ~ control_lfo_rate? }
-control_lfo_rate = { "@" ~ freq_value }
+control_lfo_rate = { at_sign ~ freq_value }
 control_lfo_shape = @{ "sine" | "triangle" | "square" | "saw" }
 
 control_lfo_depth_prop = { "lfo_depth" ~ ":" ~ number }
@@ -264,51 +284,52 @@ control_curve = @{ "linear" | "squared" | "sqrt" | "log" }
 
 control_link_block = {
     "@control_link" ~ name ~
-    control_link_source ~
-    control_link_target+
+    ("|" ~ control_link_source)? ~
+    control_link_content*
 }
 
-control_link_source = { "from" ~ ":" ~ control_link_source_value }
+control_link_content = {
+    control_link_source |
+    control_link_target
+}
+
+control_link_source = { "from:" ~ control_link_source_value }
 control_link_source_value = { control_link_cc | control_link_macro | control_link_lane }
 control_link_cc = { "cc" ~ "(" ~ integer ~ ("," ~ integer)? ~ ")" }
 control_link_macro = { "macro" ~ "(" ~ integer ~ ("," ~ name)? ~ ")" }
 control_link_lane = { "lane" ~ "(" ~ name ~ "," ~ name ~ ")" }
 
-// `->` is the fan-out row; `target:` is the legacy single-target spelling and
-// loads as a one-entry fan-out.
-control_link_target = {
-    control_link_arrow_target |
-    control_link_legacy_target
-}
-control_link_arrow_target = { "->" ~ control_link_target_body }
-control_link_legacy_target = { "target" ~ ":" ~ control_link_target_body }
+// `->` is the fan-out row; its properties are a comma-separated list.
+control_link_target = { "->" ~ control_link_target_body }
 control_link_target_body = {
-    "track" ~ ":" ~ name ~
-    "param" ~ ":" ~ control_link_param ~
-    "formula" ~ ":" ~ control_link_formula ~
-    automation_value_mapping? ~
-    control_link_smoothing?
+    control_link_target_item ~ ("," ~ control_link_target_item)*
 }
+control_link_target_item = {
+    control_link_track_prop |
+    control_link_param_prop |
+    control_link_formula_prop |
+    automation_value_mapping |
+    control_link_smoothing
+}
+control_link_track_prop = { "track:" ~ name }
+control_link_param_prop = { "param:" ~ control_link_param }
+control_link_formula_prop = { "formula:" ~ control_link_formula }
 control_link_param = { string_literal | control_link_param_key }
 control_link_param_key = @{ (ASCII_ALPHANUMERIC | "_" | "." | "-")+ }
-control_link_smoothing = { "smoothing" ~ ":" ~ time_value }
+control_link_smoothing = { "smoothing:" ~ time_value }
 control_link_formula = @{ "linear" | "inverted" | "exponential" | "logarithmic" | "midi_unit" | "midi_centered" }
 
 // === Vocal Tune (stored per-note tuning decisions) ===
 
 vocal_tune_block = {
-    "@vocal_tune" ~ name ~ vocal_tune_selector? ~
-    vocal_tune_content*
+    "@vocal_tune" ~ name ~ ("|" ~ vocal_tune_prop_list)? ~
+    vocal_tune_body_item*
 }
 
-vocal_tune_selector = {
-    "|" ~ vocal_tune_selector_prop ~ ("," ~ vocal_tune_selector_prop)*
-}
+vocal_tune_prop_list = { vocal_tune_prop ~ ("," ~ vocal_tune_prop)* }
 
-vocal_tune_selector_prop = { vocal_tune_selector_key ~ ":" ~ name }
-vocal_tune_selector_key = @{ "clip" | "track" }
-
-vocal_tune_content = {
+vocal_tune_prop = _{
+    vocal_tune_selector_prop |
     vocal_tune_scale_prop |
     vocal_tune_snap_prop |
     vocal_tune_reference_prop |
@@ -318,10 +339,17 @@ vocal_tune_content = {
     vocal_tune_amount_prop |
     vocal_tune_retune_prop |
     vocal_tune_formant_prop |
-    vocal_tune_vibrato_prop |
-    vocal_tune_notes |
+    vocal_tune_vibrato_prop
+}
+
+vocal_tune_body_item = {
+    vocal_tune_prop |
+    vocal_tune_point_line |
     vocal_tune_unknown_prop
 }
+
+vocal_tune_selector_prop = { vocal_tune_selector_key ~ ":" ~ name }
+vocal_tune_selector_key = @{ "clip" | "track" }
 
 vocal_tune_scale_prop = { "scale:" ~ vocal_tune_scale_value }
 vocal_tune_scale_value = { vocal_tune_inherit | key_signature }
@@ -340,13 +368,19 @@ vocal_tune_formant_prop = { "formant:" ~ signed_cents_value }
 vocal_tune_vibrato_prop = { "vibrato:" ~ vocal_tune_vibrato_value }
 vocal_tune_vibrato_value = @{ "preserve" | "flatten" | "scale" }
 
-vocal_tune_notes = { "notes:" ~ vocal_tune_note* }
+vocal_tune_point_line = {
+    at_sign ~ source_time_expr ~ vocal_note_target? ~ vocal_note_attr*
+}
 
-vocal_tune_note = { "-" ~ vocal_note_item+ }
+vocal_note_target = @{
+    (note_name ~ accidental? ~ ("-1" | ASCII_DIGIT)) |
+    ((("+" | "-")? ~ number) ~ ("st" | "ct")) |
+    (ASCII_DIGIT ~ "@" ~ (("+" | "-")? ~ ASCII_DIGIT+))
+}
 
-vocal_note_item = { vocal_note_key ~ "=" ~ vocal_note_token }
+vocal_note_attr = { vocal_note_key ~ "=" ~ vocal_note_token }
 vocal_note_key = @{ identifier }
-vocal_note_token = @{ (!(" " | "\t" | "\r\n" | "\n" | "\r") ~ ANY)+ }
+vocal_note_token = @{ (!(" " | "\t" | "\r\n" | "\n" | "\r" | ",") ~ ANY)+ }
 
 // Any other `field: value` pair parses here so the parser can name the field
 // and list the accepted ones instead of a bare syntax error.
@@ -360,22 +394,27 @@ signed_cents_value = ${ signed_number ~ unit_gap ~ "ct" ~ unit_end }
 // === Vocal Harmony (a second voice derived from a tuned clip) ===
 
 vocal_harmony_block = {
-    "@vocal_harmony" ~ name ~ vocal_harmony_selector? ~
-    vocal_harmony_content*
+    "@vocal_harmony" ~ name ~ ("|" ~ vocal_harmony_prop_list)? ~
+    vocal_harmony_body_item*
 }
 
-vocal_harmony_selector = {
-    "|" ~ vocal_tune_selector_prop ~ ("," ~ vocal_tune_selector_prop)*
-}
+vocal_harmony_prop_list = { vocal_harmony_prop ~ ("," ~ vocal_harmony_prop)* }
 
-vocal_harmony_content = {
+vocal_harmony_prop = _{
+    vocal_tune_selector_prop |
     vocal_harmony_interval_prop |
+    vocal_harmony_vol_prop |
     vocal_harmony_level_prop |
-    vocal_harmony_pan_prop |
+    vocal_harmony_pan_prop
+}
+
+vocal_harmony_body_item = {
+    vocal_harmony_prop |
     vocal_harmony_unknown_prop
 }
 
 vocal_harmony_interval_prop = { "interval:" ~ signed_integer }
+vocal_harmony_vol_prop = { "vol:" ~ db_value }
 vocal_harmony_level_prop = { "level:" ~ db_value }
 vocal_harmony_pan_prop = { "pan:" ~ signed_number }
 
@@ -390,10 +429,13 @@ vocal_harmony_unknown_prop = {
 
 preset_block = {
     "@preset" ~ name ~
+    ("|" ~ preset_prop_list)? ~
     preset_content*
 }
 
-preset_content = {
+preset_prop_list = { preset_scalar_prop ~ ("," ~ preset_scalar_prop)* }
+
+preset_scalar_prop = _{
     preset_source_prop |
     preset_plugin_prop |
     preset_program_prop |
@@ -401,6 +443,12 @@ preset_content = {
     preset_file_prop |
     preset_root_note_prop |
     preset_extends_prop |
+    preset_create_from_prop |
+    preset_state_prop
+}
+
+preset_content = {
+    preset_scalar_prop |
     preset_params_line |
     effects_block
 }
@@ -412,6 +460,11 @@ preset_patch_prop     = { "patch:" ~ string_literal }
 preset_file_prop      = { "file:" ~ string_literal }
 preset_root_note_prop = { "root_note:" ~ pitch }
 preset_extends_prop   = { "extends:" ~ name }
+preset_create_from_prop = { "create_from:" ~ create_from_value }
+create_from_value = { create_from_native | create_from_file }
+create_from_native = { "native" ~ "(" ~ string_literal ~ ")" }
+create_from_file = { "file" ~ "(" ~ string_literal ~ ")" }
+preset_state_prop = { "state:" ~ string_literal }
 
 preset_params_line = {
     "params:" ~ "{" ~ key_value_list ~ "}"
@@ -423,9 +476,12 @@ preset_params_line = {
 // params so every render path resolves kits without a second registry.
 
 kit_block = {
-    "@kit" ~ name ~
+    "@kit" ~ name ~ ("|" ~ kit_prop_list)? ~
     kit_content*
 }
+
+kit_prop_list = { kit_prop ~ ("," ~ kit_prop)* }
+kit_prop = _{ kit_max_voices_prop }
 
 kit_content = {
     kit_max_voices_prop |
@@ -459,7 +515,8 @@ pattern_inline_prop = {
     pattern_color_prop
 }
 
-pattern_transpose_prop = { "transpose:" ~ signed_integer }
+pattern_transpose_prop = { "transpose:" ~ transpose_value_token }
+transpose_value_token = ${ signed_number ~ unit_gap ~ ("st" ~ unit_end)? }
 pattern_swing_prop     = { "swing:" ~ percentage }
 pattern_bars_prop      = { "bars:" ~ number }
 pattern_color_prop     = { "color:" ~ string_literal }
@@ -469,7 +526,8 @@ pattern_def_content = {
     hits_block |
     effects_block |
     automation_line |
-    mix_line
+    mix_line |
+    pattern_inline_prop
 }
 
 events_block = {
@@ -498,25 +556,29 @@ track_block = {
 }
 
 track_header = {
-    "@track" ~ name ~ ("|" ~ track_inline_props)?
+    "@track" ~ name ~ ("|" ~ track_prop_list)?
 }
 
-track_inline_props = {
-    track_inline_prop ~ ("," ~ track_inline_prop)*
+track_prop_list = {
+    track_prop ~ ("," ~ track_prop)*
 }
 
-track_inline_prop = {
+track_prop = _{
     instrument_prop |
     preset_ref_prop |
     engine_prop |
+    ch_prop |
     channel_prop |
     output_port_prop |
-    output_pair_prop
+    output_pair_prop |
+    color_prop |
+    track_mute_flag
 }
 
 instrument_prop = { "instrument:" ~ instrument_path }
 preset_ref_prop = { "preset:" ~ name }
 engine_prop     = { "engine:" ~ identifier }
+ch_prop         = { "ch:" ~ integer }
 channel_prop    = { "channel:" ~ integer }
 output_port_prop = { "port:" ~ integer }
 output_pair_prop = { "pair:" ~ integer }
@@ -535,14 +597,15 @@ track_content = {
     gain_automation_line |
     automation_line |
     engine_params_line |
-    stray_pedal_line
+    stray_pedal_line |
+    track_prop
 }
 
 // A pedal mark outside a phrase or pattern: the parser refuses it by name.
 stray_pedal_line = { note_position ~ "pedal" ~ pedal_state }
 
 performance_block = { "performance:" ~ "{" ~ performance_event* ~ "}" }
-performance_event = { "@" ~ number ~ "ch" ~ integer ~ identifier ~ signed_integer ~ signed_integer? ~ ";" }
+performance_event = { at_sign ~ number ~ "ch" ~ integer ~ identifier ~ signed_integer ~ signed_integer? ~ ";" }
 
 // === Instrument Path ===
 
@@ -556,7 +619,11 @@ instrument_path = @{
 // === Mix ===
 
 mix_line = {
-    "mix:" ~ mix_property ~ ("," ~ mix_property)*
+    "mix:" ~ "|" ~ mix_property_list
+}
+
+mix_property_list = {
+    mix_property ~ ("," ~ mix_property)*
 }
 
 mix_property = {
@@ -565,10 +632,7 @@ mix_property = {
     pan_prop |
     pan_law_prop |
     send_prop |
-    mute_prop |
-    solo_prop |
     display_name_prop |
-    color_prop |
     solo_safe_prop |
     polarity_prop |
     pdc_prop |
@@ -577,49 +641,49 @@ mix_property = {
     control_prop
 }
 
-smart_disable_prop = { "smart_disable" ~ "=" ~ boolean }
-
-vol_prop  = { "vol" ~ "=" ~ db_value }
-pan_prop  = { "pan" ~ "=" ~ signed_number }
-pan_law_prop = { "pan_law" ~ "=" ~ pan_law_value }
+smart_disable_prop = { "smart_disable:" ~ boolean }
+vol_prop  = { "vol:" ~ db_value }
+volume_prop = { "volume:" ~ db_value }
+pan_prop  = { "pan:" ~ signed_number }
+pan_law_prop = { "pan_law:" ~ pan_law_value }
 pan_law_value = { "auto" | "balance" }
-send_prop = { "send" ~ "(" ~ aux_source? ~ name ~ "=" ~ send_level ~ send_extra* ~ ")" }
+send_prop = { "send" ~ "(" ~ aux_source? ~ name ~ ":" ~ send_level ~ send_extra* ~ ")" }
 send_level = { db_value | percentage | number }
-send_extra = { send_tap | send_pan }
-send_tap = { "," ~ ("pre" | "post") }
-send_pan = { "," ~ "pan" ~ "=" ~ signed_number }
+send_extra = { "," ~ (send_tap | send_pan) }
+send_tap = { "pre" | "post" }
+send_pan = { "pan:" ~ signed_number }
 aux_source = { aux_ref ~ "->" }
 aux_ref = { name ~ "." ~ "out" ~ integer }
-mute_prop = { "mute" ~ "=" ~ boolean }
-solo_prop = { "solo" ~ "=" ~ boolean }
-output_prop = { "output" ~ "=" ~ name }
-display_name_prop = { "display_name" ~ "=" ~ string_literal }
-color_prop = { "color" ~ "=" ~ string_literal }
-solo_safe_prop = { "solo_safe" ~ "=" ~ boolean }
-polarity_prop = { "polarity" ~ "=" ~ polarity_value }
+track_mute_flag = @{ "mute" ~ !(ASCII_ALPHANUMERIC | "_") }
+output_prop = { "output:" ~ name }
+display_name_prop = { "display_name:" ~ string_literal }
+color_prop = { "color:" ~ string_literal }
+solo_safe_prop = { "solo_safe:" ~ boolean }
+polarity_prop = { "polarity:" ~ polarity_value }
 
-// A fader ride from an audio-derived control source, e.g. control(kick=-12dB).
-control_prop = { "control" ~ "(" ~ name ~ "=" ~ db_value ~ ")" }
+// A fader ride from an audio-derived control source, e.g. control(kick: -12dB).
+control_prop = { "control" ~ "(" ~ name ~ ":" ~ db_value ~ ")" }
 polarity_value = { polarity_mode | boolean }
-pdc_prop = { "pdc" ~ "=" ~ pdc_state }
-latency_prop = { "latency" ~ "=" ~ signed_integer }
+pdc_prop = { "pdc:" ~ pdc_state }
+latency_prop = { "latency:" ~ signed_integer }
 pdc_state = { "when_recording" | "on" | "off" }
 polarity_mode = @{ "invert" | "normal" }
 
 // === Effects ===
 
 effects_block = {
-    "effects:" ~
-    effect_entry+
+    "effects:" ~ effect_entry+
 }
 
 effect_entry = {
-    "-" ~ effect_type ~ (":" ~ effect_params)?
+    "-" ~ (effect_label ~ "|")? ~ effect_type ~ (":" ~ effect_params)?
 }
 
-// The parser resolves names through EffectType's shared alias authority.
-effect_type = @{ "plugin:" ~ plugin_id | (ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_" | "-")*) }
+effect_label = { string_literal | identifier }
 
+effect_type = { plugin_effect_type | effect_builtin_name }
+plugin_effect_type = { "plugin" ~ "(" ~ plugin_id ~ ")" }
+effect_builtin_name = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_" | "-")* }
 
 plugin_id = @{ "\"" ~ ("\\\"" | "\\\\" | !("\"" | "\r" | "\n") ~ ANY)* ~ "\""
     | (ASCII_ALPHANUMERIC | "." | "_" | "-")+ }
@@ -650,12 +714,15 @@ effect_quoted_value = { "\"" ~ ("\\" ~ ANY | !("\"" | "\r" | "\n") ~ ANY)* ~ "\"
 
 phrase_block = {
     phrase_header ~
-    phrase_event*
+    (phrase_prop | phrase_event)*
 }
 
 phrase_header = {
-    "@phrase" ~ name ~ time_range? ~ ("|" ~ (channel_prop ~ ("," ~ playlist_lane_prop)? | playlist_lane_prop))?
+    "@phrase" ~ name ~ time_range? ~ ("|" ~ phrase_prop_list)?
 }
+
+phrase_prop_list = { phrase_prop ~ ("," ~ phrase_prop)* }
+phrase_prop = { ch_prop | channel_prop | playlist_lane_prop }
 
 // A phrase event is a note, rest, pedal mark or bar line.
 // IMPORTANT: We need to make sure a phrase_event does NOT consume
@@ -696,6 +763,10 @@ pedal_missing_position = { "pedal" ~ pedal_state }
 // exact rewrite hint instead of a generic PEG failure.
 position_expr = @{ (!( " " | "\t" | "\r" | "\n" | "]" | "[" | "," | "=" | "|" | "{" | "}" ) ~ ANY)+ }
 
+// Source-time positions start with a digit so a point line never matches a
+// following block keyword that starts with `@`.
+source_time_expr = @{ ASCII_DIGIT ~ (!( " " | "\t" | "\r" | "\n" | "," | "|" | "]" | "[" | "{" | "}" | "@" | "=" ) ~ ANY)* }
+
 range_body = @{ (!( "]" | "\r" | "\n" ) ~ ANY)* }
 
 time_range = ${ "[" ~ range_body ~ "]" }
@@ -721,7 +792,7 @@ hs = _{ " " | "\t" }
 
 grace_prefix = { "@grace" }
 
-note_position = { "@" ~ position_expr }
+note_position = { at_sign ~ position_expr }
 
 // A chord sounds its pitches together: one duration, dynamic and modifier set
 // for every member. The token is bounded to one line so a missing `]` cannot
@@ -857,7 +928,7 @@ bar_line = { "|" }
 
 // === Pattern (drums) ===
 
-// A drum pattern placed inline in a track: `@pattern name [range] xN` followed
+// A drum pattern placed inline in a track: `@pattern name [range], xN` followed
 // by hit lines. A `@pattern` that carries inline properties or a named body is
 // a top-level definition, so the drum form refuses that header: the block ends
 // the track and the definition parses at the project level, whatever position
@@ -878,10 +949,10 @@ pattern_def_inline_props = { "|" ~ pattern_inline_props }
 
 pattern_def_body = { pattern_def_content_start ~ ":" }
 
-pattern_def_content_start = @{ "events" | "hits" | "effects" | "automation" | "mix" }
+pattern_def_content_start = @{ "events" | "hits" | "effects" | "automation" | "mix" | "instrument" | "preset" | "engine" | "transpose" | "swing" | "bars" | "color" }
 
 pattern_header = {
-    "@pattern" ~ name ~ time_range? ~ repeat_count?
+    "@pattern" ~ name ~ time_range? ~ ("," ~ repeat_count)?
 }
 
 repeat_count = @{ "x" ~ ASCII_DIGIT+ }
@@ -1000,8 +1071,10 @@ curve_name = { "linear" | "stairs" | "half_sine" | "half-sine" | "smooth" | "exp
 // === Clip (pattern reference on track) ===
 
 clip_line = {
-    "clip:" ~ name ~ time_range ~ clip_offset_prop? ~ clip_loop_prop? ~ clip_id_prop?
+    "clip:" ~ name ~ time_range ~ ("," ~ clip_prop ~ ("," ~ clip_prop)*)?
 }
+
+clip_prop = _{ clip_offset_prop | clip_loop_prop | clip_id_prop }
 
 // Slip hides this many quarter notes at the start of the pattern.
 clip_offset_prop = { "offset:" ~ beat_value }
@@ -1035,30 +1108,22 @@ bus_block = {
 }
 
 bus_header = {
-    "@bus" ~ name
+    "@bus" ~ name ~ ("|" ~ bus_prop_list)?
 }
 
+bus_prop_list = { bus_prop ~ ("," ~ bus_prop)* }
+bus_prop = _{ vol_prop | routes_line | track_mute_flag }
+
 bus_content = {
+    bus_prop |
     gain_automation_line |
     automation_line |
-    bus_mix_line |
-    routes_line |
     effects_block |
     route_line
 }
 
-bus_mix_line = {
-    "mix:" ~ bus_mix_property ~ ("," ~ bus_mix_property)*
-}
-
-bus_mix_property = {
-    vol_prop |
-    mute_prop |
-    solo_prop
-}
-
 routes_line = {
-    "routes:" ~ "[" ~ name_list ~ "]"
+    "routes:" ~ "[" ~ name_list? ~ "]"
 }
 
 // One route into a device input of the owner's effect chain. The kind is
@@ -1074,21 +1139,24 @@ route_target = @{ identifier }
 // === Master ===
 
 master_block = {
-    "@master" ~
+    "@master" ~ ("|" ~ master_prop_list)? ~
     master_content*
 }
 
+master_prop_list = { master_prop ~ ("," ~ master_prop)* }
+master_prop = _{ vol_prop | volume_prop | loudness_prop | refused_loudness_prop }
+
 master_content = {
+    master_prop |
     gain_automation_line |
     automation_line |
     effects_block |
-    route_line |
-    loudness_line |
-    master_volume_line
+    route_line
 }
 
-loudness_line = { "loudness:" ~ db_value }
-master_volume_line = { "volume:" ~ db_value }
+loudness_prop = { "loudness:" ~ loudness_value }
+loudness_value = ${ signed_number ~ unit_gap ~ "LUFS" ~ unit_end }
+refused_loudness_prop = @{ "loudness:" ~ (!("\r" | "\n") ~ ANY)* }
 
 gain_automation_line = {
     "gain_automation:" ~ gain_interpolation ~ gain_ppq? ~ time_range ~ automation_playlist_lane? ~ automation_discontinuities? ~ automation_value_mapping? ~ "{" ~ automation_points ~ "}"
@@ -1100,14 +1168,12 @@ gain_ppq = { "ppq=" ~ integer }
 
 section_block = {
     "@section" ~ name ~ time_range ~
-    section_content*
+    ("|" ~ section_prop_list)? ~
+    (repeat_line | label_line | flags_line)*
 }
 
-section_content = {
-    repeat_line |
-    label_line |
-    flags_line
-}
+section_prop_list = { section_prop ~ ("," ~ section_prop)* }
+section_prop = _{ repeat_line | label_line | flags_line }
 
 repeat_line = { "repeat:" ~ integer }
 label_line  = { "label:" ~ string_literal }
@@ -1118,13 +1184,12 @@ sound_flag_value = @{
 }
 
 // === Marker (a named point on the timeline) ===
-// `at` separates a point from the `[start - end]` span a section writes.
-marker_block = { "@marker" ~ name ~ "at" ~ position_expr }
+marker_block = { "@marker" ~ name ~ at_sign ~ position_expr }
 
 // === Clip Group (clips that move and select as one unit) ===
 // Members are clip identifiers; `[start - end]` spans stay on the clips.
-group_block = { "@group" ~ name ~ "{" ~ group_members_prop ~ "}" }
-group_members_prop = { "members:" ~ name_list }
+group_block = { "@group" ~ name ~ "|" ~ group_members_prop }
+group_members_prop = { "members:" ~ "[" ~ name_list? ~ "]" }
 
 // === Engine Params (escape hatch) ===
 
@@ -1145,11 +1210,9 @@ param_key = @{ identifier ~ ("." ~ (ASCII_ALPHANUMERIC | "_")+)* }
 
 // === Primitive Value Types ===
 
-time_signature = { integer ~ "/" ~ integer }
+time_signature = ${ integer ~ "/" ~ integer ~ !(ASCII_ALPHANUMERIC | "_") }
 
-key_signature = {
-    note_name ~ accidental? ~ key_mode
-}
+key_signature = ${ note_name ~ accidental? ~ unit_gap ~ key_mode ~ !(ASCII_ALPHANUMERIC | "_") }
 
 key_mode = @{ "major" | "minor" | "maj" | "min" }
 

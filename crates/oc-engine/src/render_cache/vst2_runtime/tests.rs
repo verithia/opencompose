@@ -168,7 +168,10 @@ fn vst2_runtime_ordered_points_and_performance_packets_keep_original_source_orde
 }
 #[test]
 fn vst2_runtime_exact_tempo_plan_is_consumed_through_short_last_block_without_heap() {
-    let project = oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    1:2 = 60 bpm\n@track t | instrument: piano/acoustic_grand\n").unwrap();
+    let project = oc_dsl::parse(
+        "@project\n  tempo: 120\n    @1:2 60\n@track t | instrument: piano/acoustic_grand\n",
+    )
+    .unwrap();
     let transport = project_transport(&project, 23_990, 48_000);
     let events = [note(9), note(10), point(129, 0.5)];
     let refs: Vec<_> = events.iter().collect();
@@ -222,7 +225,7 @@ fn vst2_runtime_explicit_note_expression_noop_and_invalid_performance_horizon() 
 
 #[test]
 fn vst2_runtime_meter_boundary_uses_the_same_prepared_block_plan() {
-    let project = oc_dsl::parse("@project\n  tempo: 120\n  time_sig_map:\n    2:1 = 3/4\n@track t | instrument: piano/acoustic_grand\n").unwrap();
+    let project = oc_dsl::parse("@project\n  tempo: 120\n  time_signature: 4/4\n    @2:1 3/4\n@track t | instrument: piano/acoustic_grand\n").unwrap();
     let transport = project_transport(&project, 95_990, 48_000);
     let events = [note(9), note(10), point(129, 0.5)];
     let refs: Vec<_> = events.iter().collect();

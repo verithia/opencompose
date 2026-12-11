@@ -809,8 +809,7 @@ mod tests {
         let (state, dir) = saved_state("tempo-change");
         {
             let mut inner = state.lock_inner();
-            inner.project =
-                oc_dsl::parse("@project\n  tempo: 120\n  tempo_map:\n    2:1 = 60 bpm\n").unwrap();
+            inner.project = oc_dsl::parse("@project\n  tempo: 120\n    @2:1 60\n").unwrap();
             inner.dsl_source = oc_dsl::serialize(&inner.project);
         }
         let receipt = receipt(&dir);

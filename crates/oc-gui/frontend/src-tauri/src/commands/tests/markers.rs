@@ -77,9 +77,9 @@ fn markers_add_in_written_order_and_survive_save_load() {
     assert_eq!(marker_names(&project), ["verse", "chorus", "bridge"]);
     let text = oc_dsl::serialize(&project);
     assert!(
-        text.contains("@marker verse at 1:1")
-            && text.contains("@marker chorus at 9:1")
-            && text.contains("@marker bridge at 13:1+8th"),
+        text.contains("@marker verse @1:1")
+            && text.contains("@marker chorus @9:1")
+            && text.contains("@marker bridge @13:1+8th"),
         "{text}"
     );
     assert_eq!(oc_dsl::parse(&text).unwrap(), project);
@@ -107,7 +107,7 @@ fn marker_add_move_rename_and_delete_are_undoable() {
     )
     .expect("resync");
     assert_eq!(inner.undo.undo_entries().len(), 1);
-    assert!(inner.dsl_source.contains("@marker verse at 1:1"));
+    assert!(inner.dsl_source.contains("@marker verse @1:1"));
     inner.undo.undo(&mut inner.project).unwrap();
     assert!(inner.project.markers.is_empty(), "undo removes the marker");
     inner.undo.redo(&mut inner.project).unwrap();

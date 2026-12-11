@@ -279,6 +279,19 @@
   cursor: grabbing;
 }
 
+.gain-env-outside-point {
+  position: absolute;
+  z-index: 1;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--accent-dim);
+  border-radius: 2px;
+  background: var(--bg-elevated);
+  transform: translate(-50%, -50%) rotate(45deg);
+  pointer-events: none;
+  opacity: 0.85;
+}
+
 .gain-env-scale {
   position: absolute;
   inset: 0 16px 0 auto;

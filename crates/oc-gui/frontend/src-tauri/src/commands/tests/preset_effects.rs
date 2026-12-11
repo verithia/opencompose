@@ -31,7 +31,7 @@ const PRESET_CHAIN: &str = r#"@ocp "0.2.0"
   effects:
     - gain: factor=0.5
     - reverb: mix=0.2
-    - plugin:builtin.test_tone
+    - plugin("builtin.test_tone")
 
 @track piano | preset: lead, instrument: synth/lead_square
   effects:

@@ -1168,7 +1168,7 @@ fn range_stem_loop_handoff_preserves_leading_silence_and_the_seam() {
         )
         .unwrap();
         if name == "pulse" {
-            source.push_str("  mix: pan=-0.4\n");
+            source.push_str("  mix: | pan: -0.4\n");
         }
         for (cycle, bar) in [1, 5, 9].into_iter().enumerate() {
             let (start, end, end_beat, duration) = match name {
@@ -1233,7 +1233,7 @@ fn range_stem_loop_handoff_preserves_leading_silence_and_the_seam() {
             .unwrap();
         writeln!(
             receiving,
-            "@track {} | instrument: audio/clip\n  mix: pan_law=balance",
+            "@track {} | instrument: audio/clip\n  mix: | pan_law: balance",
             stem.name
         )
         .unwrap();

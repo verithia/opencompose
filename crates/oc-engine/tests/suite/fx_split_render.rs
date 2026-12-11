@@ -20,7 +20,7 @@ fn project(fx: &str, note: &str) -> String {
   params: {{osc.a.level: 0.8, osc.b.level: 0, amp.attack: 0.004s, amp.decay: 0.08s, amp.sustain: 0.9, amp.release: 0.1s, output.gain: 0.5, {fx}}}
 
 @track tone | preset: tone, instrument: synth/virtual_analog
-  mix: vol=0dB
+  mix: | vol: 0dB
   @phrase note [1:1 - 2:1]
     {note} w f
 "#

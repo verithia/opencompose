@@ -1169,6 +1169,8 @@ mod tests {
         let mut project = make_project();
         for (index, name) in ["A", "B", "C"].into_iter().enumerate() {
             project.presets.push(PresetDef {
+                create_from: None,
+                state: None,
                 name: name.into(),
                 source: Some("soundfont".into()),
                 plugin: None,
@@ -1196,6 +1198,7 @@ mod tests {
                 color: Some(name.into()),
             });
             project.buses.push(Bus {
+                routes_explicit: false,
                 name: name.into(),
                 routes: Vec::new(),
                 effects: Vec::new(),

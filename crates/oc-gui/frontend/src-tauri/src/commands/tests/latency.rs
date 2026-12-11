@@ -9,12 +9,12 @@ const SOURCE: &str = r#"@ocp "0.2.0"
   time_signature: 4/4
 
 @track early | instrument: keys/piano
-  mix: latency=32
+  mix: | latency: 32
   @phrase line [1:1 - 2:1]
     C4 w mf
 
 @track late | instrument: keys/piano
-  mix: latency=-16
+  mix: | latency: -16
   effects:
     - limiter: ceiling=-0.3dB
   @phrase line [2:1 - 3:1]
@@ -62,6 +62,7 @@ fn readout_refuses_a_track_index_past_the_project() {
 fn readout_leaves_plugin_effects_out_with_a_note() {
     let mut project = oc_dsl::parse(SOURCE).unwrap();
     project.tracks[1].effects.push(oc_dsl::ast::Effect {
+        label: None,
         effect_type: oc_dsl::ast::EffectType::Plugin("org.example.absent".into()),
         params: vec![],
         bypass: false,

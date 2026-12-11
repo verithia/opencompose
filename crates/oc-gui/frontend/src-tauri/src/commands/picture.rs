@@ -200,8 +200,7 @@ mod tests {
 
     fn query(args: serde_json::Value) -> Result<PictureTimecodeReport, String> {
         let project =
-            oc_dsl::parse("@project\n  tempo: 120\n  time_signature: 4/4\n  tempo_map: 5:1=144\n")
-                .unwrap();
+            oc_dsl::parse("@project\n  tempo: 120\n    @5:1 144\n  time_signature: 4/4\n").unwrap();
         convert(&project.properties, serde_json::from_value(args).unwrap())
     }
 

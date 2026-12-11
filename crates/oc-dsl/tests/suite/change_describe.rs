@@ -439,8 +439,8 @@ fn a_section_length_change_spans_the_old_and_new_measures() {
 #[test]
 fn markers_count_additions_removals_and_moves() {
     let set = describe_sources(
-        "@project\n@marker a at 1:1\n@marker b at 2:1\n",
-        "@project\n@marker a at 3:1\n@marker c at 4:1\n",
+        "@project\n@marker a @1:1\n@marker b @2:1\n",
+        "@project\n@marker a @3:1\n@marker c @4:1\n",
     );
     assert_eq!(
         only(&set),
@@ -923,8 +923,8 @@ fn renames_pair_inside_the_gap_between_the_same_survivors() {
 
 #[test]
 fn reference_updates_that_follow_a_rename_are_not_their_own_facts() {
-    let bus_before = "@project\n@bus verb\n  routes: [master]\n@bus glue\n  routes: [verb]\n@track lead | instrument: piano/acoustic_grand\n  mix: send(verb=25%), output=verb\n";
-    let bus_after = "@project\n@bus delay\n  routes: [master]\n@bus glue\n  routes: [delay]\n@track lead | instrument: piano/acoustic_grand\n  mix: send(delay=25%), output=delay\n";
+    let bus_before = "@project\n@bus verb\n  routes: [master]\n@bus glue\n  routes: [verb]\n@track lead | instrument: piano/acoustic_grand\n  mix: | send(verb: 25%), output: verb\n";
+    let bus_after = "@project\n@bus delay\n  routes: [master]\n@bus glue\n  routes: [delay]\n@track lead | instrument: piano/acoustic_grand\n  mix: | send(delay: 25%), output: delay\n";
     assert_eq!(
         only(&describe_sources(bus_before, bus_after)),
         Change::BusRenamed {

@@ -434,7 +434,7 @@ fn reset_controllers_does_not_chase_stale_controller_values_or_sustained_notes()
 
 #[test]
 fn source_clock_channel_and_rename_are_preserved_by_projection() {
-    let text = "@project\n  tempo: 120\n  tempo_map: 1:3 = 60 bpm\n@track audio | instrument: audio/clip\n@track notes | instrument: midi/out, channel: 2\n  @phrase p [2:1 - 3:1]\n    C4 q v=100\n";
+    let text = "@project\n  tempo: 120\n    @1:3 60\n@track audio | instrument: audio/clip\n@track notes | instrument: midi/out, channel: 2\n  @phrase p [2:1 - 3:1]\n    C4 q v=100\n";
     let project = oc_dsl::parse(text).unwrap();
     let messages = source_events(&project, "notes", 1000).unwrap();
     assert_eq!(messages.len(), 2);

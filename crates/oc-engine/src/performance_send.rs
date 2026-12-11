@@ -227,7 +227,7 @@ mod tests {
   params: {performance.send91.bus: "room", performance.send91.initial: 12}
 @track t | preset: p, instrument: synth/lead_square
   engine_params: {performance.send91.initial: 65}
-  mix: send(room=50%)
+  mix: | send(room: 50%)
   performance: { @0 ch0 note_on 60 90; @1 ch0 note_off 60 0; }
 @bus room
   routes: [master]

@@ -205,4 +205,37 @@ describe("DSL round-trip", () => {
     expect(track.phrases[1].name).toBe("verse");
     expect(track.phrases[1].time_range!.start.bar).toBe(5);
   });
+
+  it("keeps effect labels, preset create_from/state and explicit bus routes", async () => {
+    const base = makeSnapshot();
+    const effect = { effect_type: "Eq" as const, params: [], label: "duck" };
+    const preset = {
+      ...base.project.presets[0],
+      create_from: { native: "Factory/Plucks/Soft Pluck" },
+      state: "resources/presets/soft_pluck.ocstate",
+    };
+    const bus = {
+      name: "empty_bus",
+      routes: [],
+      routes_explicit: true,
+      effects: [{ effect_type: "Gain" as const, params: [], label: "trim" }],
+    };
+    const track = { ...makeTrack("Lead", 0), effects: [effect] };
+    const snap = makeSnapshot({
+      presets: [preset],
+      buses: [bus],
+      tracks: [track],
+      master: null,
+    });
+    const roundTripped = JSON.parse(JSON.stringify(snap));
+    invokeMock.mockResolvedValueOnce(roundTripped);
+    await store.initProject();
+
+    expect(store.project.presets[0].create_from).toEqual({ native: "Factory/Plucks/Soft Pluck" });
+    expect(store.project.presets[0].state).toBe("resources/presets/soft_pluck.ocstate");
+    expect(store.project.buses[0].routes_explicit).toBe(true);
+    expect(store.project.buses[0].routes).toEqual([]);
+    expect(store.project.buses[0].effects[0].label).toBe("trim");
+    expect(store.project.tracks[0].effects[0].label).toBe("duck");
+  });
 });

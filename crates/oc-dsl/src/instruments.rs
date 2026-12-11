@@ -445,6 +445,8 @@ fn ensure_preset(project: &mut Project, patch: &Patch) -> String {
         params: wanted,
         effects: Vec::new(),
         extends: None,
+        create_from: None,
+        state: None,
     });
     name
 }
