@@ -2,7 +2,14 @@
  * Waveform peak helpers: decode the Rust pyramid payload, pick a level for the
  * current zoom, and aggregate buckets into per-pixel columns.
  */
-import type { AudioClip, AudioFadeBezier, AudioFadeCurves, ClipGainInterpolation, GainEnvelopePoint } from "../types/project";
+import type {
+  AudioClip,
+  AudioFadeBezier,
+  AudioFadeCurves,
+  AudioWarpMarker,
+  ClipGainInterpolation,
+  GainEnvelopePoint,
+} from "../types/project";
 
 export interface PeakLevel {
   bucket_frames: number;
@@ -255,6 +262,14 @@ export interface WaveformPaint {
   rangesAt?: ColumnRanges;
   durationSeconds: number;
   offsetSeconds: number;
+  /** Processed loop length in seconds; zero for a single pass. */
+  loopSeconds?: number;
+  reverse?: boolean;
+  /** Processed duration divided by original media duration. */
+  durationRatio?: number;
+  /** Processed media length in seconds before the offset. */
+  contentSeconds?: number;
+  warpMarkers?: AudioWarpMarker[];
   gainDb: number;
   fadeInSeconds: number;
   fadeOutSeconds: number;
@@ -308,11 +323,12 @@ export function paintWaveform(
   context.globalAlpha = 0.85;
   context.lineWidth = 1;
   context.beginPath();
+  const envelopeTiming = waveEnvelopeTiming(paint);
   for (let column = 0; column < columns; column++) {
     const seconds = ((column + 0.5) / columns) * paint.durationSeconds;
     const position = (column + 0.5) / columns;
     const pointGain = paint.gainEnvelope?.length
-      ? Math.pow(10, gainEnvelopeDb(paint.gainEnvelope, paint.offsetSeconds + seconds, paint.gainEnvelopeInterpolation) / 20)
+      ? Math.pow(10, gainEnvelopeDb(paint.gainEnvelope, clipEnvelopeSourceAt(envelopeTiming, seconds), paint.gainEnvelopeInterpolation) / 20)
       : 1;
     let crossfadeGain = 1;
     const crossfadeSpan = paint.durationSeconds > 0
@@ -361,6 +377,146 @@ export function interpolateGainDb(
   return left + (right - left) * fraction;
 }
 
+export interface ClipEnvelopeTiming {
+  /** Document offset in the processed timeline, in seconds. */
+  offsetSeconds: number;
+  /** Loop length in processed seconds; zero is a single pass. */
+  loopSeconds: number;
+  /** Clip placement duration in seconds. */
+  durationSeconds: number;
+  /** Processed media length in seconds before the offset. */
+  contentSeconds: number;
+  reverse: boolean;
+  /** Processed duration divided by original-file duration. */
+  ratio: number;
+  warpMarkers: AudioWarpMarker[];
+}
+
+/** Build the same destination-to-file map the engine uses for a clip. */
+export function clipEnvelopeTimingFor(
+  clip: AudioClip,
+  durationSeconds: number,
+  mediaSeconds: number,
+  warpMarkers?: AudioWarpMarker[],
+): ClipEnvelopeTiming {
+  const bypass = clip.bypass_processing || clip.stretch_mode === "off";
+  const ratio = bypass
+    ? 1
+    : clip.tempo_follow && mediaSeconds > 0
+      ? durationSeconds / mediaSeconds
+      : (clip.stretch ?? 1);
+  const markers = warpMarkers ?? clip.warp_markers ?? [];
+  const last = markers.at(-1);
+  const contentSeconds = mediaSeconds > 0
+    ? last
+      ? last.target_seconds + Math.max(0, mediaSeconds - last.source_seconds) * ratio
+      : mediaSeconds * ratio
+    : (clip.offset_seconds ?? 0) + durationSeconds;
+  return {
+    offsetSeconds: clip.offset_seconds ?? 0,
+    loopSeconds: clip.loop_seconds ?? 0,
+    durationSeconds,
+    contentSeconds,
+    reverse: clip.reverse ?? false,
+    ratio: ratio > 0 ? ratio : 1,
+    warpMarkers: markers,
+  };
+}
+
+function processedSourceSeconds(timing: ClipEnvelopeTiming, processed: number): number {
+  let previousSource = 0;
+  let previousTarget = 0;
+  for (const marker of timing.warpMarkers) {
+    if (processed <= marker.target_seconds) {
+      const span = marker.target_seconds - previousTarget;
+      if (span <= 0) return marker.source_seconds;
+      const fraction = (processed - previousTarget) / span;
+      return previousSource + fraction * (marker.source_seconds - previousSource);
+    }
+    previousSource = marker.source_seconds;
+    previousTarget = marker.target_seconds;
+  }
+  return previousSource + (processed - previousTarget) / timing.ratio;
+}
+
+function processedFromSourceSeconds(timing: ClipEnvelopeTiming, source: number): number {
+  let previousSource = 0;
+  let previousTarget = 0;
+  for (const marker of timing.warpMarkers) {
+    if (source <= marker.source_seconds) {
+      const span = marker.source_seconds - previousSource;
+      if (span <= 0) return marker.target_seconds;
+      const fraction = (source - previousSource) / span;
+      return previousTarget + fraction * (marker.target_seconds - previousTarget);
+    }
+    previousSource = marker.source_seconds;
+    previousTarget = marker.target_seconds;
+  }
+  return previousTarget + (source - previousSource) * timing.ratio;
+}
+
+function placementSliceSeconds(timing: ClipEnvelopeTiming): number {
+  if (timing.loopSeconds > 0) return timing.loopSeconds;
+  return Math.max(
+    0,
+    Math.min(timing.durationSeconds, timing.contentSeconds - timing.offsetSeconds),
+  );
+}
+
+/** Original-file seconds of an output-time position inside the clip. */
+export function clipEnvelopeSourceAt(timing: ClipEnvelopeTiming, outputSeconds: number): number {
+  const loop = timing.loopSeconds > 0 ? timing.loopSeconds : 0;
+  const slice = placementSliceSeconds(timing);
+  const time = Math.max(0, outputSeconds);
+  const logical = loop > 0 ? time % loop : Math.min(time, slice);
+  const processed = timing.reverse
+    ? timing.offsetSeconds + slice - logical
+    : timing.offsetSeconds + logical;
+  return processedSourceSeconds(timing, processed);
+}
+
+/** Display fraction (0..1) where an original-file time plays in the clip. */
+export function clipEnvelopeOutputFraction(
+  timing: ClipEnvelopeTiming,
+  sourceSeconds: number,
+): number {
+  if (timing.durationSeconds <= 0) return 0;
+  const loop = timing.loopSeconds > 0 ? timing.loopSeconds : 0;
+  const slice = placementSliceSeconds(timing);
+  const processed = processedFromSourceSeconds(timing, sourceSeconds);
+  const within = loop > 0
+    ? Math.max(0, Math.min(loop, processed - timing.offsetSeconds))
+    : Math.max(0, Math.min(slice, processed - timing.offsetSeconds));
+  const outputSeconds = timing.reverse ? slice - within : within;
+  return Math.max(0, Math.min(1, outputSeconds / timing.durationSeconds));
+}
+
+/** Lowest and highest original-file seconds the clip plays. */
+export function clipEnvelopeSourceBounds(timing: ClipEnvelopeTiming): {
+  start: number;
+  end: number;
+} {
+  const slice = placementSliceSeconds(timing);
+  const first = processedSourceSeconds(timing, timing.offsetSeconds);
+  const last = processedSourceSeconds(timing, timing.offsetSeconds + slice);
+  return {
+    start: Math.min(first, last),
+    end: Math.max(first, last),
+  };
+}
+
+function waveEnvelopeTiming(paint: WaveformPaint): ClipEnvelopeTiming {
+  return {
+    offsetSeconds: paint.offsetSeconds,
+    loopSeconds: paint.loopSeconds ?? 0,
+    durationSeconds: paint.durationSeconds,
+    contentSeconds: paint.contentSeconds ?? paint.offsetSeconds + paint.durationSeconds,
+    reverse: paint.reverse ?? false,
+    ratio: paint.durationRatio && paint.durationRatio > 0 ? paint.durationRatio : 1,
+    warpMarkers: paint.warpMarkers ?? [],
+  };
+}
+
 export function gainEnvelopeDb(
   points: GainEnvelopePoint[],
   position: number,
@@ -407,6 +563,7 @@ function paintEnvelope(
       ? Math.min(width, ((paint.crossfadeSeconds ?? 0) / duration) * width)
       : 0;
   const envelope = paint.gainEnvelope ?? [];
+  const envelopeTiming = waveEnvelopeTiming(paint);
 
   const trace = () => {
     context.beginPath();
@@ -424,7 +581,7 @@ function paintEnvelope(
             factor *= Math.sin(((width - x) / crossfadeX) * Math.PI / 2);
           }
         }
-        const db = gainEnvelopeDb(envelope, paint.offsetSeconds + position * duration, paint.gainEnvelopeInterpolation);
+        const db = gainEnvelopeDb(envelope, clipEnvelopeSourceAt(envelopeTiming, position * duration), paint.gainEnvelopeInterpolation);
         const baseY = gainLineY(paint.gainDb + db, height);
         const y = height - (height - baseY) * factor;
         if (step === 0) context.moveTo(x, y);

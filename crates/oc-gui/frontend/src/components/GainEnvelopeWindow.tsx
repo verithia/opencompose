@@ -20,6 +20,7 @@ import { gainEnvelopeWindow, type GainEnvelopeTab } from "../stores/gainEnvelope
 import { openContextMenu } from "./ContextMenu";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
+import { loadPeaks, peaksFor } from "../stores/audioPeaks";
 import { withUndoGesture } from "../stores/gesture";
 import { beginPointerDrag, endPointerDrag } from "../utils/pointerDrag";
 import { audioClipBounds } from "../utils/audioClipPlacement";
@@ -29,6 +30,10 @@ import {
   MIN_FADE_SECONDS,
   formatClipGain,
   formatClipSeconds,
+  clipEnvelopeOutputFraction,
+  clipEnvelopeSourceAt,
+  clipEnvelopeSourceBounds,
+  clipEnvelopeTimingFor,
   gainEnvelopeDb,
   interpolateGainDb,
 } from "../utils/waveform";
@@ -172,7 +177,7 @@ function BasicTab(props: { clip: AudioClip; seconds: number }) {
   );
 }
 
-function EnvelopeTab(props: { clip: AudioClip; seconds: number }) {
+function EnvelopeTab(props: { clip: AudioClip; seconds: number; mediaSeconds: number }) {
   let plot: HTMLDivElement | undefined;
   let stopDrag: (() => void) | undefined;
   onCleanup(() => stopDrag?.());
@@ -181,10 +186,13 @@ function EnvelopeTab(props: { clip: AudioClip; seconds: number }) {
   const [activePoint, setActivePoint] = createSignal<number | null>(null);
 
   const points = () => props.clip.gain_envelope ?? [];
-  const sourceStart = () => props.clip.offset_seconds;
-  const sourceSpan = () => Math.max(props.seconds, 0.001);
+  const timing = createMemo(() =>
+    clipEnvelopeTimingFor(props.clip, props.seconds, props.mediaSeconds));
+  const bounds = createMemo(() => clipEnvelopeSourceBounds(timing()));
+  const validWindow = () =>
+    props.seconds > 1e-9 && bounds().end > bounds().start + 1e-9;
   const normalized = (position: number) =>
-    clamp((position - sourceStart()) / sourceSpan(), 0, 1);
+    validWindow() ? clamp(clipEnvelopeOutputFraction(timing(), position), 0, 1) : 0;
 
   createEffect(() => {
     const current = points();
@@ -209,11 +217,11 @@ function EnvelopeTab(props: { clip: AudioClip; seconds: number }) {
   };
 
   const startPointDrag = (event: PointerEvent, index: number) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || !validWindow()) return;
     event.preventDefault();
     event.stopPropagation();
-    const bounds = plot?.getBoundingClientRect();
-    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+    const rect = plot?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const clipIndex = gainEnvelopeWindow.state()?.clipIndex;
     if (clipIndex === undefined) return;
     const revision = store.projectRevision;
@@ -229,18 +237,14 @@ function EnvelopeTab(props: { clip: AudioClip; seconds: number }) {
         const next = draft().map((point) => ({ ...point }));
         const point = next[index];
         if (!point) return;
-        const rawPosition = clamp((clientX - bounds.left) / bounds.width, 0, 1);
-        const gain = clamp(percentToDb(((clientY - bounds.top) / bounds.height) * 100), ENVELOPE_MIN_DB, ENVELOPE_MAX_DB);
-        const start = sourceStart();
-        const span = sourceSpan();
-        if (index === 0) point.position = start;
-        else if (index === next.length - 1) point.position = start + span;
-        else {
-          const gap = MIN_POINT_GAP * span;
-          const low = next[index - 1].position + gap;
-          const high = next[index + 1].position - gap;
-          point.position = clamp(start + rawPosition * span, low, high);
-        }
+        const rawFraction = clamp((clientX - rect.left) / rect.width, 0, 1);
+        const gain = clamp(percentToDb(((clientY - rect.top) / rect.height) * 100), ENVELOPE_MIN_DB, ENVELOPE_MAX_DB);
+        const range = bounds();
+        const source = clipEnvelopeSourceAt(timing(), rawFraction * props.seconds);
+        const gap = MIN_POINT_GAP * (range.end - range.start);
+        const low = index > 0 ? next[index - 1].position + gap : range.start;
+        const high = index < next.length - 1 ? next[index + 1].position - gap : range.end;
+        point.position = clamp(source, low, high);
         point.gain_db = Math.round(gain * 10) / 10;
         setDraft(next);
       },
@@ -257,11 +261,12 @@ function EnvelopeTab(props: { clip: AudioClip; seconds: number }) {
   };
 
   const addPoint = (event: MouseEvent) => {
+    if (!validWindow()) return;
     if ((event.target as Element | null)?.closest(".gain-env-point")) return;
-    const bounds = plot?.getBoundingClientRect();
-    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
-    const normalized = clamp((event.clientX - bounds.left) / bounds.width, 0.01, 0.99);
-    const position = sourceStart() + normalized * sourceSpan();
+    const rect = plot?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    const fraction = clamp((event.clientX - rect.left) / rect.width, 0.01, 0.99);
+    const position = clipEnvelopeSourceAt(timing(), fraction * props.seconds);
     const gainDb = gainEnvelopeDb(draft(), position, props.clip.gain_envelope_interpolation);
     const next = [
       ...draft(),
@@ -279,11 +284,11 @@ function EnvelopeTab(props: { clip: AudioClip; seconds: number }) {
   };
 
   const addEnvelope = () => {
-    const start = sourceStart();
-    const end = start + sourceSpan();
+    if (!validWindow()) return;
+    const range = bounds();
     const next = [
-      { position: start, gain_db: 0 },
-      { position: end, gain_db: 0 },
+      { position: range.start, gain_db: 0 },
+      { position: range.end, gain_db: 0 },
     ];
     setDraft(next);
     void commit(next);
@@ -292,21 +297,19 @@ function EnvelopeTab(props: { clip: AudioClip; seconds: number }) {
   const polyline = () => {
     const points = draft();
     const interpolation = props.clip.gain_envelope_interpolation;
-    const start = sourceStart();
-    const span = sourceSpan();
     const coordinate = (position: number, db: number) =>
       `${position * 100},${dbToPercent(db)}`;
     return points.flatMap((point, index) => {
       const next = points[index + 1];
-      const position = (point.position - start) / span;
+      const position = normalized(point.position);
       const first = coordinate(position, point.gain_db);
       if (!next || interpolation !== "linear_amplitude") return [first];
-      const nextPosition = (next.position - start) / span;
+      const nextPosition = normalized(next.position);
       const segment = nextPosition - position;
-      const steps = Math.ceil(segment * 64);
+      const steps = Math.ceil(Math.abs(segment) * 64);
       const coordinates = [first];
-      for (let step = 1; step < steps; step++) {
-        const fraction = step / steps;
+      for (let step = 1; step <= steps; step++) {
+        const fraction = step / (steps + 1);
         const db = interpolateGainDb(point.gain_db, next.gain_db, fraction, interpolation);
         coordinates.push(coordinate(position + segment * fraction, db));
       }
@@ -321,7 +324,12 @@ function EnvelopeTab(props: { clip: AudioClip; seconds: number }) {
         <div class="gain-env-empty">
           <p>{i18n.t("gainEnvelope.empty")}</p>
           <p class="gain-env-hint">{i18n.t("gainEnvelope.addHint")}</p>
-          <button type="button" class="gain-env-add" onClick={addEnvelope}>
+          <button
+            type="button"
+            class="gain-env-add"
+            disabled={!validWindow()}
+            onClick={addEnvelope}
+          >
             {i18n.t("gainEnvelope.add")}
           </button>
         </div>
@@ -425,6 +433,17 @@ export function GainEnvelopeWindow() {
     const clock = projectClock(store.project.properties);
     return Math.max(0, audioClipBounds(clock, current).durationSeconds);
   });
+  const mediaSeconds = createMemo(() => {
+    const current = clip();
+    if (!current) return 0;
+    const pyramid = peaksFor(current.file);
+    return pyramid ? pyramid.frames / pyramid.sample_rate : 0;
+  });
+
+  createEffect(() => {
+    const current = clip();
+    if (current?.file) void loadPeaks(current.file);
+  });
 
   createEffect(() => {
     if (state() && !clip()) gainEnvelopeWindow.close();
@@ -524,7 +543,11 @@ export function GainEnvelopeWindow() {
                     <BasicTab clip={currentClip()} seconds={seconds()} />
                   </Show>
                   <Show when={current().tab === "env"}>
-                    <EnvelopeTab clip={currentClip()} seconds={seconds()} />
+                    <EnvelopeTab
+                      clip={currentClip()}
+                      seconds={seconds()}
+                      mediaSeconds={mediaSeconds()}
+                    />
                   </Show>
                   <Show when={current().tab === "playback"}>
                     <AudioClipPlaybackTab clip={currentClip()} index={current().clipIndex} />

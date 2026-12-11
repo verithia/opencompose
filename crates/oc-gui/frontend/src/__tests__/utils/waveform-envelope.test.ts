@@ -4,8 +4,10 @@
  */
 import { describe, it, expect } from "vitest";
 import {
+  clipEnvelopeSourceAt,
   gainLineY,
   paintWaveform,
+  type ClipEnvelopeTiming,
   type PeakPyramid,
   type WaveformPaint,
 } from "../../utils/waveform";
@@ -141,5 +143,64 @@ describe("clip envelope paint", () => {
     const span = (path: Op[]) => Math.abs((path[1].y ?? 0) - (path[0].y ?? 0));
     expect(span(atUnity)).toBeCloseTo(20, 3);
     expect(span(quiet)).toBeCloseTo(10, 1);
+  });
+
+  it("maps source-time envelope points through offset, stretch and reverse", () => {
+    const timing: ClipEnvelopeTiming = {
+      offsetSeconds: 0.5,
+      loopSeconds: 0,
+      durationSeconds: 4,
+      contentSeconds: 16,
+      reverse: false,
+      ratio: 2,
+      warpMarkers: [],
+    };
+    expect(clipEnvelopeSourceAt(timing, 0)).toBeCloseTo(0.25, 9);
+    expect(clipEnvelopeSourceAt(timing, 2)).toBeCloseTo(1.25, 9);
+    expect(clipEnvelopeSourceAt(timing, 4)).toBeCloseTo(2.25, 9);
+    const reversed = { ...timing, reverse: true };
+    expect(clipEnvelopeSourceAt(reversed, 0)).toBeCloseTo(2.25, 9);
+    expect(clipEnvelopeSourceAt(reversed, 4)).toBeCloseTo(0.25, 9);
+  });
+
+  it("draws the envelope line at the mapped source time on a stretched offset clip", () => {
+    const path = lastPath(paint({
+      durationSeconds: 4,
+      offsetSeconds: 0.5,
+      durationRatio: 2,
+      contentSeconds: 16,
+      gainEnvelope: [
+        { position: 0.25, gain_db: 0 },
+        { position: 1.25, gain_db: -60 },
+        { position: 2.25, gain_db: 0 },
+      ],
+    }));
+    const at = (x: number) => path.find((op) => op.x === x)?.y ?? 0;
+    expect(at(0)).toBeCloseTo(20, 6);
+    expect(at(50)).toBeGreaterThan(30);
+    expect(at(100)).toBeCloseTo(20, 6);
+  });
+
+  it("scales waveform columns at the mapped source time on a stretched offset clip", () => {
+    const pyramid = constantPyramid();
+    const path = columnPath(paint({
+      pyramid,
+      endFrame: pyramid.frames,
+      durationSeconds: 4,
+      offsetSeconds: 0.5,
+      durationRatio: 2,
+      contentSeconds: 16,
+      gainEnvelope: [
+        { position: 0.25, gain_db: 0 },
+        { position: 1.25, gain_db: -24 },
+        { position: 2.25, gain_db: 0 },
+      ],
+    }));
+    const span = (column: number) => {
+      const first = path[column * 2];
+      const second = path[column * 2 + 1];
+      return Math.abs((second?.y ?? 0) - (first?.y ?? 0));
+    };
+    expect(span(50)).toBeLessThan(span(0) * 0.2);
   });
 });

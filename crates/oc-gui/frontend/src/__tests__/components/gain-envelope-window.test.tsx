@@ -15,8 +15,31 @@ import {
 import { GainEnvelopeWindow } from "../../components/GainEnvelopeWindow";
 import { gainEnvelopeWindow } from "../../stores/gainEnvelopeWindow";
 import { store } from "../../stores/project";
+import { resetPeaks } from "../../stores/audioPeaks";
+import type { AudioClip } from "../../types/project";
 
-function snapshot(points?: { position: number; gain_db: number }[]) {
+function peakPayload(frames: number, rate = 48_000): string {
+  const bytes = new Uint8Array(50);
+  const view = new DataView(bytes.buffer);
+  bytes.set([0x4f, 0x43, 0x50, 0x4b], 0);
+  view.setUint8(4, 1);
+  view.setUint32(14, rate, true);
+  view.setBigUint64(18, BigInt(frames), true);
+  view.setUint32(26, 20, true);
+  view.setUint32(30, 256, true);
+  view.setUint32(34, 1, true);
+  view.setFloat32(38, -0.5, true);
+  view.setFloat32(42, 0.5, true);
+  view.setFloat32(46, 0.25, true);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function snapshot(
+  points?: { position: number; gain_db: number }[],
+  overrides?: Partial<AudioClip>,
+) {
   const clip = makeAudioClip({
     track: "tape",
     gain_db: -3,
@@ -24,6 +47,7 @@ function snapshot(points?: { position: number; gain_db: number }[]) {
     fade_out_seconds: 0.25,
     crossfade_seconds: 0,
     ...(points ? { gain_envelope: points } : {}),
+    ...overrides,
   });
   return makeSnapshot({
     tracks: [makeTrack("tape", 0)],
@@ -35,11 +59,16 @@ function snapshot(points?: { position: number; gain_db: number }[]) {
   });
 }
 
-async function mount(points?: { position: number; gain_db: number }[]) {
-  let current = snapshot(points);
+async function mount(
+  points?: { position: number; gain_db: number }[],
+  overrides?: Partial<AudioClip>,
+  peakFrames?: number,
+) {
+  let current = snapshot(points, overrides);
   invokeMock.mockImplementation(async (command: string, args?: unknown) => {
     if (command === "get_project") return JSON.parse(JSON.stringify(current));
     if (command === "get_transport_state") return { ...TRANSPORT_STOPPED(), position_beats: 0 };
+    if (command === "audio_clip_peaks") return peakFrames ? peakPayload(peakFrames) : "";
     if (command === "preview_audio_clip_source") return { audio: { mime: "audio/wav", base64: "UklGRg==" } };
     if (command === "audio_clip_transients") return {
       source_duration_seconds: 4,
@@ -81,11 +110,13 @@ async function mount(points?: { position: number; gain_db: number }[]) {
 
 beforeEach(() => {
   invokeMock.mockClear();
+  resetPeaks();
   gainEnvelopeWindow.close();
 });
 
 afterEach(() => {
   cleanup();
+  resetPeaks();
   gainEnvelopeWindow.close();
   vi.useRealTimers();
 });
@@ -369,5 +400,71 @@ describe("gain envelope window", () => {
     await waitFor(() =>
       expect(getLastCallArgs("set_audio_clip_envelope")).toMatchObject({ crossfadeSeconds: 0.3 }),
     );
+  });
+
+  it("maps the plot through a non-zero offset and stretch", async () => {
+    const mediaSeconds = 8;
+    const initialPoints = [
+      { position: 0.25, gain_db: 0 },
+      { position: 1.1875, gain_db: -6 },
+      { position: 2.125, gain_db: 0 },
+    ];
+    await mount(initialPoints, {
+      offset_seconds: 0.5,
+      stretch: 2,
+      stretch_mode: "musical",
+    }, mediaSeconds * 48_000);
+    fireEvent.click(document.querySelector('[data-tab="env"]') as HTMLElement);
+    await waitFor(() => expect(document.querySelectorAll("[data-envelope-point]")).toHaveLength(3));
+    const points = document.querySelectorAll<HTMLElement>("[data-envelope-point]");
+    expect(points[0].style.left).toBe("0%");
+    expect(points[1].style.left).toBe("50%");
+    expect(points[2].style.left).toBe("100%");
+    const plot = document.querySelector(".gain-env-plot") as HTMLElement;
+    plot.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, width: 200, height: 200, right: 200, bottom: 200, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.pointerDown(points[1], { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 150, clientY: 160 });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 150, clientY: 160 });
+    await waitFor(() => {
+      const envelope = getLastCallArgs("set_audio_clip_envelope")?.gainEnvelope as
+        | { position: number; gain_db: number }[]
+        | undefined;
+      expect(envelope?.[1].position).toBeCloseTo(1.65625, 6);
+      expect(envelope?.[1].gain_db).toBeLessThan(-20);
+    });
+  });
+
+  it("creates the full source-time window for an offset stretched clip", async () => {
+    await mount(undefined, {
+      offset_seconds: 0.5,
+      stretch: 2,
+      stretch_mode: "musical",
+    }, 8 * 48_000);
+    fireEvent.click(document.querySelector('[data-tab="env"]') as HTMLElement);
+    const add = document.querySelector(".gain-env-add") as HTMLButtonElement;
+    await waitFor(() => expect((document.querySelector(".gain-env-add") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(add);
+    await waitFor(() =>
+      expect(getLastCallArgs("set_audio_clip_envelope")?.gainEnvelope).toEqual([
+        { position: 0.25, gain_db: 0 },
+        { position: 2.125, gain_db: 0 },
+      ]),
+    );
+  });
+
+  it("does not write an envelope window for a zero-length clip", async () => {
+    await mount(undefined, {
+      time_range: {
+        start: { bar: 1, beat: 1, subdivision: 0 },
+        end: { bar: 1, beat: 1, subdivision: 0 },
+      },
+    }, 8 * 48_000);
+    fireEvent.click(document.querySelector('[data-tab="env"]') as HTMLElement);
+    const add = document.querySelector(".gain-env-add") as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    fireEvent.click(add);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(getLastCallArgs("set_audio_clip_envelope")).toBeUndefined();
   });
 });
