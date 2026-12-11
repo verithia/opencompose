@@ -191,6 +191,7 @@ Bb3 w mf expression={dynamics: mp->mf}
 | 时值 | `w h q 8th 16th 32nd 64th`，附点、连音、连音线 |
 | 力度记号 | `ppp pp p mp mf f ff fff`（可选） |
 | `v=` | 数值力度 0–127，覆盖力度记号 |
+| `ch=N` | 逐事件 MIDI 通道 1–16，覆盖乐句和轨道通道 |
 | `@N` | 乐段内的绝对起始拍，作用于该行的每个成员 |
 | `articulation=` | `legato`、`staccato`、`pizzicato`、`tremolo`、`palm_mute`、`ghost_note`、`sforzando` 等（语法中共 29 个名称） |
 | `text=` | 逐音符注释，例如歌词 |
@@ -198,6 +199,33 @@ Bb3 w mf expression={dynamics: mp->mf}
 | `vibrato={rate: 5Hz, depth: 20ct, delay: 0.2s}` | 颤音 |
 | `expression={dynamics: mp->mf}` | 表情曲线；任意控制名，可用 `->` 指定目标值 |
 | `ornament=` | `trill`、`mordent`、`fermata`、`arpeggio`（见[装饰音](../ornaments.md)） |
+
+### 控制器事件 {#controller-events}
+
+控制器行与音符共用事件游标、可选的 `@N` 位置和逐事件 `ch=N` 通道属性。控制器行会被解析、校验并完成往返序列化；引擎暂不播放控制器行。
+
+```ocp
+@project
+@track lead | instrument: synth/lead
+  @phrase p [1:1 - 3:1]
+    @0 cc64 127
+    @1 cc1 50% ch=3
+    @2 bend -2st
+    @3 bend raw=-2048
+    @4 pressure 80%
+    @5 poly C4 40%
+```
+
+| 形式 | 取值 |
+|---|---|
+| `cc<N> <value>` | 控制器号 0–127；值 0–127 或占 127 的百分比 `%` |
+| `bend <±st>` | 半音值，按预设 `bend_range:` 解析 |
+| `bend raw=<int>` | 有符号 14 位 `-8192..=8191`；`0` 为中心 |
+| `pressure <value>` | 通道触后 0–127 或 `%` |
+| `poly <note> <value>` | 某个音高或 MIDI 音符的多音触后，0–127 或 `%` |
+| `ch=N` | 逐事件公共通道 1–16 |
+
+`%` 是 127 的比例，只舍入一次（`50%` 为 64）。旋律轨道和鼓轨道在片段中都使用同一套控制器语法。
 
 ## 延音踏板 {#sustain-pedal}
 
@@ -308,6 +336,8 @@ hits:
 一个乐段包含一小节的击打。`clip:` 把具名 `@pattern` 播放一次。多小节的律动要写成轨道内的内联乐段，用 `xN` 重复写下的小节：轨道里的 `@pattern groove [1:1 - 9:1] x8` 会把那一小节播放八次。
 
 击打演奏法有 `closed`、`open`、`half_open`、`cross_stick`、`ghost_note`、`flam`、`roll` 和 `rim_shot`。`rest 1:2` 让该位置静音。`|` 用来分隔书写上的小节，只为方便阅读。
+
+鼓击打也接受 `ch=N`，为该次击打覆盖轨道通道（公共通道 1–16）。
 
 ## 自动化 {#automation}
 
@@ -486,6 +516,7 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 | `params: { ... }` | 插件或内置音色补丁参数 |
 | `effects:` | 作用于该预设的效果链 |
 | `extends:` | 继承另一个预设，再覆盖部分设置 |
+| `bend_range:` | 控制器弯音的半音范围（大于 0 且不超过 96，默认 2） |
 
 插件状态写在 `params:` 中，没有对应的预设字段。写 `<format>_state_file` 或 `<format>_state_hex`，带上格式名，例如 `vst3_state_file`、`au_state_file` 或 `clap_state_hex`。通用的 `plugin_state_file` 和 `plugin_state_hex` 使用预设自身的格式。状态字节在参数之后应用，所以状态文件会覆盖它同样包含的单个参数。
 
@@ -521,7 +552,7 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 
 `instrument:` 写作 `category/name`（`piano/acoustic_grand`、`drums/acoustic_kit`、`synth/lead_square`、`audio/clip` 等）。裸名称表示鼓组乐器。
 
-`channel:`（1–16；规范拼写为 `ch:`）设置由音符生成的事件所用的 MIDI 通道。`port:`（从 0 开始）选择插件声明的某个 MIDI 端口，`pair:`（在该端口内从 0 开始）选择轨道读取的立体声输出对；见[多输出路由](../../multi-output-routing.html)（英文）。
+`channel:`（1–16；规范拼写为 `ch:`）设置由音符生成的事件所用的 MIDI 通道。这是一次硬切换：旧的 `channel:` 值现在表示不同的通道，不做迁移，`channel: 0` 也不再解析。`port:`（从 0 开始）选择插件声明的某个 MIDI 端口，`pair:`（在该端口内从 0 开始）选择轨道读取的立体声输出对；见[多输出路由](../../multi-output-routing.html)（英文）。
 
 轨道头不接受 `engine:`。引擎由乐器和预设决定，所以轨道头会以解析错误拒绝这个字段，不会存下一个无用的覆盖值。`engine_params: {key: value}` 向乐器传递每条轨道的覆盖设置，SoundFont 播放器从中读取 `dynamic_layers: off`（见[力度与渐强渐弱](#dynamics-and-hairpins)）。
 

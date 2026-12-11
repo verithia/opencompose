@@ -281,6 +281,7 @@ duration, dynamics, velocity or articulation stay on separate lines.
 | duration | `w h q 8th 16th 32nd 64th`, dots, tuplets, ties |
 | dynamics | `ppp pp p mp mf f ff fff` (optional) |
 | `v=` | numeric velocity 0–127, overrides dynamics |
+| `ch=N` | per-event MIDI channel 1–16; overrides the phrase and track channel |
 | `@N` | absolute start beat inside the pattern, applied to every member on the line |
 | `articulation=` | `legato`, `staccato`, `pizzicato`, `tremolo`, `palm_mute`, `ghost_note`, `sforzando`, … (29 names in the grammar) |
 | `text=` | per-note annotation, e.g. lyrics |
@@ -288,6 +289,36 @@ duration, dynamics, velocity or articulation stay on separate lines.
 | `vibrato={rate: 5Hz, depth: 20ct, delay: 0.2s}` | vibrato |
 | `expression={dynamics: mp->mf}` | expression curve; any control name with an optional `->` target |
 | `ornament=` | `trill`, `mordent`, `fermata`, `arpeggio` (see [Ornaments](../ornaments.md)) |
+
+### Controller events
+
+Controller lines share the event cursor, optional `@N` position, and per-event
+`ch=N` channel attribute. They are parsed, validated, and round-tripped; the
+engine does not play controller lines yet.
+
+```ocp
+@project
+@track lead | instrument: synth/lead
+  @phrase p [1:1 - 3:1]
+    @0 cc64 127
+    @1 cc1 50% ch=3
+    @2 bend -2st
+    @3 bend raw=-2048
+    @4 pressure 80%
+    @5 poly C4 40%
+```
+
+| Form | Values |
+|---|---|
+| `cc<N> <value>` | controller 0–127; value 0–127 or `%` of 127 |
+| `bend <±st>` | semitones resolved against the preset `bend_range:` |
+| `bend raw=<int>` | signed 14-bit `-8192..=8191`; `0` is centre |
+| `pressure <value>` | channel pressure 0–127 or `%` |
+| `poly <note> <value>` | poly pressure for a pitch or MIDI note, 0–127 or `%` |
+| `ch=N` | per-event public channel 1–16 |
+
+`%` is a fraction of 127 rounded once (`50%` is 64). Controllers in a clip use
+the same grammar on pitched and drum tracks.
 
 ## Sustain pedal
 
@@ -433,7 +464,8 @@ A hit is `drum beat:subdivision dynamics modifiers`. Drum names are free
 identifiers (`kick`, `snare`, `hihat`, `ride`, `crash`, …), and what they
 trigger depends on the kit or preset. Write an exact velocity as `v=1` to
 `v=127` in the same place as a note's velocity. It overrides the written
-dynamic: `kick 1:0 mp v=120` plays at 120.
+dynamic: `kick 1:0 mp v=120` plays at 120. A hit also accepts `ch=N` to
+override the track channel for that hit (public 1–16).
 
 ```ocp
 hits:
@@ -752,6 +784,7 @@ On macOS, an AudioUnit preset uses `source: au` with a display name
 | `params: { ... }` | plugin or built-in patch parameters |
 | `effects:` | an effect chain applied to this preset |
 | `extends:` | inherit another preset, then override |
+| `bend_range:` | pitch-bend range in semitones (>0 and at most 96, default 2) |
 
 Plugin state goes in `params:`; there is no preset field for it. Write
 `<format>_state_file` or `<format>_state_hex` with the format name, for example
@@ -806,7 +839,7 @@ Pad fields are `note`, `gain`, `pan`, `tune`, `cents`, `decay`, `release`,
 `instrument:` is `category/name` (`piano/acoustic_grand`, `drums/acoustic_kit`,
 `synth/lead_square`, `audio/clip`, …). A bare name is a drum-kit instrument.
 
-`channel:` (1–16; canonical `ch:`) sets the MIDI channel for events derived from notes. `port:`
+`channel:` (1–16; canonical `ch:`) sets the MIDI channel for events derived from notes. This is a hard switch: old `channel:` values now name different channels with no migration, and `channel: 0` no longer parses. `port:`
 (0-based) selects one of a plugin's declared MIDI ports, and `pair:` (0-based
 within that port) selects the stereo output pair the track reads; see
 [multi-output routing](../multi-output-routing.md).
