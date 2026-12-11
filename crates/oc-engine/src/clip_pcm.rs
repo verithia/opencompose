@@ -55,7 +55,7 @@ impl<'a> PlacementBlock<'a> {
 impl PcmPlacement {
     /// Frames one pass over the source covers: the loop region when the clip
     /// repeats, otherwise the whole clip.
-    fn slice_frames(&self) -> usize {
+    pub(crate) fn slice_frames(&self) -> usize {
         if self.loop_frames > 0 {
             self.loop_frames
         } else {

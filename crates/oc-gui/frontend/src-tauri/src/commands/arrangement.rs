@@ -1340,13 +1340,6 @@ pub(crate) fn trim_audio_clip_edge_inner(
         clip.loop_seconds = loop_seconds;
         clip.fade_in_seconds = fade_in_seconds;
         clip.fade_out_seconds = fade_out_seconds;
-        let source_start = offset.max(0.0);
-        clip.gain_envelope = trim_gain_envelope(
-            &clip.gain_envelope,
-            clip.gain_envelope_interpolation,
-            source_start,
-            source_start + clip_seconds,
-        );
         clip.time_range = ast::TimeRange { start, end };
         clip.placement = placement;
     }
@@ -1358,109 +1351,6 @@ pub(crate) fn trim_audio_clip_edge_inner(
         UndoEdit::new("audio clip trim", UndoScope::Project),
     )?;
     Ok(())
-}
-
-/// Trim a source-time envelope to a new source window.
-///
-/// Existing interior points keep their original-file seconds; the new head
-/// and tail carry the evaluated edge values so an extension adds a flat
-/// lead-in or tail instead of stretching the curve.
-fn trim_gain_envelope(
-    points: &[GainEnvelopePoint],
-    interpolation: ast::ClipGainInterpolation,
-    new_start: f64,
-    new_end: f64,
-) -> Vec<GainEnvelopePoint> {
-    if points.is_empty() {
-        return Vec::new();
-    }
-    if new_end <= new_start + 1e-9 {
-        return points.to_vec();
-    }
-    slice_gain_envelope(points, interpolation, new_start, new_end)
-}
-
-/// Keep an envelope's shape inside one source-time window with fresh edges.
-fn slice_gain_envelope(
-    points: &[GainEnvelopePoint],
-    interpolation: ast::ClipGainInterpolation,
-    start: f64,
-    end: f64,
-) -> Vec<GainEnvelopePoint> {
-    let mut next = vec![GainEnvelopePoint {
-        authored_position: None,
-        position: start,
-        gain_db: envelope_gain_at(points, start, interpolation),
-    }];
-    for point in points {
-        if point.position > start + 1e-9 && point.position < end - 1e-9 {
-            next.push(GainEnvelopePoint {
-                authored_position: None,
-                position: point.position,
-                gain_db: point.gain_db,
-            });
-        }
-    }
-    next.push(GainEnvelopePoint {
-        authored_position: None,
-        position: end,
-        gain_db: envelope_gain_at(points, end, interpolation),
-    });
-    next.sort_by(|left, right| {
-        left.position
-            .partial_cmp(&right.position)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    next
-}
-
-/// Gain of an envelope at original-file seconds.
-fn envelope_gain_at(
-    points: &[GainEnvelopePoint],
-    position: f64,
-    interpolation: ast::ClipGainInterpolation,
-) -> f64 {
-    let Some(first) = points.first() else {
-        return 0.0;
-    };
-    if position <= first.position {
-        return first.gain_db;
-    }
-    for pair in points.windows(2) {
-        if position <= pair[1].position {
-            let span = pair[1].position - pair[0].position;
-            if span <= 0.0 {
-                return pair[1].gain_db;
-            }
-            return interpolation.interpolate_db(
-                pair[0].gain_db,
-                pair[1].gain_db,
-                (position - pair[0].position) / span,
-            );
-        }
-    }
-    points.last().map_or(0.0, |point| point.gain_db)
-}
-
-/// Split a source-time envelope into the two halves' source windows.
-///
-/// Each half gains an endpoint at the seam, so the two clips keep the same
-/// curve when they are played back to back.
-fn split_gain_envelope(
-    points: &[GainEnvelopePoint],
-    interpolation: ast::ClipGainInterpolation,
-    left_start: f64,
-    left_end: f64,
-    right_start: f64,
-    right_end: f64,
-) -> (Vec<GainEnvelopePoint>, Vec<GainEnvelopePoint>) {
-    if points.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    (
-        slice_gain_envelope(points, interpolation, left_start, left_end),
-        slice_gain_envelope(points, interpolation, right_start, right_end),
-    )
 }
 
 pub(crate) fn split_audio_clip_inner(
@@ -1573,14 +1463,6 @@ fn split_audio_clip_at(
             }
         }
     }
-    let (left_envelope, right_envelope) = split_gain_envelope(
-        &clip.gain_envelope,
-        clip.gain_envelope_interpolation,
-        clip.offset_seconds,
-        clip.offset_seconds + left_seconds,
-        right_offset,
-        right_offset + right_seconds,
-    );
     let name = unique_audio_clip_name(project, &clip.name);
     let second = ast::AudioClip {
         name,
@@ -1620,7 +1502,7 @@ fn split_audio_clip_at(
         take_group: clip.take_group.clone(),
         take: clip.take,
         muted: clip.muted,
-        gain_envelope: right_envelope,
+        gain_envelope: clip.gain_envelope.clone(),
         gain_envelope_interpolation: clip.gain_envelope_interpolation,
     };
     {
@@ -1630,7 +1512,6 @@ fn split_audio_clip_at(
         let clip = left;
         clip.time_range.end = at;
         clip.placement.end_offset_seconds = 0.0;
-        clip.gain_envelope = left_envelope;
         clip.fade_in_seconds = clip.fade_in_seconds.min(left_seconds);
         clip.fade_out_seconds = 0.0;
         clip.fade_curves.fade_out = None;

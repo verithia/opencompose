@@ -363,3 +363,47 @@ fn target_helpers_hold_their_octave_convention() {
     assert!((resolved.resulting_hz.unwrap() - 440.0).abs() < 1e-6);
     assert!(resolved.warnings.is_empty());
 }
+
+#[test]
+fn a_tuned_clip_envelope_uses_original_file_seconds_through_offset() {
+    init_cache();
+    let dir = temp_dir("tuned-envelope-offset");
+    write_take(&dir);
+    let project = |envelope: &str| {
+        parse(&format!(
+            "@project \"Vocal tune\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"take.wav\"\n  offset: 0.25s\n{envelope}@vocal_tune lead_tune | clip: lead\n  amount: 0%\n@track vocal | instrument: audio/clip\n"
+        ))
+    };
+    let envelope = "  gain_envelope:\n    @0s 0dB\n    @0.25s -60dB\n    @0.5s 0dB\n";
+    let with_envelope = project(envelope);
+    let without_envelope = project("");
+    let render = |project: &Project| {
+        let mut buffer = vec![0.0_f32; RATE as usize * 2 * 2];
+        audio_clip::mix_into_track(
+            &mut buffer,
+            project,
+            project.audio_clip(0).unwrap(),
+            RATE,
+            Some(&dir),
+        )
+        .unwrap();
+        buffer
+    };
+    let with = render(&with_envelope);
+    let without = render(&without_envelope);
+    let rms = |samples: &[f32]| {
+        let window = &samples[..4_800 * 2];
+        (window.iter().map(|value| value * value).sum::<f32>() / window.len() as f32).sqrt()
+    };
+    assert!(
+        rms(&without) > 0.1,
+        "the fixture window starts inside the tone"
+    );
+    assert!(
+        rms(&with) < rms(&without) * 0.05,
+        "offset 0.25s must place the -60 dB point at the clip head: {} vs {}",
+        rms(&with),
+        rms(&without)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

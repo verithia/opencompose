@@ -31,8 +31,8 @@ pub struct ClipLane {
     fades: crate::audio_clip::ClipFades,
     /// Optional point envelope in original-file seconds.
     points: crate::audio_clip::ClipGainEnvelope,
-    /// Project sample rate used to map output frames back to source seconds.
-    sample_rate: u32,
+    /// Conversion from processed frames back to original-file seconds.
+    clock: crate::audio_clip::SourceClock,
     /// Project-rate interleaved stereo owned for the whole project load.
     samples: ClipPcm,
     playback_pin: Option<Arc<PlaybackPin>>,
@@ -50,6 +50,7 @@ impl ClipLane {
         sample_rate: u32,
         media: MediaKey,
         samples: ClipPcm,
+        clock: crate::audio_clip::SourceClock,
     ) -> Result<Self, String> {
         let (start, length) = crate::audio_clip::range_frames(project, clip, sample_rate)
             .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
@@ -91,7 +92,7 @@ impl ClipLane {
             gain: 10.0_f32.powf(clip.gain_db as f32 / 20.0) * if clip.invert { -1.0 } else { 1.0 },
             fades: crate::audio_clip::ClipFades::new(clip, sample_rate),
             points: crate::audio_clip::ClipGainEnvelope::new(clip),
-            sample_rate,
+            clock,
             samples,
             playback_pin: None,
             media: Some(media),
@@ -111,7 +112,7 @@ impl ClipLane {
             gain: 1.0,
             fades: Default::default(),
             points: Default::default(),
-            sample_rate: 1,
+            clock: crate::audio_clip::SourceClock::bypass(1),
             samples: ClipPcm::Resident(Arc::new(Vec::new())),
             playback_pin: None,
             media: None,
@@ -150,24 +151,9 @@ impl ClipLane {
         }
         let range = (first - self.start) as usize..(last - self.start) as usize;
         let placement = self.placement;
-        let sample_rate = self.sample_rate;
         let envelope = |frame| {
-            let logical = if placement.loop_frames > 0 {
-                frame % placement.loop_frames
-            } else {
-                frame
-            };
-            let slice = if placement.loop_frames > 0 {
-                placement.loop_frames
-            } else {
-                placement.frames
-            };
-            let source_frame = if placement.reverse {
-                placement.offset + slice.saturating_sub(1 + logical)
-            } else {
-                placement.offset + logical
-            };
-            let source_seconds = source_frame as f64 / f64::from(sample_rate);
+            let source_seconds =
+                crate::audio_clip::original_file_seconds(frame, placement, &self.clock);
             crate::audio_clip::clip_gain(
                 self.gain,
                 self.fades,
@@ -671,8 +657,16 @@ impl ClipLanes {
                             .map_err(|error| error.context(format!("Audio clip '{}'", clip.name)))?
                     };
                     let samples = pin.as_ref().map_or(samples, |pin| pin.pcm.clone());
-                    let mut lane =
-                        ClipLane::from_samples(project, clip, track, sample_rate, media, samples)?;
+                    let clock = crate::audio_clip::SourceClock::from_plan(&plan, sample_rate);
+                    let mut lane = ClipLane::from_samples(
+                        project,
+                        clip,
+                        track,
+                        sample_rate,
+                        media,
+                        samples,
+                        clock,
+                    )?;
                     lane.playback_pin = pin;
                     lanes.push(lane);
                 }
