@@ -61,6 +61,44 @@ pub enum RouteTargetErrorKind {
     AudioKeyInputMissing,
 }
 
+/// Authored control an unsupported-control diagnostic names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedControlKind {
+    ControlChange { controller: u8 },
+    PitchBend,
+    ChannelPressure,
+    PolyPressure,
+}
+
+impl std::fmt::Display for UnsupportedControlKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ControlChange { controller } => write!(formatter, "controller cc{controller}"),
+            Self::PitchBend => formatter.write_str("pitch bend"),
+            Self::ChannelPressure => formatter.write_str("channel pressure"),
+            Self::PolyPressure => formatter.write_str("poly pressure"),
+        }
+    }
+}
+
+/// Why a source cannot accept an authored control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedControlReason {
+    /// The source has no MIDI channel input at all.
+    NoMidiInput,
+    /// The control is pitch bend and the source is not pitched.
+    NotPitchedSource,
+}
+
+impl std::fmt::Display for UnsupportedControlReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoMidiInput => formatter.write_str("the source has no MIDI input"),
+            Self::NotPitchedSource => formatter.write_str("the source is not pitched"),
+        }
+    }
+}
+
 /// Errors that occur during semantic validation
 #[derive(Debug, Error)]
 pub enum ValidationError {
@@ -246,10 +284,11 @@ pub enum ValidationError {
     #[error("Invalid value for {field}: {value}")]
     InvalidValue { field: String, value: String },
 
-    #[error("{control} is not supported by {source_name} in {owner}")]
+    #[error("{control} is not supported by {source_name} in {owner}: {reason}")]
     UnsupportedControl {
         owner: String,
-        control: String,
+        control: UnsupportedControlKind,
+        reason: UnsupportedControlReason,
         source_name: String,
     },
 

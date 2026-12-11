@@ -452,9 +452,14 @@ impl MpeConfig {
         self.lower.is_some() || self.upper.is_some()
     }
 
-    /// The configured bend range in semitones, clamped to the supported 0..96.
+    /// The configured bend range in semitones, clamped to the supported domain.
     pub fn bend_range_semitones(&self) -> f64 {
-        self.bend_range.unwrap_or(48.0).clamp(0.0, 96.0)
+        self.bend_range
+            .unwrap_or(oc_device_schema::midi::MPE_BEND_RANGE_DEFAULT_SEMITONES)
+            .clamp(
+                oc_device_schema::midi::BEND_RANGE_MIN_SEMITONES,
+                oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES,
+            )
     }
 
     /// Member channel for a note ordinal, round-robin across the active zone.
@@ -2100,9 +2105,6 @@ pub struct ControllerEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<u8>,
     pub kind: ControllerKind,
-    /// Additional typed event attributes (`key=value`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub modifiers: Vec<(String, ParamValue)>,
 }
 
 /// The typed controller message kind.
@@ -2204,14 +2206,17 @@ impl Pitch {
     /// Convert only pitches representable by the seven-bit MIDI note domain.
     pub fn checked_to_midi(&self) -> Option<u8> {
         let midi = self.semitone_number();
-        (0..=127).contains(&midi).then_some(midi as u8)
+        (i16::from(oc_device_schema::midi::SEVEN_BIT_MIN)
+            ..=i16::from(oc_device_schema::midi::SEVEN_BIT_MAX))
+            .contains(&midi)
+            .then_some(midi as u8)
     }
 
     /// Construct a MIDI pitch, preserving octave -1 and using the application's
     /// canonical spelling (C#, Eb, F#, Ab and Bb). Authored spellings are not
     /// rewritten by this conversion. Values above 127 are rejected.
     pub fn from_midi(midi: u8) -> Option<Self> {
-        if midi > 127 {
+        if !oc_device_schema::midi::is_seven_bit(midi) {
             return None;
         }
         const NAMES: [(NoteName, Accidental); 12] = [

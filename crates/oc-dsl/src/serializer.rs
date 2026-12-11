@@ -1316,7 +1316,7 @@ fn serialize_event_stream(events: &[NoteEvent], controllers: &[ControllerEvent],
     let mut controller_index = 0;
     while index < events.len() || controller_index < controllers.len() {
         let emit_controller = match (events.get(index), controllers.get(controller_index)) {
-            (Some(event), Some(controller)) => controller.start_beat <= event.start_beat + 1e-9,
+            (Some(event), Some(controller)) => controller.start_beat <= event.start_beat,
             (None, Some(_)) => true,
             _ => false,
         };
@@ -1378,12 +1378,6 @@ fn push_controller_line(controller: &ControllerEvent, sequential_beat: f64, out:
     }
     if let Some(channel) = controller.channel {
         out.push_str(&format!(" ch={channel}"));
-    }
-    for (key, value) in &controller.modifiers {
-        if key == "ch" {
-            continue;
-        }
-        out.push_str(&format!(" {key}={}", format_param_value(value)));
     }
     out.push('\n');
 }

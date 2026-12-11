@@ -27,6 +27,7 @@ pub mod frequency_shift;
 pub mod frontend;
 pub mod gm;
 pub mod granular;
+pub mod midi;
 pub mod note_expression;
 pub mod sampler;
 pub mod stereo_matrix;

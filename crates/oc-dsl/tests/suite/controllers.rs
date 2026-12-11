@@ -1,9 +1,12 @@
 //! Controller events in instrument clips: grammar, values, cursor, channels,
 //! preset bend range, source capability and canonical round trips.
 
-use oc_dsl::ast::{ControllerEvent, ControllerKind, ParamValue, Pitch, PitchBendValue, Project};
+use oc_dsl::ast::{ControllerEvent, ControllerKind, Pitch, PitchBendValue, Project};
+use oc_dsl::controller::{ControlValueError, percent_to_7bit, semitones_to_raw_bend};
 use oc_dsl::diagnostics::DiagnosticSubject;
-use oc_dsl::error::{ParseError, ValidationError};
+use oc_dsl::error::{
+    ParseError, UnsupportedControlKind, UnsupportedControlReason, ValidationError,
+};
 use oc_dsl::source_map::{EventContainer, SourcePart};
 use oc_dsl::{parse, parse_document, serialize, validate};
 
@@ -43,7 +46,7 @@ fn controllers(project: &Project) -> &[ControllerEvent] {
 }
 
 #[test]
-fn syn28_parses_every_controller_form_into_typed_events() {
+fn controller_forms_parse_into_typed_events() {
     let source = r#"@project "Controllers"
   tempo: 120
 @preset synth | source: builtin, plugin: "builtin.open_synth", bend_range: 12
@@ -337,32 +340,33 @@ fn drum_and_pitched_clips_accept_the_same_controller_syntax() {
         assert!(pitched_text.contains(expected), "{pitched_text}");
     }
 
-    // A note-based named pattern's hits block accepts controller lines too.
-    let named_hits = r#"@project
-@pattern groove | instrument: drums/acoustic_kit
-  hits:
-    kick 1:0 mf
+    // A named drum pattern carries controllers in its shared events block.
+    let named_drum = r#"@project
+@pattern groove | instrument: drums/acoustic_kit, bars: 1
+  events:
     @1 cc64 127
+    @2 pressure 80%
 @track drums | instrument: drums/acoustic_kit
   clip: groove [1:1 - 2:1]
 "#;
-    let (named_project, _) = round_trip(named_hits);
-    validate(&named_project).expect("named drum pattern with controller validates");
-    assert_eq!(named_project.patterns[0].controllers.len(), 1);
+    let (named_project, named_text) = round_trip(named_drum);
+    validate(&named_project).expect("named drum pattern with controllers validates");
+    assert_eq!(named_project.patterns[0].controllers.len(), 2);
+    assert!(named_text.contains("@1 cc64 127"), "{named_text}");
+    assert!(named_text.contains("@2 pressure 102"), "{named_text}");
 }
 
 #[test]
-fn phrase_and_pattern_controllers_round_trip_with_attributes() {
+fn phrase_and_pattern_controllers_round_trip_with_typed_attributes() {
     let source = r#"@project
   tempo: 120
 @preset synth | source: builtin, plugin: "builtin.open_synth", bend_range: 12
 @pattern riff | preset: synth, instrument: synth/lead
   events:
     C4 q mf
-    @1 cc64 127 ch=3 foo=bar
+    @1 cc64 127 ch=3
     @2 bend -2st
-  hits:
-    @0 pressure 80%
+    @3 pressure 80%
 @track lead | preset: synth, instrument: synth/lead
   @phrase line [1:1 - 3:1]
     @0 C4 q v=96 ch=3
@@ -374,13 +378,64 @@ fn phrase_and_pattern_controllers_round_trip_with_attributes() {
     let pattern = &project.patterns[0];
     assert_eq!(pattern.controllers.len(), 3);
     assert_eq!(pattern.controllers[0].channel, Some(3));
-    assert_eq!(
-        pattern.controllers[0].modifiers,
-        vec![("foo".to_string(), ParamValue::String("bar".to_string()))]
-    );
-    assert_eq!(pattern.controllers[2].start_beat, 0.0);
-    assert!(text.contains("@1 cc64 127 ch=3 foo=bar"), "{text}");
+    assert_eq!(pattern.controllers[2].start_beat, 3.0);
+    assert!(text.contains("@1 cc64 127 ch=3"), "{text}");
     assert!(text.contains("@0 C4 q v=96 ch=3"), "{text}");
+
+    // Formatting twice keeps both AST and bytes stable.
+    let once = serialize(&project);
+    let reopened = parse(&once).unwrap();
+    assert_eq!(reopened, project);
+    assert_eq!(serialize(&reopened), once);
+}
+
+#[test]
+fn unknown_controller_attributes_are_located_errors() {
+    let (line, col, message) = syntax_error(&phrase_source("@0 cc64 127 foo=bar"));
+    assert_eq!((line, col), (5, 17));
+    assert_eq!(
+        message,
+        "unknown controller attribute `foo`: only `ch=` is accepted on a controller event"
+    );
+    let (line, col, message) = syntax_error(&phrase_source("@0 cc64 127 channel=3"));
+    assert_eq!((line, col), (5, 17));
+    assert_eq!(
+        message,
+        "per-event MIDI channel is written `ch=`, not `channel=`"
+    );
+}
+
+#[test]
+fn controllers_in_hits_blocks_are_refused_at_their_location() {
+    let source = "@project\n@pattern groove | instrument: drums/acoustic_kit\n  hits:\n    kick 1:0 mf\n    @1 cc64 127\n@track drums | instrument: drums/acoustic_kit\n  clip: groove [1:1 - 2:1]\n";
+    let (line, col, message) = syntax_error(source);
+    assert_eq!((line, col), (5, 5));
+    assert_eq!(
+        message,
+        "controller events belong in `events:`: `hits:` keeps drum one-shots only"
+    );
+}
+
+#[test]
+fn same_start_controllers_sort_before_notes_and_note_after_explicit_controller_follows_cursor() {
+    let source = "@project\n@track lead | instrument: synth/lead\n  @phrase p [1:1 - 2:1]\n    @0 C4 q\n    @0 cc64 127\n";
+    let project = parse(source).unwrap();
+    let text = serialize(&project);
+    let body: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("cc64") || line.contains("C4"))
+        .collect();
+    assert_eq!(body, vec!["    @0 cc64 127", "    @0 C4 q"], "{text}");
+    assert_eq!(parse(&text).unwrap(), project);
+    assert_eq!(serialize(&parse(&text).unwrap()), text);
+
+    let cursor = parse(
+        "@project\n@track lead | instrument: synth/lead\n  @phrase p [1:1 - 3:1]\n    @4 cc64 127\n    C4 q\n",
+    )
+    .unwrap();
+    let phrase = &cursor.tracks[0].phrases[0];
+    assert_eq!(phrase.controllers[0].start_beat, 4.0);
+    assert_eq!(phrase.events[0].start_beat, 4.0);
 }
 
 #[test]
@@ -465,58 +520,76 @@ fn unsupported_control_for_source_is_a_located_validation_diagnostic() {
     let source = "@project\n@track tape | instrument: audio/clip\n  @phrase p [1:1 - 2:1]\n    @0 cc64 127\n    @1 bend -1st\n    @2 pressure 80%\n    @3 poly C4 40%\n";
     let document = parse_document(source, Default::default()).unwrap();
     let diagnostics = document.validation_diagnostics();
+    let typed: Vec<_> = diagnostics
+        .iter()
+        .filter_map(|diagnostic| match &diagnostic.error {
+            ValidationError::UnsupportedControl {
+                control, reason, ..
+            } => Some((*control, *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        typed,
+        vec![
+            (
+                UnsupportedControlKind::ControlChange { controller: 64 },
+                UnsupportedControlReason::NoMidiInput
+            ),
+            (
+                UnsupportedControlKind::PitchBend,
+                UnsupportedControlReason::NoMidiInput
+            ),
+            (
+                UnsupportedControlKind::ChannelPressure,
+                UnsupportedControlReason::NoMidiInput
+            ),
+            (
+                UnsupportedControlKind::PolyPressure,
+                UnsupportedControlReason::NoMidiInput
+            ),
+        ]
+    );
     let unsupported: Vec<_> = diagnostics
         .iter()
         .filter(|diagnostic| matches!(diagnostic.error, ValidationError::UnsupportedControl { .. }))
         .collect();
-    assert_eq!(unsupported.len(), 4, "{diagnostics:?}");
     for (index, diagnostic) in unsupported.iter().enumerate() {
         let line = 4 + index as u32;
-        assert_eq!(
-            diagnostic.subject,
-            DiagnosticSubject::Located(oc_dsl::source_map::SourceSubject {
-                owner: oc_dsl::source_map::SourceOwner::Track(0),
-                part: SourcePart::Controller {
-                    container: EventContainer::Phrase,
-                    index: 0,
-                    occurrence: index,
-                },
-            })
-        );
-        let span = document
-            .span(oc_dsl::source_map::SourceSubject {
-                owner: oc_dsl::source_map::SourceOwner::Track(0),
-                part: SourcePart::Controller {
-                    container: EventContainer::Phrase,
-                    index: 0,
-                    occurrence: index,
-                },
-            })
-            .expect("controller span is recorded");
-        let range = document.utf16_range(span).unwrap();
+        let subject = oc_dsl::source_map::SourceSubject {
+            owner: oc_dsl::source_map::SourceOwner::Track(0),
+            part: SourcePart::Controller {
+                container: EventContainer::Phrase,
+                index: 0,
+                occurrence: index,
+            },
+        };
+        assert_eq!(diagnostic.subject, DiagnosticSubject::Located(subject));
+        let range = document
+            .utf16_range(document.span(subject).unwrap())
+            .unwrap();
         assert_eq!(range.start.line, line - 1);
         assert!(diagnostic.locate(&document).is_some());
     }
-    assert!(diagnostics.iter().any(|diagnostic| {
-        matches!(
-            &diagnostic.error,
-            ValidationError::UnsupportedControl { control, source_name, .. }
-                if control.contains("controller cc64") && source_name.contains("audio/clip")
-        )
-    }));
-    // Bend on a non-pitched drum source is unsupported too.
-    let drum = parse(
-        "@project\n@track drums | instrument: drums/acoustic_kit\n  @phrase kit [1:1 - 2:1]\n    @0 bend -1st\n",
-    )
-    .unwrap();
-    let errors = validate(&drum).unwrap_err();
-    assert!(
-        errors.iter().any(|error| matches!(
-            error,
-            ValidationError::UnsupportedControl { control, .. } if control.contains("non-pitched")
-        )),
-        "{errors:?}"
-    );
+    // Raw and semitone pitch bend are both refused on a non-pitched drum kit.
+    for bend in ["bend -1st", "bend raw=-2048"] {
+        let drum = parse(&format!(
+            "@project\n@track drums | instrument: drums/acoustic_kit\n  @phrase kit [1:1 - 2:1]\n    @0 {bend}\n"
+        ))
+        .unwrap();
+        let errors = validate(&drum).unwrap_err();
+        assert!(
+            errors.iter().any(|error| matches!(
+                error,
+                ValidationError::UnsupportedControl {
+                    control: UnsupportedControlKind::PitchBend,
+                    reason: UnsupportedControlReason::NotPitchedSource,
+                    ..
+                }
+            )),
+            "{bend}: {errors:?}"
+        );
+    }
 }
 
 #[test]
@@ -686,8 +759,27 @@ fn programmatic_controller_validation_bounds_kinds_and_channels() {
     };
     event.channel = Some(0);
     let errors = validate(&project).unwrap_err();
-    assert!(errors.iter().any(|error| matches!(error, ValidationError::UnsupportedControl {..}) || matches!(error, ValidationError::InvalidValue {field,..} if field.contains("controller"))));
-    assert!(errors.iter().any(|error| matches!(error, ValidationError::InvalidValue {field,..} if field.ends_with(".channel"))));
+    assert!(
+        errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. } if field.ends_with(".controller")
+        )),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. } if field.ends_with(".value")
+        )),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidValue { field, .. } if field.ends_with(".channel")
+        )),
+        "{errors:?}"
+    );
 
     let mut project = phrase_project("@0 poly C4 40%");
     project.tracks[0].phrases[0].controllers[0].kind = ControllerKind::PolyPressure {
@@ -701,4 +793,101 @@ fn programmatic_controller_validation_bounds_kinds_and_channels() {
         value: PitchBendValue::Raw { value: 8192 },
     };
     assert!(validate(&project).is_err());
+}
+
+#[test]
+fn formatting_twice_is_byte_stable_for_controller_streams() {
+    let source = r#"@project
+@preset synth | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@pattern riff | preset: synth, instrument: synth/lead, bars: 1
+  events:
+    C4 q mf
+    cc64 127
+    @2 pressure 80%
+@track lead | preset: synth, instrument: synth/lead
+  @phrase line [1:1 - 3:1]
+    @0 C4 q
+    cc64 127
+    @2 bend -2st
+@track drums | instrument: drums/acoustic_kit
+  @pattern beat [1:1 - 2:1]
+    kick 1:0 mf
+    cc64 127
+    @2 poly C2 40%
+"#;
+    let project = parse(source).expect("fixture parses");
+    let once = serialize(&project);
+    let reopened = parse(&once).expect("formatted text reparses");
+    assert_eq!(reopened, project, "AST changes on format:\n{once}");
+    assert_eq!(serialize(&reopened), once, "bytes are not stable");
+}
+
+#[test]
+fn controller_value_conversions_return_typed_errors() {
+    assert_eq!(percent_to_7bit(50.0), Ok(64));
+    assert_eq!(
+        percent_to_7bit(101.0),
+        Err(ControlValueError::PercentOutsideRange)
+    );
+    assert_eq!(
+        semitones_to_raw_bend(3.0, 2.0),
+        Err(ControlValueError::BendOutsideRange)
+    );
+    assert_eq!(
+        semitones_to_raw_bend(1.0, 0.0),
+        Err(ControlValueError::BendRangeOutsideRange)
+    );
+}
+
+#[test]
+fn controller_end_checks_are_located_for_phrases_patterns_and_pattern_defs() {
+    // Phrase: TimeRangeOutOfBounds located at the offending controller.
+    let phrase_source = "@project\n@track lead | instrument: synth/lead\n  @phrase p [1:1 - 2:1]\n    @5 cc64 127\n";
+    let document = parse_document(phrase_source, Default::default()).unwrap();
+    let diagnostic = document
+        .validation_diagnostics()
+        .into_iter()
+        .find(|diagnostic| {
+            matches!(
+                diagnostic.error,
+                ValidationError::TimeRangeOutOfBounds { .. }
+            )
+        })
+        .expect("phrase end diagnostic");
+    assert_eq!(
+        diagnostic.subject,
+        DiagnosticSubject::Located(oc_dsl::source_map::SourceSubject {
+            owner: oc_dsl::source_map::SourceOwner::Track(0),
+            part: SourcePart::Controller {
+                container: EventContainer::Phrase,
+                index: 0,
+                occurrence: 0,
+            },
+        })
+    );
+    assert_eq!(diagnostic.locate(&document), Some((4, 5)));
+
+    // Legacy inline drum pattern end check.
+    let pattern_source = "@project\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1 - 2:1]\n    @5 cc64 127\n";
+    let document = parse_document(pattern_source, Default::default()).unwrap();
+    let diagnostic = document
+        .validation_diagnostics()
+        .into_iter()
+        .find(|diagnostic| matches!(diagnostic.error, ValidationError::InvalidValue { ref field, .. } if field.ends_with("start_beat")))
+        .expect("pattern end diagnostic");
+    assert_eq!(diagnostic.locate(&document), Some((4, 5)));
+
+    // Top-level and in-track pattern definitions use their declared length.
+    for source in [
+        "@project\n@pattern riff | instrument: synth/lead, bars: 1\n  events:\n    @5 cc64 127\n",
+        "@project\n@track lead | instrument: synth/lead\n  @pattern riff | instrument: synth/lead, bars: 1\n    events:\n      @5 cc64 127\n",
+    ] {
+        let document = parse_document(source, Default::default()).unwrap();
+        let diagnostic = document
+            .validation_diagnostics()
+            .into_iter()
+            .find(|diagnostic| matches!(diagnostic.error, ValidationError::InvalidValue { ref field, .. } if field.ends_with("start_beat")))
+            .unwrap_or_else(|| panic!("pattern-def end diagnostic missing for {source}"));
+        assert!(diagnostic.locate(&document).is_some(), "{source}");
+    }
 }

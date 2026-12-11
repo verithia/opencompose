@@ -110,6 +110,22 @@ pub fn resolve_preset(definitions: &[PresetDef], name: &str) -> Result<PresetDef
     resolve_preset_with_layers(definitions, name).map(|resolved| resolved.preset)
 }
 
+/// Effective pitch-bend range in semitones for a preset, or the standard MIDI
+/// default when the preset omits it or names no preset.
+///
+/// This is the single resolution point shared by validation and MIDI export.
+pub fn bend_range_semitones(definitions: &[PresetDef], preset_name: Option<&str>) -> f64 {
+    preset_name
+        .and_then(|name| resolve_preset(definitions, name).ok())
+        .and_then(|preset| preset.bend_range)
+        .filter(|range| {
+            range.is_finite()
+                && *range > oc_device_schema::midi::BEND_RANGE_MIN_SEMITONES
+                && *range <= oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES
+        })
+        .unwrap_or(oc_device_schema::midi::DEFAULT_BEND_RANGE_SEMITONES)
+}
+
 /// Resolve every preset reference and inherited layer.
 pub fn resolve(project: &Project) -> Result<Project, String> {
     resolve_checked(project).map_err(|error| error.to_string())

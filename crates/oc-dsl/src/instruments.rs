@@ -269,6 +269,57 @@ pub fn default_patch_plugin(instrument: &InstrumentPath) -> Option<&'static str>
     patch_for(instrument).map(|patch| patch.plugin)
 }
 
+/// What kind of sound source a track or pattern plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    /// An audio clip host with no MIDI channel input.
+    Audio,
+    /// A built-in drum kit: MIDI notes and controllers but not pitched bends.
+    DrumKit,
+    /// The built-in pitched synth.
+    PitchedSynth,
+    /// A MIDI-only output instrument.
+    MidiOnly,
+    /// SoundFont, hosted plugin, sampler or another MIDI source.
+    MidiSource,
+}
+
+/// Classify a source from its instrument and resolved preset metadata.
+pub fn source_kind(
+    project: &Project,
+    preset_name: Option<&str>,
+    instrument: &InstrumentPath,
+) -> SourceKind {
+    if instrument.category.trim().eq_ignore_ascii_case("audio") {
+        return SourceKind::Audio;
+    }
+    if instrument.is_midi_only() {
+        return SourceKind::MidiOnly;
+    }
+    if let Some(preset) =
+        preset_name.and_then(|name| crate::preset::resolve_preset(&project.presets, name).ok())
+    {
+        if let Some(plugin) = preset.plugin.as_deref() {
+            if plugin == crate::DRUMKIT_PLUGIN_ID {
+                return SourceKind::DrumKit;
+            }
+            if plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID {
+                return SourceKind::PitchedSynth;
+            }
+        }
+        if preset.source.is_some() || preset.plugin.is_some() {
+            return SourceKind::MidiSource;
+        }
+    }
+    match default_patch_plugin(instrument) {
+        Some(plugin) if plugin == crate::DRUMKIT_PLUGIN_ID => SourceKind::DrumKit,
+        Some(plugin) if plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID => {
+            SourceKind::PitchedSynth
+        }
+        _ => SourceKind::MidiSource,
+    }
+}
+
 /// MIDI-only sources retain score data but cannot hide an authored audio source.
 pub fn validate_midi_only_source(
     project: &Project,

@@ -2307,7 +2307,8 @@ fn value_to_text(value: &ParamValue) -> String {
 fn parse_note_text(text: &str) -> Option<u8> {
     let text = text.trim();
     if let Ok(number) = text.parse::<f64>() {
-        return (0.0..=127.0)
+        return (f64::from(oc_device_schema::midi::SEVEN_BIT_MIN)
+            ..=f64::from(oc_device_schema::midi::SEVEN_BIT_MAX))
             .contains(&number)
             .then_some(number.round() as u8);
     }
@@ -2337,7 +2338,10 @@ fn parse_note_text(text: &str) -> Option<u8> {
     }
     let octave = text.get(index..)?.parse::<i32>().ok()?;
     let midi = (octave + 1) * 12 + semitone + accidental;
-    (0..=127).contains(&midi).then_some(midi as u8)
+    (i32::from(oc_device_schema::midi::SEVEN_BIT_MIN)
+        ..=i32::from(oc_device_schema::midi::SEVEN_BIT_MAX))
+        .contains(&midi)
+        .then_some(midi as u8)
 }
 
 fn source_position_seconds(position: &Position, pair: &Pair) -> Result<f64, ParseError> {
@@ -4313,17 +4317,25 @@ fn pedal_outside_phrase(pair: Pair) -> ParseError {
 // === Controller events and MIDI channels ===
 
 fn parse_midi_channel_text(text: &str, line: usize, col: usize) -> Result<u8, ParseError> {
-    match text.parse::<u32>() {
-        Ok(value) if (1..=16).contains(&value) => Ok(value as u8),
+    match text.parse::<u8>() {
+        Ok(value) if oc_device_schema::midi::is_channel(value) => Ok(value),
         Ok(_) => Err(ParseError::Syntax {
             line,
             col,
-            message: format!("MIDI channel {text} is outside 1..=16"),
+            message: format!(
+                "MIDI channel {text} is outside {}..={}",
+                oc_device_schema::midi::CHANNEL_MIN,
+                oc_device_schema::midi::CHANNEL_MAX
+            ),
         }),
         Err(_) => Err(ParseError::Syntax {
             line,
             col,
-            message: format!("MIDI channel must be an integer from 1 to 16, got `{text}`"),
+            message: format!(
+                "MIDI channel must be an integer from {} to {}, got `{text}`",
+                oc_device_schema::midi::CHANNEL_MIN,
+                oc_device_schema::midi::CHANNEL_MAX
+            ),
         }),
     }
 }
@@ -4372,11 +4384,20 @@ fn validate_7bit_value(pair: &Pair, label: &str) -> Result<u8, ParseError> {
         });
     }
     match text.parse::<i128>() {
-        Ok(value) if (0..=127).contains(&value) => Ok(value as u8),
+        Ok(value)
+            if value >= i128::from(oc_device_schema::midi::SEVEN_BIT_MIN)
+                && value <= i128::from(oc_device_schema::midi::SEVEN_BIT_MAX) =>
+        {
+            Ok(value as u8)
+        }
         Ok(_) => Err(ParseError::Syntax {
             line,
             col,
-            message: format!("{label} value {text} is outside 0..=127"),
+            message: format!(
+                "{label} value {text} is outside {}..={}",
+                oc_device_schema::midi::SEVEN_BIT_MIN,
+                oc_device_schema::midi::SEVEN_BIT_MAX
+            ),
         }),
         Err(_) => Err(ParseError::Syntax {
             line,
@@ -4411,17 +4432,21 @@ fn parse_cc_event(pair: Pair) -> Result<ControllerKind, ParseError> {
     let text = name.as_str();
     let digits = text.strip_prefix("cc").unwrap_or(text);
     let number = digits
-        .parse::<u32>()
+        .parse::<u8>()
         .ok()
-        .filter(|number| *number <= 127)
+        .filter(|number| oc_device_schema::midi::is_seven_bit(*number))
         .ok_or_else(|| ParseError::Syntax {
             line,
             col,
-            message: format!("unknown controller `{text}`: controller numbers are 0..=127"),
+            message: format!(
+                "unknown controller `{text}`: controller numbers are {}..={}",
+                oc_device_schema::midi::SEVEN_BIT_MIN,
+                oc_device_schema::midi::SEVEN_BIT_MAX
+            ),
         })?;
     let value = validate_7bit_value(&value, &format!("cc{number}"))?;
     Ok(ControllerKind::ControlChange {
-        controller: number as u8,
+        controller: number,
         value,
     })
 }
@@ -4447,14 +4472,17 @@ fn parse_bend_event(pair: Pair) -> Result<ControllerKind, ParseError> {
                     "bend raw value `{raw_text}` must be an integer from -8192 to 8191"
                 ),
             })?;
-            if !(i64::from(crate::controller::RAW_BEND_MIN)
-                ..=i64::from(crate::controller::RAW_BEND_MAX))
-                .contains(&raw)
+            if raw < i64::from(oc_device_schema::midi::PITCH_BEND_MIN)
+                || raw > i64::from(oc_device_schema::midi::PITCH_BEND_MAX)
             {
                 return Err(ParseError::Syntax {
                     line,
                     col: raw_col,
-                    message: format!("bend raw value {raw_text} is outside -8192..=8191"),
+                    message: format!(
+                        "bend raw value {raw_text} is outside {}..={}",
+                        oc_device_schema::midi::PITCH_BEND_MIN,
+                        oc_device_schema::midi::PITCH_BEND_MAX
+                    ),
                 });
             }
             Ok(ControllerKind::PitchBend {
@@ -4482,12 +4510,14 @@ fn parse_bend_event(pair: Pair) -> Result<ControllerKind, ParseError> {
                     message: format!("bend semitone value `{text}` must be finite"),
                 });
             }
-            if semitones.abs() > crate::controller::MAX_BEND_RANGE_SEMITONES {
+            if semitones.abs() > oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES {
                 return Err(ParseError::Syntax {
                     line,
                     col,
                     message: format!(
-                        "bend value `{text}` is outside the supported range -96st..=96st"
+                        "bend value `{text}` is outside the supported range -{}st..={}st",
+                        oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES,
+                        oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES
                     ),
                 });
             }
@@ -4518,7 +4548,11 @@ fn parse_poly_note(pair: &Pair) -> Result<Pitch, ParseError> {
             return Err(ParseError::Syntax {
                 line,
                 col,
-                message: format!("poly pressure note `{text}` is outside MIDI 0..=127"),
+                message: format!(
+                    "poly pressure note `{text}` is outside MIDI {}..={}",
+                    oc_device_schema::midi::SEVEN_BIT_MIN,
+                    oc_device_schema::midi::SEVEN_BIT_MAX
+                ),
             });
         }
         return Ok(pitch);
@@ -4531,19 +4565,33 @@ fn parse_poly_note(pair: &Pair) -> Result<Pitch, ParseError> {
         let number = text.parse::<i64>().map_err(|_| ParseError::Syntax {
             line,
             col,
-            message: format!("poly pressure note `{text}` is outside MIDI 0..=127"),
+            message: format!(
+                "poly pressure note `{text}` is outside MIDI {}..={}",
+                oc_device_schema::midi::SEVEN_BIT_MIN,
+                oc_device_schema::midi::SEVEN_BIT_MAX
+            ),
         })?;
-        if !(0..=127).contains(&number) {
+        if number < i64::from(oc_device_schema::midi::SEVEN_BIT_MIN)
+            || number > i64::from(oc_device_schema::midi::SEVEN_BIT_MAX)
+        {
             return Err(ParseError::Syntax {
                 line,
                 col,
-                message: format!("poly pressure note `{text}` is outside MIDI 0..=127"),
+                message: format!(
+                    "poly pressure note `{text}` is outside MIDI {}..={}",
+                    oc_device_schema::midi::SEVEN_BIT_MIN,
+                    oc_device_schema::midi::SEVEN_BIT_MAX
+                ),
             });
         }
         return Pitch::from_midi(number as u8).ok_or_else(|| ParseError::Syntax {
             line,
             col,
-            message: format!("poly pressure note `{text}` is outside MIDI 0..=127"),
+            message: format!(
+                "poly pressure note `{text}` is outside MIDI {}..={}",
+                oc_device_schema::midi::SEVEN_BIT_MIN,
+                oc_device_schema::midi::SEVEN_BIT_MAX
+            ),
         });
     }
     Err(ParseError::Syntax {
@@ -4583,7 +4631,6 @@ fn parse_controller_event(
     let mut position = None;
     let mut kind = None;
     let mut channel = None;
-    let mut modifiers = Vec::new();
     for child in pair.into_inner() {
         if child.line_col().0 != line {
             let (child_line, child_col) = child.line_col();
@@ -4629,8 +4676,7 @@ fn parse_controller_event(
                         let mut gm = attr.into_inner();
                         let key_pair = gm.next().expect("attribute key");
                         let (key_line, key_col) = key_pair.line_col();
-                        let key = key_pair.as_str().to_string();
-                        let val = parse_param_value(gm.next().expect("attribute value"));
+                        let key = key_pair.as_str();
                         if key == "channel" {
                             return Err(ParseError::Syntax {
                                 line: key_line,
@@ -4639,7 +4685,13 @@ fn parse_controller_event(
                                     .into(),
                             });
                         }
-                        modifiers.push((key, val));
+                        return Err(ParseError::Syntax {
+                            line: key_line,
+                            col: key_col,
+                            message: format!(
+                                "unknown controller attribute `{key}`: only `ch=` is accepted on a controller event"
+                            ),
+                        });
                     }
                     _ => {}
                 }
@@ -4657,7 +4709,6 @@ fn parse_controller_event(
         position,
         channel,
         kind,
-        modifiers,
     })
 }
 
@@ -6927,7 +6978,6 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
     let mut pedals = Vec::new();
     let mut hairpins = Vec::new();
     let mut controllers = Vec::new();
-    let mut loose_controller_cursor = 0.0;
     let mut hits = Vec::new();
     let effects = Vec::new();
     let placement_bpm = env.base_tempo();
@@ -7005,14 +7055,11 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
                                 let h = evt.into_inner().next().unwrap();
                                 match h.as_rule() {
                                     Rule::controller_event => {
-                                        let mut controller =
-                                            parse_controller_event(h, env, placement_bpm)?;
-                                        if controller.position.is_none() {
-                                            controller.start_beat = loose_controller_cursor;
-                                        }
-                                        loose_controller_cursor =
-                                            loose_controller_cursor.max(controller.start_beat);
-                                        controllers.push(controller);
+                                        return Err(unsupported(
+                                            h,
+                                            "controller events belong in `events:`: `hits:` keeps drum one-shots only"
+                                                .into(),
+                                        ));
                                     }
                                     Rule::hit_event => hits.push(parse_hit_event(h)?),
                                     Rule::pedal_in_hits => return Err(pedal_in_hits(h)),
