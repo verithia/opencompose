@@ -675,7 +675,7 @@ Every result is clamped to the normalized 0..1 parameter domain.
 | Name | Input | Mapping |
 | --- | --- | --- |
 | `linear` | normalized 0..1 | `y = x` |
-| `inverted` | normalized 0..1 | `y = 1 - x` |
+| `inverse` | normalized 0..1 | `y = 1 - x` |
 | `exponential` | normalized 0..1 | `y = x²` |
 | `logarithmic` | normalized 0..1 | `y = √x` |
 | `midi_unit` | raw 0..127 | `y = raw / 127` |
