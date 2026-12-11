@@ -392,6 +392,29 @@ export interface ClipEnvelopeTiming {
   warpMarkers: AudioWarpMarker[];
 }
 
+/** Effective processed-duration / original-duration ratio for a clip. */
+export function clipDurationRatio(
+  clip: AudioClip,
+  durationSeconds: number,
+  mediaSeconds: number,
+): number {
+  const bypass = clip.bypass_processing || clip.stretch_mode === "off";
+  if (bypass) return 1;
+  if (clip.tempo_follow && mediaSeconds > 0) return durationSeconds / mediaSeconds;
+  return clip.stretch ?? 1;
+}
+
+/** Whether the clip's envelope window can be evaluated from known metadata. */
+export function clipEnvelopeTimingReady(
+  clip: AudioClip,
+  durationSeconds: number,
+  mediaSeconds: number,
+): boolean {
+  if (!(durationSeconds > 1e-9)) return false;
+  if (clip.tempo_follow && !(mediaSeconds > 0)) return false;
+  return true;
+}
+
 /** Build the same destination-to-file map the engine uses for a clip. */
 export function clipEnvelopeTimingFor(
   clip: AudioClip,
@@ -399,12 +422,10 @@ export function clipEnvelopeTimingFor(
   mediaSeconds: number,
   warpMarkers?: AudioWarpMarker[],
 ): ClipEnvelopeTiming {
-  const bypass = clip.bypass_processing || clip.stretch_mode === "off";
-  const ratio = bypass
-    ? 1
-    : clip.tempo_follow && mediaSeconds > 0
-      ? durationSeconds / mediaSeconds
-      : (clip.stretch ?? 1);
+  const ratio = clipEnvelopeTimingReady(clip, durationSeconds, mediaSeconds)
+    || !clip.tempo_follow
+    ? clipDurationRatio(clip, durationSeconds, mediaSeconds)
+    : 1;
   const markers = warpMarkers ?? clip.warp_markers ?? [];
   const last = markers.at(-1);
   const contentSeconds = mediaSeconds > 0
@@ -456,17 +477,15 @@ function processedFromSourceSeconds(timing: ClipEnvelopeTiming, source: number):
 }
 
 function placementSliceSeconds(timing: ClipEnvelopeTiming): number {
-  if (timing.loopSeconds > 0) return timing.loopSeconds;
-  return Math.max(
-    0,
-    Math.min(timing.durationSeconds, timing.contentSeconds - timing.offsetSeconds),
-  );
+  const available = Math.max(0, timing.contentSeconds - timing.offsetSeconds);
+  if (timing.loopSeconds > 0) return Math.min(timing.loopSeconds, available);
+  return Math.max(0, Math.min(timing.durationSeconds, available));
 }
 
 /** Original-file seconds of an output-time position inside the clip. */
 export function clipEnvelopeSourceAt(timing: ClipEnvelopeTiming, outputSeconds: number): number {
-  const loop = timing.loopSeconds > 0 ? timing.loopSeconds : 0;
   const slice = placementSliceSeconds(timing);
+  const loop = timing.loopSeconds > 0 ? slice : 0;
   const time = Math.max(0, outputSeconds);
   const logical = loop > 0 ? time % loop : Math.min(time, slice);
   const processed = timing.reverse
@@ -481,8 +500,8 @@ export function clipEnvelopeOutputFraction(
   sourceSeconds: number,
 ): number {
   if (timing.durationSeconds <= 0) return 0;
-  const loop = timing.loopSeconds > 0 ? timing.loopSeconds : 0;
   const slice = placementSliceSeconds(timing);
+  const loop = timing.loopSeconds > 0 ? slice : 0;
   const processed = processedFromSourceSeconds(timing, sourceSeconds);
   const within = loop > 0
     ? Math.max(0, Math.min(loop, processed - timing.offsetSeconds))

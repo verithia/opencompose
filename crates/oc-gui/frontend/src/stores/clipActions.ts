@@ -32,6 +32,7 @@ import {
   CLIP_GAIN_MIN_DB,
   clipEnvelopeSourceBounds,
   clipEnvelopeTimingFor,
+  clipEnvelopeTimingReady,
   formatClipGain,
 } from "../utils/waveform";
 import { createProjectClock } from "../utils/projectClock";
@@ -760,7 +761,7 @@ function audioMenu(ref: ClipRef): ContextMenuItem[] {
   const envelopeBounds = clipEnvelopeSourceBounds(
     clipEnvelopeTimingFor(clip, clipSeconds, mediaSeconds),
   );
-  const envelopeWindowValid = clipSeconds > 1e-9
+  const envelopeWindowValid = clipEnvelopeTimingReady(clip, clipSeconds, mediaSeconds)
     && envelopeBounds.end > envelopeBounds.start + 1e-9;
   const document = store.documentIdentity();
   const revision = store.projectRevision;

@@ -203,4 +203,48 @@ describe("clip envelope paint", () => {
     };
     expect(span(50)).toBeLessThan(span(0) * 0.2);
   });
+
+  it("caps a loop slice at the media length left after the offset", () => {
+    const timing: ClipEnvelopeTiming = {
+      offsetSeconds: 1,
+      loopSeconds: 2,
+      durationSeconds: 4,
+      contentSeconds: 2.5,
+      reverse: false,
+      ratio: 1,
+      warpMarkers: [],
+    };
+    expect(clipEnvelopeSourceAt(timing, 1.75)).toBeCloseTo(1.25, 9);
+  });
+
+  it("draws held edges and interpolates an outside point in the overlay", () => {
+    const base = lastPath(paint({
+      durationSeconds: 4,
+      offsetSeconds: 0,
+      durationRatio: 1,
+      contentSeconds: 4,
+      gainEnvelope: [
+        { position: 0.5, gain_db: -6 },
+        { position: 1.5, gain_db: -12 },
+      ],
+    }));
+    expect(base[0]).toEqual({ op: "moveTo", x: 0, y: gainLineY(-6, 40) });
+    expect(base.at(-1)?.y).toBeCloseTo(gainLineY(-12, 40), 6);
+
+    const withOutside = lastPath(paint({
+      durationSeconds: 4,
+      offsetSeconds: 0,
+      durationRatio: 1,
+      contentSeconds: 4,
+      gainEnvelope: [
+        { position: 0.5, gain_db: -6 },
+        { position: 1.5, gain_db: -12 },
+        { position: 5, gain_db: 12 },
+      ],
+    }));
+    expect(withOutside[0].y).toBeCloseTo(gainLineY(-6, 40), 6);
+    const endDb = -12 + ((4 - 1.5) / (5 - 1.5)) * 24;
+    expect(withOutside.at(-1)?.y).toBeCloseTo(gainLineY(endDb, 40), 6);
+    expect(withOutside.at(-1)?.y).not.toBeCloseTo(gainLineY(12, 40), 3);
+  });
 });

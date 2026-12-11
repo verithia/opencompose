@@ -108,6 +108,19 @@ async function mount(
   return view;
 }
 
+function dbPercent(db: number): number {
+  const clamped = Math.max(-60, Math.min(24, db));
+  return ((24 - clamped) / 84) * 100;
+}
+
+function envelopePolyline(): { x: number; y: number }[] {
+  const points = document.querySelector(".gain-env-line polyline")?.getAttribute("points") ?? "";
+  return points.trim().split(/\s+/).filter(Boolean).map((pair) => {
+    const [x, y] = pair.split(",").map(Number);
+    return { x, y };
+  });
+}
+
 beforeEach(() => {
   invokeMock.mockClear();
   resetPeaks();
@@ -466,5 +479,86 @@ describe("gain envelope window", () => {
     fireEvent.click(add);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(getLastCallArgs("set_audio_clip_envelope")).toBeUndefined();
+  });
+
+  it("draws held segments from the clip edges to the first and last points", async () => {
+    await mount([
+      { position: 0.5, gain_db: -6 },
+      { position: 1.5, gain_db: -12 },
+    ]);
+    fireEvent.click(document.querySelector('[data-tab="env"]') as HTMLElement);
+    await waitFor(() => expect(envelopePolyline().length).toBeGreaterThan(1));
+    const path = envelopePolyline();
+    expect(path[0].x).toBeCloseTo(0, 6);
+    expect(path[0].y).toBeCloseTo(dbPercent(-6), 6);
+    expect(path.at(-1)?.x).toBeCloseTo(100, 6);
+    expect(path.at(-1)?.y).toBeCloseTo(dbPercent(-12), 6);
+  });
+
+  it("evaluates edge gains from the envelope and keeps outside points non-draggable", async () => {
+    await mount(
+      [
+        { position: 0, gain_db: 12 },
+        { position: 1, gain_db: -6 },
+        { position: 2, gain_db: -12 },
+        { position: 5, gain_db: 12 },
+        { position: 6, gain_db: -24 },
+      ],
+      { offset_seconds: 0.5 },
+      8 * 48_000,
+    );
+    fireEvent.click(document.querySelector('[data-tab="env"]') as HTMLElement);
+    await waitFor(() =>
+      expect(document.querySelectorAll("[data-envelope-outside-point]")).toHaveLength(3));
+    expect(document.querySelectorAll("[data-envelope-point]")).toHaveLength(2);
+    const outside = document.querySelectorAll("[data-envelope-outside-point]");
+    expect(outside[0].tagName).toBe("SPAN");
+    fireEvent.pointerDown(outside[0], { button: 0, pointerId: 1, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 50, clientY: 50 });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 50, clientY: 50 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(getLastCallArgs("set_audio_clip_envelope")).toBeUndefined();
+    const path = envelopePolyline();
+    // Window starts at source 0.5: between @0 (12 dB) and @1 (-6 dB) = 3 dB.
+    expect(path[0].x).toBeCloseTo(0, 6);
+    expect(path[0].y).toBeCloseTo(dbPercent(3), 5);
+    expect(path[0].y).not.toBeCloseTo(dbPercent(12), 3);
+    // Window ends at source 4.25: between @2 (-12 dB) and @5 (12 dB) = 6 dB.
+    expect(path.at(-1)?.x).toBeCloseTo(100, 6);
+    expect(path.at(-1)?.y).toBeCloseTo(dbPercent(6), 5);
+    expect(path.at(-1)?.y).not.toBeCloseTo(dbPercent(12), 3);
+  });
+
+  it("uses interpolation at the clip end when an outside point follows the window", async () => {
+    await mount([
+      { position: 0.5, gain_db: -6 },
+      { position: 1.5, gain_db: -12 },
+      { position: 5, gain_db: 12 },
+    ]);
+    fireEvent.click(document.querySelector('[data-tab="env"]') as HTMLElement);
+    await waitFor(() =>
+      expect(document.querySelectorAll("[data-envelope-outside-point]")).toHaveLength(1));
+    const path = envelopePolyline();
+    expect(path[0].y).toBeCloseTo(dbPercent(-6), 6);
+    const endDb = -12 + ((3.75 - 1.5) / (5 - 1.5)) * 24;
+    expect(path.at(-1)?.y).toBeCloseTo(dbPercent(endDb), 5);
+    expect(path.at(-1)?.y).not.toBeCloseTo(dbPercent(12), 3);
+  });
+
+  it("keeps tempo-follow editing disabled until peaks are available", async () => {
+    await mount(undefined, { tempo_follow: true, stretch: 1 });
+    fireEvent.click(document.querySelector('[data-tab="env"]') as HTMLElement);
+    const add = document.querySelector(".gain-env-add") as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    fireEvent.click(add);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(getLastCallArgs("set_audio_clip_envelope")).toBeUndefined();
+  });
+
+  it("enables tempo-follow editing once peaks provide the media length", async () => {
+    await mount(undefined, { tempo_follow: true, stretch: 1 }, 8 * 48_000);
+    fireEvent.click(document.querySelector('[data-tab="env"]') as HTMLElement);
+    await waitFor(() =>
+      expect((document.querySelector(".gain-env-add") as HTMLButtonElement).disabled).toBe(false));
   });
 });

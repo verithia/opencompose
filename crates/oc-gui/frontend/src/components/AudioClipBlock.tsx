@@ -12,6 +12,7 @@ import {
   CLIP_GAIN_MAX_DB,
   CLIP_GAIN_MIN_DB,
   MIN_FADE_SECONDS,
+  clipDurationRatio,
   formatClipGain,
   formatClipSeconds,
   gainAtY,
@@ -255,13 +256,8 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
         : null;
 
   const processingBypassed = () => props.clip.bypass_processing || props.clip.stretch_mode === "off";
-  const durationRatio = (mediaSeconds: number) => {
-    if (processingBypassed()) return 1;
-    if (props.clip.tempo_follow && mediaSeconds > 0) {
-      return clipDurationSeconds() / mediaSeconds;
-    }
-    return props.clip.stretch ?? 1;
-  };
+  const durationRatio = (mediaSeconds: number) =>
+    clipDurationRatio(props.clip, clipDurationSeconds(), mediaSeconds);
   const warpMarkers = () => processingBypassed() ? [] : props.clip.warp_markers ?? [];
   const stretchPreview = () => session()?.mode === "stretch-end" && !props.clip.bypass_processing && clipDurationSeconds() > 0
     ? durationSeconds() / clipDurationSeconds() : 1;
