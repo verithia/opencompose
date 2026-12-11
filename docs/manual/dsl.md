@@ -816,18 +816,21 @@ the instrument. The SoundFont player reads `dynamic_layers: off` from it (see
 
 | Key | Values | Default |
 |---|---|---|
-| `vol=` | dB, `-120`…`+24` | 0 dB |
-| `pan=` | `-1.0`…`1.0` | 0 |
+| `vol:` | dB, `-120`…`+24` | 0 dB |
+| `pan:` | `-1.0`…`1.0` | 0 |
+| `pan_law:` | `auto` or `balance` | auto |
 | `send(bus: level)` | `%`, number or dB, up to +12 dB | none |
-| `send(bus: level, pre)` | `pre` or `post` | post-fader |
+| `send(bus: level, pre)` / `post` | tap before or after the fader | post-fader |
 | `send(bus: level, pan: x)` | `-1.0`…`1.0` | 0 |
 | `send(owner.outN->bus: level)` | plugin auxiliary output, N ≥ 2 | n/a |
-| `mute=` / `solo=` | boolean | false |
-| `output=` | bus name (exclusive main route) | master |
-| `polarity=` | `invert`, `normal`, `true`, `false` | normal |
-| `solo_safe=` | boolean | false |
-| `display_name=` | quoted string, 1–64 chars | track name |
-| `color=` | quoted CSS colour | palette |
+| `output:` | bus name (exclusive main route) | master |
+| `polarity:` | `invert`, `normal`, `true`, `false` | normal |
+| `solo_safe:` | boolean | false |
+| `display_name:` | quoted string, 1–64 chars | track name |
+| `smart_disable:` | boolean | true |
+
+`mute` is a track header flag; solo is live preview state and is not written
+to the DSL. Colour is a track header property, not a mix property.
 
 `display_name` and `color` only change how the track looks. The track name
 remains the routing identity. See [Mixer routing](../mixer-routing.md).
@@ -916,8 +919,8 @@ name in the same place share one block; choose a part to edit its notes.
   gain: -3dB
   gain_envelope: // relative to gain, original-file seconds
     @0.25s 0dB
-    @4.25s -6dB
-    @8.25s 0dB
+    @1.25s -6dB
+    @2s 0dB
   fade_in: 5ms
   fade_out: 1.5s
   crossfade: 10ms
@@ -941,7 +944,7 @@ name in the same place share one block; choose a part to edit its notes.
 | `playlist_lane:` | one-based audio playlist row; does not change the mixer track | absent |
 | `offset:` | seconds trimmed from the start of the (stretched) media | 0 |
 | `gain:` | clip gain in dB | 0 |
-| `gain_envelope:` | optional source-time points in original-file seconds, relative to `gain:`; first at the clip source start, last at its source end | absent |
+| `gain_envelope:` | optional source-time points in original-file seconds, relative to `gain:`; points outside the played window are held at the nearest point | absent |
 | `fade_in:` / `fade_out:` | linear fades in seconds | 0 |
 | `crossfade:` | equal-power fade at the head and tail, in seconds | 0 |
 | `stretch:` | time-stretch factor, `1.0` leaves unprocessed audio unchanged; allowed range `0.25`–`4.0` | 1.0 |
@@ -955,8 +958,11 @@ name in the same place share one block; choose a part to edit its notes.
 | `take:` | one-based pass number inside `take_group` | absent |
 | `mute` | flag that keeps the clip and its media but contributes no audio; the engine skips it like an absent clip | absent |
 
-While stretch is active, `offset` is measured in output time. With
-`tempo_follow`, a tempo change changes the ratio.
+`offset:` and `loop:` are measured on the processed timeline, which is output
+seconds while stretch or `tempo_follow` is active. A `gain_envelope:` point is
+in original-file seconds. The engine maps a destination frame through offset,
+loop and reverse on the processed timeline, then through the active
+stretch/tempo-follow ratio and warp anchors back to original-file seconds.
 
 Warp times are measured from the media origin, before the offset. The anchors
 follow an implicit `0s -> 0s`, must increase on both axes, and the explicit

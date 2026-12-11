@@ -60,8 +60,8 @@ for a note-driven track.
   gain: -3dB
   gain_envelope:
     @0.25s 0dB
-    @4.25s -6dB
-    @8.25s 0dB
+    @1.25s -6dB
+    @2s 0dB
   fade_in: 5ms
   fade_out: 1.5s
   pitch: -2st
@@ -105,9 +105,10 @@ for a note-driven track.
 Rules enforced by `oc_dsl::validate`:
 
 - names are unique; the destination track must exist;
-- `gain_envelope` is either absent or has at least two source-time points,
-  starting at the clip source start and ending at its source end, with strictly
-  ascending positions in original-file seconds and finite gains;
+- `gain_envelope` is either absent or has at least two source-time points in
+  original-file seconds with finite, non-negative, strictly ascending positions
+  and finite gains; points outside the played window are kept and the nearest
+  gain holds at the edges;
 - `file` is non-empty and relative to the project (absolute paths are rejected
   in DSL documents; the engine API still accepts them);
 - offset, loop, fades and crossfade are finite and non-negative, gain is finite;

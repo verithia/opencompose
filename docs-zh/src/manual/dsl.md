@@ -529,18 +529,20 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 
 | 键 | 取值 | 默认 |
 |---|---|---|
-| `vol=` | dB，`-120`…`+24` | 0 dB |
-| `pan=` | `-1.0`…`1.0` | 0 |
+| `vol:` | dB，`-120`…`+24` | 0 dB |
+| `pan:` | `-1.0`…`1.0` | 0 |
+| `pan_law:` | `auto` 或 `balance` | auto |
 | `send(bus: level)` | `%`、数字或 dB，最高 +12 dB | 无 |
-| `send(bus: level, pre)` | `pre` 或 `post` | 推子后 |
+| `send(bus: level, pre)` / `post` | 推子前或推子后取信号 | 推子后 |
 | `send(bus: level, pan: x)` | `-1.0`…`1.0` | 0 |
 | `send(owner.outN->bus: level)` | 插件辅助输出，N ≥ 2 | 不适用 |
-| `mute=` / `solo=` | 布尔值 | false |
-| `output=` | 总线名称（独占的主路由） | master |
-| `polarity=` | `invert`、`normal`、`true`、`false` | normal |
-| `solo_safe=` | 布尔值 | false |
-| `display_name=` | 带引号的字符串，1–64 个字符 | 轨道名称 |
-| `color=` | 带引号的 CSS 颜色 | 调色板 |
+| `output:` | 总线名称（独占的主路由） | master |
+| `polarity:` | `invert`、`normal`、`true`、`false` | normal |
+| `solo_safe:` | 布尔值 | false |
+| `display_name:` | 带引号的字符串，1–64 个字符 | 轨道名称 |
+| `smart_disable:` | 布尔值 | true |
+
+`mute` 是轨道头部旗标；独奏是实时预览状态，不写进 DSL。颜色是轨道头部属性，不属于混音属性。
 
 `display_name` 和 `color` 只改变轨道的显示，轨道名称仍是路由标识。见[混音器路由](../mixer-routing.md)。
 
@@ -600,8 +602,8 @@ effects:
   gain: -3dB
   gain_envelope: // relative to gain, original-file seconds
     @0.25s 0dB
-    @4.25s -6dB
-    @8.25s 0dB
+    @1.25s -6dB
+    @2s 0dB
   fade_in: 5ms
   fade_out: 1.5s
   crossfade: 10ms
@@ -625,7 +627,7 @@ effects:
 | `playlist_lane:` | 从 1 开始的音频播放列表行号；不改变混音轨道 | 无 |
 | `offset:` | 从（伸缩后的）媒体开头裁掉的秒数 | 0 |
 | `gain:` | 片段增益，单位 dB | 0 |
-| `gain_envelope:` | 可选的原文件时间点（秒），相对于 `gain:`；第一个点在片段源起点，最后一个点在源终点 | 无 |
+| `gain_envelope:` | 可选的原文件时间点（秒），相对于 `gain:`；播放窗口之外的点保留，并按最近点保持增益 | 无 |
 | `fade_in:` / `fade_out:` | 线性淡入淡出，单位秒 | 0 |
 | `crossfade:` | 片段首尾的等功率淡变，单位秒 | 0 |
 | `stretch:` | 时间伸缩系数，`1.0` 时未处理的音频保持不变；允许范围 `0.25`–`4.0` | 1.0 |
@@ -639,7 +641,7 @@ effects:
 | `take:` | `take_group` 内从 1 开始的遍次号 | 无 |
 | `mute` | 保留片段及其媒体但不输出音频的旗标；引擎像对待不存在的片段一样跳过它 | 无 |
 
-启用伸缩时，`offset` 以输出时间计量。开启 `tempo_follow` 时，速度变化会改变伸缩比。
+`offset:` 和 `loop:` 在处理后时间线上计量，启用伸缩或 `tempo_follow` 时就是输出秒。`gain_envelope:` 的点使用原文件秒。引擎把目标帧依次经过处理后时间线上的 offset、loop 与 reverse，再经过当前 stretch/tempo-follow 比例和 warp 锚点换回原文件秒。
 
 变形（warp）时间从媒体起点算起，在偏移之前计量。锚点接在隐含的 `0s -> 0s` 之后，在两条轴上都必须递增；最后一个锚点之后使用显式的伸缩比。使用 warp 时必须关闭 `tempo_follow`。
 
