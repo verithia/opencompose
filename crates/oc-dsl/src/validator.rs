@@ -794,8 +794,19 @@ fn validate_project_properties(properties: &ProjectProperties, errors: &mut Vec<
         if let Some(range) = mpe.upper {
             validate_mpe_range("mpe.upper", range, 1, 15, errors);
         }
-        if let Some(bend_range) = mpe.bend_range {
-            validate_finite_range("mpe.bend_range", bend_range, 0.0, 96.0, errors);
+        if let Some(bend_range) = mpe.bend_range
+            && (!bend_range.is_finite()
+                || bend_range <= oc_device_schema::midi::BEND_RANGE_MIN_SEMITONES
+                || bend_range > oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES)
+        {
+            errors.push(ValidationError::InvalidValue {
+                field: "mpe.bend_range".to_string(),
+                value: format!(
+                    "{bend_range} must be above {} and at most {} semitones",
+                    oc_device_schema::midi::BEND_RANGE_MIN_SEMITONES,
+                    oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES
+                ),
+            });
         }
         if let (Some(lower), Some(upper)) = (mpe.lower, mpe.upper) {
             let lower_high = lower.first.max(lower.last);
@@ -2744,27 +2755,6 @@ fn validate_phrase(
                 break;
             }
         }
-        for (index, controller) in phrase.controllers.iter().enumerate() {
-            if controller.start_beat > beats + 0.000_1 {
-                let subject = SourceSubject {
-                    owner,
-                    part: SourcePart::Controller {
-                        container: EventContainer::Phrase,
-                        index: phrase_index,
-                        occurrence: index,
-                    },
-                };
-                emissions.push(
-                    errors,
-                    ValidationError::TimeRangeOutOfBounds {
-                        track: track.to_string(),
-                        phrase: phrase.name.clone(),
-                    },
-                    subject,
-                );
-                break;
-            }
-        }
     }
     for event in &phrase.events {
         validate_note_event(
@@ -2786,7 +2776,7 @@ fn validate_phrase(
         &phrase.controllers,
         source,
         Some((owner, EventContainer::Phrase, phrase_index)),
-        None,
+        phrase_beats,
         errors,
         emissions,
     );

@@ -840,19 +840,49 @@ fn controller_value_conversions_return_typed_errors() {
 }
 
 #[test]
+fn controller_tie_order_needs_no_epsilon_tolerance() {
+    let source = "@project\n@track lead | instrument: synth/lead\n  @phrase p [1:1 - 2:1]\n    @0.5 C4 q\n    @0.5 cc64 127\n";
+    let project = parse(source).unwrap();
+    let text = serialize(&project);
+    let body: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("cc64") || line.contains("C4"))
+        .collect();
+    assert_eq!(body, vec!["    @0.5 cc64 127", "    @0.5 C4 q"], "{text}");
+    assert_eq!(parse(&text).unwrap(), project);
+    assert_eq!(serialize(&parse(&text).unwrap()), text);
+}
+
+#[test]
+fn non_positive_bend_ranges_are_validation_errors() {
+    for range in [0.0, -1.0, 97.0] {
+        let mut project =
+            parse("@project\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n")
+                .unwrap();
+        project.presets[0].bend_range = Some(range);
+        let errors = validate(&project).unwrap_err();
+        assert!(
+            errors.iter().any(|error| matches!(error, ValidationError::InvalidValue { field, .. } if field.ends_with("bend_range"))),
+            "{range}: {errors:?}"
+        );
+    }
+    let project = parse("@project\n  mpe: { bend_range: 0 }\n").unwrap();
+    let errors = validate(&project).unwrap_err();
+    assert!(
+        errors.iter().any(|error| matches!(error, ValidationError::InvalidValue { field, .. } if field == "mpe.bend_range")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn controller_end_checks_are_located_for_phrases_patterns_and_pattern_defs() {
-    // Phrase: TimeRangeOutOfBounds located at the offending controller.
+    // Phrase: same located InvalidValue start_beat kind as patterns.
     let phrase_source = "@project\n@track lead | instrument: synth/lead\n  @phrase p [1:1 - 2:1]\n    @5 cc64 127\n";
     let document = parse_document(phrase_source, Default::default()).unwrap();
     let diagnostic = document
         .validation_diagnostics()
         .into_iter()
-        .find(|diagnostic| {
-            matches!(
-                diagnostic.error,
-                ValidationError::TimeRangeOutOfBounds { .. }
-            )
-        })
+        .find(|diagnostic| matches!(diagnostic.error, ValidationError::InvalidValue { ref field, .. } if field.ends_with("start_beat")))
         .expect("phrase end diagnostic");
     assert_eq!(
         diagnostic.subject,

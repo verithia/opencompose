@@ -263,6 +263,33 @@ static DRUMS: Patch = Patch {
     sound: Sound::DrumKit,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstrumentFamily {
+    Audio,
+    Keys,
+    Bass,
+    Strings,
+    Guitar,
+    Brass,
+    Lead,
+    Drums,
+    Unknown,
+}
+
+fn instrument_family(instrument: &InstrumentPath) -> InstrumentFamily {
+    match instrument.category.trim().to_ascii_lowercase().as_str() {
+        "audio" => InstrumentFamily::Audio,
+        "piano" | "keys" => InstrumentFamily::Keys,
+        "bass" => InstrumentFamily::Bass,
+        "organ" | "strings" | "pad" | "vocal" | "woodwinds" => InstrumentFamily::Strings,
+        "guitar" | "percussion" => InstrumentFamily::Guitar,
+        "brass" => InstrumentFamily::Brass,
+        "lead" | "synth" | "fx" => InstrumentFamily::Lead,
+        "drums" | "drumkit" | "kit" => InstrumentFamily::Drums,
+        _ => InstrumentFamily::Unknown,
+    }
+}
+
 /// Plugin the default patch for a bare instrument family uses, without adding
 /// it to a document. Validation needs it to know what the track will play.
 pub fn default_patch_plugin(instrument: &InstrumentPath) -> Option<&'static str> {
@@ -290,7 +317,8 @@ pub fn source_kind(
     preset_name: Option<&str>,
     instrument: &InstrumentPath,
 ) -> SourceKind {
-    if instrument.category.trim().eq_ignore_ascii_case("audio") {
+    let family = instrument_family(instrument);
+    if family == InstrumentFamily::Audio {
         return SourceKind::Audio;
     }
     if instrument.is_midi_only() {
@@ -311,12 +339,16 @@ pub fn source_kind(
             return SourceKind::MidiSource;
         }
     }
-    match default_patch_plugin(instrument) {
-        Some(plugin) if plugin == crate::DRUMKIT_PLUGIN_ID => SourceKind::DrumKit,
-        Some(plugin) if plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID => {
-            SourceKind::PitchedSynth
-        }
-        _ => SourceKind::MidiSource,
+    match family {
+        InstrumentFamily::Drums => SourceKind::DrumKit,
+        InstrumentFamily::Keys
+        | InstrumentFamily::Bass
+        | InstrumentFamily::Strings
+        | InstrumentFamily::Guitar
+        | InstrumentFamily::Brass
+        | InstrumentFamily::Lead => SourceKind::PitchedSynth,
+        InstrumentFamily::Audio => SourceKind::Audio,
+        InstrumentFamily::Unknown => SourceKind::MidiSource,
     }
 }
 
@@ -445,22 +477,21 @@ pub(crate) fn track_instrument<'a>(
 
 fn known(instrument: &InstrumentPath) -> bool {
     !matches!(
-        instrument.category.trim().to_ascii_lowercase().as_str(),
-        "" | "unknown" | "audio"
+        instrument_family(instrument),
+        InstrumentFamily::Unknown | InstrumentFamily::Audio
     )
 }
 
 fn patch_for(instrument: &InstrumentPath) -> Option<&'static Patch> {
-    let category = instrument.category.trim().to_ascii_lowercase();
-    let patch = match category.as_str() {
-        "piano" | "keys" => &KEYS,
-        "bass" => &BASS,
-        "organ" | "strings" | "pad" | "vocal" | "woodwinds" => &STRINGS,
-        "guitar" | "percussion" => &GUITAR,
-        "brass" => &BRASS,
-        "lead" | "synth" | "fx" => &LEAD,
-        "drums" | "drumkit" | "kit" => &DRUMS,
-        _ => return None,
+    let patch = match instrument_family(instrument) {
+        InstrumentFamily::Keys => &KEYS,
+        InstrumentFamily::Bass => &BASS,
+        InstrumentFamily::Strings => &STRINGS,
+        InstrumentFamily::Guitar => &GUITAR,
+        InstrumentFamily::Brass => &BRASS,
+        InstrumentFamily::Lead => &LEAD,
+        InstrumentFamily::Drums => &DRUMS,
+        InstrumentFamily::Audio | InstrumentFamily::Unknown => return None,
     };
     Some(patch)
 }
