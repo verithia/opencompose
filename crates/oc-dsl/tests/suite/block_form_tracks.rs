@@ -123,7 +123,7 @@ fn track_engine_property_stays_unsupported() {
 
 #[test]
 fn track_mix_subblock_uses_colon_properties_and_does_not_swallow_neighbors() {
-    let inline = "@project \"Mix\"\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB, pan: 0.1, output: main_bus, send(space: 25%, pre, pan: 0.5)\n  effects:\n    - eq: low_shelf=-3dB\n  engine_params: {filter.cutoff: 1400Hz}\n";
+    let inline = "@project \"Mix\"\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB, pan: 0.1, output: main_bus, send(space: {level: 25%, tap: pre, pan: 0.5})\n  effects:\n    - eq: low_shelf=-3dB\n  engine_params: {filter.cutoff: 1400Hz}\n";
     let (project, text) = semantic_round_trip(inline);
     let track = &project.tracks[0];
     assert_eq!(track.mix.volume_db, -3.0);
@@ -142,7 +142,10 @@ fn track_mix_subblock_uses_colon_properties_and_does_not_swallow_neighbors() {
     assert!(text.contains("vol: -3dB"), "{text}");
     assert!(text.contains("pan: 0.1"), "{text}");
     assert!(text.contains("output: main_bus"), "{text}");
-    assert!(text.contains("send(space: 25%, pre, pan: 0.5)"), "{text}");
+    assert!(
+        text.contains("send(space: {level: 25%, tap: pre, pan: 0.5})"),
+        "{text}"
+    );
     assert!(!text.contains("vol="), "{text}");
     assert!(!text.contains("pan="), "{text}");
     assert!(!text.contains("output="), "{text}");

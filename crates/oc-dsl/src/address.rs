@@ -1,19 +1,94 @@
 //! Typed addresses, route destinations and route map values.
 //!
 //! Automation targets, control-link targets, control-source taps and route
-//! destinations share one grammar and one spelling. The parser keeps the typed
-//! form so mixer controls under the reserved `mix` segment never collide with a
-//! same-named plugin parameter, and hosted parameters bind by native id while
-//! their label stays display-only.
+//! destinations share one grammar. Mixer controls live under the reserved
+//! `mix` segment, and hosted parameters bind by native id while their label
+//! remains display-only.
 
 use serde::{Deserialize, Serialize};
+
+/// Validated dotted schema path of a built-in parameter.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct SchemaPath(Vec<String>);
+
+impl SchemaPath {
+    /// Validate and construct a built-in parameter path that is safe directly
+    /// after an instrument selector.
+    pub fn new(parts: Vec<String>) -> Result<Self, SchemaPathError> {
+        if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+            return Err(SchemaPathError::Empty);
+        }
+        let first = parts[0].as_str();
+        if first == "mix" || is_fx_position_word(first) {
+            return Err(SchemaPathError::ReservedSegment {
+                segment: first.to_string(),
+            });
+        }
+        Ok(Self(parts))
+    }
+
+    /// Construct a path that follows an effect or root selector, where the
+    /// reserved-segment restriction does not apply.
+    pub(crate) fn after_effect(parts: Vec<String>) -> Result<Self, SchemaPathError> {
+        if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+            return Err(SchemaPathError::Empty);
+        }
+        Ok(Self(parts))
+    }
+
+    /// Path segments.
+    pub fn parts(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Dotted spelling.
+    pub fn joined(&self) -> String {
+        self.0.join(".")
+    }
+}
+
+impl TryFrom<Vec<String>> for SchemaPath {
+    type Error = SchemaPathError;
+
+    fn try_from(value: Vec<String>) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<SchemaPath> for Vec<String> {
+    fn from(value: SchemaPath) -> Self {
+        value.0
+    }
+}
+
+/// Why a schema path could not be constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaPathError {
+    Empty,
+    ReservedSegment { segment: String },
+}
+
+impl std::fmt::Display for SchemaPathError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("parameter path is empty"),
+            Self::ReservedSegment { segment } => write!(
+                formatter,
+                "parameter path segment `{segment}` collides with a reserved address segment; use the hosted `\"Label\"#<id>` form"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SchemaPathError {}
 
 /// One parameter target: built-in schema path or hosted `"Label"#id`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub enum ParameterIdentity {
     /// Dotted schema path of a built-in parameter, for example `filter.cutoff`.
-    SchemaPath(Vec<String>),
+    SchemaPath(#[cfg_attr(feature = "json-schema", schemars(with = "Vec<String>"))] SchemaPath),
     /// Hosted plugin parameter. `label` is display-only; `id` binds.
     Hosted { label: String, id: u32 },
 }
@@ -22,23 +97,15 @@ impl ParameterIdentity {
     /// Canonical spelling.
     pub fn canonical_text(&self) -> String {
         match self {
-            Self::SchemaPath(parts) => parts.join("."),
+            Self::SchemaPath(path) => path.joined(),
             Self::Hosted { label, id } => format!("\"{}\"#{id}", quote_label(label)),
-        }
-    }
-
-    /// Stable identity that ignores a hosted label.
-    pub fn canonical_identity(&self) -> String {
-        match self {
-            Self::SchemaPath(parts) => format!("schema:{}", parts.join(".")),
-            Self::Hosted { id, .. } => format!("hosted:{id}"),
         }
     }
 
     /// Schema path text for a built-in parameter; hosted parameters bind by id.
     pub fn schema_path(&self) -> Option<&[String]> {
         match self {
-            Self::SchemaPath(parts) => Some(parts),
+            Self::SchemaPath(path) => Some(path.parts()),
             Self::Hosted { .. } => None,
         }
     }
@@ -46,6 +113,15 @@ impl ParameterIdentity {
     /// True when this is a hosted parameter.
     pub fn is_hosted(&self) -> bool {
         matches!(self, Self::Hosted { .. })
+    }
+
+    /// Canonical parameter identity for comparisons: built-in paths keep their
+    /// dotted spelling and hosted parameters keep only their bound id.
+    pub fn canonical_parameter(&self) -> CanonicalParameter {
+        match self {
+            Self::SchemaPath(path) => CanonicalParameter::Schema(path.joined()),
+            Self::Hosted { id, .. } => CanonicalParameter::Hosted(*id),
+        }
     }
 }
 
@@ -66,19 +142,19 @@ impl EffectSelector {
         }
     }
 
-    /// Canonical identity before resolving against a chain.
-    pub fn canonical_identity(&self) -> String {
-        match self {
-            Self::Position(index) => format!("pos:{index}"),
-            Self::Label(label) => format!("label:{label}"),
-        }
-    }
-
     /// Legacy `<effect>` spelling the existing engine helpers understand.
     pub fn legacy_text(&self) -> String {
         match self {
             Self::Position(index) => format!("fx{index}"),
             Self::Label(label) => format!("fx({label})"),
+        }
+    }
+
+    /// Canonical selector for comparisons before chain resolution.
+    pub fn canonical_effect(&self) -> CanonicalEffect {
+        match self {
+            Self::Position(index) => CanonicalEffect::Position(*index),
+            Self::Label(label) => CanonicalEffect::Label(label.clone()),
         }
     }
 }
@@ -106,15 +182,6 @@ impl OutputSelector {
     pub fn canonical_text(&self) -> String {
         format!("out({})", self.canonical_selector())
     }
-
-    /// Effective one-based port index when no declaration metadata is needed.
-    pub fn default_port_index(&self) -> Option<u32> {
-        match self {
-            Self::Main => Some(1),
-            Self::Output(index) => Some(*index),
-            Self::Port(_) => None,
-        }
-    }
 }
 
 /// Mixer control under the reserved `mix` segment.
@@ -123,28 +190,18 @@ impl OutputSelector {
 pub enum MixControl {
     Vol,
     Pan,
-    To {
-        destination: String,
-        /// Optional named route when several routes share a destination.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        route: Option<String>,
-    },
+    To { destination: String },
 }
 
 impl MixControl {
-    /// Canonical spelling after `mix.` or the root's mixer slot.
+    /// Canonical spelling after `mix.`.
     pub fn canonical_text(&self) -> String {
         match self {
             Self::Vol => "vol".to_string(),
             Self::Pan => "pan".to_string(),
-            Self::To { destination, route } => match route {
-                Some(route) => format!(
-                    "to({}#{})",
-                    format_address_name(destination),
-                    format_route_name(route)
-                ),
-                None => format!("to({})", format_address_name(destination)),
-            },
+            Self::To { destination } => {
+                format!("to({})", format_address_name(destination))
+            }
         }
     }
 }
@@ -182,12 +239,6 @@ pub enum Address {
     ClipParameter {
         clip: String,
         instrument: String,
-        parameter: ParameterIdentity,
-    },
-    ClipEffect {
-        clip: String,
-        instrument: String,
-        effect: EffectSelector,
         parameter: ParameterIdentity,
     },
     ClipMix {
@@ -254,18 +305,6 @@ impl Address {
                 format_address_name(instrument),
                 parameter.canonical_text()
             ),
-            Self::ClipEffect {
-                clip,
-                instrument,
-                effect,
-                parameter,
-            } => format!(
-                "clip({}).{}.{}.{}",
-                format_address_name(clip),
-                format_address_name(instrument),
-                effect.canonical_text(),
-                parameter.canonical_text()
-            ),
             Self::ClipMix {
                 clip,
                 instrument,
@@ -300,11 +339,11 @@ impl Address {
                 parameter.canonical_text()
             ),
             Self::BusMix { bus, control } => {
-                let tail = match control {
-                    MixControl::To { .. } => control.canonical_text(),
-                    _ => control.canonical_text(),
-                };
-                format!("bus({}).{}", format_address_name(bus), tail)
+                format!(
+                    "bus({}).{}",
+                    format_address_name(bus),
+                    control.canonical_text()
+                )
             }
             Self::BusEffect {
                 bus,
@@ -341,7 +380,6 @@ impl Address {
     pub fn clip_name(&self) -> Option<&str> {
         match self {
             Self::ClipParameter { clip, .. }
-            | Self::ClipEffect { clip, .. }
             | Self::ClipMix { clip, .. }
             | Self::ClipOutputEffect { clip, .. } => Some(clip),
             _ => None,
@@ -349,8 +387,8 @@ impl Address {
     }
 
     /// True for a local instrument sound parameter on a clip, which is the
-    /// domain that owns preset inheritance. Mixer controls stay in the
-    /// output domain and never switch preset ownership.
+    /// domain that owns preset inheritance. Mixer controls stay in the output
+    /// domain and never switch preset ownership.
     pub fn is_local_sound_parameter(&self) -> bool {
         matches!(self, Self::ClipParameter { .. })
     }
@@ -361,7 +399,6 @@ impl Address {
             Self::PresetParameter { parameter, .. }
             | Self::PresetOutputEffect { parameter, .. }
             | Self::ClipParameter { parameter, .. }
-            | Self::ClipEffect { parameter, .. }
             | Self::ClipOutputEffect { parameter, .. }
             | Self::BusEffect { parameter, .. }
             | Self::MasterEffect { parameter, .. } => Some(parameter),
@@ -373,7 +410,6 @@ impl Address {
     pub fn effect_selector(&self) -> Option<&EffectSelector> {
         match self {
             Self::PresetOutputEffect { effect, .. }
-            | Self::ClipEffect { effect, .. }
             | Self::ClipOutputEffect { effect, .. }
             | Self::BusEffect { effect, .. }
             | Self::MasterEffect { effect, .. } => Some(effect),
@@ -381,7 +417,7 @@ impl Address {
         }
     }
 
-    /// Owner name for a bus or master effect target.
+    /// Owner bus name for a bus target.
     pub fn bus_name(&self) -> Option<&str> {
         match self {
             Self::BusMix { bus, .. } | Self::BusEffect { bus, .. } => Some(bus),
@@ -397,103 +433,10 @@ impl Address {
         }
     }
 
-    /// Stable identity that keeps mixer controls separate from same-named
-    /// plugin parameters and ignores hosted display labels.
-    pub fn canonical_identity(&self) -> String {
-        match self {
-            Self::PresetParameter { preset, parameter } => {
-                format!("preset:{}|param:{}", preset, parameter.canonical_identity())
-            }
-            Self::PresetOutputEffect {
-                preset,
-                output,
-                effect,
-                parameter,
-            } => format!(
-                "preset:{}|output:{}|effect:{}|param:{}",
-                preset,
-                output_identity(output),
-                effect.canonical_identity(),
-                parameter.canonical_identity()
-            ),
-            Self::ClipParameter {
-                clip,
-                instrument,
-                parameter,
-            } => format!(
-                "clip:{}|inst:{}|param:{}",
-                clip,
-                instrument,
-                parameter.canonical_identity()
-            ),
-            Self::ClipEffect {
-                clip,
-                instrument,
-                effect,
-                parameter,
-            } => format!(
-                "clip:{}|inst:{}|effect:{}|param:{}",
-                clip,
-                instrument,
-                effect.canonical_identity(),
-                parameter.canonical_identity()
-            ),
-            Self::ClipMix {
-                clip,
-                instrument,
-                output,
-                control,
-            } => format!(
-                "clip:{}|inst:{}|output:{}|mix:{}",
-                clip,
-                instrument.as_deref().unwrap_or(""),
-                output
-                    .as_ref()
-                    .map(output_identity)
-                    .unwrap_or_else(|| "main".into()),
-                mix_control_identity(control)
-            ),
-            Self::ClipOutputEffect {
-                clip,
-                instrument,
-                output,
-                effect,
-                parameter,
-            } => format!(
-                "clip:{}|inst:{}|output:{}|effect:{}|param:{}",
-                clip,
-                instrument,
-                output_identity(output),
-                effect.canonical_identity(),
-                parameter.canonical_identity()
-            ),
-            Self::BusMix { bus, control } => {
-                format!("bus:{}|mix:{}", bus, mix_control_identity(control))
-            }
-            Self::BusEffect {
-                bus,
-                effect,
-                parameter,
-            } => format!(
-                "bus:{}|effect:{}|param:{}",
-                bus,
-                effect.canonical_identity(),
-                parameter.canonical_identity()
-            ),
-            Self::MasterMix { control } => format!("master|mix:{}", control.canonical_text()),
-            Self::MasterEffect { effect, parameter } => format!(
-                "master|effect:{}|param:{}",
-                effect.canonical_identity(),
-                parameter.canonical_identity()
-            ),
-        }
-    }
-
     /// Mutable effect selector when this address names an effect parameter.
     pub fn effect_selector_mut(&mut self) -> Option<&mut EffectSelector> {
         match self {
             Self::PresetOutputEffect { effect, .. }
-            | Self::ClipEffect { effect, .. }
             | Self::ClipOutputEffect { effect, .. }
             | Self::BusEffect { effect, .. }
             | Self::MasterEffect { effect, .. } => Some(effect),
@@ -501,9 +444,8 @@ impl Address {
         }
     }
 
-    /// Rewrite a positional `fxN` selector after one effect moves from
-    /// `from` to `to` (zero-based indices). A labelled selector keeps its
-    /// identity unchanged.
+    /// Rewrite a positional `fxN` selector after one effect moves from `from`
+    /// to `to` (zero-based indices). A labelled selector keeps its identity.
     pub fn remap_effect_after_move(&mut self, from: usize, to: usize) {
         let Some(EffectSelector::Position(index)) = self.effect_selector_mut() else {
             return;
@@ -524,9 +466,132 @@ impl Address {
         *index = new + 1;
     }
 
+    /// Typed canonical identity before effect-chain and port-catalog resolution.
+    pub fn canonical_target(&self) -> CanonicalTarget {
+        self.canonical_target_with_ports(None)
+            .expect("unresolved output selector cannot fail without a port catalog")
+    }
+
+    /// Typed canonical identity with optional declared output ports.
+    pub fn canonical_target_with_ports(
+        &self,
+        ports: Option<&[OutputPortDeclaration]>,
+    ) -> Result<CanonicalTarget, OutputSelectorError> {
+        let resolve_output =
+            |selector: &OutputSelector| -> Result<CanonicalOutput, OutputSelectorError> {
+                match ports {
+                    Some(ports) => {
+                        resolve_output_selector(selector, ports).map(CanonicalOutput::Port)
+                    }
+                    None => Ok(output_canonical(selector)),
+                }
+            };
+        match self {
+            Self::PresetParameter { preset, parameter } => Ok(CanonicalTarget {
+                owner: CanonicalOwner::Preset(preset.clone()),
+                output: CanonicalOutput::Port(1),
+                point: CanonicalPoint::InstrumentParameter {
+                    parameter: parameter.canonical_parameter(),
+                },
+            }),
+            Self::PresetOutputEffect {
+                preset,
+                output,
+                effect,
+                parameter,
+            } => Ok(CanonicalTarget {
+                owner: CanonicalOwner::Preset(preset.clone()),
+                output: resolve_output(output)?,
+                point: CanonicalPoint::EffectParameter {
+                    effect: effect.canonical_effect(),
+                    parameter: parameter.canonical_parameter(),
+                },
+            }),
+            Self::ClipParameter {
+                clip,
+                instrument,
+                parameter,
+            } => Ok(CanonicalTarget {
+                owner: CanonicalOwner::Clip {
+                    clip: clip.clone(),
+                    instrument: Some(instrument.clone()),
+                },
+                output: CanonicalOutput::Port(1),
+                point: CanonicalPoint::InstrumentParameter {
+                    parameter: parameter.canonical_parameter(),
+                },
+            }),
+            Self::ClipMix {
+                clip,
+                instrument,
+                output,
+                control,
+            } => {
+                let output = match output {
+                    Some(output) => resolve_output(output)?,
+                    None => CanonicalOutput::Port(1),
+                };
+                Ok(CanonicalTarget {
+                    owner: CanonicalOwner::Clip {
+                        clip: clip.clone(),
+                        instrument: instrument.clone(),
+                    },
+                    output,
+                    point: CanonicalPoint::Mix(mix_canonical(control)),
+                })
+            }
+            Self::ClipOutputEffect {
+                clip,
+                instrument,
+                output,
+                effect,
+                parameter,
+            } => Ok(CanonicalTarget {
+                owner: CanonicalOwner::Clip {
+                    clip: clip.clone(),
+                    instrument: Some(instrument.clone()),
+                },
+                output: resolve_output(output)?,
+                point: CanonicalPoint::EffectParameter {
+                    effect: effect.canonical_effect(),
+                    parameter: parameter.canonical_parameter(),
+                },
+            }),
+            Self::BusMix { bus, control } => Ok(CanonicalTarget {
+                owner: CanonicalOwner::Bus(bus.clone()),
+                output: CanonicalOutput::Port(1),
+                point: CanonicalPoint::Mix(mix_canonical(control)),
+            }),
+            Self::BusEffect {
+                bus,
+                effect,
+                parameter,
+            } => Ok(CanonicalTarget {
+                owner: CanonicalOwner::Bus(bus.clone()),
+                output: CanonicalOutput::Port(1),
+                point: CanonicalPoint::EffectParameter {
+                    effect: effect.canonical_effect(),
+                    parameter: parameter.canonical_parameter(),
+                },
+            }),
+            Self::MasterMix { control } => Ok(CanonicalTarget {
+                owner: CanonicalOwner::Master,
+                output: CanonicalOutput::Port(1),
+                point: CanonicalPoint::MasterMix(control.clone()),
+            }),
+            Self::MasterEffect { effect, parameter } => Ok(CanonicalTarget {
+                owner: CanonicalOwner::Master,
+                output: CanonicalOutput::Port(1),
+                point: CanonicalPoint::EffectParameter {
+                    effect: effect.canonical_effect(),
+                    parameter: parameter.canonical_parameter(),
+                },
+            }),
+        }
+    }
+
     /// Projection `(owner, legacy parameter)` for engine readers that still
-    /// consume the old track/param shape. New roots keep a readable projection
-    /// while typed consumers read the address itself.
+    /// consume the old track/param shape.
     pub fn control_link_projection(&self) -> (String, String) {
         match self {
             Self::PresetParameter { preset, parameter }
@@ -540,20 +605,6 @@ impl Address {
             } => (
                 clip.clone(),
                 format!("{}.{}", instrument, parameter.canonical_text()),
-            ),
-            Self::ClipEffect {
-                clip,
-                instrument,
-                effect,
-                parameter,
-            } => (
-                clip.clone(),
-                format!(
-                    "{}.{}.{}",
-                    instrument,
-                    effect.legacy_text(),
-                    parameter.canonical_text()
-                ),
             ),
             Self::ClipMix {
                 clip,
@@ -593,9 +644,7 @@ impl Address {
             Self::BusMix { bus, control } => match control {
                 MixControl::Vol => (bus.clone(), "mix.vol".into()),
                 MixControl::Pan => (bus.clone(), "mix.pan".into()),
-                MixControl::To { destination, .. } => {
-                    (bus.clone(), format!("mix.to({destination})"))
-                }
+                MixControl::To { destination } => (bus.clone(), format!("mix.to({destination})")),
             },
             Self::BusEffect {
                 bus,
@@ -617,26 +666,19 @@ impl Address {
     }
 }
 
-fn output_identity(output: &OutputSelector) -> String {
-    match output {
-        OutputSelector::Main => "port:1".into(),
-        OutputSelector::Output(index) => format!("port:{index}"),
-        OutputSelector::Port(name) => format!("port-name:{name}"),
+fn mix_canonical(control: &MixControl) -> MixCanonical {
+    match control {
+        MixControl::Vol => MixCanonical::Vol,
+        MixControl::Pan => MixCanonical::Pan,
+        MixControl::To { destination } => MixCanonical::To(destination.clone()),
     }
 }
 
-fn mix_control_identity(control: &MixControl) -> String {
-    match control {
-        MixControl::Vol => "vol".into(),
-        MixControl::Pan => "pan".into(),
-        MixControl::To { destination, route } => format!(
-            "to:{}{}",
-            destination,
-            route
-                .as_ref()
-                .map(|route| format!("#{route}"))
-                .unwrap_or_default()
-        ),
+fn output_canonical(selector: &OutputSelector) -> CanonicalOutput {
+    match selector {
+        OutputSelector::Main => CanonicalOutput::Port(1),
+        OutputSelector::Output(index) => CanonicalOutput::Port(*index),
+        OutputSelector::Port(name) => CanonicalOutput::Named(name.clone()),
     }
 }
 
@@ -644,6 +686,76 @@ impl std::fmt::Display for Address {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.canonical_text())
     }
+}
+
+/// Typed canonical identity of one resolved address target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CanonicalTarget {
+    pub owner: CanonicalOwner,
+    pub output: CanonicalOutput,
+    pub point: CanonicalPoint,
+}
+
+/// Resolved owner of a target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CanonicalOwner {
+    Preset(String),
+    Clip {
+        clip: String,
+        instrument: Option<String>,
+    },
+    Bus(String),
+    Master,
+    Track(String),
+    Pattern(String),
+}
+
+/// Resolved output port identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CanonicalOutput {
+    Port(u32),
+    Named(String),
+}
+
+/// Resolved target point.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CanonicalPoint {
+    EffectParameter {
+        effect: CanonicalEffect,
+        parameter: CanonicalParameter,
+    },
+    InstrumentParameter {
+        parameter: CanonicalParameter,
+    },
+    Mix(MixCanonical),
+    MasterMix(MasterControl),
+    LegacyControlLane {
+        parameter: String,
+    },
+}
+
+/// Effect identity before or after chain resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CanonicalEffect {
+    Resolved(usize),
+    Position(usize),
+    Label(String),
+}
+
+/// Parameter identity: schema path, hosted id or legacy key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CanonicalParameter {
+    Schema(String),
+    Hosted(u32),
+    Legacy(String),
+}
+
+/// Mixer control identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MixCanonical {
+    Vol,
+    Pan,
+    To(String),
 }
 
 /// The owner side of a sidechain receiver.
@@ -709,8 +821,7 @@ impl RouteDestination {
         }
     }
 
-    /// Stable destination identity; for sidechain this includes the effect and
-    /// aux input, not just the owner display.
+    /// Canonical destination identity before effect-chain resolution.
     pub fn canonical_identity(&self) -> String {
         match self {
             Self::Master => "master".into(),
@@ -726,11 +837,11 @@ impl RouteDestination {
                         clip,
                         instrument,
                         output,
-                    } => format!("clip:{clip}|inst:{instrument}|{}", output_identity(output)),
+                    } => format!("clip:{clip}|inst:{instrument}|{}", output.canonical_text()),
                 };
                 format!(
                     "{owner}|effect:{}|sidechain:{input}",
-                    effect.canonical_identity()
+                    effect.canonical_text()
                 )
             }
         }
@@ -768,6 +879,13 @@ impl ControlTapAddress {
                 format_address_name(instrument),
                 output.canonical_text()
             ),
+        }
+    }
+
+    /// Clip name this tap reads.
+    pub fn clip_name(&self) -> &str {
+        match self {
+            Self::Clip { clip, .. } => clip,
         }
     }
 }
@@ -871,6 +989,15 @@ pub struct RouteEntry {
 }
 
 impl RouteEntry {
+    /// A plain route to a bus or master destination name.
+    pub fn plain_name(name: &str) -> Self {
+        Self::plain(if name == "master" {
+            RouteDestination::Master
+        } else {
+            RouteDestination::Bus(name.to_string())
+        })
+    }
+
     /// A plain bus or master route with every map control at its default.
     pub fn plain(destination: RouteDestination) -> Self {
         Self {
@@ -894,6 +1021,15 @@ impl RouteEntry {
             && self.name.is_none()
     }
 
+    /// Whether the compact level-only spelling is enough.
+    pub fn is_compact(&self) -> bool {
+        self.tap == RouteTap::Post
+            && self.pan.to_bits() == 0.0_f64.to_bits()
+            && self.layout.is_none()
+            && self.scope == RouteScope::All
+            && self.name.is_none()
+    }
+
     /// Stable route identity distinct from destination equality.
     pub fn identity(&self) -> String {
         format!(
@@ -904,36 +1040,167 @@ impl RouteEntry {
     }
 }
 
+/// Kinds of semantic address-resolution failure.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AddressErrorKind {
+    UnknownPreset,
+    UnknownBus,
+    UnknownClip,
+    UnknownEffect,
+    EffectLabelMissing,
+    EffectLabelAmbiguous,
+    EffectPositionOutOfRange,
+    ParameterNotDeclared,
+    ParameterInvalid,
+    HostedParameterOnBuiltin,
+    EmptyParameter,
+    OutputSelectorUndefined,
+    SidechainInputUnavailable,
+    RouteTargetUnknown,
+    RouteTargetAmbiguous,
+    LegacyControlLinkRowReplaced,
+    ClipTargetUnresolved,
+}
+
+impl std::fmt::Display for AddressErrorKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::UnknownPreset => "unknown preset",
+            Self::UnknownBus => "unknown bus",
+            Self::UnknownClip => "unknown clip",
+            Self::UnknownEffect => "unknown effect",
+            Self::EffectLabelMissing => "unknown effect label",
+            Self::EffectLabelAmbiguous => "ambiguous effect label",
+            Self::EffectPositionOutOfRange => "effect position out of range",
+            Self::ParameterNotDeclared => "parameter not declared",
+            Self::ParameterInvalid => "parameter is not automatable",
+            Self::HostedParameterOnBuiltin => "hosted parameter on built-in effect",
+            Self::EmptyParameter => "empty parameter",
+            Self::OutputSelectorUndefined => "output port is not declared",
+            Self::SidechainInputUnavailable => "sidechain input unavailable",
+            Self::RouteTargetUnknown => "route target not found",
+            Self::RouteTargetAmbiguous => "route target is ambiguous",
+            Self::LegacyControlLinkRowReplaced => "legacy control-link row is replaced",
+            Self::ClipTargetUnresolved => "clip target cannot be resolved yet",
+        };
+        formatter.write_str(text)
+    }
+}
+
+/// Kinds of address parse failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressParseErrorKind {
+    EmptyAddress,
+    UnknownRoot,
+    ExpectedName,
+    UnterminatedQuote,
+    ExpectedSegment,
+    UnexpectedText,
+    NumberTooLarge,
+    ZeroBasedIndex,
+    UnsupportedOutputNumber,
+    InvalidOutputSelector,
+    EffectSelectorSyntax,
+    ReservedMixSegment,
+    UndefinedClipEffect,
+    PresetEffectRequiresOutput,
+    ClipNeedsInstrument,
+    OutMustFollowInstrument,
+    ToBelongsToMix,
+    NamedRouteNotDefined,
+    BusAddressShape,
+    MasterNoPan,
+    MasterAddressShape,
+    EmptyParameter,
+    HostedParameterNotFinal,
+    QuotedSchemaSegment,
+    ReservedSchemaSegment,
+    SidechainSuffixInvalid,
+    RouteDestinationShape,
+    PresetNotRouteDestination,
+    ClipRouteNeedsOutputFx,
+    TapAddressShape,
+}
+
+impl AddressParseErrorKind {
+    fn describe(&self) -> &'static str {
+        match self {
+            Self::EmptyAddress => "empty address",
+            Self::UnknownRoot => "unknown address root",
+            Self::ExpectedName => "expected a name",
+            Self::UnterminatedQuote => "unterminated quoted name",
+            Self::ExpectedSegment => "expected an address segment after `.`",
+            Self::UnexpectedText => "unexpected trailing text",
+            Self::NumberTooLarge => "number is too large",
+            Self::ZeroBasedIndex => "indices are one-based",
+            Self::UnsupportedOutputNumber => "output selectors use outN or a port name",
+            Self::InvalidOutputSelector => "invalid output selector",
+            Self::EffectSelectorSyntax => "effect selector needs fxN or fx(label)",
+            Self::ReservedMixSegment => "reserved mixer segment",
+            Self::UndefinedClipEffect => {
+                "effect parameters after an instrument need an output selector"
+            }
+            Self::PresetEffectRequiresOutput => {
+                "preset effects are addressed through an output selector"
+            }
+            Self::ClipNeedsInstrument => "clip address needs an instrument",
+            Self::OutMustFollowInstrument => "out(<sel>) must follow an instrument",
+            Self::ToBelongsToMix => "to(<bus>) belongs under mix",
+            Self::NamedRouteNotDefined => "named route targets are not defined",
+            Self::BusAddressShape => "bus address shape is invalid",
+            Self::MasterNoPan => "master has no pan control",
+            Self::MasterAddressShape => "master address shape is invalid",
+            Self::EmptyParameter => "parameter path is empty",
+            Self::HostedParameterNotFinal => "hosted parameter must be the final segment",
+            Self::QuotedSchemaSegment => "quoted segment is not a schema path",
+            Self::ReservedSchemaSegment => "schema path collides with a reserved segment",
+            Self::SidechainSuffixInvalid => "expected sidechainN",
+            Self::RouteDestinationShape => "route destination shape is invalid",
+            Self::PresetNotRouteDestination => "preset is not a route destination",
+            Self::ClipRouteNeedsOutputFx => "clip route destination needs an output-FX receiver",
+            Self::TapAddressShape => "control-source tap shape is invalid",
+        }
+    }
+}
+
 /// A parse failure located by byte offset in the address token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressParseError {
     pub byte_offset: usize,
+    pub kind: AddressParseErrorKind,
     pub message: String,
 }
 
 impl AddressParseError {
-    fn new(byte_offset: usize, message: impl Into<String>) -> Self {
+    fn new(kind: AddressParseErrorKind, byte_offset: usize, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        let message = if detail.is_empty() {
+            kind.describe().to_string()
+        } else {
+            format!("{}: {detail}", kind.describe())
+        };
         Self {
             byte_offset,
-            message: message.into(),
+            kind,
+            message,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RawSegment {
+enum SegmentKind {
     Name(String),
     Quoted(String),
-    Hosted {
-        label: String,
-        id: u32,
-    },
+    Hosted { label: String, id: u32 },
     Out(OutputSelector),
     Effect(EffectSelector),
-    To {
-        destination: String,
-        route: Option<String>,
-    },
+    To(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Segment {
+    start: usize,
+    kind: SegmentKind,
 }
 
 struct Cursor<'a> {
@@ -969,21 +1236,34 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn err<T>(&self, message: impl Into<String>) -> Result<T, AddressParseError> {
-        Err(AddressParseError::new(self.pos, message))
+    fn err<T>(
+        &self,
+        kind: AddressParseErrorKind,
+        detail: impl Into<String>,
+    ) -> Result<T, AddressParseError> {
+        Err(AddressParseError::new(kind, self.pos, detail))
     }
 
-    fn expect(&mut self, expected: char, context: &str) -> Result<(), AddressParseError> {
+    fn expect(
+        &mut self,
+        expected: char,
+        kind: AddressParseErrorKind,
+        context: &str,
+    ) -> Result<(), AddressParseError> {
         if self.eat(expected) {
             Ok(())
         } else {
-            self.err(format!("expected `{expected}` {context}"))
+            self.err(kind, format!("expected `{expected}` {context}"))
         }
     }
 
     fn parse_quoted(&mut self) -> Result<String, AddressParseError> {
         let start = self.pos;
-        self.expect('"', "to open a quoted name")?;
+        self.expect(
+            '"',
+            AddressParseErrorKind::ExpectedName,
+            "to open a quoted name",
+        )?;
         let inner_start = self.pos;
         loop {
             match self.peek() {
@@ -994,8 +1274,9 @@ impl<'a> Cursor<'a> {
                 }
                 Some('\n' | '\r') | None => {
                     return Err(AddressParseError::new(
+                        AddressParseErrorKind::UnterminatedQuote,
                         start,
-                        "unterminated quoted name in address",
+                        "",
                     ));
                 }
                 Some(_) => {
@@ -1008,7 +1289,7 @@ impl<'a> Cursor<'a> {
     fn parse_word(&mut self) -> Result<String, AddressParseError> {
         let start = self.pos;
         if !matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '/') {
-            return self.err("expected a name in address");
+            return self.err(AddressParseErrorKind::ExpectedName, "");
         }
         self.bump();
         while let Some(c) = self.peek() {
@@ -1035,30 +1316,51 @@ impl<'a> Cursor<'a> {
             self.bump();
         }
         if self.pos == start {
-            return self.err(format!("expected a number {context}"));
+            return self.err(
+                AddressParseErrorKind::ExpectedName,
+                format!("expected a number {context}"),
+            );
         }
         let raw = &self.text[start..self.pos];
         raw.parse::<u32>().map_err(|_| {
-            AddressParseError::new(start, format!("number `{raw}` is too large {context}"))
+            AddressParseError::new(
+                AddressParseErrorKind::NumberTooLarge,
+                start,
+                format!("number `{raw}` is too large {context}"),
+            )
         })
     }
 
     fn parse_parenthesized_name(&mut self, opener: &str) -> Result<String, AddressParseError> {
-        // The caller already verified `opener(`.
         self.pos += opener.len();
-        self.expect('(', &format!("after `{opener}`"))?;
+        self.expect(
+            '(',
+            AddressParseErrorKind::ExpectedName,
+            &format!("after `{opener}`"),
+        )?;
         let (name, _) = self.parse_name_token()?;
-        self.expect(')', &format!("to close `{opener}(...)`"))?;
+        self.expect(
+            ')',
+            AddressParseErrorKind::ExpectedName,
+            &format!("to close `{opener}(...)`"),
+        )?;
         Ok(name)
     }
 
     fn parse_output_selector(&mut self) -> Result<OutputSelector, AddressParseError> {
-        // The caller already verified `out(`.
         self.pos += 3;
-        self.expect('(', "after `out`")?;
+        self.expect(
+            '(',
+            AddressParseErrorKind::InvalidOutputSelector,
+            "after `out`",
+        )?;
         if self.peek() == Some('"') {
             let name = self.parse_quoted()?;
-            self.expect(')', "to close `out(...)`")?;
+            self.expect(
+                ')',
+                AddressParseErrorKind::InvalidOutputSelector,
+                "to close `out(...)`",
+            )?;
             return Ok(OutputSelector::Port(name));
         }
         let start = self.pos;
@@ -1071,11 +1373,16 @@ impl<'a> Cursor<'a> {
         let token = &self.text[start..self.pos];
         if token.is_empty() {
             return Err(AddressParseError::new(
+                AddressParseErrorKind::InvalidOutputSelector,
                 start,
                 "`out(...)` needs `main`, `outN` or a port name",
             ));
         }
-        self.expect(')', "to close `out(...)`")?;
+        self.expect(
+            ')',
+            AddressParseErrorKind::InvalidOutputSelector,
+            "to close `out(...)`",
+        )?;
         if token == "main" {
             return Ok(OutputSelector::Main);
         }
@@ -1084,10 +1391,15 @@ impl<'a> Cursor<'a> {
             && digits.bytes().all(|byte| byte.is_ascii_digit())
         {
             let index = digits.parse::<u32>().map_err(|_| {
-                AddressParseError::new(start, format!("output selector `{token}` is too large"))
+                AddressParseError::new(
+                    AddressParseErrorKind::NumberTooLarge,
+                    start,
+                    format!("output selector `{token}` is too large"),
+                )
             })?;
             if index == 0 {
                 return Err(AddressParseError::new(
+                    AddressParseErrorKind::ZeroBasedIndex,
                     start,
                     "output port numbers are one-based",
                 ));
@@ -1095,16 +1407,11 @@ impl<'a> Cursor<'a> {
             return Ok(OutputSelector::Output(index));
         }
         if token.bytes().all(|byte| byte.is_ascii_digit()) {
-            let index = token.parse::<u32>().map_err(|_| {
-                AddressParseError::new(start, format!("output selector `{token}` is too large"))
-            })?;
-            if index == 0 {
-                return Err(AddressParseError::new(
-                    start,
-                    "output port numbers are one-based",
-                ));
-            }
-            return Ok(OutputSelector::Output(index));
+            return Err(AddressParseError::new(
+                AddressParseErrorKind::UnsupportedOutputNumber,
+                start,
+                format!("write `out(outN)`, not `out({token})`"),
+            ));
         }
         let valid_name = token
             .chars()
@@ -1115,6 +1422,7 @@ impl<'a> Cursor<'a> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-'));
         if !valid_name {
             return Err(AddressParseError::new(
+                AddressParseErrorKind::InvalidOutputSelector,
                 start,
                 format!("invalid output selector `{token}`"),
             ));
@@ -1123,12 +1431,15 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_fx_selector(&mut self) -> Result<EffectSelector, AddressParseError> {
-        // Caller verified this segment starts with `fx`.
         let start = self.pos;
         self.pos += 2;
         if self.eat('(') {
             let (name, _) = self.parse_name_token()?;
-            self.expect(')', "to close `fx(...)`")?;
+            self.expect(
+                ')',
+                AddressParseErrorKind::EffectSelectorSyntax,
+                "to close `fx(...)`",
+            )?;
             return Ok(EffectSelector::Label(name));
         }
         let digits_start = self.pos;
@@ -1137,14 +1448,19 @@ impl<'a> Cursor<'a> {
         }
         if self.pos == digits_start {
             self.pos = start;
-            return self.err("effect selector needs `fxN` or `fx(<label>)`");
+            return self.err(AddressParseErrorKind::EffectSelectorSyntax, "");
         }
         let raw = &self.text[digits_start..self.pos];
         let index = raw.parse::<usize>().map_err(|_| {
-            AddressParseError::new(start, format!("effect selector `fx{raw}` is too large"))
+            AddressParseError::new(
+                AddressParseErrorKind::NumberTooLarge,
+                start,
+                format!("effect selector `fx{raw}` is too large"),
+            )
         })?;
         if index == 0 {
             return Err(AddressParseError::new(
+                AddressParseErrorKind::ZeroBasedIndex,
                 start,
                 "effect numbers are one-based",
             ));
@@ -1152,62 +1468,57 @@ impl<'a> Cursor<'a> {
         Ok(EffectSelector::Position(index))
     }
 
-    fn parse_to_segment(&mut self) -> Result<(String, Option<String>), AddressParseError> {
-        // Caller verified `to(`.
+    fn parse_to_segment(&mut self) -> Result<String, AddressParseError> {
         self.pos += 2;
-        self.expect('(', "after `to`")?;
+        self.expect('(', AddressParseErrorKind::ExpectedName, "after `to`")?;
         let (destination, _) = self.parse_name_token()?;
-        let route = if self.eat('#') {
-            let start = self.pos;
-            if self.peek() == Some('"') {
-                Some(self.parse_quoted()?)
-            } else {
-                let word = self.parse_route_name()?;
-                if word.is_empty() {
-                    return Err(AddressParseError::new(start, "route name is empty"));
-                }
-                Some(word)
-            }
-        } else {
-            None
-        };
-        self.expect(')', "to close `to(...)`")?;
-        Ok((destination, route))
-    }
-
-    fn parse_route_name(&mut self) -> Result<String, AddressParseError> {
-        let start = self.pos;
-        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-'))
-        {
-            self.bump();
+        if self.peek() == Some('#') {
+            let offset = self.pos;
+            return Err(AddressParseError::new(
+                AddressParseErrorKind::NamedRouteNotDefined,
+                offset,
+                "write `to(<bus>)`; named route targets are undefined",
+            ));
         }
-        Ok(self.text[start..self.pos].to_string())
+        self.expect(
+            ')',
+            AddressParseErrorKind::RouteDestinationShape,
+            "to close `to(...)`",
+        )?;
+        Ok(destination)
     }
 }
 
-fn parse_segments(cursor: &mut Cursor<'_>) -> Result<Vec<RawSegment>, AddressParseError> {
+fn parse_segments(cursor: &mut Cursor<'_>) -> Result<Vec<Segment>, AddressParseError> {
     let mut segments = Vec::new();
     while cursor.eat('.') {
         let start = cursor.pos;
         if cursor.peek() == Some('"') {
             let label = cursor.parse_quoted()?;
-            if cursor.eat('#') {
+            let kind = if cursor.eat('#') {
                 let id = cursor.parse_digits("after `#`")?;
-                segments.push(RawSegment::Hosted { label, id });
+                SegmentKind::Hosted { label, id }
             } else {
-                segments.push(RawSegment::Quoted(label));
-            }
+                SegmentKind::Quoted(label)
+            };
+            segments.push(Segment { start, kind });
             continue;
         }
         let rest = cursor.rest();
         if rest.starts_with("out(") {
             let selector = cursor.parse_output_selector()?;
-            segments.push(RawSegment::Out(selector));
+            segments.push(Segment {
+                start,
+                kind: SegmentKind::Out(selector),
+            });
             continue;
         }
         if rest.starts_with("fx(") {
             let selector = cursor.parse_fx_selector()?;
-            segments.push(RawSegment::Effect(selector));
+            segments.push(Segment {
+                start,
+                kind: SegmentKind::Effect(selector),
+            });
             continue;
         }
         if let Some(after) = rest.strip_prefix("fx")
@@ -1222,113 +1533,173 @@ fn parse_segments(cursor: &mut Cursor<'_>) -> Result<Vec<RawSegment>, AddressPar
                 .is_some_and(|tail| tail.is_empty() || tail.starts_with('.'));
             if boundary_ok {
                 let selector = cursor.parse_fx_selector()?;
-                segments.push(RawSegment::Effect(selector));
+                segments.push(Segment {
+                    start,
+                    kind: SegmentKind::Effect(selector),
+                });
                 continue;
             }
         }
         if rest.starts_with("to(") {
-            let (destination, route) = cursor.parse_to_segment()?;
-            segments.push(RawSegment::To { destination, route });
+            let destination = cursor.parse_to_segment()?;
+            segments.push(Segment {
+                start,
+                kind: SegmentKind::To(destination),
+            });
             continue;
         }
-        let word = cursor
-            .parse_word()
-            .map_err(|_| AddressParseError::new(start, "expected an address segment after `.`"))?;
-        segments.push(RawSegment::Name(word));
+        let word = cursor.parse_word().map_err(|_| {
+            AddressParseError::new(AddressParseErrorKind::ExpectedSegment, start, "")
+        })?;
+        segments.push(Segment {
+            start,
+            kind: SegmentKind::Name(word),
+        });
     }
     Ok(segments)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParameterContext {
+    Instrument,
+    AfterSelector,
+}
+
 fn parse_parameter(
-    segments: &[RawSegment],
-    cursor_pos: usize,
+    segments: &[Segment],
+    fallback: usize,
+    context: ParameterContext,
 ) -> Result<ParameterIdentity, AddressParseError> {
     if segments.is_empty() {
         return Err(AddressParseError::new(
-            cursor_pos,
-            "address needs a parameter path or hosted `\"Label\"#<id>`",
+            AddressParseErrorKind::EmptyParameter,
+            fallback,
+            "",
         ));
     }
-    if let [RawSegment::Hosted { label, id }] = segments {
+    if let [segment] = segments
+        && let SegmentKind::Hosted { label, id } = &segment.kind
+    {
         return Ok(ParameterIdentity::Hosted {
             label: label.clone(),
             id: *id,
         });
     }
-    if let Some(index) = segments
+    if let Some(segment) = segments
         .iter()
-        .position(|segment| matches!(segment, RawSegment::Hosted { .. }))
-        && segments.len() != 1
+        .find(|segment| matches!(segment.kind, SegmentKind::Hosted { .. }))
     {
         return Err(AddressParseError::new(
-            cursor_pos,
-            format!(
-                "hosted parameter at segment {} must be the final address segment",
-                index + 1
-            ),
+            AddressParseErrorKind::HostedParameterNotFinal,
+            segment.start,
+            "",
         ));
     }
     let mut parts = Vec::with_capacity(segments.len());
     for segment in segments {
-        match segment {
-            RawSegment::Name(part) => parts.push(part.clone()),
-            RawSegment::Quoted(name) => {
+        match &segment.kind {
+            SegmentKind::Name(part) => parts.push(part.clone()),
+            SegmentKind::Quoted(name) => {
                 return Err(AddressParseError::new(
-                    cursor_pos,
-                    format!(
-                        "quoted segment `\"{name}\"` is not a schema path; write a built-in dotted path or hosted `\"Label\"#<id>`"
-                    ),
+                    AddressParseErrorKind::QuotedSchemaSegment,
+                    segment.start,
+                    format!("write a built-in dotted path or hosted `\"{name}\"#<id>`"),
                 ));
             }
-            RawSegment::Hosted { .. } => unreachable!("handled above"),
-            RawSegment::Out(_) | RawSegment::Effect(_) | RawSegment::To { .. } => {
+            SegmentKind::Hosted { .. } => unreachable!("handled above"),
+            SegmentKind::Out(_) | SegmentKind::Effect(_) | SegmentKind::To(_) => {
                 return Err(AddressParseError::new(
-                    cursor_pos,
+                    AddressParseErrorKind::ReservedMixSegment,
+                    segment.start,
                     "unexpected reserved segment in parameter path",
                 ));
             }
         }
     }
-    Ok(ParameterIdentity::SchemaPath(parts))
+    let path = match context {
+        ParameterContext::Instrument => SchemaPath::new(parts),
+        ParameterContext::AfterSelector => SchemaPath::after_effect(parts),
+    };
+    path.map(ParameterIdentity::SchemaPath).map_err(|error| {
+        let kind = match error {
+            SchemaPathError::Empty => AddressParseErrorKind::EmptyParameter,
+            SchemaPathError::ReservedSegment { .. } => AddressParseErrorKind::ReservedSchemaSegment,
+        };
+        AddressParseError::new(kind, segments[0].start, error.to_string())
+    })
 }
 
 fn parse_mix_control(
-    segments: &[RawSegment],
-    cursor_pos: usize,
+    segments: &[Segment],
+    fallback: usize,
 ) -> Result<MixControl, AddressParseError> {
     match segments {
-        [RawSegment::Name(word)] if word == "vol" => Ok(MixControl::Vol),
-        [RawSegment::Name(word)] if word == "pan" => Ok(MixControl::Pan),
-        [RawSegment::To { destination, route }] => Ok(MixControl::To {
-            destination: destination.clone(),
-            route: route.clone(),
-        }),
+        [
+            Segment {
+                kind: SegmentKind::Name(word),
+                ..
+            },
+        ] if word == "vol" => Ok(MixControl::Vol),
+        [
+            Segment {
+                kind: SegmentKind::Name(word),
+                ..
+            },
+        ] if word == "pan" => Ok(MixControl::Pan),
+        [segment] => match &segment.kind {
+            SegmentKind::To(destination) => Ok(MixControl::To {
+                destination: destination.clone(),
+            }),
+            _ => Err(AddressParseError::new(
+                AddressParseErrorKind::ReservedMixSegment,
+                segment.start,
+                "use `vol`, `pan` or `to(<bus>)`; a colliding parameter uses `\"Label\"#<id>`",
+            )),
+        },
         [] => Err(AddressParseError::new(
-            cursor_pos,
+            AddressParseErrorKind::ReservedMixSegment,
+            fallback,
             "`mix` needs `vol`, `pan` or `to(<bus>)`",
         )),
-        _ => Err(AddressParseError::new(
-            cursor_pos,
-            "`mix` is a reserved segment: use `vol`, `pan` or `to(<bus>)`; a parameter whose path collides with `mix` uses `\"Label\"#<id>`",
+        segments => Err(AddressParseError::new(
+            AddressParseErrorKind::ReservedMixSegment,
+            segments[0].start,
+            "use `vol`, `pan` or `to(<bus>)`; a colliding parameter uses `\"Label\"#<id>`",
         )),
     }
+}
+
+fn is_fx_position_word(word: &str) -> bool {
+    word.strip_prefix("fx").is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 /// Parse one typed address. The input is the whole address token.
 pub fn parse_address(input: &str) -> Result<Address, AddressParseError> {
     let mut cursor = Cursor::new(input);
     if cursor.rest().is_empty() {
-        return cursor.err("empty address");
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::EmptyAddress,
+            0,
+            "",
+        ));
     }
-    let root = if cursor.rest().starts_with("preset(") {
-        let name = cursor.parse_parenthesized_name("preset")?;
-        Some((Root::Preset(name), cursor.pos))
+    if cursor.rest().starts_with("preset(") {
+        let preset = cursor.parse_parenthesized_name("preset")?;
+        let segments = parse_segments(&mut cursor)?;
+        check_trailing(&cursor)?;
+        classify_preset(preset, segments)
     } else if cursor.rest().starts_with("clip(") {
-        let name = cursor.parse_parenthesized_name("clip")?;
-        Some((Root::Clip(name), cursor.pos))
+        let clip = cursor.parse_parenthesized_name("clip")?;
+        let segments = parse_segments(&mut cursor)?;
+        check_trailing(&cursor)?;
+        classify_clip(clip, &segments)
     } else if cursor.rest().starts_with("bus(") {
-        let name = cursor.parse_parenthesized_name("bus")?;
-        Some((Root::Bus(name), cursor.pos))
+        let bus = cursor.parse_parenthesized_name("bus")?;
+        let segments = parse_segments(&mut cursor)?;
+        check_trailing(&cursor)?;
+        classify_bus(bus, &segments)
     } else if cursor.rest().starts_with("master")
         && cursor
             .rest()
@@ -1337,239 +1708,152 @@ pub fn parse_address(input: &str) -> Result<Address, AddressParseError> {
             .is_none_or(|c| c == '.')
     {
         cursor.pos += "master".len();
-        Some((Root::Master, cursor.pos))
+        let segments = parse_segments(&mut cursor)?;
+        check_trailing(&cursor)?;
+        classify_master(&segments)
     } else {
-        None
-    };
-    let Some((root, root_end)) = root else {
-        let example = "preset(p).filter.cutoff, clip(c).lead.mix.vol, bus(hall).vol or master.vol";
-        return cursor.err(format!(
-            "address root must be `preset(...)`, `clip(...)`, `bus(...)` or `master`, for example {example}"
-        ));
-    };
-    let segments = parse_segments(&mut cursor)?;
-    if !cursor.rest().is_empty() {
-        return cursor.err(format!(
-            "unexpected `{}` after address",
-            cursor.rest().chars().take(8).collect::<String>()
+        Err(AddressParseError::new(
+            AddressParseErrorKind::UnknownRoot,
+            0,
+            "root must be `preset(...)`, `clip(...)`, `bus(...)` or `master`",
+        ))
+    }
+}
+
+fn check_trailing(cursor: &Cursor<'_>) -> Result<(), AddressParseError> {
+    if cursor.rest().is_empty() {
+        Ok(())
+    } else {
+        Err(AddressParseError::new(
+            AddressParseErrorKind::UnexpectedText,
+            cursor.pos,
+            format!(
+                "unexpected `{}` after address",
+                cursor.rest().chars().take(8).collect::<String>()
+            ),
+        ))
+    }
+}
+
+fn classify_preset(preset: String, segments: Vec<Segment>) -> Result<Address, AddressParseError> {
+    if segments.is_empty() {
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::EmptyParameter,
+            0,
+            "preset address needs a parameter path or output effect",
         ));
     }
-    let target = classify_address(root, segments, root_end)?;
-    Ok(target)
+    if matches!(segments[0].kind, SegmentKind::Out(_)) {
+        let mut iter = segments.into_iter();
+        let first = iter.next().expect("nonempty");
+        let SegmentKind::Out(output) = first.kind else {
+            unreachable!();
+        };
+        let Some(effect_segment) = iter.next() else {
+            return Err(AddressParseError::new(
+                AddressParseErrorKind::PresetEffectRequiresOutput,
+                first.start,
+                "write `out(<sel>).fxN.<param>`",
+            ));
+        };
+        let effect = match effect_segment.kind {
+            SegmentKind::Effect(effect) => effect,
+            _ => {
+                return Err(AddressParseError::new(
+                    AddressParseErrorKind::PresetEffectRequiresOutput,
+                    effect_segment.start,
+                    "expected `fxN` or `fx(<label>)` after `out(<sel>)`",
+                ));
+            }
+        };
+        let rest: Vec<Segment> = iter.collect();
+        let parameter =
+            parse_parameter(&rest, effect_segment.start, ParameterContext::AfterSelector)?;
+        return Ok(Address::PresetOutputEffect {
+            preset,
+            output,
+            effect,
+            parameter,
+        });
+    }
+    if matches!(segments[0].kind, SegmentKind::Effect(_)) {
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::PresetEffectRequiresOutput,
+            segments[0].start,
+            "write `preset(p).out(main).fx1.ratio`",
+        ));
+    }
+    let parameter = parse_parameter(
+        &segments,
+        segments[0].start,
+        ParameterContext::AfterSelector,
+    )?;
+    Ok(Address::PresetParameter { preset, parameter })
 }
 
-enum Root {
-    Preset(String),
-    Clip(String),
-    Bus(String),
-    Master,
-}
-
-fn classify_address(
-    root: Root,
-    segments: Vec<RawSegment>,
-    root_end: usize,
-) -> Result<Address, AddressParseError> {
-    match root {
-        Root::Preset(preset) => {
-            if segments.is_empty() {
-                return Err(AddressParseError::new(
-                    root_end,
-                    "preset address needs a parameter path or output effect",
-                ));
-            }
-            if matches!(segments.first(), Some(RawSegment::Out(_))) {
-                let mut iter = segments.into_iter();
-                let Some(RawSegment::Out(output)) = iter.next() else {
-                    unreachable!();
-                };
-                let Some(RawSegment::Effect(effect)) = iter.next() else {
-                    return Err(AddressParseError::new(
-                        root_end,
-                        "preset output effects use `out(<sel>).fxN.<param>` or `out(<sel>).fx(<label>).<param>`",
-                    ));
-                };
-                let rest: Vec<RawSegment> = iter.collect();
-                let parameter = parse_parameter(&rest, root_end)?;
-                return Ok(Address::PresetOutputEffect {
-                    preset,
-                    output,
-                    effect,
-                    parameter,
-                });
-            }
-            if matches!(segments.first(), Some(RawSegment::Effect(_))) {
-                return Err(AddressParseError::new(
-                    root_end,
-                    "preset effects are addressed through an output, for example `preset(p).out(main).fx1.ratio`",
-                ));
-            }
-            let parameter = parse_parameter(&segments, root_end)?;
-            Ok(Address::PresetParameter { preset, parameter })
+fn classify_clip(clip: String, segments: &[Segment]) -> Result<Address, AddressParseError> {
+    let Some(first) = segments.first() else {
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::ClipNeedsInstrument,
+            0,
+            "",
+        ));
+    };
+    match &first.kind {
+        SegmentKind::Name(word) if word == "mix" => {
+            let control = parse_mix_control(&segments[1..], first.start)?;
+            Ok(Address::ClipMix {
+                clip,
+                instrument: None,
+                output: None,
+                control,
+            })
         }
-        Root::Clip(clip) => {
-            let Some(first) = segments.first() else {
-                return Err(AddressParseError::new(
-                    root_end,
-                    "clip address needs an instrument or mixer segment",
-                ));
+        SegmentKind::Name(_) | SegmentKind::Quoted(_) => {
+            let instrument = match &first.kind {
+                SegmentKind::Name(name) | SegmentKind::Quoted(name) => name.clone(),
+                _ => unreachable!(),
             };
-            match first {
-                RawSegment::Name(word) if word == "mix" => {
-                    let control = parse_mix_control(&segments[1..], root_end)?;
-                    if segments.len() > 2 {
-                        return Err(AddressParseError::new(
-                            root_end,
-                            "unexpected segment after the clip mix control",
-                        ));
-                    }
-                    Ok(Address::ClipMix {
-                        clip,
-                        instrument: None,
-                        output: None,
-                        control,
-                    })
-                }
-                RawSegment::Name(_) | RawSegment::Quoted(_) => {
-                    let instrument = match &segments[0] {
-                        RawSegment::Name(name) | RawSegment::Quoted(name) => name.clone(),
-                        _ => unreachable!(),
-                    };
-                    classify_clip_instrument(clip, instrument, &segments[1..], root_end)
-                }
-                RawSegment::Hosted { .. } => Err(AddressParseError::new(
-                    root_end,
-                    "clip address needs an instrument before the parameter",
-                )),
-                RawSegment::Out(_) => Err(AddressParseError::new(
-                    root_end,
-                    "`out(<sel>)` must follow an instrument in a clip address",
-                )),
-                RawSegment::Effect(_) => Err(AddressParseError::new(
-                    root_end,
-                    "effect selector must follow an instrument in a clip address",
-                )),
-                RawSegment::To { .. } => Err(AddressParseError::new(
-                    root_end,
-                    "`to(<bus>)` belongs after `mix` in a clip address",
-                )),
-            }
+            classify_clip_instrument(clip, instrument, &segments[1..])
         }
-        Root::Bus(bus) => {
-            let Some(first) = segments.first() else {
-                return Err(AddressParseError::new(
-                    root_end,
-                    "bus address needs `vol`, `pan`, `to(<bus>)` or an effect parameter",
-                ));
-            };
-            match first {
-                RawSegment::Name(word) if word == "vol" || word == "pan" => {
-                    if segments.len() != 1 {
-                        return Err(AddressParseError::new(
-                            root_end,
-                            "unexpected segment after the bus mixer control",
-                        ));
-                    }
-                    let control = if word == "vol" {
-                        MixControl::Vol
-                    } else {
-                        MixControl::Pan
-                    };
-                    Ok(Address::BusMix { bus, control })
-                }
-                RawSegment::To { destination, route } => {
-                    if segments.len() != 1 {
-                        return Err(AddressParseError::new(
-                            root_end,
-                            "unexpected segment after the bus route target",
-                        ));
-                    }
-                    Ok(Address::BusMix {
-                        bus,
-                        control: MixControl::To {
-                            destination: destination.clone(),
-                            route: route.clone(),
-                        },
-                    })
-                }
-                RawSegment::Effect(effect) => {
-                    let parameter = parse_parameter(&segments[1..], root_end)?;
-                    Ok(Address::BusEffect {
-                        bus,
-                        effect: effect.clone(),
-                        parameter,
-                    })
-                }
-                _ => Err(AddressParseError::new(
-                    root_end,
-                    "bus address needs `vol`, `pan`, `to(<bus>)` or `fxN`/`fx(label).<param>`",
-                )),
-            }
-        }
-        Root::Master => {
-            let Some(first) = segments.first() else {
-                return Err(AddressParseError::new(
-                    root_end,
-                    "master address needs `vol` or an effect parameter",
-                ));
-            };
-            match first {
-                RawSegment::Name(word) if word == "vol" => {
-                    if segments.len() != 1 {
-                        return Err(AddressParseError::new(
-                            root_end,
-                            "unexpected segment after `master.vol`",
-                        ));
-                    }
-                    Ok(Address::MasterMix {
-                        control: MasterControl::Vol,
-                    })
-                }
-                RawSegment::Name(word) if word == "pan" => Err(AddressParseError::new(
-                    root_end,
-                    "master has no pan control; it has `master.vol` and effect parameters",
-                )),
-                RawSegment::Effect(effect) => {
-                    let parameter = parse_parameter(&segments[1..], root_end)?;
-                    Ok(Address::MasterEffect {
-                        effect: effect.clone(),
-                        parameter,
-                    })
-                }
-                _ => Err(AddressParseError::new(
-                    root_end,
-                    "master address needs `vol` or `fxN`/`fx(label).<param>`",
-                )),
-            }
-        }
+        SegmentKind::Hosted { .. } => Err(AddressParseError::new(
+            AddressParseErrorKind::ClipNeedsInstrument,
+            first.start,
+            "clip address needs an instrument before the parameter",
+        )),
+        SegmentKind::Out(_) => Err(AddressParseError::new(
+            AddressParseErrorKind::OutMustFollowInstrument,
+            first.start,
+            "",
+        )),
+        SegmentKind::Effect(_) => Err(AddressParseError::new(
+            AddressParseErrorKind::UndefinedClipEffect,
+            first.start,
+            "",
+        )),
+        SegmentKind::To(_) => Err(AddressParseError::new(
+            AddressParseErrorKind::ToBelongsToMix,
+            first.start,
+            "",
+        )),
     }
 }
 
 fn classify_clip_instrument(
     clip: String,
     instrument: String,
-    segments: &[RawSegment],
-    root_end: usize,
+    segments: &[Segment],
 ) -> Result<Address, AddressParseError> {
     let Some(first) = segments.first() else {
         return Err(AddressParseError::new(
-            root_end,
+            AddressParseErrorKind::EmptyParameter,
+            0,
             "clip instrument address needs a parameter or mixer control",
         ));
     };
-    match first {
-        RawSegment::Name(word) if word == "mix" => {
-            let rest = &segments[1..];
-            if rest.len() != 1 {
-                let control = parse_mix_control(rest, root_end)?;
-                return Ok(Address::ClipMix {
-                    clip,
-                    instrument: Some(instrument),
-                    output: None,
-                    control,
-                });
-            }
-            let control = parse_mix_control(rest, root_end)?;
+    match &first.kind {
+        SegmentKind::Name(word) if word == "mix" => {
+            let control = parse_mix_control(&segments[1..], first.start)?;
             Ok(Address::ClipMix {
                 clip,
                 instrument: Some(instrument),
@@ -1577,23 +1861,18 @@ fn classify_clip_instrument(
                 control,
             })
         }
-        RawSegment::Out(output) => {
+        SegmentKind::Out(output) => {
             let next = &segments[1..];
-            let Some(first_after) = next.first() else {
+            let Some(after) = next.first() else {
                 return Err(AddressParseError::new(
-                    root_end,
+                    AddressParseErrorKind::OutMustFollowInstrument,
+                    first.start,
                     "selected output needs `.mix.<control>` or `.fxN.<param>`",
                 ));
             };
-            match first_after {
-                RawSegment::Name(word) if word == "mix" => {
-                    let control = parse_mix_control(&next[1..], root_end)?;
-                    if next.len() > 2 {
-                        return Err(AddressParseError::new(
-                            root_end,
-                            "unexpected segment after the output mix control",
-                        ));
-                    }
+            match &after.kind {
+                SegmentKind::Name(word) if word == "mix" => {
+                    let control = parse_mix_control(&next[1..], after.start)?;
                     Ok(Address::ClipMix {
                         clip,
                         instrument: Some(instrument),
@@ -1601,8 +1880,9 @@ fn classify_clip_instrument(
                         control,
                     })
                 }
-                RawSegment::Effect(effect) => {
-                    let parameter = parse_parameter(&next[1..], root_end)?;
+                SegmentKind::Effect(effect) => {
+                    let parameter =
+                        parse_parameter(&next[1..], after.start, ParameterContext::AfterSelector)?;
                     Ok(Address::ClipOutputEffect {
                         clip,
                         instrument,
@@ -1612,26 +1892,24 @@ fn classify_clip_instrument(
                     })
                 }
                 _ => Err(AddressParseError::new(
-                    root_end,
+                    AddressParseErrorKind::RouteDestinationShape,
+                    after.start,
                     "selected output needs `.mix.<control>` or `.fxN`/`.fx(label).<param>`",
                 )),
             }
         }
-        RawSegment::Effect(effect) => {
-            let parameter = parse_parameter(&segments[1..], root_end)?;
-            Ok(Address::ClipEffect {
-                clip,
-                instrument,
-                effect: effect.clone(),
-                parameter,
-            })
-        }
-        RawSegment::To { .. } => Err(AddressParseError::new(
-            root_end,
-            "`to(<bus>)` belongs under `mix`, for example `mix.to(hall)`",
+        SegmentKind::Effect(_) => Err(AddressParseError::new(
+            AddressParseErrorKind::UndefinedClipEffect,
+            first.start,
+            "write `clip(c).<inst>.out(<sel>).fxN.<param>`",
         )),
-        RawSegment::Hosted { .. } | RawSegment::Name(_) | RawSegment::Quoted(_) => {
-            let parameter = parse_parameter(segments, root_end)?;
+        SegmentKind::To(_) => Err(AddressParseError::new(
+            AddressParseErrorKind::ToBelongsToMix,
+            first.start,
+            "write `mix.to(<bus>)`",
+        )),
+        SegmentKind::Hosted { .. } | SegmentKind::Name(_) | SegmentKind::Quoted(_) => {
+            let parameter = parse_parameter(segments, first.start, ParameterContext::Instrument)?;
             Ok(Address::ClipParameter {
                 clip,
                 instrument,
@@ -1641,11 +1919,113 @@ fn classify_clip_instrument(
     }
 }
 
+fn classify_bus(bus: String, segments: &[Segment]) -> Result<Address, AddressParseError> {
+    let Some(first) = segments.first() else {
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::BusAddressShape,
+            0,
+            "bus address needs `vol`, `pan`, `to(<bus>)` or an effect parameter",
+        ));
+    };
+    match &first.kind {
+        SegmentKind::Name(word) if word == "vol" || word == "pan" => {
+            if segments.len() != 1 {
+                return Err(AddressParseError::new(
+                    AddressParseErrorKind::BusAddressShape,
+                    segments[1].start,
+                    "unexpected segment after the bus mixer control",
+                ));
+            }
+            let control = if word == "vol" {
+                MixControl::Vol
+            } else {
+                MixControl::Pan
+            };
+            Ok(Address::BusMix { bus, control })
+        }
+        SegmentKind::To(destination) => {
+            if segments.len() != 1 {
+                return Err(AddressParseError::new(
+                    AddressParseErrorKind::BusAddressShape,
+                    segments[1].start,
+                    "unexpected segment after the bus route target",
+                ));
+            }
+            Ok(Address::BusMix {
+                bus,
+                control: MixControl::To {
+                    destination: destination.clone(),
+                },
+            })
+        }
+        SegmentKind::Effect(effect) => {
+            let parameter =
+                parse_parameter(&segments[1..], first.start, ParameterContext::AfterSelector)?;
+            Ok(Address::BusEffect {
+                bus,
+                effect: effect.clone(),
+                parameter,
+            })
+        }
+        _ => Err(AddressParseError::new(
+            AddressParseErrorKind::BusAddressShape,
+            first.start,
+            "bus address needs `vol`, `pan`, `to(<bus>)` or `fxN`/`fx(label).<param>`",
+        )),
+    }
+}
+
+fn classify_master(segments: &[Segment]) -> Result<Address, AddressParseError> {
+    let Some(first) = segments.first() else {
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::MasterAddressShape,
+            0,
+            "master address needs `vol` or an effect parameter",
+        ));
+    };
+    match &first.kind {
+        SegmentKind::Name(word) if word == "vol" => {
+            if segments.len() != 1 {
+                return Err(AddressParseError::new(
+                    AddressParseErrorKind::MasterAddressShape,
+                    segments[1].start,
+                    "unexpected segment after `master.vol`",
+                ));
+            }
+            Ok(Address::MasterMix {
+                control: MasterControl::Vol,
+            })
+        }
+        SegmentKind::Name(word) if word == "pan" => Err(AddressParseError::new(
+            AddressParseErrorKind::MasterNoPan,
+            first.start,
+            "write `master.vol` or an effect parameter",
+        )),
+        SegmentKind::Effect(effect) => {
+            let parameter =
+                parse_parameter(&segments[1..], first.start, ParameterContext::AfterSelector)?;
+            Ok(Address::MasterEffect {
+                effect: effect.clone(),
+                parameter,
+            })
+        }
+        _ => Err(AddressParseError::new(
+            AddressParseErrorKind::MasterAddressShape,
+            first.start,
+            "master address needs `vol` or `fxN`/`fx(label).<param>`",
+        )),
+    }
+}
+
 /// Parse a route destination. Bare bus names are shorthand for `bus(name)`.
 pub fn parse_route_destination(input: &str) -> Result<RouteDestination, AddressParseError> {
     let mut cursor = Cursor::new(input);
     if cursor.rest().is_empty() {
-        return cursor.err("empty route destination");
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::EmptyAddress,
+            0,
+            "empty route destination",
+        ));
     }
     enum DestRoot {
         Master,
@@ -1679,23 +2059,28 @@ pub fn parse_route_destination(input: &str) -> Result<RouteDestination, AddressP
     let root_end = cursor.pos;
     let segments = parse_segments(&mut cursor)?;
     if !cursor.rest().is_empty() {
-        return cursor.err(format!(
-            "unexpected `{}` after route destination",
-            cursor.rest().chars().take(8).collect::<String>()
-        ));
+        return cursor.err(
+            AddressParseErrorKind::UnexpectedText,
+            format!(
+                "unexpected `{}` after route destination",
+                cursor.rest().chars().take(8).collect::<String>()
+            ),
+        );
     }
     match root {
         DestRoot::Master => {
-            if !segments.is_empty() {
+            if let Some(first) = segments.first() {
                 return Err(AddressParseError::new(
-                    root_end,
+                    AddressParseErrorKind::RouteDestinationShape,
+                    first.start,
                     "master route destination takes no trailing segments",
                 ));
             }
             Ok(RouteDestination::Master)
         }
         DestRoot::Preset(preset) => Err(AddressParseError::new(
-            root_end,
+            AddressParseErrorKind::PresetNotRouteDestination,
+            root_end.saturating_sub(preset.len()),
             format!(
                 "preset `{preset}` is a shared resource, not a route destination; address a bus or clip output"
             ),
@@ -1713,41 +2098,78 @@ pub fn parse_route_destination(input: &str) -> Result<RouteDestination, AddressP
 
 fn parse_bus_sidechain(
     bus: String,
-    segments: &[RawSegment],
+    segments: &[Segment],
     root_end: usize,
 ) -> Result<RouteDestination, AddressParseError> {
     if segments.is_empty() {
         return Ok(RouteDestination::Bus(bus));
     }
     match segments {
-        [RawSegment::Effect(effect), RawSegment::Name(suffix)] => {
-            let input = parse_sidechain_suffix(suffix, root_end)?;
+        [
+            Segment {
+                kind: SegmentKind::Effect(effect),
+                ..
+            },
+            suffix,
+        ] => {
+            let input = match &suffix.kind {
+                SegmentKind::Name(text) => parse_sidechain_suffix(text, suffix.start),
+                _ => {
+                    return Err(AddressParseError::new(
+                        AddressParseErrorKind::SidechainSuffixInvalid,
+                        suffix.start,
+                        "expected `.sidechainN` after the effect selector",
+                    ));
+                }
+            }?;
             Ok(RouteDestination::Sidechain {
                 owner: SidechainOwner::Bus(bus),
                 effect: effect.clone(),
                 input,
             })
         }
-        _ => Err(AddressParseError::new(
-            root_end,
+        [first, ..] => Err(AddressParseError::new(
+            AddressParseErrorKind::RouteDestinationShape,
+            first.start,
             "a sidechain route destination is `<bus>.fxN.sidechainN` or `<bus>.fx(<label>).sidechainN`",
+        )),
+        [] => Err(AddressParseError::new(
+            AddressParseErrorKind::RouteDestinationShape,
+            root_end,
+            "",
         )),
     }
 }
 
 fn parse_clip_sidechain(
     clip: String,
-    segments: &[RawSegment],
+    segments: &[Segment],
     root_end: usize,
 ) -> Result<RouteDestination, AddressParseError> {
     match segments {
         [
-            RawSegment::Name(instrument) | RawSegment::Quoted(instrument),
-            RawSegment::Out(output),
-            RawSegment::Effect(effect),
-            RawSegment::Name(suffix),
+            Segment {
+                kind: SegmentKind::Name(instrument) | SegmentKind::Quoted(instrument),
+                ..
+            },
+            Segment {
+                kind: SegmentKind::Out(output),
+                ..
+            },
+            Segment {
+                kind: SegmentKind::Effect(effect),
+                ..
+            },
+            suffix,
         ] => {
-            let input = parse_sidechain_suffix(suffix, root_end)?;
+            let SegmentKind::Name(suffix_text) = &suffix.kind else {
+                return Err(AddressParseError::new(
+                    AddressParseErrorKind::SidechainSuffixInvalid,
+                    suffix.start,
+                    "expected `.sidechainN` after the effect selector",
+                ));
+            };
+            let input = parse_sidechain_suffix(suffix_text, suffix.start)?;
             Ok(RouteDestination::Sidechain {
                 owner: SidechainOwner::Clip {
                     clip,
@@ -1758,34 +2180,47 @@ fn parse_clip_sidechain(
                 input,
             })
         }
-        _ => Err(AddressParseError::new(
-            root_end,
+        [first, ..] => Err(AddressParseError::new(
+            AddressParseErrorKind::ClipRouteNeedsOutputFx,
+            first.start,
             format!(
                 "clip `{clip}` route destinations address one output-FX auxiliary input: `clip(c).<inst>.out(<sel>).fx(<label>).sidechainN`"
             ),
         )),
+        [] => Err(AddressParseError::new(
+            AddressParseErrorKind::ClipRouteNeedsOutputFx,
+            root_end,
+            "",
+        )),
     }
 }
 
-fn parse_sidechain_suffix(suffix: &str, root_end: usize) -> Result<u32, AddressParseError> {
+fn parse_sidechain_suffix(suffix: &str, offset: usize) -> Result<u32, AddressParseError> {
     let Some(digits) = suffix.strip_prefix("sidechain") else {
         return Err(AddressParseError::new(
-            root_end,
-            format!("expected `.sidechainN` after the effect selector, found `{suffix}`"),
+            AddressParseErrorKind::SidechainSuffixInvalid,
+            offset,
+            format!("expected `.sidechainN`, found `{suffix}`"),
         ));
     };
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(AddressParseError::new(
-            root_end,
+            AddressParseErrorKind::SidechainSuffixInvalid,
+            offset,
             format!("`{suffix}` is not a one-based sidechain input; write `sidechain1`"),
         ));
     }
     let input = digits.parse::<u32>().map_err(|_| {
-        AddressParseError::new(root_end, format!("sidechain input `{suffix}` is too large"))
+        AddressParseError::new(
+            AddressParseErrorKind::NumberTooLarge,
+            offset,
+            format!("sidechain input `{suffix}` is too large"),
+        )
     })?;
     if input == 0 {
         return Err(AddressParseError::new(
-            root_end,
+            AddressParseErrorKind::ZeroBasedIndex,
+            offset,
             "sidechain inputs are one-based",
         ));
     }
@@ -1796,34 +2231,55 @@ fn parse_sidechain_suffix(suffix: &str, root_end: usize) -> Result<u32, AddressP
 pub fn parse_tap_address(input: &str) -> Result<ControlTapAddress, AddressParseError> {
     let mut cursor = Cursor::new(input);
     if cursor.rest().is_empty() {
-        return cursor.err("empty control-source tap");
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::EmptyAddress,
+            0,
+            "empty control-source tap",
+        ));
     }
     if !cursor.rest().starts_with("clip(") {
-        return cursor.err("control-source tap address must be `clip(<clip>).<inst>.out(<sel>)`");
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::TapAddressShape,
+            0,
+            "control-source tap address must be `clip(<clip>).<inst>.out(<sel>)`",
+        ));
     }
     let clip = cursor.parse_parenthesized_name("clip")?;
     let root_end = cursor.pos;
     let segments = parse_segments(&mut cursor)?;
     if !cursor.rest().is_empty() {
-        return cursor.err("unexpected text after control-source tap");
+        return cursor.err(
+            AddressParseErrorKind::TapAddressShape,
+            "unexpected text after control-source tap",
+        );
     }
     match segments.as_slice() {
-        [RawSegment::Name(instrument) | RawSegment::Quoted(instrument)] => {
-            Ok(ControlTapAddress::Clip {
-                clip,
-                instrument: instrument.clone(),
-                output: OutputSelector::Main,
-            })
-        }
         [
-            RawSegment::Name(instrument) | RawSegment::Quoted(instrument),
-            RawSegment::Out(output),
+            Segment {
+                kind: SegmentKind::Name(instrument) | SegmentKind::Quoted(instrument),
+                ..
+            },
+        ] => Ok(ControlTapAddress::Clip {
+            clip,
+            instrument: instrument.clone(),
+            output: OutputSelector::Main,
+        }),
+        [
+            Segment {
+                kind: SegmentKind::Name(instrument) | SegmentKind::Quoted(instrument),
+                ..
+            },
+            Segment {
+                kind: SegmentKind::Out(output),
+                ..
+            },
         ] => Ok(ControlTapAddress::Clip {
             clip,
             instrument: instrument.clone(),
             output: output.clone(),
         }),
         _ => Err(AddressParseError::new(
+            AddressParseErrorKind::TapAddressShape,
             root_end,
             "control-source tap address is `clip(<clip>).<inst>` or `clip(<clip>).<inst>.out(<sel>)`",
         )),
@@ -1850,7 +2306,7 @@ pub fn format_address_name(name: &str) -> String {
 fn format_output_port_name(name: &str) -> String {
     let bare = !name.is_empty()
         && name != "main"
-        && !is_reserved_out_selector(name)
+        && !is_fx_like_port_name(name)
         && name
             .chars()
             .next()
@@ -1865,30 +2321,14 @@ fn format_output_port_name(name: &str) -> String {
     }
 }
 
-fn is_reserved_out_selector(name: &str) -> bool {
-    match name.strip_prefix("out") {
-        Some(digits) => !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
-        None => false,
-    }
-}
-
-fn format_route_name(name: &str) -> String {
-    format_address_name(name)
+fn is_fx_like_port_name(name: &str) -> bool {
+    name.strip_prefix("out").is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 fn quote_label(label: &str) -> String {
     label.replace('"', "'")
-}
-
-impl RouteEntry {
-    /// Whether only destination and level are set (the compact route spelling).
-    pub fn is_compact(&self) -> bool {
-        self.tap == RouteTap::Post
-            && self.pan.to_bits() == 0.0_f64.to_bits()
-            && self.layout.is_none()
-            && self.scope == RouteScope::All
-            && self.name.is_none()
-    }
 }
 
 /// One declared output port used to resolve selector aliases.
@@ -2035,11 +2475,12 @@ mod tests {
     fn reserved_mix_segment_never_binds_to_a_same_named_parameter() {
         let fader = parse_address("clip(c).lead.mix.vol").unwrap();
         let parameter = parse_address("clip(c).lead.vol").unwrap();
-        assert_ne!(fader.canonical_identity(), parameter.canonical_identity());
+        assert_ne!(fader.canonical_target(), parameter.canonical_target());
         let hosted = parse_address("clip(c).lead.\"mix.vol\"#41").unwrap();
-        assert_ne!(fader.canonical_identity(), hosted.canonical_identity());
+        assert_ne!(fader.canonical_target(), hosted.canonical_target());
         let error = parse_address("clip(c).lead.mix.wobble").unwrap_err();
-        assert!(error.message.contains("reserved segment"));
+        assert_eq!(error.kind, AddressParseErrorKind::ReservedMixSegment);
+        assert_eq!(error.byte_offset, "clip(c).lead.mix.".len());
     }
 
     #[test]
@@ -2047,7 +2488,56 @@ mod tests {
         let a = parse_address("preset(p).\"Cutoff\"#41").unwrap();
         let b = parse_address("preset(p).\"Frequency\"#41").unwrap();
         assert_ne!(a, b);
-        assert_eq!(a.canonical_identity(), b.canonical_identity());
+        assert_eq!(a.canonical_target(), b.canonical_target());
+    }
+
+    #[test]
+    fn undefined_forms_are_refused_with_located_kinds() {
+        assert_eq!(
+            parse_address("clip(c).lead.out(2).mix.vol")
+                .unwrap_err()
+                .kind,
+            AddressParseErrorKind::UnsupportedOutputNumber
+        );
+        assert_eq!(
+            parse_address("clip(c).lead.fx(duck).ratio")
+                .unwrap_err()
+                .kind,
+            AddressParseErrorKind::UndefinedClipEffect
+        );
+        assert_eq!(
+            parse_address("bus(b).to(hall#lead)").unwrap_err().kind,
+            AddressParseErrorKind::NamedRouteNotDefined
+        );
+        let err = SchemaPath::new(vec!["mix".into(), "vol".into()]).unwrap_err();
+        assert!(matches!(err, SchemaPathError::ReservedSegment { .. }));
+    }
+
+    #[test]
+    fn canonical_target_resolves_main_aliases_and_selector_aliases_with_ports() {
+        let plain = parse_address("clip(c).lead.mix.vol").unwrap();
+        let main = parse_address("clip(c).lead.out(main).mix.vol").unwrap();
+        let out1 = parse_address("clip(c).lead.out(out1).mix.vol").unwrap();
+        assert_eq!(plain.canonical_target(), main.canonical_target());
+        assert_eq!(plain.canonical_target(), out1.canonical_target());
+
+        let ports = vec![
+            OutputPortDeclaration {
+                number: 1,
+                name: None,
+            },
+            OutputPortDeclaration {
+                number: 2,
+                name: Some("kick".into()),
+            },
+        ];
+        let named = parse_address("clip(c).kit.out(kick).mix.vol").unwrap();
+        let numeric = parse_address("clip(c).kit.out(out2).mix.vol").unwrap();
+        assert_eq!(
+            named.canonical_target_with_ports(Some(&ports)).unwrap(),
+            numeric.canonical_target_with_ports(Some(&ports)).unwrap()
+        );
+        assert_ne!(named.canonical_target(), numeric.canonical_target());
     }
 
     #[test]
@@ -2071,7 +2561,12 @@ mod tests {
             "clip(c).kit.out(kick).fx(duck).sidechain1"
         );
         assert!(parse_route_destination("preset(p)").is_err());
-        assert!(parse_route_destination("bus(b).fx1.sidechain0").is_err());
+        assert_eq!(
+            parse_route_destination("bus(b).fx1.sidechain0")
+                .unwrap_err()
+                .kind,
+            AddressParseErrorKind::ZeroBasedIndex
+        );
     }
 
     #[test]

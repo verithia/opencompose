@@ -19,7 +19,7 @@ fn named_macro_resolves_an_inherited_synth_and_round_trips() {
   effects:
     - gain: factor=1
 @control_link spread | from: macro(8, "Macro bank")
-  -> track: Return, param: fx1.factor, formula: inverted, mapping(linear, scale=2)
+  -> target: bus(Return).fx1.factor, formula: inverse, mapping(linear, scale=2)
 "#;
     let project = parse(text).unwrap();
     oc_dsl::validate(&project).unwrap();
@@ -41,7 +41,7 @@ fn named_macro_resolves_an_inherited_synth_and_round_trips() {
         text.replace("macro(8", "macro(9"),
         text.replace("macro(8, \"Macro bank\")", "macro(8, absent)"),
         text.replace("builtin.open_synth", "builtin.test_tone"),
-        text.replace("formula: inverted", "formula: midi_unit"),
+        text.replace("formula: inverse", "formula: midi_unit"),
     ] {
         assert!(oc_dsl::validate(&parse(&invalid).unwrap()).is_err());
     }
@@ -59,7 +59,7 @@ fn mixer_link_mapping_round_trips_and_refuses_unsupported_sources() {
   effects:
     - dynamic_eq: low_cut_enabled=true
 @control_link tone | from: lane(control, "fx1.factor")
-  -> track: return, param: fx1.low_cut_freq, formula: linear, mapping(exponential, curvature=2, scale=8000, offset=20), smoothing: 8ms
+  -> target: bus(return).fx1.low_cut_freq, formula: linear, mapping(exponential, curvature=2, scale=8000, offset=20), smoothing: 8ms
 "#;
     let project = oc_dsl::parse(text).unwrap();
     oc_dsl::validate(&project).unwrap();
@@ -76,9 +76,12 @@ fn mixer_link_mapping_round_trips_and_refuses_unsupported_sources() {
     );
     for invalid in [
         text.replace(r#"lane(control, "fx1.factor")"#, "macro(1)")
-            .replace("track: return", "track: control"),
+            .replace(
+                "target: bus(return).fx1.low_cut_freq",
+                "track: control, param: fx1.low_cut_freq",
+            ),
         text.replace("curvature=2", "curvature=20000"),
-        text.replace("fx1.low_cut_freq", r#""fx1.slot/enabled""#),
+        text.replace("fx1.low_cut_freq", "fx1.\"slot/enabled\"#1"),
     ] {
         let invalid = oc_dsl::parse(&invalid).unwrap();
         assert!(oc_dsl::validate(&invalid).is_err());

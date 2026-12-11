@@ -276,7 +276,7 @@ fn root_references_keep_route_list_and_vocal_selector_identity() {
     let source = "@project\n@track t\n@bus b\n  routes: [first, second, third]\n@group g | members: [one, two]\n@vocal_tune vt | track: t\n@vocal_harmony vh | clip: absent\n@control_source envelope | from: track(t), attack: 5ms, release: 100ms\n";
     let document = parse_document(source, SourceLimits::default()).unwrap();
     assert_eq!(
-        document.project().buses[0].routes,
+        document.project().buses[0].routes(),
         ["first", "second", "third"]
     );
     for (index, name) in ["first", "second", "third"].into_iter().enumerate() {

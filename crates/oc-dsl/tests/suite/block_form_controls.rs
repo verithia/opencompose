@@ -156,7 +156,7 @@ fn control_link_rows_require_track_param_and_formula_once() {
             51,
         ),
         (
-            "-> track: Lead, param: cutoff, formula: linear, formula: inverted",
+            "-> track: Lead, param: cutoff, formula: linear, formula: inverse",
             51,
         ),
     ] {

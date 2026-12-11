@@ -939,8 +939,15 @@ fn apply_track_references(track: &Track, renames: &Renames<'_>) -> Track {
 
 fn apply_bus_references(bus: &Bus, renames: &Renames<'_>) -> Bus {
     let mut next = bus.clone();
-    for route in &mut next.routes {
-        rename_in(&renames.buses, route);
+    for route in &mut next.route_entries {
+        match &mut route.destination {
+            crate::address::RouteDestination::Bus(name) => rename_in(&renames.buses, name),
+            crate::address::RouteDestination::Sidechain {
+                owner: crate::address::SidechainOwner::Bus(name),
+                ..
+            } => rename_in(&renames.buses, name),
+            _ => {}
+        }
     }
     for effect in &mut next.effects {
         apply_effect_references(effect, renames);
@@ -1683,7 +1690,7 @@ fn describe_bus(
     }
     let start = out.len();
     let mut mix = Vec::new();
-    if before.routes != after.routes {
+    if before.routes() != after.routes() {
         mix.push(MixParam::Routes);
     }
     if before.volume_db != after.volume_db {

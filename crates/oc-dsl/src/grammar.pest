@@ -323,7 +323,7 @@ control_link_param = { string_literal | control_link_param_key }
 control_link_param_key = @{ (ASCII_ALPHANUMERIC | "_" | "." | "-")+ }
 control_link_smoothing = { "smoothing:" ~ time_value }
 control_link_amount_prop = { "amount:" ~ (percentage | number) }
-control_link_formula = @{ "linear" | "inverted" | "inverse" | "exponential" | "logarithmic" | "midi_unit" | "midi_centered" }
+control_link_formula = @{ "linear" | "inverse" | "exponential" | "logarithmic" | "midi_unit" | "midi_centered" }
 
 // === Vocal Tune (stored per-note tuning decisions) ===
 
@@ -653,16 +653,8 @@ volume_prop = { "volume:" ~ db_value }
 pan_prop  = { "pan:" ~ signed_number }
 pan_law_prop = { "pan_law:" ~ pan_law_value }
 pan_law_value = { "auto" | "balance" }
-send_prop = { "send" ~ "(" ~ aux_source? ~ send_destination ~ ":" ~ (send_level | route_map) ~ send_extra* ~ ")" }
-send_destination = _{ route_destination }
+send_prop = { "send" ~ "(" ~ aux_source? ~ route_destination ~ ":" ~ (send_level | route_map) ~ ")" }
 send_level = { db_value | percentage | number }
-send_extra = { "," ~ (send_tap | send_tap_prop | send_pan | send_layout | send_scope | send_name) }
-send_tap = @{ ("pre" | "post") ~ !(ASCII_ALPHANUMERIC | "_") }
-send_tap_prop = { "tap" ~ ":" ~ route_tap_value }
-send_pan = { "pan" ~ ":" ~ signed_number }
-send_layout = { "layout" ~ ":" ~ name }
-send_scope = { "scope" ~ ":" ~ route_scope_value }
-send_name = { "name" ~ ":" ~ name }
 aux_source = { aux_ref ~ "->" }
 aux_ref = { name ~ "." ~ "out" ~ integer }
 track_mute_flag = @{ "mute" ~ !(ASCII_ALPHANUMERIC | "_") }
@@ -1007,13 +999,15 @@ hit_articulation_value = @{
 // === Automation ===
 
 automation_line = {
-    "automation:" ~ automation_target ~ automation_tail* ~ "{" ~ automation_points ~ "}"
+    "automation:" ~ automation_target ~ automation_attrs? ~ "{" ~ automation_points ~ "}"
 }
 
-// Typed address targets and the pre-clip owner-relative lane spelling.
+// Typed address targets and the owner-relative lane spelling used by current
+// readable owner-scoped automation lanes.
 automation_target = { address | legacy_automation_target }
 legacy_automation_target = @{ identifier ~ ("." ~ identifier)? }
-automation_tail = _{ automation_attr | "," }
+automation_attrs = _{ automation_attr_tail ~ automation_attr_tail* }
+automation_attr_tail = _{ ","? ~ automation_attr }
 
 automation_attr = _{
     automation_hold |
@@ -1147,7 +1141,7 @@ route_destination_root = _{ route_bus_root | route_clip_root | master_root | rou
 route_bus_root = { "bus" ~ "(" ~ address_name ~ ")" }
 route_clip_root = { "clip" ~ "(" ~ address_name ~ ")" }
 route_bare_bus = { string_literal | address_ident }
-route_level_value = { db_value | percentage | number }
+route_level_value = { db_value | percentage }
 route_map = { "{" ~ (route_map_entry ~ ("," ~ route_map_entry)*)? ~ "}" }
 route_map_entry = _{ route_level_prop | route_tap_prop | route_pan_prop | route_layout_prop | route_scope_prop | route_name_prop }
 route_level_prop = { "level" ~ ":" ~ route_level_value }

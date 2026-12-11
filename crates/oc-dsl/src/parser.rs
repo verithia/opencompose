@@ -15,7 +15,6 @@ use pest_derive::Parser;
 
 use crate::address::{
     ControlTapAddress, RouteDestination, RouteEntry, RouteLevel, RouteScope, RouteTap,
-    SidechainOwner,
 };
 use crate::ast::*;
 use crate::error::ParseError;
@@ -2920,10 +2919,7 @@ fn parse_control_tap(pair: Pair) -> Result<(String, Option<ControlTapAddress>), 
         Rule::address => {
             let tap = crate::address::parse_tap_address(inner.as_str())
                 .map_err(|error| located_address_error(&inner, error))?;
-            let source_track = match &tap {
-                ControlTapAddress::Clip { clip, .. } => clip.clone(),
-            };
-            Ok((source_track, Some(tap)))
+            Ok((String::new(), Some(tap)))
         }
         Rule::legacy_control_tap => {
             let name = inner
@@ -3637,15 +3633,7 @@ fn parse_route_item(pair: Pair) -> Result<RouteEntry, ParseError> {
     Ok(entry)
 }
 
-fn route_projection(entry: &RouteEntry) -> Option<String> {
-    match &entry.destination {
-        RouteDestination::Master => Some("master".to_string()),
-        RouteDestination::Bus(name) => Some(name.clone()),
-        RouteDestination::Sidechain { .. } => None,
-    }
-}
-
-fn parse_routes_line(pair: Pair) -> Result<(Vec<String>, Vec<RouteEntry>), ParseError> {
+fn parse_routes_line(pair: Pair) -> Result<Vec<RouteEntry>, ParseError> {
     let mut entries = Vec::new();
     for child in pair.into_inner() {
         if child.as_rule() == Rule::route_list {
@@ -3656,16 +3644,7 @@ fn parse_routes_line(pair: Pair) -> Result<(Vec<String>, Vec<RouteEntry>), Parse
             }
         }
     }
-    let all_plain = entries.iter().all(|entry| {
-        entry.is_plain()
-            && matches!(
-                entry.destination,
-                RouteDestination::Bus(_) | RouteDestination::Master
-            )
-    });
-    let routes: Vec<String> = entries.iter().filter_map(route_projection).collect();
-    let route_entries = if all_plain { Vec::new() } else { entries };
-    Ok((routes, route_entries))
+    Ok(entries)
 }
 
 fn parse_mix_line(
@@ -3733,7 +3712,7 @@ fn apply_mix_property(
         Rule::send_prop => {
             let mut source = None;
             let mut destination = RouteDestination::Bus(String::new());
-            let mut amount = 0.0;
+            let mut amount = 1.0;
             let mut pre_fader = false;
             let mut tap = RouteTap::Post;
             let mut pan = 0.0;
@@ -3786,52 +3765,6 @@ fn apply_mix_property(
                             name = values.name;
                         }
                     }
-                    Rule::send_extra => {
-                        let Some(extra) = part.into_inner().next() else {
-                            continue;
-                        };
-                        match extra.as_rule() {
-                            Rule::send_tap => {
-                                pre_fader = extra.as_str() == "pre";
-                                tap = if pre_fader {
-                                    RouteTap::Pre
-                                } else {
-                                    RouteTap::Post
-                                };
-                            }
-                            Rule::send_tap_prop => {
-                                let value = extra.into_inner().next().expect("send tap value");
-                                let keyword = value.as_str();
-                                tap = RouteTap::from_keyword(keyword).ok_or_else(|| {
-                                    let (line, col) = value.line_col();
-                                    ParseError::Syntax {
-                                        line,
-                                        col,
-                                        message: format!(
-                                            "unknown send tap `{keyword}`; write `post`, `pre` or `pre_fx`"
-                                        ),
-                                    }
-                                })?;
-                                pre_fader = tap == RouteTap::Pre;
-                            }
-                            Rule::send_pan => {
-                                let number = extra.into_inner().next().unwrap();
-                                pan = number.as_str().parse::<f64>().unwrap_or(0.0);
-                            }
-                            Rule::send_layout => {
-                                layout = extra.into_inner().next().map(name_of);
-                            }
-                            Rule::send_scope => {
-                                scope = parse_route_scope_value(
-                                    extra.into_inner().next().expect("send scope"),
-                                )?;
-                            }
-                            Rule::send_name => {
-                                name = extra.into_inner().next().map(name_of);
-                            }
-                            _ => {}
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -3839,13 +3772,7 @@ fn apply_mix_property(
                 RouteDestination::Bus(bus) if bus != "master" => (bus, None),
                 RouteDestination::Master => ("master".to_string(), Some(RouteDestination::Master)),
                 RouteDestination::Bus(bus) => (bus.clone(), Some(RouteDestination::Bus(bus))),
-                RouteDestination::Sidechain { ref owner, .. } => {
-                    let projected = match owner {
-                        SidechainOwner::Bus(bus) => bus.clone(),
-                        SidechainOwner::Clip { clip, .. } => clip.clone(),
-                    };
-                    (projected, Some(destination))
-                }
+                RouteDestination::Sidechain { .. } => (String::new(), Some(destination)),
             };
             mix.sends.push(Send {
                 target,
@@ -5240,6 +5167,7 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
     let mut param = String::new();
     let mut address = None;
     let mut hold = false;
+    let mut hold_location = None;
     let mut playlist_lane = None;
     let mut time_range = None;
     let mut muted = false;
@@ -5268,7 +5196,10 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
                         .unwrap_or_else(|| inner.as_str().trim().to_string());
                 }
             }
-            Rule::automation_hold => hold = true,
+            Rule::automation_hold => {
+                hold = true;
+                hold_location = Some(inner.line_col());
+            }
             Rule::automation_time_range => {
                 if !inner.as_str().contains(" - ") {
                     let (line, col) = inner.line_col();
@@ -5366,6 +5297,15 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
         }
     }
 
+    if address.is_none()
+        && let Some((line, col)) = hold_location
+    {
+        return Err(ParseError::Syntax {
+            line,
+            col,
+            message: "`hold` requires a typed address automation target".into(),
+        });
+    }
     Ok(AutomationLane {
         preserve_discontinuities,
         value_mapping,
@@ -5570,16 +5510,13 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
             Rule::control_link_formula_prop => {
                 let value = inner.into_inner().next().expect("formula value");
                 let raw = value.as_str();
-                formula = if raw == "inverse" {
-                    LinkFormula::Inverted
-                } else {
-                    raw.parse::<LinkFormula>()
-                        .map_err(|message| ParseError::Syntax {
-                            line: item_line.0,
-                            col: item_line.1,
-                            message,
-                        })?
-                };
+                formula = raw
+                    .parse::<LinkFormula>()
+                    .map_err(|message| ParseError::Syntax {
+                        line: item_line.0,
+                        col: item_line.1,
+                        message,
+                    })?;
             }
             Rule::automation_value_mapping => {
                 value_mapping = Some(parse_automation_mapping(inner));
@@ -5790,7 +5727,6 @@ fn parse_gain_automation(pair: Pair, env: &ParseEnv) -> Result<GainAutomation, P
 
 struct BusDraft {
     name: String,
-    routes: Vec<String>,
     routes_explicit: bool,
     route_entries: Vec<RouteEntry>,
     effects: Vec<Effect>,
@@ -5823,9 +5759,7 @@ fn apply_bus_prop(
         }
         Rule::routes_line => {
             draft.routes_explicit = true;
-            let (routes, route_entries) = parse_routes_line(prop)?;
-            draft.routes.extend(routes);
-            draft.route_entries.extend(route_entries);
+            draft.route_entries.extend(parse_routes_line(prop)?);
         }
         Rule::track_mute_flag => {
             draft.mute = true;
@@ -5846,7 +5780,6 @@ fn apply_bus_prop(
 fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
     let mut draft = BusDraft {
         name: String::new(),
-        routes: Vec::new(),
         routes_explicit: false,
         route_entries: Vec::new(),
         effects: Vec::new(),
@@ -5883,7 +5816,6 @@ fn parse_bus(pair: Pair, env: &ParseEnv) -> Result<Bus, ParseError> {
 
     Ok(Bus {
         name: draft.name,
-        routes: draft.routes,
         routes_explicit: draft.routes_explicit,
         route_entries: draft.route_entries,
         effects: draft.effects,
@@ -7248,7 +7180,7 @@ mod tests {
         let project = parse(source).expect("Failed to parse");
         assert_eq!(project.buses.len(), 1);
         assert_eq!(project.buses[0].name, "reverb_bus");
-        assert_eq!(project.buses[0].routes, vec!["master"]);
+        assert_eq!(project.buses[0].routes(), vec!["master"]);
         assert_eq!(project.buses[0].effects.len(), 1);
 
         let master = project.master.as_ref().unwrap();

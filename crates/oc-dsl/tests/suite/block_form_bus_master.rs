@@ -60,7 +60,7 @@ fn bus_and_master_headers_round_trip_canonically() {
     let bus = &project.buses[0];
     assert_eq!(bus.name, "glue");
     assert_eq!(bus.volume_db, -1.0);
-    assert_eq!(bus.routes, vec!["master"]);
+    assert_eq!(bus.routes(), vec!["master"]);
     assert!(bus.mute);
     assert!(bus.routes_explicit);
     assert_eq!(bus.effects.len(), 1);
@@ -79,11 +79,11 @@ fn bus_routes_omitted_empty_and_explicit_default_stay_distinct() {
     let a = &project.buses[0];
     let b = &project.buses[1];
     let c = &project.buses[2];
-    assert!(a.routes.is_empty());
+    assert!(a.routes().is_empty());
     assert!(!a.routes_explicit);
-    assert!(b.routes.is_empty());
+    assert!(b.routes().is_empty());
     assert!(b.routes_explicit);
-    assert_eq!(c.routes, vec!["master"]);
+    assert_eq!(c.routes(), vec!["master"]);
     assert_ne!(a, b);
     assert_ne!(b, c);
     assert_ne!(a, c);

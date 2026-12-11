@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::address::AddressErrorKind;
+
 /// Errors that occur during parsing
 #[derive(Debug, Error)]
 pub enum ParseError {
@@ -236,6 +238,7 @@ pub enum ValidationError {
     InvalidAddress {
         owner: String,
         target: String,
+        kind: AddressErrorKind,
         reason: String,
     },
 
@@ -243,7 +246,15 @@ pub enum ValidationError {
     InvalidRouteMap {
         owner: String,
         destination: String,
+        kind: RouteMapErrorKind,
         reason: String,
+    },
+
+    #[error("{owner}: {form} is not playable by the current engine yet: {detail}")]
+    NotYetPlayable {
+        owner: String,
+        form: PlaybackGap,
+        detail: String,
     },
 
     #[error("Duplicate route destination '{destination}' in {owner}: {reason}")]
@@ -261,9 +272,64 @@ pub enum ValidationError {
     )]
     AutomationOverlap {
         owner: String,
+        path: String,
         target: String,
         first: String,
         second: String,
         aliases: String,
     },
+}
+
+/// Why a route map value is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouteMapErrorKind {
+    LevelOutOfRange,
+    PanOutOfRange,
+    EmptyLayout,
+    EmptyPlacement,
+    PlacementNotSidechain,
+    EmptyName,
+}
+
+/// Audio form kept in text/formatting but not honored by the current engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlaybackGap {
+    SidechainSend,
+    SendPreFxTap,
+    SendRouteLayout,
+    SendMasterDestination,
+    SidechainRoute,
+    BusRouteLevel,
+    BusRouteTap,
+    BusRoutePan,
+    BusRouteLayout,
+    BusRouteScope,
+    TypedAutomationLane,
+    ClipControlTap,
+    DeclaredControlSourceLink,
+    ControlLinkAmount,
+    UnsupportedControlLinkTarget,
+}
+
+impl std::fmt::Display for PlaybackGap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::SidechainSend => "sidechain send route",
+            Self::SendPreFxTap => "send tap `pre_fx`",
+            Self::SendRouteLayout => "send layout conversion",
+            Self::SendMasterDestination => "send to master",
+            Self::SidechainRoute => "sidechain route destination",
+            Self::BusRouteLevel => "bus route level",
+            Self::BusRouteTap => "bus route tap",
+            Self::BusRoutePan => "bus route pan",
+            Self::BusRouteLayout => "bus route layout",
+            Self::BusRouteScope => "bus route receiver scope",
+            Self::TypedAutomationLane => "typed automation lane address",
+            Self::ClipControlTap => "clip output control-source tap",
+            Self::DeclaredControlSourceLink => "control link from declared control source",
+            Self::ControlLinkAmount => "control-link amount",
+            Self::UnsupportedControlLinkTarget => "unsupported control-link target address",
+        };
+        formatter.write_str(text)
+    }
 }

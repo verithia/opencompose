@@ -1001,47 +1001,74 @@ fn serialize_track(track: &Track, properties: Option<&ProjectProperties>, out: &
         props.push("pan_law: balance".to_string());
     }
     for send in &track.mix.sends {
-        // Percent conversion is not exactly invertible for every f64.
-        // Preserve the legacy spelling where lossless, otherwise write
-        // the linear gain directly to retain exact editable state.
-        let percent = format_number(send.amount * 100.0);
-        let value = if percent.parse::<f64>().ok().map(|v| (v / 100.0).to_bits())
-            == Some(send.amount.to_bits())
-        {
-            format!("{percent}%")
-        } else {
-            format_number_float(send.amount)
-        };
         let destination = send
             .destination
             .as_ref()
             .map(RouteDestination::canonical_text)
             .unwrap_or_else(|| format_name(&send.target));
-        let mut inner = format!(
-            "{}{}: {value}",
-            send.source
-                .as_ref()
-                .map(|source| format!("{}.out{}->", format_name(&source.owner), source.output))
-                .unwrap_or_default(),
-            destination
-        );
-        match send.effective_tap() {
-            RouteTap::Post => {}
-            RouteTap::Pre => inner.push_str(", pre"),
-            RouteTap::PreFx => inner.push_str(", tap: pre_fx"),
-        }
-        if send.pan != 0.0 {
-            inner.push_str(&format!(", pan: {}", format_number_float(send.pan)));
-        }
-        if let Some(layout) = &send.layout {
-            inner.push_str(&format!(", layout: {}", format_name(layout)));
-        }
-        if let RouteScope::Placement(placement) = &send.scope {
-            inner.push_str(&format!(", scope: placement({})", format_name(placement)));
-        }
-        if let Some(name) = &send.name {
-            inner.push_str(&format!(", name: {}", format_name(name)));
-        }
+        let aux = send
+            .source
+            .as_ref()
+            .map(|source| format!("{}.out{}->", format_name(&source.owner), source.output))
+            .unwrap_or_default();
+        let tap = send.effective_tap();
+        let map_needed = tap != RouteTap::Post
+            || send.pan != 0.0
+            || send.layout.is_some()
+            || !matches!(send.scope, RouteScope::All)
+            || send.name.is_some();
+        let inner = if map_needed {
+            let mut props = Vec::new();
+            if send.amount.to_bits() != 1.0_f64.to_bits() {
+                let percent = send.amount * 100.0;
+                let percent_spelling = if format_number(percent)
+                    .parse::<f64>()
+                    .ok()
+                    .map(|value| (value / 100.0).to_bits())
+                    == Some(send.amount.to_bits())
+                {
+                    Some(percent)
+                } else {
+                    None
+                };
+                let level = RouteLevel {
+                    amount: send.amount,
+                    percent: percent_spelling,
+                };
+                if let Some(text) = format_route_level(&level) {
+                    props.push(format!("level: {text}"));
+                }
+            }
+            if tap != RouteTap::Post {
+                props.push(format!("tap: {}", tap.keyword()));
+            }
+            if send.pan != 0.0 {
+                props.push(format!("pan: {}", format_number_float(send.pan)));
+            }
+            if let Some(layout) = &send.layout {
+                props.push(format!("layout: {}", format_name(layout)));
+            }
+            if let RouteScope::Placement(placement) = &send.scope {
+                props.push(format!("scope: placement({})", format_name(placement)));
+            }
+            if let Some(name) = &send.name {
+                props.push(format!("name: {}", format_name(name)));
+            }
+            format!("{aux}{destination}: {{{}}}", props.join(", "))
+        } else {
+            // Percent conversion is not exactly invertible for every f64.
+            // Preserve the legacy spelling where lossless, otherwise write
+            // the linear gain directly to retain exact editable state.
+            let percent = format_number(send.amount * 100.0);
+            let value = if percent.parse::<f64>().ok().map(|v| (v / 100.0).to_bits())
+                == Some(send.amount.to_bits())
+            {
+                format!("{percent}%")
+            } else {
+                format_number_float(send.amount)
+            };
+            format!("{aux}{destination}: {value}")
+        };
         props.push(format!("send({inner})"));
     }
     if track.mix.polarity_inverted {
@@ -1621,12 +1648,14 @@ fn format_route_level(level: &RouteLevel) -> Option<String> {
         return None;
     }
     if let Some(percent) = level.percent {
+        let round = (percent * 100.0).round() / 100.0 == percent;
         let text = format_number(percent);
-        if text
-            .parse::<f64>()
-            .ok()
-            .map(|value| (value / 100.0).to_bits())
-            == Some(level.amount.to_bits())
+        if round
+            && text
+                .parse::<f64>()
+                .ok()
+                .map(|value| (value / 100.0).to_bits())
+                == Some(level.amount.to_bits())
         {
             return Some(format!("{text}%"));
         }
@@ -1690,12 +1719,8 @@ fn serialize_bus(bus: &Bus, properties: Option<&ProjectProperties>, out: &mut St
     if bus.volume_db != 0.0 {
         props.push(format!("vol: {}dB", format_signed(bus.volume_db)));
     }
-    if bus.routes_explicit || !bus.routes.is_empty() || !bus.route_entries.is_empty() {
-        let routes: Vec<String> = if bus.route_entries.is_empty() {
-            bus.routes.iter().map(|route| format_name(route)).collect()
-        } else {
-            bus.route_entries.iter().map(format_route_entry).collect()
-        };
+    if bus.routes_explicit || !bus.route_entries.is_empty() {
+        let routes: Vec<String> = bus.route_entries.iter().map(format_route_entry).collect();
         props.push(format!("routes: [{}]", routes.join(", ")));
     }
     if bus.mute {
@@ -2844,7 +2869,7 @@ mod tests {
         assert_eq!(ast.tracks[0].pattern_clip(0).unwrap().pattern, "Beat 1");
         assert_eq!(ast.presets[0].name, "Piano 1");
         assert_eq!(ast.buses[0].name, "Reverb Bus");
-        assert_eq!(ast.buses[0].routes, vec!["Track 2".to_string()]);
+        assert_eq!(ast.buses[0].routes(), vec!["Track 2".to_string()]);
         assert_eq!(ast.sections[0].name, "Main A");
         assert_eq!(ast.tracks[0].mix.sends[0].target, "Reverb Bus");
 

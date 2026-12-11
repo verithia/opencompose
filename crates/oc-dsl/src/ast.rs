@@ -2680,7 +2680,7 @@ pub struct ControlSource {
     pub name: String,
     /// Track whose post-insert, pre-fader audio feeds the detector.
     pub source_track: String,
-    /// Typed output tap address for the pre-clip-model forms that resolve now.
+    /// Typed output tap address when the control source uses an address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap: Option<ControlTapAddress>,
     /// One-pole attack time constant in seconds.
@@ -2854,6 +2854,7 @@ pub enum LinkFormula {
     #[default]
     Linear,
     /// `y = 1 - x` over the normalized 0..1 position.
+    #[serde(rename = "inverse")]
     Inverted,
     /// `y = x^2`, an ease-in that leaves the low end fine-grained.
     Exponential,
@@ -2890,7 +2891,7 @@ impl LinkFormula {
     pub fn as_str(self) -> &'static str {
         match self {
             LinkFormula::Linear => "linear",
-            LinkFormula::Inverted => "inverted",
+            LinkFormula::Inverted => "inverse",
             LinkFormula::Exponential => "exponential",
             LinkFormula::Logarithmic => "logarithmic",
             LinkFormula::MidiUnit => "midi_unit",
@@ -2963,7 +2964,7 @@ pub struct ControlLinkTarget {
     pub address: Option<Address>,
     #[serde(default)]
     pub formula: LinkFormula,
-    /// Optional modulation amount from the spec's control-link row.
+    /// Optional modulation amount for this target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
     /// Transfer the formula's normalized output to a mixer effect's units.
@@ -2998,8 +2999,8 @@ impl ControlLinkTarget {
         let parameter_is_enabled = match &self.address {
             Some(address) => matches!(
                 address.parameter_identity(),
-                Some(ParameterIdentity::SchemaPath(parts))
-                    if parts.join(".") == SlotControl::ENABLED_ID
+                Some(ParameterIdentity::SchemaPath(path))
+                    if path.joined() == SlotControl::ENABLED_ID
             ),
             None => crate::automation::effect_lane(&self.param)
                 .is_some_and(|(_, param)| param == SlotControl::ENABLED_ID),
@@ -3374,45 +3375,164 @@ pub enum GainInterpolation {
 }
 
 /// A bus groups multiple tracks for shared processing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Bus {
     pub name: String,
-    /// Outgoing bus/master targets. Empty means master for compatibility.
-    /// This is the projection existing engine and GUI readers use; routes with
-    /// map controls or sidechain receivers also live in `route_entries`.
-    pub routes: Vec<String>,
     /// True when the document writes `routes:`; distinguishes omitted from `routes: []`.
-    #[serde(default)]
     pub routes_explicit: bool,
-    /// Typed route list when any item carries map controls, a name or a
-    /// sidechain receiver. Empty for plain legacy route lists.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Outgoing routes; the single stored form. Plain bus/master targets project
+    /// to the legacy `routes` string list for existing callers and JSON clients.
     pub route_entries: Vec<RouteEntry>,
     pub effects: Vec<Effect>,
-    #[serde(default)]
     pub gain_automation: Vec<GainAutomation>,
     /// Effect-parameter lanes; `<effect>.<parameter>` names the target.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<AutomationLane>,
     /// Post-effects return fader; 0.0 is unity.
-    #[serde(default)]
     pub volume_db: f64,
-    #[serde(default)]
     pub mute: bool,
-    #[serde(default)]
     pub solo: bool,
     /// Device-input routes owned by this bus's effect chain.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_routes: Vec<InputRoute>,
+}
+
+impl Bus {
+    /// Legacy string projection of ordinary bus/master route destinations.
+    pub fn routes(&self) -> Vec<String> {
+        self.route_target_names().map(str::to_string).collect()
+    }
+
+    /// Borrowed ordinary route destination names in route order.
+    pub fn route_target_names(&self) -> impl Iterator<Item = &str> {
+        self.route_entries
+            .iter()
+            .filter_map(|entry| match &entry.destination {
+                RouteDestination::Master => Some("master"),
+                RouteDestination::Bus(name) => Some(name.as_str()),
+                RouteDestination::Sidechain { .. } => None,
+            })
+    }
+
+    /// Number of ordinary bus/master route destinations without allocating.
+    pub fn route_target_count(&self) -> usize {
+        self.route_entries
+            .iter()
+            .filter(|entry| !matches!(entry.destination, RouteDestination::Sidechain { .. }))
+            .count()
+    }
+
+    /// Replace the outgoing route list with plain destinations, dropping any
+    /// map controls carried by the previous entries.
+    pub fn set_routes(&mut self, routes: impl IntoIterator<Item = String>) {
+        self.route_entries = routes
+            .into_iter()
+            .map(|name| RouteEntry::plain_name(&name))
+            .collect();
+    }
+
+    fn needs_route_entries_wire(&self) -> bool {
+        self.route_entries
+            .iter()
+            .any(|entry| match &entry.destination {
+                RouteDestination::Master => !entry.is_plain(),
+                RouteDestination::Bus(name) => name == "master" || !entry.is_plain(),
+                RouteDestination::Sidechain { .. } => true,
+            })
+    }
+
+    fn into_wire(self) -> BusWire {
+        let routes = self.routes();
+        let route_entries = if self.needs_route_entries_wire() {
+            self.route_entries
+        } else {
+            Vec::new()
+        };
+        BusWire {
+            name: self.name,
+            routes,
+            routes_explicit: self.routes_explicit,
+            route_entries,
+            effects: self.effects,
+            gain_automation: self.gain_automation,
+            automation: self.automation,
+            volume_db: self.volume_db,
+            mute: self.mute,
+            solo: self.solo,
+            input_routes: self.input_routes,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename = "Bus")]
+struct BusWire {
+    name: String,
+    #[serde(default)]
+    routes: Vec<String>,
+    #[serde(default)]
+    routes_explicit: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    route_entries: Vec<RouteEntry>,
+    #[serde(default)]
+    effects: Vec<Effect>,
+    #[serde(default)]
+    gain_automation: Vec<GainAutomation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automation: Vec<AutomationLane>,
+    #[serde(default)]
+    volume_db: f64,
+    #[serde(default)]
+    mute: bool,
+    #[serde(default)]
+    solo: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    input_routes: Vec<InputRoute>,
+}
+
+impl Serialize for Bus {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.clone().into_wire().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Bus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = BusWire::deserialize(deserializer)?;
+        let route_entries = if wire.route_entries.is_empty() {
+            wire.routes
+                .into_iter()
+                .map(|name| RouteEntry::plain_name(&name))
+                .collect()
+        } else {
+            wire.route_entries
+        };
+        Ok(Bus {
+            name: wire.name,
+            routes_explicit: wire.routes_explicit,
+            route_entries,
+            effects: wire.effects,
+            gain_automation: wire.gain_automation,
+            automation: wire.automation,
+            volume_db: wire.volume_db,
+            mute: wire.mute,
+            solo: wire.solo,
+            input_routes: wire.input_routes,
+        })
+    }
 }
 
 impl PartialEq for Bus {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
-            && self.routes == other.routes
             && self.route_entries == other.route_entries
-            && (self.routes_explicit == other.routes_explicit || !self.routes.is_empty())
+            && (self.routes_explicit == other.routes_explicit || !self.route_entries.is_empty())
             && self.effects == other.effects
             && self.gain_automation == other.gain_automation
             && self.automation == other.automation

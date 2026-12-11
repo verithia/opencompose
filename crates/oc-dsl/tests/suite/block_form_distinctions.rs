@@ -30,9 +30,9 @@ fn semantic_round_trip(source: &str) -> (Project, String) {
 fn omitted_routes_and_explicit_empty_routes_stay_distinct() {
     let source = "@project\n@bus omitted\n@bus disconnected | routes: []\n";
     let (project, text) = semantic_round_trip(source);
-    assert!(project.buses[0].routes.is_empty());
+    assert!(project.buses[0].routes().is_empty());
     assert!(!project.buses[0].routes_explicit);
-    assert!(project.buses[1].routes.is_empty());
+    assert!(project.buses[1].routes().is_empty());
     assert!(project.buses[1].routes_explicit);
     assert_ne!(project.buses[0], project.buses[1]);
     assert!(text.lines().any(|line| line == "@bus omitted"));

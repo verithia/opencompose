@@ -52,6 +52,21 @@ pub enum ReferenceKind {
     ControlTap,
     AutomationTarget,
     ControlLinkTarget,
+    ControlLinkSource,
+    ControlLinkAmount,
+    SendDestination,
+    SendLevel,
+    SendTap,
+    SendPan,
+    SendLayout,
+    SendScope,
+    SendName,
+    RouteLevel,
+    RouteTap,
+    RoutePan,
+    RouteLayout,
+    RouteScope,
+    RouteName,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
