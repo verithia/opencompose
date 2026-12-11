@@ -10,7 +10,7 @@ use super::support::test_state;
 use crate::commands::mixer::{
     apply_add_bus, apply_add_control_route, apply_add_send, apply_remove_bus,
     apply_remove_control_route, apply_set_send_target, apply_set_track_output,
-    apply_set_track_output_port, bus_usage,
+    apply_set_track_output_port, bus_usage, set_bus_routes_in_project,
 };
 use crate::commands::shared::{resync_mixer_with_undo, resync_with_undo};
 use crate::state::{UndoEdit, UndoScope};
@@ -601,4 +601,32 @@ fn a_control_route_refuses_a_loop_between_two_tracks() {
         apply_add_control_route(&mut project, "track:1", "compression", "a_env").unwrap_err();
     assert!(error.contains("close a loop"), "{error}");
     assert!(error.contains("a -> b"), "{error}");
+}
+
+#[test]
+fn bus_route_edit_keeps_named_duplicate_entries_and_their_maps() {
+    let mut project = oc_dsl::parse(
+        "@project\n@bus hall\n@bus glue\n  routes: [hall: {level: -6dB, name: one}, hall: {level: -3dB, name: two}]\n",
+    )
+    .unwrap();
+    set_bus_routes_in_project(
+        &mut project,
+        "glue",
+        vec!["hall".into(), "hall".into(), "master".into()],
+    )
+    .unwrap();
+    let entries = &project.buses[1].route_entries;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].name.as_deref(), Some("one"));
+    assert_eq!(entries[1].name.as_deref(), Some("two"));
+    assert_ne!(entries[0].level, entries[1].level);
+    assert_eq!(
+        entries[2].destination,
+        oc_dsl::address::RouteDestination::Master
+    );
+
+    let mut plain = oc_dsl::parse("@project\n@bus hall\n@bus glue\n  routes: [hall]\n").unwrap();
+    let error = set_bus_routes_in_project(&mut plain, "glue", vec!["hall".into(), "hall".into()])
+        .unwrap_err();
+    assert_eq!(error, "Route target 'hall' is duplicated");
 }

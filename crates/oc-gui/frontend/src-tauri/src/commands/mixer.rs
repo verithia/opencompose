@@ -1190,13 +1190,9 @@ pub(crate) fn set_bus_routes_in_project(
     if routes.is_empty() {
         routes.push("master".to_string());
     }
-    let mut seen = std::collections::HashSet::new();
     for route in &routes {
         if route == name {
             return Err(format!("Bus '{}' cannot route to itself", name));
-        }
-        if !seen.insert(route.clone()) {
-            return Err(format!("Route target '{}' is duplicated", route));
         }
         if route != "master" && !project.buses.iter().any(|bus| &bus.name == route) {
             return Err(format!("Route target '{}' not found", route));
@@ -1204,12 +1200,30 @@ pub(crate) fn set_bus_routes_in_project(
     }
 
     let mut candidate = project.clone();
-    candidate
+    let bus = candidate
         .buses
         .iter_mut()
         .find(|bus| bus.name == name)
-        .expect("bus existence checked")
-        .set_routes(routes);
+        .expect("bus existence checked");
+    bus.set_routes(routes);
+    let mut destination_counts: std::collections::HashMap<_, (usize, bool)> =
+        std::collections::HashMap::new();
+    for entry in &bus.route_entries {
+        let state = destination_counts
+            .entry(entry.destination.clone())
+            .or_insert((0, true));
+        state.0 += 1;
+        state.1 &= entry.name.is_some();
+    }
+    if let Some((destination, _)) = destination_counts
+        .into_iter()
+        .find(|(_, (count, all_named))| *count > 1 && !all_named)
+    {
+        return Err(format!(
+            "Route target '{}' is duplicated",
+            destination.canonical_text()
+        ));
+    }
     if let Err(errors) = oc_dsl::validate(&candidate)
         && let Some(error) = errors
             .into_iter()

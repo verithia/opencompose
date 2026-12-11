@@ -136,7 +136,7 @@ export interface ControlSource {
 /** A named mapping applied to one fan-out row. */
 export type LinkFormula =
   | "linear"
-  | "inverted"
+  | "inverse"
   | "exponential"
   | "logarithmic"
   | "midi_unit"
