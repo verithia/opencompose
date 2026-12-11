@@ -352,6 +352,14 @@ fn named_and_anonymous_placements_stay_distinct_and_group_membership_is_explicit
 }
 
 #[test]
+fn top_level_phrase_is_refused_as_track_content() {
+    // A top-level @phrase is not a block form; it is refused before the
+    // header comma rule below the track case can run.
+    let (line, col, _) = syntax_error("@project\n@phrase p [1:1 - 2:1] | ch: 1 playlist_lane: 2\n");
+    assert_eq!((line, col), (2, 9));
+}
+
+#[test]
 fn same_line_header_properties_and_duplicate_track_keys_are_refused() {
     for (source, expected_line, expected_col) in [
         (

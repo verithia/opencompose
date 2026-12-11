@@ -660,14 +660,19 @@ fn refused_loudness_error(prop: &Pair) -> ParseError {
     let value_offset = text.find(trimmed).unwrap_or(text.len());
     let col = start_col + text[..value_offset].chars().count();
     let value = trimmed.trim_end();
+    let reversed: Vec<char> = value.chars().rev().take(4).collect();
+    let suffix: String = reversed.into_iter().rev().collect();
     let message = if let Some(number) = value.strip_suffix("dB") {
         format!(
             "loudness uses `LUFS`, not dB; write `{}LUFS`",
             number.trim()
         )
-    } else if value.len() >= 4 && value[value.len() - 4..].eq_ignore_ascii_case("lufs") {
-        let number = value[..value.len() - 4].trim();
-        format!("loudness unit is `LUFS` (case-sensitive); write `{number}LUFS`")
+    } else if value.chars().count() >= 4 && suffix.eq_ignore_ascii_case("lufs") {
+        let number: String = value.chars().take(value.chars().count() - 4).collect();
+        format!(
+            "loudness unit is `LUFS` (case-sensitive); write `{}LUFS`",
+            number.trim()
+        )
     } else {
         "loudness uses `LUFS`, for example `-14LUFS`".to_string()
     };
@@ -1082,11 +1087,23 @@ fn parse_project_with_map(
                 }
                 for property in &property_pairs {
                     if property.as_rule() == Rule::refused_bare_key_prop {
-                        let (line, col) = property.line_col();
+                        let (line, start_col) = property.line_col();
+                        let raw = property.as_str();
+                        let value = raw.strip_prefix("key:").unwrap_or(raw).trim();
+                        if value.is_empty() {
+                            return Err(ParseError::Syntax {
+                                line,
+                                col: start_col,
+                                message: "a bare `key:` needs key change lines".into(),
+                            });
+                        }
+                        let value_offset = raw.find(value).unwrap_or(0);
                         return Err(ParseError::Syntax {
                             line,
-                            col,
-                            message: "a bare `key:` needs key change lines".into(),
+                            col: start_col + raw[..value_offset].chars().count(),
+                            message: format!(
+                                "invalid key signature `{value}`; write a note name, accidental and mode, for example `C major`"
+                            ),
                         });
                     }
                 }

@@ -430,6 +430,15 @@ fn key_map_without_a_base_key_round_trips() {
 }
 
 #[test]
+fn invalid_key_signature_has_its_own_located_error() {
+    let (line, col, message) = syntax_error("@project\n  key: H major\n");
+    assert_eq!((line, col), (2, 8), "{message}");
+    assert!(message.contains("invalid key signature"), "{message}");
+    assert!(message.contains("H major"), "{message}");
+    assert!(!message.contains("bare"), "{message}");
+}
+
+#[test]
 fn tempo_point_offset_quarters_is_not_dropped() {
     let source = "@project\n  tempo: 120\n    @1:1 100\n";
     let mut project = parse(source).expect("project parses");

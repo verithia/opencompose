@@ -211,6 +211,13 @@ fn bus_and_master_same_line_lists_and_duplicate_keys_are_refused() {
 }
 
 #[test]
+fn loudness_unicode_value_is_a_located_error_not_a_panic() {
+    let (line, col, message) = syntax_error("@project\n@master | loudness: -1é€\n");
+    assert_eq!((line, col), (2, 21), "{message}");
+    assert!(message.contains("LUFS"), "{message}");
+}
+
+#[test]
 fn loudness_units_are_case_sensitive_lufs_only() {
     for value in ["-14lufs", "-14Lufs", "-14dB"] {
         let source = format!("@project\n@master\n  loudness: {value}\n");
