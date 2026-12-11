@@ -447,6 +447,7 @@ fn ensure_preset(project: &mut Project, patch: &Patch) -> String {
         extends: None,
         create_from: None,
         state: None,
+        bend_range: None,
     });
     name
 }

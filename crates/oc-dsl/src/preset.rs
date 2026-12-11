@@ -87,7 +87,7 @@ pub(crate) fn resolve_preset_with_layers_checked<'a>(
     for child in layers.iter().skip(1) {
         merged.name = child.name.clone();
         macro_rules! overlay { ($($field:ident),*) => { $(if child.$field.is_some() { merged.$field = child.$field.clone(); })* }; }
-        overlay!(source, plugin, program, patch, file, root_note);
+        overlay!(source, plugin, program, patch, file, root_note, bend_range);
         for (name, value) in &child.params {
             if let Some((_, old)) = merged.params.iter_mut().find(|(key, _)| key == name) {
                 *old = value.clone();

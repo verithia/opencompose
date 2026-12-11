@@ -1535,6 +1535,7 @@ mod tests {
             events: phrase.events,
             pedals: phrase.pedals,
             hairpins: Vec::new(),
+            controllers: phrase.controllers,
             hits: Vec::new(),
             color: None,
         });
@@ -1950,6 +1951,7 @@ mod tests {
             events: phrase.events,
             pedals: phrase.pedals,
             hairpins: Vec::new(),
+            controllers: phrase.controllers,
             hits: Vec::new(),
             color: None,
         });

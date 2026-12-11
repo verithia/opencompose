@@ -42,6 +42,7 @@ pub mod automation;
 pub mod automation_normalization;
 pub mod change;
 pub mod clips;
+pub mod controller;
 pub mod diagnostics;
 pub mod diff;
 pub mod dynamics;

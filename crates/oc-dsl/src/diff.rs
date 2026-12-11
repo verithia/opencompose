@@ -1181,6 +1181,7 @@ mod tests {
                 params: Vec::new(),
                 effects: Vec::new(),
                 extends: None,
+                bend_range: None,
             });
             project.patterns.push(PatternDef {
                 name: name.into(),
@@ -1194,6 +1195,7 @@ mod tests {
                 events: Vec::new(),
                 pedals: Vec::new(),
                 hairpins: Vec::new(),
+                controllers: Vec::new(),
                 hits: Vec::new(),
                 color: Some(name.into()),
             });

@@ -450,7 +450,8 @@ preset_scalar_prop = _{
     preset_root_note_prop |
     preset_extends_prop |
     preset_create_from_prop |
-    preset_state_prop
+    preset_state_prop |
+    preset_bend_range_prop
 }
 
 preset_content = {
@@ -471,6 +472,7 @@ create_from_value = { create_from_native | create_from_file }
 create_from_native = { "native" ~ "(" ~ string_literal ~ ")" }
 create_from_file = { "file" ~ "(" ~ string_literal ~ ")" }
 preset_state_prop = { "state:" ~ string_literal }
+preset_bend_range_prop = { "bend_range:" ~ number }
 
 preset_params_line = {
     "params:" ~ "{" ~ key_value_list ~ "}"
@@ -545,7 +547,7 @@ hits_block = {
 }
 
 hit_entry = {
-    pedal_in_hits | hairpin_in_pattern | hit_event | bar_line | pattern_rest
+    controller_event | pedal_in_hits | hairpin_in_pattern | hit_event | bar_line | pattern_rest
 }
 
 // Drum hits are one-shots with no note-off to hold; the parser refuses this.
@@ -738,6 +740,7 @@ phrase_event = {
     hairpin_event |
     hairpin_missing_position |
     rest_event |
+    controller_event |
     note_line |
     bad_comma_line
 }
@@ -758,6 +761,47 @@ hairpin_kind = @{ "cresc" | "dim" }
 
 // Missing `@<beat>`: the parser turns this into an explicit refusal.
 pedal_missing_position = { "pedal" ~ pedal_state }
+
+// === Controller Events ===
+
+// Controller lines share the optional `@position` prefix and the event cursor.
+// A value token is bounded to its line so the parser can report an exact
+// location and rewrite hint for malformed, out-of-range or non-integer input.
+controller_event = {
+    note_position? ~
+    controller_head ~
+    controller_attr* ~
+    controller_end
+}
+
+controller_head = _{ cc_event | bend_event | pressure_event | poly_event }
+
+cc_event = { cc_name ~ controller_value }
+cc_name = @{ "cc" ~ ASCII_DIGIT+ ~ !(ASCII_ALPHANUMERIC | "_") }
+
+bend_event = { bend_keyword ~ (bend_raw | controller_value) }
+bend_keyword = @{ "bend" ~ !(ASCII_ALPHANUMERIC | "_") }
+bend_raw = @{ "raw=" ~ (!( " " | "\t" | "\r" | "\n" | "," | "=" | ":" ) ~ ANY)+ }
+
+pressure_event = { pressure_keyword ~ controller_value }
+pressure_keyword = @{ "pressure" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+poly_event = { poly_keyword ~ poly_note ~ controller_value }
+poly_keyword = @{ "poly" ~ !(ASCII_ALPHANUMERIC | "_") }
+poly_note = @{ (!( " " | "\t" | "\r" | "\n" | "," | "=" | ":" ) ~ ANY)+ }
+
+controller_value = @{ (!( " " | "\t" | "\r" | "\n" | "," | "=" | ":" ) ~ ANY)+ }
+
+controller_attr = { channel_attr | generic_mod }
+
+// A controller event ends its head; `=` and `:` belong to attributes or to a
+// following hit position, never to an implicit extra token.
+controller_end = _{ !(":" | "=") }
+
+// A per-event MIDI channel attribute. The parser validates the 1-16 range and
+// reports the exact token location.
+channel_attr = ${ "ch=" ~ event_token }
+event_token = @{ (!( " " | "\t" | "\r" | "\n" | "," | "=" | ":" ) ~ ANY)+ }
 
 // === Time Range ===
 
@@ -831,6 +875,7 @@ dynamics = @{
 // === Note Modifiers ===
 
 note_modifier = {
+    channel_attr |
     articulation_mod |
     vibrato_mod |
     expression_mod |
@@ -961,6 +1006,7 @@ pattern_header = {
 repeat_count = @{ "x" ~ ASCII_DIGIT+ }
 
 pattern_event = {
+    controller_event |
     pedal_in_hits |
     hairpin_in_pattern |
     bar_line |
@@ -983,6 +1029,7 @@ beat_position = {
 
 hit_modifier = {
     hit_articulation_mod |
+    channel_attr |
     generic_mod
 }
 

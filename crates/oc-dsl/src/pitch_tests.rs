@@ -125,6 +125,7 @@ fn octave_minus_one_survives_dsl_chords_and_json_project_boundaries() {
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     };
     preset_project.presets.push(preset.clone());
     assert!(

@@ -843,6 +843,9 @@ fn serialize_preset_def(preset: &PresetDef, out: &mut String) {
     if let Some(ext) = &preset.extends {
         header_props.push(format!("extends: {}", format_name(ext)));
     }
+    if let Some(range) = preset.bend_range {
+        header_props.push(format!("bend_range: {}", format_number(range)));
+    }
     out.push_str(&format!("@preset {}", format_name(&preset.name)));
     if !header_props.is_empty() {
         out.push_str(&format!(" | {}", header_props.join(", ")));
@@ -1205,7 +1208,7 @@ fn serialize_phrase(phrase: &Phrase, properties: Option<&ProjectProperties>, out
 
     serialize_pedal_events(&phrase.pedals, out);
     serialize_hairpins(phrase, properties, out);
-    serialize_note_events(&phrase.events, out);
+    serialize_event_stream(&phrase.events, &phrase.controllers, out);
 }
 
 /// Hairpin marks carry their own position, like pedals. The expansion is shown
@@ -1253,70 +1256,136 @@ fn serialize_pedal_events(pedals: &[PedalEvent], out: &mut String) {
     }
 }
 
-fn note_position_matches(event: &NoteEvent, position: &Position) -> bool {
+fn position_matches_start(position: &Position, start_beat: f64) -> bool {
     if position.time_terms().is_some() {
         return true;
     }
     match position.resolve_clip_quarters(None, crate::units::Rational::from_i128(120)) {
         Ok(quarters) => {
             let expected = quarters.to_f64();
-            let tolerance = 1e-9 * event.start_beat.abs().max(1.0);
-            (expected - event.start_beat).abs() <= tolerance
+            let tolerance = 1e-9 * start_beat.abs().max(1.0);
+            (expected - start_beat).abs() <= tolerance
         }
         Err(_) => false,
     }
 }
 
-fn serialize_note_events(events: &[NoteEvent], out: &mut String) {
+fn note_position_matches(event: &NoteEvent, position: &Position) -> bool {
+    position_matches_start(position, event.start_beat)
+}
+
+fn push_note_group_line(
+    events: &[NoteEvent],
+    index: usize,
+    group_end: usize,
+    sequential_beat: f64,
+    out: &mut String,
+) {
+    let event = &events[index];
+    out.push_str("    ");
+    if event.grace {
+        out.push_str("@grace ");
+    }
+    let position = event
+        .position
+        .as_deref()
+        .filter(|position| note_position_matches(event, position));
+    if let Some(position) = position {
+        out.push_str(&format!("@{} ", format_note_position(position)));
+    } else if event.position.is_some()
+        || event.explicit_position
+        || (event.start_beat - sequential_beat).abs() > 0.001
+    {
+        out.push_str(&format!("@{} ", format_clip_f64(event.start_beat)));
+    }
+    out.push_str(&format_pitch(&event.pitch));
+    out.push(' ');
+    push_note_tail(event, out);
+    for member in &events[index + 1..group_end] {
+        out.push_str(", ");
+        out.push_str(&format_pitch(&member.pitch));
+        out.push(' ');
+        push_note_tail(member, out);
+    }
+    out.push('\n');
+}
+
+fn serialize_event_stream(events: &[NoteEvent], controllers: &[ControllerEvent], out: &mut String) {
     let mut sequential_beat = 0.0;
     let mut index = 0;
-    while index < events.len() {
+    let mut controller_index = 0;
+    while index < events.len() || controller_index < controllers.len() {
+        let emit_controller = match (events.get(index), controllers.get(controller_index)) {
+            (Some(event), Some(controller)) => controller.start_beat <= event.start_beat + 1e-9,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if emit_controller {
+            let controller = &controllers[controller_index];
+            push_controller_line(controller, sequential_beat, out);
+            sequential_beat = sequential_beat.max(controller.start_beat);
+            controller_index += 1;
+            continue;
+        }
         let event = &events[index];
-        // Check if rest
-        let is_rest = event.modifiers.iter().any(|(k, _)| k == "rest");
+        let is_rest = event.modifiers.iter().any(|(key, _)| key == "rest");
         if is_rest {
             out.push_str(&format!("    rest {}\n", format_duration(&event.duration)));
-            sequential_beat += event.duration.to_beats();
+            sequential_beat = sequential_beat.max(event.start_beat + event.duration.to_beats());
             index += 1;
             continue;
         }
-
-        // Notes that share a start and every other property are one comma list.
         let group_end = comma_group_end(events, index);
-
-        // Output @beat prefix when position differs from sequential expectation
-        out.push_str("    ");
-        if event.grace {
-            out.push_str("@grace ");
-        }
-        let position = event
-            .position
-            .as_deref()
-            .filter(|position| note_position_matches(event, position));
-        if let Some(position) = position {
-            out.push_str(&format!("@{} ", format_note_position(position)));
-        } else if event.position.is_some()
-            || event.explicit_position
-            || (event.start_beat - sequential_beat).abs() > 0.001
-        {
-            out.push_str(&format!("@{} ", format_clip_f64(event.start_beat)));
-        }
-
-        out.push_str(&format_pitch(&event.pitch));
-        out.push(' ');
-        push_note_tail(event, out);
-        for member in &events[index + 1..group_end] {
-            out.push_str(", ");
-            out.push_str(&format_pitch(&member.pitch));
-            out.push(' ');
-            push_note_tail(member, out);
-        }
-        out.push('\n');
-
-        // Advance sequential position
+        push_note_group_line(events, index, group_end, sequential_beat, out);
         sequential_beat = sequential_beat.max(event.start_beat + event.duration.to_beats());
         index = group_end;
     }
+}
+
+fn push_controller_line(controller: &ControllerEvent, sequential_beat: f64, out: &mut String) {
+    out.push_str("    ");
+    let position = controller
+        .position
+        .as_deref()
+        .filter(|position| position_matches_start(position, controller.start_beat));
+    if let Some(position) = position {
+        out.push_str(&format!("@{} ", format_note_position(position)));
+    } else if controller.position.is_some()
+        || (controller.start_beat - sequential_beat).abs() > 0.001
+    {
+        out.push_str(&format!("@{} ", format_clip_f64(controller.start_beat)));
+    }
+    match &controller.kind {
+        ControllerKind::ControlChange { controller, value } => {
+            out.push_str(&format!("cc{controller} {value}"));
+        }
+        ControllerKind::PitchBend {
+            value: PitchBendValue::Semitones { semitones },
+        } => {
+            out.push_str(&format!("bend {}st", format_number(*semitones)));
+        }
+        ControllerKind::PitchBend {
+            value: PitchBendValue::Raw { value },
+        } => {
+            out.push_str(&format!("bend raw={value}"));
+        }
+        ControllerKind::ChannelPressure { pressure } => {
+            out.push_str(&format!("pressure {pressure}"));
+        }
+        ControllerKind::PolyPressure { note, pressure } => {
+            out.push_str(&format!("poly {} {pressure}", format_pitch(note)));
+        }
+    }
+    if let Some(channel) = controller.channel {
+        out.push_str(&format!(" ch={channel}"));
+    }
+    for (key, value) in &controller.modifiers {
+        if key == "ch" {
+            continue;
+        }
+        out.push_str(&format!(" {key}={}", format_param_value(value)));
+    }
+    out.push('\n');
 }
 
 /// End (exclusive) of the comma list starting at `index`; the members differ
@@ -1347,6 +1416,7 @@ fn shares_comma_event(left: &NoteEvent, right: &NoteEvent) -> bool {
         && left.duration == right.duration
         && left.dynamics == right.dynamics
         && left.velocity == right.velocity
+        && left.channel == right.channel
         && left.articulation == right.articulation
         && left.vibrato == right.vibrato
         && left.expression == right.expression
@@ -1366,6 +1436,9 @@ fn push_note_tail(event: &NoteEvent, out: &mut String) {
     }
     if let Some(vel) = event.velocity {
         out.push_str(&format!(" v={}", vel));
+    }
+    if let Some(channel) = event.channel {
+        out.push_str(&format!(" ch={channel}"));
     }
     if event.muted {
         out.push_str(" muted=true");
@@ -1457,6 +1530,7 @@ fn serialize_pattern(pattern: &Pattern, properties: Option<&ProjectProperties>, 
     }
     out.push('\n');
 
+    serialize_event_stream(&[], &pattern.controllers, out);
     for hit in &pattern.hits {
         out.push_str(&format!(
             "    {} {}:{}",
@@ -1467,6 +1541,9 @@ fn serialize_pattern(pattern: &Pattern, properties: Option<&ProjectProperties>, 
         }
         if let Some(velocity) = hit.velocity {
             out.push_str(&format!(" v={velocity}"));
+        }
+        if let Some(channel) = hit.channel {
+            out.push_str(&format!(" ch={channel}"));
         }
         if let Some(art) = &hit.articulation {
             out.push_str(&format!(" articulation={}", format_drum_articulation(art)));
@@ -2207,11 +2284,15 @@ fn serialize_pattern_def(pattern: &PatternDef, out: &mut String) {
         serialize_effects(&pattern.effects, out);
     }
 
-    if !pattern.events.is_empty() || !pattern.pedals.is_empty() || !pattern.hairpins.is_empty() {
+    if !pattern.events.is_empty()
+        || !pattern.pedals.is_empty()
+        || !pattern.hairpins.is_empty()
+        || !pattern.controllers.is_empty()
+    {
         out.push_str("  events:\n");
         serialize_pedal_events(&pattern.pedals, out);
         serialize_pattern_hairpins(&pattern.hairpins, out);
-        serialize_note_events(&pattern.events, out);
+        serialize_event_stream(&pattern.events, &pattern.controllers, out);
     }
 
     if !pattern.hits.is_empty() {
@@ -2226,6 +2307,9 @@ fn serialize_pattern_def(pattern: &PatternDef, out: &mut String) {
             }
             if let Some(vel) = hit.velocity {
                 out.push_str(&format!(" v={}", vel));
+            }
+            if let Some(channel) = hit.channel {
+                out.push_str(&format!(" ch={channel}"));
             }
             if let Some(art) = &hit.articulation {
                 out.push_str(&format!(" articulation={}", format_drum_articulation(art)));

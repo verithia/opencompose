@@ -12,7 +12,7 @@ use crate::diagnostics::{
     ValidationWarningKind,
 };
 use crate::error::{PlaybackGap, RouteMapErrorKind, RouteTargetErrorKind, ValidationError};
-use crate::source_map::{ReferenceKind, SourceOwner, SourcePart, SourceSubject};
+use crate::source_map::{EventContainer, ReferenceKind, SourceOwner, SourcePart, SourceSubject};
 mod diagnostics;
 use diagnostics::Emissions;
 use std::collections::{HashMap, HashSet};
@@ -242,8 +242,10 @@ fn validate_inner(
         validate_pattern_def(
             pattern,
             Some(SourceOwner::Pattern(index)),
-            &project.properties,
+            project,
             &preset_names,
+            None,
+            Some((SourceOwner::Pattern(index), EventContainer::Pattern, 0)),
             &mut errors,
             emissions,
         );
@@ -859,6 +861,19 @@ fn validate_preset(
             emissions,
             subject,
         );
+    }
+    if let Some(range) = preset.bend_range
+        && (!range.is_finite()
+            || range <= 0.0
+            || range > crate::controller::MAX_BEND_RANGE_SEMITONES)
+    {
+        errors.push(ValidationError::InvalidValue {
+            field: format!("preset '{}'.bend_range", preset.name),
+            value: format!(
+                "{range} must be above 0 and at most {} semitones",
+                crate::controller::MAX_BEND_RANGE_SEMITONES
+            ),
+        });
     }
     validate_params(&format!("preset '{}'", preset.name), &preset.params, errors);
     if crate::serializer::is_kit_preset(preset) {
@@ -2025,13 +2040,15 @@ fn validate_track(
     }
     validate_mix(track, project, bus_names, errors, emissions, owner);
     if let Some(channel) = track.channel
-        && channel > 15
+        && !(1..=16).contains(&channel)
     {
         errors.push(ValidationError::InvalidValue {
             field: format!("track '{}'.channel", track.name),
-            value: channel.to_string(),
+            value: format!("{channel} is outside 1..=16"),
         });
     }
+    let source_controls =
+        source_control_capability(project, track.preset.as_deref(), &track.instrument);
     for (field, value) in [("port", track.output_port), ("pair", track.output_pair)] {
         if let Some(value) = value
             && value > 63
@@ -2056,14 +2073,41 @@ fn validate_track(
             },
         );
     }
-    for phrase in &track.phrases {
-        validate_phrase(&track.name, phrase, properties, errors);
+    for (phrase_index, phrase) in track.phrases.iter().enumerate() {
+        validate_phrase(
+            &track.name,
+            phrase,
+            properties,
+            &source_controls,
+            owner,
+            phrase_index,
+            errors,
+            emissions,
+        );
     }
-    for pattern in &track.patterns {
-        validate_pattern(&track.name, pattern, properties, errors);
+    for (pattern_index, pattern) in track.patterns.iter().enumerate() {
+        validate_pattern(
+            &track.name,
+            pattern,
+            properties,
+            &source_controls,
+            owner,
+            pattern_index,
+            errors,
+            emissions,
+        );
     }
-    for pattern in &track.inline_patterns {
-        validate_pattern_def(pattern, None, properties, preset_names, errors, emissions);
+    for (inline_index, pattern) in track.inline_patterns.iter().enumerate() {
+        validate_pattern_def(
+            pattern,
+            None,
+            project,
+            preset_names,
+            Some(&source_controls),
+            Some((owner, EventContainer::InlinePattern, inline_index)),
+            errors,
+            emissions,
+        );
     }
     for clip in track.pattern_clips() {
         if !pattern_names.contains(clip.pattern.as_str()) {
@@ -2146,14 +2190,337 @@ fn validate_track(
     }
 }
 
-fn validate_pattern_def(
-    pattern: &PatternDef,
-    owner: Option<SourceOwner>,
-    properties: &ProjectProperties,
-    preset_names: &HashSet<&str>,
+/// What a MIDI source can accept from controller events.
+#[derive(Clone)]
+struct ControlSourceInfo {
+    midi: bool,
+    pitch_bend: bool,
+    bend_range: f64,
+    label: String,
+}
+
+/// Resolve a preset's bend range with the standard MIDI default.
+fn resolved_bend_range(project: &Project, preset_name: Option<&str>) -> f64 {
+    preset_name
+        .and_then(|name| crate::preset::resolve_preset(&project.presets, name).ok())
+        .and_then(|preset| preset.bend_range)
+        .filter(|range| {
+            range.is_finite()
+                && *range > 0.0
+                && *range <= crate::controller::MAX_BEND_RANGE_SEMITONES
+        })
+        .unwrap_or(crate::controller::DEFAULT_BEND_RANGE_SEMITONES)
+}
+
+/// Classify a track or pattern source for controller validation.
+fn source_control_capability(
+    project: &Project,
+    preset_name: Option<&str>,
+    instrument: &InstrumentPath,
+) -> ControlSourceInfo {
+    let label = match preset_name {
+        Some(name) => format!("preset '{name}'"),
+        None => format!("instrument '{}'", instrument.as_path()),
+    };
+    let bend_range = resolved_bend_range(project, preset_name);
+    let category = instrument.category.trim().to_ascii_lowercase();
+    if category == "audio" {
+        return ControlSourceInfo {
+            midi: false,
+            pitch_bend: false,
+            bend_range,
+            label,
+        };
+    }
+    if let Some(preset) =
+        preset_name.and_then(|name| crate::preset::resolve_preset(&project.presets, name).ok())
+    {
+        if let Some(plugin) = preset.plugin.as_deref() {
+            if plugin == crate::DRUMKIT_PLUGIN_ID {
+                return ControlSourceInfo {
+                    midi: true,
+                    pitch_bend: false,
+                    bend_range,
+                    label,
+                };
+            }
+            if plugin == "builtin.open_synth" {
+                return ControlSourceInfo {
+                    midi: true,
+                    pitch_bend: true,
+                    bend_range,
+                    label,
+                };
+            }
+        }
+        if preset.source.is_some() || preset.plugin.is_some() {
+            return ControlSourceInfo {
+                midi: true,
+                pitch_bend: true,
+                bend_range,
+                label,
+            };
+        }
+    }
+    if instrument.is_midi_only() {
+        return ControlSourceInfo {
+            midi: true,
+            pitch_bend: true,
+            bend_range,
+            label,
+        };
+    }
+    match crate::instruments::default_patch_plugin(instrument) {
+        Some(plugin) if plugin == crate::DRUMKIT_PLUGIN_ID => ControlSourceInfo {
+            midi: true,
+            pitch_bend: false,
+            bend_range,
+            label,
+        },
+        Some(_) => ControlSourceInfo {
+            midi: true,
+            pitch_bend: true,
+            bend_range,
+            label,
+        },
+        None => {
+            let pitch_bend = !matches!(
+                category.as_str(),
+                "drums" | "drumkit" | "kit" | "percussion"
+            );
+            ControlSourceInfo {
+                midi: true,
+                pitch_bend,
+                bend_range,
+                label,
+            }
+        }
+    }
+}
+
+fn controller_control_name(kind: &ControllerKind) -> String {
+    match kind {
+        ControllerKind::ControlChange { controller, .. } => format!("controller cc{controller}"),
+        ControllerKind::PitchBend { .. } => "pitch bend".into(),
+        ControllerKind::ChannelPressure { .. } => "channel pressure".into(),
+        ControllerKind::PolyPressure { .. } => "poly pressure".into(),
+    }
+}
+
+fn push_controller_error(
+    errors: &mut Vec<ValidationError>,
+    emissions: &mut Emissions,
+    subject: Option<SourceSubject>,
+    error: ValidationError,
+) {
+    match subject {
+        Some(subject) => emissions.push(errors, error, subject),
+        None => errors.push(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_controllers(
+    owner: &str,
+    controllers: &[ControllerEvent],
+    source: &ControlSourceInfo,
+    subject_base: Option<(SourceOwner, EventContainer, usize)>,
     errors: &mut Vec<ValidationError>,
     emissions: &mut Emissions,
 ) {
+    for (index, event) in controllers.iter().enumerate() {
+        let field = format!("{owner}.controllers[{index}]");
+        let subject = subject_base.map(|(owner, container, container_index)| SourceSubject {
+            owner,
+            part: SourcePart::Controller {
+                container,
+                index: container_index,
+                occurrence: index,
+            },
+        });
+        if !event.start_beat.is_finite() || event.start_beat < 0.0 {
+            push_controller_error(
+                errors,
+                emissions,
+                subject,
+                ValidationError::InvalidValue {
+                    field: format!("{field}.start_beat"),
+                    value: event.start_beat.to_string(),
+                },
+            );
+        }
+        if let Some(channel) = event.channel
+            && !(1..=16).contains(&channel)
+        {
+            push_controller_error(
+                errors,
+                emissions,
+                subject,
+                ValidationError::InvalidValue {
+                    field: format!("{field}.channel"),
+                    value: format!("{channel} is outside 1..=16"),
+                },
+            );
+        }
+        if !source.midi {
+            push_controller_error(
+                errors,
+                emissions,
+                subject,
+                ValidationError::UnsupportedControl {
+                    owner: owner.to_string(),
+                    control: controller_control_name(&event.kind),
+                    source_name: source.label.clone(),
+                },
+            );
+        }
+        match &event.kind {
+            ControllerKind::ControlChange { controller, value } => {
+                if *controller > 127 {
+                    push_controller_error(
+                        errors,
+                        emissions,
+                        subject,
+                        ValidationError::InvalidValue {
+                            field: format!("{field}.controller"),
+                            value: controller.to_string(),
+                        },
+                    );
+                }
+                if *value > 127 {
+                    push_controller_error(
+                        errors,
+                        emissions,
+                        subject,
+                        ValidationError::InvalidValue {
+                            field: format!("{field}.value"),
+                            value: value.to_string(),
+                        },
+                    );
+                }
+            }
+            ControllerKind::ChannelPressure { pressure } => {
+                if *pressure > 127 {
+                    push_controller_error(
+                        errors,
+                        emissions,
+                        subject,
+                        ValidationError::InvalidValue {
+                            field: format!("{field}.pressure"),
+                            value: pressure.to_string(),
+                        },
+                    );
+                }
+            }
+            ControllerKind::PolyPressure { note, pressure } => {
+                if *pressure > 127 {
+                    push_controller_error(
+                        errors,
+                        emissions,
+                        subject,
+                        ValidationError::InvalidValue {
+                            field: format!("{field}.pressure"),
+                            value: pressure.to_string(),
+                        },
+                    );
+                }
+                if note.checked_to_midi().is_none() {
+                    push_controller_error(
+                        errors,
+                        emissions,
+                        subject,
+                        ValidationError::InvalidValue {
+                            field: format!("{field}.note"),
+                            value: format!("{} is outside MIDI 0..=127", note.to_text()),
+                        },
+                    );
+                }
+            }
+            ControllerKind::PitchBend { value } => match value {
+                PitchBendValue::Raw { value } => {
+                    if !(crate::controller::RAW_BEND_MIN..=crate::controller::RAW_BEND_MAX)
+                        .contains(value)
+                    {
+                        push_controller_error(
+                            errors,
+                            emissions,
+                            subject,
+                            ValidationError::InvalidValue {
+                                field: format!("{field}.bend"),
+                                value: format!("{value} is outside -8192..=8191"),
+                            },
+                        );
+                    }
+                }
+                PitchBendValue::Semitones { semitones } => {
+                    if !semitones.is_finite() {
+                        push_controller_error(
+                            errors,
+                            emissions,
+                            subject,
+                            ValidationError::InvalidValue {
+                                field: format!("{field}.bend"),
+                                value: semitones.to_string(),
+                            },
+                        );
+                    } else if source.midi && !source.pitch_bend {
+                        push_controller_error(
+                            errors,
+                            emissions,
+                            subject,
+                            ValidationError::UnsupportedControl {
+                                owner: owner.to_string(),
+                                control: "pitch bend on a non-pitched source".into(),
+                                source_name: source.label.clone(),
+                            },
+                        );
+                    } else if semitones.abs() > source.bend_range + 1e-9 {
+                        push_controller_error(
+                            errors,
+                            emissions,
+                            subject,
+                            ValidationError::InvalidValue {
+                                field: format!("{field}.bend"),
+                                value: format!(
+                                    "{semitones}st is outside the preset range -{}st..={}st",
+                                    source.bend_range, source.bend_range
+                                ),
+                            },
+                        );
+                    }
+                }
+            },
+        }
+        for (key, value) in &event.modifiers {
+            if key == "ch" {
+                push_controller_error(
+                    errors,
+                    emissions,
+                    subject,
+                    ValidationError::InvalidValue {
+                        field: format!("{field}.{key}"),
+                        value: "per-event channel is a typed attribute; write it once".into(),
+                    },
+                );
+                continue;
+            }
+            validate_param_value(&format!("{field}.{key}"), value, errors);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_pattern_def(
+    pattern: &PatternDef,
+    owner: Option<SourceOwner>,
+    project: &Project,
+    preset_names: &HashSet<&str>,
+    fallback_source: Option<&ControlSourceInfo>,
+    controller_subject: Option<(SourceOwner, EventContainer, usize)>,
+    errors: &mut Vec<ValidationError>,
+    emissions: &mut Emissions,
+) {
+    let properties = &project.properties;
     if pattern.name.trim().is_empty() {
         errors.push(ValidationError::InvalidValue {
             field: "pattern.name".to_string(),
@@ -2258,6 +2625,31 @@ fn validate_pattern_def(
     for hit in &pattern.hits {
         validate_hit_event(&format!("pattern '{}'", pattern.name), hit, errors);
     }
+    let own_source =
+        source_control_capability(project, pattern.preset.as_deref(), &pattern.instrument);
+    let use_fallback = pattern.preset.is_none()
+        && matches!(
+            pattern
+                .instrument
+                .category
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "" | "unknown"
+        );
+    let source = if use_fallback {
+        fallback_source.cloned().unwrap_or(own_source)
+    } else {
+        own_source
+    };
+    validate_controllers(
+        &format!("pattern '{}'", pattern.name),
+        &pattern.controllers,
+        &source,
+        controller_subject,
+        errors,
+        emissions,
+    );
 }
 
 /// Refuse hairpins that cannot expand, and expansions that collide with the
@@ -2324,11 +2716,16 @@ fn validate_hairpins(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_phrase(
     track: &str,
     phrase: &Phrase,
     properties: &ProjectProperties,
+    source: &ControlSourceInfo,
+    owner: SourceOwner,
+    phrase_index: usize,
     errors: &mut Vec<ValidationError>,
+    emissions: &mut Emissions,
 ) {
     if phrase.name.trim().is_empty() {
         errors.push(ValidationError::InvalidValue {
@@ -2337,11 +2734,11 @@ fn validate_phrase(
         });
     }
     if let Some(channel) = phrase.channel
-        && channel > 15
+        && !(1..=16).contains(&channel)
     {
         errors.push(ValidationError::InvalidValue {
             field: format!("phrase '{}'.channel", phrase.name),
-            value: channel.to_string(),
+            value: format!("{channel} is outside 1..=16"),
         });
     }
     let mut phrase_beats = None;
@@ -2378,6 +2775,15 @@ fn validate_phrase(
                 break;
             }
         }
+        for controller in &phrase.controllers {
+            if controller.start_beat > beats + 0.000_1 {
+                errors.push(ValidationError::TimeRangeOutOfBounds {
+                    track: track.to_string(),
+                    phrase: phrase.name.clone(),
+                });
+                break;
+            }
+        }
     }
     for event in &phrase.events {
         validate_note_event(
@@ -2393,6 +2799,14 @@ fn validate_phrase(
         phrase_beats,
         &phrase.events,
         errors,
+    );
+    validate_controllers(
+        &format!("phrase '{}' on track '{}'", phrase.name, track),
+        &phrase.controllers,
+        source,
+        Some((owner, EventContainer::Phrase, phrase_index)),
+        errors,
+        emissions,
     );
 }
 
@@ -2459,11 +2873,16 @@ fn validate_pedals(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_pattern(
     track: &str,
     pattern: &Pattern,
     properties: &ProjectProperties,
+    source: &ControlSourceInfo,
+    owner: SourceOwner,
+    pattern_index: usize,
     errors: &mut Vec<ValidationError>,
+    emissions: &mut Emissions,
 ) {
     if pattern.name.trim().is_empty() {
         errors.push(ValidationError::InvalidValue {
@@ -2492,6 +2911,14 @@ fn validate_pattern(
             errors,
         );
     }
+    validate_controllers(
+        &format!("pattern '{}' on track '{}'", pattern.name, track),
+        &pattern.controllers,
+        source,
+        Some((owner, EventContainer::Pattern, pattern_index)),
+        errors,
+        emissions,
+    );
 }
 
 // The lane collection plus its owner/attribution context is one validation unit.
@@ -4290,6 +4717,14 @@ fn validate_note_event(owner: &str, event: &NoteEvent, errors: &mut Vec<Validati
             value: velocity.to_string(),
         });
     }
+    if let Some(channel) = event.channel
+        && !(1..=16).contains(&channel)
+    {
+        errors.push(ValidationError::InvalidValue {
+            field: format!("{owner}.note.channel"),
+            value: format!("{channel} is outside 1..=16"),
+        });
+    }
     if let Some(bend) = event.pitch_bend {
         validate_finite_range(
             &format!("{owner}.note.pitch_bend"),
@@ -4350,6 +4785,14 @@ fn validate_hit_event(owner: &str, hit: &HitEvent, errors: &mut Vec<ValidationEr
         errors.push(ValidationError::InvalidValue {
             field: format!("{owner}.hit.velocity"),
             value: format!("{velocity} is outside 1..=127"),
+        });
+    }
+    if let Some(channel) = hit.channel
+        && !(1..=16).contains(&channel)
+    {
+        errors.push(ValidationError::InvalidValue {
+            field: format!("{owner}.hit.channel"),
+            value: format!("{channel} is outside 1..=16"),
         });
     }
     let mut midi_fields = HashSet::new();
@@ -6397,6 +6840,7 @@ mod tests {
                 },
                 dynamics: None,
                 velocity: None,
+                channel: None,
                 articulation: None,
                 modifiers: vec![(key.into(), ParamValue::Number(value))],
             };
@@ -6412,6 +6856,7 @@ mod tests {
             },
             dynamics: None,
             velocity: None,
+            channel: None,
             articulation: None,
             modifiers: vec![
                 ("midi_note".into(), ParamValue::Number(0.0)),

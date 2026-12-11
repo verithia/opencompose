@@ -70,6 +70,14 @@ pub enum ReferenceKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Event-bearing container that holds a controller event.
+pub enum EventContainer {
+    Phrase,
+    Pattern,
+    InlinePattern,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 /// Specific part of an owner, such as its name or a reference.
 pub enum SourcePart {
     Whole,
@@ -80,6 +88,11 @@ pub enum SourcePart {
     ProjectField(ProjectField),
     Reference {
         kind: ReferenceKind,
+        occurrence: usize,
+    },
+    Controller {
+        container: EventContainer,
+        index: usize,
         occurrence: usize,
     },
 }

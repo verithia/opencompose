@@ -371,6 +371,7 @@ mod tests {
             },
             dynamics: None,
             velocity: None,
+            channel: None,
             articulation: None,
             vibrato: None,
             expression: None,

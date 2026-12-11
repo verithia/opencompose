@@ -246,6 +246,13 @@ pub enum ValidationError {
     #[error("Invalid value for {field}: {value}")]
     InvalidValue { field: String, value: String },
 
+    #[error("{control} is not supported by {source_name} in {owner}")]
+    UnsupportedControl {
+        owner: String,
+        control: String,
+        source_name: String,
+    },
+
     #[error("Invalid value for {field}: {value} (valid range {min}..={max})")]
     OutOfRange {
         field: String,

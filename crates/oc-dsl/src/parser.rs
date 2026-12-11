@@ -1751,18 +1751,9 @@ fn apply_track_prop(
             ),
         )),
         Rule::ch_prop | Rule::channel_prop => {
-            let (line, col) = prop.line_col();
             let value = prop.into_inner().next().unwrap();
-            draft.channel = Some(
-                value
-                    .as_str()
-                    .parse::<u8>()
-                    .map_err(|_| ParseError::Syntax {
-                        line,
-                        col,
-                        message: "MIDI channel must be 0-15".into(),
-                    })?,
-            );
+            let (line, col) = value.line_col();
+            draft.channel = Some(parse_midi_channel_text(value.as_str(), line, col)?);
             Ok(())
         }
         Rule::output_port_prop => {
@@ -1958,6 +1949,7 @@ struct PresetDraft {
     extends: Option<String>,
     create_from: Option<CreateFrom>,
     state: Option<String>,
+    bend_range: Option<f64>,
 }
 
 fn apply_preset_prop(
@@ -1976,6 +1968,7 @@ fn apply_preset_prop(
         Rule::preset_params_line => Some("params"),
         Rule::preset_create_from_prop => Some("create_from"),
         Rule::preset_state_prop => Some("state"),
+        Rule::preset_bend_range_prop => Some("bend_range"),
         Rule::effects_block => Some("effects"),
         _ => None,
     };
@@ -2031,6 +2024,10 @@ fn apply_preset_prop(
         Rule::preset_state_prop => {
             draft.state = Some(parse_string_literal(prop.into_inner().next().unwrap()));
         }
+        Rule::preset_bend_range_prop => {
+            let value = prop.into_inner().next().unwrap();
+            draft.bend_range = Some(parse_number(value));
+        }
         Rule::effects_block => {
             draft.effects = parse_effects_block(prop)?;
         }
@@ -2053,6 +2050,7 @@ fn parse_preset_def(pair: Pair) -> Result<PresetDef, ParseError> {
         extends: None,
         create_from: None,
         state: None,
+        bend_range: None,
     };
 
     let mut seen = HashSet::new();
@@ -2085,6 +2083,7 @@ fn parse_preset_def(pair: Pair) -> Result<PresetDef, ParseError> {
         extends: draft.extends,
         create_from: draft.create_from,
         state: draft.state,
+        bend_range: draft.bend_range,
     })
 }
 
@@ -2275,6 +2274,7 @@ fn parse_kit_def(pair: Pair) -> Result<PresetDef, ParseError> {
         extends: None,
         create_from: None,
         state: None,
+        bend_range: None,
     })
 }
 
@@ -4110,18 +4110,9 @@ fn apply_phrase_prop(
     }
     match inner.as_rule() {
         Rule::ch_prop | Rule::channel_prop => {
-            let (line, col) = inner.line_col();
             let value = inner.into_inner().next().unwrap();
-            *channel = Some(
-                value
-                    .as_str()
-                    .parse::<u8>()
-                    .map_err(|_| ParseError::Syntax {
-                        line,
-                        col,
-                        message: "MIDI channel must be 0-15".into(),
-                    })?,
-            );
+            let (line, col) = value.line_col();
+            *channel = Some(parse_midi_channel_text(value.as_str(), line, col)?);
         }
         Rule::playlist_lane_prop => parse_playlist_lane(inner, playlist_lane)?,
         _ => {}
@@ -4135,6 +4126,7 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
     let mut items = Vec::new();
     let mut pedals = Vec::new();
     let mut hairpins = Vec::new();
+    let mut controllers = Vec::new();
     let mut channel = None;
     let mut playlist_lane = None;
     let mut previous_end_position = None;
@@ -4191,6 +4183,9 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
                             position,
                         ));
                     }
+                    Rule::controller_event => items.push(ParsedNote::Controller(Box::new(
+                        parse_controller_event(evt, env, placement_bpm)?,
+                    ))),
                     Rule::pedal_event => pedals.push(parse_pedal_event(evt, env, placement_bpm)?),
                     Rule::pedal_missing_position => return Err(pedal_needs_position(evt)),
                     Rule::hairpin_event => {
@@ -4214,7 +4209,7 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
     // always carries its own position, so it never takes part in the sequence.
     let mut events = Vec::new();
     let mut positions = Vec::new();
-    expand_notes(items, &mut events, &mut positions);
+    expand_notes(items, &mut events, &mut positions, &mut controllers);
     check_gliss_successors(&events, &positions, "phrase")?;
 
     Ok(Phrase {
@@ -4224,6 +4219,7 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
         events,
         pedals,
         hairpins,
+        controllers,
         channel,
     })
 }
@@ -4314,12 +4310,364 @@ fn pedal_outside_phrase(pair: Pair) -> ParseError {
     )
 }
 
+// === Controller events and MIDI channels ===
+
+fn parse_midi_channel_text(text: &str, line: usize, col: usize) -> Result<u8, ParseError> {
+    match text.parse::<u32>() {
+        Ok(value) if (1..=16).contains(&value) => Ok(value as u8),
+        Ok(_) => Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!("MIDI channel {text} is outside 1..=16"),
+        }),
+        Err(_) => Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!("MIDI channel must be an integer from 1 to 16, got `{text}`"),
+        }),
+    }
+}
+
+fn parse_channel_attr_pair(pair: &Pair) -> Result<u8, ParseError> {
+    let (line, col) = pair.line_col();
+    let text = pair.as_str();
+    let value = text.strip_prefix("ch=").unwrap_or(text);
+    let value_col = col + "ch=".chars().count();
+    parse_midi_channel_text(value, line, value_col)
+}
+
+fn channel_hint_error(key_pair: &Pair) -> ParseError {
+    let (line, col) = key_pair.line_col();
+    ParseError::Syntax {
+        line,
+        col,
+        message: "per-event MIDI channel is written `ch=`, not `channel=`".into(),
+    }
+}
+
+fn validate_7bit_value(pair: &Pair, label: &str) -> Result<u8, ParseError> {
+    let (line, col) = pair.line_col();
+    let text = pair.as_str();
+    if let Some(percent_text) = text.strip_suffix('%') {
+        let percent = percent_text.parse::<f64>().map_err(|_| ParseError::Syntax {
+            line,
+            col,
+            message: format!(
+                "{label} value `{text}` must be an integer from 0 to 127 or a percentage from 0% to 100%"
+            ),
+        })?;
+        return crate::controller::percent_to_7bit(percent).map_err(|_| ParseError::Syntax {
+            line,
+            col,
+            message: format!("{label} value `{text}` is outside 0%..=100%"),
+        });
+    }
+    if text.contains('.') {
+        return Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!(
+                "{label} value `{text}` must be an integer from 0 to 127 or a percentage from 0% to 100%"
+            ),
+        });
+    }
+    match text.parse::<i128>() {
+        Ok(value) if (0..=127).contains(&value) => Ok(value as u8),
+        Ok(_) => Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!("{label} value {text} is outside 0..=127"),
+        }),
+        Err(_) => Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!(
+                "{label} value `{text}` must be an integer from 0 to 127 or a percentage from 0% to 100%"
+            ),
+        }),
+    }
+}
+
+fn controller_token_line_error(token: &Pair, expected_line: usize) -> Option<ParseError> {
+    let (line, col) = token.line_col();
+    if line == expected_line {
+        return None;
+    }
+    Some(ParseError::Syntax {
+        line,
+        col,
+        message: "controller event must stay on one line".into(),
+    })
+}
+
+fn parse_cc_event(pair: Pair) -> Result<ControllerKind, ParseError> {
+    let mut inner = pair.into_inner();
+    let name = inner.next().expect("cc name");
+    let value = inner.next().expect("cc value");
+    let (line, col) = name.line_col();
+    if let Some(error) = controller_token_line_error(&value, line) {
+        return Err(error);
+    }
+    let text = name.as_str();
+    let digits = text.strip_prefix("cc").unwrap_or(text);
+    let number = digits
+        .parse::<u32>()
+        .ok()
+        .filter(|number| *number <= 127)
+        .ok_or_else(|| ParseError::Syntax {
+            line,
+            col,
+            message: format!("unknown controller `{text}`: controller numbers are 0..=127"),
+        })?;
+    let value = validate_7bit_value(&value, &format!("cc{number}"))?;
+    Ok(ControllerKind::ControlChange {
+        controller: number as u8,
+        value,
+    })
+}
+
+fn parse_bend_event(pair: Pair) -> Result<ControllerKind, ParseError> {
+    let mut inner = pair.into_inner();
+    let keyword = inner.next().expect("bend keyword");
+    let value = inner.next().expect("bend value");
+    let keyword_line = keyword.line_col().0;
+    if let Some(error) = controller_token_line_error(&value, keyword_line) {
+        return Err(error);
+    }
+    let (line, col) = value.line_col();
+    match value.as_rule() {
+        Rule::bend_raw => {
+            let text = value.as_str();
+            let raw_text = text.strip_prefix("raw=").unwrap_or(text);
+            let raw_col = col + "raw=".chars().count();
+            let raw = raw_text.parse::<i64>().map_err(|_| ParseError::Syntax {
+                line,
+                col: raw_col,
+                message: format!(
+                    "bend raw value `{raw_text}` must be an integer from -8192 to 8191"
+                ),
+            })?;
+            if !(i64::from(crate::controller::RAW_BEND_MIN)
+                ..=i64::from(crate::controller::RAW_BEND_MAX))
+                .contains(&raw)
+            {
+                return Err(ParseError::Syntax {
+                    line,
+                    col: raw_col,
+                    message: format!("bend raw value {raw_text} is outside -8192..=8191"),
+                });
+            }
+            Ok(ControllerKind::PitchBend {
+                value: PitchBendValue::Raw { value: raw as i16 },
+            })
+        }
+        _ => {
+            let text = value.as_str();
+            let number = text.strip_suffix("st").ok_or_else(|| ParseError::Syntax {
+                line,
+                col,
+                message: "bend uses semitones with the `st` unit; write e.g. `bend -2st` or `bend raw=-2048`".into(),
+            })?;
+            let semitones = number.parse::<f64>().map_err(|_| ParseError::Syntax {
+                line,
+                col,
+                message: format!(
+                    "bend semitone value `{text}` is not a number; write e.g. `bend -2st`"
+                ),
+            })?;
+            if !semitones.is_finite() {
+                return Err(ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!("bend semitone value `{text}` must be finite"),
+                });
+            }
+            if semitones.abs() > crate::controller::MAX_BEND_RANGE_SEMITONES {
+                return Err(ParseError::Syntax {
+                    line,
+                    col,
+                    message: format!(
+                        "bend value `{text}` is outside the supported range -96st..=96st"
+                    ),
+                });
+            }
+            Ok(ControllerKind::PitchBend {
+                value: PitchBendValue::Semitones { semitones },
+            })
+        }
+    }
+}
+
+fn parse_pressure_event(pair: Pair) -> Result<ControllerKind, ParseError> {
+    let mut inner = pair.into_inner();
+    let keyword = inner.next().expect("pressure keyword");
+    let value = inner.next().expect("pressure value");
+    if let Some(error) = controller_token_line_error(&value, keyword.line_col().0) {
+        return Err(error);
+    }
+    Ok(ControllerKind::ChannelPressure {
+        pressure: validate_7bit_value(&value, "pressure")?,
+    })
+}
+
+fn parse_poly_note(pair: &Pair) -> Result<Pitch, ParseError> {
+    let (line, col) = pair.line_col();
+    let text = pair.as_str();
+    if let Some(pitch) = Pitch::from_text(text) {
+        if pitch.checked_to_midi().is_none() {
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: format!("poly pressure note `{text}` is outside MIDI 0..=127"),
+            });
+        }
+        return Ok(pitch);
+    }
+    let digits = text
+        .strip_prefix('+')
+        .or_else(|| text.strip_prefix('-'))
+        .unwrap_or(text);
+    if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        let number = text.parse::<i64>().map_err(|_| ParseError::Syntax {
+            line,
+            col,
+            message: format!("poly pressure note `{text}` is outside MIDI 0..=127"),
+        })?;
+        if !(0..=127).contains(&number) {
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: format!("poly pressure note `{text}` is outside MIDI 0..=127"),
+            });
+        }
+        return Pitch::from_midi(number as u8).ok_or_else(|| ParseError::Syntax {
+            line,
+            col,
+            message: format!("poly pressure note `{text}` is outside MIDI 0..=127"),
+        });
+    }
+    Err(ParseError::Syntax {
+        line,
+        col,
+        message: format!(
+            "poly pressure note `{text}` is not a pitch: write a note such as C4 or a MIDI note number 0..=127"
+        ),
+    })
+}
+
+fn parse_poly_event(pair: Pair) -> Result<ControllerKind, ParseError> {
+    let mut inner = pair.into_inner();
+    let keyword = inner.next().expect("poly keyword");
+    let note = inner.next().expect("poly note");
+    let value = inner.next().expect("poly value");
+    let line = keyword.line_col().0;
+    if let Some(error) = controller_token_line_error(&note, line) {
+        return Err(error);
+    }
+    if let Some(error) = controller_token_line_error(&value, line) {
+        return Err(error);
+    }
+    Ok(ControllerKind::PolyPressure {
+        note: parse_poly_note(&note)?,
+        pressure: validate_7bit_value(&value, "poly pressure")?,
+    })
+}
+
+fn parse_controller_event(
+    pair: Pair,
+    env: &ParseEnv,
+    placement_bpm: crate::units::Rational,
+) -> Result<ControllerEvent, ParseError> {
+    let (line, start_col) = pair.line_col();
+    let mut start_beat = 0.0;
+    let mut position = None;
+    let mut kind = None;
+    let mut channel = None;
+    let mut modifiers = Vec::new();
+    for child in pair.into_inner() {
+        if child.line_col().0 != line {
+            let (child_line, child_col) = child.line_col();
+            return Err(ParseError::Syntax {
+                line: child_line,
+                col: child_col,
+                message: "controller event must stay on one line".into(),
+            });
+        }
+        match child.as_rule() {
+            Rule::note_position => {
+                let exact = parse_note_position_pair(&child, env)?;
+                let (pos_line, pos_col) = child.line_col();
+                let quarters = exact
+                    .resolve_clip_quarters(env.properties(), placement_bpm)
+                    .map_err(|message| ParseError::Syntax {
+                        line: pos_line,
+                        col: pos_col,
+                        message,
+                    })?;
+                start_beat = quarters.to_f64();
+                position = Some(Box::new(exact));
+            }
+            Rule::cc_event => kind = Some(parse_cc_event(child)?),
+            Rule::bend_event => kind = Some(parse_bend_event(child)?),
+            Rule::pressure_event => kind = Some(parse_pressure_event(child)?),
+            Rule::poly_event => kind = Some(parse_poly_event(child)?),
+            Rule::controller_attr => {
+                let attr = child.into_inner().next().expect("controller attribute");
+                match attr.as_rule() {
+                    Rule::channel_attr => {
+                        let (attr_line, attr_col) = attr.line_col();
+                        if channel.is_some() {
+                            return Err(ParseError::Syntax {
+                                line: attr_line,
+                                col: attr_col,
+                                message: "duplicate attribute `ch`: write it once".into(),
+                            });
+                        }
+                        channel = Some(parse_channel_attr_pair(&attr)?);
+                    }
+                    Rule::generic_mod => {
+                        let mut gm = attr.into_inner();
+                        let key_pair = gm.next().expect("attribute key");
+                        let (key_line, key_col) = key_pair.line_col();
+                        let key = key_pair.as_str().to_string();
+                        let val = parse_param_value(gm.next().expect("attribute value"));
+                        if key == "channel" {
+                            return Err(ParseError::Syntax {
+                                line: key_line,
+                                col: key_col,
+                                message: "per-event MIDI channel is written `ch=`, not `channel=`"
+                                    .into(),
+                            });
+                        }
+                        modifiers.push((key, val));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let kind = kind.ok_or_else(|| ParseError::Syntax {
+        line,
+        col: start_col,
+        message: "missing controller event".into(),
+    })?;
+    Ok(ControllerEvent {
+        start_beat,
+        position,
+        channel,
+        kind,
+        modifiers,
+    })
+}
+
 /// A parsed note event before sequential positions are assigned. Events written
 /// on one comma-separated line keep their members together until then, so every
 /// member gets the line's start.
 enum ParsedNote {
     Single(Box<NoteEvent>, (usize, usize)),
     Line(Vec<(NoteEvent, (usize, usize))>),
+    Controller(Box<ControllerEvent>),
 }
 
 /// Assign `start_beat` in sequential order; a line's members all share its
@@ -4330,6 +4678,7 @@ fn expand_notes(
     items: Vec<ParsedNote>,
     events: &mut Vec<NoteEvent>,
     positions: &mut Vec<(usize, usize)>,
+    controllers: &mut Vec<ControllerEvent>,
 ) {
     let mut sequential_beat = 0.0;
     for item in items {
@@ -4358,6 +4707,15 @@ fn expand_notes(
                     events.push(member);
                     positions.push(position);
                 }
+            }
+            ParsedNote::Controller(mut controller) => {
+                if controller.position.is_none() {
+                    controller.start_beat = sequential_beat;
+                }
+                // A controller is durationless; the shared cursor still follows
+                // the line's absolute position when it moves forward.
+                sequential_beat = sequential_beat.max(controller.start_beat);
+                controllers.push(*controller);
             }
         }
     }
@@ -4511,6 +4869,7 @@ fn parse_note_member(pair: Pair, env: &ParseEnv) -> Result<NoteMember, ParseErro
     let mut vibrato = None;
     let mut expression = None;
     let mut pitch_bend = None;
+    let mut channel = None;
     let mut modifiers = Vec::new();
 
     for inner in pair.into_inner() {
@@ -4528,6 +4887,17 @@ fn parse_note_member(pair: Pair, env: &ParseEnv) -> Result<NoteMember, ParseErro
             Rule::note_modifier => {
                 let modifier = inner.into_inner().next().unwrap();
                 match modifier.as_rule() {
+                    Rule::channel_attr => {
+                        let (attr_line, attr_col) = modifier.line_col();
+                        if channel.is_some() {
+                            return Err(ParseError::Syntax {
+                                line: attr_line,
+                                col: attr_col,
+                                message: "duplicate attribute `ch`: write it once".into(),
+                            });
+                        }
+                        channel = Some(parse_channel_attr_pair(&modifier)?);
+                    }
                     Rule::articulation_mod => {
                         let val = modifier.into_inner().next().unwrap();
                         articulation = Some(parse_articulation(val)?);
@@ -4556,8 +4926,12 @@ fn parse_note_member(pair: Pair, env: &ParseEnv) -> Result<NoteMember, ParseErro
                     }
                     Rule::generic_mod => {
                         let mut gm = modifier.into_inner();
-                        let key = gm.next().unwrap().as_str().to_string();
+                        let key_pair = gm.next().unwrap();
+                        let key = key_pair.as_str().to_string();
                         let val = parse_param_value(gm.next().unwrap());
+                        if key == "channel" {
+                            return Err(channel_hint_error(&key_pair));
+                        }
                         modifiers.push((key, val));
                     }
                     _ => {}
@@ -4642,6 +5016,7 @@ fn parse_note_member(pair: Pair, env: &ParseEnv) -> Result<NoteMember, ParseErro
         duration: duration.ok_or_else(|| ParseError::InvalidDuration("missing duration".into()))?,
         dynamics,
         velocity,
+        channel,
         articulation,
         vibrato,
         expression,
@@ -4784,11 +5159,12 @@ fn parse_rest_event(pair: Pair, env: &ParseEnv) -> Result<NoteEvent, ParseError>
         },
         duration,
         dynamics: None,
+        velocity: None,
+        channel: None,
         articulation: None,
         vibrato: None,
         expression: None,
         pitch_bend: None,
-        velocity: None,
         muted: false,
         grace: false,
         text: None,
@@ -5039,6 +5415,8 @@ fn parse_pattern(pair: Pair, env: &ParseEnv) -> Result<Pattern, ParseError> {
     let mut name = String::new();
     let mut time_range = None;
     let mut repeat = 1;
+    let mut controllers = Vec::new();
+    let mut controller_cursor = 0.0;
     let mut hits = Vec::new();
 
     for inner in pair.into_inner() {
@@ -5060,6 +5438,14 @@ fn parse_pattern(pair: Pair, env: &ParseEnv) -> Result<Pattern, ParseError> {
             Rule::pattern_event => {
                 let evt = inner.into_inner().next().unwrap();
                 match evt.as_rule() {
+                    Rule::controller_event => {
+                        let mut controller = parse_controller_event(evt, env, env.base_tempo())?;
+                        if controller.position.is_none() {
+                            controller.start_beat = controller_cursor;
+                        }
+                        controller_cursor = controller_cursor.max(controller.start_beat);
+                        controllers.push(controller);
+                    }
                     Rule::hit_event => hits.push(parse_hit_event(evt)?),
                     Rule::pedal_in_hits => return Err(pedal_in_hits(evt)),
                     Rule::hairpin_in_pattern => return Err(hairpin_in_hits(evt)),
@@ -5076,6 +5462,7 @@ fn parse_pattern(pair: Pair, env: &ParseEnv) -> Result<Pattern, ParseError> {
         name,
         time_range,
         repeat,
+        controllers,
         hits,
     })
 }
@@ -5088,6 +5475,7 @@ fn parse_hit_event(pair: Pair) -> Result<HitEvent, ParseError> {
     };
     let mut dynamics = None;
     let mut articulation = None;
+    let mut channel = None;
     let mut modifiers = Vec::new();
 
     for inner in pair.into_inner() {
@@ -5110,10 +5498,25 @@ fn parse_hit_event(pair: Pair) -> Result<HitEvent, ParseError> {
                         let val = m.into_inner().next().unwrap();
                         articulation = Some(parse_drum_articulation(val)?);
                     }
+                    Rule::channel_attr => {
+                        let (attr_line, attr_col) = m.line_col();
+                        if channel.is_some() {
+                            return Err(ParseError::Syntax {
+                                line: attr_line,
+                                col: attr_col,
+                                message: "duplicate attribute `ch`: write it once".into(),
+                            });
+                        }
+                        channel = Some(parse_channel_attr_pair(&m)?);
+                    }
                     Rule::generic_mod => {
                         let mut gm = m.into_inner();
-                        let key = gm.next().unwrap().as_str().to_string();
+                        let key_pair = gm.next().unwrap();
+                        let key = key_pair.as_str().to_string();
                         let val = parse_param_value(gm.next().unwrap());
+                        if key == "channel" {
+                            return Err(channel_hint_error(&key_pair));
+                        }
                         modifiers.push((key, val));
                     }
                     _ => {}
@@ -5136,6 +5539,7 @@ fn parse_hit_event(pair: Pair) -> Result<HitEvent, ParseError> {
         position,
         dynamics,
         velocity,
+        channel,
         articulation,
         modifiers,
     })
@@ -6522,6 +6926,8 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
     let mut positions = Vec::new();
     let mut pedals = Vec::new();
     let mut hairpins = Vec::new();
+    let mut controllers = Vec::new();
+    let mut loose_controller_cursor = 0.0;
     let mut hits = Vec::new();
     let effects = Vec::new();
     let placement_bpm = env.base_tempo();
@@ -6563,6 +6969,11 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
                                             position,
                                         ));
                                     }
+                                    Rule::controller_event => {
+                                        items.push(ParsedNote::Controller(Box::new(
+                                            parse_controller_event(ev, env, placement_bpm)?,
+                                        )));
+                                    }
                                     Rule::pedal_event => {
                                         pedals.push(parse_pedal_event(ev, env, placement_bpm)?)
                                     }
@@ -6584,7 +6995,7 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
                                 previous_end_position = Some(end_position);
                             }
                         }
-                        expand_notes(items, &mut events, &mut positions);
+                        expand_notes(items, &mut events, &mut positions, &mut controllers);
                         check_gliss_successors(&events, &positions, "pattern")?;
                     }
                     Rule::hits_block => {
@@ -6593,6 +7004,16 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
                             if evt.as_rule() == Rule::hit_entry {
                                 let h = evt.into_inner().next().unwrap();
                                 match h.as_rule() {
+                                    Rule::controller_event => {
+                                        let mut controller =
+                                            parse_controller_event(h, env, placement_bpm)?;
+                                        if controller.position.is_none() {
+                                            controller.start_beat = loose_controller_cursor;
+                                        }
+                                        loose_controller_cursor =
+                                            loose_controller_cursor.max(controller.start_beat);
+                                        controllers.push(controller);
+                                    }
                                     Rule::hit_event => hits.push(parse_hit_event(h)?),
                                     Rule::pedal_in_hits => return Err(pedal_in_hits(h)),
                                     Rule::hairpin_in_pattern => {
@@ -6646,6 +7067,7 @@ fn parse_pattern_def(pair: Pair, env: &ParseEnv) -> Result<PatternDef, ParseErro
         events,
         pedals,
         hairpins,
+        controllers,
         hits,
         color: draft.color,
     })
@@ -7752,16 +8174,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_midi_channels_above_fifteen() {
+    fn rejects_midi_channels_outside_one_to_sixteen() {
         let track = parse("@project\n@track t | instrument: synth/lead\n").unwrap();
         let mut project = track;
-        project.tracks[0].channel = Some(16);
+        project.tracks[0].channel = Some(17);
         assert!(crate::validate(&project).is_err());
+        project.tracks[0].channel = Some(0);
+        assert!(crate::validate(&project).is_err());
+        project.tracks[0].channel = Some(16);
+        assert!(crate::validate(&project).is_ok());
 
         let mut project =
             parse("@project\n@track t | instrument: synth/lead\n  @phrase p\n    C4 q\n").unwrap();
-        project.tracks[0].phrases[0].channel = Some(16);
+        project.tracks[0].phrases[0].channel = Some(17);
         assert!(crate::validate(&project).is_err());
+        project.tracks[0].phrases[0].channel = Some(16);
+        assert!(crate::validate(&project).is_ok());
     }
 
     #[test]
