@@ -417,6 +417,26 @@ impl Address {
         }
     }
 
+    /// Output selector when this address selects a clip or preset output port.
+    pub fn output_selector(&self) -> Option<&OutputSelector> {
+        match self {
+            Self::PresetOutputEffect { output, .. }
+            | Self::ClipMix {
+                output: Some(output),
+                ..
+            }
+            | Self::ClipOutputEffect { output, .. } => Some(output),
+            _ => None,
+        }
+    }
+
+    /// True when the address selects a non-main output port, which the engine
+    /// does not resolve yet.
+    pub fn selects_non_main_output(&self) -> bool {
+        self.output_selector()
+            .is_some_and(|selector| !matches!(selector, OutputSelector::Main))
+    }
+
     /// Owner bus name for a bus target.
     pub fn bus_name(&self) -> Option<&str> {
         match self {
@@ -696,6 +716,23 @@ pub struct CanonicalTarget {
     pub point: CanonicalPoint,
 }
 
+impl CanonicalTarget {
+    /// True when this target is local instrument sound automation; mixer
+    /// controls and shared/preset targets belong to other domains.
+    pub fn is_local_sound_parameter(&self) -> bool {
+        matches!(
+            (&self.owner, &self.point),
+            (
+                CanonicalOwner::Clip { .. },
+                CanonicalPoint::InstrumentParameter { .. }
+            ) | (
+                CanonicalOwner::Track(_),
+                CanonicalPoint::LegacyControlLane { .. }
+            )
+        )
+    }
+}
+
 /// Resolved owner of a target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CanonicalOwner {
@@ -843,6 +880,62 @@ impl RouteDestination {
                     "{owner}|effect:{}|sidechain:{input}",
                     effect.canonical_text()
                 )
+            }
+        }
+    }
+}
+
+/// Canonical identity of one route destination after optional effect-chain resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CanonicalRouteDestination {
+    Master,
+    Bus(String),
+    Sidechain {
+        owner: CanonicalSidechainOwner,
+        effect: CanonicalEffect,
+        input: u32,
+    },
+}
+
+/// Canonical owner of a sidechain receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CanonicalSidechainOwner {
+    Bus(String),
+    Clip {
+        clip: String,
+        instrument: String,
+        output: OutputSelector,
+    },
+}
+
+impl RouteDestination {
+    /// Typed canonical destination before resolving an effect label or position.
+    pub fn canonical_destination(&self) -> CanonicalRouteDestination {
+        match self {
+            Self::Master => CanonicalRouteDestination::Master,
+            Self::Bus(name) => CanonicalRouteDestination::Bus(name.clone()),
+            Self::Sidechain {
+                owner,
+                effect,
+                input,
+            } => {
+                let owner = match owner {
+                    SidechainOwner::Bus(name) => CanonicalSidechainOwner::Bus(name.clone()),
+                    SidechainOwner::Clip {
+                        clip,
+                        instrument,
+                        output,
+                    } => CanonicalSidechainOwner::Clip {
+                        clip: clip.clone(),
+                        instrument: instrument.clone(),
+                        output: output.clone(),
+                    },
+                };
+                CanonicalRouteDestination::Sidechain {
+                    owner,
+                    effect: effect.canonical_effect(),
+                    input: *input,
+                }
             }
         }
     }
@@ -2537,7 +2630,8 @@ mod tests {
             named.canonical_target_with_ports(Some(&ports)).unwrap(),
             numeric.canonical_target_with_ports(Some(&ports)).unwrap()
         );
-        assert_ne!(named.canonical_target(), numeric.canonical_target());
+        assert!(named.selects_non_main_output());
+        assert!(numeric.selects_non_main_output());
     }
 
     #[test]

@@ -59,6 +59,37 @@ fn marker_position_nth(source: &str, needle: &str, occurrence: usize) -> (u32, u
     (line, col)
 }
 
+fn assert_located_error(source: &str, needle: &str, predicate: impl Fn(&ValidationError) -> bool) {
+    assert_located_error_nth(source, needle, 0, predicate);
+}
+
+fn assert_located_error_nth(
+    source: &str,
+    needle: &str,
+    occurrence: usize,
+    predicate: impl Fn(&ValidationError) -> bool,
+) {
+    let document = source_document(source);
+    let diagnostics = document.validation_diagnostics();
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| predicate(&diagnostic.error))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing diagnostic for {needle:?}: {:?}",
+                diagnostics
+                    .iter()
+                    .map(|diagnostic| &diagnostic.error)
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        diagnostic.locate(&document),
+        Some(marker_position_nth(source, needle, occurrence)),
+        "{diagnostic:?}"
+    );
+}
+
 fn not_yet_playable(report: &ValidationReport, form: PlaybackGap) -> usize {
     report
         .errors
@@ -356,18 +387,25 @@ fn kit_output_selectors_are_refused_until_the_port_model_exists() {
         let source = format!(
             "@project\n@preset kitx | source: builtin, plugin: \"builtin.drumkit\"\n  params: {{pad.kick.note: 36}}\n  effects:\n    - gain: factor=1\n@bus hall\n  automation: preset(kitx).{selector}.fx1.factor {{1:1=0.5}}\n"
         );
-        let project = parse(&source).unwrap();
-        let report = validate_report(&project);
-        assert!(
-            report.errors.iter().any(|error| matches!(
-                error,
-                ValidationError::InvalidAddress {
-                    kind: AddressErrorKind::OutputSelectorUndefined,
-                    ..
-                }
-            )),
-            "{selector}: {:?}",
-            report.errors
+        let document = source_document(&source);
+        let diagnostic = document
+            .validation_diagnostics()
+            .into_iter()
+            .find(|diagnostic| {
+                matches!(
+                    diagnostic.error,
+                    ValidationError::NotYetPlayable {
+                        form: PlaybackGap::OutputSelector,
+                        ..
+                    }
+                )
+            })
+            .unwrap_or_else(|| panic!("{selector}: missing output gap"));
+        let target = format!("preset(kitx).{selector}.fx1.factor");
+        assert_eq!(
+            diagnostic.locate(&document),
+            Some(marker_position(&source, &target)),
+            "{selector}: {diagnostic:?}"
         );
     }
 }
@@ -465,7 +503,17 @@ fn undefined_and_replaced_forms_are_refused_with_typed_errors() {
     );
     assert_eq!((line, col), (3, 40), "{message}");
     assert!(message.contains("control_link_formula"), "{message}");
-    assert!(matches!(LinkFormula::Inverted.as_str(), "inverse"));
+    assert_eq!(
+        LinkFormula::ALL.map(LinkFormula::as_str),
+        [
+            "linear",
+            "inverse",
+            "exponential",
+            "logarithmic",
+            "midi_unit",
+            "midi_centered"
+        ]
+    );
     assert_eq!(
         serde_json::to_value(LinkFormula::Inverted).unwrap(),
         serde_json::json!("inverse")
@@ -474,7 +522,11 @@ fn undefined_and_replaced_forms_are_refused_with_typed_errors() {
         serde_json::from_value::<LinkFormula>(serde_json::json!("inverse")).unwrap(),
         LinkFormula::Inverted
     );
-    assert!(serde_json::from_value::<LinkFormula>(serde_json::json!("inverted")).is_err());
+    // Persisted project JSON may still carry the previous wire name.
+    assert_eq!(
+        serde_json::from_value::<LinkFormula>(serde_json::json!("inverted")).unwrap(),
+        LinkFormula::Inverted
+    );
 }
 
 #[test]
@@ -610,8 +662,8 @@ fn route_names_duplicates_and_route_map_values_are_typed() {
         named.buses[1].route_entries[1].identity()
     );
 
-    let unnamed =
-        parse("@project\n@bus hall\n@bus b\n  routes: [hall: {name: one}, hall]\n").unwrap();
+    let unnamed_source = "@project\n@bus hall\n@bus b\n  routes: [hall: {name: one}, hall]\n";
+    let unnamed = parse(unnamed_source).unwrap();
     let report = validate_report(&unnamed);
     assert!(
         report.errors.iter().any(|error| matches!(
@@ -621,6 +673,12 @@ fn route_names_duplicates_and_route_map_values_are_typed() {
         "{:?}",
         report.errors
     );
+    assert_located_error(unnamed_source, "hall: {name: one}", |error| {
+        matches!(
+            error,
+            ValidationError::DuplicateRouteDestination { destination, .. } if destination == "hall"
+        )
+    });
 
     let duplicate_name_source =
         "@project\n@bus hall\n@bus b\n  routes: [hall: {name: same}, hall: {name: same}]\n";
@@ -672,6 +730,24 @@ fn route_names_duplicates_and_route_map_values_are_typed() {
         "{:?}",
         report.errors
     );
+    assert_located_error(invalid_value_source, "scope: placement(x)", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidRouteMap {
+                kind: RouteMapErrorKind::PlacementNotSidechain,
+                ..
+            }
+        )
+    });
+    assert_located_error(invalid_value_source, "name: \"\"", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidRouteMap {
+                kind: RouteMapErrorKind::EmptyName,
+                ..
+            }
+        )
+    });
     let pan_diag = invalid_doc
         .validation_diagnostics()
         .into_iter()
@@ -707,10 +783,8 @@ fn sidechain_capability_and_alias_destinations_are_checked() {
     );
     assert_eq!(not_yet_playable(&report, PlaybackGap::SidechainRoute), 1);
 
-    let bad = parse(
-        "@project\n@bus glue\n  routes: [master]\n  effects:\n    - duck | compression: ratio=2:1\n@bus key\n  routes: [bus(glue).fx1.sidechain2]\n",
-    )
-    .unwrap();
+    let bad_source = "@project\n@bus glue\n  routes: [master]\n  effects:\n    - duck | compression: ratio=2:1\n@bus key\n  routes: [bus(glue).fx1.sidechain2]\n";
+    let bad = parse(bad_source).unwrap();
     let report = validate_report(&bad);
     assert!(
         report.errors.iter().any(|error| matches!(
@@ -720,21 +794,30 @@ fn sidechain_capability_and_alias_destinations_are_checked() {
         "{:?}",
         report.errors
     );
+    assert_located_error(bad_source, "bus(glue).fx1.sidechain2", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidRouteTarget { target, .. } if target.contains("sidechain2")
+        )
+    });
 
-    let no_aux = parse(
-        "@project\n@bus glue\n  routes: [master]\n  effects:\n    - gain: factor=1\n@bus key\n  routes: [bus(glue).fx1.sidechain1]\n",
-    )
-    .unwrap();
+    let no_aux_source = "@project\n@bus glue\n  routes: [master]\n  effects:\n    - gain: factor=1\n@bus key\n  routes: [bus(glue).fx1.sidechain1]\n";
+    let no_aux = parse(no_aux_source).unwrap();
     let report = validate_report(&no_aux);
     assert!(report.errors.iter().any(|error| matches!(
         error,
         ValidationError::InvalidRouteTarget { reason, .. } if reason.contains("no auxiliary audio input")
     )), "{:?}", report.errors);
+    assert_located_error(no_aux_source, "bus(glue).fx1.sidechain1", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidRouteTarget { reason, .. }
+                if reason.contains("no auxiliary audio input")
+        )
+    });
 
-    let alias_duplicate = parse(
-        "@project\n@bus glue\n  routes: [master]\n  effects:\n    - duck | compression: ratio=2:1\n@bus key\n  routes: [glue.fx1.sidechain1, bus(glue).fx(duck).sidechain1]\n",
-    )
-    .unwrap();
+    let alias_source = "@project\n@bus glue\n  routes: [master]\n  effects:\n    - duck | compression: ratio=2:1\n@bus key\n  routes: [glue.fx1.sidechain1, bus(glue).fx(duck).sidechain1]\n";
+    let alias_duplicate = parse(alias_source).unwrap();
     let report = validate_report(&alias_duplicate);
     assert!(
         report
@@ -744,6 +827,9 @@ fn sidechain_capability_and_alias_destinations_are_checked() {
         "{:?}",
         report.errors
     );
+    assert_located_error(alias_source, "glue.fx1.sidechain1", |error| {
+        matches!(error, ValidationError::DuplicateRouteDestination { .. })
+    });
 
     let clip_source = "@project\n@audio_clip c [1:1 - 2:1] | track: t, file: \"a.wav\"\n@track t | instrument: audio/clip\n@bus key\n  routes: [clip(c).kit.out(kick).fx(duck).sidechain1: {level: -6dB, scope: placement(main)}]\n";
     let clip = parse(clip_source).unwrap();
@@ -827,31 +913,33 @@ fn send_route_maps_round_trip_and_drop_defaults() {
     );
 
     // Track sends use the same duplicate-destination and name rules.
-    let unnamed_duplicate = parse(
-        "@project\n@track t | instrument: synth/lead_square\n  mix: | send(space: 25%), send(space: 50%)\n@bus space\n",
-    )
-    .unwrap();
+    let unnamed_duplicate_source = "@project\n@track t | instrument: synth/lead_square\n  mix: | send(space: 25%), send(space: 50%)\n@bus space\n";
+    let unnamed_duplicate = parse(unnamed_duplicate_source).unwrap();
     assert!(
         validate_report(&unnamed_duplicate)
             .errors
             .iter()
             .any(|error| matches!(error, ValidationError::DuplicateRouteDestination { .. }))
     );
+    assert_located_error_nth(unnamed_duplicate_source, "space", 1, |error| {
+        matches!(error, ValidationError::DuplicateRouteDestination { .. })
+    });
     let named_duplicate = parse(
         "@project\n@track t | instrument: synth/lead_square\n  mix: | send(space: {level: 25%, name: a}), send(space: {level: 50%, name: b})\n@bus space\n",
     )
     .unwrap();
     assert!(validate_report(&named_duplicate).errors.is_empty());
-    let duplicate_name = parse(
-        "@project\n@track t | instrument: synth/lead_square\n  mix: | send(space: {level: 25%, name: same}), send(hall: {level: 50%, name: same})\n@bus space\n@bus hall\n",
-    )
-    .unwrap();
+    let duplicate_name_source = "@project\n@track t | instrument: synth/lead_square\n  mix: | send(space: {level: 25%, name: same}), send(hall: {level: 50%, name: same})\n@bus space\n@bus hall\n";
+    let duplicate_name = parse(duplicate_name_source).unwrap();
     assert!(
         validate_report(&duplicate_name)
             .errors
             .iter()
             .any(|error| matches!(error, ValidationError::DuplicateRouteName { .. }))
     );
+    assert_located_error_nth(duplicate_name_source, "name: same}", 1, |error| {
+        matches!(error, ValidationError::DuplicateRouteName { .. })
+    });
 }
 
 #[test]
@@ -953,6 +1041,18 @@ fn playback_gaps_round_trip_byte_stably_and_refuse_at_the_offending_text() {
             source: "@project\n@bus hall\n@control_link l | from: cc(74)\n  -> target: bus(hall).vol, formula: linear\n",
             needle: "bus(hall).vol",
         },
+        GapCase {
+            name: "non-main output selector",
+            form: PlaybackGap::OutputSelector,
+            source: "@project\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - gain: factor=1\n@bus b\n  automation: preset(p).out(kick).fx1.factor {1:1=0.5}\n",
+            needle: "preset(p).out(kick).fx1.factor",
+        },
+        GapCase {
+            name: "effect label with projection dot",
+            form: PlaybackGap::EffectLabelProjection,
+            source: "@project\n@bus r\n  routes: [master]\n  effects:\n    - \"a.b\" | gain: factor=1\n@control_link l | from: cc(1)\n  -> target: bus(r).fx(\"a.b\").factor, formula: linear\n",
+            needle: "bus(r).fx(\"a.b\").factor",
+        },
     ];
     for case in cases {
         let document = source_document(case.source);
@@ -1025,15 +1125,20 @@ fn control_source_clip_names_are_validated_without_pretending_to_be_tracks() {
     );
     assert!(not_yet_playable(&document.validation_report(), PlaybackGap::ClipControlTap) > 0);
 
-    // Unknown declared control source remains a diagnostic.
-    let unknown = parse(
-        "@project\n@control_link l | from: missing\n  -> target: bus(hall).vol, formula: linear\n@bus hall\n",
-    )
-    .unwrap();
+    // Unknown declared control source remains a located diagnostic.
+    let unknown_source = "@project\n@control_link l | from: missing\n  -> target: bus(hall).vol, formula: linear\n@bus hall\n";
+    let unknown = parse(unknown_source).unwrap();
     assert!(validate_report(&unknown).errors.iter().any(|error| matches!(
         error,
         ValidationError::InvalidValue { value, .. } if value.contains("unknown control source 'missing'")
     )));
+    assert_located_error(unknown_source, "missing", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidValue { value, .. }
+                if value.contains("unknown control source 'missing'")
+        )
+    });
 }
 
 #[test]
@@ -1052,10 +1157,17 @@ fn clip_mix_to_route_ambiguity_is_checked() {
         "{:?}",
         report.errors
     );
-    let missing = parse(
-        "@project\n@audio_clip c [1:1 - 2:1] | track: t, file: \"a.wav\"\n@track t | instrument: audio/clip\n@bus hall\n  automation: clip(c).lead.mix.to(hall) {1:1=0.5}\n",
-    )
-    .unwrap();
+    assert_located_error(source, "clip(c).lead.mix.to(hall)", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidAddress {
+                kind: AddressErrorKind::RouteTargetAmbiguous,
+                ..
+            }
+        )
+    });
+    let missing_source = "@project\n@audio_clip c [1:1 - 2:1] | track: t, file: \"a.wav\"\n@track t | instrument: audio/clip\n@bus hall\n  automation: clip(c).lead.mix.to(hall) {1:1=0.5}\n";
+    let missing = parse(missing_source).unwrap();
     assert!(
         validate_report(&missing)
             .errors
@@ -1068,6 +1180,15 @@ fn clip_mix_to_route_ambiguity_is_checked() {
                 }
             ))
     );
+    assert_located_error(missing_source, "clip(c).lead.mix.to(hall)", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidAddress {
+                kind: AddressErrorKind::RouteTargetUnknown,
+                ..
+            }
+        )
+    });
 }
 
 #[test]
@@ -1125,28 +1246,30 @@ fn canonical_overlap_groups_aliases_and_reports_typed_kinds() {
 
     // Legacy aliases inside one owner scope resolve to the same parameter and
     // remain playable with no typed-lane gap.
-    let legacy_alias = parse(
-        "@project\n  tempo: 120\n@bus hall\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 3:1] {1:1=1}\n  automation: fx1.factor [2:1 - 4:1] {2:1=0.5}\n",
-    )
-    .unwrap();
+    let legacy_alias_source = "@project\n  tempo: 120\n@bus hall\n  effects:\n    - gain: factor=1\n  automation: gain.factor [1:1 - 3:1] {1:1=1}\n  automation: fx1.factor [2:1 - 4:1] {2:1=0.5}\n";
+    let legacy_alias = parse(legacy_alias_source).unwrap();
     assert!(
         validate_report(&legacy_alias)
             .errors
             .iter()
             .any(|error| matches!(error, ValidationError::AutomationOverlap { .. }))
     );
+    assert_located_error(legacy_alias_source, "gain.factor", |error| {
+        matches!(error, ValidationError::AutomationOverlap { .. })
+    });
 
     // clip(c).mix.vol and out(main) names the same target.
-    let main_alias = parse(
-        "@project\n@audio_clip c [1:1 - 2:1] | track: t, file: \"a.wav\"\n@track t | instrument: audio/clip\n  automation: clip(c).lead.mix.vol [1:1 - 3:1] {1:1=0.5}\n  automation: clip(c).lead.out(main).mix.vol [2:1 - 4:1] {2:1=0.5}\n",
-    )
-    .unwrap();
+    let main_alias_source = "@project\n@audio_clip c [1:1 - 2:1] | track: t, file: \"a.wav\"\n@track t | instrument: audio/clip\n  automation: clip(c).lead.mix.vol [1:1 - 3:1] {1:1=0.5}\n  automation: clip(c).lead.out(main).mix.vol [2:1 - 4:1] {2:1=0.5}\n";
+    let main_alias = parse(main_alias_source).unwrap();
     assert!(
         validate_report(&main_alias)
             .errors
             .iter()
             .any(|error| matches!(error, ValidationError::AutomationOverlap { .. }))
     );
+    assert_located_error(main_alias_source, "clip(c).lead.mix.vol", |error| {
+        matches!(error, ValidationError::AutomationOverlap { .. })
+    });
 }
 
 #[test]
@@ -1240,6 +1363,31 @@ fn preset_target_warnings_and_ownership_changes_use_resolved_domains() {
         "{:?}",
         report.warnings
     );
+
+    // Legacy mixer lanes belong to the output mix domain too, while legacy
+    // sound lanes still switch preset ownership.
+    let legacy_mix = parse(
+        "@project\n@preset pad\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@bus hall\n  automation: preset(pad).filter.cutoff [1:1 - 5:1] {1:1=0.5}\n@track use | preset: pad, instrument: synth/lead\n  automation: volume [1:1 - 5:1] {1:1=0.5}\n  automation: pan [1:1 - 5:1] {1:1=0}\n",
+    )
+    .unwrap();
+    let report = validate_report(&legacy_mix);
+    assert!(
+        !report.warnings.iter().any(|warning| matches!(
+            warning.warning,
+            ValidationWarningKind::EffectiveOwnershipChanged { .. }
+        )),
+        "{:?}",
+        report.warnings
+    );
+    let legacy_sound = parse(
+        "@project\n@preset pad\n  source: builtin\n  plugin: \"builtin.open_synth\"\n@bus hall\n  automation: preset(pad).filter.cutoff [1:1 - 5:1] {1:1=0.5}\n@track use | preset: pad, instrument: synth/lead\n  automation: brightness [1:1 - 5:1] {1:1=0.5}\n",
+    )
+    .unwrap();
+    let report = validate_report(&legacy_sound);
+    assert!(report.warnings.iter().any(|warning| matches!(
+        warning.warning,
+        ValidationWarningKind::EffectiveOwnershipChanged { .. }
+    )));
 }
 
 #[test]
@@ -1426,10 +1574,8 @@ fn malformed_inputs_report_typed_locations_and_unicode_never_panics() {
 
 #[test]
 fn route_level_targets_resolve_one_edge_or_refuse_ambiguity() {
-    let project = parse(
-        "@project\n  tempo: 120\n@bus hall\n@bus glue\n  routes: [hall: {name: one}, hall: {name: two}]\n  automation: bus(glue).to(hall) {1:1=0.5}\n",
-    )
-    .unwrap();
+    let source = "@project\n  tempo: 120\n@bus hall\n@bus glue\n  routes: [hall: {name: one}, hall: {name: two}]\n  automation: bus(glue).to(hall) {1:1=0.5}\n";
+    let project = parse(source).unwrap();
     let report = validate_report(&project);
     assert!(
         report.errors.iter().any(|error| matches!(
@@ -1443,10 +1589,17 @@ fn route_level_targets_resolve_one_edge_or_refuse_ambiguity() {
         "{:?}",
         report.errors
     );
-    let missing = parse(
-        "@project\n@bus hall\n@bus glue\n  routes: [master]\n  automation: bus(glue).to(hall) {1:1=0.5}\n",
-    )
-    .unwrap();
+    assert_located_error(source, "bus(glue).to(hall)", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidAddress {
+                kind: AddressErrorKind::RouteTargetAmbiguous,
+                ..
+            }
+        )
+    });
+    let missing_source = "@project\n@bus hall\n@bus glue\n  routes: [master]\n  automation: bus(glue).to(hall) {1:1=0.5}\n";
+    let missing = parse(missing_source).unwrap();
     assert!(
         validate_report(&missing)
             .errors
@@ -1459,6 +1612,15 @@ fn route_level_targets_resolve_one_edge_or_refuse_ambiguity() {
                 }
             ))
     );
+    assert_located_error(missing_source, "bus(glue).to(hall)", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidAddress {
+                kind: AddressErrorKind::RouteTargetUnknown,
+                ..
+            }
+        )
+    });
     let error = parse_address("bus(glue).to(hall#one)").unwrap_err();
     assert_eq!(error.kind, AddressParseErrorKind::NamedRouteNotDefined);
     assert_eq!(error.byte_offset, "bus(glue).to(hall".len());
@@ -1487,7 +1649,92 @@ fn typed_alias_identities_resolve_before_comparison() {
         named.canonical_target_with_ports(Some(&ports)).unwrap(),
         numeric.canonical_target_with_ports(Some(&ports)).unwrap()
     );
-    assert_ne!(named.canonical_target(), numeric.canonical_target());
+    assert!(named.selects_non_main_output());
+    assert!(numeric.selects_non_main_output());
+
+    // Without a port catalog, named and numbered non-main selectors are refused
+    // before identity comparison rather than becoming separate targets.
+    let source = "@project\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - gain: factor=1\n@bus b\n  automation: preset(p).out(kick).fx1.factor {1:1=0.5}\n  automation: preset(p).out(out2).fx1.factor {1:1=0.5}\n";
+    let document = source_document(source);
+    let diagnostics = document.validation_diagnostics();
+    let gaps: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            matches!(
+                diagnostic.error,
+                ValidationError::NotYetPlayable {
+                    form: PlaybackGap::OutputSelector,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(gaps.len(), 2, "{diagnostics:?}");
+    assert_eq!(
+        gaps[0].locate(&document),
+        Some(marker_position(source, "preset(p).out(kick).fx1.factor"))
+    );
+    assert_eq!(
+        gaps[1].locate(&document),
+        Some(marker_position(source, "preset(p).out(out2).fx1.factor"))
+    );
+    assert!(
+        !diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.error,
+            ValidationError::AutomationOverlap { .. }
+        )),
+        "{diagnostics:?}"
+    );
+
+    // A sample clip's output has no instrument selector; an instrument main mix
+    // names one specific instrument and is a different receiver.
+    let sample = parse_address("clip(c).mix.vol").unwrap();
+    let instrument = parse_address("clip(c).lead.mix.vol").unwrap();
+    assert_ne!(
+        sample.canonical_target(),
+        instrument.canonical_target(),
+        "sample clip output and one instrument's main mix are distinct receivers"
+    );
+}
+
+#[test]
+fn legacy_effect_lane_and_typed_address_resolve_to_one_identity() {
+    let source = "@project\n  tempo: 120\n@bus glue\n  routes: [master]\n  effects:\n    - duck | compression: ratio=2:1\n  automation: fx1.ratio [1:1 - 3:1] {1:1=2}\n  automation: bus(glue).fx1.ratio [2:1 - 4:1] {3:1=3}\n";
+    let document = source_document(source);
+    let diagnostics = document.validation_diagnostics();
+    let overlap = diagnostics
+        .iter()
+        .find(|diagnostic| matches!(diagnostic.error, ValidationError::AutomationOverlap { .. }))
+        .unwrap_or_else(|| panic!("missing overlap: {:?}", diagnostics));
+    assert_eq!(
+        overlap.locate(&document),
+        Some(marker_position(source, "fx1.ratio"))
+    );
+}
+
+#[test]
+fn dotted_effect_label_is_refused_before_the_engine_projection() {
+    let source = "@project\n@bus r\n  routes: [master]\n  effects:\n    - \"a.b\" | gain: factor=1\n@control_link l | from: cc(1)\n  -> target: bus(r).fx(\"a.b\").factor, formula: linear\n";
+    let (_, text) = semantic_round_trip(source);
+    assert!(text.contains("fx(\"a.b\")"), "{text}");
+    let document = source_document(source);
+    let diagnostic = document
+        .validation_diagnostics()
+        .into_iter()
+        .find(|diagnostic| {
+            matches!(
+                diagnostic.error,
+                ValidationError::NotYetPlayable {
+                    form: PlaybackGap::EffectLabelProjection,
+                    ..
+                }
+            )
+        })
+        .unwrap_or_else(|| panic!("missing label gap: {:?}", document.validation_report()));
+    assert_eq!(
+        diagnostic.locate(&document),
+        Some(marker_position(source, "bus(r).fx(\"a.b\").factor"))
+    );
 }
 
 #[test]
@@ -1561,6 +1808,26 @@ fn bus_routes_have_one_stored_form_and_json_derives_routes() {
     assert!(json["buses"][1].get("route_entries").is_some());
     let restored: Project = serde_json::from_value(json).unwrap();
     assert_eq!(restored, project);
+
+    let mut mismatched = serde_json::to_value(&project).unwrap();
+    mismatched["buses"][1]["routes"] = serde_json::json!(["hall"]);
+    assert!(
+        serde_json::from_value::<Project>(mismatched).is_err(),
+        "conflicting routes and route_entries must be refused"
+    );
+
+    // Replacements keep the map settings and names of retained destinations.
+    let mut named_bus = parse(
+        "@project\n@bus hall\n@bus b\n  routes: [hall: {level: -6dB, name: one}, hall: {level: -3dB, name: two}]\n",
+    )
+    .unwrap();
+    named_bus.buses[1].set_routes(vec!["hall".into(), "hall".into(), "master".into()]);
+    let entries = &named_bus.buses[1].route_entries;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].name.as_deref(), Some("one"));
+    assert_eq!(entries[1].name.as_deref(), Some("two"));
+    assert_ne!(entries[0].level, entries[1].level);
+    assert_eq!(entries[2].destination, RouteDestination::Master);
 
     // Legacy JSON with only `routes` loads into the stored route entries.
     let legacy_json = serde_json::json!({
@@ -1662,6 +1929,13 @@ fn typed_slot_lane_validation_runs_through_the_address_resolver() {
         error,
         ValidationError::InvalidAutomationLane { reason, .. } if reason.contains("slot/wet requires")
     )), "{:?}", report.errors);
+    assert_located_error(source, "bus(hall).fx1.slot/wet", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidAutomationLane { reason, .. }
+                if reason.contains("slot/wet requires")
+        )
+    });
     assert_eq!(
         not_yet_playable(&report, PlaybackGap::TypedAutomationLane),
         1

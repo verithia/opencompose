@@ -253,6 +253,7 @@ pub enum ValidationError {
     #[error("{owner}: {form} is not playable by the current engine yet: {detail}")]
     NotYetPlayable {
         owner: String,
+        path: String,
         form: PlaybackGap,
         detail: String,
     },
@@ -309,6 +310,8 @@ pub enum PlaybackGap {
     DeclaredControlSourceLink,
     ControlLinkAmount,
     UnsupportedControlLinkTarget,
+    OutputSelector,
+    EffectLabelProjection,
 }
 
 impl std::fmt::Display for PlaybackGap {
@@ -329,6 +332,8 @@ impl std::fmt::Display for PlaybackGap {
             Self::DeclaredControlSourceLink => "control link from declared control source",
             Self::ControlLinkAmount => "control-link amount",
             Self::UnsupportedControlLinkTarget => "unsupported control-link target address",
+            Self::OutputSelector => "non-main output selector",
+            Self::EffectLabelProjection => "effect label containing the projection delimiter",
         };
         formatter.write_str(text)
     }

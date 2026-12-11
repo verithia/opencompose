@@ -2,9 +2,9 @@
 
 use crate::address::{
     Address, AddressErrorKind, CanonicalEffect, CanonicalOutput, CanonicalOwner,
-    CanonicalParameter, CanonicalPoint, CanonicalTarget, EffectSelector, MixControl,
-    OutputSelector, ParameterIdentity, RouteDestination, RouteEntry, RouteScope, RouteTap,
-    SidechainOwner,
+    CanonicalParameter, CanonicalPoint, CanonicalRouteDestination, CanonicalSidechainOwner,
+    CanonicalTarget, EffectSelector, MixCanonical, MixControl, OutputSelector, ParameterIdentity,
+    RouteDestination, RouteEntry, RouteScope, RouteTap, SidechainOwner,
 };
 use crate::ast::*;
 use crate::diagnostics::{
@@ -964,6 +964,7 @@ fn validate_control_source(
             errors,
             ValidationError::NotYetPlayable {
                 owner: format!("control source '{}'", source.name),
+                path: format!("control_source:{}", source.name),
                 form: PlaybackGap::ClipControlTap,
                 detail: tap.canonical_text(),
             },
@@ -1069,15 +1070,26 @@ fn validate_control_links(
                         .iter()
                         .any(|source| &source.name == name)
                 {
-                    errors.push(ValidationError::InvalidValue {
-                        field: format!("control link '{}' source", link.name),
-                        value: format!("unknown control source '{name}'"),
-                    });
+                    emissions.push(
+                        errors,
+                        ValidationError::InvalidValue {
+                            field: format!("control link '{}' source", link.name),
+                            value: format!("unknown control source '{name}'"),
+                        },
+                        SourceSubject {
+                            owner: SourceOwner::ControlLink(index),
+                            part: SourcePart::Reference {
+                                kind: ReferenceKind::ControlLinkSource,
+                                occurrence: 0,
+                            },
+                        },
+                    );
                 } else {
                     emissions.push(
                         errors,
                         ValidationError::NotYetPlayable {
                             owner: format!("control link '{}'", link.name),
+                            path: format!("control_link:{}", link.name),
                             form: PlaybackGap::DeclaredControlSourceLink,
                             detail: name.clone(),
                         },
@@ -1142,24 +1154,7 @@ fn validate_control_links(
                 });
             }
             if let Some(address) = &target.address {
-                match resolver.canonical_target(address) {
-                    Ok(canonical) => {
-                        if !seen.insert(canonical) {
-                            errors.push(ValidationError::InvalidValue {
-                                field: format!("control link '{}' targets", link.name),
-                                value: format!("'{}' is bound twice", address.canonical_text()),
-                            });
-                        }
-                    }
-                    Err(_) => {
-                        let target = address.canonical_text();
-                        if !seen.insert(CanonicalTarget {
-                            owner: CanonicalOwner::Preset(format!("invalid:{target}")),
-                            output: CanonicalOutput::Port(1),
-                            point: CanonicalPoint::LegacyControlLane { parameter: target },
-                        }) {}
-                    }
-                }
+                let playback_gap = address_playback_gap(address);
                 if let Err(issue) = resolver.validate_target(address) {
                     emissions.push(
                         errors,
@@ -1172,15 +1167,54 @@ fn validate_control_links(
                         target_subject,
                     );
                 } else {
+                    if playback_gap.is_none() {
+                        match resolver.canonical_target(address) {
+                            Ok(canonical) => {
+                                if !seen.insert(canonical) {
+                                    errors.push(ValidationError::InvalidValue {
+                                        field: format!("control link '{}' targets", link.name),
+                                        value: format!(
+                                            "'{}' is bound twice",
+                                            address.canonical_text()
+                                        ),
+                                    });
+                                }
+                            }
+                            Err(issue) => {
+                                emissions.push(
+                                    errors,
+                                    ValidationError::InvalidAddress {
+                                        owner: format!("control link '{}'", link.name),
+                                        target: address.canonical_text(),
+                                        kind: issue.kind,
+                                        reason: issue.reason,
+                                    },
+                                    target_subject,
+                                );
+                            }
+                        }
+                    }
                     let playable = matches!(
                         address,
                         Address::BusEffect { parameter, .. } if !parameter.is_hosted()
                     );
-                    if !playable {
+                    if let Some((form, detail)) = playback_gap {
                         emissions.push(
                             errors,
                             ValidationError::NotYetPlayable {
                                 owner: format!("control link '{}'", link.name),
+                                path: format!("control_link:{}", link.name),
+                                form,
+                                detail,
+                            },
+                            target_subject,
+                        );
+                    } else if !playable {
+                        emissions.push(
+                            errors,
+                            ValidationError::NotYetPlayable {
+                                owner: format!("control link '{}'", link.name),
+                                path: format!("control_link:{}", link.name),
                                 form: PlaybackGap::UnsupportedControlLinkTarget,
                                 detail: address.canonical_text(),
                             },
@@ -1280,6 +1314,7 @@ fn validate_control_links(
                         errors,
                         ValidationError::NotYetPlayable {
                             owner: format!("control link '{}'", link.name),
+                            path: format!("control_link:{}", link.name),
                             form: PlaybackGap::ControlLinkAmount,
                             detail: amount.to_string(),
                         },
@@ -3547,7 +3582,7 @@ fn validate_mix(
         part: SourcePart::Reference { kind, occurrence },
     };
     let mut route_names = HashSet::new();
-    let mut destinations: Vec<(usize, String)> = Vec::new();
+    let mut destinations: Vec<(usize, CanonicalRouteDestination)> = Vec::new();
     for (send_index, send) in mix.sends.iter().enumerate() {
         let destination_label = send
             .destination
@@ -3558,7 +3593,7 @@ fn validate_mix(
             .destination
             .as_ref()
             .map(|destination| resolved_destination_identity(project, destination))
-            .unwrap_or_else(|| format!("bus:{}", send.target));
+            .unwrap_or_else(|| CanonicalRouteDestination::Bus(send.target.clone()));
         destinations.push((send_index, destination_key));
         if let Some(destination) = &send.destination {
             if let Err(reason) = validate_route_destination(project, destination) {
@@ -3578,6 +3613,7 @@ fn validate_mix(
                         errors,
                         ValidationError::NotYetPlayable {
                             owner: format!("track '{name}'"),
+                            path: format!("track:{name}.mix"),
                             form: PlaybackGap::SidechainSend,
                             detail: destination.canonical_text(),
                         },
@@ -3589,6 +3625,7 @@ fn validate_mix(
                         errors,
                         ValidationError::NotYetPlayable {
                             owner: format!("track '{name}'"),
+                            path: format!("track:{name}.mix"),
                             form: PlaybackGap::SendMasterDestination,
                             detail: destination.canonical_text(),
                         },
@@ -3612,6 +3649,7 @@ fn validate_mix(
                 errors,
                 ValidationError::NotYetPlayable {
                     owner: format!("track '{name}'"),
+                    path: format!("track:{name}.mix"),
                     form: PlaybackGap::SendPreFxTap,
                     detail: destination_label.clone(),
                 },
@@ -3658,6 +3696,7 @@ fn validate_mix(
                 errors,
                 ValidationError::NotYetPlayable {
                     owner: format!("track '{name}'"),
+                    path: format!("track:{name}.mix"),
                     form: PlaybackGap::SendRouteLayout,
                     detail: destination_label.clone(),
                 },
@@ -4890,12 +4929,17 @@ impl<'a> AddressResolver<'a> {
                 parameter,
                 ..
             } => {
-                let _resolved = self.resolved_preset(preset)?;
-                if !matches!(output, OutputSelector::Main) {
+                self.resolved_preset(preset)?;
+                if let ParameterIdentity::SchemaPath(path) = parameter
+                    && path.parts().is_empty()
+                {
                     return Err(AddressIssue::new(
-                        AddressErrorKind::OutputSelectorUndefined,
-                        "preset output ports are not declared yet; use `out(main)`",
+                        AddressErrorKind::EmptyParameter,
+                        "parameter path is empty",
                     ));
+                }
+                if !matches!(output, OutputSelector::Main) {
+                    return Ok(());
                 }
                 let index = self
                     .resolve_address_effect(address)?
@@ -5006,12 +5050,23 @@ impl<'a> AddressResolver<'a> {
                 }
                 Ok(())
             }
-            Address::ClipMix { clip, control, .. } => {
+            Address::ClipMix {
+                clip,
+                output,
+                control,
+                ..
+            } => {
                 if resolve_clip_reference(self.project, clip).is_none() {
                     return Err(AddressIssue::new(
                         AddressErrorKind::UnknownClip,
                         format!("unknown clip '{clip}'"),
                     ));
+                }
+                if output
+                    .as_ref()
+                    .is_some_and(|selector| !matches!(selector, OutputSelector::Main))
+                {
+                    return Ok(());
                 }
                 if let MixControl::To { destination } = control {
                     if destination != "master"
@@ -5053,7 +5108,10 @@ impl<'a> AddressResolver<'a> {
                 Ok(())
             }
             Address::ClipOutputEffect {
-                clip, parameter, ..
+                clip,
+                output,
+                parameter,
+                ..
             } => {
                 if resolve_clip_reference(self.project, clip).is_none() {
                     return Err(AddressIssue::new(
@@ -5069,6 +5127,9 @@ impl<'a> AddressResolver<'a> {
                         "parameter path is empty",
                     ));
                 }
+                if !matches!(output, OutputSelector::Main) {
+                    return Ok(());
+                }
                 Ok(())
             }
         }
@@ -5078,14 +5139,10 @@ impl<'a> AddressResolver<'a> {
         let mut target = address.canonical_target_with_ports(None).map_err(|error| {
             AddressIssue::new(AddressErrorKind::OutputSelectorUndefined, error.to_string())
         })?;
-        if let (Some(selector), Some(index)) = (
-            address.effect_selector(),
-            self.resolve_address_effect_optional(address)?,
-        ) {
-            let _ = selector;
-            if let CanonicalPoint::EffectParameter { effect, .. } = &mut target.point {
-                *effect = CanonicalEffect::Resolved(index);
-            }
+        if let Some(index) = self.resolve_address_effect_optional(address)?
+            && let CanonicalPoint::EffectParameter { effect, .. } = &mut target.point
+        {
+            *effect = CanonicalEffect::Resolved(index);
         }
         Ok(target)
     }
@@ -5103,7 +5160,6 @@ impl<'a> AddressResolver<'a> {
 
 fn canonical_lane_target(
     resolver: &mut AddressResolver<'_>,
-    owner_label: &str,
     owner_kind: LegacyOwnerKind,
     lane: &AutomationLane,
     effects: &[Effect],
@@ -5136,8 +5192,12 @@ fn canonical_lane_target(
             parameter: CanonicalParameter::Schema(parameter.to_string()),
         }
     } else {
-        CanonicalPoint::LegacyControlLane {
-            parameter: lane.param.clone(),
+        match crate::automation::normalize_param_name(&lane.param).as_str() {
+            "volume" | "vol" => CanonicalPoint::Mix(MixCanonical::Vol),
+            "pan" => CanonicalPoint::Mix(MixCanonical::Pan),
+            _ => CanonicalPoint::LegacyControlLane {
+                parameter: lane.param.clone(),
+            },
         }
     };
     let target = CanonicalTarget {
@@ -5146,7 +5206,6 @@ fn canonical_lane_target(
         point,
     };
     let path = canonical_path(&target);
-    let _ = owner_label;
     (target, display, path)
 }
 
@@ -5168,22 +5227,40 @@ fn canonical_path(target: &CanonicalTarget) -> String {
     }
 }
 
-fn resolved_destination_identity(project: &Project, destination: &RouteDestination) -> String {
-    match destination {
-        RouteDestination::Sidechain {
-            owner: SidechainOwner::Bus(name),
-            effect,
-            input,
-        } => {
-            if let Some(bus) = project.buses.iter().find(|bus| &bus.name == name)
-                && let Ok(index) = crate::automation::resolve_effect_selector(&bus.effects, effect)
-            {
-                return format!("bus:{name}|effect-index:{index}|sidechain:{input}");
-            }
-            destination.canonical_identity()
-        }
-        _ => destination.canonical_identity(),
+fn resolved_destination_identity(
+    project: &Project,
+    destination: &RouteDestination,
+) -> CanonicalRouteDestination {
+    if let RouteDestination::Sidechain {
+        owner: SidechainOwner::Bus(name),
+        effect,
+        input,
+    } = destination
+        && let Some(bus) = project.buses.iter().find(|bus| &bus.name == name)
+        && let Ok(index) = crate::automation::resolve_effect_selector(&bus.effects, effect)
+    {
+        return CanonicalRouteDestination::Sidechain {
+            owner: CanonicalSidechainOwner::Bus(name.clone()),
+            effect: CanonicalEffect::Resolved(index),
+            input: *input,
+        };
     }
+    destination.canonical_destination()
+}
+
+/// A form the parser and formatter keep, but the current engine cannot play yet.
+fn address_playback_gap(address: &Address) -> Option<(PlaybackGap, String)> {
+    if let Some(selector) = address.output_selector()
+        && !matches!(selector, OutputSelector::Main)
+    {
+        return Some((PlaybackGap::OutputSelector, selector.canonical_text()));
+    }
+    if let Some(EffectSelector::Label(label)) = address.effect_selector()
+        && label.contains('.')
+    {
+        return Some((PlaybackGap::EffectLabelProjection, label.clone()));
+    }
+    None
 }
 
 fn validate_bus_routes(
@@ -5196,6 +5273,7 @@ fn validate_bus_routes(
 ) {
     let entries = effective_bus_routes(bus);
     let owner = format!("bus '{}'", bus.name);
+    let owner_path = format!("bus:{}.routes", bus.name);
     let subject = |kind: ReferenceKind, index: usize| SourceSubject {
         owner: SourceOwner::Bus(bus_index),
         part: SourcePart::Reference {
@@ -5235,6 +5313,7 @@ fn validate_bus_routes(
                     errors,
                     ValidationError::NotYetPlayable {
                         owner: owner.clone(),
+                        path: owner_path.clone(),
                         form: PlaybackGap::SidechainRoute,
                         detail: destination_text.clone(),
                     },
@@ -5248,6 +5327,7 @@ fn validate_bus_routes(
                 errors,
                 ValidationError::NotYetPlayable {
                     owner: owner.clone(),
+                    path: owner_path.clone(),
                     form: PlaybackGap::BusRouteLevel,
                     detail: destination_text.clone(),
                 },
@@ -5271,6 +5351,7 @@ fn validate_bus_routes(
                 errors,
                 ValidationError::NotYetPlayable {
                     owner: owner.clone(),
+                    path: owner_path.clone(),
                     form: PlaybackGap::BusRouteTap,
                     detail: destination_text.clone(),
                 },
@@ -5282,6 +5363,7 @@ fn validate_bus_routes(
                 errors,
                 ValidationError::NotYetPlayable {
                     owner: owner.clone(),
+                    path: owner_path.clone(),
                     form: PlaybackGap::BusRoutePan,
                     detail: destination_text.clone(),
                 },
@@ -5305,6 +5387,7 @@ fn validate_bus_routes(
                 errors,
                 ValidationError::NotYetPlayable {
                     owner: owner.clone(),
+                    path: owner_path.clone(),
                     form: PlaybackGap::BusRouteLayout,
                     detail: destination_text.clone(),
                 },
@@ -5328,6 +5411,7 @@ fn validate_bus_routes(
                 errors,
                 ValidationError::NotYetPlayable {
                     owner: owner.clone(),
+                    path: owner_path.clone(),
                     form: PlaybackGap::BusRouteScope,
                     detail: destination_text.clone(),
                 },
@@ -5512,6 +5596,11 @@ fn validate_address_targets_and_spans(
                     occurrence: lane_index,
                 },
             };
+            let owner_path = match &owner.kind {
+                LegacyOwnerKind::Track(name) => format!("track:{name}.automation"),
+                LegacyOwnerKind::Bus(name) => format!("bus:{name}.automation"),
+                LegacyOwnerKind::Master => "master.automation".to_string(),
+            };
             if let Some(address) = &lane.address {
                 match resolver.validate_target(address) {
                     Ok(()) => {}
@@ -5528,12 +5617,15 @@ fn validate_address_targets_and_spans(
                         );
                     }
                 }
+                let (form, detail) = address_playback_gap(address)
+                    .unwrap_or((PlaybackGap::TypedAutomationLane, address.canonical_text()));
                 emissions.push(
                     errors,
                     ValidationError::NotYetPlayable {
                         owner: owner.label.clone(),
-                        form: PlaybackGap::TypedAutomationLane,
-                        detail: address.canonical_text(),
+                        path: owner_path.clone(),
+                        form,
+                        detail,
                     },
                     lane_subject,
                 );
@@ -5574,13 +5666,15 @@ fn validate_address_targets_and_spans(
                     }
                 }
             }
-            let (target, display, path) = canonical_lane_target(
-                &mut resolver,
-                &owner.label,
-                owner.kind.clone(),
-                lane,
-                owner.effects,
-            );
+            if lane
+                .address
+                .as_ref()
+                .is_some_and(Address::selects_non_main_output)
+            {
+                continue;
+            }
+            let (target, display, path) =
+                canonical_lane_target(&mut resolver, owner.kind.clone(), lane, owner.effects);
             entries.push(LaneEntry {
                 subject: lane_subject,
                 owner_label: owner.label.clone(),
@@ -5666,17 +5760,16 @@ fn validate_address_targets_and_spans(
                         } else {
                             (right, left)
                         };
-                        let (hold_start, hold_end) = if std::ptr::eq(hold, left) {
-                            (left_start, left_end)
+                        let hold_start = if std::ptr::eq(hold, left) {
+                            left_start
                         } else {
-                            (right_start, right_end)
+                            right_start
                         };
                         let (other_start, other_end) = if std::ptr::eq(hold, left) {
                             (right_start, right_end)
                         } else {
                             (left_start, left_end)
                         };
-                        let _ = hold_end;
                         if hold_start <= other_start && other_end >= hold_start {
                             let target = if hold.display == other.display {
                                 hold.display.clone()
@@ -5739,15 +5832,25 @@ fn validate_address_targets_and_spans(
             let Some(track_preset) = track.preset.as_deref() else {
                 continue;
             };
-            let local_targets: Vec<String> = track
-                .automation()
-                .filter_map(|lane| match &lane.address {
-                    Some(address) => address
-                        .is_local_sound_parameter()
-                        .then(|| address.canonical_text()),
-                    None => lane.effect_lane().is_none().then(|| lane.param.clone()),
-                })
-                .collect();
+            let mut local_targets: Vec<String> = Vec::new();
+            for lane in track.automation() {
+                if lane
+                    .address
+                    .as_ref()
+                    .is_some_and(Address::selects_non_main_output)
+                {
+                    continue;
+                }
+                let (target, display, _) = canonical_lane_target(
+                    &mut resolver,
+                    LegacyOwnerKind::Track(track.name.clone()),
+                    lane,
+                    &track.effects,
+                );
+                if target.is_local_sound_parameter() {
+                    local_targets.push(display);
+                }
+            }
             let Some(local_target) = local_targets.first() else {
                 continue;
             };

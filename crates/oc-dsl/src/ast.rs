@@ -2854,7 +2854,7 @@ pub enum LinkFormula {
     #[default]
     Linear,
     /// `y = 1 - x` over the normalized 0..1 position.
-    #[serde(rename = "inverse")]
+    #[serde(rename = "inverse", alias = "inverted")]
     Inverted,
     /// `y = x^2`, an ease-in that leaves the low end fine-grained.
     Exponential,
@@ -3376,7 +3376,6 @@ pub enum GainInterpolation {
 
 /// A bus groups multiple tracks for shared processing.
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Bus {
     pub name: String,
     /// True when the document writes `routes:`; distinguishes omitted from `routes: []`.
@@ -3421,13 +3420,32 @@ impl Bus {
             .count()
     }
 
-    /// Replace the outgoing route list with plain destinations, dropping any
-    /// map controls carried by the previous entries.
+    /// Replace the outgoing ordinary route list while preserving the map
+    /// controls and route name of each kept destination.
     pub fn set_routes(&mut self, routes: impl IntoIterator<Item = String>) {
-        self.route_entries = routes
-            .into_iter()
-            .map(|name| RouteEntry::plain_name(&name))
-            .collect();
+        let existing = std::mem::take(&mut self.route_entries);
+        let mut kept = vec![false; existing.len()];
+        let mut replaced = Vec::new();
+        for name in routes {
+            let matching = existing.iter().enumerate().find_map(|(index, entry)| {
+                if kept[index] {
+                    return None;
+                }
+                let matches = match &entry.destination {
+                    RouteDestination::Master => name == "master",
+                    RouteDestination::Bus(bus) => bus == &name,
+                    RouteDestination::Sidechain { .. } => false,
+                };
+                matches.then_some(index)
+            });
+            if let Some(index) = matching {
+                kept[index] = true;
+                replaced.push(existing[index].clone());
+            } else {
+                replaced.push(RouteEntry::plain_name(&name));
+            }
+        }
+        self.route_entries = replaced;
     }
 
     fn needs_route_entries_wire(&self) -> bool {
@@ -3449,7 +3467,7 @@ impl Bus {
         };
         BusWire {
             name: self.name,
-            routes,
+            routes: Some(routes),
             routes_explicit: self.routes_explicit,
             route_entries,
             effects: self.effects,
@@ -3465,11 +3483,13 @@ impl Bus {
 
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(rename = "Bus"))]
 #[serde(rename = "Bus")]
 struct BusWire {
     name: String,
     #[serde(default)]
-    routes: Vec<String>,
+    #[cfg_attr(feature = "json-schema", schemars(with = "Vec<String>"))]
+    routes: Option<Vec<String>>,
     #[serde(default)]
     routes_explicit: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3507,10 +3527,27 @@ impl<'de> Deserialize<'de> for Bus {
         let wire = BusWire::deserialize(deserializer)?;
         let route_entries = if wire.route_entries.is_empty() {
             wire.routes
+                .unwrap_or_default()
                 .into_iter()
                 .map(|name| RouteEntry::plain_name(&name))
                 .collect()
         } else {
+            if let Some(routes) = &wire.routes {
+                let derived: Vec<String> = wire
+                    .route_entries
+                    .iter()
+                    .filter_map(|entry| match &entry.destination {
+                        RouteDestination::Master => Some("master".to_string()),
+                        RouteDestination::Bus(name) => Some(name.clone()),
+                        RouteDestination::Sidechain { .. } => None,
+                    })
+                    .collect();
+                if routes != &derived {
+                    return Err(serde::de::Error::custom(
+                        "bus `routes` disagrees with `route_entries`",
+                    ));
+                }
+            }
             wire.route_entries
         };
         Ok(Bus {
@@ -4001,6 +4038,17 @@ impl<'de> Deserialize<'de> for Project {
             .set_audio_clips(audio_clips)
             .map_err(serde::de::Error::custom)?;
         Ok(project)
+    }
+}
+
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for Bus {
+    fn schema_name() -> String {
+        "Bus".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        BusWire::json_schema(generator)
     }
 }
 
