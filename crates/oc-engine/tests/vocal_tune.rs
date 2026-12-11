@@ -407,3 +407,76 @@ fn a_tuned_clip_envelope_uses_original_file_seconds_through_offset() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn render_tuned_clip(project: &Project, dir: &Path, frames: usize) -> Vec<f32> {
+    let mut buffer = vec![0.0_f32; frames * 2];
+    audio_clip::mix_into_track(
+        &mut buffer,
+        project,
+        project.audio_clip(0).unwrap(),
+        RATE,
+        Some(dir),
+    )
+    .unwrap();
+    buffer
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|value| value * value).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+#[test]
+fn a_tuned_reversed_clip_envelope_uses_the_reversed_source_frame() {
+    init_cache();
+    let dir = temp_dir("tuned-envelope-reverse");
+    write_take(&dir);
+    let project = |envelope: &str| {
+        parse(&format!(
+            "@project \"Vocal tune\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"take.wav\"\n  reverse: true\n{envelope}@vocal_tune lead_tune | clip: lead\n  amount: 0%\n@track vocal | instrument: audio/clip\n"
+        ))
+    };
+    let envelope = "  gain_envelope:\n    @0s 0dB\n    @1s 0dB\n    @2s -60dB\n";
+    let with = render_tuned_clip(&project(envelope), &dir, RATE as usize * 2);
+    let without = render_tuned_clip(&project(""), &dir, RATE as usize * 2);
+    let head = RATE as usize / 10 * 2;
+    assert!(rms(&without[..head]) > 0.1, "reversed take starts loud");
+    assert!(
+        rms(&with[..head]) < rms(&without[..head]) * 0.05,
+        "the reversed clip head must evaluate @2s: {} vs {}",
+        rms(&with[..head]),
+        rms(&without[..head])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_tuned_stretched_clip_envelope_uses_the_stretch_ratio() {
+    init_cache();
+    let dir = temp_dir("tuned-envelope-stretch");
+    write_take(&dir);
+    let project = |envelope: &str| {
+        parse(&format!(
+            "@project \"Vocal tune\"\n  tempo: 120\n@audio_clip lead [1:1 - 3:1] | track: vocal\n  file: \"take.wav\"\n  stretch: 2\n{envelope}@vocal_tune lead_tune | clip: lead\n  amount: 0%\n@track vocal | instrument: audio/clip\n"
+        ))
+    };
+    let envelope = "  gain_envelope:\n    @0s 0dB\n    @1.5s -60dB\n    @2s 0dB\n";
+    let frames = RATE as usize * 4;
+    let with = render_tuned_clip(&project(envelope), &dir, frames);
+    let without = render_tuned_clip(&project(""), &dir, frames);
+    let window_rms = |buffer: &[f32]| {
+        let center = (3.0 * f64::from(RATE)) as usize;
+        let span = (0.05 * f64::from(RATE)) as usize;
+        rms(&buffer[(center - span) * 2..(center + span) * 2])
+    };
+    assert!(
+        window_rms(&without) > 0.1,
+        "the stretched tone is loud at output 3s"
+    );
+    assert!(
+        window_rms(&with) < window_rms(&without) * 0.05,
+        "output 3s must map to file 1.5s under stretch 2: {} vs {}",
+        window_rms(&with),
+        window_rms(&without)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

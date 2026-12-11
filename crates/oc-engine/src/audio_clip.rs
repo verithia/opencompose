@@ -1780,6 +1780,47 @@ mod tests {
     }
 
     #[test]
+    fn gain_envelope_holds_nearest_point_before_first_and_after_last() {
+        let text = "@project \"Hold\"\n  tempo: 120\n@audio_clip clip [1:1 - 3:1] | track: tape\n  file: \"clip.wav\"\n  gain_envelope:\n    @1s -6dB\n    @2s -12dB\n@track tape | instrument: audio/clip\n";
+        let project = oc_dsl::parse(text).unwrap();
+        oc_dsl::validate(&project).unwrap();
+        let clip = project.audio_clip(0).unwrap();
+        let (start, length) = range_frames(&project, clip, RATE).unwrap();
+        let frames = length as usize;
+        assert_eq!(frames, 4 * RATE as usize);
+        let media = vec![0.5_f32; frames * 2];
+        let mut mixed = vec![0.0_f32; (start as usize + frames) * 2];
+        let timing = bypass_timing(0, frames);
+        mix_window(
+            (0, &mut mixed),
+            &project,
+            clip,
+            RATE,
+            &media,
+            0,
+            &timing,
+            None,
+        )
+        .unwrap();
+        let begin = start as usize * 2;
+        let at = |seconds: f64| {
+            let frame = (seconds * f64::from(RATE)).round() as usize;
+            mixed[begin + frame.min(frames - 1) * 2]
+        };
+        let expected = |db: f32| 0.5 * 10.0_f32.powf(db / 20.0);
+        assert!(
+            (at(0.5) - expected(-6.0)).abs() < 1e-4,
+            "before the first point must hold -6 dB: {}",
+            at(0.5)
+        );
+        assert!(
+            (at(3.0) - expected(-12.0)).abs() < 1e-4,
+            "after the last point must hold -12 dB: {}",
+            at(3.0)
+        );
+    }
+
+    #[test]
     fn an_empty_gain_envelope_leaves_the_static_gain_alone() {
         let mixed = render_envelope(None, "");
         assert!(

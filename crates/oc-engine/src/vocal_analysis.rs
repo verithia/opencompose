@@ -101,8 +101,6 @@ impl VocalAnalysisKey {
         format!("{:032x}.ocn", Md5::digest(self.stamp().as_bytes()))
     }
 
-    /// First 64 bits of the key, embedded so an explicit `--output` file can
-    /// be validated even when its name is user-chosen.
     /// Timing map from destination clip frames of this window to file seconds.
     pub(crate) fn window_timing(&self, sample_rate: u32) -> crate::audio_clip::WindowTiming {
         crate::audio_clip::WindowTiming {
@@ -116,6 +114,8 @@ impl VocalAnalysisKey {
         }
     }
 
+    /// First 64 bits of the key, embedded so an explicit `--output` file can
+    /// be validated even when its name is user-chosen.
     pub fn hash(&self) -> u64 {
         dsp::fnv1a(self.stamp().as_bytes())
     }
