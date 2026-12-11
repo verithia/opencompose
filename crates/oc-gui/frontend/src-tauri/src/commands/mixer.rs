@@ -1161,6 +1161,35 @@ pub fn add_bus(
     Ok(snapshot(&inner))
 }
 
+/// Typed refusal for one bus route edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BusRoutesError {
+    BusNotFound(String),
+    SelfRoute(String),
+    TargetNotFound(String),
+    DuplicateTarget { destination: String },
+    AmbiguousRemoval { destination: String },
+    RoutingCycle(String),
+}
+
+impl std::fmt::Display for BusRoutesError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BusNotFound(name) => write!(formatter, "Bus '{name}' not found"),
+            Self::SelfRoute(name) => write!(formatter, "Bus '{name}' cannot route to itself"),
+            Self::TargetNotFound(target) => write!(formatter, "Route target '{target}' not found"),
+            Self::DuplicateTarget { destination } => {
+                write!(formatter, "Route target '{destination}' is duplicated")
+            }
+            Self::AmbiguousRemoval { destination } => write!(
+                formatter,
+                "Route target '{destination}' names more than one route; removal is ambiguous"
+            ),
+            Self::RoutingCycle(message) => formatter.write_str(message),
+        }
+    }
+}
+
 /// Set a bus routing graph.
 #[tauri::command]
 pub fn set_bus_routes(
@@ -1170,7 +1199,8 @@ pub fn set_bus_routes(
 ) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
-    set_bus_routes_in_project(&mut inner.project, &name, routes)?;
+    set_bus_routes_in_project(&mut inner.project, &name, routes)
+        .map_err(|error| error.to_string())?;
     resync_with_undo(
         &mut inner,
         old_project,
@@ -1183,19 +1213,44 @@ pub(crate) fn set_bus_routes_in_project(
     project: &mut ast::Project,
     name: &str,
     mut routes: Vec<String>,
-) -> Result<(), String> {
-    if !project.buses.iter().any(|bus| bus.name == name) {
-        return Err(format!("Bus '{}' not found", name));
-    }
+) -> Result<(), BusRoutesError> {
+    let Some(existing_bus) = project.buses.iter().find(|bus| bus.name == name) else {
+        return Err(BusRoutesError::BusNotFound(name.to_string()));
+    };
     if routes.is_empty() {
         routes.push("master".to_string());
     }
     for route in &routes {
         if route == name {
-            return Err(format!("Bus '{}' cannot route to itself", name));
+            return Err(BusRoutesError::SelfRoute(name.to_string()));
         }
         if route != "master" && !project.buses.iter().any(|bus| &bus.name == route) {
-            return Err(format!("Route target '{}' not found", route));
+            return Err(BusRoutesError::TargetNotFound(route.clone()));
+        }
+    }
+    let mut checked_names: Vec<&str> = Vec::new();
+    for route in &routes {
+        if checked_names.contains(&route.as_str()) {
+            continue;
+        }
+        checked_names.push(route.as_str());
+        let requested = routes
+            .iter()
+            .filter(|candidate| *candidate == route)
+            .count();
+        let existing = existing_bus
+            .route_entries
+            .iter()
+            .filter(|entry| match &entry.destination {
+                oc_dsl::address::RouteDestination::Master => route == "master",
+                oc_dsl::address::RouteDestination::Bus(bus) => bus == route,
+                oc_dsl::address::RouteDestination::Sidechain { .. } => false,
+            })
+            .count();
+        if existing > 1 && requested > 0 && requested < existing {
+            return Err(BusRoutesError::AmbiguousRemoval {
+                destination: route.clone(),
+            });
         }
     }
 
@@ -1206,30 +1261,29 @@ pub(crate) fn set_bus_routes_in_project(
         .find(|bus| bus.name == name)
         .expect("bus existence checked");
     bus.set_routes(routes);
-    let mut destination_counts: std::collections::HashMap<_, (usize, bool)> =
-        std::collections::HashMap::new();
+    let mut checked_destinations = Vec::new();
     for entry in &bus.route_entries {
-        let state = destination_counts
-            .entry(entry.destination.clone())
-            .or_insert((0, true));
-        state.0 += 1;
-        state.1 &= entry.name.is_some();
-    }
-    if let Some((destination, _)) = destination_counts
-        .into_iter()
-        .find(|(_, (count, all_named))| *count > 1 && !all_named)
-    {
-        return Err(format!(
-            "Route target '{}' is duplicated",
-            destination.canonical_text()
-        ));
+        if checked_destinations.contains(&entry.destination) {
+            continue;
+        }
+        checked_destinations.push(entry.destination.clone());
+        let group: Vec<&oc_dsl::address::RouteEntry> = bus
+            .route_entries
+            .iter()
+            .filter(|other| other.destination == entry.destination)
+            .collect();
+        if group.len() > 1 && !group.iter().all(|other| other.name.is_some()) {
+            return Err(BusRoutesError::DuplicateTarget {
+                destination: entry.destination.canonical_text(),
+            });
+        }
     }
     if let Err(errors) = oc_dsl::validate(&candidate)
         && let Some(error) = errors
             .into_iter()
             .find(|error| matches!(error, oc_dsl::error::ValidationError::RoutingCycle { .. }))
     {
-        return Err(error.to_string());
+        return Err(BusRoutesError::RoutingCycle(error.to_string()));
     }
     *project = candidate;
     Ok(())

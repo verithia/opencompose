@@ -8,7 +8,7 @@ use oc_dsl::ast;
 
 use super::support::test_state;
 use crate::commands::mixer::{
-    apply_add_bus, apply_add_control_route, apply_add_send, apply_remove_bus,
+    BusRoutesError, apply_add_bus, apply_add_control_route, apply_add_send, apply_remove_bus,
     apply_remove_control_route, apply_set_send_target, apply_set_track_output,
     apply_set_track_output_port, bus_usage, set_bus_routes_in_project,
 };
@@ -628,5 +628,52 @@ fn bus_route_edit_keeps_named_duplicate_entries_and_their_maps() {
     let mut plain = oc_dsl::parse("@project\n@bus hall\n@bus glue\n  routes: [hall]\n").unwrap();
     let error = set_bus_routes_in_project(&mut plain, "glue", vec!["hall".into(), "hall".into()])
         .unwrap_err();
-    assert_eq!(error, "Route target 'hall' is duplicated");
+    assert_eq!(
+        error,
+        BusRoutesError::DuplicateTarget {
+            destination: "hall".into()
+        }
+    );
+
+    // Removing one target name cannot choose between two named routes.
+    let error = set_bus_routes_in_project(&mut project, "glue", vec!["hall".into()]).unwrap_err();
+    assert_eq!(
+        error,
+        BusRoutesError::AmbiguousRemoval {
+            destination: "hall".into()
+        }
+    );
+
+    // Duplicate destinations report in authored order.
+    let mut ordered =
+        oc_dsl::parse("@project\n@bus space\n@bus hall\n@bus glue\n  routes: [master]\n").unwrap();
+    let error = set_bus_routes_in_project(
+        &mut ordered,
+        "glue",
+        vec!["space".into(), "space".into(), "hall".into(), "hall".into()],
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        BusRoutesError::DuplicateTarget {
+            destination: "space".into()
+        }
+    );
+
+    // Ordinary route edits keep existing sidechain receivers.
+    let mut sidechained = oc_dsl::parse(
+        "@project\n@bus hall\n  effects:\n    - duck | compression: ratio=2:1\n@bus glue\n  routes: [master, bus(hall).fx(duck).sidechain1]\n",
+    )
+    .unwrap();
+    set_bus_routes_in_project(&mut sidechained, "glue", vec!["master".into()]).unwrap();
+    assert_eq!(sidechained.buses[1].route_entries.len(), 2);
+    assert!(
+        sidechained.buses[1]
+            .route_entries
+            .iter()
+            .any(|entry| matches!(
+                entry.destination,
+                oc_dsl::address::RouteDestination::Sidechain { .. }
+            ))
+    );
 }

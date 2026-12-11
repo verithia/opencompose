@@ -278,7 +278,10 @@ fn test_set_bus_routes_accepts_dag_and_rejects_cycle_without_mutation() {
     let before = project.clone();
     let error =
         set_bus_routes_in_project(&mut project, "glue", vec!["room".to_string()]).unwrap_err();
-    assert!(error.contains("routing cycle"));
+    assert!(
+        matches!(error, BusRoutesError::RoutingCycle(_)),
+        "{error:?}"
+    );
     assert_eq!(project, before);
 }
 
