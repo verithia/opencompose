@@ -40,7 +40,7 @@ project_header = {
     project_property*
 }
 
-// An `@` position marker touches its operand (SPEC §4.1).
+// An `@` position marker touches its operand; no space or comment may follow it.
 at_sign = @{ "@" ~ !(" " | "\t" | "\r" | "\n" | "/") }
 
 project_property_list = { project_header_property ~ ("," ~ project_header_property)* }
@@ -49,6 +49,8 @@ project_header_property = _{
     tempo_prop |
     time_sig_prop |
     key_prop |
+    key_map_header |
+    refused_bare_key_prop |
     swing_prop |
     swing_subdivision_prop |
     solo_mode_prop |
@@ -80,7 +82,9 @@ playlist_row_name = { integer ~ "=" ~ string_literal }
 
 tempo_prop     = { "tempo:" ~ tempo_point_value }
 time_sig_prop  = { "time_signature:" ~ time_signature }
-key_prop       = { "key:" ~ key_signature? }
+key_prop       = { "key:" ~ key_signature }
+key_map_header = { "key:" ~ &project_point_line }
+refused_bare_key_prop = @{ "key:" ~ (!("\r" | "\n") ~ ANY)* }
 swing_prop     = { "swing:" ~ percentage }
 swing_subdivision_prop = { "swing_subdivision:" ~ swing_subdivision_value }
 swing_subdivision_value = @{ "8th" | "16th" }
@@ -151,6 +155,8 @@ audio_clip_block = {
 
 audio_clip_prop_list = { audio_clip_prop ~ ("," ~ audio_clip_prop)* }
 
+refused_audio_clip_muted_prop = @{ "muted:" ~ (!("\r" | "\n") ~ ANY)* }
+
 audio_clip_prop = _{
     audio_clip_track_prop |
     audio_clip_file_prop |
@@ -179,7 +185,8 @@ audio_clip_prop = _{
     audio_clip_preserve_formants_prop |
     audio_clip_take_group_prop |
     audio_clip_take_prop |
-    audio_clip_mute_flag
+    audio_clip_mute_flag |
+    refused_audio_clip_muted_prop
 }
 
 audio_clip_content = {
@@ -1137,7 +1144,7 @@ master_block = {
 }
 
 master_prop_list = { master_prop ~ ("," ~ master_prop)* }
-master_prop = _{ vol_prop | volume_prop | loudness_prop }
+master_prop = _{ vol_prop | volume_prop | loudness_prop | refused_loudness_prop }
 
 master_content = {
     master_prop |
@@ -1149,6 +1156,7 @@ master_content = {
 
 loudness_prop = { "loudness:" ~ loudness_value }
 loudness_value = ${ signed_number ~ unit_gap ~ "LUFS" ~ unit_end }
+refused_loudness_prop = @{ "loudness:" ~ (!("\r" | "\n") ~ ANY)* }
 
 gain_automation_line = {
     "gain_automation:" ~ gain_interpolation ~ gain_ppq? ~ time_range ~ automation_playlist_lane? ~ automation_discontinuities? ~ automation_value_mapping? ~ "{" ~ automation_points ~ "}"

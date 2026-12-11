@@ -177,10 +177,20 @@ fn appended_quarter_offset(position: &str, offset: f64) -> String {
     let bare = position
         .bytes()
         .all(|byte| byte.is_ascii_digit() || byte == b'.');
+    let term = crate::units::Rational::from_f64_bounded(offset, crate::units::MAX_DENOMINATOR)
+        .map(crate::position::format_quarter_residual)
+        .filter(|term| !term.is_empty())
+        .unwrap_or_else(|| {
+            if offset >= 0.0 {
+                format!("+{}q", format_number(offset))
+            } else {
+                format!("{}q", format_number(offset))
+            }
+        });
     if bare {
-        format!("{position}q+{}q", format_number(offset))
+        format!("{position}q{term}")
     } else {
-        format!("{position}+{}q", format_number(offset))
+        format!("{position}{term}")
     }
 }
 

@@ -131,8 +131,7 @@ fn tune_note_attributes_parse_and_round_trip() {
 fn tune_point_positions_are_source_time_only() {
     let (line, col, message) =
         syntax_error("@project\n@vocal_tune lead | clip: vox\n  @1q A3 amount=100%\n");
-    assert_eq!(line, 3);
-    assert!(col > 1);
+    assert_eq!((line, col), (3, 4));
     assert!(message.contains("seconds"), "{message}");
 }
 
@@ -140,13 +139,11 @@ fn tune_point_positions_are_source_time_only() {
 fn removed_tune_notes_and_attribute_spellings_are_refused() {
     let (line, col, message) =
         syntax_error("@project\n@vocal_tune lead | clip: vox\n  notes:\n    - at=0.48s tgt=A3\n");
-    assert!((3..=4).contains(&line), "{line}:{col} {message}");
-    assert!(col > 1, "{line}:{col} {message}");
+    assert_eq!((line, col), (4, 5), "{message}");
 
     let (line, col, message) =
         syntax_error("@project\n@vocal_tune lead | clip: vox\n  @0.480s at=0.48s tgt=A3\n");
-    assert_eq!(line, 3);
-    assert!(col > 1, "{line}:{col} {message}");
+    assert_eq!((line, col), (3, 11), "{message}");
 }
 
 #[test]
@@ -177,6 +174,5 @@ fn harmony_level_alias_and_indented_properties_round_trip_to_vol() {
 #[test]
 fn tune_point_lines_refuse_a_space_after_the_at_sign() {
     let (line, col, _) = syntax_error("@project\n@vocal_tune lead | clip: vox\n  @ 0.480s A3\n");
-    assert_eq!(line, 3);
-    assert!(col > 1);
+    assert_eq!((line, col), (3, 3));
 }

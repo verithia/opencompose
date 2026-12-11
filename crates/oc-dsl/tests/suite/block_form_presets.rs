@@ -218,23 +218,36 @@ fn preset_syntax_error(source: &str) -> (usize, usize, String) {
 
 #[test]
 fn preset_space_separated_properties_and_duplicates_are_refused() {
-    for source in [
-        "@project\n@preset p | source: builtin plugin: \"builtin.open_synth\"\n",
-        "@project\n@preset p | source: builtin, source: soundfont\n",
-        "@project\n@preset p | source: builtin\n  state: \"a\"\n  state: \"b\"\n",
-        "@project\n@preset p | source: builtin, source: soundfont\n",
+    for (source, expected_line, expected_col) in [
+        (
+            "@project\n@preset p | source: builtin plugin: \"builtin.open_synth\"\n",
+            2,
+            29,
+        ),
+        (
+            "@project\n@preset p | source: builtin, source: soundfont\n",
+            2,
+            30,
+        ),
+        (
+            "@project\n@preset p | source: builtin\n  state: \"a\"\n  state: \"b\"\n",
+            4,
+            3,
+        ),
     ] {
-        let (line, col, _) = preset_syntax_error(source);
-        assert!(line >= 2, "{source} -> {line}:{col}");
-        assert!(col > 1);
+        let (line, col, message) = preset_syntax_error(source);
+        assert_eq!(
+            (line, col),
+            (expected_line, expected_col),
+            "{source} -> {line}:{col} {message}"
+        );
     }
 }
 
 #[test]
 fn unquoted_preset_plugin_reports_its_own_syntax_not_the_effect_hint() {
     let (line, col, message) = preset_syntax_error("@project\n@preset p\n  plugin: vst3.Foo\n");
-    assert_eq!(line, 3);
-    assert!(col > 1);
+    assert_eq!((line, col), (3, 11));
     assert!(
         !message.contains("hosted effects are written"),
         "preset plugin must not get the hosted-effect hint: {message}"

@@ -132,42 +132,74 @@ fn control_source_full_property_list_round_trips() {
 
 #[test]
 fn legacy_target_row_and_space_only_link_properties_are_refused() {
-    for row in [
-        "-> target: track: Lead param: filter.cutoff formula: linear",
-        "-> track: Lead param: filter.cutoff formula: linear",
+    for (row, expected_col) in [
+        (
+            "-> target: track: Lead param: filter.cutoff formula: linear",
+            6,
+        ),
+        ("-> track: Lead param: filter.cutoff formula: linear", 18),
     ] {
         let source = format!("@project\n@control_link legacy\n  from: cc(74)\n  {row}\n");
         let (line, col, message) = syntax_error(&source);
-        assert_eq!(line, 4, "{row}: {message}");
-        assert!(col > 1, "{row}: {line}:{col} {message}");
+        assert_eq!((line, col), (4, expected_col), "{row}: {message}");
     }
 }
 
 #[test]
 fn control_link_rows_require_track_param_and_formula_once() {
-    for row in [
-        "-> formula: linear",
-        "-> track: Lead, formula: linear",
-        "-> track: Lead, param: cutoff",
-        "-> track: Lead, param: cutoff, formula: linear, track: Lead2",
-        "-> track: Lead, param: cutoff, formula: linear, formula: inverted",
+    for (row, expected_col) in [
+        ("-> formula: linear", 3),
+        ("-> track: Lead, formula: linear", 3),
+        ("-> track: Lead, param: cutoff", 3),
+        (
+            "-> track: Lead, param: cutoff, formula: linear, track: Lead2",
+            51,
+        ),
+        (
+            "-> track: Lead, param: cutoff, formula: linear, formula: inverted",
+            51,
+        ),
     ] {
         let source = format!("@project\n@control_link l\n  from: cc(74)\n  {row}\n");
         let (line, col, message) = syntax_error(&source);
-        assert!(line >= 4, "{row} -> {line}:{col} {message}");
-        assert!(col > 1);
+        assert_eq!(
+            (line, col),
+            (4, expected_col),
+            "{row} -> {line}:{col} {message}"
+        );
+        assert!(
+            message.contains("needs `track:`, `param:` and `formula:`")
+                || message.contains("duplicate property"),
+            "{message}"
+        );
     }
 }
 
 #[test]
 fn duplicate_control_properties_are_refused() {
-    for source in [
-        "@project\n@control_link l\n  from: cc(74)\n  from: cc(1)\n",
-        "@project\n@control_source s | from: track(t), from: track(u), attack: 5ms, release: 10ms\n",
+    for (source, expected_line, expected_col, key) in [
+        (
+            "@project\n@control_link l\n  from: cc(74)\n  from: cc(1)\n",
+            4,
+            3,
+            "from",
+        ),
+        (
+            "@project\n@control_source s | from: track(t), from: track(u), attack: 5ms, release: 10ms\n",
+            2,
+            37,
+            "from",
+        ),
     ] {
         let (line, col, message) = syntax_error(source);
-        assert!(line >= 2, "{source} -> {line}:{col}");
-        assert!(col > 1);
-        assert!(message.contains("duplicate property"), "{message}");
+        assert_eq!(
+            (line, col),
+            (expected_line, expected_col),
+            "{source} -> {line}:{col}"
+        );
+        assert!(
+            message.contains(&format!("duplicate property `{key}`")),
+            "{message}"
+        );
     }
 }

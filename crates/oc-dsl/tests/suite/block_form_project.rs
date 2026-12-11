@@ -152,20 +152,17 @@ fn removed_map_properties_are_refused() {
         "@project\n  key_map:\n    17:1 = F major\n",
     ] {
         let (line, col, message) = syntax_error(source);
-        assert!(line >= 2, "{source}: {line}:{col} {message}");
-        assert!(col >= 1, "{source}: {line}:{col} {message}");
+        assert_eq!((line, col), (2, 3), "{source}: {message}");
     }
 }
 
 #[test]
 fn map_points_require_a_start_value_and_valid_project_anchors() {
     let (line, col, _) = syntax_error("@project\n    @5:1 100\n");
-    assert_eq!(line, 2);
-    assert!(col >= 1);
+    assert_eq!((line, col), (2, 5));
 
     let (line, col, message) = syntax_error("@project\n  tempo: 96\n    @1:5 100\n");
-    assert_eq!(line, 3);
-    assert!(col > 1);
+    assert_eq!((line, col), (3, 8));
     assert!(message.contains("4/4"), "{message}");
     assert!(message.contains("beat 5"), "{message}");
 }
@@ -173,14 +170,12 @@ fn map_points_require_a_start_value_and_valid_project_anchors() {
 #[test]
 fn tempo_values_are_bare_numbers_and_reject_bpm_with_a_hint() {
     let (line, col, message) = syntax_error("@project\n  tempo: 96 bpm\n");
-    assert_eq!(line, 2);
-    assert!(col > 1);
+    assert_eq!((line, col), (2, 10));
     assert!(message.contains("bare"), "{message}");
     assert!(message.contains("96"), "{message}");
 
     let (line, col, message) = syntax_error("@project\n  tempo: 96\n    @17:1 100 bpm\n");
-    assert_eq!(line, 3);
-    assert!(col > 1);
+    assert_eq!((line, col), (3, 5));
     assert!(message.contains("bare"), "{message}");
     assert!(message.contains("100"), "{message}");
 }
@@ -380,28 +375,40 @@ fn change_lines_must_directly_follow_their_start_value_or_siblings() {
         "@project\n  key: D minor\n  swing: 50%\n    @17:1 F major\n",
     ] {
         let (line, col, message) = syntax_error(source);
-        assert_eq!(line, 4, "{source} -> {line}:{col} {message}");
-        assert!(col > 1);
+        assert_eq!((line, col), (4, 5), "{source} -> {line}:{col} {message}");
         assert!(message.contains("directly follow"), "{message}");
     }
 }
 
 #[test]
 fn duplicate_project_properties_are_refused_in_header_and_body() {
-    for source in [
-        "@project | tempo: 120\n  tempo: 130\n",
-        "@project\n  swing: 40%\n  swing: 50%\n",
-        "@project | swing: 40% tempo: 120\n",
+    for (source, expected_line, expected_col, message_part) in [
+        (
+            "@project | tempo: 120\n  tempo: 130\n",
+            2,
+            3,
+            "duplicate property `tempo`",
+        ),
+        (
+            "@project\n  swing: 40%\n  swing: 50%\n",
+            3,
+            3,
+            "duplicate property `swing`",
+        ),
+        (
+            "@project | swing: 40% tempo: 120\n",
+            1,
+            23,
+            "project properties start on their own line",
+        ),
     ] {
         let (line, col, message) = syntax_error(source);
-        assert!(line >= 1, "{source} -> {col}:{message}");
-        assert!(col > 1);
-        assert!(
-            message.contains("duplicate property")
-                || message.contains("line")
-                || message.contains("comma"),
-            "{message}"
+        assert_eq!(
+            (line, col),
+            (expected_line, expected_col),
+            "{source} -> {line}:{col} {message}"
         );
+        assert!(message.contains(message_part), "{source}: {message}");
     }
 }
 
@@ -434,7 +441,7 @@ fn tempo_point_offset_quarters_is_not_dropped() {
         .to_f64()
         + project.properties.tempo_map[0].offset_quarters;
     let text = serialize(&project);
-    assert!(text.contains("@1:1+0.125q 100"), "{text}");
+    assert!(text.contains("@1:1+32nd 100"), "{text}");
     let reopened = parse(&text).expect("serialized tempo residual parses");
     let point = &reopened.properties.tempo_map[0];
     let reopened_quarter = point
@@ -445,11 +452,27 @@ fn tempo_point_offset_quarters_is_not_dropped() {
         + point.offset_quarters;
     assert!((reopened_quarter - original_quarter).abs() < 1e-12);
     assert_eq!(serialize(&reopened), text);
+
+    project.properties.tempo_map[0].offset_quarters = 3.0 / 128.0;
+    let text = serialize(&project);
+    assert!(text.contains("@1:1+3/128q 100"), "{text}");
+}
+
+#[test]
+fn bare_key_without_key_change_lines_is_refused() {
+    for source in [
+        "@project\n  key:\n",
+        "@project\n  key:\n  tempo: 120\n",
+        "@project\n  key:\n@track tape | instrument: audio/clip\n",
+    ] {
+        let (line, col, _) = syntax_error(source);
+        assert_eq!(line, 2, "{source}");
+        assert_eq!(col, 3, "{source}");
+    }
 }
 
 #[test]
 fn project_point_lines_refuse_a_space_after_the_at_sign() {
     let (line, col, _) = syntax_error("@project\n  tempo: 120\n    @ 17:1 100\n");
-    assert_eq!(line, 3);
-    assert!(col > 1);
+    assert_eq!((line, col), (3, 5));
 }

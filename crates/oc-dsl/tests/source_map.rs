@@ -170,7 +170,7 @@ fn kit_lowering_shares_the_actual_preset_index_without_name_search() {
 }
 
 #[test]
-fn effective_property_spans_follow_parser_assignment_and_preserve_versions() {
+fn effective_property_spans_follow_single_assignment_and_keep_version() {
     let source = "@ocp \"0.2.0\"\n@project\n  tempo: 130\n@master\n  effects:\n    - reverb: mix=20%\n@master\n";
     let document = parse_document(source, SourceLimits::default()).unwrap();
     assert_eq!(document.project().properties.tempo, 130.0);
@@ -272,7 +272,7 @@ fn source_and_each_sidecar_budget_refuse_without_publishing_a_snapshot() {
 }
 
 #[test]
-fn root_references_keep_appended_routes_and_vocal_selector_identity() {
+fn root_references_keep_route_list_and_vocal_selector_identity() {
     let source = "@project\n@track t\n@bus b\n  routes: [first, second, third]\n@group g | members: [one, two]\n@vocal_tune vt | track: t\n@vocal_harmony vh | clip: absent\n@control_source envelope | from: track(t), attack: 5ms, release: 100ms\n";
     let document = parse_document(source, SourceLimits::default()).unwrap();
     assert_eq!(

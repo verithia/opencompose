@@ -12,7 +12,7 @@ const CANONICAL: &str = r#"@project "Clips"
 @audio_clip vox [1:1 - 5:1] | track: tape, file: "media/vox.wav", playlist_lane: 2, offset: 0.25s, stereo_offset: 0.002s, loop: 2s, gain: -3dB, fade_in: 0.005s, fade_out: 1.5s, invert: true, reverse: true, crossfade: 0.01s, gain_envelope_interpolation: linear_amplitude, stretch: 1.25, mode: percussive, bypass_processing: true, tempo_follow: true, pitch: -2st, preserve_formants: true, take_group: "verse", take: 1
   gain_envelope:
     @0.25s -3dB
-    @8.25s 0dB
+    @2.0s 0dB
 
 @track tape | instrument: audio/clip
 "#;
@@ -81,7 +81,7 @@ fn audio_clip_header_and_gain_envelope_round_trip_in_canonical_form() {
         "{text}"
     );
     assert!(
-        text.lines().any(|line| line.trim() == "@8.25s 0dB"),
+        text.lines().any(|line| line.trim() == "@2.0s 0dB"),
         "{text}"
     );
 }
@@ -120,20 +120,24 @@ fn audio_clip_pitch_requires_st_with_a_located_hint() {
     let (line, col, message) = syntax_error(
         "@project\n@audio_clip bad [1:1 - 2:1] | track: tape, file: \"a.wav\", pitch: -2\n",
     );
-    assert_eq!(line, 2);
-    assert!(col > 1);
+    assert_eq!((line, col), (2, 66));
     assert!(message.contains("st"), "{message}");
 }
 
 #[test]
 fn gain_envelope_refuses_musical_positions_and_spaced_at_signs() {
-    for source in [
-        "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope:\n    @1:2 0dB\n",
-        "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope:\n    @ 0s 0dB\n",
+    for (source, expected_col) in [
+        (
+            "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope:\n    @1:2 0dB\n",
+            7,
+        ),
+        (
+            "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope:\n    @ 0s 0dB\n",
+            5,
+        ),
     ] {
-        let (line, col, _) = syntax_error(source);
-        assert_eq!(line, 4);
-        assert!(col > 1);
+        let (line, col, message) = syntax_error(source);
+        assert_eq!((line, col), (4, expected_col), "{message}");
     }
 }
 
@@ -142,8 +146,7 @@ fn removed_gain_envelope_comma_list_is_refused() {
     let (line, col, message) = syntax_error(
         "@project\n@audio_clip vox [1:1 - 5:1] | track: tape, file: \"vox.wav\"\n  gain_envelope: 0:-3dB, 0.5:-1dB\n",
     );
-    assert_eq!(line, 3);
-    assert!(col > 1, "{message}");
+    assert_eq!((line, col), (3, 18), "{message}");
 }
 
 #[test]
@@ -184,26 +187,35 @@ fn pitch_cent_hint_and_nonfinite_values_are_refused() {
     let (line, col, message) = syntax_error(
         "@project\n@audio_clip bad [1:1 - 2:1] | track: tape, file: \"a.wav\", pitch: 15ct\n",
     );
-    assert_eq!(line, 2);
-    assert!(col > 1);
+    assert_eq!((line, col), (2, 66));
     assert!(message.contains("0.15st"), "{message}");
 
     let (line, col, message) = syntax_error(
         "@project\n@audio_clip bad [1:1 - 2:1] | track: tape, file: \"a.wav\", pitch: infst\n",
     );
-    assert_eq!(line, 2);
-    assert!(col > 1);
+    assert_eq!((line, col), (2, 66));
     assert!(message.contains("finite"), "{message}");
 }
 
 #[test]
 fn duplicate_audio_clip_properties_are_refused() {
-    for source in [
-        "@project\n@audio_clip a [1:1 - 2:1] | track: tape, file: \"a.wav\"\n  file: \"b.wav\"\n",
-        "@project\n@audio_clip a [1:1 - 2:1] | track: tape, gain: -3dB, gain: -6dB\n",
+    for (source, expected_line, expected_col) in [
+        (
+            "@project\n@audio_clip a [1:1 - 2:1] | track: tape, file: \"a.wav\"\n  file: \"b.wav\"\n",
+            3,
+            3,
+        ),
+        (
+            "@project\n@audio_clip a [1:1 - 2:1] | track: tape, gain: -3dB, gain: -6dB\n",
+            2,
+            54,
+        ),
     ] {
-        let (line, col, _) = syntax_error(source);
-        assert!(line >= 2);
-        assert!(col > 1);
+        let (line, col, message) = syntax_error(source);
+        assert_eq!(
+            (line, col),
+            (expected_line, expected_col),
+            "{source} -> {line}:{col} {message}"
+        );
     }
 }

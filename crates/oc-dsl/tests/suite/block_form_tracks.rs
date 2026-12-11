@@ -102,9 +102,8 @@ fn track_body_color_and_mute_have_one_track_home_and_mix_refuses_them() {
         "@project\n@track lead | instrument: synth/lead\n  mix: | color: \"#ff0000\"\n",
         "@project\n@track lead | instrument: synth/lead\n  mix: | mute\n",
     ] {
-        let (line, col, _) = syntax_error(source);
-        assert_eq!(line, 3);
-        assert!(col > 1);
+        let (line, col, message) = syntax_error(source);
+        assert_eq!((line, col), (3, 10), "{source}: {message}");
     }
 }
 
@@ -114,8 +113,7 @@ fn track_engine_property_stays_unsupported() {
         .expect_err("track engine override is refused");
     match error {
         ParseError::Syntax { line, col, message } => {
-            assert_eq!(line, 2);
-            assert!(col > 1);
+            assert_eq!((line, col), (2, 36));
             assert!(message.contains("engine"), "{message}");
             assert!(message.contains("not supported"), "{message}");
         }
@@ -161,14 +159,22 @@ fn track_mix_subblock_uses_colon_properties_and_does_not_swallow_neighbors() {
     assert_eq!(from_inline.tracks[0].mix.pan, 0.1);
     assert!(inline_text.contains("mix: | vol: -3dB, pan: 0.1, output: main_bus"));
 
-    for source in [
-        "@project\n@track lead | instrument: synth/lead\n  mix:\n    vol: -3dB\n",
-        "@project\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB pan: 0.1\n",
-        "@project\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB mute\n",
+    for (source, expected_col) in [
+        (
+            "@project\n@track lead | instrument: synth/lead\n  mix:\n    vol: -3dB\n",
+            3,
+        ),
+        (
+            "@project\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB pan: 0.1\n",
+            20,
+        ),
+        (
+            "@project\n@track lead | instrument: synth/lead\n  mix: | vol: -3dB mute\n",
+            20,
+        ),
     ] {
-        let (line, col, _) = syntax_error(source);
-        assert_eq!(line, 3);
-        assert!(col > 1);
+        let (line, col, message) = syntax_error(source);
+        assert_eq!((line, col), (3, expected_col), "{source}: {message}");
     }
 }
 
@@ -176,8 +182,7 @@ fn track_mix_subblock_uses_colon_properties_and_does_not_swallow_neighbors() {
 fn track_mix_equals_shorthand_is_refused_and_default_mix_is_omitted() {
     let (line, col, message) =
         syntax_error("@project\n@track t | instrument: synth/lead\n  mix: vol=-6dB\n");
-    assert_eq!(line, 3);
-    assert!(col > 1, "{message}");
+    assert_eq!((line, col), (3, 3), "{message}");
 
     let (plain, plain_text) =
         semantic_round_trip("@project\n@track lead | instrument: synth/lead\n");
@@ -249,12 +254,8 @@ fn pattern_header_properties_and_transpose_units() {
     let (line, col, message) = syntax_error(
         "@project\n@pattern riff | instrument: piano/acoustic_grand, transpose: -12\n",
     );
-    assert_eq!(line, 2);
-    assert!(col > 1);
-    assert!(
-        message.contains("-12st") || message.contains("`st`") || message.contains("semitones"),
-        "{message}"
-    );
+    assert_eq!((line, col), (2, 62));
+    assert!(message.contains("-12st"), "{message}");
 }
 
 #[test]
@@ -273,8 +274,7 @@ fn drum_pattern_repeat_uses_a_list_item_and_old_trailing_form_is_refused() {
     let (line, col, message) = syntax_error(
         "@project\n@track drums | instrument: drums/acoustic_kit\n  @pattern beat [1:1 - 1:4] x4\n    kick 1:0 ff\n",
     );
-    assert!((3..=4).contains(&line), "{line}:{col} {message}");
-    assert!(col > 1);
+    assert_eq!((line, col), (4, 5), "{message}");
 }
 
 #[test]
@@ -302,16 +302,15 @@ fn clip_placements_use_comma_separated_properties() {
         "{text}"
     );
 
-    for placement in [
-        "clip: riff [2:1 - 6:1] offset: 1.5q",
-        "clip: riff [2:1 - 6:1], offset=1.5q",
+    for (placement, expected_col) in [
+        ("clip: riff [2:1 - 6:1] offset: 1.5q", 26),
+        ("clip: riff [2:1 - 6:1], offset=1.5q", 27),
     ] {
         let source = format!(
             "@project\n  tempo: 120\n@pattern riff | instrument: piano/acoustic_grand\n  events:\n    C4 q mf\n@track keys | instrument: piano/acoustic_grand\n  {placement}\n"
         );
         let (line, col, message) = syntax_error(&source);
-        assert_eq!(line, 7, "{placement}: {line}:{col} {message}");
-        assert!(col > 1, "{placement}: {line}:{col} {message}");
+        assert_eq!((line, col), (7, expected_col), "{placement}: {message}");
     }
 }
 
@@ -329,8 +328,7 @@ fn groups_use_the_header_members_list_and_old_brace_form_is_refused() {
     );
 
     let (line, col, _) = syntax_error("@project\n@group g { members: c1, c2 }\n");
-    assert_eq!(line, 2);
-    assert!(col > 1);
+    assert_eq!((line, col), (2, 8));
 }
 
 #[test]
@@ -355,14 +353,33 @@ fn named_and_anonymous_placements_stay_distinct_and_group_membership_is_explicit
 
 #[test]
 fn same_line_header_properties_and_duplicate_track_keys_are_refused() {
-    for source in [
-        "@project\n@track lead | instrument: synth/lead color: \"#fff\"\n",
-        "@project\n@track lead | instrument: synth/lead, channel: 3, ch: 4\n",
-        "@project\n@track lead | instrument: synth/lead\n  instrument: synth/bass\n",
-        "@project\n@phrase p [1:1 - 2:1] | ch: 1 playlist_lane: 2\n",
+    for (source, expected_line, expected_col) in [
+        (
+            "@project\n@track lead | instrument: synth/lead color: \"#fff\"\n",
+            2,
+            38,
+        ),
+        (
+            "@project\n@track lead | instrument: synth/lead, channel: 3, ch: 4\n",
+            2,
+            51,
+        ),
+        (
+            "@project\n@track lead | instrument: synth/lead\n  instrument: synth/bass\n",
+            3,
+            3,
+        ),
+        (
+            "@project\n@track lead | instrument: synth/lead\n  @phrase p [1:1 - 2:1] | ch: 1 playlist_lane: 2\n",
+            3,
+            33,
+        ),
     ] {
-        let (line, col, _) = syntax_error(source);
-        assert!(line >= 2, "{source} -> {line}:{col}");
-        assert!(col > 1);
+        let (line, col, message) = syntax_error(source);
+        assert_eq!(
+            (line, col),
+            (expected_line, expected_col),
+            "{source} -> {line}:{col} {message}"
+        );
     }
 }

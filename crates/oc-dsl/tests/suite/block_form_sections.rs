@@ -119,21 +119,18 @@ fn marker_names_keep_quotes_when_needed_and_new_position_form_parses() {
 #[test]
 fn removed_marker_at_spelling_is_refused() {
     let (line, col, message) = syntax_error("@project\n  tempo: 120\n@marker drop at 17:1\n");
-    assert_eq!(line, 3);
-    assert!(col > 1, "{message}");
+    assert_eq!((line, col), (3, 14), "{message}");
 }
 
 #[test]
 fn invalid_marker_positions_are_located_errors() {
     let (line, col, message) = syntax_error("@project\n  tempo: 120\n@marker bad @0:1\n");
-    assert_eq!(line, 3);
-    assert!(col >= 1);
+    assert_eq!((line, col), (3, 14));
     assert!(message.contains("bar 0"), "{message}");
     assert!(message.contains("4/4"), "{message}");
 
     let (line, col, message) = syntax_error("@project\n  tempo: 120\n@marker bad @1:5\n");
-    assert_eq!(line, 3);
-    assert!(col >= 1);
+    assert_eq!((line, col), (3, 16));
     assert!(message.contains("beat 5"), "{message}");
     assert!(message.contains("4/4"), "{message}");
 }
@@ -141,22 +138,31 @@ fn invalid_marker_positions_are_located_errors() {
 #[test]
 fn marker_positions_touch_the_at_sign() {
     let (line, col, _) = syntax_error("@project\n@marker drop @ 17:1\n");
-    assert_eq!(line, 2);
-    assert!(col > 1);
+    assert_eq!((line, col), (2, 14));
 }
 
 #[test]
 fn duplicate_section_properties_are_refused() {
-    for source in [
-        "@project\n@section s [1:1 - 9:1] | label: \"A\", label: \"B\"\n",
-        "@project\n@section s [1:1 - 9:1]\n  flags: pizzicato\n  flags: arco\n",
+    for (source, expected_line, expected_col, message_part) in [
+        (
+            "@project\n@section s [1:1 - 9:1] | label: \"A\", label: \"B\"\n",
+            2,
+            38,
+            "duplicate property `label`",
+        ),
+        (
+            "@project\n@section s [1:1 - 9:1]\n  flags: pizzicato\n  flags: arco\n",
+            4,
+            3,
+            "one `flags:` line",
+        ),
     ] {
         let (line, col, message) = syntax_error(source);
-        assert!(line >= 2);
-        assert!(col > 1);
-        assert!(
-            message.contains("duplicate property") || message.contains("one `flags:` line"),
-            "{message}"
+        assert_eq!(
+            (line, col),
+            (expected_line, expected_col),
+            "{source} -> {line}:{col}"
         );
+        assert!(message.contains(message_part), "{message}");
     }
 }

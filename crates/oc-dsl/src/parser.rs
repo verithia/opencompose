@@ -638,41 +638,49 @@ fn refuse(source: &str, error: &pest::error::Error<Rule>) -> ParseError {
             message,
         };
     }
-    if let Some(text) = source.split(['\n', '\r']).nth(line.saturating_sub(1)) {
-        if text.trim_start().starts_with("- plugin:") {
-            return ParseError::Syntax {
-                line,
-                col,
-                message: "hosted effects are written `plugin(\"id\")`, not `plugin:\"id\"`".into(),
-            };
-        }
-        if let Some(offset) = text.find("loudness:") {
-            let rest = &text[offset + "loudness:".len()..];
-            if rest.trim_end().ends_with("dB") {
-                let unit_col = text[..offset + "loudness:".len() + rest.rfind("dB").unwrap_or(0)]
-                    .chars()
-                    .count()
-                    + 1;
-                let value = rest.trim();
-                let number = value.trim_end_matches("dB").trim();
-                return ParseError::Syntax {
-                    line,
-                    col: unit_col,
-                    message: format!("loudness uses `LUFS`, not dB; write `{number}LUFS`"),
-                };
-            }
-        }
-        if text.trim_start().starts_with("muted:") {
-            return ParseError::Syntax {
-                line,
-                col: text.len() - text.trim_start().len() + 1,
-                message: "audio clips use the `mute` flag, not `muted:`".into(),
-            };
-        }
+    if let Some(text) = source.split(['\n', '\r']).nth(line.saturating_sub(1))
+        && text.trim_start().starts_with("- plugin:")
+    {
+        return ParseError::Syntax {
+            line,
+            col,
+            message: "hosted effects are written `plugin(\"id\")`, not `plugin:\"id\"`".into(),
+        };
     }
     let message = misplaced_block_content(source, line, col)
         .unwrap_or_else(|| error.variant.message().to_string());
     ParseError::Syntax { line, col, message }
+}
+
+fn refused_loudness_error(prop: &Pair) -> ParseError {
+    let (line, start_col) = prop.line_col();
+    let text = prop.as_str();
+    let rest = text.strip_prefix("loudness:").unwrap_or(text);
+    let trimmed = rest.trim_start();
+    let value_offset = text.find(trimmed).unwrap_or(text.len());
+    let col = start_col + text[..value_offset].chars().count();
+    let value = trimmed.trim_end();
+    let message = if let Some(number) = value.strip_suffix("dB") {
+        format!(
+            "loudness uses `LUFS`, not dB; write `{}LUFS`",
+            number.trim()
+        )
+    } else if value.len() >= 4 && value[value.len() - 4..].eq_ignore_ascii_case("lufs") {
+        let number = value[..value.len() - 4].trim();
+        format!("loudness unit is `LUFS` (case-sensitive); write `{number}LUFS`")
+    } else {
+        "loudness uses `LUFS`, for example `-14LUFS`".to_string()
+    };
+    ParseError::Syntax { line, col, message }
+}
+
+fn refused_audio_clip_muted_error(prop: &Pair) -> ParseError {
+    let (line, col) = prop.line_col();
+    ParseError::Syntax {
+        line,
+        col,
+        message: "audio clips use the `mute` flag, not `muted:`".into(),
+    }
 }
 
 /// A point position split by spaces cannot be re-read as one token; give the
@@ -1072,12 +1080,22 @@ fn parse_project_with_map(
                         _ => {}
                     }
                 }
+                for property in &property_pairs {
+                    if property.as_rule() == Rule::refused_bare_key_prop {
+                        let (line, col) = property.line_col();
+                        return Err(ParseError::Syntax {
+                            line,
+                            col,
+                            message: "a bare `key:` needs key change lines".into(),
+                        });
+                    }
+                }
                 let mut project_seen = HashSet::new();
                 for property in &property_pairs {
                     let key = match property.as_rule() {
                         Rule::tempo_prop => Some("tempo"),
                         Rule::time_sig_prop => Some("time_signature"),
-                        Rule::key_prop => Some("key"),
+                        Rule::key_prop | Rule::key_map_header => Some("key"),
                         Rule::swing_prop => Some("swing"),
                         Rule::swing_subdivision_prop => Some("swing_subdivision"),
                         Rule::solo_mode_prop => Some("solo_mode"),
@@ -1108,7 +1126,9 @@ fn parse_project_with_map(
                             meter_anchor = Some(ProjectAnchor::TimeSignature);
                         }
                         Rule::tempo_prop => meter_anchor = Some(ProjectAnchor::Tempo),
-                        Rule::key_prop => meter_anchor = Some(ProjectAnchor::Key),
+                        Rule::key_prop | Rule::key_map_header => {
+                            meter_anchor = Some(ProjectAnchor::Key)
+                        }
                         Rule::project_point_line => {
                             let (line, col) = property.line_col();
                             let Some(anchor) = meter_anchor else {
@@ -1158,6 +1178,9 @@ fn parse_project_with_map(
                         }
                         Rule::time_sig_prop => {
                             anchor = Some(ProjectAnchor::TimeSignature);
+                        }
+                        Rule::key_map_header => {
+                            anchor = Some(ProjectAnchor::Key);
                         }
                         Rule::key_prop => {
                             anchor = Some(ProjectAnchor::Key);
@@ -2389,6 +2412,9 @@ fn apply_audio_clip_prop(
     env: &ParseEnv,
     seen: &mut HashSet<&'static str>,
 ) -> Result<(), ParseError> {
+    if prop.as_rule() == Rule::refused_audio_clip_muted_prop {
+        return Err(refused_audio_clip_muted_error(&prop));
+    }
     let key = match prop.as_rule() {
         Rule::audio_clip_track_prop => Some("track"),
         Rule::audio_clip_file_prop => Some("file"),
@@ -5432,6 +5458,9 @@ fn apply_master_prop(
     env: &ParseEnv,
     seen: &mut HashSet<&'static str>,
 ) -> Result<(), ParseError> {
+    if prop.as_rule() == Rule::refused_loudness_prop {
+        return Err(refused_loudness_error(&prop));
+    }
     let key = match prop.as_rule() {
         Rule::vol_prop | Rule::volume_prop => Some("volume"),
         Rule::loudness_prop => Some("loudness"),

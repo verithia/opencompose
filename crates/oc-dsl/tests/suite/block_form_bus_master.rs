@@ -170,8 +170,7 @@ fn bus_and_master_header_forms_accept_indented_properties_and_aliases() {
 #[test]
 fn removed_bus_mix_shorthand_is_refused() {
     let (line, col, message) = syntax_error("@project\n@bus glue\n  mix: vol=-1dB\n");
-    assert_eq!(line, 3);
-    assert!(col > 1, "{message}");
+    assert_eq!((line, col), (3, 3), "{message}");
 }
 
 #[test]
@@ -186,17 +185,28 @@ fn bus_solo_is_never_serialized() {
 
 #[test]
 fn bus_and_master_same_line_lists_and_duplicate_keys_are_refused() {
-    for source in [
-        "@project\n@bus glue | vol: -1dB routes: [master]\n",
-        "@project\n@master | vol: -1dB loudness: -14LUFS\n",
-        "@project\n@bus glue | routes: [master]\n  routes: []\n",
-        "@project\n@bus glue | vol: -1dB, vol: -2dB\n",
-        "@project\n@master\n  vol: -1dB\n  volume: -2dB\n",
-        "@project\n@master\n  loudness: -14LUFS\n  loudness: -9LUFS\n",
+    for (source, expected_line, expected_col) in [
+        ("@project\n@bus glue | vol: -1dB routes: [master]\n", 2, 23),
+        ("@project\n@master | vol: -1dB loudness: -14LUFS\n", 2, 21),
+        (
+            "@project\n@bus glue | routes: [master]\n  routes: []\n",
+            3,
+            3,
+        ),
+        ("@project\n@bus glue | vol: -1dB, vol: -2dB\n", 2, 24),
+        ("@project\n@master\n  vol: -1dB\n  volume: -2dB\n", 4, 3),
+        (
+            "@project\n@master\n  loudness: -14LUFS\n  loudness: -9LUFS\n",
+            4,
+            3,
+        ),
     ] {
-        let (line, col, _) = syntax_error(source);
-        assert!(line >= 2, "{source} -> {line}:{col}");
-        assert!(col > 1);
+        let (line, col, message) = syntax_error(source);
+        assert_eq!(
+            (line, col),
+            (expected_line, expected_col),
+            "{source} -> {line}:{col} {message}"
+        );
     }
 }
 
@@ -205,8 +215,7 @@ fn loudness_units_are_case_sensitive_lufs_only() {
     for value in ["-14lufs", "-14Lufs", "-14dB"] {
         let source = format!("@project\n@master\n  loudness: {value}\n");
         let (line, col, message) = syntax_error(&source);
-        assert_eq!(line, 3, "{value}");
-        assert!(col > 1, "{value}");
+        assert_eq!((line, col), (3, 13), "{value}");
         assert!(message.contains("LUFS"), "{value}: {message}");
     }
 }
