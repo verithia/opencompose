@@ -75,8 +75,23 @@ mod tests {
         unsafe { &*context.cast::<AtomicBool>() }.store(true, Ordering::Relaxed);
     }
 
+    /// A due callback is delivered by the passes an offline render makes
+    /// between blocks, and never by a pass nested inside one.
+    ///
+    /// Run loop timers reach the run loop as a message the system posts when
+    /// the timer falls due, and it posts that message on its own schedule, so
+    /// a timer that was already overdue when it was added can still be absent
+    /// from the first non-waiting pass. Offline rendering serves the run loop
+    /// between every block, so the guarantee is that a due callback arrives
+    /// within the passes that follow, not within the first one.
     #[test]
     fn offline_native_service_delivers_due_callbacks_and_respects_reentrancy() {
+        use std::time::{Duration, Instant};
+        // Much longer than the system takes to post an overdue timer, so a
+        // nested pass that served the run loop would have delivered it.
+        const NESTED_WINDOW: Duration = Duration::from_millis(50);
+        // A bound for a hang, not a measurement.
+        const DELIVERY_DEADLINE: Duration = Duration::from_secs(5);
         let delivered = AtomicBool::new(false);
         let mut context = TimerContext {
             version: 0,
@@ -100,10 +115,18 @@ mod tests {
             assert!(!timer.is_null());
             CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
             SERVICING.with(|active| active.set(true));
-            service().unwrap();
+            let nested = Instant::now();
+            while nested.elapsed() < NESTED_WINDOW {
+                service().unwrap();
+            }
             let nested_delivered = delivered.load(Ordering::Relaxed);
             SERVICING.with(|active| active.set(false));
-            let result = service();
+            let deadline = Instant::now() + DELIVERY_DEADLINE;
+            let mut result = Ok(());
+            while result.is_ok() && !delivered.load(Ordering::Relaxed) && Instant::now() < deadline
+            {
+                result = service();
+            }
             CFRunLoopTimerInvalidate(timer);
             CFRelease(timer);
             assert!(!nested_delivered);
