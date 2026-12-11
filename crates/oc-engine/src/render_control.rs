@@ -1146,7 +1146,9 @@ fn parse_midi_note(value: &str) -> Option<u8> {
     };
     let octave = octave.parse::<i16>().ok()?;
     let midi = (octave + 1) * 12 + base + accidental;
-    u8::try_from(midi).ok().filter(|note| *note <= 127)
+    u8::try_from(midi)
+        .ok()
+        .filter(|note| oc_dsl::midi::is_seven_bit(*note))
 }
 
 fn scala_tunings_from_str(source: &str, root_note: u8) -> Result<HashMap<u8, f64>, String> {
@@ -1173,7 +1175,7 @@ fn scala_tunings_from_str(source: &str, root_note: u8) -> Result<HashMap<u8, f64
             return Err("Scala tuning interval must be finite".into());
         }
         let note = root_note as usize + degree + 1;
-        if note <= 127 {
+        if u8::try_from(note).is_ok_and(oc_dsl::midi::is_seven_bit) {
             // CLAP/VST3 tuning expression expects deviation from 12-TET in cents.
             let expected = (degree + 1) as f64 * 100.0;
             tunings.insert(note as u8, cents - expected);

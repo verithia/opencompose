@@ -24,14 +24,13 @@ fn source_events(project: &Project, name: &str, sample_rate: u32) -> Result<Vec<
     }
     let mut source = project.clone();
     let mut track = source.tracks.remove(index);
-    // Projection retains the channel the full score assigns to this track.
+    // Projection retains the public channel the full score assigns to this track.
     track
         .channel
-        .get_or_insert(if track.instrument.category == "drums" {
-            9
-        } else {
-            index.min(15) as u8
-        });
+        .get_or_insert(interpret::default_public_channel(
+            index,
+            track.instrument.category == "drums",
+        ));
     source.tracks = vec![track];
     let settings = InterpretSettings {
         sample_rate,

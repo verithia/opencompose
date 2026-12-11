@@ -96,7 +96,7 @@ impl LiveEvent {
             let value = *bytes
                 .get(index)
                 .ok_or_else(|| MidiError::invalid(format!("truncated {name} message")))?;
-            if value > 127 {
+            if !oc_dsl::midi::is_seven_bit(value) {
                 return Err(MidiError::invalid(format!("{name} data byte out of range")));
             }
             Ok(value)

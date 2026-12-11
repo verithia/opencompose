@@ -62,9 +62,31 @@ impl Default for InterpretSettings {
             sample_rate: 44100,
             default_velocity: 80,
             mpe: None,
-            pitch_bend_range: 2.0,
+            pitch_bend_range: oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES,
         }
     }
+}
+
+/// Legacy public default channel for a track that does not state `ch:`.
+pub fn default_public_channel(track_index: usize, is_drum: bool) -> u8 {
+    if is_drum {
+        return oc_dsl::midi::DRUM_CHANNEL;
+    }
+    let wire = u8::try_from(track_index)
+        .unwrap_or(oc_dsl::midi::WIRE_CHANNEL_MAX)
+        .min(oc_dsl::midi::WIRE_CHANNEL_MAX);
+    oc_dsl::midi::wire_to_channel(wire).unwrap_or(oc_dsl::midi::DEFAULT_CHANNEL)
+}
+
+/// Convert one public 1–16 channel to its zero-based wire channel.
+pub fn public_to_wire_channel(public: u8) -> Result<u8, String> {
+    oc_dsl::midi::channel_to_wire(public).ok_or_else(|| {
+        format!(
+            "MIDI channel {public} is outside {}..={}",
+            oc_dsl::midi::CHANNEL_MIN,
+            oc_dsl::midi::CHANNEL_MAX
+        )
+    })
 }
 
 /// Trusted-AST compatibility wrapper. For user/model input use `try_interpret`
@@ -151,7 +173,9 @@ fn try_interpret_with_setup(
     settings.mpe = project.properties.mpe;
     settings.pitch_bend_range = settings
         .mpe
-        .map_or(2.0, |config| config.bend_range_semitones());
+        .map_or(oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES, |config| {
+            config.bend_range_semitones()
+        });
     let settings = &settings;
     let mut events = Vec::new();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
@@ -162,13 +186,10 @@ fn try_interpret_with_setup(
         if track.performance.is_some() {
             return Err("performance timeline playback is not yet qualified; refusing silent or doubled rendering".into());
         }
-        let channel = track.channel.unwrap_or_else(|| {
-            if track.instrument.category == "drums" {
-                9 // GM drum channel (MIDI channel 10)
-            } else {
-                track_idx.min(15) as u8
-            }
+        let public_channel = track.channel.unwrap_or_else(|| {
+            default_public_channel(track_idx, track.instrument.category == "drums")
         });
+        let channel = public_to_wire_channel(public_channel)?;
 
         // Resolve GM program: preset takes priority over instrument path
         let gm_program = resolve_gm_program(track, &project.presets);
@@ -244,9 +265,14 @@ fn try_interpret_with_setup(
         // Process phrases
         let hairpin_cc11 = oc_dsl::dynamics::track_uses_expression_cc11(project, track);
         for phrase in &track.phrases {
+            let phrase_channel = phrase
+                .channel
+                .map(public_to_wire_channel)
+                .transpose()?
+                .unwrap_or(channel);
             interpret_phrase(
                 phrase,
-                phrase.channel.unwrap_or(channel),
+                phrase_channel,
                 track_idx,
                 &clock,
                 settings,

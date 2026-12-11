@@ -15,9 +15,10 @@ project routes keeps the main pair only in streaming, with one warning per send
     C4 q
 ```
 
-`channel:` is 0-based (`0..=15`). A phrase overrides its track. When neither is
-present the legacy default is kept, so existing documents render identically:
-track index clamped to 15, or channel 9 for `drums/*` tracks.
+`channel:` is 1-based (`1..=16`); the canonical spelling is `ch:`. A phrase
+overrides its track. When neither is present the legacy default is kept in the
+public domain: track index plus one clamped to 16, or channel 10 for `drums/*`
+tracks. The protocol boundary converts once to the wire's 0..=15 channel.
 
 ### Auxiliary outputs
 

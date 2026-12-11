@@ -1,6 +1,7 @@
 //! MIDI export must keep percussion on channel 10 and melodic tracks off it.
 
 use midly::{MidiMessage, TrackEventKind};
+use oc_engine::interpret::{InterpretSettings, MidiMessage as InterpretedMessage, try_interpret};
 use oc_engine::midi::{ExportOptions, export_smf};
 
 fn project_with(melodic: usize) -> String {
@@ -78,5 +79,120 @@ fn fifteen_melodic_tracks_skip_channel_ten_and_fit_in_the_port() {
     assert!(
         melodic.iter().all(|channel| (1..=16).contains(channel)),
         "channels stay inside the 16-channel port"
+    );
+}
+
+#[test]
+fn public_channels_convert_to_wire_at_the_playback_boundary() {
+    let source = r#"@project "channels"
+  tempo: 120
+@track low | instrument: synth/lead_saw, ch: 1
+  @phrase p [1:1 - 2:1]
+    C4 q ff
+@track high | instrument: synth/lead_saw, ch: 16
+  @phrase p [1:1 - 2:1]
+    D4 q ff
+@track kit | instrument: drums/electronic
+  @pattern beat [1:1 - 2:1]
+    kick 1:0 ff
+"#;
+    let project = oc_dsl::parse(source).expect("project parses");
+    let events = try_interpret(&project, &InterpretSettings::default()).expect("render events");
+    let note_channels: Vec<(u8, u8)> = events
+        .into_iter()
+        .filter_map(|event| match event.event {
+            InterpretedMessage::NoteOn { channel, note, .. } => Some((note, channel)),
+            _ => None,
+        })
+        .collect();
+    assert!(note_channels.contains(&(60, 0)), "public ch: 1 -> wire 0");
+    assert!(
+        note_channels.contains(&(62, 15)),
+        "public ch: 16 -> wire 15"
+    );
+    assert!(
+        note_channels.contains(&(36, 9)),
+        "unset drum track -> wire 9"
+    );
+}
+
+#[test]
+fn export_keeps_public_channel_spelling_and_writes_wire_indices() {
+    let source = r#"@project "channels"
+  tempo: 120
+@track low | instrument: synth/lead_saw, ch: 1
+  @phrase p [1:1 - 2:1]
+    C4 q ff
+@track high | instrument: synth/lead_saw, ch: 16
+  @phrase p [1:1 - 2:1]
+    D4 q ff
+@track kit | instrument: drums/electronic
+  @pattern beat [1:1 - 2:1]
+    kick 1:0 ff
+"#;
+    let project = oc_dsl::parse(source).expect("project parses");
+    let result = export_smf(&project, &ExportOptions::default()).expect("export succeeds");
+    let smf = midly::Smf::parse(&result.bytes).expect("bytes are a valid SMF");
+    let mut written_channels = std::collections::BTreeSet::new();
+    for track in &smf.tracks {
+        for event in track {
+            if let TrackEventKind::Midi { channel, message } = event.kind
+                && matches!(message, MidiMessage::NoteOn { .. })
+            {
+                written_channels.insert(u8::from(channel));
+            }
+        }
+    }
+    assert_eq!(
+        written_channels,
+        [0, 9, 15].into_iter().collect(),
+        "authored public channels convert once; unset drum defaults to wire 9"
+    );
+    let mut reported: Vec<u8> = result
+        .report
+        .written
+        .iter()
+        .map(|track| track.channel)
+        .collect();
+    reported.sort_unstable();
+    assert_eq!(reported, vec![1, 10, 16]);
+}
+
+#[test]
+fn export_uses_preset_bend_range_as_the_one_source() {
+    let source = r#"@project "bend range"
+  tempo: 120
+@preset lead | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@track lead | preset: lead, instrument: synth/lead
+  engine_params: { midi_bend_range: 5 }
+  @phrase p [1:1 - 2:1]
+    C4 q ff
+  automation: pitch_bend {1:1=-2, 2:1=2}
+"#;
+    let project = oc_dsl::parse(source).expect("project parses");
+    let result = export_smf(&project, &ExportOptions::default()).expect("export succeeds");
+    let smf = midly::Smf::parse(&result.bytes).expect("bytes are a valid SMF");
+    let mut ranges = Vec::new();
+    let mut bends = Vec::new();
+    for track in &smf.tracks {
+        for event in track {
+            if let TrackEventKind::Midi { message, .. } = event.kind {
+                match message {
+                    MidiMessage::Controller { controller, value } if u8::from(controller) == 6 => {
+                        ranges.push(u8::from(value));
+                    }
+                    MidiMessage::PitchBend { bend } => {
+                        bends.push(bend.as_int());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(ranges, vec![12], "preset bend_range drives the RPN range");
+    assert_eq!(
+        bends,
+        vec![-1365, 1365],
+        "semitone bend uses the preset range rather than legacy midi_bend_range"
     );
 }

@@ -84,7 +84,7 @@ impl PreparedAdmission {
         for input in events.clone() {
             let offset = match input {
                 Vst3OrderedEvent::Midi(event) => {
-                    if event.channel > 15 {
+                    if oc_device_schema::midi::wire_to_channel(event.channel).is_none() {
                         return Err(Vst3ProcessLeaseError::InvalidBlock);
                     }
                     if !capabilities.supports_channel(event.channel) {
@@ -149,7 +149,9 @@ impl PreparedAdmission {
             };
             let pending = match event.message {
                 Vst3MidiMessage::NoteOn { key, velocity } => {
-                    if key > 127 || velocity > 127 {
+                    if !oc_device_schema::midi::is_seven_bit(key)
+                        || !oc_device_schema::midi::is_seven_bit(velocity)
+                    {
                         return Err(Vst3ProcessLeaseError::InvalidBlock);
                     }
                     if self.notes.active_count() >= self.active_limit
@@ -169,7 +171,9 @@ impl PreparedAdmission {
                     })
                 }
                 Vst3MidiMessage::NoteOff { key, velocity } => {
-                    if key > 127 || velocity > 127 {
+                    if !oc_device_schema::midi::is_seven_bit(key)
+                        || !oc_device_schema::midi::is_seven_bit(velocity)
+                    {
                         return Err(Vst3ProcessLeaseError::InvalidBlock);
                     }
                     let key = i16::from(key);
@@ -184,7 +188,9 @@ impl PreparedAdmission {
                     })
                 }
                 Vst3MidiMessage::PolyPressure { key, pressure } => {
-                    if key > 127 || pressure > 127 {
+                    if !oc_device_schema::midi::is_seven_bit(key)
+                        || !oc_device_schema::midi::is_seven_bit(pressure)
+                    {
                         return Err(Vst3ProcessLeaseError::InvalidBlock);
                     }
                     let key = i16::from(key);
@@ -197,7 +203,7 @@ impl PreparedAdmission {
                     })
                 }
                 Vst3MidiMessage::ControlChange { controller, value } => {
-                    if controller > 127 {
+                    if !oc_device_schema::midi::is_seven_bit(controller) {
                         return Err(Vst3ProcessLeaseError::InvalidBlock);
                     }
                     mapped(i16::from(controller), i32::from(value))?
@@ -217,7 +223,7 @@ impl PreparedAdmission {
                 Vst3MidiMessage::ChannelPressure { pressure } => mapped(128, i32::from(pressure))?,
                 Vst3MidiMessage::ProgramChange { program } => mapped(130, i32::from(program))?,
                 Vst3MidiMessage::NoteExpression { key, kind, value } => {
-                    if key > 127 {
+                    if !oc_device_schema::midi::is_seven_bit(key) {
                         return Err(Vst3ProcessLeaseError::InvalidBlock);
                     }
                     let note_id = self.notes.active_note_id(channel, i16::from(key));

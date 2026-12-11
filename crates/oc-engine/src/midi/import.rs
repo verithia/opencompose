@@ -617,16 +617,13 @@ fn import_with_profile(
                             ParamValue::Number(f64::from(program)),
                         ));
                     }
-                    if let Some(range) = unit.bend_range
-                        && (range - 2.0).abs() > f64::EPSILON
-                    {
-                        engine_params
-                            .push(("midi_bend_range".to_string(), ParamValue::Number(range)));
-                    }
 
                     let mut track = Track {
                         name: track_name.clone(),
-                        channel: unit.channel.map(|channel| channel + 1),
+                        channel: unit
+                            .channel
+                            .or(unit.primary_channel)
+                            .and_then(oc_dsl::midi::wire_to_channel),
                         instrument,
                         preset,
                         engine: None,
@@ -1325,7 +1322,6 @@ struct Unit {
     bends: Vec<BendTick>,
     pressures: Vec<PressureTick>,
     program: Option<u8>,
-    bend_range: Option<f64>,
     ignored: Vec<IgnoredEvent>,
     has_clock: bool,
     channel_events: bool,
@@ -1333,13 +1329,16 @@ struct Unit {
 
 impl Unit {
     fn is_drum(&self) -> bool {
-        self.channel.or(self.primary_channel) == Some(9)
+        self.channel.or(self.primary_channel) == Some(oc_dsl::midi::DRUM_WIRE_CHANNEL)
     }
 
     fn default_name(&self) -> String {
         if let Some(name) = &self.source_name {
             return if self.split {
-                let channel = self.channel.unwrap_or(0) + 1;
+                let channel = self
+                    .channel
+                    .and_then(oc_dsl::midi::wire_to_channel)
+                    .unwrap_or(oc_dsl::midi::DEFAULT_CHANNEL);
                 format!("{name} ch{channel}")
             } else {
                 name.clone()
@@ -1385,7 +1384,7 @@ impl Unit {
             channel: self
                 .channel
                 .or(self.primary_channel)
-                .map(|channel| channel + 1),
+                .and_then(oc_dsl::midi::wire_to_channel),
             program: self.program,
             program_name: self.program.map(gm::gm_program_name).map(str::to_string),
             preset: None,
@@ -1425,11 +1424,15 @@ fn make_units(
             });
         }
         if let Some(channel) = mapping.channel
-            && !(1..=16).contains(&channel)
+            && !oc_dsl::midi::is_channel(channel)
         {
             return Err(MidiError::InvalidMapping {
                 source_track: mapping.source_track,
-                message: format!("channel {channel} is outside 1..=16"),
+                message: format!(
+                    "channel {channel} is outside {}..={}",
+                    oc_dsl::midi::CHANNEL_MIN,
+                    oc_dsl::midi::CHANNEL_MAX
+                ),
             });
         }
     }
@@ -1461,14 +1464,15 @@ fn make_units(
                 .filter(|mapping| mapping.source_track == track.source_track)
             {
                 if let Some(channel) = mapping.channel {
-                    let channel = channel - 1;
-                    if channels.contains(&channel) {
+                    if let Some(channel) = oc_dsl::midi::channel_to_wire(channel)
+                        && channels.contains(&channel)
+                    {
                         split.insert(channel);
                     }
                 }
             }
-            if channels.len() > 1 && channels.contains(&9) {
-                split.insert(9);
+            if channels.len() > 1 && channels.contains(&oc_dsl::midi::DRUM_WIRE_CHANNEL) {
+                split.insert(oc_dsl::midi::DRUM_WIRE_CHANNEL);
             }
         }
         let ignored = track
@@ -1616,17 +1620,6 @@ fn build_unit(
                 .iter()
                 .find_map(|channel| track.programs.get(channel).copied())
         });
-    let bend_range = channel
-        .and_then(|channel| track.bend_ranges.get(&channel).copied())
-        .or_else(|| {
-            let mut ranges = channels
-                .iter()
-                .filter_map(|channel| track.bend_ranges.get(channel).copied());
-            let first = ranges.next()?;
-            ranges
-                .all(|range| (range - first).abs() < f64::EPSILON)
-                .then_some(first)
-        });
     let primary_channel = channel
         .or_else(|| {
             track
@@ -1651,7 +1644,6 @@ fn build_unit(
         bends,
         pressures,
         program,
-        bend_range,
         ignored,
         has_clock: track.has_clock && channel.is_none(),
         channel_events,
@@ -1659,7 +1651,7 @@ fn build_unit(
 }
 
 fn mapping_for<'a>(options: &'a ImportOptions, unit: &Unit) -> Option<&'a TrackMapping> {
-    let channel = unit.channel.map(|channel| channel + 1);
+    let channel = unit.channel.and_then(oc_dsl::midi::wire_to_channel);
     options
         .mappings
         .iter()

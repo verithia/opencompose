@@ -187,12 +187,7 @@ pub(super) fn dynamics_name_to_velocity(name: &str) -> Option<u8> {
     Dynamics::from_token(name).map(|dynamics| dynamics.to_velocity())
 }
 
-pub(super) fn cents_to_pitch_bend(cents: f64, range_semitones: f64) -> i16 {
-    let full_scale_cents = range_semitones.clamp(0.01, 96.0) * 100.0;
-    (cents / full_scale_cents * 8192.0)
-        .round()
-        .clamp(-8192.0, 8191.0) as i16
-}
+pub(super) use oc_dsl::midi::cents_to_pitch_bend;
 
 // ============================================================================
 // Utility

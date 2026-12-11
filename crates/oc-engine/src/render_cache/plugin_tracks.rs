@@ -368,8 +368,8 @@ pub(crate) fn queue_au_performance_command(
     offset: u32,
 ) -> Result<(), String> {
     use oc_dsl::performance::ChannelCommand;
-    if command.channel > 15
-        || matches!(command.message, ChannelCommand::PitchBend { value } if !(-8192..=8191).contains(&value))
+    if !oc_dsl::midi::is_wire_channel(command.channel)
+        || matches!(command.message, ChannelCommand::PitchBend { value } if !oc_dsl::midi::is_pitch_bend(value))
     {
         return Err("invalid AudioUnit performance message".into());
     }

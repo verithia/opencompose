@@ -2270,8 +2270,8 @@ impl AuInstance {
             return Err(MidiInputError::ProcessorFailed);
         }
         if !(0x80..0xf0).contains(&status)
-            || data1 > 127
-            || data2 > 127
+            || !oc_device_schema::midi::is_seven_bit(data1)
+            || !oc_device_schema::midi::is_seven_bit(data2)
             || (matches!(status & 0xf0, 0xc0 | 0xd0) && data2 != 0)
         {
             return Err(MidiInputError::InvalidMessage);

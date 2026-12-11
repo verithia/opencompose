@@ -4527,7 +4527,11 @@ impl Vst3Instance {
         velocity: u8,
         sample_offset: i32,
     ) -> bool {
-        if channel > 15 || key > 127 || velocity > 127 || sample_offset < 0 {
+        if !oc_device_schema::midi::is_wire_channel(channel)
+            || !oc_device_schema::midi::is_seven_bit(key)
+            || !oc_device_schema::midi::is_seven_bit(velocity)
+            || sample_offset < 0
+        {
             return false;
         }
         let channel = channel as i16;
@@ -4580,7 +4584,10 @@ impl Vst3Instance {
         value: i32,
         sample_offset: i32,
     ) -> bool {
-        if channel > 15 || !(0..=130).contains(&controller) || sample_offset < 0 {
+        if !oc_device_schema::midi::is_wire_channel(channel)
+            || !(0..=130).contains(&controller)
+            || sample_offset < 0
+        {
             return false;
         }
         let Some(ctrl) = self.controller.as_ref() else {
@@ -4668,7 +4675,10 @@ impl Vst3Instance {
         value: Vst3NoteExpressionValue,
         sample_offset: i32,
     ) -> Result<(), Vst3NoteExpressionError> {
-        if channel > 15 || note > 127 || sample_offset < 0 {
+        if !oc_device_schema::midi::is_wire_channel(channel)
+            || !oc_device_schema::midi::is_seven_bit(note)
+            || sample_offset < 0
+        {
             return Err(Vst3NoteExpressionError::InvalidAddress);
         }
         let value = value.normalized_for(kind)?;

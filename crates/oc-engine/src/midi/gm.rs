@@ -90,13 +90,7 @@ pub(crate) fn normalize_param(param: &str) -> String {
         .collect()
 }
 
-pub(crate) fn pitch_bend_to_semitones(raw: i16, range: f64) -> f64 {
-    f64::from(raw) / 8192.0 * range
-}
-
-pub(crate) fn semitones_to_pitch_bend(semitones: f64, range: f64) -> i16 {
-    (semitones / range * 8192.0).round().clamp(-8192.0, 8191.0) as i16
-}
+pub(crate) use oc_dsl::midi::{pitch_bend_to_semitones, semitones_to_pitch_bend};
 
 pub(crate) fn midi_key_signature(sharps_flats: i8, minor: bool) -> KeySignature {
     let (root, accidental) = key_spelling(sharps_flats, minor);

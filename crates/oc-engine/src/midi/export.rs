@@ -68,7 +68,8 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
                 EventKind::Program(program),
             ));
         }
-        let bend_range = bend_range(track);
+        let bend_range =
+            oc_dsl::preset::bend_range_semitones(&project.presets, track.preset.as_deref());
         if (bend_range - 2.0).abs() > f64::EPSILON
             && track
                 .automation()
@@ -269,9 +270,14 @@ fn assign_channels(
                 message: format!("channel override for missing track {}", assignment.track),
             });
         }
-        if !(1..=16).contains(&assignment.channel) {
+        if !oc_dsl::midi::is_channel(assignment.channel) {
             return Err(MidiError::InvalidExport {
-                message: format!("channel {} is outside 1..=16", assignment.channel),
+                message: format!(
+                    "channel {} is outside {}..={}",
+                    assignment.channel,
+                    oc_dsl::midi::CHANNEL_MIN,
+                    oc_dsl::midi::CHANNEL_MAX
+                ),
             });
         }
         assigned.insert(assignment.track, assignment.channel);
@@ -281,8 +287,21 @@ fn assign_channels(
         if assigned.contains_key(&index) {
             continue;
         }
-        let channel = if gm::is_drum_instrument(&project.tracks[index].instrument) {
-            10
+        let track = &project.tracks[index];
+        let channel = if let Some(channel) = track.channel {
+            if !oc_dsl::midi::is_channel(channel) {
+                return Err(MidiError::InvalidExport {
+                    message: format!(
+                        "channel {} is outside {}..={}",
+                        channel,
+                        oc_dsl::midi::CHANNEL_MIN,
+                        oc_dsl::midi::CHANNEL_MAX
+                    ),
+                });
+            }
+            channel
+        } else if gm::is_drum_instrument(&track.instrument) {
+            oc_dsl::midi::DRUM_CHANNEL
         } else {
             let channel = melodic_channel(melodic);
             melodic += 1;
@@ -294,11 +313,12 @@ fn assign_channels(
 }
 
 fn melodic_channel(index: usize) -> u8 {
-    let offset = index % 15;
-    if offset < 9 {
-        offset as u8 + 1
+    let offset = index % (usize::from(oc_dsl::midi::CHANNEL_MAX) - 1);
+    let channel = offset as u8 + oc_dsl::midi::CHANNEL_MIN;
+    if channel >= oc_dsl::midi::DRUM_CHANNEL {
+        channel + 1
     } else {
-        offset as u8 + 2
+        channel
     }
 }
 
@@ -319,17 +339,6 @@ fn track_program(track: &Track) -> Option<u8> {
     } else {
         gm::instrument_gm_program(&track.instrument)
     }
-}
-
-fn bend_range(track: &Track) -> f64 {
-    track
-        .engine_params
-        .iter()
-        .flatten()
-        .find(|(key, _)| key == "midi_bend_range")
-        .and_then(|(_, value)| value.as_f64())
-        .filter(|range| range.is_finite() && *range > 0.0)
-        .unwrap_or(2.0)
 }
 
 // ============================================================================
@@ -1339,7 +1348,7 @@ fn encode_track<'a>(
 }
 
 fn to_midly(kind: EventKind, channel: u8) -> Result<TrackEventKind<'static>, MidiError> {
-    let channel = u4_value(channel)?;
+    let channel = u4_channel(channel)?;
     Ok(match kind {
         EventKind::Tempo(micros) => TrackEventKind::Meta(MetaMessage::Tempo(u24_value(micros)?)),
         EventKind::TimeSignature(numerator, denominator) => {
@@ -1400,13 +1409,15 @@ fn delta_u28(delta: u64) -> Result<midly::num::u28, MidiError> {
     })
 }
 
-fn u4_value(value: u8) -> Result<midly::num::u4, MidiError> {
-    if !(1..=16).contains(&value) {
-        return Err(MidiError::InvalidExport {
-            message: format!("channel {value} is invalid"),
-        });
-    }
-    midly::num::u4::try_from(value.saturating_sub(1)).ok_or_else(|| MidiError::InvalidExport {
+fn u4_channel(channel: u8) -> Result<midly::num::u4, MidiError> {
+    let wire = oc_dsl::midi::channel_to_wire(channel).ok_or_else(|| MidiError::InvalidExport {
+        message: format!(
+            "channel {channel} is outside {}..={}",
+            oc_dsl::midi::CHANNEL_MIN,
+            oc_dsl::midi::CHANNEL_MAX
+        ),
+    })?;
+    midly::num::u4::try_from(wire).ok_or_else(|| MidiError::InvalidExport {
         message: "invalid MIDI channel".into(),
     })
 }

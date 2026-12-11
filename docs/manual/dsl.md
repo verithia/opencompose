@@ -806,7 +806,7 @@ Pad fields are `note`, `gain`, `pan`, `tune`, `cents`, `decay`, `release`,
 `instrument:` is `category/name` (`piano/acoustic_grand`, `drums/acoustic_kit`,
 `synth/lead_square`, `audio/clip`, …). A bare name is a drum-kit instrument.
 
-`channel:` (0–15) sets the MIDI channel for events derived from notes. `port:`
+`channel:` (1–16; canonical `ch:`) sets the MIDI channel for events derived from notes. `port:`
 (0-based) selects one of a plugin's declared MIDI ports, and `pair:` (0-based
 within that port) selects the stereo output pair the track reads; see
 [multi-output routing](../multi-output-routing.md).

@@ -1748,6 +1748,42 @@ fn import_export_import_preserves_notes_clock_and_cc() {
 }
 
 #[test]
+fn import_dsl_export_keeps_the_files_midi_channels() {
+    let fixture = standard_fixture();
+    let first = import(&fixture);
+    assert_eq!(
+        first
+            .project
+            .tracks
+            .iter()
+            .map(|track| track.channel)
+            .collect::<Vec<_>>(),
+        vec![Some(1), Some(3)],
+        "the source file's wire channels 0 and 2 become public 1 and 3"
+    );
+    let dsl = oc_dsl::serialize(&first.project);
+    assert!(dsl.contains("ch: 1"), "{dsl}");
+    assert!(dsl.contains("ch: 3"), "{dsl}");
+    let reopened = oc_dsl::parse(&dsl).expect("DSL reparses");
+    oc_dsl::validate(&reopened).expect("DSL validates");
+    let exported = export_smf(&reopened, &ExportOptions::default()).unwrap();
+    let smf = Smf::parse(&exported.bytes).unwrap();
+    let mut channels = std::collections::BTreeSet::new();
+    for track in &smf.tracks {
+        for event in track {
+            if let TrackEventKind::Midi { channel, .. } = event.kind {
+                channels.insert(channel.as_int());
+            }
+        }
+    }
+    assert_eq!(
+        channels,
+        [0, 2].into_iter().collect(),
+        "export keeps the original file's wire channels"
+    );
+}
+
+#[test]
 fn import_and_export_are_deterministic() {
     let fixture = standard_fixture();
     let first = import(&fixture);

@@ -521,7 +521,7 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 
 `instrument:` 写作 `category/name`（`piano/acoustic_grand`、`drums/acoustic_kit`、`synth/lead_square`、`audio/clip` 等）。裸名称表示鼓组乐器。
 
-`channel:`（0–15）设置由音符生成的事件所用的 MIDI 通道。`port:`（从 0 开始）选择插件声明的某个 MIDI 端口，`pair:`（在该端口内从 0 开始）选择轨道读取的立体声输出对；见[多输出路由](../../multi-output-routing.html)（英文）。
+`channel:`（1–16；规范拼写为 `ch:`）设置由音符生成的事件所用的 MIDI 通道。`port:`（从 0 开始）选择插件声明的某个 MIDI 端口，`pair:`（在该端口内从 0 开始）选择轨道读取的立体声输出对；见[多输出路由](../../multi-output-routing.html)（英文）。
 
 轨道头不接受 `engine:`。引擎由乐器和预设决定，所以轨道头会以解析错误拒绝这个字段，不会存下一个无用的覆盖值。`engine_params: {key: value}` 向乐器传递每条轨道的覆盖设置，SoundFont 播放器从中读取 `dynamic_layers: off`（见[力度与渐强渐弱](#dynamics-and-hairpins)）。
 
