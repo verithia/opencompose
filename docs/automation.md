@@ -608,8 +608,9 @@ A target names a `track` and a `param`. `param` is an engine parameter key or a
 hosted plugin parameter name; quote it when it contains spaces. `smoothing:` is
 optional and in milliseconds.
 
-In a lane link, `param: fx1.ParameterName` targets a mixer effect, and
-`track:` names the track or bus that owns it. One recorded motion can, for
+In a lane link, `target: <address>` names a mixer effect, for example
+`target: bus(echo_left).fx1.Feedback`. A track owner can still use the legacy
+`track: <name>, param: fx1.ParameterName` pair. One recorded motion can, for
 example, drive inserts on two parallel returns:
 
 ```ocp

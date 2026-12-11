@@ -438,11 +438,11 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 - `macro(<n>)`，OpenSynth 的八个宏之一。
 - `lane(<track>, <param>)`，一条自动化通道，其归一化值成为控制值。
 
-每个 `->` 行指定 `track:`、`param:` 和 `formula:`，可以再加 `smoothing:`。公式有 `linear`、`inverted`、`exponential`、`logarithmic`、`midi_unit` 和 `midi_centered`。平滑为零时直接跳到新值，所以没有 `smoothing:` 的行表现得像阶跃自动化。
+每个 `->` 行指定一个目标和一个 `formula:`，可以再加 `smoothing:`。片段、总线、主输出或预设目标写成 `target: <address>`（例如 `target: bus(return).fx1.high_cut_freq`）；轨道拥有的目标仍可使用旧写法 `track:` 加 `param:`。公式有 `linear`、`inverse`、`exponential`、`logarithmic`、`midi_unit` 和 `midi_centered`。平滑为零时直接跳到新值，所以没有 `smoothing:` 的行表现得像阶跃自动化。
 
 控制值每个块归一化一次。之后每个目标应用自己的公式，并推进自己的单极点平滑器。`midi_unit` 和 `midi_centered` 读取原始的 0…127 值，因此 CC 动作和宏动作可以在相同范围内驱动同一个参数。
 
-`lane(…)` 链接也可以在播放和导出中驱动轨道或总线上的效果器。在 `track:` 中写所属对象的名称，用 `param: fxN.ParameterName` 选择插入效果。效果器在每个采样上收到整形后的通道值，并应用自己的平滑。在公式之后加 `mapping(...)`，即可把 0 到 1 的值换算成参数的单位。公式和支持的目标见[控制链接](../automation.md#control-links)。
+`lane(…)` 链接也可以在播放和导出中驱动轨道或总线上的效果器。用 `target:` 指定效果器地址，例如 `target: bus(return).fx1.high_cut_freq`；由轨道拥有的效果器仍可使用旧写法 `track: lead, param: fx1.factor`。效果器在每个采样上收到整形后的通道值，并应用自己的平滑。在公式之后加 `mapping(...)`，即可把 0 到 1 的值换算成参数的单位。公式和支持的目标见[控制链接](../automation.md#control-links)。
 
 ## 预设 {#presets}
 

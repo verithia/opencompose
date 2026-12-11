@@ -673,10 +673,13 @@ several parameters, each with its own mapping and smoothing:
 - `lane(<track>, <param>)`, an automation lane whose normalized value becomes
   the control.
 
-Each `->` row names a `track:`, a `param:` and a `formula:`, and may add
-`smoothing:`. The formulas are `linear`, `inverted`, `exponential`,
-`logarithmic`, `midi_unit` and `midi_centered`. Zero smoothing jumps straight to
-the new value, so a row without `smoothing:` behaves like step automation.
+Each `->` row names one target and a `formula:`, and may add `smoothing:`.
+Write `target: <address>` for a clip, bus, master or preset target (for example
+`target: bus(return).fx1.high_cut_freq`); a track owner can still use the
+legacy `track:` plus `param:` pair. The formulas are `linear`, `inverse`,
+`exponential`, `logarithmic`, `midi_unit` and `midi_centered`. Zero smoothing
+jumps straight to the new value, so a row without `smoothing:` behaves like
+step automation.
 
 The control is normalized once per block. Each target then applies its own
 formula and advances its own one-pole smoother. `midi_unit` and
@@ -684,10 +687,11 @@ formula and advances its own one-pole smoother. `midi_unit` and
 can drive the same parameter over the same range.
 
 A `lane(…)` link can also drive an effect on a track or bus, in playback and
-export. Give the owner's name in `track:` and pick the insert with
-`param: fxN.ParameterName`. The effect receives the shaped lane value at every
-sample and applies its own smoothing. Add `mapping(...)` after the formula to
-turn the 0 to 1 value into the parameter's unit. See
+export. Address the effect with `target:`, for example
+`target: bus(return).fx1.high_cut_freq`; a track-owned effect can still use the
+legacy `track: lead, param: fx1.factor` pair. The effect receives the shaped
+lane value at every sample and applies its own smoothing. Add `mapping(...)`
+after the formula to turn the 0 to 1 value into the parameter's unit. See
 [Control links](../automation.md#control-links) for the formulas and which
 targets are supported.
 

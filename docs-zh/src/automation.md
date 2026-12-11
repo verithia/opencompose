@@ -338,7 +338,7 @@ Nothing was recorded: automation write is off.
 
 目标指定一个 `track` 和一个 `param`。`param` 是引擎参数键或托管插件参数名；含空格时要加引号。`smoothing:` 可选，单位为毫秒。
 
-在自动化轨道链接中，`param: fx1.ParameterName` 指向混音器上的效果器，`track:` 给出拥有它的轨道或总线。例如，一段录下的动作可以同时驱动两条并行返回总线上的插入效果：
+在自动化轨道链接中，`target: <address>` 指向混音器上的效果器，例如 `target: bus(echo_left).fx1.Feedback`。由轨道拥有的效果器仍可使用旧写法 `track: <name>, param: fx1.ParameterName`。例如，一段录下的动作可以同时驱动两条并行返回总线上的插入效果：
 
 ```ocp
 @control_link echo_feedback
