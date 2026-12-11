@@ -129,7 +129,7 @@ fn add_bus_is_one_undo_entry_and_round_trips_through_ocp() {
         1,
         "one node addition, one undo entry"
     );
-    assert_eq!(bus(&inner.project, "glue").routes, vec!["master"]);
+    assert_eq!(bus(&inner.project, "glue").routes(), vec!["master"]);
 
     let reopened = oc_dsl::parse(&inner.dsl_source).unwrap();
     assert_eq!(reopened, inner.project, "the new bus survives save/load");
@@ -137,7 +137,7 @@ fn add_bus_is_one_undo_entry_and_round_trips_through_ocp() {
     inner.undo.undo(&mut inner.project).unwrap();
     assert!(inner.project.buses.iter().all(|bus| bus.name != "glue"));
     inner.undo.redo(&mut inner.project).unwrap();
-    assert_eq!(bus(&inner.project, "glue").routes, vec!["master"]);
+    assert_eq!(bus(&inner.project, "glue").routes(), vec!["master"]);
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn rerouted_delete_returns_outputs_to_master_and_drops_edges_into_the_bus() {
     assert_eq!(project.tracks[1].mix.sends.len(), 1);
     assert_eq!(project.tracks[1].mix.sends[0].target, "glue");
     assert_eq!(
-        bus(&project, "glue").routes,
+        bus(&project, "glue").routes(),
         vec!["master"],
         "a bus left with no route is written back to master"
     );
@@ -228,7 +228,7 @@ fn set_send_target_moves_one_send_and_keeps_its_level_tap_and_pan() {
 @bus delay
   routes: [master]
 @track a | instrument: piano/acoustic_grand
-  mix: | send(space: 50%, pre, pan: -0.4), send(glue: 20%)
+  mix: | send(space: {level: 50%, tap: pre, pan: -0.4}), send(glue: 20%)
 "#,
     );
 
@@ -270,7 +270,7 @@ fn set_send_target_is_one_undo_entry_and_round_trips() {
 @bus glue
   routes: [master]
 @track a | instrument: piano/acoustic_grand
-  mix: | send(space: 50%, pre, pan: -0.4)
+  mix: | send(space: {level: 50%, tap: pre, pan: -0.4})
 "#,
     );
     let old_project = inner.project.clone();
@@ -294,7 +294,7 @@ fn set_send_target_is_one_undo_entry_and_round_trips() {
 
     let text = inner.dsl_source.clone();
     assert!(
-        text.contains("send(glue: 50%, pre, pan: -0.4)"),
+        text.contains("send(glue: {level: 50%, tap: pre, pan: -0.4})"),
         "serialized send lost its tap or pan:\n{text}"
     );
     let reopened = oc_dsl::parse(&text).unwrap();
@@ -376,7 +376,7 @@ fn a_bus_addition_and_send_repoint_render_like_the_hand_written_project() {
         "main output was not written:\n{serialized}"
     );
     assert!(
-        serialized.contains("send(glue: 25%, pre, pan: -0.5)"),
+        serialized.contains("send(glue: {level: 25%, tap: pre, pan: -0.5})"),
         "send re-point lost level, tap or pan:\n{serialized}"
     );
 
@@ -399,7 +399,7 @@ fn a_bus_addition_and_send_repoint_render_like_the_hand_written_project() {
   routes: [master]
 
 @track a | preset: tone, instrument: synth/lead_square
-  mix: | output: glue, send(glue: 25%, pre, pan: -0.5)
+  mix: | output: glue, send(glue: {level: 25%, tap: pre, pan: -0.5})
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#,

@@ -6,6 +6,7 @@
 
 use tauri::State;
 
+use oc_dsl::address::{Address, EffectSelector, ParameterIdentity, SchemaPath};
 use oc_dsl::ast::{ControlLink, ControlLinkSource, ControlLinkTarget, LinkFormula};
 
 use super::shared::{ProjectSnapshot, resync_chain_with_undo, resync_with_undo, snapshot};
@@ -32,6 +33,15 @@ pub(crate) fn add_control_link_target_inner(
 ) -> Result<(), String> {
     target.track = target.track.trim().to_string();
     target.param = target.param.trim().to_string();
+    if target.address.is_none()
+        && inner
+            .project
+            .buses
+            .iter()
+            .any(|bus| bus.name == target.track)
+    {
+        target.address = typed_bus_target(&target.track, &target.param);
+    }
     validate_target(inner, &source, &target)?;
     let mixer_target = target.is_mixer_effect_target(&source);
     let old_project = inner.project.clone();
@@ -207,6 +217,34 @@ fn validate_target(
         ));
     }
     target.validate_value_mapping(source)
+}
+
+fn typed_bus_target(track: &str, param: &str) -> Option<Address> {
+    let (effect_text, parameter) = oc_dsl::automation::effect_lane(param)?;
+    let effect = if let Some(digits) = effect_text.strip_prefix("fx") {
+        if digits.is_empty() {
+            None
+        } else if let Some(label) = digits
+            .strip_prefix('(')
+            .and_then(|text| text.strip_suffix(')'))
+        {
+            Some(EffectSelector::Label(label.trim_matches('"').to_string()))
+        } else {
+            digits
+                .parse::<usize>()
+                .ok()
+                .filter(|index| *index > 0)
+                .map(EffectSelector::Position)
+        }
+    } else {
+        None
+    }?;
+    let path = SchemaPath::new(parameter.split('.').map(str::to_string).collect()).ok()?;
+    Some(Address::BusEffect {
+        bus: track.to_string(),
+        effect,
+        parameter: ParameterIdentity::SchemaPath(path),
+    })
 }
 
 fn find_link(links: &[ControlLink], source: &ControlLinkSource) -> Option<usize> {

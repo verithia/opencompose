@@ -53,6 +53,26 @@ pub(crate) fn validation_path(error: &ValidationError) -> String {
         ValidationError::UnknownPreset { owner, .. } => owner.clone(),
         ValidationError::UnknownRoute { bus, .. } => format!("bus:{bus}"),
         ValidationError::InvalidValue { field, .. } => field.clone(),
+        ValidationError::AutomationOverlap { path, .. } => path.clone(),
         _ => "project".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_errors_keep_the_resolved_owner_path() {
+        let source = "@project\n@bus hall\n  effects:\n    - gain: factor=1\n  automation: bus(hall).fx1.factor [1:1 - 3:1] {1:1=1}\n  automation: bus(hall).fx1.factor [2:1 - 4:1] {2:1=0.5}\n";
+        let project = oc_dsl::parse(source).unwrap();
+        let report = validate_project(&project);
+        let overlap = report
+            .errors
+            .iter()
+            .find(|message| message.message.contains("Automation overlap"))
+            .unwrap_or_else(|| panic!("missing overlap: {:?}", report.errors));
+        assert_eq!(overlap.path, "bus:hall");
+        assert!(!report.valid);
     }
 }

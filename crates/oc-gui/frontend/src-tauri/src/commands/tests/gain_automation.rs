@@ -40,7 +40,7 @@ fn gain_envelope_replace_uses_existing_owners_and_one_undo_without_changing_stag
             ast::ParamValue::Number(0.75)
         );
         assert_eq!(inner.project.tracks.len(), before.tracks.len());
-        assert_eq!(inner.project.buses[0].routes, before.buses[0].routes);
+        assert_eq!(inner.project.buses[0].routes(), before.buses[0].routes());
         assert_eq!(inner.undo.undo_entries().len(), 1);
         inner.undo.undo(&mut inner.project).unwrap();
         assert_eq!(inner.project, before);

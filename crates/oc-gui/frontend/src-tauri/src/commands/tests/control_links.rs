@@ -44,6 +44,7 @@ fn lane_link_to_bus_preserves_the_value_mapping_when_retuned() {
         param: "fx1.factor".into(),
     };
     let mut row = target("Return", "fx1.factor");
+    row.address = Some(oc_dsl::address::parse_address("bus(Return).fx1.factor").unwrap());
     row.value_mapping = Some(AutomationValueMapping {
         scale: 2.0,
         ..Default::default()
@@ -78,6 +79,7 @@ fn midi_cc_link_to_bus_round_trips_through_learn_and_remove() {
     .unwrap();
     let midi = cc(74);
     let mut row = target("Return", "fx1.factor");
+    row.address = Some(oc_dsl::address::parse_address("bus(Return).fx1.factor").unwrap());
     row.value_mapping = Some(AutomationValueMapping {
         scale: 2.0,
         ..Default::default()

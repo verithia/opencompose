@@ -1127,11 +1127,13 @@ pub(crate) fn apply_add_bus(
     }
     project.buses.push(ast::Bus {
         routes_explicit: !routes.is_empty(),
-        route_entries: Vec::new(),
+        route_entries: routes
+            .iter()
+            .map(|route| oc_dsl::address::RouteEntry::plain_name(route))
+            .collect(),
         gain_automation: Vec::new(),
         automation: Vec::new(),
         name: name.clone(),
-        routes,
         effects: vec![],
         volume_db: 0.0,
         mute: false,
@@ -1207,7 +1209,7 @@ pub(crate) fn set_bus_routes_in_project(
         .iter_mut()
         .find(|bus| bus.name == name)
         .expect("bus existence checked")
-        .routes = routes;
+        .set_routes(routes);
     if let Err(errors) = oc_dsl::validate(&candidate)
         && let Some(error) = errors
             .into_iter()
@@ -1279,7 +1281,20 @@ pub(crate) fn bus_usage(project: &ast::Project, name: &str) -> Result<BusUsage, 
         bus_routes: project
             .buses
             .iter()
-            .filter(|bus| bus.name != name && bus.routes.iter().any(|route| route == name))
+            .filter(|bus| {
+                bus.name != name
+                    && bus
+                        .route_entries
+                        .iter()
+                        .any(|entry| match &entry.destination {
+                            oc_dsl::address::RouteDestination::Bus(target) => target == name,
+                            oc_dsl::address::RouteDestination::Sidechain {
+                                owner: oc_dsl::address::SidechainOwner::Bus(target),
+                                ..
+                            } => target == name,
+                            _ => false,
+                        })
+            })
             .map(|bus| bus.name.clone())
             .collect(),
     })
@@ -1338,11 +1353,18 @@ pub(crate) fn remove_bus_references(project: &mut ast::Project, name: &str) -> R
         track.mix.sends.retain(|send| send.target != name);
     }
     for bus in &mut project.buses {
-        let before = bus.routes.len();
-        bus.routes.retain(|route| route != name);
+        let before = bus.route_entries.len();
+        bus.route_entries.retain(|entry| match &entry.destination {
+            oc_dsl::address::RouteDestination::Bus(target) => target != name,
+            oc_dsl::address::RouteDestination::Sidechain {
+                owner: oc_dsl::address::SidechainOwner::Bus(target),
+                ..
+            } => target != name,
+            _ => true,
+        });
         // Removing the last route would silently fall back to master; write it.
-        if bus.routes.is_empty() && before > 0 {
-            bus.routes.push("master".to_string());
+        if bus.route_entries.is_empty() && before > 0 {
+            bus.set_routes(vec!["master".to_string()]);
         }
     }
     Ok(())

@@ -115,11 +115,10 @@ fn test_apply_bus_mix_updates_only_the_named_bus() {
     project.buses = vec![
         ast::Bus {
             routes_explicit: false,
-            route_entries: Vec::new(),
+            route_entries: vec![oc_dsl::address::RouteEntry::plain_name("master")],
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "reverb".to_string(),
-            routes: vec!["master".to_string()],
             effects: vec![],
             volume_db: 0.0,
             mute: false,
@@ -128,11 +127,10 @@ fn test_apply_bus_mix_updates_only_the_named_bus() {
         },
         ast::Bus {
             routes_explicit: false,
-            route_entries: Vec::new(),
+            route_entries: vec![oc_dsl::address::RouteEntry::plain_name("master")],
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "delay".to_string(),
-            routes: vec!["master".to_string()],
             effects: vec![],
             volume_db: 0.0,
             mute: false,
@@ -185,11 +183,10 @@ fn test_remove_bus_references_cleans_tracks_and_bus_routes() {
     project.buses = vec![
         ast::Bus {
             routes_explicit: false,
-            route_entries: Vec::new(),
+            route_entries: vec![oc_dsl::address::RouteEntry::plain_name("master")],
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "reverb".to_string(),
-            routes: vec!["master".to_string()],
             effects: vec![],
             volume_db: 0.0,
             mute: false,
@@ -198,11 +195,13 @@ fn test_remove_bus_references_cleans_tracks_and_bus_routes() {
         },
         ast::Bus {
             routes_explicit: false,
-            route_entries: Vec::new(),
+            route_entries: vec![
+                oc_dsl::address::RouteEntry::plain_name("reverb"),
+                oc_dsl::address::RouteEntry::plain_name("master"),
+            ],
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "delay".to_string(),
-            routes: vec!["reverb".to_string(), "master".to_string()],
             effects: vec![],
             volume_db: 0.0,
             mute: false,
@@ -215,7 +214,7 @@ fn test_remove_bus_references_cleans_tracks_and_bus_routes() {
 
     assert_eq!(project.buses.len(), 1);
     assert_eq!(project.buses[0].name, "delay");
-    assert_eq!(project.buses[0].routes, vec!["master"]);
+    assert_eq!(project.buses[0].routes(), vec!["master"]);
     assert_eq!(project.tracks[0].mix.sends.len(), 1);
     assert_eq!(project.tracks[0].mix.sends[0].target, "delay");
 }
@@ -225,11 +224,10 @@ fn test_remove_bus_references_rejects_unknown_bus_without_mutation() {
     let mut project = default_project();
     project.buses.push(ast::Bus {
         routes_explicit: false,
-        route_entries: Vec::new(),
+        route_entries: vec![oc_dsl::address::RouteEntry::plain_name("master")],
         gain_automation: Vec::new(),
         automation: Vec::new(),
         name: "reverb".to_string(),
-        routes: vec!["master".to_string()],
         effects: vec![],
         volume_db: 0.0,
         mute: false,
@@ -251,11 +249,10 @@ fn test_set_bus_routes_accepts_dag_and_rejects_cycle_without_mutation() {
     project.buses = vec![
         ast::Bus {
             routes_explicit: false,
-            route_entries: Vec::new(),
+            route_entries: vec![oc_dsl::address::RouteEntry::plain_name("master")],
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "room".to_string(),
-            routes: vec!["master".to_string()],
             effects: vec![],
             volume_db: 0.0,
             mute: false,
@@ -264,11 +261,10 @@ fn test_set_bus_routes_accepts_dag_and_rejects_cycle_without_mutation() {
         },
         ast::Bus {
             routes_explicit: false,
-            route_entries: Vec::new(),
+            route_entries: vec![oc_dsl::address::RouteEntry::plain_name("master")],
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "glue".to_string(),
-            routes: vec!["master".to_string()],
             effects: vec![],
             volume_db: 0.0,
             mute: false,
@@ -278,7 +274,7 @@ fn test_set_bus_routes_accepts_dag_and_rejects_cycle_without_mutation() {
     ];
 
     set_bus_routes_in_project(&mut project, "room", vec!["glue".to_string()]).unwrap();
-    assert_eq!(project.buses[0].routes, vec!["glue"]);
+    assert_eq!(project.buses[0].routes(), vec!["glue"]);
     let before = project.clone();
     let error =
         set_bus_routes_in_project(&mut project, "glue", vec!["room".to_string()]).unwrap_err();
@@ -292,11 +288,10 @@ fn test_send_mutations_reject_a_cyclic_bus_graph() {
     project.buses = vec![
         ast::Bus {
             routes_explicit: false,
-            route_entries: Vec::new(),
+            route_entries: vec![oc_dsl::address::RouteEntry::plain_name("glue")],
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "room".to_string(),
-            routes: vec!["glue".to_string()],
             effects: vec![],
             volume_db: 0.0,
             mute: false,
@@ -305,11 +300,10 @@ fn test_send_mutations_reject_a_cyclic_bus_graph() {
         },
         ast::Bus {
             routes_explicit: false,
-            route_entries: Vec::new(),
+            route_entries: vec![oc_dsl::address::RouteEntry::plain_name("master")],
             gain_automation: Vec::new(),
             automation: Vec::new(),
             name: "glue".to_string(),
-            routes: vec!["master".to_string()],
             effects: vec![],
             volume_db: 0.0,
             mute: false,
@@ -319,10 +313,10 @@ fn test_send_mutations_reject_a_cyclic_bus_graph() {
     ];
     assert!(routing_cycle_error(&project).is_none());
 
-    project.buses[1].routes = vec!["room".to_string()];
+    project.buses[1].set_routes(vec!["room".to_string()]);
     let error = routing_cycle_error(&project).expect("cycle must be reported");
     assert!(error.contains("cycle"), "unexpected error: {error}");
-    project.buses[1].routes = vec!["master".to_string()];
+    project.buses[1].set_routes(vec!["master".to_string()]);
     assert!(routing_cycle_error(&project).is_none());
 }
 

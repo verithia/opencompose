@@ -1525,8 +1525,8 @@ fn bus_edges(
     let mut successors = vec![Vec::new(); project.buses.len()];
     let mut predecessors = vec![Vec::new(); project.buses.len()];
     for (source, bus) in project.buses.iter().enumerate() {
-        for route in &bus.routes {
-            if let Some(&target) = index.get(route.as_str()) {
+        for route in bus.route_target_names() {
+            if let Some(&target) = index.get(route) {
                 successors[source].push(target);
                 predecessors[target].push(source);
             }
@@ -2214,7 +2214,7 @@ impl AudioGraph {
                 BusNode {
                     chain,
                     buffer: Vec::new(), // allocated per render call
-                    routes: bus.routes.clone(),
+                    routes: bus.routes(),
                     gain: db_to_linear(bus.volume_db) as f32,
                     audible: buses_audible.get(index).copied().unwrap_or(false),
                 },
@@ -3700,9 +3700,7 @@ fn reject_bus_routing_cycles(project: &Project) -> Result<(), String> {
         .map(|bus| {
             (
                 bus.name.as_str(),
-                bus.routes
-                    .iter()
-                    .map(String::as_str)
+                bus.route_target_names()
                     .filter(|target| *target != "master")
                     .collect(),
             )

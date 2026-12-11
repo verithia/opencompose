@@ -384,7 +384,7 @@ mod tests {
 @control_link linked
   from: lane(feeder, "fx1.factor")
   -> track: left, param: fx1.factor, formula: linear
-  -> track: return, param: fx1.factor, formula: inverted
+  -> target: bus(return).fx1.factor, formula: inverse
 "#;
 
     fn project() -> Project {
@@ -461,7 +461,7 @@ mod tests {
             .replace("lane(feeder, \"fx1.factor\")", "cc(74, 2)")
             .replace("formula: linear\n", "formula: midi_unit\n")
             .replace(
-                "formula: inverted\n",
+                "formula: inverse\n",
                 "formula: midi_centered, mapping(linear, scale=2)\n",
             );
         let project = oc_dsl::parse(&source).unwrap();
@@ -653,8 +653,8 @@ mod tests {
     #[test]
     fn link_mapping_converts_the_formula_result_before_writing_effect_units() {
         let authored = SOURCE.replace(
-            "formula: inverted",
-            "formula: inverted, mapping(linear, scale=2, offset=0.25)",
+            "formula: inverse",
+            "formula: inverse, mapping(linear, scale=2, offset=0.25)",
         );
         let project = oc_dsl::parse(&authored).unwrap();
         oc_dsl::validate(&project).unwrap();
