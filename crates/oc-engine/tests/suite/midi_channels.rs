@@ -117,6 +117,46 @@ fn public_channels_convert_to_wire_at_the_playback_boundary() {
 }
 
 #[test]
+fn phrase_note_and_hit_channels_convert_at_the_playback_boundary() {
+    let source = r#"@project "channels"
+  tempo: 120
+@track lead | instrument: synth/lead_saw, ch: 1
+  @phrase p [1:1 - 2:1] | ch: 3
+    C4 q ff
+    @1 D4 q ff ch=4
+@track kit | instrument: drums/electronic
+  @pattern beat [1:1 - 2:1]
+    kick 1:0 ff ch=5
+    snare 1:1 ff
+"#;
+    let project = oc_dsl::parse(source).expect("project parses");
+    let events = try_interpret(&project, &InterpretSettings::default()).expect("render events");
+    let note_channels: Vec<(u8, u8)> = events
+        .into_iter()
+        .filter_map(|event| match event.event {
+            InterpretedMessage::NoteOn { channel, note, .. } => Some((note, channel)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        note_channels.contains(&(60, 2)),
+        "phrase ch: 3 -> wire 2 (phrase override wins over track ch: 1)"
+    );
+    assert!(
+        note_channels.contains(&(62, 3)),
+        "note ch=4 -> wire 3 (per-event override wins over phrase ch: 3)"
+    );
+    assert!(
+        note_channels.contains(&(36, 4)),
+        "hit ch=5 -> wire 4 (per-event drum hit override)"
+    );
+    assert!(
+        note_channels.contains(&(38, 9)),
+        "unset drum hit follows the track default public 10 -> wire 9"
+    );
+}
+
+#[test]
 fn export_keeps_public_channel_spelling_and_writes_wire_indices() {
     let source = r#"@project "channels"
   tempo: 120
@@ -159,12 +199,64 @@ fn export_keeps_public_channel_spelling_and_writes_wire_indices() {
 }
 
 #[test]
+fn export_skips_authored_channels_and_honours_phrase_and_note_channels() {
+    let source = r#"@project "channels"
+  tempo: 120
+@track authored | instrument: synth/lead_saw, ch: 1
+  @phrase p [1:1 - 2:1]
+    C4 q ff
+@track unset | instrument: synth/lead_saw
+  @phrase p [1:1 - 2:1]
+    D4 q ff
+@track phrase_override | instrument: synth/lead_saw, ch: 16
+  @phrase p [1:1 - 2:1] | ch: 3
+    E4 q ff
+    @1 F4 q ff ch=4
+"#;
+    let project = oc_dsl::parse(source).expect("project parses");
+    let result = export_smf(&project, &ExportOptions::default()).expect("export succeeds");
+    let smf = midly::Smf::parse(&result.bytes).expect("bytes are a valid SMF");
+    let mut note_channels = std::collections::BTreeMap::new();
+    for track in &smf.tracks {
+        for event in track {
+            if let TrackEventKind::Midi { channel, message } = event.kind
+                && let MidiMessage::NoteOn { key, .. } = message
+            {
+                note_channels.insert(u8::from(key), u8::from(channel));
+            }
+        }
+    }
+    assert_eq!(note_channels.get(&60), Some(&0), "authored track ch: 1");
+    assert_eq!(
+        note_channels.get(&62),
+        Some(&1),
+        "unset track avoids authored ch: 1 and gets public 2 -> wire 1"
+    );
+    assert_eq!(note_channels.get(&64), Some(&2), "phrase ch: 3 -> wire 2");
+    assert_eq!(note_channels.get(&65), Some(&3), "note ch=4 -> wire 3");
+    let mut reported: Vec<(String, u8)> = result
+        .report
+        .written
+        .iter()
+        .map(|track| (track.name.clone(), track.channel))
+        .collect();
+    reported.sort();
+    assert_eq!(
+        reported,
+        vec![
+            ("authored".to_string(), 1),
+            ("phrase_override".to_string(), 16),
+            ("unset".to_string(), 2),
+        ]
+    );
+}
+
+#[test]
 fn export_uses_preset_bend_range_as_the_one_source() {
     let source = r#"@project "bend range"
   tempo: 120
 @preset lead | source: builtin, plugin: "builtin.open_synth", bend_range: 12
 @track lead | preset: lead, instrument: synth/lead
-  engine_params: { midi_bend_range: 5 }
   @phrase p [1:1 - 2:1]
     C4 q ff
   automation: pitch_bend {1:1=-2, 2:1=2}
@@ -193,6 +285,6 @@ fn export_uses_preset_bend_range_as_the_one_source() {
     assert_eq!(
         bends,
         vec![-1365, 1365],
-        "semitone bend uses the preset range rather than legacy midi_bend_range"
+        "semitone bend uses the preset range"
     );
 }

@@ -48,8 +48,6 @@ impl AssignmentOrigin<'_> {
 pub enum KnownEngineConsumer {
     /// Exact track.engine_params key consumed by MIDI import/export.
     MidiProgram,
-    /// Exact track.engine_params key consumed by MIDI import/export.
-    MidiBendRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +105,10 @@ pub enum HostedInputError {
         #[source]
         source: ParameterErrorKind,
     },
+    #[error(
+        "{origin} parameter 'midi_bend_range' is no longer accepted; set the preset's bend_range: instead"
+    )]
+    LegacyMidiBendRange { origin: String },
 }
 
 fn annotate(
@@ -123,11 +125,6 @@ fn annotate(
             "midi_program" => {
                 return Ok(AssignmentAnnotation::Engine(
                     KnownEngineConsumer::MidiProgram,
-                ));
-            }
-            "midi_bend_range" => {
-                return Ok(AssignmentAnnotation::Engine(
-                    KnownEngineConsumer::MidiBendRange,
                 ));
             }
             _ => {}
@@ -148,6 +145,11 @@ pub fn assemble_hosted_parameters<'a>(
             .map_err(HostedInputError::PresetResolution)?;
     let mut authored = Vec::new();
     let mut push = |name: &'a str, value: &'a ParamValue, origin: AssignmentOrigin<'a>| {
+        if matches!(origin, AssignmentOrigin::TrackOverride(_)) && name == "midi_bend_range" {
+            return Err(HostedInputError::LegacyMidiBendRange {
+                origin: origin.describe(),
+            });
+        }
         let annotation = annotate(input.format, name, value, origin).map_err(|source| {
             HostedInputError::HostParameter {
                 origin: origin.describe(),

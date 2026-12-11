@@ -121,12 +121,16 @@ pub(super) fn interpret_phrase(
             note_event
         };
 
-        let note_channel = settings
-            .mpe
-            .as_ref()
-            .and_then(|mpe| mpe.channel_for_note(note_ordinal))
-            .or_else(|| profile.mpe_channel_for_note(note_ordinal))
-            .unwrap_or(channel);
+        let note_channel = if let Some(public) = note_event.channel {
+            public_to_wire_channel(public)?
+        } else {
+            settings
+                .mpe
+                .as_ref()
+                .and_then(|mpe| mpe.channel_for_note(note_ordinal))
+                .or_else(|| profile.mpe_channel_for_note(note_ordinal))
+                .unwrap_or(channel)
+        };
         let mut velocity = hairpin_levels
             .get(&note_ordinal)
             .copied()
@@ -453,7 +457,7 @@ fn emit_pedal_lift(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interpret_pattern(
     pattern: &Pattern,
-    _channel: u8,
+    channel: u8,
     track_index: usize,
     track_name: &str,
     clock: &oc_dsl::timing::ProjectClock,
@@ -498,6 +502,11 @@ pub(super) fn interpret_pattern(
                 drum_to_profile_or_gm_note(&hit.drum, hit.articulation, profile, track_name)
             });
             let velocity = apply_drum_articulation_velocity(hit_velocity(hit), hit.articulation);
+            let hit_channel = hit
+                .channel
+                .map(public_to_wire_channel)
+                .transpose()?
+                .unwrap_or(channel);
 
             let hit_time = clock.sample_at_quarter(hit_beat, settings.sample_rate)?;
             // Drum hits: short note (1/16th)
@@ -507,14 +516,15 @@ pub(super) fn interpret_pattern(
                 clock.sample_at_quarter(hit_beat + gate, settings.sample_rate)?,
             );
 
-            hit_events.push((hit_time, off_time, note, velocity, hit));
+            hit_events.push((hit_time, off_time, note, velocity, hit, hit_channel));
         }
     }
 
-    hit_events.sort_by_key(|(hit_time, _, _, _, _)| *hit_time);
-    for (hit_time, off_time, note, velocity, hit) in hit_events {
+    hit_events.sort_by_key(|(hit_time, _, _, _, _, _)| *hit_time);
+    for (hit_time, off_time, note, velocity, hit, hit_channel) in hit_events {
         emit_drum_hit(
             hit,
+            hit_channel,
             note,
             velocity,
             track_index,
@@ -655,12 +665,16 @@ pub(super) fn interpret_pattern_def(
                 let duration_beat = segment.duration_quarters;
                 let note = transpose_pattern_note(segment.pitch.to_midi(), pat_def.transpose);
                 let identified = curved.contains(&note);
-                let note_channel = settings
-                    .mpe
-                    .as_ref()
-                    .and_then(|mpe| mpe.channel_for_note(note_ordinal))
-                    .or_else(|| profile.mpe_channel_for_note(note_ordinal))
-                    .unwrap_or(channel);
+                let note_channel = if let Some(public) = effective.channel {
+                    public_to_wire_channel(public)?
+                } else {
+                    settings
+                        .mpe
+                        .as_ref()
+                        .and_then(|mpe| mpe.channel_for_note(note_ordinal))
+                        .or_else(|| profile.mpe_channel_for_note(note_ordinal))
+                        .unwrap_or(channel)
+                };
                 let written = onset + segment.offset_quarters;
                 let Some(swung_beat) = shifted_pattern_onset(
                     written,
@@ -774,6 +788,11 @@ pub(super) fn interpret_pattern_def(
             drum_to_profile_or_gm_note(&hit.drum, hit.articulation, profile, track_name)
         });
         let velocity = apply_drum_articulation_velocity(hit_velocity(hit), hit.articulation);
+        let hit_channel = hit
+            .channel
+            .map(public_to_wire_channel)
+            .transpose()?
+            .unwrap_or(channel);
         let content_beat = hit.written_quarters();
         for start_beat in starts_for(content_beat) {
             let Some(hit_beat) = shifted_pattern_onset(
@@ -793,16 +812,17 @@ pub(super) fn interpret_pattern_def(
                 hit_time,
                 clock.sample_at_quarter(hit_beat + gate, settings.sample_rate)?,
             );
-            hit_events.push((hit_time, off_time, note, velocity, hit));
+            hit_events.push((hit_time, off_time, note, velocity, hit, hit_channel));
         }
     }
 
-    hit_events.sort_by_key(|(hit_time, _, _, _, _)| *hit_time);
+    hit_events.sort_by_key(|(hit_time, _, _, _, _, _)| *hit_time);
     let mut last_off = last_note_off;
-    for (hit_time, off_time, note, velocity, hit) in hit_events {
+    for (hit_time, off_time, note, velocity, hit, hit_channel) in hit_events {
         last_off = last_off.max(off_time);
         emit_drum_hit(
             hit,
+            hit_channel,
             note,
             velocity,
             track_index,
@@ -889,13 +909,14 @@ pub(super) fn hit_midi_value(hit: &HitEvent, key: &str, minimum: u8) -> Option<u
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_drum_hit(
     hit: &HitEvent,
+    channel: u8,
     note: u8,
     velocity: u8,
     track_index: usize,
     hit_time: u64,
     off_time: u64,
     profile: &InstrumentProfile,
-    drum_choke_notes: &mut HashMap<String, Vec<u8>>,
+    drum_choke_notes: &mut HashMap<String, Vec<(u8, u8)>>,
     events: &mut Vec<MidiEvent>,
 ) {
     if let Some(group) =
@@ -906,11 +927,11 @@ pub(super) fn emit_drum_hit(
             hit.articulation.map(drum_articulation_key),
             group,
         );
-        for active_note in drum_choke_notes.remove(group).unwrap_or_default() {
+        for (active_channel, active_note) in drum_choke_notes.remove(group).unwrap_or_default() {
             events.push(MidiEvent {
                 time_samples: hit_time.saturating_add(choke_release),
                 event: MidiMessage::NoteOff {
-                    channel: 9,
+                    channel: active_channel,
                     note: active_note,
                 },
                 track_index,
@@ -919,13 +940,13 @@ pub(super) fn emit_drum_hit(
         drum_choke_notes
             .entry(group.to_string())
             .or_default()
-            .push(note);
+            .push((channel, note));
     }
 
     events.push(MidiEvent {
         time_samples: hit_time,
         event: MidiMessage::NoteOn {
-            channel: 9,
+            channel,
             note,
             velocity,
         },
@@ -933,7 +954,7 @@ pub(super) fn emit_drum_hit(
     });
     events.push(MidiEvent {
         time_samples: off_time,
-        event: MidiMessage::NoteOff { channel: 9, note },
+        event: MidiMessage::NoteOff { channel, note },
         track_index,
     });
 }

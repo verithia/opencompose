@@ -562,35 +562,40 @@ fn import_with_profile(
                             message: format!("existing track {target_index} does not exist"),
                         }
                     })?;
-                    let Some(target) = project.tracks.get_mut(*target_index) else {
-                        return Err(MidiError::InvalidMapping {
-                            source_track: unit.source_track,
-                            message: format!("existing track {target_index} does not exist"),
-                        });
-                    };
                     let mut added = 0;
-                    if let Some(phrase) = phrase {
-                        let mut phrase = append_phrase(*phrase, offset, &clock)?;
-                        phrase.name = unique_phrase_name(target, &progress)?;
-                        added = phrase.events.len();
-                        target.phrases.push(phrase);
+                    {
+                        let Some(target) = project.tracks.get_mut(*target_index) else {
+                            return Err(MidiError::InvalidMapping {
+                                source_track: unit.source_track,
+                                message: format!("existing track {target_index} does not exist"),
+                            });
+                        };
+                        if let Some(phrase) = phrase {
+                            let mut phrase = append_phrase(*phrase, offset, &clock)?;
+                            phrase.name = unique_phrase_name(target, &progress)?;
+                            added = phrase.events.len();
+                            target.phrases.push(phrase);
+                        }
+                        let mut merged = target.automation().cloned().collect::<Vec<_>>();
+                        merge_lanes(
+                            &mut merged,
+                            shift_lanes(lanes, offset, &clock, &project.properties)?,
+                            &project.properties,
+                        );
+                        target.set_automation_lanes(merged);
                     }
-                    let mut merged = target.automation().cloned().collect::<Vec<_>>();
-                    merge_lanes(
-                        &mut merged,
-                        shift_lanes(lanes, offset, &clock, &project.properties)?,
-                        &project.properties,
-                    );
-                    target.set_automation_lanes(merged);
-                    let (name, preset, instrument) = (
-                        target.name.clone(),
-                        target.preset.clone(),
-                        target.instrument.as_path(),
-                    );
+                    ensure_import_bend_range(
+                        &mut project,
+                        *target_index,
+                        unit.bend_range,
+                        unit.program,
+                        &progress,
+                    )?;
+                    let target = &project.tracks[*target_index];
                     let mut summary = unit.summary(&clock, Some(*target_index), false);
-                    summary.name = name;
-                    summary.preset = preset;
-                    summary.instrument = Some(instrument);
+                    summary.name = target.name.clone();
+                    summary.preset = target.preset.clone();
+                    summary.instrument = Some(target.instrument.as_path());
                     summary.note_count = added;
                     summaries.push(summary);
                 } else {
@@ -653,6 +658,13 @@ fn import_with_profile(
                     }
                     let target = project.tracks.len();
                     project.tracks.push(track);
+                    ensure_import_bend_range(
+                        &mut project,
+                        target,
+                        unit.bend_range,
+                        unit.program,
+                        &progress,
+                    )?;
                     let mut summary = unit.summary(&clock, Some(target), false);
                     summary.name = track_name;
                     summary.preset = project.tracks[target].preset.clone();
@@ -1322,6 +1334,7 @@ struct Unit {
     bends: Vec<BendTick>,
     pressures: Vec<PressureTick>,
     program: Option<u8>,
+    bend_range: Option<f64>,
     ignored: Vec<IgnoredEvent>,
     has_clock: bool,
     channel_events: bool,
@@ -1592,7 +1605,7 @@ fn build_unit(
         }
         let range = channel_range
             .or_else(|| track.bend_ranges.get(&bend.channel).copied())
-            .unwrap_or(2.0);
+            .unwrap_or(oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES);
         bends.push(BendTick {
             tick: ticks.convert(bend.tick),
             semitones: gm::pitch_bend_to_semitones(bend.value, range),
@@ -1620,6 +1633,17 @@ fn build_unit(
                 .iter()
                 .find_map(|channel| track.programs.get(channel).copied())
         });
+    let bend_range = channel
+        .and_then(|channel| track.bend_ranges.get(&channel).copied())
+        .or_else(|| {
+            let mut ranges = channels
+                .iter()
+                .filter_map(|channel| track.bend_ranges.get(channel).copied());
+            let first = ranges.next()?;
+            ranges
+                .all(|range| (range - first).abs() < f64::EPSILON)
+                .then_some(first)
+        });
     let primary_channel = channel
         .or_else(|| {
             track
@@ -1644,6 +1668,7 @@ fn build_unit(
         bends,
         pressures,
         program,
+        bend_range,
         ignored,
         has_clock: track.has_clock && channel.is_none(),
         channel_events,
@@ -2084,6 +2109,72 @@ fn unique_phrase_name(track: &Track, progress: &Progress<'_>) -> Result<String, 
         used.insert(phrase.name.clone());
     }
     unique_name("main", &used, progress)
+}
+
+/// Persist an imported file's MIDI bend range on the track's preset.
+///
+/// The preset `bend_range:` key is the single owner of the range. An existing
+/// preset that already resolves to the imported range is kept; otherwise a
+/// sibling preset copies its resolved fields and overrides the range, or a fresh
+/// SoundFont preset carries the imported program and range.
+fn ensure_import_bend_range(
+    project: &mut Project,
+    track_index: usize,
+    bend_range: Option<f64>,
+    program: Option<u8>,
+    progress: &Progress<'_>,
+) -> Result<(), MidiError> {
+    let Some(range) = bend_range.filter(|range| range.is_finite() && *range > 0.0) else {
+        return Ok(());
+    };
+    let current = project.tracks[track_index].preset.clone();
+    if let Some(name) = &current
+        && (oc_dsl::preset::bend_range_semitones(&project.presets, Some(name)) - range).abs()
+            <= f64::EPSILON
+    {
+        return Ok(());
+    }
+    progress.check()?;
+    let base_name = current
+        .as_deref()
+        .unwrap_or(&project.tracks[track_index].name)
+        .to_string();
+    let used: BTreeSet<String> = project.presets.iter().map(|p| p.name.clone()).collect();
+    let name = unique_name(
+        &sanitize_identifier(&format!("{base_name}_bend")),
+        &used,
+        progress,
+    )?;
+    let mut definition = current
+        .as_deref()
+        .and_then(|parent| oc_dsl::preset::resolve_preset(&project.presets, parent).ok())
+        .unwrap_or_else(|| {
+            let instrument = project.tracks[track_index].instrument.clone();
+            let program = program
+                .or_else(|| gm::instrument_gm_program(&instrument))
+                .unwrap_or(0);
+            PresetDef {
+                name: String::new(),
+                source: Some("soundfont".into()),
+                plugin: None,
+                program: Some(program),
+                patch: None,
+                file: None,
+                root_note: None,
+                params: Vec::new(),
+                effects: Vec::new(),
+                extends: None,
+                create_from: None,
+                state: None,
+                bend_range: None,
+            }
+        });
+    definition.name = name.clone();
+    definition.extends = None;
+    definition.bend_range = Some(range);
+    project.presets.push(definition);
+    project.tracks[track_index].preset = Some(name);
+    Ok(())
 }
 
 fn matching_preset(project: &Project, program: &str, track_name: &str) -> Option<String> {

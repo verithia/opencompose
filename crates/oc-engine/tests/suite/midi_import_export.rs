@@ -1784,6 +1784,79 @@ fn import_dsl_export_keeps_the_files_midi_channels() {
 }
 
 #[test]
+fn import_export_reimport_preserves_twelve_semitone_rpn_bend_range() {
+    let fixture = smf_bytes(
+        Format::SingleTrack,
+        480,
+        vec![vec![
+            (0, program(0, 0)),
+            (0, cc(0, 101, 0)),
+            (0, cc(0, 100, 0)),
+            (0, cc(0, 6, 12)),
+            (0, cc(0, 101, 127)),
+            (0, cc(0, 100, 127)),
+            (0, note_on(0, 60, 100)),
+            (0, bend(0, 8191)),
+            (480, note_off(0, 60)),
+            (480, end_of_track()),
+        ]],
+    );
+    let first = import(&fixture);
+    let track = &first.project.tracks[0];
+    let preset_name = track
+        .preset
+        .as_deref()
+        .expect("import writes a bend preset");
+    let resolved = oc_dsl::preset::resolve_preset(&first.project.presets, preset_name).unwrap();
+    assert_eq!(resolved.bend_range, Some(12.0));
+    let dsl = oc_dsl::serialize(&first.project);
+    assert!(dsl.contains("bend_range: 12"), "{dsl}");
+    let reparsed = oc_dsl::parse(&dsl).expect("import DSL reparses");
+    oc_dsl::validate(&reparsed).expect("import DSL validates");
+    let clock = ProjectClock::new(&reparsed.properties).unwrap();
+    let first_bends = lane_ticks(&clock, lane(&reparsed.tracks[0], "pitch_bend"));
+
+    let exported = export_smf(&reparsed, &ExportOptions::default()).unwrap();
+    let smf = Smf::parse(&exported.bytes).unwrap();
+    let mut rpn_values = Vec::new();
+    let mut exported_bends = Vec::new();
+    for event in smf.tracks.iter().flatten() {
+        if let TrackEventKind::Midi { message, .. } = event.kind {
+            match message {
+                MidiMessage::Controller { controller, value } if u8::from(controller) == 6 => {
+                    rpn_values.push(u8::from(value));
+                }
+                MidiMessage::PitchBend { bend } => exported_bends.push(bend.as_int()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(rpn_values, vec![12], "export writes the 12 st RPN range");
+    assert_eq!(exported_bends, vec![8191]);
+
+    let second = import(&exported.bytes);
+    let second_preset = second.project.tracks[0]
+        .preset
+        .as_deref()
+        .expect("reimport writes a bend preset");
+    let second_resolved =
+        oc_dsl::preset::resolve_preset(&second.project.presets, second_preset).unwrap();
+    assert_eq!(second_resolved.bend_range, Some(12.0));
+    let second_clock = ProjectClock::new(&second.project.properties).unwrap();
+    let second_bends = lane_ticks(&second_clock, lane(&second.project.tracks[0], "pitch_bend"));
+    assert_eq!(first_bends.len(), second_bends.len());
+    for ((first_tick, first_value), (second_tick, second_value)) in
+        first_bends.iter().zip(&second_bends)
+    {
+        assert_eq!(first_tick, second_tick);
+        assert!(
+            (first_value - second_value).abs() < 1e-9,
+            "{first_value} != {second_value}"
+        );
+    }
+}
+
+#[test]
 fn import_and_export_are_deterministic() {
     let fixture = standard_fixture();
     let first = import(&fixture);
