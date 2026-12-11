@@ -3423,12 +3423,13 @@ impl Bus {
     }
 
     /// Replace the outgoing ordinary route list while preserving the map
-    /// controls and route name of each kept destination. Sidechain receivers
-    /// stay in the bus because ordinary route names cannot address them.
+    /// controls, route name and authored position of kept entries. Sidechain
+    /// receivers stay in the bus because ordinary route names cannot address
+    /// them.
     pub fn set_routes(&mut self, routes: impl IntoIterator<Item = String>) {
         let existing = std::mem::take(&mut self.route_entries);
         let mut kept = vec![false; existing.len()];
-        let mut replaced = Vec::new();
+        let mut ordinary = Vec::new();
         for name in routes {
             let matching = existing.iter().enumerate().find_map(|(index, entry)| {
                 if kept[index] || matches!(entry.destination, RouteDestination::Sidechain { .. }) {
@@ -3443,14 +3444,44 @@ impl Bus {
             });
             if let Some(index) = matching {
                 kept[index] = true;
-                replaced.push(existing[index].clone());
+                ordinary.push(existing[index].clone());
             } else {
-                replaced.push(RouteEntry::plain_name(&name));
+                ordinary.push(RouteEntry::plain_name(&name));
             }
         }
-        for (index, entry) in existing.iter().enumerate() {
-            if !kept[index] && matches!(entry.destination, RouteDestination::Sidechain { .. }) {
-                replaced.push(entry.clone());
+        let mut sidechains_by_ordinal: Vec<(usize, Vec<RouteEntry>)> = Vec::new();
+        let mut ordinary_seen = 0usize;
+        for entry in &existing {
+            if matches!(entry.destination, RouteDestination::Sidechain { .. }) {
+                if let Some((_, entries)) = sidechains_by_ordinal
+                    .iter_mut()
+                    .find(|(ordinal, _)| *ordinal == ordinary_seen)
+                {
+                    entries.push(entry.clone());
+                } else {
+                    sidechains_by_ordinal.push((ordinary_seen, vec![entry.clone()]));
+                }
+            } else {
+                ordinary_seen += 1;
+            }
+        }
+        let mut replaced = Vec::with_capacity(ordinary.len() + ordinary_seen);
+        for (position, entry) in ordinary.into_iter().enumerate() {
+            if let Some((_, sidechains)) = sidechains_by_ordinal
+                .iter()
+                .find(|(ordinal, _)| *ordinal == position)
+            {
+                replaced.extend(sidechains.iter().cloned());
+            }
+            replaced.push(entry);
+        }
+        let final_ordinal = replaced
+            .iter()
+            .filter(|entry| !matches!(entry.destination, RouteDestination::Sidechain { .. }))
+            .count();
+        for (ordinal, sidechains) in &sidechains_by_ordinal {
+            if *ordinal >= final_ordinal {
+                replaced.extend(sidechains.iter().cloned());
             }
         }
         self.route_entries = replaced;

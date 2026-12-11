@@ -534,20 +534,29 @@ fn undefined_and_replaced_forms_are_refused_with_typed_errors() {
     assert!(message.contains("control_link_formula"), "{message}");
 }
 
+fn link_formula_variant_name(formula: LinkFormula) -> &'static str {
+    match formula {
+        LinkFormula::Linear => "linear",
+        LinkFormula::Inverted => "inverse",
+        LinkFormula::Exponential => "exponential",
+        LinkFormula::Logarithmic => "logarithmic",
+        LinkFormula::MidiUnit => "midi_unit",
+        LinkFormula::MidiCentered => "midi_centered",
+    }
+}
+
 #[test]
 fn link_formula_wire_names_match_the_gui_catalog_fixture() {
-    let fixture: Vec<String> = serde_json::from_str(include_str!(
-        "../../../oc-gui/frontend/src/data/control-link-formulas.json"
-    ))
-    .unwrap();
+    let fixture: Vec<String> =
+        serde_json::from_str(include_str!("../fixtures/link-formulas.json")).unwrap();
     let wire_names: Vec<String> = LinkFormula::ALL
         .iter()
-        .map(|formula| {
-            serde_json::to_value(formula)
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .to_string()
+        .map(|&formula| {
+            assert_eq!(
+                serde_json::to_value(formula).unwrap(),
+                serde_json::json!(link_formula_variant_name(formula))
+            );
+            link_formula_variant_name(formula).to_string()
         })
         .collect();
     assert_eq!(fixture, wire_names);
@@ -844,7 +853,11 @@ fn sidechain_capability_and_alias_destinations_are_checked() {
     assert!(
         report.errors.iter().any(|error| matches!(
             error,
-            ValidationError::InvalidRouteTarget { target, .. } if target.contains("sidechain2")
+            ValidationError::InvalidRouteTarget {
+                target,
+                kind: RouteTargetErrorKind::AuxiliaryInputOutOfRange,
+                ..
+            } if target == "bus(glue).fx1.sidechain2"
         )),
         "{:?}",
         report.errors
@@ -862,10 +875,18 @@ fn sidechain_capability_and_alias_destinations_are_checked() {
     let no_aux_source = "@project\n@bus glue\n  routes: [master]\n  effects:\n    - gain: factor=1\n@bus key\n  routes: [bus(glue).fx1.sidechain1]\n";
     let no_aux = parse(no_aux_source).unwrap();
     let report = validate_report(&no_aux);
-    assert!(report.errors.iter().any(|error| matches!(
-        error,
-        ValidationError::InvalidRouteTarget { reason, .. } if reason.contains("no auxiliary audio input")
-    )), "{:?}", report.errors);
+    assert!(
+        report.errors.iter().any(|error| matches!(
+            error,
+            ValidationError::InvalidRouteTarget {
+                target,
+                kind: RouteTargetErrorKind::AuxiliaryInputMissing,
+                ..
+            } if target == "bus(glue).fx1.sidechain1"
+        )),
+        "{:?}",
+        report.errors
+    );
     assert_located_error(no_aux_source, "bus(glue).fx1.sidechain1", |error| {
         matches!(
             error,
@@ -1827,6 +1848,30 @@ fn non_main_outputs_still_run_effect_and_route_checks_before_the_gap() {
 }
 
 #[test]
+fn main_output_clip_effect_runs_effect_and_parameter_checks() {
+    let bad_index = "@project\n@audio_clip c [1:1 - 2:1] | track: t, file: \"a.wav\"\n@track t | instrument: audio/clip\n  effects:\n    - gain: factor=1\n@bus b\n  automation: clip(c).lead.out(main).fx9.factor {1:1=0.5}\n";
+    assert_located_error(bad_index, "clip(c).lead.out(main).fx9.factor", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidAddress {
+                kind: AddressErrorKind::EffectPositionOutOfRange,
+                ..
+            }
+        )
+    });
+    let bad_param = "@project\n@audio_clip c [1:1 - 2:1] | track: t, file: \"a.wav\"\n@track t | instrument: audio/clip\n  effects:\n    - gain: factor=1\n@bus b\n  automation: clip(c).lead.out(main).fx1.unknown {1:1=0.5}\n";
+    assert_located_error(bad_param, "clip(c).lead.out(main).fx1.unknown", |error| {
+        matches!(
+            error,
+            ValidationError::InvalidAddress {
+                kind: AddressErrorKind::ParameterInvalid,
+                ..
+            }
+        )
+    });
+}
+
+#[test]
 fn legacy_mixer_volume_and_vol_lanes_share_one_identity() {
     let source = "@project\n@track t | instrument: synth/lead\n  automation: volume [1:1 - 3:1] {1:1=0.5}\n  automation: vol [2:1 - 4:1] {2:1=0.5}\n";
     let document = source_document(source);
@@ -1981,11 +2026,28 @@ fn bus_routes_have_one_stored_form_and_json_derives_routes() {
     with_sidechain.buses[1].set_routes(vec!["master".into()]);
     let entries = &with_sidechain.buses[1].route_entries;
     assert_eq!(entries.len(), 2);
-    assert!(
-        entries
-            .iter()
-            .any(|entry| matches!(entry.destination, RouteDestination::Sidechain { .. }))
-    );
+    assert_eq!(entries[0].destination, RouteDestination::Master);
+    assert!(matches!(
+        entries[1].destination,
+        RouteDestination::Sidechain { .. }
+    ));
+
+    let mut sidechain_between = parse(
+        "@project\n@bus hall\n  effects:\n    - duck | compression: ratio=2:1\n@bus glue\n  routes: [master, bus(hall).fx(duck).sidechain1, hall]\n",
+    )
+    .unwrap();
+    sidechain_between.buses[1].set_routes(vec!["master".into(), "hall".into()]);
+    let destinations: Vec<_> = sidechain_between.buses[1]
+        .route_entries
+        .iter()
+        .map(|entry| entry.destination.clone())
+        .collect();
+    assert!(matches!(destinations[0], RouteDestination::Master));
+    assert!(matches!(
+        destinations[1],
+        RouteDestination::Sidechain { .. }
+    ));
+    assert_eq!(destinations[2], RouteDestination::Bus("hall".to_string()));
 
     // Legacy JSON with only `routes` loads into the stored route entries.
     let legacy_json = serde_json::json!({

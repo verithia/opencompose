@@ -2840,13 +2840,25 @@ fn validate_effect_lane(
         });
         return;
     }
-    let reason = match crate::automation::effect_lane(&lane.param) {
+    let lane_reason = match crate::automation::effect_lane(&lane.param) {
         Some((target, parameter))
             if is_lane_identifier(target) && is_lane_identifier(parameter) =>
         {
             match crate::automation::resolve_effect(effects, target) {
                 Ok(index) => match oc_device_schema::effect_slot::SlotControl::from_id(parameter) {
-                    Some(control) => crate::automation::validate_slot_lane(lane, control).err(),
+                    Some(control) => {
+                        if let Err(kind) =
+                            crate::automation::validate_slot_lane_typed(lane, control)
+                        {
+                            errors.push(ValidationError::InvalidSlotAutomationLane {
+                                owner: owner.to_string(),
+                                lane: lane.param.clone(),
+                                kind,
+                            });
+                            return;
+                        }
+                        None
+                    }
                     None => {
                         crate::automation::validate_device_param(&effects[index], parameter).err()
                     }
@@ -2859,7 +2871,7 @@ fn validate_effect_lane(
                 .to_string(),
         ),
     };
-    if let Some(reason) = reason {
+    if let Some(reason) = lane_reason {
         errors.push(ValidationError::InvalidAutomationLane {
             owner: owner.to_string(),
             lane: lane.param.clone(),
@@ -6615,22 +6627,40 @@ mod tests {
         let project = crate::parse(source).unwrap();
         validate(&project).unwrap();
         assert_eq!(crate::parse(&crate::serialize(&project)).unwrap(), project);
-        for (changed, expected) in [
-            (
-                source.replace("slot/wet=30%", "slot/wet=130%"),
-                "slot/wet requires",
-            ),
+        let invalid_effect =
+            crate::parse(&source.replace("slot/wet=30%", "slot/wet=130%")).unwrap();
+        let errors = crate::validate(&invalid_effect).unwrap_err();
+        assert!(
+            errors.iter().any(|error| matches!(
+                error,
+                ValidationError::InvalidValue { field, .. } if field.ends_with(".slot/wet")
+            )),
+            "{errors:?}"
+        );
+        for (changed, expected_kind) in [
             (
                 source.replace("1:2=true", "1:2=0.5"),
-                "slot/enabled requires",
+                crate::automation::SlotLaneError::EnabledRequiresBoolOrUnit,
             ),
             (
                 source.replace("1:1=false", "1:1=false curve=smooth"),
-                "accepts stepped anchors",
+                crate::automation::SlotLaneError::EnabledRequiresSteppedAnchors,
             ),
-            (source.replace("1:2=1}", "1:2=1.1}"), "slot/wet requires"),
+            (
+                source.replace("1:2=1}", "1:2=1.1}"),
+                crate::automation::SlotLaneError::WetRequiresFraction,
+            ),
         ] {
-            assert!(messages(&changed).contains(expected), "{changed}");
+            let changed = crate::parse(&changed).unwrap();
+            let errors = crate::validate(&changed).unwrap_err();
+            assert!(
+                errors.iter().any(|error| matches!(
+                    error,
+                    ValidationError::InvalidSlotAutomationLane { kind, .. }
+                        if *kind == expected_kind
+                )),
+                "{errors:?}"
+            );
         }
     }
 

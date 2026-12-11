@@ -666,14 +666,14 @@ fn bus_route_edit_keeps_named_duplicate_entries_and_their_maps() {
     )
     .unwrap();
     set_bus_routes_in_project(&mut sidechained, "glue", vec!["master".into()]).unwrap();
-    assert_eq!(sidechained.buses[1].route_entries.len(), 2);
-    assert!(
-        sidechained.buses[1]
-            .route_entries
-            .iter()
-            .any(|entry| matches!(
-                entry.destination,
-                oc_dsl::address::RouteDestination::Sidechain { .. }
-            ))
+    let entries = &sidechained.buses[1].route_entries;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0].destination,
+        oc_dsl::address::RouteDestination::Master
     );
+    assert!(matches!(
+        entries[1].destination,
+        oc_dsl::address::RouteDestination::Sidechain { .. }
+    ));
 }
