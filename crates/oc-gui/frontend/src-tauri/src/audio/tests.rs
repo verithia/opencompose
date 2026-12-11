@@ -425,6 +425,30 @@ fn native_preset_audition_uses_instrument_with_note_off() {
 }
 
 #[test]
+fn drum_preset_audition_resolves_to_wire_drum_channel() {
+    let project = oc_dsl::parse(
+        "@project\n@preset kit\n  source: builtin\n  plugin: \"builtin.drumkit\"\n@track drums | preset: kit, instrument: drums/drumkit\n",
+    )
+    .unwrap();
+    let audition = preset_audition_project(&project, "kit").unwrap();
+    assert_eq!(audition.tracks[0].channel, Some(oc_dsl::midi::DRUM_CHANNEL));
+    let events = oc_engine::interpret::try_interpret(
+        &audition,
+        &oc_engine::interpret::InterpretSettings::default(),
+    )
+    .unwrap();
+    let note_channels: Vec<u8> = events
+        .iter()
+        .filter_map(|event| match event.event {
+            oc_engine::interpret::MidiMessage::NoteOn { channel, .. } => Some(channel),
+            _ => None,
+        })
+        .collect();
+    assert!(!note_channels.is_empty());
+    assert!(note_channels.iter().all(|channel| *channel == 9));
+}
+
+#[test]
 fn builtin_sampler_and_soundfont_auditions_play_the_scale() {
     let project = oc_dsl::parse(
             "@project\n\

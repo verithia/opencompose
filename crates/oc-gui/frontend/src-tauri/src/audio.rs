@@ -4138,7 +4138,7 @@ pub(crate) fn preset_audition_project(project: &Project, name: &str) -> Result<P
             .any(|p| p.preset.as_deref() == Some(name) && p.instrument.category == "drums");
     if drums {
         audition.tracks[0].instrument = oc_dsl::ast::InstrumentPath::new("drums", "drumkit");
-        audition.tracks[0].channel = Some(9);
+        audition.tracks[0].channel = Some(oc_dsl::midi::DRUM_CHANNEL);
     }
     let register = if drums {
         0
