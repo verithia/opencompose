@@ -395,6 +395,9 @@ pub enum RouteMapErrorKind {
 /// Audio form kept in text/formatting but not honored by the current engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaybackGap {
+    OverlappingKey,
+    WheelOwnership,
+    BendRange,
     PitchRamp,
     AutomationWindow,
     ClipMix,
@@ -445,6 +448,11 @@ impl std::fmt::Display for PlaybackGap {
             Self::LfoOffset => "automation LFO offset",
             Self::ParameterValue => "parameter value",
             Self::ClipMix => "clip output mix",
+            Self::OverlappingKey => {
+                "independent releases for overlapping notes on the same MIDI key"
+            }
+            Self::WheelOwnership => "independent pitch wheels on the same MIDI channel",
+            Self::BendRange => "pitch interval outside the receiver range",
             Self::PitchRamp => "continuous instrument pitch ramp",
             Self::AutomationWindow => "automation window",
             Self::SidechainSend => "sidechain send route",

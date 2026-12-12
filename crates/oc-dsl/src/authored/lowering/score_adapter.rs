@@ -59,6 +59,9 @@ impl Project {
         let samples = media::samples(&plan, &mut output)?;
         let nodes = mixer::project(self, &mut plan, &mut output, &samples)?;
         lanes::project(self, &mut plan, &mut output, &nodes)?;
+        for (i, instance) in plan.instances.values().enumerate() {
+            ownership::check(&output.tracks[i], &output.presets[i], instance, mpe)?;
+        }
         crate::validate(&output).map_err(LowerError::Score)?;
         Ok(output)
     }

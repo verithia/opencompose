@@ -275,6 +275,7 @@ impl<'a> Instance<'a> {
     }
 }
 
+mod ownership;
 mod score_adapter;
 
 mod mixer;

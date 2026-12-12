@@ -292,3 +292,41 @@ fn legato_extension_alone_cannot_cross_a_pass_boundary() {
         [(0, true), (24750, false), (24750, true), (49500, false)]
     );
 }
+
+#[test]
+fn adjacent_occurrences_reuse_one_key_after_a_real_release() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    A4 h\n@track t\n  clip: a [0 - 2]\n  clip: a [2 - 4]",
+    );
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let seam = events
+        .into_iter()
+        .filter(|e| e.time_samples == 48000)
+        .filter_map(|e| match e.event {
+            MidiMessage::NoteOn { .. } => Some(true),
+            MidiMessage::NoteOff { .. } => Some(false),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(seam, [false, true]);
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn separate_channels_keep_overlapping_unisons_alive_after_the_first_release() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    @0 A4 h ch=2\n    @1 A4 h ch=3\n@track t\n  clip: a [0 - 3]",
+    );
+    assert_eq!(score.tracks.len(), 1);
+    let pcm = render(&score);
+    let early = energy(&pcm[24000..36000], 0);
+    let late = energy(&pcm[120000..132000], 0);
+    assert!(early > 0.01 && late > early * 0.1, "{early} {late}");
+}

@@ -349,3 +349,102 @@ fn unresolved_symbols_cannot_become_bound_by_renaming_or_copying() {
         assert_eq!(editor.undo_len(), 0);
     }
 }
+
+#[test]
+fn one_instance_requires_distinct_release_destinations_for_overlapping_keys() {
+    let doc = fixture("A4 h", "[0 - 2]\n  clip: a [1 - 3]");
+    assert_eq!(doc.schedule().unwrap().instances.len(), 1);
+    assert!(matches!(
+        doc.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::OverlappingKey,
+            ..
+        })
+    ));
+    let channels = fixture("@0 A4 h ch=1\n    @1 A4 h ch=3", "[0 - 3]");
+    assert_eq!(channels.lower().unwrap().tracks.len(), 1);
+    let mpe = oc_dsl::ast::MpeConfig {
+        lower: Some(oc_dsl::ast::MpeMemberRange { first: 2, last: 3 }),
+        ..Default::default()
+    };
+    assert_eq!(doc.lower_with_mpe(Some(mpe)).unwrap().tracks.len(), 1);
+}
+
+#[test]
+fn wheel_range_and_ownership_are_checked_before_publication() {
+    for (events, expected) in [
+        ("A4 q bend=6st", PlaybackGap::BendRange),
+        ("A4 q bend=-250ct ch=3", PlaybackGap::BendRange),
+        ("@0 A4 h bend=1st\n    @1 C4 h", PlaybackGap::WheelOwnership),
+        (
+            "@0 D4 h\n    @1 E4 q bend=1st ch=1",
+            PlaybackGap::WheelOwnership,
+        ),
+    ] {
+        let doc = fixture(events, "[0 - 3]");
+        assert!(
+            matches!(doc.lower(), Err(LowerError::NotYetPlayable { form,.. }) if form==expected),
+            "{events}"
+        );
+    }
+    fixture("@0 A4 h bend=1st\n    @1 C4 h ch=2", "[0 - 3]")
+        .lower()
+        .unwrap();
+}
+
+#[test]
+fn held_wheel_uses_combined_member_range_and_respects_direct_notes() {
+    let doc = |events: &str| {
+        parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    {events}\n@clip lane | automation: clip(a).x.pitch_bend, hold\n  @0 1st curve=stairs\n  @2 2st\n@track t\n  clip: a [0 - 4]\n  clip: lane [0 - 2]")).unwrap()
+    };
+    let zone = oc_dsl::ast::MpeConfig {
+        lower: Some(oc_dsl::ast::MpeMemberRange { first: 2, last: 3 }),
+        upper: None,
+        bend_range: Some(2.),
+    };
+    assert!(matches!(
+        doc("@1 A4 h bend=50ct").lower_with_mpe(Some(zone)),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::BendRange,
+            ..
+        })
+    ));
+    assert!(matches!(
+        doc("@2 A4 q bend=25ct").lower_with_mpe(Some(zone)),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::BendRange,
+            ..
+        })
+    ));
+    assert!(matches!(
+        doc("@1 A4 h bend=50ct").lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::WheelOwnership,
+            ..
+        })
+    ));
+    for events in ["@1 A4 h bend=50ct ch=1", "@0 C4 w\n    @1 D4 q ch=2"] {
+        assert!(matches!(
+            doc(events).lower_with_mpe(Some(zone)),
+            Err(LowerError::NotYetPlayable {
+                form: PlaybackGap::WheelOwnership,
+                ..
+            })
+        ));
+    }
+    let one = oc_dsl::ast::MpeConfig {
+        lower: Some(oc_dsl::ast::MpeMemberRange { first: 2, last: 2 }),
+        ..zone
+    };
+    assert!(matches!(
+        doc("@0 C4 h bend=25ct\n    @1 D4 q").lower_with_mpe(Some(one)),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::WheelOwnership,
+            ..
+        })
+    ));
+    doc("@1 A4 h bend=1st ch=7").lower().unwrap();
+    doc("@1 A4 h bend=1st ch=7")
+        .lower_with_mpe(Some(zone))
+        .unwrap();
+}
