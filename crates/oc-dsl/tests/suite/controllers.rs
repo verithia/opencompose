@@ -1022,7 +1022,7 @@ fn bend_points_validate_typed_units_and_resolved_preset_bounds_at_the_value() {
             source.lines().last().unwrap().find("251ct").unwrap() as u32 + 1
         ))
     );
-    let mut project = parse(&source).unwrap();
+    let mut project = parse(source).unwrap();
     project.tracks[0].automation_lane_mut(1).unwrap().points[1].value =
         oc_dsl::ast::ParamValue::Number(0.0);
     assert!(matches!(
