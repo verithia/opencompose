@@ -1852,6 +1852,7 @@ export const store = {
   documentIdentity,
   parameterRequestOwner,
   parameterTargetStamp,
+  get documentLoadPending() { return documentLoadPending !== null; },
   get projectRevision() { return appliedRevision; },
   buildFloor,
   dirty,

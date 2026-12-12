@@ -4,7 +4,7 @@ import { Mixer } from "../../components/Mixer";
 import { PresetEditor } from "../../components/PresetEditor";
 import { store } from "../../stores/project";
 import type { Project } from "../../types/project";
-import { invokeMock, makePattern, makeSnapshot, makeTrack, selectPreset } from "../setup";
+import { invokeMock, makePattern, makeSnapshot, makeTrack, selectPreset, TRANSPORT_STOPPED } from "../setup";
 
 const piano = makeSnapshot().project.presets[0];
 const grand = { instrumentCategory: "piano", instrumentName: "acoustic_grand" };
@@ -73,6 +73,8 @@ describe.each(["button", "mixer"])("creating a preset track by %s", (gesture) =>
     { title: "unused program zero", project: {}, expected: grand, label: "Acoustic Grand Piano" },
     { title: "existing piano", project: { tracks: [makeTrack("Keys", 0)] }, expected: grand, label: "Acoustic Grand Piano" },
     { title: "drum track", project: { tracks: [drumTrack] }, expected: drums, label: "Standard drum kit" },
+    { title: "nonzero drum program", project: { tracks: [drumTrack], presets: [{ ...piano, program: 33 }] },
+      expected: drums, label: "Drum kit (33)" },
     { title: "drum pattern", project: { patterns: [beat] }, expected: drums, label: "Standard drum kit" },
     { title: "inline kit pattern", project: { tracks: [{ ...makeTrack("Other", 1),
       inline_patterns: [{ ...beat, instrument: { category: "kit", name: "basic" } }] }] },
@@ -93,7 +95,7 @@ describe.each(["button", "mixer"])("creating a preset track by %s", (gesture) =>
     { title: "inherited piano", project: { presets: [child, { ...piano, name: "Parent" }] },
       expected: grand, label: "Acoustic Grand Piano", readOnly: true },
     { title: "CLAP instrument", project: { presets: [{ ...piano, source: "clap", plugin: "fixture.keys", program: null }] },
-      expected: { instrumentCategory: "synth", instrumentName: "clap_Piano 1" }, source: "Fixture Keys" },
+      expected: { instrumentCategory: "synth", instrumentName: "clap_Piano_1" }, source: "Fixture Keys" },
     { title: "VST3 instrument", project: { presets: [{ ...piano, source: "vst3", plugin: "fixture.pad", program: null }] },
       expected: { instrumentCategory: "keys", instrumentName: "piano" }, source: "Fixture PAD" },
     { title: "nonzero program", project: { presets: [{ ...piano, program: 33 }] },
@@ -136,11 +138,59 @@ describe.each(["button", "mixer"])("creating a preset track by %s", (gesture) =>
     expect(edits()).toEqual([["add_track", { name: "Drums ♫", preset: name, ...grand }]]);
   });
 
+  it.each([
+    ["Lumen_1", "clap_Lumen_1"],
+    ["Keys ♫", "clap_Keys_"],
+  ])("keeps the CLAP preset name %s separate from its instrument identifier", async (name, instrumentName) => {
+    const preset = { ...piano, name, source: "clap", plugin: "fixture.keys", program: null };
+    const view = await openProject({ presets: [preset] });
+    expect(view.row.querySelector(".preset-list-item-name")?.textContent).toBe(name);
+    add(view);
+    await waitFor(() => expect(store.project.tracks).toHaveLength(1));
+    expect(edits()).toEqual([["add_track", {
+      name, preset: name, instrumentCategory: "synth", instrumentName,
+    }]]);
+  });
+
+  it("allows a preset edit while playback prepares in the same document", async () => {
+    const view = await openProject({});
+    invokeMock.mockResolvedValueOnce(TRANSPORT_STOPPED());
+    const playing = store.play();
+    expect(store.loading()).toBe(true);
+    add(view);
+    await playing;
+    expect(edits()).toEqual([["add_track", { name: "Piano", preset: piano.name, ...grand }]]);
+  });
+
+  it("refuses a preset edit during document replacement", async () => {
+    const view = await openProject({});
+    invokeMock.mockResolvedValueOnce(makeSnapshot());
+    const replacing = store.initProject();
+    add(view);
+    await replacing;
+    expect(edits()).toEqual([]);
+  });
+
   it("skips cyclic preset inheritance", async () => {
     const view = await openProject({ presets: [child, { ...child, name: "Parent", extends: child.name }] });
     add(view);
     expect(edits()).toEqual([]);
   });
+});
+
+it("keeps the zero tile on the drum bank before and after selecting it", async () => {
+  const { container } = await openProject({ tracks: [drumTrack], presets: [{ ...piano, program: 1 }] });
+  selectPreset(container, piano.name);
+  const zero = () => container.querySelector(".preset-program-btn")!;
+  const label = zero().textContent;
+  expect(label).toContain("Standard drum kit");
+  expect(zero()).not.toHaveClass("active");
+  invokeMock.mockResolvedValueOnce(makeSnapshot({ tracks: [drumTrack] }));
+  fireEvent.click(zero());
+  await waitFor(() => expect(zero()).toHaveClass("active"));
+  expect(invokeMock).toHaveBeenCalledWith("set_preset_program", { name: piano.name, program: 0 });
+  expect(zero().textContent).toBe(label);
+  expect(container.querySelector(".preset-workspace .preset-detail-value")).toHaveTextContent("Standard drum kit");
 });
 
 it("ignores a preset removed during a drag", async () => {

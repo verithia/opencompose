@@ -21,18 +21,20 @@ function usedOnlyForDrums(name: string): boolean {
 /** Interpret the effective source, retaining the authored preset name for its assignments. */
 export function presetInstrument(preset: PresetDef): InstrumentPath {
   if (isDrumKitPreset(preset)) return { category: "drums", name: "drumkit" };
-  if (preset.source === "soundfont" && preset.program === 0) {
-    return usedOnlyForDrums(preset.name)
-      ? { category: "drums", name: "acoustic_kit" }
-      : { category: "piano", name: "acoustic_grand" };
+  if (preset.source === "soundfont") {
+    if (usedOnlyForDrums(preset.name)) return { category: "drums", name: "acoustic_kit" };
+    if (preset.program === 0) return { category: "piano", name: "acoustic_grand" };
   }
-  if (preset.source === "clap") return { category: "synth", name: `clap_${preset.name}` };
+  if (preset.source === "clap") {
+    // The instrument path is an unquoted identifier. The preset reference retains the full name.
+    return { category: "synth", name: `clap_${preset.name.replace(/[^A-Za-z0-9_]+/g, "_")}` };
+  }
   return { category: "keys", name: "piano" };
 }
 
 export function addPresetTrack(name: string): void {
   // A drag may outlive its preset. Never submit an unbound track as a fallback.
-  if (store.loading() || !name.trim()) return;
+  if (store.documentLoadPending || !name.trim()) return;
   const presets = store.project.presets;
   const preset = presets.find(candidate => candidate.name === name);
   if (!preset) return;

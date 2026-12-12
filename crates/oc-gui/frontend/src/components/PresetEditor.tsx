@@ -518,15 +518,19 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
     return typeof issue === "function" ? issue() : issue ? i18n.t("preset.updateFailed", { error: issue }) : null;
   };
 
-  const instrument = createMemo(() => presetInstrument(effective() ?? p()));
-  const drumProgram = (program: number) => program === 0 && instrument().category === "drums";
-  const programLabel = (program: number) =>
-    drumProgram(program) ? i18n.t("preset.standardDrums") : presetProgramLabel(program);
-
+  const drumPrograms = createMemo(() => presetInstrument(effective() ?? p()).category === "drums");
+  const programLabel = (program: number, view: "tile" | "detail" = "tile") => {
+    if (drumPrograms()) {
+      const kit = program === 0 ? i18n.t("preset.standardDrums") : i18n.t("preset.drumkit");
+      return view === "tile" && program === 0 ? kit : `${kit} (${program})`;
+    }
+    const label = presetProgramLabel(program);
+    return view === "detail" ? `${label} (${program})` : label;
+  };
   const currentProgram = () => (effective() ?? p()).program;
   const currentProgramLabel = () => {
     const program = currentProgram();
-    return program == null ? i18n.t("preset.notSet") : `${programLabel(program)} (${program})`;
+    return program == null ? i18n.t("preset.notSet") : programLabel(program, "detail");
   };
 
   const usedBy = createMemo(() =>
@@ -1207,7 +1211,7 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
                     }}
                     disabled={programPending() !== null}
                     aria-busy={programPending() === gm.program}
-                    {...useTooltip(() => drumProgram(gm.program)
+                    {...useTooltip(() => drumPrograms()
                       ? programLabel(gm.program)
                       : `${programLabel(gm.program)} (${presetCategoryLabel(gm.category)})`)}
                     onClick={() => void pickProgram(gm.program)}
