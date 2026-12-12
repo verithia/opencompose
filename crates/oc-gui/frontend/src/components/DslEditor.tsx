@@ -51,14 +51,26 @@ export function DslEditor() {
     track.placements.map(placement => ({ id: placement.id, track: track.id,
       label: track.name + " / " + (placement.name || "#" + placement.id) })));
   const [selected, setSelected] = createSignal<number>();
-  const [start, setStart] = createSignal("");
+  const selectedItem = () => placements().find(entry => entry.id === selected());
+  const [motion, setMotion] = createSignal<{ start: string; id: number; track: number; revision: number; generation: number }>();
+  // A position typed for one use must never migrate to another placement,
+  // even when the newly opened document happens to reuse the same IDs.
+  createEffect(on([generation, store.documentRevision, store.authored], () => {
+    setMotion(undefined);
+    setSelected(placements()[0]?.id);
+  }));
+  const prepareMove = (start: string) => {
+    const item = selectedItem();
+    setMotion(item && { start, id: item.id, track: item.track, revision: draft().revision, generation: generation() });
+  };
   const move = async () => {
-    const item = placements().find(entry => entry.id === selected()) ?? placements()[0];
-    if (dirty() || !item || applying() || !start().trim()) return;
+    const item = motion();
+    if (dirty() || !item?.start.trim() || applying() || item.generation !== generation()
+        || item.revision !== store.documentRevision() || item.id !== selectedItem()?.id) return;
     setApplying(true);
     try {
-      await store.movePlacement(item.id, item.track, start().trim(), draft().revision);
-      setStart("");
+      await store.movePlacement(item.id, item.track, item.start.trim(), item.revision);
+      setMotion(undefined);
       setParseError(null);
     } catch (err) {
       setParseError(String(err));
@@ -126,23 +138,6 @@ export function DslEditor() {
           <span class="dsl-editor-modified">{i18n.t("dsl.modified")}</span>
         </Show>
         <span style={{ flex: "1" }} />
-        {parseError() && (
-          <span
-            class="selectable dsl-editor-error"
-            role="alert"
-            style={{
-              "font-size": "var(--font-size-xs)",
-              color: "var(--stop-red)",
-              "max-width": "400px",
-              overflow: "hidden",
-              "text-overflow": "ellipsis",
-              "white-space": "nowrap",
-            }}
-            {...useTooltip(() => parseError()!)}
-          >
-            {parseError()}
-          </span>
-        )}
         <button
           type="button"
           class="toolbar-btn text-btn dsl-apply"
@@ -157,6 +152,9 @@ export function DslEditor() {
         </button>
       </div>
 
+      <Show when={parseError()}>
+        <div class="selectable dsl-editor-error" role="alert" tabIndex={0}>{parseError()}</div>
+      </Show>
       <Show when={stale()}>
         <div class="dsl-clip-tools" role="status">
           {i18n.t("dsl.stale")}
@@ -169,12 +167,12 @@ export function DslEditor() {
       <Show when={placements().length > 0}>
         <form class="dsl-clip-tools" onSubmit={event => { event.preventDefault(); void move(); }}>
           <select aria-label={i18n.t("dsl.placement")} disabled={dirty() || applying()}
-            onChange={event => setSelected(Number(event.currentTarget.value))}>
+            onChange={event => { setMotion(undefined); setSelected(Number(event.currentTarget.value)); }}>
             <For each={placements()}>{item => <option value={item.id} selected={selected() === item.id}>{item.label}</option>}</For>
           </select>
-          <input aria-label={i18n.t("dsl.start")} placeholder="3:1" value={start()} disabled={dirty() || applying()}
-            onInput={event => setStart(event.currentTarget.value)} />
-          <button type="submit" class="toolbar-btn text-btn" disabled={dirty() || applying() || !start().trim()}>
+          <input aria-label={i18n.t("dsl.start")} placeholder="3:1" value={motion()?.start ?? ""} disabled={dirty() || applying()}
+            onInput={event => prepareMove(event.currentTarget.value)} />
+          <button type="submit" class="toolbar-btn text-btn" disabled={dirty() || applying() || !motion()?.start.trim()}>
             {i18n.t("dsl.move")}
           </button>
         </form>

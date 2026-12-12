@@ -99,10 +99,10 @@ describe("DslEditor", () => {
 
     // Wait for the error to appear
     await vi.waitFor(() => {
-      const text = container.textContent;
-      expect(text).toContain("Parse error");
-    }, { timeout: 1000 }).catch(() => {
-      // Error display is async — verify no crash at minimum
+      const alert = container.querySelector<HTMLElement>('[role="alert"]')!;
+      expect(alert.textContent).toContain("Parse error at line 1");
+      expect(alert.tabIndex).toBe(0);
+      expect(alert.closest(".dsl-editor-toolbar")).toBeNull();
     });
   });
 
@@ -160,4 +160,25 @@ it("moves only the selected placement and guards the captured revision", async (
   await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("clip_operation", {
     request: { action: "move", placement_id: 21, track_id: 7, start: "3:1", expected_revision: revision },
   }));
+});
+
+it.each(["replace", "remove"])("clears a pending move when the target changes (%s)", async action => {
+  const revision = store.projectRevision + 1;
+  const original = clipSnapshot(revision);
+  original.authored.project.tracks[0].placements.push({ id: 33, name: "Second" });
+  store.applyPreviewSnapshot(original);
+  const view = render(() => <DslEditor />);
+  fireEvent.change(view.container.querySelector("select")!, { target: { value: "33" } });
+  const input = () => view.container.querySelector<HTMLInputElement>(".dsl-clip-tools input")!;
+  fireEvent.input(input(), { target: { value: "4:1" } });
+  expect(input().value).toBe("4:1");
+  if (action === "replace") {
+    invokeMock.mockImplementation(async command => command === "clip_project" ? { ...original, file_path: "/new.ocp" } : makeSnapshot());
+    await store.openClipFile("/new.ocp");
+  } else {
+    store.applyPreviewSnapshot(clipSnapshot(revision + 1));
+  }
+  expect(input().value).toBe("");
+  fireEvent.submit(view.container.querySelector("form")!);
+  expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("clip_operation");
 });
