@@ -2,6 +2,7 @@
 use oc_dsl::authored::{Project, parse, parse_document, serialize};
 
 fn golden(source: &str, expected: &str) {
+    crate::authored_edits::check_blocks(source);
     let document = parse_document(source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
     assert_eq!(document.source.text, source);
     let project = document.project;

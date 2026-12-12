@@ -502,6 +502,49 @@ pub(super) fn projects() -> Vec<std::path::PathBuf> {
     paths
 }
 
+#[test]
+fn each_shipped_project_recovers_from_an_unresolved_instrument_edit() {
+    use crate::authored_edits::same_as_reopen;
+    use oc_dsl::authored::{EditSession, validation::Severity};
+    use oc_dsl::source_map::ByteSpan;
+
+    for path in projects() {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let session = EditSession::open(&source, Default::default()).unwrap();
+        // Insert a prefix at a real instrument reference. The longer name
+        // moves all subsequent source ranges and creates a semantic error.
+        let at = source.find(" | preset: ").unwrap() + " | preset: ".len();
+        let prefix = "missing_";
+        let mut edited = source.clone();
+        edited.insert_str(at, prefix);
+        let insertion = session
+            .document()
+            .source
+            .utf16_range(ByteSpan::checked(&source, at, at).unwrap())
+            .unwrap();
+        let broken = session.reparse(&edited, insertion).unwrap();
+        assert!(broken.reparsed_block().is_some(), "{}", path.display());
+        same_as_reopen(broken.document(), &edited);
+        assert!(
+            authored::validate(broken.document())
+                .iter()
+                .any(|f| f.severity() == Severity::Error),
+            "{}",
+            path.display()
+        );
+
+        let deletion = broken
+            .document()
+            .source
+            .utf16_range(ByteSpan::checked(&edited, at, at + prefix.len()).unwrap())
+            .unwrap();
+        let restored = broken.reparse(&source, deletion).unwrap();
+        assert!(restored.reparsed_block().is_some(), "{}", path.display());
+        same_as_reopen(restored.document(), &source);
+        assert_eq!(restored.document().project, session.document().project);
+    }
+}
+
 const GATE_FIXTURES: [&str; 2] = ["opensynth.ocp", "opensynth_hot.ocp"];
 
 #[test]
