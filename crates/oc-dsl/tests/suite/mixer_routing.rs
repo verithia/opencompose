@@ -9,7 +9,7 @@ const SOURCE: &str = r##"@ocp "0.2.0"
   time_signature: 4/4
 
 @track keys | instrument: synth/lead_square, color: "#ff8800"
-  mix: | vol: -6dB, pan: 0.25, send(space: -6dB, pre), send(delay: 25%), polarity: invert, display_name: "Keys Wide", solo_safe: true
+  mix: | vol: -6dB, pan: 0.25, send(space: {level: -6dB, tap: pre}), send(delay: 25%), polarity: invert, display_name: "Keys Wide", solo_safe: true
   @phrase line [1:1 - 2:1]
     C4 w mf
 
@@ -138,7 +138,7 @@ fn bus_return_fader_mute_and_solo_round_trip_through_dsl_and_json() {
 
 #[test]
 fn per_send_pan_round_trips_and_validates() {
-    let source = "@ocp \"0.2.0\"\n@project \"send pan\"\n  tempo: 120\n@track keys | instrument: synth/lead_square\n  mix: | send(space: 50%, pan: -0.35), send(delay: +6dB, pre, pan: 0.75)\n@bus space\n  routes: [master]\n@bus delay\n  routes: [master]\n";
+    let source = "@ocp \"0.2.0\"\n@project \"send pan\"\n  tempo: 120\n@track keys | instrument: synth/lead_square\n  mix: | send(space: {level: 50%, pan: -0.35}), send(delay: {level: +6dB, tap: pre, pan: 0.75})\n@bus space\n  routes: [master]\n@bus delay\n  routes: [master]\n";
     let project = oc_dsl::parse(source).unwrap();
     oc_dsl::validate(&project).unwrap();
     let sends = &project.tracks[0].mix.sends;
@@ -154,8 +154,11 @@ fn per_send_pan_round_trips_and_validates() {
     assert_eq!(value["tracks"][0]["mix"]["sends"][1]["pan"], 0.75);
 
     let text = oc_dsl::serialize(&project);
-    assert!(text.contains("send(space: 50%, pan: -0.35)"), "{text}");
-    assert!(text.contains("pre, pan: 0.75)"), "{text}");
+    assert!(
+        text.contains("send(space: {level: 50%, pan: -0.35})"),
+        "{text}"
+    );
+    assert!(text.contains("tap: pre, pan: 0.75"), "{text}");
     let reopened = oc_dsl::parse(&text).unwrap();
     assert_eq!(
         serde_json::to_value(&project).unwrap(),
@@ -163,7 +166,7 @@ fn per_send_pan_round_trips_and_validates() {
     );
 
     let outside = oc_dsl::parse(
-        "@project\n  tempo: 120\n@track t | instrument: synth/lead_square\n  mix: | send(space: 50%, pan: 1.5)\n@bus space\n",
+        "@project\n  tempo: 120\n@track t | instrument: synth/lead_square\n  mix: | send(space: {level: 50%, pan: 1.5})\n@bus space\n",
     )
     .unwrap();
     assert!(

@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::address::AddressErrorKind;
+
 /// Errors that occur during parsing
 #[derive(Debug, Error)]
 pub enum ParseError {
@@ -20,6 +22,17 @@ pub enum ParseError {
         col: usize,
     },
 
+    #[error(
+        "Invalid control link CC {argument} '{value}' at line {line}, column {col} (valid range {range:?})",
+        range = .argument.range()
+    )]
+    InvalidControlLinkCc {
+        line: usize,
+        col: usize,
+        argument: crate::ast::ControlLinkCcArgument,
+        value: String,
+    },
+
     #[error("Unexpected end of input")]
     UnexpectedEOF,
 
@@ -34,6 +47,18 @@ pub enum ParseError {
 
     #[error("Invalid instrument path: '{0}' (expected category/name)")]
     InvalidInstrumentPath(String),
+}
+
+/// Why a route destination cannot bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouteTargetErrorKind {
+    UnknownBus,
+    UnknownClip,
+    UnknownEffect,
+    AuxiliaryInputMissing,
+    AuxiliaryInputOutOfRange,
+    MidiInputMissing,
+    AudioKeyInputMissing,
 }
 
 /// Errors that occur during semantic validation
@@ -166,10 +191,17 @@ pub enum ValidationError {
     #[error("Unknown route reference: '{route}' (in bus '{bus}')")]
     UnknownRoute { bus: String, route: String },
 
+    #[error("Unknown control source '{control_source}' (in control link '{link}')")]
+    UnknownControlLinkSource {
+        link: String,
+        control_source: String,
+    },
+
     #[error("Invalid route target '{target}' in {owner}: {reason}")]
     InvalidRouteTarget {
         owner: String,
         target: String,
+        kind: RouteTargetErrorKind,
         reason: String,
     },
 
@@ -231,4 +263,115 @@ pub enum ValidationError {
         lane: String,
         reason: String,
     },
+
+    #[error("Invalid automation lane '{lane}' in {owner}: {kind}")]
+    InvalidSlotAutomationLane {
+        owner: String,
+        lane: String,
+        kind: crate::automation::SlotLaneError,
+    },
+
+    #[error("Invalid address target '{target}' in {owner}: {reason}")]
+    InvalidAddress {
+        owner: String,
+        target: String,
+        kind: AddressErrorKind,
+        reason: String,
+    },
+
+    #[error("Invalid route map on '{destination}' in {owner}: {reason}")]
+    InvalidRouteMap {
+        owner: String,
+        destination: String,
+        kind: RouteMapErrorKind,
+        reason: String,
+    },
+
+    #[error("{owner}: {form} is not playable by the current engine yet: {detail}")]
+    NotYetPlayable {
+        owner: String,
+        path: String,
+        form: PlaybackGap,
+        detail: String,
+    },
+
+    #[error("Duplicate route destination '{destination}' in {owner}: {reason}")]
+    DuplicateRouteDestination {
+        owner: String,
+        destination: String,
+        reason: String,
+    },
+
+    #[error("Duplicate route name '{name}' in {owner}")]
+    DuplicateRouteName { owner: String, name: String },
+
+    #[error(
+        "Automation overlap in {owner}: lanes {first} and {second} overlap on '{target}'{aliases}; one target is driven by one lane at a time"
+    )]
+    AutomationOverlap {
+        owner: String,
+        path: String,
+        target: String,
+        first: String,
+        second: String,
+        aliases: String,
+    },
+}
+
+/// Why a route map value is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouteMapErrorKind {
+    LevelOutOfRange,
+    PanOutOfRange,
+    EmptyLayout,
+    EmptyPlacement,
+    PlacementNotSidechain,
+    EmptyName,
+}
+
+/// Audio form kept in text/formatting but not honored by the current engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlaybackGap {
+    SidechainSend,
+    SendPreFxTap,
+    SendRouteLayout,
+    SendMasterDestination,
+    SidechainRoute,
+    BusRouteLevel,
+    BusRouteTap,
+    BusRoutePan,
+    BusRouteLayout,
+    BusRouteScope,
+    TypedAutomationLane,
+    ClipControlTap,
+    DeclaredControlSourceLink,
+    ControlLinkAmount,
+    UnsupportedControlLinkTarget,
+    OutputSelector,
+    EffectLabelProjection,
+}
+
+impl std::fmt::Display for PlaybackGap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::SidechainSend => "sidechain send route",
+            Self::SendPreFxTap => "send tap `pre_fx`",
+            Self::SendRouteLayout => "send layout conversion",
+            Self::SendMasterDestination => "send to master",
+            Self::SidechainRoute => "sidechain route destination",
+            Self::BusRouteLevel => "bus route level",
+            Self::BusRouteTap => "bus route tap",
+            Self::BusRoutePan => "bus route pan",
+            Self::BusRouteLayout => "bus route layout",
+            Self::BusRouteScope => "bus route receiver scope",
+            Self::TypedAutomationLane => "typed automation lane address",
+            Self::ClipControlTap => "clip output control-source tap",
+            Self::DeclaredControlSourceLink => "control link from declared control source",
+            Self::ControlLinkAmount => "control-link amount",
+            Self::UnsupportedControlLinkTarget => "unsupported control-link target address",
+            Self::OutputSelector => "non-main output selector",
+            Self::EffectLabelProjection => "effect label containing the projection delimiter",
+        };
+        formatter.write_str(text)
+    }
 }

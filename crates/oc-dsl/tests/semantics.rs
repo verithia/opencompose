@@ -5,6 +5,9 @@
 //! six. Each file is still its own module, so test names, assertions and
 //! helper functions are unchanged.
 
+#[path = "suite/addresses.rs"]
+mod addresses;
+
 #[path = "suite/audio_clip.rs"]
 mod audio_clip;
 

@@ -661,22 +661,26 @@ several parameters, each with its own mapping and smoothing:
 
 ```ocp
 @control_link swell
-  from: cc(1, 11)
+  from: cc(11, 1)
   -> track: pad, param: filter.cutoff, formula: exponential, smoothing: 20ms
   -> track: lead, param: filter.cutoff, formula: linear
 ```
 
 `from:` takes one of three sources:
 
-- `cc(<channel>, <controller>)`, with a 1-based channel.
+- `cc(<controller>, <channel>)` selects controller 0–127 on MIDI channel 1–16.
+  Omit the channel to use channel 1. For example, `cc(11)` means `cc(11, 1)`.
 - `macro(<n>)`, one of the eight OpenSynth macros.
 - `lane(<track>, <param>)`, an automation lane whose normalized value becomes
   the control.
 
-Each `->` row names a `track:`, a `param:` and a `formula:`, and may add
-`smoothing:`. The formulas are `linear`, `inverted`, `exponential`,
-`logarithmic`, `midi_unit` and `midi_centered`. Zero smoothing jumps straight to
-the new value, so a row without `smoothing:` behaves like step automation.
+Each `->` row names one target and a `formula:`, and may add `smoothing:`.
+Write `target: <address>` for a clip, bus, master or preset target (for example
+`target: bus(return).fx1.high_cut_freq`); a track owner can still use the
+legacy `track:` plus `param:` pair. The formulas are `linear`, `inverse`,
+`exponential`, `logarithmic`, `midi_unit` and `midi_centered`. Zero smoothing
+jumps straight to the new value, so a row without `smoothing:` behaves like
+step automation.
 
 The control is normalized once per block. Each target then applies its own
 formula and advances its own one-pole smoother. `midi_unit` and
@@ -684,10 +688,11 @@ formula and advances its own one-pole smoother. `midi_unit` and
 can drive the same parameter over the same range.
 
 A `lane(…)` link can also drive an effect on a track or bus, in playback and
-export. Give the owner's name in `track:` and pick the insert with
-`param: fxN.ParameterName`. The effect receives the shaped lane value at every
-sample and applies its own smoothing. Add `mapping(...)` after the formula to
-turn the 0 to 1 value into the parameter's unit. See
+export. Address the effect with `target:`, for example
+`target: bus(return).fx1.high_cut_freq`; a track-owned effect can still use the
+legacy `track: lead, param: fx1.factor` pair. The effect receives the shaped
+lane value at every sample and applies its own smoothing. Add `mapping(...)`
+after the formula to turn the 0 to 1 value into the parameter's unit. See
 [Control links](../automation.md#control-links) for the formulas and which
 targets are supported.
 
@@ -820,8 +825,8 @@ the instrument. The SoundFont player reads `dynamic_layers: off` from it (see
 | `pan:` | `-1.0`…`1.0` | 0 |
 | `pan_law:` | `auto` or `balance` | auto |
 | `send(bus: level)` | `%`, number or dB, up to +12 dB | none |
-| `send(bus: level, pre)` / `post` | tap before or after the fader | post-fader |
-| `send(bus: level, pan: x)` | `-1.0`…`1.0` | 0 |
+| `send(bus: {level: level, tap: pre})` / `post` | tap before or after the fader | post-fader |
+| `send(bus: {level: level, pan: x})` | `-1.0`…`1.0` | 0 |
 | `send(owner.outN->bus: level)` | plugin auxiliary output, N ≥ 2 | n/a |
 | `output:` | bus name (exclusive main route) | master |
 | `polarity:` | `invert`, `normal`, `true`, `false` | normal |

@@ -338,13 +338,13 @@ Nothing was recorded: automation write is off.
 
 目标指定一个 `track` 和一个 `param`。`param` 是引擎参数键或托管插件参数名；含空格时要加引号。`smoothing:` 可选，单位为毫秒。
 
-在自动化轨道链接中，`param: fx1.ParameterName` 指向混音器上的效果器，`track:` 给出拥有它的轨道或总线。例如，一段录下的动作可以同时驱动两条并行返回总线上的插入效果：
+在自动化轨道链接中，`target: <address>` 指向混音器上的效果器，例如 `target: bus(echo_left).fx1.Feedback`。由轨道拥有的效果器仍可使用旧写法 `track: <name>, param: fx1.ParameterName`。例如，一段录下的动作可以同时驱动两条并行返回总线上的插入效果：
 
 ```ocp
 @control_link echo_feedback
   from: lane(feedback_control, "fx1.factor")
-  -> track: echo_left, param: fx1.Feedback, formula: linear
-  -> track: echo_right, param: fx1.Feedback, formula: linear
+  -> target: bus(echo_left).fx1.Feedback, formula: linear
+  -> target: bus(echo_right).fx1.Feedback, formula: linear
 ```
 
 目标收到的值位于其效果器的自动化范围内：托管效果器为 0 到 1。对使用物理单位的内置参数，加上与自动化轨道相同的 `mapping(...)`。映射在公式之后、目标平滑之前运行。下面这个链接覆盖 EQ 的整个频率范围：
@@ -352,7 +352,7 @@ Nothing was recorded: automation write is off.
 ```ocp
 @control_link brightness
   from: lane(brightness_control, "fx1.factor")
-  -> track: return, param: fx1.high_cut_freq, formula: linear, mapping(exponential, curvature=6.907755278982137, scale=19980, offset=20)
+  -> target: bus(return).fx1.high_cut_freq, formula: linear, mapping(exponential, curvature=6.907755278982137, scale=19980, offset=20)
 ```
 
 一个目标只能接受一个链接或它自己的自动化，不能两者兼有。音频图会检查映射后的范围，并拒绝第二个写入者。
@@ -363,7 +363,7 @@ Nothing was recorded: automation write is off.
 @control_link crossfade
   from: cc(74, 2)
   -> track: lead, param: fx1.factor, formula: midi_unit
-  -> track: return, param: fx1.factor, formula: inverted
+  -> target: bus(return).fx1.factor, formula: inverse
 ```
 
 命名的 OpenSynth 预设可以保存一个效果架的控件。链接读取预设保存的宏，包括继承的值和音色文件：
@@ -376,8 +376,8 @@ Nothing was recorded: automation write is off.
 
 @control_link feedback
   from: macro(8, RackControls)
-  -> track: echo_left, param: fx1.Feedback, formula: linear
-  -> track: echo_right, param: fx1.Feedback, formula: linear
+  -> target: bus(echo_left).fx1.Feedback, formula: linear
+  -> target: bus(echo_right).fx1.Feedback, formula: linear
 ```
 
 要改变数值，编辑该预设或其 `params:` 中的宏。对随时间变化的控制，请用 `lane(track, param)` 来源。不带预设的 `macro(index)` 链接仍可加载，并保持原有写法。
@@ -391,7 +391,7 @@ Nothing was recorded: automation write is off.
 | 名称 | 输入 | 映射 |
 | --- | --- | --- |
 | `linear` | 归一化 0..1 | `y = x` |
-| `inverted` | 归一化 0..1 | `y = 1 - x` |
+| `inverse` | 归一化 0..1 | `y = 1 - x` |
 | `exponential` | 归一化 0..1 | `y = x²` |
 | `logarithmic` | 归一化 0..1 | `y = √x` |
 | `midi_unit` | 原始值 0..127 | `y = raw / 127` |

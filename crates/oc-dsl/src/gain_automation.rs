@@ -41,6 +41,8 @@ pub fn compile_segments(
     let lane = AutomationLane {
         playlist_lane: None,
         param: "gain".into(),
+        address: None,
+        hold: false,
         time_range: Some(clip.time_range.clone()),
         ppq: clip.ppq,
         muted: false,

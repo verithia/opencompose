@@ -105,9 +105,11 @@ fn scale(buffer: &[f32], gain: f64) -> Vec<f32> {
 
 #[test]
 fn pre_fader_send_ignores_fader_and_post_fader_send_tracks_it() {
-    let post = render(&BASE.replace("send(space: 100%)", "send(space: 100%, post)"));
-    let post_quiet =
-        render(&BASE.replace("send(space: 100%)", "vol: -12dB, send(space: 100%, post)"));
+    let post = render(&BASE.replace("send(space: 100%)", "send(space: {level: 100%})"));
+    let post_quiet = render(&BASE.replace(
+        "send(space: 100%)",
+        "vol: -12dB, send(space: {level: 100%})",
+    ));
     let fader = 10.0_f64.powf(-12.0 / 20.0);
     let post_ratio = peak(&post_quiet) / peak(&post);
     assert!(
@@ -115,9 +117,11 @@ fn pre_fader_send_ignores_fader_and_post_fader_send_tracks_it() {
         "post send must follow the fader: ratio {post_ratio} vs {fader}"
     );
 
-    let pre = render(&BASE.replace("send(space: 100%)", "send(space: 100%, pre)"));
-    let pre_quiet =
-        render(&BASE.replace("send(space: 100%)", "vol: -12dB, send(space: 100%, pre)"));
+    let pre = render(&BASE.replace("send(space: 100%)", "send(space: {level: 100%, tap: pre})"));
+    let pre_quiet = render(&BASE.replace(
+        "send(space: 100%)",
+        "vol: -12dB, send(space: {level: 100%, tap: pre})",
+    ));
     assert!(
         pre == pre_quiet,
         "pre send must not change with the fader: {} vs {}",
@@ -146,7 +150,7 @@ fn pre_fader_send_includes_insert_effects() {
 @track a | preset: tone, instrument: synth/lead_square
   effects:
     - gain: factor=0.5
-  mix: | output: sink, vol: -12dB, send(space: 100%, pre)
+  mix: | output: sink, vol: -12dB, send(space: {level: 100%, tap: pre})
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#;
@@ -161,9 +165,8 @@ fn pre_fader_send_includes_insert_effects() {
 
 #[test]
 fn send_to_bus_is_sample_identical_to_a_hand_wired_bus_chain() {
-    let sent = render(&BASE.replace("send(space: 100%)", "send(space: 100%, post)"));
-    let hand_wired =
-        render(&BASE.replace("output: sink, send(space: 100%, post)", "output: space"));
+    let sent = render(BASE);
+    let hand_wired = render(&BASE.replace("output: sink, send(space: 100%)", "output: space"));
     assert!(peak(&sent) > 1e-4);
     assert!(
         sent == hand_wired,
@@ -271,7 +274,7 @@ fn pre_and_post_sends_to_one_bus_sum_both_taps() {
 @bus space
   routes: [master]
 @track a | preset: tone, instrument: synth/lead_square
-  mix: | vol: -6dB, send(space: 50%), send(space: 50%, pre)
+  mix: | vol: -6dB, send(space: {level: 50%, name: post_send}), send(space: {level: 50%, tap: pre, name: pre_send})
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#;
@@ -288,7 +291,7 @@ fn pre_and_post_sends_to_one_bus_sum_both_taps() {
 @bus pre
   routes: [master]
 @track a | preset: tone, instrument: synth/lead_square
-  mix: | vol: -6dB, send(post: 50%), send(pre: 50%, pre)
+  mix: | vol: -6dB, send(post: 50%), send(pre: {level: 50%, tap: pre})
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#;
@@ -466,7 +469,11 @@ fn bus_solo_does_not_silence_an_upstream_bus() {
     );
 }
 
-fn send_pan_source(pan: &str) -> String {
+fn send_pan_source(pan: Option<f64>) -> String {
+    let send = match pan {
+        None => "send(space: 100%)".to_string(),
+        Some(pan) => format!("send(space: {{level: 100%, pan: {pan}}})"),
+    };
     format!(
         r#"@ocp "0.2.0"
 @project "send pan"
@@ -483,7 +490,7 @@ fn send_pan_source(pan: &str) -> String {
 @bus space
   routes: [master]
 @track a | preset: tone, instrument: synth/lead_square
-  mix: | output: sink, send(space: 100%{pan})
+  mix: | output: sink, {send}
   @phrase a [1:1 - 2:1]
     C4 w mf
 "#
@@ -492,10 +499,10 @@ fn send_pan_source(pan: &str) -> String {
 
 #[test]
 fn send_pan_uses_the_mono_constant_power_curve_at_the_bus_input() {
-    let centre = render(&send_pan_source(""));
+    let centre = render(&send_pan_source(None));
     assert!(peak(&centre) > 1e-4);
-    let left = render(&send_pan_source(", pan: -1"));
-    let right = render(&send_pan_source(", pan: 1"));
+    let left = render(&send_pan_source(Some(-1.0)));
+    let right = render(&send_pan_source(Some(1.0)));
     // Centre is exactly unity, so the un-panned send keeps its legacy level.
     let sqrt_two = std::f64::consts::SQRT_2;
     let expected_left: Vec<f32> = centre
@@ -527,8 +534,8 @@ fn send_pan_uses_the_mono_constant_power_curve_at_the_bus_input() {
 
 #[test]
 fn send_level_above_zero_db_scales_the_return_and_stays_below_the_ceiling() {
-    let unity = render(&send_pan_source(""));
-    let hot = render(&send_pan_source("").replace("send(space: 100%)", "send(space: +6dB)"));
+    let unity = render(&send_pan_source(None));
+    let hot = render(&send_pan_source(None).replace("send(space: 100%)", "send(space: +6dB)"));
     let gain = 10.0_f64.powf(6.0 / 20.0);
     assert_close("send +6 dB", &hot, &scale(&unity, gain), 1e-6);
 }

@@ -134,8 +134,8 @@ fn control_source_full_property_list_round_trips() {
 fn legacy_target_row_and_space_only_link_properties_are_refused() {
     for (row, expected_col) in [
         (
-            "-> target: track: Lead param: filter.cutoff formula: linear",
-            6,
+            "-> target: track: Lead, param: filter.cutoff, formula: linear",
+            14,
         ),
         ("-> track: Lead param: filter.cutoff formula: linear", 18),
     ] {
@@ -156,7 +156,7 @@ fn control_link_rows_require_track_param_and_formula_once() {
             51,
         ),
         (
-            "-> track: Lead, param: cutoff, formula: linear, formula: inverted",
+            "-> track: Lead, param: cutoff, formula: linear, formula: inverse",
             51,
         ),
     ] {

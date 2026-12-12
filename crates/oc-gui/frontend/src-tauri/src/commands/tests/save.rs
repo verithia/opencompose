@@ -401,3 +401,47 @@ fn a_save_during_an_agent_batch_is_refused() {
         "the batch no longer blocks"
     );
 }
+
+#[test]
+fn bus_route_edit_saves_and_reopens_with_derived_routes() {
+    const BUS_SONG: &str = "@project \"Routes\"\n  tempo: 120\n@bus hall\n  routes: [master]\n@bus glue\n  routes: [master]\n";
+    let dir = TempDir::new("save-bus-routes");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    let state = state_with_project(BUS_SONG, dir.path());
+    {
+        let mut inner = state.lock_inner();
+        let old_project = inner.project.clone();
+        crate::commands::mixer::set_bus_routes_in_project(
+            &mut inner.project,
+            "glue",
+            vec!["master".to_string(), "hall".to_string()],
+        )
+        .unwrap();
+        crate::commands::shared::resync_with_undo(
+            &mut inner,
+            old_project,
+            crate::state::UndoEdit::new("bus routing", crate::state::UndoScope::MixerRouting),
+        )
+        .unwrap();
+    }
+    let saved = save_document(None, &state).unwrap();
+    let text = std::fs::read_to_string(&saved.path).unwrap();
+    assert!(text.contains("routes: [master, hall]"), "{text}");
+    let reopened = oc_dsl::parse(&text).unwrap();
+    let glue = reopened
+        .buses
+        .iter()
+        .find(|bus| bus.name == "glue")
+        .unwrap();
+    assert_eq!(glue.route_entries.len(), 2);
+    assert_eq!(
+        glue.route_entries[0].destination,
+        oc_dsl::address::RouteDestination::Master
+    );
+    assert_eq!(
+        glue.route_entries[1].destination,
+        oc_dsl::address::RouteDestination::Bus("hall".into())
+    );
+    assert_eq!(glue.routes(), vec!["master", "hall"]);
+    assert_eq!(reopened, state.lock_inner().project);
+}

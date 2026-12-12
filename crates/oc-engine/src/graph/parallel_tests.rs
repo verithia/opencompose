@@ -337,12 +337,13 @@ fn flow_layout(seed: u64) -> (Project, Vec<(String, u32)>) {
             mix.push(format!("output: b{}", rng.below(buses as u64)));
         }
         for _ in 0..rng.below(3) {
-            let tap = if rng.below(2) == 0 { ", pre" } else { "" };
-            mix.push(format!(
-                "send(b{}: {}%{tap})",
-                rng.below(buses as u64),
-                10 + rng.below(80)
-            ));
+            let bus = rng.below(buses as u64);
+            let level = 10 + rng.below(80);
+            if rng.below(2) == 0 {
+                mix.push(format!("send(b{bus}: {{level: {level}%, tap: pre}})"));
+            } else {
+                mix.push(format!("send(b{bus}: {level}%)"));
+            }
         }
         if rng.below(4) == 0 {
             mix.push("polarity: invert".into());

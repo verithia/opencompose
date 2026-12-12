@@ -3578,12 +3578,12 @@ const SOLO_MODES_FIXTURE: &str = r#"@ocp "0.2.0"
 @master
 
 @track src_a | preset: tone_a, instrument: synth/lead_square
-  mix: | output: bus_a, send(reverb: -6dB, pre)
+  mix: | output: bus_a, send(reverb: {level: -6dB, tap: pre})
   @phrase src_a [1:1 - 2:1]
     C4 w mf
 
 @track src_b | preset: tone_b, instrument: synth/lead_square
-  mix: | output: main, send(reverb: -6dB, post)
+  mix: | output: main, send(reverb: {level: -6dB})
   @phrase src_b [1:1 - 2:1]
     E4 w mf
 

@@ -20,7 +20,7 @@ export interface FormulaInfo {
 
 export const LINK_FORMULAS: FormulaInfo[] = [
   { value: "linear", label: "linear", input: "normalized", mapping: "y = x" },
-  { value: "inverted", label: "inverted", input: "normalized", mapping: "y = 1 - x" },
+  { value: "inverse", label: "inverse", input: "normalized", mapping: "y = 1 - x" },
   { value: "exponential", label: "exponential", input: "normalized", mapping: "y = x²" },
   { value: "logarithmic", label: "logarithmic", input: "normalized", mapping: "y = √x" },
   { value: "midi_unit", label: "midi unit", input: "midi", mapping: "y = raw / 127" },

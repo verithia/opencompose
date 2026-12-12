@@ -52,7 +52,69 @@ pub(crate) fn validation_path(error: &ValidationError) -> String {
         ValidationError::UnknownBus { track, .. } => format!("track:{track}.mix"),
         ValidationError::UnknownPreset { owner, .. } => owner.clone(),
         ValidationError::UnknownRoute { bus, .. } => format!("bus:{bus}"),
+        ValidationError::UnknownControlLinkSource { link, .. } => format!("control_link:{link}"),
         ValidationError::InvalidValue { field, .. } => field.clone(),
+        ValidationError::AutomationOverlap { path, .. } => path.clone(),
+        ValidationError::NotYetPlayable { path, .. } => path.clone(),
         _ => "project".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_errors_keep_the_resolved_owner_path_and_location() {
+        let source = "@project\n@bus hall\n  effects:\n    - gain: factor=1\n  automation: bus(hall).fx1.factor [1:1 - 3:1] {1:1=1}\n  automation: bus(hall).fx1.factor [2:1 - 4:1] {2:1=0.5}\n";
+        let document =
+            oc_dsl::parse_document(source, oc_dsl::source_map::SourceLimits::default()).unwrap();
+        let diagnostics = document.validation_diagnostics();
+        let overlap = diagnostics
+            .iter()
+            .find(|diagnostic| {
+                matches!(diagnostic.error, ValidationError::AutomationOverlap { .. })
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing overlap: {:?}",
+                    diagnostics
+                        .iter()
+                        .map(|diagnostic| &diagnostic.error)
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(validation_path(&overlap.error), "bus:hall");
+        assert_eq!(overlap.locate(&document), Some((5, 15)), "{overlap:?}");
+        let report = validate_project(document.project());
+        assert!(!report.valid);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|message| message.path == "bus:hall")
+        );
+    }
+
+    #[test]
+    fn not_yet_playable_errors_keep_their_owner_path() {
+        let source = "@project\n@track t | instrument: synth/lead\n  mix: | send(hall: {tap: pre_fx})\n@bus hall\n";
+        let document =
+            oc_dsl::parse_document(source, oc_dsl::source_map::SourceLimits::default()).unwrap();
+        let diagnostic = document
+            .validation_diagnostics()
+            .into_iter()
+            .find(|diagnostic| {
+                matches!(
+                    diagnostic.error,
+                    ValidationError::NotYetPlayable {
+                        form: oc_dsl::error::PlaybackGap::SendPreFxTap,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert_eq!(validation_path(&diagnostic.error), "track:t.mix");
+        assert_eq!(diagnostic.locate(&document), Some((3, 22)));
     }
 }

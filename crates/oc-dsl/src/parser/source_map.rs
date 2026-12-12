@@ -9,6 +9,21 @@ use crate::source_map::{
 struct Fields {
     named: bool,
     bus_routes: usize,
+    automation_targets: usize,
+    control_targets: usize,
+    sends: usize,
+}
+
+fn find_rule<'b>(pair: &Pair<'b>, rule: Rule) -> Option<Pair<'b>> {
+    for child in pair.clone().into_inner() {
+        if child.as_rule() == rule {
+            return Some(child);
+        }
+        if let Some(found) = find_rule(&child, rule) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub(super) struct Recorder<'a> {
@@ -147,6 +162,9 @@ impl<'a> Recorder<'a> {
                 }
                 Rule::track_header
                 | Rule::track_prop_list
+                | Rule::track_content
+                | Rule::master_content
+                | Rule::control_link_content
                 | Rule::bus_header
                 | Rule::bus_prop_list
                 | Rule::pattern_inline_props
@@ -154,6 +172,9 @@ impl<'a> Recorder<'a> {
                 | Rule::preset_content
                 | Rule::preset_prop_list
                 | Rule::bus_content
+                | Rule::mix_line
+                | Rule::mix_property_list
+                | Rule::mix_property
                 | Rule::audio_clip_prop_list
                 | Rule::audio_clip_content
                 | Rule::control_source_props
@@ -196,35 +217,228 @@ impl<'a> Recorder<'a> {
                     }
                 }
                 Rule::control_from_prop => {
-                    if let Some(tap) = child.into_inner().next()
-                        && let Some(value) = tap.into_inner().next()
+                    if let Some(tap) = child.into_inner().next() {
+                        let value = find_control_tap_value(tap);
+                        if let Some(value) = value {
+                            self.insert(
+                                owner,
+                                SourcePart::Reference {
+                                    kind: ReferenceKind::ControlTap,
+                                    occurrence: 0,
+                                },
+                                &value,
+                            );
+                        }
+                    }
+                }
+                Rule::automation_line => {
+                    if let Some(target) = child
+                        .clone()
+                        .into_inner()
+                        .find(|inner| inner.as_rule() == Rule::automation_target)
                     {
+                        let occurrence = state.automation_targets;
+                        state.automation_targets += 1;
                         self.insert(
                             owner,
                             SourcePart::Reference {
-                                kind: ReferenceKind::ControlTap,
-                                occurrence: 0,
+                                kind: ReferenceKind::AutomationTarget,
+                                occurrence,
                             },
-                            &value,
+                            &target,
                         );
                     }
                 }
-                Rule::routes_line | Rule::group_members_prop => {
-                    let kind = if child.as_rule() == Rule::routes_line {
-                        ReferenceKind::BusRoute
+                Rule::control_link_target => {
+                    let occurrence = state.control_targets;
+                    state.control_targets += 1;
+                    if let Some(address) = find_rule(&child, Rule::address) {
+                        self.insert(
+                            owner,
+                            SourcePart::Reference {
+                                kind: ReferenceKind::ControlLinkTarget,
+                                occurrence,
+                            },
+                            &address,
+                        );
+                    } else if let Some(track) = find_rule(&child, Rule::control_link_track_prop) {
+                        self.insert(
+                            owner,
+                            SourcePart::Reference {
+                                kind: ReferenceKind::ControlLinkTarget,
+                                occurrence,
+                            },
+                            &track,
+                        );
                     } else {
-                        ReferenceKind::GroupMember
-                    };
+                        self.insert(
+                            owner,
+                            SourcePart::Reference {
+                                kind: ReferenceKind::ControlLinkTarget,
+                                occurrence,
+                            },
+                            &child,
+                        );
+                    }
+                    if let Some(amount) = find_rule(&child, Rule::control_link_amount_prop) {
+                        self.insert(
+                            owner,
+                            SourcePart::Reference {
+                                kind: ReferenceKind::ControlLinkAmount,
+                                occurrence,
+                            },
+                            &amount,
+                        );
+                    }
+                }
+                Rule::control_link_source => {
+                    let mut current = child.clone().into_inner().next();
+                    while let Some(pair) = current {
+                        let inner = pair.clone().into_inner().next();
+                        if inner.is_none() {
+                            self.insert(
+                                owner,
+                                SourcePart::Reference {
+                                    kind: ReferenceKind::ControlLinkSource,
+                                    occurrence: 0,
+                                },
+                                &pair,
+                            );
+                            break;
+                        }
+                        current = inner;
+                    }
+                }
+                Rule::send_prop => {
+                    let occurrence = state.sends;
+                    state.sends += 1;
+                    for part in child.into_inner() {
+                        match part.as_rule() {
+                            Rule::route_destination => self.insert(
+                                owner,
+                                SourcePart::Reference {
+                                    kind: ReferenceKind::SendDestination,
+                                    occurrence,
+                                },
+                                &part,
+                            ),
+                            Rule::send_level => self.insert(
+                                owner,
+                                SourcePart::Reference {
+                                    kind: ReferenceKind::SendLevel,
+                                    occurrence,
+                                },
+                                &part,
+                            ),
+                            Rule::route_map => {
+                                let props: Vec<Pair> = part
+                                    .into_inner()
+                                    .flat_map(|entry| {
+                                        if entry.as_rule() == Rule::route_map_entry {
+                                            entry.into_inner().collect::<Vec<_>>()
+                                        } else {
+                                            vec![entry]
+                                        }
+                                    })
+                                    .collect();
+                                for prop in props {
+                                    let kind = match prop.as_rule() {
+                                        Rule::route_level_prop => ReferenceKind::SendLevel,
+                                        Rule::route_tap_prop => ReferenceKind::SendTap,
+                                        Rule::route_pan_prop => ReferenceKind::SendPan,
+                                        Rule::route_layout_prop => ReferenceKind::SendLayout,
+                                        Rule::route_scope_prop => ReferenceKind::SendScope,
+                                        Rule::route_name_prop => ReferenceKind::SendName,
+                                        _ => continue,
+                                    };
+                                    self.insert(
+                                        owner,
+                                        SourcePart::Reference { kind, occurrence },
+                                        &prop,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Rule::routes_line => {
+                    if let Some(list) = child.into_inner().next() {
+                        for (index, item) in list.into_inner().enumerate() {
+                            if item.as_rule() != Rule::route_item {
+                                continue;
+                            }
+                            let occurrence = state.bus_routes;
+                            state.bus_routes += 1;
+                            let mut parts = item.into_inner();
+                            if let Some(destination) = parts.next() {
+                                self.insert(
+                                    owner,
+                                    SourcePart::Reference {
+                                        kind: ReferenceKind::BusRoute,
+                                        occurrence,
+                                    },
+                                    &destination,
+                                );
+                            }
+                            for part in parts {
+                                match part.as_rule() {
+                                    Rule::route_level_value => self.insert(
+                                        owner,
+                                        SourcePart::Reference {
+                                            kind: ReferenceKind::RouteLevel,
+                                            occurrence,
+                                        },
+                                        &part,
+                                    ),
+                                    Rule::route_map => {
+                                        let props: Vec<Pair> = part
+                                            .into_inner()
+                                            .flat_map(|entry| {
+                                                if entry.as_rule() == Rule::route_map_entry {
+                                                    entry.into_inner().collect::<Vec<_>>()
+                                                } else {
+                                                    vec![entry]
+                                                }
+                                            })
+                                            .collect();
+                                        for prop in props {
+                                            let kind = match prop.as_rule() {
+                                                Rule::route_level_prop => ReferenceKind::RouteLevel,
+                                                Rule::route_tap_prop => ReferenceKind::RouteTap,
+                                                Rule::route_pan_prop => ReferenceKind::RoutePan,
+                                                Rule::route_layout_prop => {
+                                                    ReferenceKind::RouteLayout
+                                                }
+                                                Rule::route_scope_prop => ReferenceKind::RouteScope,
+                                                Rule::route_name_prop => ReferenceKind::RouteName,
+                                                _ => continue,
+                                            };
+                                            self.insert(
+                                                owner,
+                                                SourcePart::Reference { kind, occurrence },
+                                                &prop,
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let _ = index;
+                        }
+                    }
+                }
+                Rule::group_members_prop => {
                     if let Some(list) = child.into_inner().next() {
                         for (index, value) in list.into_inner().enumerate() {
-                            let occurrence = if kind == ReferenceKind::BusRoute {
-                                let index = state.bus_routes;
-                                state.bus_routes += 1;
-                                index
-                            } else {
-                                index
-                            };
-                            self.insert(owner, SourcePart::Reference { kind, occurrence }, &value);
+                            self.insert(
+                                owner,
+                                SourcePart::Reference {
+                                    kind: ReferenceKind::GroupMember,
+                                    occurrence: index,
+                                },
+                                &value,
+                            );
                         }
                     }
                 }
@@ -246,6 +460,17 @@ impl<'a> Recorder<'a> {
         }
         self.map.finish();
         Ok(self.map)
+    }
+}
+
+fn find_control_tap_value(pair: Pair<'_>) -> Option<Pair<'_>> {
+    match pair.as_rule() {
+        Rule::address => Some(pair),
+        Rule::legacy_control_tap => pair
+            .into_inner()
+            .find(|inner| matches!(inner.as_rule(), Rule::identifier | Rule::string_literal)),
+        Rule::control_tap => pair.into_inner().next().and_then(find_control_tap_value),
+        _ => pair.into_inner().next().and_then(find_control_tap_value),
     }
 }
 

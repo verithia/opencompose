@@ -23,7 +23,7 @@ fn live_midi_cc_reaches_mixer_effects_without_an_audition_or_take() {
 @control_link performance
   from: cc(74, 2)
   -> track: lead, param: fx1.factor, formula: midi_unit
-  -> track: return, param: fx1.factor, formula: midi_centered
+  -> target: bus(return).fx1.factor, formula: midi_centered
 "#,
     )
     .unwrap();
@@ -6424,7 +6424,7 @@ fn lanes_scheduled_with_the_graph_stream_the_same_audio_as_one_thread() {
   file: "clip.wav"
   gain: -6dB
 @track kick | instrument: synth/virtual_analog, preset: thump
-  mix: | output: drums, send(space: 20%, pre)
+  mix: | output: drums, send(space: {level: 20%, tap: pre})
   @phrase beat [1:1 - 4:1]
     C1 q ff
     rest q

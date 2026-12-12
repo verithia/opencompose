@@ -1199,8 +1199,8 @@ mod tests {
             });
             project.buses.push(Bus {
                 routes_explicit: false,
+                route_entries: Vec::new(),
                 name: name.into(),
-                routes: Vec::new(),
                 effects: Vec::new(),
                 gain_automation: Vec::new(),
                 automation: Vec::new(),

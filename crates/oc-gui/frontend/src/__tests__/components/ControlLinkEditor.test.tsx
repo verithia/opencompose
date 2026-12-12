@@ -133,7 +133,7 @@ describe("ControlLinkEditor", () => {
     expect(container.querySelector(".control-link-source")?.textContent).toBe("Lead · Macro 8");
     const formulas = [...container.querySelectorAll(".control-link-row select option")]
       .map((option) => (option as HTMLOptionElement).value);
-    expect(formulas).toContain("inverted");
+    expect(formulas).toContain("inverse");
     expect(formulas).not.toContain("midi_unit");
   });
 

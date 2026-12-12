@@ -74,7 +74,7 @@ fn hover_word(word: &str, project: &Project) -> Option<String> {
         return Some(format!(
             "**Bus:** `{}`\n\n- Routes: {}\n- Effects: {}",
             bus.name,
-            bus.routes.join(", "),
+            bus.routes().join(", "),
             bus.effects.len()
         ));
     }

@@ -1,8 +1,17 @@
 //! Semantic validation for OpenCompose ASTs.
 
+use crate::address::{
+    Address, AddressErrorKind, CanonicalEffect, CanonicalOutput, CanonicalOwner,
+    CanonicalParameter, CanonicalPoint, CanonicalRouteDestination, CanonicalSidechainOwner,
+    CanonicalTarget, EffectSelector, MixCanonical, MixControl, ParameterIdentity, RouteDestination,
+    RouteEntry, RouteScope, RouteTap, SidechainOwner,
+};
 use crate::ast::*;
-use crate::diagnostics::ValidationDiagnostic;
-use crate::error::ValidationError;
+use crate::diagnostics::{
+    DiagnosticSubject, ValidationDiagnostic, ValidationReport, ValidationWarning,
+    ValidationWarningKind,
+};
+use crate::error::{PlaybackGap, RouteMapErrorKind, RouteTargetErrorKind, ValidationError};
 use crate::source_map::{ReferenceKind, SourceOwner, SourcePart, SourceSubject};
 mod diagnostics;
 use diagnostics::Emissions;
@@ -10,21 +19,45 @@ use std::collections::{HashMap, HashSet};
 
 /// Validate a project, returning every error.
 pub fn validate(project: &Project) -> Result<(), Vec<ValidationError>> {
-    let errors = validate_inner(project, &mut Emissions::default());
-    if errors.is_empty() {
+    let report = validate_report(project);
+    if report.errors.is_empty() {
         Ok(())
     } else {
-        Err(errors)
+        Err(report.errors)
     }
+}
+
+/// Validate a project and return non-fatal warnings alongside errors.
+pub fn validate_with_warnings(
+    project: &Project,
+) -> Result<Vec<ValidationWarning>, Vec<ValidationError>> {
+    let report = validate_report(project);
+    if report.errors.is_empty() {
+        Ok(report.warnings)
+    } else {
+        Err(report.errors)
+    }
+}
+
+/// Validate a project and keep both errors and warnings.
+pub fn validate_report(project: &Project) -> ValidationReport {
+    let mut warnings = Vec::new();
+    let errors = validate_inner(project, &mut Emissions::default(), &mut warnings);
+    ValidationReport { errors, warnings }
 }
 
 pub(crate) fn validate_diagnostics(project: &Project) -> Vec<ValidationDiagnostic> {
     let mut emissions = Emissions::enabled();
-    let errors = validate_inner(project, &mut emissions);
+    let mut warnings = Vec::new();
+    let errors = validate_inner(project, &mut emissions, &mut warnings);
     emissions.finish(errors)
 }
 
-fn validate_inner(project: &Project, emissions: &mut Emissions) -> Vec<ValidationError> {
+fn validate_inner(
+    project: &Project,
+    emissions: &mut Emissions,
+    warnings: &mut Vec<ValidationWarning>,
+) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
     validate_project_properties(&project.properties, &mut errors);
@@ -156,6 +189,7 @@ fn validate_inner(project: &Project, emissions: &mut Emissions) -> Vec<Validatio
         validate_control_source(
             source,
             SourceOwner::ControlSource(index),
+            project,
             &track_names,
             &mut errors,
             emissions,
@@ -275,6 +309,8 @@ fn validate_inner(project: &Project, emissions: &mut Emissions) -> Vec<Validatio
     for (bus_index, bus) in project.buses.iter().enumerate() {
         validate_bus(
             bus,
+            bus_index,
+            project,
             &track_names,
             &bus_names,
             &mut errors,
@@ -534,6 +570,7 @@ fn validate_inner(project: &Project, emissions: &mut Emissions) -> Vec<Validatio
     }
 
     validate_groups(project, &mut errors, emissions);
+    validate_address_targets_and_spans(project, &mut errors, warnings, emissions);
 
     errors
 }
@@ -894,24 +931,53 @@ fn validate_kit(preset: &PresetDef, errors: &mut Vec<ValidationError>) {
 fn validate_control_source(
     source: &ControlSource,
     owner: SourceOwner,
+    project: &Project,
     track_names: &HashSet<&str>,
     errors: &mut Vec<ValidationError>,
     emissions: &mut Emissions,
 ) {
-    if !track_names.contains(source.source_track.as_str()) {
+    let tap_subject = SourceSubject {
+        owner,
+        part: SourcePart::Reference {
+            kind: ReferenceKind::ControlTap,
+            occurrence: 0,
+        },
+    };
+    if let Some(tap) = &source.tap {
+        match tap {
+            crate::address::ControlTapAddress::Clip { clip, .. } => {
+                if resolve_clip_reference(project, clip).is_none() {
+                    emissions.push(
+                        errors,
+                        ValidationError::InvalidAddress {
+                            owner: format!("control source '{}'", source.name),
+                            target: tap.canonical_text(),
+                            kind: AddressErrorKind::UnknownClip,
+                            reason: format!("unknown clip '{clip}'"),
+                        },
+                        tap_subject,
+                    );
+                }
+            }
+        }
+        emissions.push(
+            errors,
+            ValidationError::NotYetPlayable {
+                owner: format!("control source '{}'", source.name),
+                path: format!("control_source:{}", source.name),
+                form: PlaybackGap::ClipControlTap,
+                detail: tap.canonical_text(),
+            },
+            tap_subject,
+        );
+    } else if !track_names.contains(source.source_track.as_str()) {
         emissions.push(
             errors,
             ValidationError::UnknownControlSourceTrack {
                 control: source.name.clone(),
                 track: source.source_track.clone(),
             },
-            SourceSubject {
-                owner,
-                part: SourcePart::Reference {
-                    kind: ReferenceKind::ControlTap,
-                    occurrence: 0,
-                },
-            },
+            tap_subject,
         );
     }
     for (field, value, non_negative) in [
@@ -967,13 +1033,16 @@ fn validate_control_links(
                 channel,
                 controller,
             } => {
-                if !(1..=16).contains(channel) {
+                if !ControlLinkCcArgument::Channel.range().contains(channel) {
                     errors.push(ValidationError::InvalidValue {
                         field: format!("control link '{}' channel", link.name),
                         value: channel.to_string(),
                     });
                 }
-                if *controller > 127 {
+                if !ControlLinkCcArgument::Controller
+                    .range()
+                    .contains(controller)
+                {
                     errors.push(ValidationError::InvalidValue {
                         field: format!("control link '{}' controller", link.name),
                         value: controller.to_string(),
@@ -994,6 +1063,47 @@ fn validate_control_links(
                         field: format!("control link '{}' macro", link.name),
                         value,
                     });
+                }
+            }
+            ControlLinkSource::ControlSource { name } => {
+                if name.trim().is_empty()
+                    || !project
+                        .properties
+                        .control_sources
+                        .iter()
+                        .any(|source| &source.name == name)
+                {
+                    emissions.push(
+                        errors,
+                        ValidationError::UnknownControlLinkSource {
+                            link: link.name.clone(),
+                            control_source: name.clone(),
+                        },
+                        SourceSubject {
+                            owner: SourceOwner::ControlLink(index),
+                            part: SourcePart::Reference {
+                                kind: ReferenceKind::ControlLinkSource,
+                                occurrence: 0,
+                            },
+                        },
+                    );
+                } else {
+                    emissions.push(
+                        errors,
+                        ValidationError::NotYetPlayable {
+                            owner: format!("control link '{}'", link.name),
+                            path: format!("control_link:{}", link.name),
+                            form: PlaybackGap::DeclaredControlSourceLink,
+                            detail: name.clone(),
+                        },
+                        SourceSubject {
+                            owner: SourceOwner::ControlLink(index),
+                            part: SourcePart::Reference {
+                                kind: ReferenceKind::ControlLinkSource,
+                                occurrence: 0,
+                            },
+                        },
+                    );
                 }
             }
             ControlLinkSource::Lane { track, param } => {
@@ -1028,8 +1138,16 @@ fn validate_control_links(
                 value: "a link needs at least one target".into(),
             });
         }
-        let mut seen = HashSet::new();
-        for target in &link.targets {
+        let mut resolver = AddressResolver::new(project);
+        let mut seen: HashSet<CanonicalTarget> = HashSet::new();
+        for (target_index, target) in link.targets.iter().enumerate() {
+            let target_subject = SourceSubject {
+                owner: SourceOwner::ControlLink(index),
+                part: SourcePart::Reference {
+                    kind: ReferenceKind::ControlLinkTarget,
+                    occurrence: target_index,
+                },
+            };
             if matches!(link.source, ControlLinkSource::PresetMacro { .. })
                 && !target.is_mixer_effect_target(&link.source)
             {
@@ -1038,26 +1156,180 @@ fn validate_control_links(
                     value: "a named preset macro needs a mixer effect target".into(),
                 });
             }
-            let on_track = track_names.contains(target.track.as_str());
-            let on_bus = target.is_mixer_effect_target(&link.source)
-                && project.buses.iter().any(|bus| bus.name == target.track);
-            if on_track == on_bus {
-                errors.push(ValidationError::InvalidValue {
-                    field: format!("control link '{}' target track or bus", link.name),
-                    value: target.track.clone(),
-                });
+            if let Some(address) = &target.address {
+                let playback_gap = address_playback_gap(address);
+                if let Err(issue) = resolver.validate_target(address) {
+                    emissions.push(
+                        errors,
+                        ValidationError::InvalidAddress {
+                            owner: format!("control link '{}'", link.name),
+                            target: address.canonical_text(),
+                            kind: issue.kind,
+                            reason: issue.reason,
+                        },
+                        target_subject,
+                    );
+                } else {
+                    if playback_gap.is_none() {
+                        match resolver.canonical_target(address) {
+                            Ok(canonical) => {
+                                if !seen.insert(canonical) {
+                                    errors.push(ValidationError::InvalidValue {
+                                        field: format!("control link '{}' targets", link.name),
+                                        value: format!(
+                                            "'{}' is bound twice",
+                                            address.canonical_text()
+                                        ),
+                                    });
+                                }
+                            }
+                            Err(issue) => {
+                                emissions.push(
+                                    errors,
+                                    ValidationError::InvalidAddress {
+                                        owner: format!("control link '{}'", link.name),
+                                        target: address.canonical_text(),
+                                        kind: issue.kind,
+                                        reason: issue.reason,
+                                    },
+                                    target_subject,
+                                );
+                            }
+                        }
+                    }
+                    let playable = matches!(
+                        address,
+                        Address::BusEffect { parameter, .. } if !parameter.is_hosted()
+                    );
+                    if let Some((form, detail)) = playback_gap {
+                        emissions.push(
+                            errors,
+                            ValidationError::NotYetPlayable {
+                                owner: format!("control link '{}'", link.name),
+                                path: format!("control_link:{}", link.name),
+                                form,
+                                detail,
+                            },
+                            target_subject,
+                        );
+                    } else if !playable {
+                        emissions.push(
+                            errors,
+                            ValidationError::NotYetPlayable {
+                                owner: format!("control link '{}'", link.name),
+                                path: format!("control_link:{}", link.name),
+                                form: PlaybackGap::UnsupportedControlLinkTarget,
+                                detail: address.canonical_text(),
+                            },
+                            target_subject,
+                        );
+                    }
+                }
+            } else {
+                let on_track = track_names.contains(target.track.as_str());
+                let on_bus = project.buses.iter().any(|bus| bus.name == target.track);
+                if on_track && on_bus {
+                    errors.push(ValidationError::InvalidValue {
+                        field: format!("control link '{}' target track or bus", link.name),
+                        value: target.track.clone(),
+                    });
+                } else if on_bus || target.track == "master" {
+                    emissions.push(
+                        errors,
+                        ValidationError::InvalidAddress {
+                            owner: format!("control link '{}'", link.name),
+                            target: format!("{}:{}", target.track, target.param),
+                            kind: AddressErrorKind::LegacyControlLinkRowReplaced,
+                            reason: format!(
+                                "write `target: bus({}).{}` instead of legacy `track:`/`param:` rows",
+                                target.track, target.param
+                            ),
+                        },
+                        target_subject,
+                    );
+                } else if !on_track {
+                    errors.push(ValidationError::InvalidValue {
+                        field: format!("control link '{}' target track or bus", link.name),
+                        value: target.track.clone(),
+                    });
+                }
+                if target.param.trim().is_empty() {
+                    errors.push(ValidationError::InvalidValue {
+                        field: format!("control link '{}' target param", link.name),
+                        value: "missing parameter".into(),
+                    });
+                }
+                let canonical = if let Some(track) = project
+                    .tracks
+                    .iter()
+                    .find(|track| track.name == target.track)
+                {
+                    if let Some((effect_target, parameter)) =
+                        crate::automation::effect_lane(&target.param)
+                    {
+                        let effect =
+                            crate::automation::resolve_effect(&track.effects, effect_target)
+                                .map(CanonicalEffect::Resolved)
+                                .unwrap_or_else(|_| {
+                                    CanonicalEffect::Label(effect_target.to_string())
+                                });
+                        CanonicalTarget {
+                            owner: CanonicalOwner::Track(target.track.clone()),
+                            output: CanonicalOutput::Port(1),
+                            point: CanonicalPoint::EffectParameter {
+                                effect,
+                                parameter: CanonicalParameter::Schema(parameter.to_string()),
+                            },
+                        }
+                    } else {
+                        CanonicalTarget {
+                            owner: CanonicalOwner::Track(target.track.clone()),
+                            output: CanonicalOutput::Port(1),
+                            point: CanonicalPoint::LegacyControlLane {
+                                parameter: target.param.clone(),
+                            },
+                        }
+                    }
+                } else {
+                    CanonicalTarget {
+                        owner: CanonicalOwner::Bus(target.track.clone()),
+                        output: CanonicalOutput::Port(1),
+                        point: CanonicalPoint::LegacyControlLane {
+                            parameter: target.param.clone(),
+                        },
+                    }
+                };
+                if !seen.insert(canonical) {
+                    errors.push(ValidationError::InvalidValue {
+                        field: format!("control link '{}' targets", link.name),
+                        value: format!("'{}:{}' is bound twice", target.track, target.param),
+                    });
+                }
             }
-            if target.param.trim().is_empty() {
-                errors.push(ValidationError::InvalidValue {
-                    field: format!("control link '{}' target param", link.name),
-                    value: "missing parameter".into(),
-                });
-            }
-            if !seen.insert((target.track.as_str(), target.param.as_str())) {
-                errors.push(ValidationError::InvalidValue {
-                    field: format!("control link '{}' targets", link.name),
-                    value: format!("'{}:{}' is bound twice", target.track, target.param),
-                });
+            if let Some(amount) = target.amount {
+                if !amount.is_finite() || !(0.0..=1.0).contains(&amount) {
+                    errors.push(ValidationError::InvalidValue {
+                        field: format!("control link '{}' amount", link.name),
+                        value: amount.to_string(),
+                    });
+                } else {
+                    emissions.push(
+                        errors,
+                        ValidationError::NotYetPlayable {
+                            owner: format!("control link '{}'", link.name),
+                            path: format!("control_link:{}", link.name),
+                            form: PlaybackGap::ControlLinkAmount,
+                            detail: amount.to_string(),
+                        },
+                        SourceSubject {
+                            owner: SourceOwner::ControlLink(index),
+                            part: SourcePart::Reference {
+                                kind: ReferenceKind::ControlLinkAmount,
+                                occurrence: target_index,
+                            },
+                        },
+                    );
+                }
             }
             if target.formula.input() == LinkFormulaInput::Midi7Bit && !link.source.is_midi() {
                 errors.push(ValidationError::InvalidValue {
@@ -1751,7 +2023,7 @@ fn validate_track(
             },
         );
     }
-    validate_mix(track, bus_names, errors);
+    validate_mix(track, project, bus_names, errors, emissions, owner);
     if let Some(channel) = track.channel
         && channel > 15
     {
@@ -2235,8 +2507,7 @@ fn validate_automation_lanes<'a>(
     subject: SourceSubject,
 ) {
     let start = errors.len();
-    let lanes: Vec<&AutomationLane> = lanes.into_iter().collect();
-    for lane in &lanes {
+    for lane in lanes {
         let field = format!("{owner}.automation.{}", lane.param);
         if lane.ppq > 96000 {
             errors.push(ValidationError::InvalidValue {
@@ -2262,23 +2533,82 @@ fn validate_automation_lanes<'a>(
                 reason: "a playlist row requires a scoped automation clip".into(),
             });
         }
+        let typed_address = lane.address.is_some();
         let compact_curve = lane
             .points
             .iter()
             .any(|point| point.curve == Curve::Exponential || point.curvature.is_some());
-        let effect_target = lane.effect_lane().is_some();
+        let effect_target = if typed_address {
+            lane.address
+                .as_ref()
+                .is_some_and(|address| address.effect_selector().is_some())
+        } else {
+            lane.effect_lane().is_some()
+        };
         let encoded_parameter =
             crate::automation::decode_plugin_automation_param(&lane.param).is_some();
-        if (lane.value_mapping.is_some() && !effect_target)
-            || (compact_curve && !effect_target && !encoded_parameter)
+        if !typed_address
+            && ((lane.value_mapping.is_some() && !effect_target)
+                || (compact_curve && !effect_target && !encoded_parameter))
         {
             errors.push(ValidationError::InvalidAutomationLane {
                 owner:owner.to_string(),lane:lane.param.clone(),
                 reason:"compact curves require an effect or encoded plugin parameter; value mappings require an effect-parameter lane".into()
             });
         }
-        if let Err(reason) =
-            crate::automation::validate_encoded_parameter_curve(lane, synth.is_some())
+        if !typed_address {
+            if let Err(reason) =
+                crate::automation::validate_encoded_parameter_curve(lane, synth.is_some())
+            {
+                errors.push(ValidationError::InvalidAutomationLane {
+                    owner: owner.to_string(),
+                    lane: lane.param.clone(),
+                    reason,
+                });
+            }
+            if lane.value_mapping.is_some() {
+                let result = crate::timing::ProjectClock::new(properties).and_then(|clock| {
+                    crate::automation::LaneCurve::new(lane, &clock, 48_000, |value| match value {
+                        ParamValue::Number(value) => Ok(*value),
+                        _ => Err("mapped automation currently requires numeric anchors".into()),
+                    })
+                    .and_then(|_curve| {
+                        let (target, parameter) = lane
+                            .effect_lane()
+                            .ok_or("mapped automation requires an effect target")?;
+                        let index = crate::automation::resolve_effect(effects, target)?;
+                        let effect = &effects[index];
+                        let device_id = effect.effect_type.device_id();
+                        if device_id.is_none()
+                            && !matches!(effect.effect_type, EffectType::Plugin(_))
+                        {
+                            return Err(
+                                "mapped automation recipient has no declared numeric domain".into(),
+                            );
+                        }
+                        crate::automation::validate_mapped_bounds(
+                            parameter,
+                            device_id,
+                            Some(crate::automation::authored_mapped_bounds(lane)?),
+                        )
+                    })
+                });
+                if let Err(reason) = result {
+                    errors.push(ValidationError::InvalidAutomationLane {
+                        owner: owner.to_string(),
+                        lane: lane.param.clone(),
+                        reason,
+                    });
+                }
+            }
+        } else if lane.value_mapping.is_some()
+            && let Err(reason) = crate::timing::ProjectClock::new(properties).and_then(|clock| {
+                crate::automation::LaneCurve::new(lane, &clock, 48_000, |value| match value {
+                    ParamValue::Number(value) => Ok(*value),
+                    _ => Err("mapped automation currently requires numeric anchors".into()),
+                })
+                .map(|_| ())
+            })
         {
             errors.push(ValidationError::InvalidAutomationLane {
                 owner: owner.to_string(),
@@ -2286,41 +2616,9 @@ fn validate_automation_lanes<'a>(
                 reason,
             });
         }
-        if lane.value_mapping.is_some() {
-            let result = crate::timing::ProjectClock::new(properties).and_then(|clock| {
-                crate::automation::LaneCurve::new(lane, &clock, 48_000, |value| match value {
-                    ParamValue::Number(value) => Ok(*value),
-                    _ => Err("mapped automation currently requires numeric anchors".into()),
-                })
-                .and_then(|_curve| {
-                    let (target, parameter) = lane
-                        .effect_lane()
-                        .ok_or("mapped automation requires an effect target")?;
-                    let index = crate::automation::resolve_effect(effects, target)?;
-                    let effect = &effects[index];
-                    let device_id = effect.effect_type.device_id();
-                    if device_id.is_none() && !matches!(effect.effect_type, EffectType::Plugin(_)) {
-                        return Err(
-                            "mapped automation recipient has no declared numeric domain".into()
-                        );
-                    }
-                    crate::automation::validate_mapped_bounds(
-                        parameter,
-                        device_id,
-                        Some(crate::automation::authored_mapped_bounds(lane)?),
-                    )
-                })
-            });
-            if let Err(reason) = result {
-                errors.push(ValidationError::InvalidAutomationLane {
-                    owner: owner.to_string(),
-                    lane: lane.param.clone(),
-                    reason,
-                });
-            }
-        }
-        let effect_lane = lane.param.contains('.');
-        if lane.is_recorded()
+        let effect_lane = !typed_address && lane.param.contains('.');
+        if !typed_address
+            && lane.is_recorded()
             && (!effect_lane || lane.time_range.is_none() || lane.points.is_empty())
         {
             errors.push(ValidationError::InvalidAutomationLane {
@@ -2330,7 +2628,10 @@ fn validate_automation_lanes<'a>(
                     .to_string(),
             });
         }
-        if effect_lane {
+        if typed_address {
+            // Typed address targets validate in the address pass; curves,
+            // smoothing and LFO are legal on both parameter and mixer targets.
+        } else if effect_lane {
             validate_effect_lane(lane, effects, owner, synth, errors);
         } else if lane.smoothing_ms != 0.0
             || (!encoded_parameter && lane.points.iter().any(|point| point.curve != Curve::Linear))
@@ -2343,7 +2644,9 @@ fn validate_automation_lanes<'a>(
                         .to_string(),
             });
         }
-        if !effect_lane && let Some(reason) = synth.and_then(|synth| synth_lane_reason(lane, synth))
+        if !typed_address
+            && !effect_lane
+            && let Some(reason) = synth.and_then(|synth| synth_lane_reason(lane, synth))
         {
             errors.push(ValidationError::InvalidAutomationLane {
                 owner: owner.to_string(),
@@ -2352,7 +2655,7 @@ fn validate_automation_lanes<'a>(
             });
         }
         if lane.is_lfo() {
-            if !effect_lane {
+            if !typed_address && !effect_lane {
                 errors.push(ValidationError::InvalidAutomationLane {
                     owner: owner.to_string(),
                     lane: lane.param.clone(),
@@ -2415,70 +2718,7 @@ fn validate_automation_lanes<'a>(
             }
         }
     }
-    validate_automation_spans(&lanes, properties, owner, errors);
     emissions.attribute(start, errors.len(), subject);
-}
-
-/// Two lanes that address one target must not write at the same time.
-///
-/// A lane without a range drives the whole timeline from its first point on, so
-/// it excludes every other lane on its target. Adjacent clips are allowed:
-/// `[1:1 - 3:1]` and `[3:1 - 5:1]` touch without overlapping, which is what
-/// lets a verse clip hand over to a chorus clip.
-fn validate_automation_spans(
-    lanes: &[&AutomationLane],
-    properties: &ProjectProperties,
-    owner: &str,
-    errors: &mut Vec<ValidationError>,
-) {
-    if lanes.len() < 2 {
-        return;
-    }
-    let Ok(clock) = crate::timing::ProjectClock::new(properties) else {
-        return;
-    };
-    let text = |range: Option<TimeRange>| match range {
-        Some(range) => format!(
-            "[{} - {}]",
-            range.start.canonical_project_text(Some(properties)),
-            range.end.canonical_project_text(Some(properties))
-        ),
-        None => "over the whole timeline".to_string(),
-    };
-    for (index, lane) in lanes.iter().enumerate() {
-        for other in &lanes[index + 1..] {
-            if lane.param != other.param {
-                continue;
-            }
-            let overlap = match (lane.time_range.clone(), other.time_range.clone()) {
-                (None, _) | (_, None) => true,
-                (Some(left), Some(right)) => {
-                    let bounds = (
-                        crate::automation::lane_quarter(&clock, lane, &left.start),
-                        crate::automation::lane_quarter(&clock, lane, &left.end),
-                        crate::automation::lane_quarter(&clock, other, &right.start),
-                        crate::automation::lane_quarter(&clock, other, &right.end),
-                    );
-                    let (Ok(left_start), Ok(left_end), Ok(right_start), Ok(right_end)) = bounds
-                    else {
-                        // An unreadable position is already reported for its own lane.
-                        continue;
-                    };
-                    left_start < right_end && right_start < left_end
-                }
-            };
-            if overlap {
-                errors.push(ValidationError::InvalidValue {
-                    field: format!("{owner}.automation.{}", lane.param),
-                    value: format!(
-                        "lanes {} and {} overlap; one target is driven by one lane at a time",
-                        text(lane.time_range.clone()),
-                        text(other.time_range.clone())
-                    ),
-                });
-            }
-        }
-    }
 }
 
 /// General MIDI control names a control lane may use on a built-in synth track.
@@ -2603,13 +2843,25 @@ fn validate_effect_lane(
         });
         return;
     }
-    let reason = match crate::automation::effect_lane(&lane.param) {
+    let lane_reason = match crate::automation::effect_lane(&lane.param) {
         Some((target, parameter))
             if is_lane_identifier(target) && is_lane_identifier(parameter) =>
         {
             match crate::automation::resolve_effect(effects, target) {
                 Ok(index) => match oc_device_schema::effect_slot::SlotControl::from_id(parameter) {
-                    Some(control) => crate::automation::validate_slot_lane(lane, control).err(),
+                    Some(control) => {
+                        if let Err(kind) =
+                            crate::automation::validate_slot_lane_typed(lane, control)
+                        {
+                            errors.push(ValidationError::InvalidSlotAutomationLane {
+                                owner: owner.to_string(),
+                                lane: lane.param.clone(),
+                                kind,
+                            });
+                            return;
+                        }
+                        None
+                    }
                     None => {
                         crate::automation::validate_device_param(&effects[index], parameter).err()
                     }
@@ -2622,7 +2874,7 @@ fn validate_effect_lane(
                 .to_string(),
         ),
     };
-    if let Some(reason) = reason {
+    if let Some(reason) = lane_reason {
         errors.push(ValidationError::InvalidAutomationLane {
             owner: owner.to_string(),
             lane: lane.param.clone(),
@@ -2759,8 +3011,12 @@ fn validate_gain_automation(
     }
 }
 
+// The route collection and its owner/attribution context are one validation unit.
+#[allow(clippy::too_many_arguments)]
 fn validate_bus(
     bus: &Bus,
+    bus_index: usize,
+    project: &Project,
     track_names: &HashSet<&str>,
     bus_names: &HashSet<&str>,
     errors: &mut Vec<ValidationError>,
@@ -2780,14 +3036,7 @@ fn validate_bus(
         24.0,
         errors,
     );
-    for route in &bus.routes {
-        if route != "master" && !bus_names.contains(route.as_str()) {
-            errors.push(ValidationError::UnknownRoute {
-                bus: bus.name.clone(),
-                route: route.clone(),
-            });
-        }
-    }
+    validate_bus_routes(bus, bus_index, project, bus_names, errors, emissions);
     for effect in &bus.effects {
         validate_effect(
             effect,
@@ -2853,6 +3102,7 @@ fn validate_input_routes(
                 errors.push(ValidationError::InvalidRouteTarget {
                     owner: owner.to_string(),
                     target: route.target.clone(),
+                    kind: RouteTargetErrorKind::UnknownEffect,
                     reason,
                 });
                 continue;
@@ -2876,6 +3126,7 @@ fn validate_input_routes(
                     errors.push(ValidationError::InvalidRouteTarget {
                         owner: owner.to_string(),
                         target: route.target.clone(),
+                        kind: RouteTargetErrorKind::MidiInputMissing,
                         reason: "device has no MIDI input".into(),
                     });
                 }
@@ -2914,6 +3165,7 @@ fn validate_input_routes(
                     errors.push(ValidationError::InvalidRouteTarget {
                         owner: owner.to_string(),
                         target: route.target.clone(),
+                        kind: RouteTargetErrorKind::AudioKeyInputMissing,
                         reason: format!("{effect_name} has no audio key input"),
                     });
                 }
@@ -3082,10 +3334,16 @@ fn validate_signal_cycles(
         let Some(&from) = index.get(bus.name.as_str()) else {
             continue;
         };
-        for route in &bus.routes {
-            if route != "master"
-                && let Some(&to) = index.get(route.as_str())
-            {
+        let route_targets: Vec<&str> = bus
+            .route_entries
+            .iter()
+            .filter_map(|entry| match &entry.destination {
+                RouteDestination::Bus(name) if name != "master" => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for route in route_targets {
+            if let Some(&to) = index.get(route) {
                 edges[from].push(to);
             }
         }
@@ -3246,10 +3504,15 @@ fn validate_routing_cycles(
     let routes: HashMap<&str, Vec<&str>> = buses
         .iter()
         .map(|bus| {
-            (
-                bus.name.as_str(),
-                bus.routes.iter().map(String::as_str).collect(),
-            )
+            let targets: Vec<&str> = bus
+                .route_entries
+                .iter()
+                .filter_map(|entry| match &entry.destination {
+                    RouteDestination::Bus(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            (bus.name.as_str(), targets)
         })
         .collect();
     for (index, bus) in buses.iter().enumerate() {
@@ -3305,7 +3568,14 @@ fn has_cycle<'a>(
     false
 }
 
-fn validate_mix(track: &Track, bus_names: &HashSet<&str>, errors: &mut Vec<ValidationError>) {
+fn validate_mix(
+    track: &Track,
+    project: &Project,
+    bus_names: &HashSet<&str>,
+    errors: &mut Vec<ValidationError>,
+    emissions: &mut Emissions,
+    owner: SourceOwner,
+) {
     let mix = &track.mix;
     let name = &track.name;
     validate_finite_range(
@@ -3325,41 +3595,234 @@ fn validate_mix(track: &Track, bus_names: &HashSet<&str>, errors: &mut Vec<Valid
             bus: output.clone(),
         });
     }
-    for send in &mix.sends {
-        if !bus_names.contains(send.target.as_str()) {
-            errors.push(ValidationError::UnknownBus {
-                track: name.to_string(),
-                bus: send.target.clone(),
-            });
+    let subject = |kind: ReferenceKind, occurrence: usize| SourceSubject {
+        owner,
+        part: SourcePart::Reference { kind, occurrence },
+    };
+    let mut route_names = HashSet::new();
+    let mut destinations: Vec<(usize, CanonicalRouteDestination)> = Vec::new();
+    for (send_index, send) in mix.sends.iter().enumerate() {
+        let destination_label = send
+            .destination
+            .as_ref()
+            .map(RouteDestination::canonical_text)
+            .unwrap_or_else(|| send.target.clone());
+        let destination_key = send
+            .destination
+            .as_ref()
+            .map(|destination| resolved_destination_identity(project, destination))
+            .unwrap_or_else(|| CanonicalRouteDestination::Bus(send.target.clone()));
+        destinations.push((send_index, destination_key));
+        if let Some(destination) = &send.destination {
+            if let Err(issue) = validate_route_destination(project, destination) {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidRouteTarget {
+                        owner: format!("track '{name}'"),
+                        target: destination.canonical_text(),
+                        kind: issue.kind,
+                        reason: issue.reason,
+                    },
+                    subject(ReferenceKind::SendDestination, send_index),
+                );
+            }
+            match destination {
+                RouteDestination::Sidechain { .. } => {
+                    emissions.push(
+                        errors,
+                        ValidationError::NotYetPlayable {
+                            owner: format!("track '{name}'"),
+                            path: format!("track:{name}.mix"),
+                            form: PlaybackGap::SidechainSend,
+                            detail: destination.canonical_text(),
+                        },
+                        subject(ReferenceKind::SendDestination, send_index),
+                    );
+                }
+                RouteDestination::Master => {
+                    emissions.push(
+                        errors,
+                        ValidationError::NotYetPlayable {
+                            owner: format!("track '{name}'"),
+                            path: format!("track:{name}.mix"),
+                            form: PlaybackGap::SendMasterDestination,
+                            detail: destination.canonical_text(),
+                        },
+                        subject(ReferenceKind::SendDestination, send_index),
+                    );
+                }
+                RouteDestination::Bus(_) => {}
+            }
+        } else if !bus_names.contains(send.target.as_str()) {
+            emissions.push(
+                errors,
+                ValidationError::UnknownBus {
+                    track: name.to_string(),
+                    bus: send.target.clone(),
+                },
+                subject(ReferenceKind::SendDestination, send_index),
+            );
         }
-        validate_finite_range(
-            &format!("track '{}'.send '{}'.amount", name, send.target),
-            send.amount,
-            0.0,
-            4.0,
-            errors,
-        );
-        validate_finite_range(
-            &format!("track '{}'.send '{}'.pan", name, send.target),
-            send.pan,
-            -1.0,
-            1.0,
-            errors,
-        );
+        if send.effective_tap() == RouteTap::PreFx {
+            emissions.push(
+                errors,
+                ValidationError::NotYetPlayable {
+                    owner: format!("track '{name}'"),
+                    path: format!("track:{name}.mix"),
+                    form: PlaybackGap::SendPreFxTap,
+                    detail: destination_label.clone(),
+                },
+                subject(ReferenceKind::SendTap, send_index),
+            );
+        }
+        if send.amount.is_finite() && !(0.0..=4.0).contains(&send.amount) {
+            emissions.push(
+                errors,
+                ValidationError::InvalidRouteMap {
+                    owner: format!("track '{name}'"),
+                    destination: destination_label.clone(),
+                    kind: RouteMapErrorKind::LevelOutOfRange,
+                    reason: format!("level {} is outside 0..=4 linear gain", send.amount),
+                },
+                subject(ReferenceKind::SendLevel, send_index),
+            );
+        } else if !send.amount.is_finite() {
+            emissions.push(
+                errors,
+                ValidationError::InvalidRouteMap {
+                    owner: format!("track '{name}'"),
+                    destination: destination_label.clone(),
+                    kind: RouteMapErrorKind::LevelOutOfRange,
+                    reason: format!("level {} is not finite", send.amount),
+                },
+                subject(ReferenceKind::SendLevel, send_index),
+            );
+        }
+        if !send.pan.is_finite() || !(-1.0..=1.0).contains(&send.pan) {
+            emissions.push(
+                errors,
+                ValidationError::InvalidRouteMap {
+                    owner: format!("track '{name}'"),
+                    destination: destination_label.clone(),
+                    kind: RouteMapErrorKind::PanOutOfRange,
+                    reason: format!("pan {} is outside -1..=1", send.pan),
+                },
+                subject(ReferenceKind::SendPan, send_index),
+            );
+        }
+        if let Some(layout) = &send.layout {
+            emissions.push(
+                errors,
+                ValidationError::NotYetPlayable {
+                    owner: format!("track '{name}'"),
+                    path: format!("track:{name}.mix"),
+                    form: PlaybackGap::SendRouteLayout,
+                    detail: destination_label.clone(),
+                },
+                subject(ReferenceKind::SendLayout, send_index),
+            );
+            if layout.trim().is_empty() || layout.chars().any(char::is_control) {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidRouteMap {
+                        owner: format!("track '{name}'"),
+                        destination: destination_label.clone(),
+                        kind: RouteMapErrorKind::EmptyLayout,
+                        reason: "layout map name is empty or contains control characters".into(),
+                    },
+                    subject(ReferenceKind::SendLayout, send_index),
+                );
+            }
+        }
+        if let RouteScope::Placement(placement) = &send.scope {
+            if placement.trim().is_empty() || placement.chars().any(char::is_control) {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidRouteMap {
+                        owner: format!("track '{name}'"),
+                        destination: destination_label.clone(),
+                        kind: RouteMapErrorKind::EmptyPlacement,
+                        reason: "placement scope name is empty or contains control characters"
+                            .into(),
+                    },
+                    subject(ReferenceKind::SendScope, send_index),
+                );
+            }
+            if !matches!(send.destination, Some(RouteDestination::Sidechain { .. })) {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidRouteMap {
+                        owner: format!("track '{name}'"),
+                        destination: destination_label.clone(),
+                        kind: RouteMapErrorKind::PlacementNotSidechain,
+                        reason: "placement scope applies only to a sidechain receiver".into(),
+                    },
+                    subject(ReferenceKind::SendScope, send_index),
+                );
+            }
+        }
+        if let Some(route_name) = &send.name {
+            if route_name.trim().is_empty() || route_name.chars().any(char::is_control) {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidRouteMap {
+                        owner: format!("track '{name}'"),
+                        destination: destination_label.clone(),
+                        kind: RouteMapErrorKind::EmptyName,
+                        reason: "route name is empty or contains control characters".into(),
+                    },
+                    subject(ReferenceKind::SendName, send_index),
+                );
+            } else if !route_names.insert(route_name.clone()) {
+                emissions.push(
+                    errors,
+                    ValidationError::DuplicateRouteName {
+                        owner: format!("track '{name}'"),
+                        name: route_name.clone(),
+                    },
+                    subject(ReferenceKind::SendName, send_index),
+                );
+            }
+        }
         if let Some(source) = &send.source {
             let hosts_plugin = source.owner == track.name
                 || track.preset.as_deref() == Some(source.owner.as_str());
             if !hosts_plugin {
                 errors.push(ValidationError::InvalidValue {
-                    field: format!("track '{}'.send '{}'.source", name, send.target),
+                    field: format!("track '{}'.send '{}'.source", name, destination_label),
                     value: source.owner.clone(),
                 });
             }
             if source.output < 2 {
                 errors.push(ValidationError::InvalidValue {
-                    field: format!("track '{}'.send '{}'.source", name, send.target),
+                    field: format!("track '{}'.send '{}'.source", name, destination_label),
                     value: format!("{}.out{}", source.owner, source.output),
                 });
+            }
+        }
+    }
+    for (index, (send_index, destination)) in destinations.iter().enumerate() {
+        for (other_index, other_destination) in &destinations[index + 1..] {
+            if destination != other_destination {
+                continue;
+            }
+            if mix.sends[*send_index].name.is_none() || mix.sends[*other_index].name.is_none() {
+                emissions.push(
+                    errors,
+                    ValidationError::DuplicateRouteDestination {
+                        owner: format!("track '{name}'"),
+                        destination: mix.sends[*send_index]
+                            .destination
+                            .as_ref()
+                            .map(RouteDestination::canonical_text)
+                            .unwrap_or_else(|| mix.sends[*send_index].target.clone()),
+                        reason:
+                            "two sends share a destination; name every send to keep distinct edges"
+                                .into(),
+                    },
+                    subject(ReferenceKind::SendDestination, *other_index),
+                );
+                break;
             }
         }
     }
@@ -4114,6 +4577,1351 @@ fn bar_beat_order(position: &BarBeat) -> (u32, u32, u32) {
     (position.bar, position.beat, position.subdivision)
 }
 
+/// Outgoing route entries stored on the bus.
+fn effective_bus_routes(bus: &Bus) -> &[RouteEntry] {
+    &bus.route_entries
+}
+
+struct RouteTargetIssue {
+    kind: RouteTargetErrorKind,
+    reason: String,
+}
+
+impl RouteTargetIssue {
+    fn new(kind: RouteTargetErrorKind, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            reason: reason.into(),
+        }
+    }
+}
+
+fn validate_sidechain_input(effect: &Effect, input: u32) -> Result<(), RouteTargetIssue> {
+    let Some(device) = effect
+        .effect_type
+        .device_id()
+        .and_then(oc_device_schema::find_device)
+    else {
+        // Hosted effect auxiliary ports are queried by the host at preparation
+        // time; oc-dsl has no static port schema for them.
+        return Ok(());
+    };
+    let aux_count = device
+        .ports
+        .iter()
+        .filter(|port| port.kind == oc_device_schema::PortKind::Audio && !port.sums)
+        .count();
+    if input as usize > aux_count {
+        let name = effect.effect_type.lane_name();
+        if aux_count == 0 {
+            return Err(RouteTargetIssue::new(
+                RouteTargetErrorKind::AuxiliaryInputMissing,
+                format!(
+                    "effect '{name}' has no auxiliary audio input; sidechain{input} cannot bind"
+                ),
+            ));
+        }
+        return Err(RouteTargetIssue::new(
+            RouteTargetErrorKind::AuxiliaryInputOutOfRange,
+            format!(
+                "effect '{name}' has {aux_count} auxiliary audio input(s); sidechain{input} is unavailable"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct AddressIssue {
+    kind: AddressErrorKind,
+    reason: String,
+}
+
+impl AddressIssue {
+    fn new(kind: AddressErrorKind, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            reason: reason.into(),
+        }
+    }
+}
+
+fn resolve_effect_index(
+    effects: &[Effect],
+    selector: &EffectSelector,
+) -> Result<usize, AddressIssue> {
+    match selector {
+        EffectSelector::Position(index) => {
+            if *index == 0 || *index > effects.len() {
+                Err(AddressIssue::new(
+                    AddressErrorKind::EffectPositionOutOfRange,
+                    format!(
+                        "effect index {index} is out of range; the chain has {} effect(s)",
+                        effects.len()
+                    ),
+                ))
+            } else {
+                Ok(*index - 1)
+            }
+        }
+        EffectSelector::Label(label) => {
+            let matches: Vec<usize> = effects
+                .iter()
+                .enumerate()
+                .filter(|(_, effect)| effect.label.as_deref() == Some(label.as_str()))
+                .map(|(index, _)| index)
+                .collect();
+            match matches.as_slice() {
+                [index] => Ok(*index),
+                [] => {
+                    let labels: Vec<&str> = effects
+                        .iter()
+                        .filter_map(|effect| effect.label.as_deref())
+                        .collect();
+                    Err(AddressIssue::new(
+                        AddressErrorKind::EffectLabelMissing,
+                        if labels.is_empty() {
+                            format!(
+                                "unknown effect label `fx({label})`; the chain has no labelled effects"
+                            )
+                        } else {
+                            format!(
+                                "unknown effect label `fx({label})`; labelled effects: {}",
+                                labels.join(", ")
+                            )
+                        },
+                    ))
+                }
+                matches => Err(AddressIssue::new(
+                    AddressErrorKind::EffectLabelAmbiguous,
+                    format!(
+                        "effect label `fx({label})` matches {} chain entries; labels must be unique",
+                        matches.len()
+                    ),
+                )),
+            }
+        }
+    }
+}
+
+fn validate_parameter_for_effect(
+    effect: &Effect,
+    parameter: &ParameterIdentity,
+) -> Result<(), AddressIssue> {
+    match parameter {
+        ParameterIdentity::Hosted { .. } => {
+            if matches!(effect.effect_type, EffectType::Plugin(_)) {
+                Ok(())
+            } else {
+                Err(AddressIssue::new(
+                    AddressErrorKind::HostedParameterOnBuiltin,
+                    format!(
+                        "effect '{}' is built in; hosted `\"Label\"#<id>` parameters bind only on plugin effects",
+                        effect.effect_type.lane_name()
+                    ),
+                ))
+            }
+        }
+        ParameterIdentity::SchemaPath(path) => {
+            let joined = path.joined();
+            crate::automation::validate_device_param(effect, &joined)
+                .map_err(|reason| AddressIssue::new(AddressErrorKind::ParameterInvalid, reason))
+        }
+    }
+}
+
+enum ClipReference<'a> {
+    Audio { track: &'a Track },
+    Pattern { track: Option<&'a Track> },
+}
+
+impl<'a> ClipReference<'a> {
+    fn label(&self) -> Option<&'a Track> {
+        match self {
+            Self::Audio { track } => Some(track),
+            Self::Pattern { track } => *track,
+        }
+    }
+}
+
+fn resolve_clip_reference<'a>(project: &'a Project, name: &str) -> Option<ClipReference<'a>> {
+    for track in &project.tracks {
+        if track.audio_clips().any(|clip| clip.name == name) {
+            return Some(ClipReference::Audio { track });
+        }
+    }
+    for track in &project.tracks {
+        if track
+            .pattern_clips()
+            .any(|clip| clip.id.as_deref() == Some(name))
+        {
+            return Some(ClipReference::Pattern { track: Some(track) });
+        }
+    }
+    if project.patterns.iter().any(|pattern| pattern.name == name)
+        || project
+            .tracks
+            .iter()
+            .flat_map(|track| track.inline_patterns.iter())
+            .any(|pattern| pattern.name == name)
+    {
+        return Some(ClipReference::Pattern { track: None });
+    }
+    None
+}
+
+fn clip_route_count(project: &Project, name: &str, destination: &str) -> Option<usize> {
+    let reference = resolve_clip_reference(project, name)?;
+    let direct_track = reference.label();
+    let mut count = 0usize;
+    let mut consider = |track: &Track| {
+        if destination == "master" {
+            if track
+                .mix
+                .output
+                .as_deref()
+                .is_none_or(|out| out == "master")
+            {
+                count += 1;
+            }
+            for send in &track.mix.sends {
+                if matches!(send.destination, Some(RouteDestination::Master)) {
+                    count += 1;
+                }
+            }
+        } else {
+            if track.mix.output.as_deref() == Some(destination) {
+                count += 1;
+            }
+            for send in &track.mix.sends {
+                let matches = match &send.destination {
+                    Some(RouteDestination::Bus(bus)) => bus == destination,
+                    Some(_) => false,
+                    None => send.target == destination,
+                };
+                if matches {
+                    count += 1;
+                }
+            }
+        }
+    };
+    if let Some(track) = direct_track {
+        consider(track);
+    } else if let Some(ClipReference::Pattern { .. }) = Some(&reference) {
+        for track in &project.tracks {
+            if track
+                .pattern_clips()
+                .any(|clip| clip.pattern == name || clip.id.as_deref() == Some(name))
+            {
+                consider(track);
+            }
+        }
+    }
+    Some(count)
+}
+
+fn validate_route_destination(
+    project: &Project,
+    destination: &RouteDestination,
+) -> Result<(), RouteTargetIssue> {
+    match destination {
+        RouteDestination::Master => Ok(()),
+        RouteDestination::Bus(name) => {
+            if project.buses.iter().any(|bus| &bus.name == name) {
+                Ok(())
+            } else {
+                Err(RouteTargetIssue::new(
+                    RouteTargetErrorKind::UnknownBus,
+                    format!("unknown bus '{name}'"),
+                ))
+            }
+        }
+        RouteDestination::Sidechain {
+            owner: SidechainOwner::Bus(name),
+            effect,
+            input,
+        } => {
+            let bus = project
+                .buses
+                .iter()
+                .find(|bus| &bus.name == name)
+                .ok_or_else(|| {
+                    RouteTargetIssue::new(
+                        RouteTargetErrorKind::UnknownBus,
+                        format!("unknown bus '{name}'"),
+                    )
+                })?;
+            let index = resolve_effect_index(&bus.effects, effect).map_err(|issue| {
+                RouteTargetIssue::new(RouteTargetErrorKind::UnknownEffect, issue.reason)
+            })?;
+            validate_sidechain_input(&bus.effects[index], *input)
+        }
+        RouteDestination::Sidechain {
+            owner: SidechainOwner::Clip { clip, .. },
+            ..
+        } => {
+            if resolve_clip_reference(project, clip).is_none() {
+                return Err(RouteTargetIssue::new(
+                    RouteTargetErrorKind::UnknownClip,
+                    format!("unknown clip '{clip}'"),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+struct AddressResolver<'a> {
+    project: &'a Project,
+    preset_effects: HashMap<String, Vec<Effect>>,
+}
+
+impl<'a> AddressResolver<'a> {
+    fn new(project: &'a Project) -> Self {
+        Self {
+            project,
+            preset_effects: HashMap::new(),
+        }
+    }
+
+    fn resolved_preset(&self, name: &str) -> Result<PresetDef, AddressIssue> {
+        crate::preset::resolve_preset(&self.project.presets, name)
+            .map_err(|reason| AddressIssue::new(AddressErrorKind::UnknownPreset, reason))
+    }
+
+    fn preset_effects(&mut self, name: &str) -> Result<&[Effect], AddressIssue> {
+        if !self.preset_effects.contains_key(name) {
+            let preset = self.resolved_preset(name)?;
+            self.preset_effects.insert(name.to_string(), preset.effects);
+        }
+        Ok(self
+            .preset_effects
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]))
+    }
+
+    fn resolve_address_effect(&mut self, address: &Address) -> Result<Option<usize>, AddressIssue> {
+        let selector = address.effect_selector();
+        match address {
+            Address::BusEffect { bus, .. } => {
+                let bus_entry = self
+                    .project
+                    .buses
+                    .iter()
+                    .find(|candidate| &candidate.name == bus)
+                    .ok_or_else(|| {
+                        AddressIssue::new(
+                            AddressErrorKind::UnknownBus,
+                            format!("unknown bus '{bus}'"),
+                        )
+                    })?;
+                let selector = selector.expect("bus effect selector");
+                resolve_effect_index(&bus_entry.effects, selector).map(Some)
+            }
+            Address::MasterEffect { .. } => {
+                let selector = selector.expect("master effect selector");
+                let Some(master) = &self.project.master else {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::UnknownEffect,
+                        "project has no @master effect chain",
+                    ));
+                };
+                resolve_effect_index(&master.effects, selector).map(Some)
+            }
+            Address::PresetOutputEffect { preset, .. } => {
+                let selector = selector.expect("preset effect selector");
+                let effects = self.preset_effects(preset)?;
+                resolve_effect_index(effects, selector).map(Some)
+            }
+            Address::ClipOutputEffect { clip, .. } => {
+                let Some(reference) = resolve_clip_reference(self.project, clip) else {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::UnknownClip,
+                        format!("unknown clip '{clip}'"),
+                    ));
+                };
+                let Some(track) = reference.label() else {
+                    return Ok(None);
+                };
+                if track.effects.is_empty() {
+                    return Ok(None);
+                }
+                let selector = selector.expect("clip effect selector");
+                resolve_effect_index(&track.effects, selector).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn validate_target(&mut self, address: &Address) -> Result<(), AddressIssue> {
+        match address {
+            Address::PresetParameter { preset, parameter } => {
+                let resolved = self.resolved_preset(preset)?;
+                if parameter.is_hosted() && resolved.source.as_deref() == Some("builtin") {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::HostedParameterOnBuiltin,
+                        format!(
+                            "preset '{preset}' is built in; hosted `\"Label\"#<id>` parameters bind only on plugin presets"
+                        ),
+                    ));
+                }
+                if let ParameterIdentity::SchemaPath(path) = parameter
+                    && path.parts().is_empty()
+                {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::EmptyParameter,
+                        "parameter path is empty",
+                    ));
+                }
+                Ok(())
+            }
+            Address::PresetOutputEffect {
+                preset, parameter, ..
+            } => {
+                self.resolved_preset(preset)?;
+                if let ParameterIdentity::SchemaPath(path) = parameter
+                    && path.parts().is_empty()
+                {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::EmptyParameter,
+                        "parameter path is empty",
+                    ));
+                }
+                let index = self
+                    .resolve_address_effect(address)?
+                    .expect("preset effect resolved");
+                let effects = self.preset_effects(preset)?;
+                validate_parameter_for_effect(&effects[index], parameter)
+            }
+            Address::BusEffect {
+                bus,
+                effect,
+                parameter,
+            } => {
+                let bus_entry = self
+                    .project
+                    .buses
+                    .iter()
+                    .find(|candidate| &candidate.name == bus)
+                    .ok_or_else(|| {
+                        AddressIssue::new(
+                            AddressErrorKind::UnknownBus,
+                            format!("unknown bus '{bus}'"),
+                        )
+                    })?;
+                let index = resolve_effect_index(&bus_entry.effects, effect)?;
+                validate_parameter_for_effect(&bus_entry.effects[index], parameter)
+            }
+            Address::BusMix { bus, control } => {
+                let bus_entry = self
+                    .project
+                    .buses
+                    .iter()
+                    .find(|candidate| &candidate.name == bus)
+                    .ok_or_else(|| {
+                        AddressIssue::new(
+                            AddressErrorKind::UnknownBus,
+                            format!("unknown bus '{bus}'"),
+                        )
+                    })?;
+                if let MixControl::To { destination } = control {
+                    let target = if destination == "master" {
+                        RouteDestination::Master
+                    } else {
+                        if !self
+                            .project
+                            .buses
+                            .iter()
+                            .any(|candidate| &candidate.name == destination)
+                        {
+                            return Err(AddressIssue::new(
+                                AddressErrorKind::UnknownBus,
+                                format!("unknown bus '{destination}'"),
+                            ));
+                        }
+                        RouteDestination::Bus(destination.clone())
+                    };
+                    let routes = effective_bus_routes(bus_entry);
+                    let count = routes
+                        .iter()
+                        .filter(|entry| entry.destination == target)
+                        .count();
+                    match count {
+                        0 => {
+                            return Err(AddressIssue::new(
+                                AddressErrorKind::RouteTargetUnknown,
+                                format!("bus '{bus}' has no route to '{destination}'"),
+                            ));
+                        }
+                        1 => {}
+                        _ => {
+                            return Err(AddressIssue::new(
+                                AddressErrorKind::RouteTargetAmbiguous,
+                                format!(
+                                    "route-level target `bus({bus}).to({destination})` is ambiguous: {count} routes share that destination; name the route"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Address::MasterMix { .. } => Ok(()),
+            Address::MasterEffect { parameter, .. } => {
+                let index = self.resolve_address_effect(address)?.ok_or_else(|| {
+                    AddressIssue::new(
+                        AddressErrorKind::UnknownEffect,
+                        "master effect did not resolve",
+                    )
+                })?;
+                let master = self.project.master.as_ref().expect("resolved master");
+                validate_parameter_for_effect(&master.effects[index], parameter)
+            }
+            Address::ClipParameter {
+                clip, parameter, ..
+            } => {
+                if resolve_clip_reference(self.project, clip).is_none() {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::UnknownClip,
+                        format!("unknown clip '{clip}'"),
+                    ));
+                }
+                if let ParameterIdentity::SchemaPath(path) = parameter
+                    && path.parts().is_empty()
+                {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::EmptyParameter,
+                        "parameter path is empty",
+                    ));
+                }
+                Ok(())
+            }
+            Address::ClipMix { clip, control, .. } => {
+                if resolve_clip_reference(self.project, clip).is_none() {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::UnknownClip,
+                        format!("unknown clip '{clip}'"),
+                    ));
+                }
+                if let MixControl::To { destination } = control {
+                    if destination != "master"
+                        && !self
+                            .project
+                            .buses
+                            .iter()
+                            .any(|candidate| &candidate.name == destination)
+                    {
+                        return Err(AddressIssue::new(
+                            AddressErrorKind::UnknownBus,
+                            format!("unknown bus '{destination}'"),
+                        ));
+                    }
+                    match clip_route_count(self.project, clip, destination) {
+                        Some(0) => {
+                            return Err(AddressIssue::new(
+                                AddressErrorKind::RouteTargetUnknown,
+                                format!("clip '{clip}' has no route to '{destination}'"),
+                            ));
+                        }
+                        Some(1) => {}
+                        Some(count) => {
+                            return Err(AddressIssue::new(
+                                AddressErrorKind::RouteTargetAmbiguous,
+                                format!(
+                                    "route-level target `clip({clip}).mix.to({destination})` is ambiguous: {count} routes share that destination"
+                                ),
+                            ));
+                        }
+                        None => {
+                            return Err(AddressIssue::new(
+                                AddressErrorKind::ClipTargetUnresolved,
+                                format!("clip '{clip}' routes cannot be resolved yet"),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Address::ClipOutputEffect {
+                clip, parameter, ..
+            } => {
+                let Some(reference) = resolve_clip_reference(self.project, clip) else {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::UnknownClip,
+                        format!("unknown clip '{clip}'"),
+                    ));
+                };
+                if let ParameterIdentity::SchemaPath(path) = parameter
+                    && path.parts().is_empty()
+                {
+                    return Err(AddressIssue::new(
+                        AddressErrorKind::EmptyParameter,
+                        "parameter path is empty",
+                    ));
+                }
+                if let Some(track) = reference.label()
+                    && !track.effects.is_empty()
+                    && let Some(selector) = address.effect_selector()
+                {
+                    let index = resolve_effect_index(&track.effects, selector)?;
+                    validate_parameter_for_effect(&track.effects[index], parameter)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn canonical_target(&mut self, address: &Address) -> Result<CanonicalTarget, AddressIssue> {
+        let mut target = address.canonical_target_with_ports(None).map_err(|error| {
+            AddressIssue::new(AddressErrorKind::OutputSelectorUndefined, error.to_string())
+        })?;
+        if let Some(index) = self.resolve_address_effect_optional(address)?
+            && let CanonicalPoint::EffectParameter { effect, .. } = &mut target.point
+        {
+            *effect = CanonicalEffect::Resolved(index);
+        }
+        Ok(target)
+    }
+
+    fn resolve_address_effect_optional(
+        &mut self,
+        address: &Address,
+    ) -> Result<Option<usize>, AddressIssue> {
+        if address.effect_selector().is_none() {
+            return Ok(None);
+        }
+        self.resolve_address_effect(address)
+    }
+}
+
+fn canonical_lane_target(
+    resolver: &mut AddressResolver<'_>,
+    owner_kind: LegacyOwnerKind,
+    lane: &AutomationLane,
+    effects: &[Effect],
+) -> (CanonicalTarget, String, String) {
+    let display = lane
+        .address
+        .as_ref()
+        .map(Address::canonical_text)
+        .unwrap_or_else(|| lane.param.clone());
+    if let Some(address) = &lane.address {
+        if let Ok(target) = resolver.canonical_target(address) {
+            let path = canonical_path(&target);
+            return (target, display, path);
+        }
+        let fallback = address.canonical_target();
+        let path = canonical_path(&fallback);
+        return (fallback, display, path);
+    }
+    let owner = match owner_kind {
+        LegacyOwnerKind::Track(name) => CanonicalOwner::Track(name),
+        LegacyOwnerKind::Bus(name) => CanonicalOwner::Bus(name),
+        LegacyOwnerKind::Master => CanonicalOwner::Master,
+    };
+    let point = if let Some((target, parameter)) = lane.effect_lane() {
+        let effect = crate::automation::resolve_effect(effects, target)
+            .map(CanonicalEffect::Resolved)
+            .unwrap_or_else(|_| CanonicalEffect::Label(target.to_string()));
+        CanonicalPoint::EffectParameter {
+            effect,
+            parameter: CanonicalParameter::Schema(parameter.to_string()),
+        }
+    } else {
+        match crate::automation::normalize_param_name(&lane.param).as_str() {
+            "volume" | "vol" => CanonicalPoint::Mix(MixCanonical::Vol),
+            "pan" => CanonicalPoint::Mix(MixCanonical::Pan),
+            _ => CanonicalPoint::LegacyControlLane {
+                parameter: lane.param.clone(),
+            },
+        }
+    };
+    let target = CanonicalTarget {
+        owner,
+        output: CanonicalOutput::Port(1),
+        point,
+    };
+    let path = canonical_path(&target);
+    (target, display, path)
+}
+
+#[derive(Clone)]
+enum LegacyOwnerKind {
+    Track(String),
+    Bus(String),
+    Master,
+}
+
+fn canonical_path(target: &CanonicalTarget) -> String {
+    match &target.owner {
+        CanonicalOwner::Preset(name) => format!("preset:{name}"),
+        CanonicalOwner::Clip { clip, .. } => format!("clip:{clip}"),
+        CanonicalOwner::Bus(name) => format!("bus:{name}"),
+        CanonicalOwner::Master => "master".into(),
+        CanonicalOwner::Track(name) => format!("track:{name}"),
+        CanonicalOwner::Pattern(name) => format!("preset:{name}"),
+    }
+}
+
+fn resolved_destination_identity(
+    project: &Project,
+    destination: &RouteDestination,
+) -> CanonicalRouteDestination {
+    if let RouteDestination::Sidechain {
+        owner: SidechainOwner::Bus(name),
+        effect,
+        input,
+    } = destination
+        && let Some(bus) = project.buses.iter().find(|bus| &bus.name == name)
+        && let Ok(index) = crate::automation::resolve_effect_selector(&bus.effects, effect)
+    {
+        return CanonicalRouteDestination::Sidechain {
+            owner: CanonicalSidechainOwner::Bus(name.clone()),
+            effect: CanonicalEffect::Resolved(index),
+            input: *input,
+        };
+    }
+    destination.canonical_destination()
+}
+
+/// A form the parser and formatter keep, but the current engine cannot play yet.
+fn address_playback_gap(address: &Address) -> Option<(PlaybackGap, String)> {
+    if let Some(selector) = address.output_selector()
+        && !selector.is_main_port()
+    {
+        return Some((PlaybackGap::OutputSelector, selector.canonical_text()));
+    }
+    if let Some(EffectSelector::Label(label)) = address.effect_selector()
+        && label.contains('.')
+    {
+        return Some((PlaybackGap::EffectLabelProjection, label.clone()));
+    }
+    None
+}
+
+fn validate_bus_routes(
+    bus: &Bus,
+    bus_index: usize,
+    project: &Project,
+    bus_names: &HashSet<&str>,
+    errors: &mut Vec<ValidationError>,
+    emissions: &mut Emissions,
+) {
+    let entries = effective_bus_routes(bus);
+    let owner = format!("bus '{}'", bus.name);
+    let owner_path = format!("bus:{}.routes", bus.name);
+    let subject = |kind: ReferenceKind, index: usize| SourceSubject {
+        owner: SourceOwner::Bus(bus_index),
+        part: SourcePart::Reference {
+            kind,
+            occurrence: index,
+        },
+    };
+    let mut names = HashSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let destination_text = entry.destination.canonical_text();
+        match &entry.destination {
+            RouteDestination::Bus(name) => {
+                if name != "master" && !bus_names.contains(name.as_str()) {
+                    emissions.push(
+                        errors,
+                        ValidationError::UnknownRoute {
+                            bus: bus.name.clone(),
+                            route: name.clone(),
+                        },
+                        subject(ReferenceKind::BusRoute, index),
+                    );
+                }
+            }
+            RouteDestination::Sidechain { .. } => {
+                if let Err(issue) = validate_route_destination(project, &entry.destination) {
+                    emissions.push(
+                        errors,
+                        ValidationError::InvalidRouteTarget {
+                            owner: owner.clone(),
+                            target: destination_text.clone(),
+                            kind: issue.kind,
+                            reason: issue.reason,
+                        },
+                        subject(ReferenceKind::BusRoute, index),
+                    );
+                }
+                emissions.push(
+                    errors,
+                    ValidationError::NotYetPlayable {
+                        owner: owner.clone(),
+                        path: owner_path.clone(),
+                        form: PlaybackGap::SidechainRoute,
+                        detail: destination_text.clone(),
+                    },
+                    subject(ReferenceKind::BusRoute, index),
+                );
+            }
+            RouteDestination::Master => {}
+        }
+        if !entry.level.is_default() {
+            emissions.push(
+                errors,
+                ValidationError::NotYetPlayable {
+                    owner: owner.clone(),
+                    path: owner_path.clone(),
+                    form: PlaybackGap::BusRouteLevel,
+                    detail: destination_text.clone(),
+                },
+                subject(ReferenceKind::RouteLevel, index),
+            );
+        }
+        if !entry.level.amount.is_finite() || !(0.0..=4.0).contains(&entry.level.amount) {
+            emissions.push(
+                errors,
+                ValidationError::InvalidRouteMap {
+                    owner: owner.clone(),
+                    destination: destination_text.clone(),
+                    kind: RouteMapErrorKind::LevelOutOfRange,
+                    reason: format!("level {} is outside 0..=4 linear gain", entry.level.amount),
+                },
+                subject(ReferenceKind::RouteLevel, index),
+            );
+        }
+        if entry.tap != RouteTap::Post {
+            emissions.push(
+                errors,
+                ValidationError::NotYetPlayable {
+                    owner: owner.clone(),
+                    path: owner_path.clone(),
+                    form: PlaybackGap::BusRouteTap,
+                    detail: destination_text.clone(),
+                },
+                subject(ReferenceKind::RouteTap, index),
+            );
+        }
+        if entry.pan.to_bits() != 0.0_f64.to_bits() {
+            emissions.push(
+                errors,
+                ValidationError::NotYetPlayable {
+                    owner: owner.clone(),
+                    path: owner_path.clone(),
+                    form: PlaybackGap::BusRoutePan,
+                    detail: destination_text.clone(),
+                },
+                subject(ReferenceKind::RoutePan, index),
+            );
+        }
+        if !entry.pan.is_finite() || !(-1.0..=1.0).contains(&entry.pan) {
+            emissions.push(
+                errors,
+                ValidationError::InvalidRouteMap {
+                    owner: owner.clone(),
+                    destination: destination_text.clone(),
+                    kind: RouteMapErrorKind::PanOutOfRange,
+                    reason: format!("pan {} is outside -1..=1", entry.pan),
+                },
+                subject(ReferenceKind::RoutePan, index),
+            );
+        }
+        if let Some(layout) = &entry.layout {
+            emissions.push(
+                errors,
+                ValidationError::NotYetPlayable {
+                    owner: owner.clone(),
+                    path: owner_path.clone(),
+                    form: PlaybackGap::BusRouteLayout,
+                    detail: destination_text.clone(),
+                },
+                subject(ReferenceKind::RouteLayout, index),
+            );
+            if layout.trim().is_empty() || layout.chars().any(char::is_control) {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidRouteMap {
+                        owner: owner.clone(),
+                        destination: destination_text.clone(),
+                        kind: RouteMapErrorKind::EmptyLayout,
+                        reason: "layout map name is empty or contains control characters".into(),
+                    },
+                    subject(ReferenceKind::RouteLayout, index),
+                );
+            }
+        }
+        if let RouteScope::Placement(name) = &entry.scope {
+            emissions.push(
+                errors,
+                ValidationError::NotYetPlayable {
+                    owner: owner.clone(),
+                    path: owner_path.clone(),
+                    form: PlaybackGap::BusRouteScope,
+                    detail: destination_text.clone(),
+                },
+                subject(ReferenceKind::RouteScope, index),
+            );
+            if name.trim().is_empty() || name.chars().any(char::is_control) {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidRouteMap {
+                        owner: owner.clone(),
+                        destination: destination_text.clone(),
+                        kind: RouteMapErrorKind::EmptyPlacement,
+                        reason: "placement scope name is empty or contains control characters"
+                            .into(),
+                    },
+                    subject(ReferenceKind::RouteScope, index),
+                );
+            }
+            if !matches!(entry.destination, RouteDestination::Sidechain { .. }) {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidRouteMap {
+                        owner: owner.clone(),
+                        destination: destination_text.clone(),
+                        kind: RouteMapErrorKind::PlacementNotSidechain,
+                        reason: "placement scope applies only to a sidechain receiver".into(),
+                    },
+                    subject(ReferenceKind::RouteScope, index),
+                );
+            }
+        }
+        if let Some(name) = &entry.name {
+            if name.trim().is_empty() || name.chars().any(char::is_control) {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidRouteMap {
+                        owner: owner.clone(),
+                        destination: destination_text.clone(),
+                        kind: RouteMapErrorKind::EmptyName,
+                        reason: "route name is empty or contains control characters".into(),
+                    },
+                    subject(ReferenceKind::RouteName, index),
+                );
+            } else if !names.insert(name.clone()) {
+                emissions.push(
+                    errors,
+                    ValidationError::DuplicateRouteName {
+                        owner: owner.clone(),
+                        name: name.clone(),
+                    },
+                    subject(ReferenceKind::RouteName, index),
+                );
+            }
+        }
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        for other in &entries[index + 1..] {
+            if resolved_destination_identity(project, &entry.destination)
+                != resolved_destination_identity(project, &other.destination)
+            {
+                continue;
+            }
+            if entry.name.is_none() || other.name.is_none() {
+                emissions.push(
+                    errors,
+                    ValidationError::DuplicateRouteDestination {
+                        owner: owner.clone(),
+                        destination: entry.destination.canonical_text(),
+                        reason:
+                            "two routes share a destination; name every route to keep distinct edges"
+                                .into(),
+                    },
+                    subject(ReferenceKind::BusRoute, index),
+                );
+                break;
+            }
+        }
+    }
+}
+struct LaneOwner<'a> {
+    subject: SourceSubject,
+    label: String,
+    kind: LegacyOwnerKind,
+    lanes: Vec<&'a AutomationLane>,
+    effects: &'a [Effect],
+}
+
+struct LaneEntry<'a> {
+    subject: SourceSubject,
+    owner_label: String,
+    lane: &'a AutomationLane,
+    target: CanonicalTarget,
+    display: String,
+    path: String,
+}
+
+fn preset_chain_contains(definitions: &[PresetDef], used: Option<&str>, target: &str) -> bool {
+    let Some(used) = used else {
+        return false;
+    };
+    if used == target {
+        return true;
+    }
+    crate::preset::resolve_preset_with_layers(definitions, used)
+        .map(|resolution| resolution.layers.iter().any(|layer| layer.name == target))
+        .unwrap_or(false)
+}
+
+fn preset_has_inheriting_instrument(project: &Project, preset: &str) -> bool {
+    project
+        .tracks
+        .iter()
+        .any(|track| preset_chain_contains(&project.presets, track.preset.as_deref(), preset))
+        || project
+            .patterns
+            .iter()
+            .chain(
+                project
+                    .tracks
+                    .iter()
+                    .flat_map(|track| track.inline_patterns.iter()),
+            )
+            .any(|pattern| {
+                preset_chain_contains(&project.presets, pattern.preset.as_deref(), preset)
+            })
+}
+
+fn validate_address_targets_and_spans(
+    project: &Project,
+    errors: &mut Vec<ValidationError>,
+    warnings: &mut Vec<ValidationWarning>,
+    emissions: &mut Emissions,
+) {
+    let properties = &project.properties;
+    let mut owners: Vec<LaneOwner<'_>> = Vec::new();
+    for (index, track) in project.tracks.iter().enumerate() {
+        owners.push(LaneOwner {
+            subject: SourceSubject {
+                owner: SourceOwner::Track(index),
+                part: SourcePart::Whole,
+            },
+            label: format!("track '{}'", track.name),
+            kind: LegacyOwnerKind::Track(track.name.clone()),
+            lanes: track.automation().collect(),
+            effects: &track.effects,
+        });
+    }
+    for (index, bus) in project.buses.iter().enumerate() {
+        owners.push(LaneOwner {
+            subject: SourceSubject {
+                owner: SourceOwner::Bus(index),
+                part: SourcePart::Whole,
+            },
+            label: format!("bus '{}'", bus.name),
+            kind: LegacyOwnerKind::Bus(bus.name.clone()),
+            lanes: bus.automation.iter().collect(),
+            effects: &bus.effects,
+        });
+    }
+    if let Some(master) = &project.master {
+        owners.push(LaneOwner {
+            subject: SourceSubject {
+                owner: SourceOwner::Master,
+                part: SourcePart::Whole,
+            },
+            label: "master".to_string(),
+            kind: LegacyOwnerKind::Master,
+            lanes: master.automation.iter().collect(),
+            effects: &master.effects,
+        });
+    }
+
+    let mut resolver = AddressResolver::new(project);
+    let mut entries: Vec<LaneEntry<'_>> = Vec::new();
+    let mut shared_preset_targets: HashMap<String, Vec<String>> = HashMap::new();
+    for owner in &owners {
+        for (lane_index, lane) in owner.lanes.iter().enumerate() {
+            let lane_subject = SourceSubject {
+                owner: owner.subject.owner,
+                part: SourcePart::Reference {
+                    kind: ReferenceKind::AutomationTarget,
+                    occurrence: lane_index,
+                },
+            };
+            let owner_path = match &owner.kind {
+                LegacyOwnerKind::Track(name) => format!("track:{name}.automation"),
+                LegacyOwnerKind::Bus(name) => format!("bus:{name}.automation"),
+                LegacyOwnerKind::Master => "master.automation".to_string(),
+            };
+            if let Some(address) = &lane.address {
+                match resolver.validate_target(address) {
+                    Ok(()) => {}
+                    Err(issue) => {
+                        emissions.push(
+                            errors,
+                            ValidationError::InvalidAddress {
+                                owner: owner.label.clone(),
+                                target: address.canonical_text(),
+                                kind: issue.kind,
+                                reason: issue.reason,
+                            },
+                            lane_subject,
+                        );
+                    }
+                }
+                let (form, detail) = address_playback_gap(address)
+                    .unwrap_or((PlaybackGap::TypedAutomationLane, address.canonical_text()));
+                emissions.push(
+                    errors,
+                    ValidationError::NotYetPlayable {
+                        owner: owner.label.clone(),
+                        path: owner_path.clone(),
+                        form,
+                        detail,
+                    },
+                    lane_subject,
+                );
+                if let Some(ParameterIdentity::SchemaPath(path)) = address.parameter_identity()
+                    && let Some(control) =
+                        oc_device_schema::effect_slot::SlotControl::from_id(&path.joined())
+                    && matches!(resolver.resolve_address_effect(address), Ok(Some(_)))
+                    && let Err(kind) = crate::automation::validate_slot_lane_typed(lane, control)
+                {
+                    emissions.push(
+                        errors,
+                        ValidationError::InvalidSlotAutomationLane {
+                            owner: owner.label.clone(),
+                            lane: lane.param.clone(),
+                            kind,
+                        },
+                        lane_subject,
+                    );
+                }
+                if let Some(preset) = address.preset_name() {
+                    shared_preset_targets
+                        .entry(preset.to_string())
+                        .or_default()
+                        .push(address.canonical_text());
+                    if project
+                        .presets
+                        .iter()
+                        .any(|candidate| candidate.name == preset)
+                        && !preset_has_inheriting_instrument(project, preset)
+                    {
+                        warnings.push(ValidationWarning {
+                            warning: ValidationWarningKind::PresetTargetWithoutInstrument {
+                                preset: preset.to_string(),
+                                target: address.canonical_text(),
+                            },
+                            subject: DiagnosticSubject::Located(lane_subject),
+                        });
+                    }
+                }
+            }
+            if lane
+                .address
+                .as_ref()
+                .is_some_and(Address::selects_non_main_output)
+            {
+                continue;
+            }
+            let (target, display, path) =
+                canonical_lane_target(&mut resolver, owner.kind.clone(), lane, owner.effects);
+            entries.push(LaneEntry {
+                subject: lane_subject,
+                owner_label: owner.label.clone(),
+                lane,
+                target,
+                display,
+                path,
+            });
+        }
+    }
+
+    let range_text = |range: Option<TimeRange>| match range {
+        Some(range) => format!(
+            "[{} - {}]",
+            range.start.canonical_project_text(Some(properties)),
+            range.end.canonical_project_text(Some(properties))
+        ),
+        None => "over the whole timeline".to_string(),
+    };
+    if let Ok(clock) = crate::timing::ProjectClock::new(properties) {
+        let lane_bounds = |lane: &AutomationLane| -> Option<(f64, f64)> {
+            match &lane.time_range {
+                None => Some((f64::NEG_INFINITY, f64::INFINITY)),
+                Some(range) => Some((
+                    crate::automation::lane_quarter(&clock, lane, &range.start).ok()?,
+                    crate::automation::lane_quarter(&clock, lane, &range.end).ok()?,
+                )),
+            }
+        };
+        let mut group_map: HashMap<CanonicalTarget, usize> = HashMap::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(&group) = group_map.get(&entry.target) {
+                groups[group].push(index);
+            } else {
+                let group = groups.len();
+                group_map.insert(entry.target.clone(), group);
+                groups.push(vec![index]);
+            }
+        }
+        for group in groups {
+            for (left_pos, &left_index) in group.iter().enumerate() {
+                for &right_index in &group[left_pos + 1..] {
+                    let left = &entries[left_index];
+                    let right = &entries[right_index];
+                    let (Some((left_start, left_end)), Some((right_start, right_end))) =
+                        (lane_bounds(left.lane), lane_bounds(right.lane))
+                    else {
+                        continue;
+                    };
+                    let overlap = left_start < right_end && right_start < left_end;
+                    if overlap {
+                        let owner = if left.owner_label == right.owner_label {
+                            left.owner_label.clone()
+                        } else {
+                            format!("{} and {}", left.owner_label, right.owner_label)
+                        };
+                        let aliases = if left.display == right.display {
+                            String::new()
+                        } else {
+                            format!(" (written as '{}' and '{}')", left.display, right.display)
+                        };
+                        emissions.push(
+                            errors,
+                            ValidationError::AutomationOverlap {
+                                owner,
+                                path: left.path.clone(),
+                                target: left.display.clone(),
+                                first: range_text(left.lane.time_range.clone()),
+                                second: range_text(right.lane.time_range.clone()),
+                                aliases,
+                            },
+                            left.subject,
+                        );
+                    }
+                    if left.lane.hold || right.lane.hold {
+                        let (hold, other) = if left.lane.hold && !right.lane.hold {
+                            (left, right)
+                        } else if right.lane.hold && !left.lane.hold {
+                            (right, left)
+                        } else if left_start <= right_start {
+                            (left, right)
+                        } else {
+                            (right, left)
+                        };
+                        let hold_start = if std::ptr::eq(hold, left) {
+                            left_start
+                        } else {
+                            right_start
+                        };
+                        let (other_start, other_end) = if std::ptr::eq(hold, left) {
+                            (right_start, right_end)
+                        } else {
+                            (left_start, left_end)
+                        };
+                        if hold_start <= other_start && other_end >= hold_start {
+                            let target = if hold.display == other.display {
+                                hold.display.clone()
+                            } else {
+                                format!("{} / {}", hold.display, other.display)
+                            };
+                            warnings.push(ValidationWarning {
+                                warning: ValidationWarningKind::HoldSuperseded {
+                                    owner: hold.owner_label.clone(),
+                                    target,
+                                    first: range_text(hold.lane.time_range.clone()),
+                                    second: range_text(other.lane.time_range.clone()),
+                                },
+                                subject: DiagnosticSubject::Located(hold.subject),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Shared-preset target warnings also apply to control-link targets.
+    for (index, link) in project.properties.control_links.iter().enumerate() {
+        for (target_index, target) in link.targets.iter().enumerate() {
+            let Some(address) = &target.address else {
+                continue;
+            };
+            let Some(preset) = address.preset_name() else {
+                continue;
+            };
+            if project
+                .presets
+                .iter()
+                .any(|candidate| candidate.name == preset)
+                && !preset_has_inheriting_instrument(project, preset)
+            {
+                warnings.push(ValidationWarning {
+                    warning: ValidationWarningKind::PresetTargetWithoutInstrument {
+                        preset: preset.to_string(),
+                        target: address.canonical_text(),
+                    },
+                    subject: DiagnosticSubject::Located(SourceSubject {
+                        owner: SourceOwner::ControlLink(index),
+                        part: SourcePart::Reference {
+                            kind: ReferenceKind::ControlLinkTarget,
+                            occurrence: target_index,
+                        },
+                    }),
+                });
+            }
+        }
+    }
+
+    // Local preset automation on one use excludes shared preset automation
+    // for that use. Output mix controls are a distinct domain and never switch
+    // preset ownership.
+    if !shared_preset_targets.is_empty() {
+        for (track_index, track) in project.tracks.iter().enumerate() {
+            let Some(track_preset) = track.preset.as_deref() else {
+                continue;
+            };
+            let mut local_targets: Vec<String> = Vec::new();
+            for lane in track.automation() {
+                if lane
+                    .address
+                    .as_ref()
+                    .is_some_and(Address::selects_non_main_output)
+                {
+                    continue;
+                }
+                let (target, display, _) = canonical_lane_target(
+                    &mut resolver,
+                    LegacyOwnerKind::Track(track.name.clone()),
+                    lane,
+                    &track.effects,
+                );
+                if target.is_local_sound_parameter() {
+                    local_targets.push(display);
+                }
+            }
+            let Some(local_target) = local_targets.first() else {
+                continue;
+            };
+            let mut excluded = Vec::new();
+            let mut matched_presets = Vec::new();
+            for (preset, targets) in &shared_preset_targets {
+                if preset_chain_contains(&project.presets, Some(track_preset), preset) {
+                    matched_presets.push(preset.clone());
+                    for target in targets {
+                        if !excluded.contains(target) {
+                            excluded.push(target.clone());
+                        }
+                    }
+                }
+            }
+            for preset in matched_presets {
+                warnings.push(ValidationWarning {
+                    warning: ValidationWarningKind::EffectiveOwnershipChanged {
+                        preset,
+                        owner: format!("track '{}'", track.name),
+                        local_target: local_target.clone(),
+                        excluded_targets: excluded.clone(),
+                    },
+                    subject: DiagnosticSubject::Located(SourceSubject {
+                        owner: SourceOwner::Track(track_index),
+                        part: SourcePart::Whole,
+                    }),
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4655,6 +6463,11 @@ mod tests {
                     source: None,
                     pre_fader: false,
                     pan: 0.0,
+                    destination: None,
+                    tap: crate::address::RouteTap::Post,
+                    layout: None,
+                    scope: crate::address::RouteScope::All,
+                    name: None,
                 }],
                 ..MixState::default()
             },
@@ -4753,10 +6566,10 @@ mod tests {
         project.buses = vec![
             Bus {
                 routes_explicit: false,
+                route_entries: vec![RouteEntry::plain_name("glue")],
                 gain_automation: Vec::new(),
                 automation: Vec::new(),
                 name: "room".to_string(),
-                routes: vec!["glue".to_string()],
                 effects: vec![],
                 volume_db: 0.0,
                 mute: false,
@@ -4765,10 +6578,10 @@ mod tests {
             },
             Bus {
                 routes_explicit: false,
+                route_entries: vec![RouteEntry::plain_name("master")],
                 gain_automation: Vec::new(),
                 automation: Vec::new(),
                 name: "glue".to_string(),
-                routes: vec!["master".to_string()],
                 effects: vec![],
                 volume_db: 0.0,
                 mute: false,
@@ -4778,7 +6591,7 @@ mod tests {
         ];
         assert!(validate(&project).is_ok());
 
-        project.buses[1].routes = vec!["room".to_string()];
+        project.buses[1].set_routes(vec!["room".to_string()]);
         let messages = validate(&project)
             .unwrap_err()
             .into_iter()
@@ -4817,22 +6630,40 @@ mod tests {
         let project = crate::parse(source).unwrap();
         validate(&project).unwrap();
         assert_eq!(crate::parse(&crate::serialize(&project)).unwrap(), project);
-        for (changed, expected) in [
-            (
-                source.replace("slot/wet=30%", "slot/wet=130%"),
-                "slot/wet requires",
-            ),
+        let invalid_effect =
+            crate::parse(&source.replace("slot/wet=30%", "slot/wet=130%")).unwrap();
+        let errors = crate::validate(&invalid_effect).unwrap_err();
+        assert!(
+            errors.iter().any(|error| matches!(
+                error,
+                ValidationError::InvalidValue { field, .. } if field.ends_with(".slot/wet")
+            )),
+            "{errors:?}"
+        );
+        for (changed, expected_kind) in [
             (
                 source.replace("1:2=true", "1:2=0.5"),
-                "slot/enabled requires",
+                crate::automation::SlotLaneError::EnabledRequiresBoolOrUnit,
             ),
             (
                 source.replace("1:1=false", "1:1=false curve=smooth"),
-                "accepts stepped anchors",
+                crate::automation::SlotLaneError::EnabledRequiresSteppedAnchors,
             ),
-            (source.replace("1:2=1}", "1:2=1.1}"), "slot/wet requires"),
+            (
+                source.replace("1:2=1}", "1:2=1.1}"),
+                crate::automation::SlotLaneError::WetRequiresFraction,
+            ),
         ] {
-            assert!(messages(&changed).contains(expected), "{changed}");
+            let changed = crate::parse(&changed).unwrap();
+            let errors = crate::validate(&changed).unwrap_err();
+            assert!(
+                errors.iter().any(|error| matches!(
+                    error,
+                    ValidationError::InvalidSlotAutomationLane { kind, .. }
+                        if *kind == expected_kind
+                )),
+                "{errors:?}"
+            );
         }
     }
 

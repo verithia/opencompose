@@ -59,3 +59,90 @@ impl ValidationDiagnostic {
         }
     }
 }
+
+/// Non-fatal validation finding. Warnings carry typed data plus the owning
+/// source subject so adapters localize them without matching message text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValidationWarningKind {
+    /// A shared `preset(...)` target reaches no instrument inheriting it.
+    PresetTargetWithoutInstrument { preset: String, target: String },
+    /// A `hold` occurrence yields to another writer in the same scope.
+    HoldSuperseded {
+        owner: String,
+        target: String,
+        first: String,
+        second: String,
+    },
+    /// Local preset automation on one use excludes shared preset automation.
+    EffectiveOwnershipChanged {
+        preset: String,
+        owner: String,
+        local_target: String,
+        excluded_targets: Vec<String>,
+    },
+}
+
+impl ValidationWarningKind {
+    /// Human-readable English diagnostic; adapters use the typed fields.
+    pub fn message(&self) -> String {
+        match self {
+            Self::PresetTargetWithoutInstrument { preset, target } => format!(
+                "preset target `{target}` reaches no instrument inheriting preset '{preset}'"
+            ),
+            Self::HoldSuperseded {
+                owner,
+                target,
+                first,
+                second,
+            } => format!(
+                "hold on `{target}` in {owner} ({first}) yields to another writer ({second}); held values do not contend as a second active writer"
+            ),
+            Self::EffectiveOwnershipChanged {
+                preset,
+                owner,
+                local_target,
+                excluded_targets,
+            } => format!(
+                "local preset automation `{local_target}` on {owner} excludes all shared preset automation for preset '{preset}' on that use: {}",
+                excluded_targets.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for ValidationWarningKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message())
+    }
+}
+
+/// One typed warning with its source location subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationWarning {
+    pub warning: ValidationWarningKind,
+    pub subject: DiagnosticSubject,
+}
+
+impl ValidationWarning {
+    /// Message text for adapters that do not yet localize typed fields.
+    pub fn message(&self) -> String {
+        self.warning.message()
+    }
+    /// One-based line and UTF-16 column, when mapped.
+    pub fn locate(&self, document: &ParsedDocument) -> Option<(u32, u32)> {
+        match self.subject.resolve(document) {
+            DiagnosticLocation::Span(span) => document
+                .utf16_range(span)
+                .ok()
+                .map(|range| (range.start.line + 1, range.start.character + 1)),
+            _ => None,
+        }
+    }
+}
+
+/// Complete validation outcome: errors reject the document, warnings do not.
+#[derive(Debug, Default)]
+pub struct ValidationReport {
+    pub errors: Vec<ValidationError>,
+    pub warnings: Vec<ValidationWarning>,
+}

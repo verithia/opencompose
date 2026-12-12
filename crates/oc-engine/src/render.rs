@@ -1329,18 +1329,20 @@ fn render_stems_selected(
                 .iter()
                 .find(|bus| bus.name == name)
                 .map(|bus| {
-                    if bus.routes.is_empty() {
+                    let routes = bus.routes();
+                    if routes.is_empty() {
                         "master".to_string()
                     } else {
-                        bus.routes.join(",")
+                        routes.join(",")
                     }
                 }),
             mix_sum_member: labels.contains(&format!("bus:{name}"))
                 || (!capture.capture_master_inputs
                     && project.buses.iter().any(|bus| {
+                        let count = bus.route_target_count();
                         bus.name == name
-                            && (bus.routes.is_empty()
-                                || bus.routes.iter().any(|route| route == "master"))
+                            && (count == 0
+                                || bus.route_target_names().any(|route| route == "master"))
                     })),
             name,
             role: StemRole::Bus,

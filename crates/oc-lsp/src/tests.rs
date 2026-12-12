@@ -367,6 +367,25 @@ fn root_reference_lsp_locations_use_actual_pattern_and_effective_control_tokens(
 }
 
 #[test]
+fn cc_link_error_highlights_the_invalid_decimal_after_a_unicode_name() {
+    for args in ["256, 2", "74, 256"] {
+        let header = format!("@control_link \"🎹\" | from: cc({args})");
+        let source = format!(
+            "@project\r\n{header}\r\n  -> track: lead, param: filter.cutoff, formula: inverse\r\n"
+        );
+        let (project, errors) = diagnostics::parse_and_diagnose(&source);
+        assert!(project.is_none());
+        assert_eq!(errors.len(), 1);
+        let start = header[..header.find("256").unwrap()].encode_utf16().count() as u32;
+        assert_eq!(errors[0].location, diagnostics::LocationStatus::Located);
+        assert_eq!(
+            errors[0].range,
+            Range::new(Position::new(1, start), Position::new(1, start + 3))
+        );
+    }
+}
+
+#[test]
 fn root_reference_audio_missing_track_retains_parser_owned_syntax_location() {
     let source = "@project\n@audio_clip a [1:1 - 2:1] | track: absent\n  file: \"a.wav\"\n";
     assert!(matches!(

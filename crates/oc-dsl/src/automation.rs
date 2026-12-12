@@ -139,8 +139,71 @@ pub fn effect_lane(param: &str) -> Option<(&str, &str)> {
     param.split_once('.')
 }
 
+/// Resolve an address effect selector (position or declared label) against one
+/// owner's declared effects.
+pub fn resolve_effect_selector(
+    effects: &[Effect],
+    selector: &crate::address::EffectSelector,
+) -> Result<usize, String> {
+    use crate::address::EffectSelector;
+    match selector {
+        EffectSelector::Position(index) => {
+            if *index == 0 || *index > effects.len() {
+                return Err(format!(
+                    "effect index {index} is out of range; the chain has {} effect(s)",
+                    effects.len()
+                ));
+            }
+            Ok(*index - 1)
+        }
+        EffectSelector::Label(label) => {
+            let matches: Vec<usize> = effects
+                .iter()
+                .enumerate()
+                .filter(|(_, effect)| effect.label.as_deref() == Some(label.as_str()))
+                .map(|(index, _)| index)
+                .collect();
+            match matches.as_slice() {
+                [index] => Ok(*index),
+                [] if effects.is_empty() => Err(format!(
+                    "unknown effect label `fx({label})`; the chain has no effects"
+                )),
+                [] => {
+                    let labels: Vec<&str> = effects
+                        .iter()
+                        .filter_map(|effect| effect.label.as_deref())
+                        .collect();
+                    if labels.is_empty() {
+                        Err(format!(
+                            "unknown effect label `fx({label})`; the chain has no labelled effects"
+                        ))
+                    } else {
+                        Err(format!(
+                            "unknown effect label `fx({label})`; labelled effects: {}",
+                            labels.join(", ")
+                        ))
+                    }
+                }
+                matches => Err(format!(
+                    "effect label `fx({label})` matches {} chain entries; labels must be unique",
+                    matches.len()
+                )),
+            }
+        }
+    }
+}
+
 /// Resolve a lane target against one owner's declared effects.
 pub fn resolve_effect(effects: &[Effect], target: &str) -> Result<usize, String> {
+    if let Some(label) = target
+        .strip_prefix("fx(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return resolve_effect_selector(
+            effects,
+            &crate::address::EffectSelector::Label(label.to_string()),
+        );
+    }
     if let Some(rest) = target.strip_prefix("fx")
         && !rest.is_empty()
         && rest.bytes().all(|byte| byte.is_ascii_digit())
@@ -220,11 +283,28 @@ pub fn validate_device_param(effect: &Effect, param: &str) -> Result<(), String>
     ))
 }
 
-/// Validate and convert an insert control without consulting its device.
-pub fn slot_point_value(
+/// Invalid value or shape for one insert-slot automation control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotLaneError {
+    WetRequiresFraction,
+    EnabledRequiresBoolOrUnit,
+    EnabledRequiresSteppedAnchors,
+}
+
+impl std::fmt::Display for SlotLaneError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::WetRequiresFraction => "slot/wet requires 0..1 or 0%..100%",
+            Self::EnabledRequiresBoolOrUnit => "slot/enabled requires true, false, 0 or 1",
+            Self::EnabledRequiresSteppedAnchors => "slot/enabled accepts stepped anchors only",
+        })
+    }
+}
+
+fn slot_point_value_typed(
     control: oc_device_schema::effect_slot::SlotControl,
     value: &ParamValue,
-) -> Result<f64, String> {
+) -> Result<f64, SlotLaneError> {
     use oc_device_schema::effect_slot::SlotControl;
     match (control, value) {
         (SlotControl::Wet, ParamValue::Number(value))
@@ -239,16 +319,24 @@ pub fn slot_point_value(
         }
         (SlotControl::Enabled, ParamValue::Bool(value)) => Ok(if *value { 1.0 } else { 0.0 }),
         (SlotControl::Enabled, ParamValue::Number(value @ (0.0 | 1.0))) => Ok(*value),
-        (SlotControl::Wet, _) => Err("slot/wet requires 0..1 or 0%..100%".into()),
-        (SlotControl::Enabled, _) => Err("slot/enabled requires true, false, 0 or 1".into()),
+        (SlotControl::Wet, _) => Err(SlotLaneError::WetRequiresFraction),
+        (SlotControl::Enabled, _) => Err(SlotLaneError::EnabledRequiresBoolOrUnit),
     }
 }
 
-/// The enable lane is a sequence of switch writes.
-pub fn validate_slot_lane(
+/// Validate and convert an insert control without consulting its device.
+pub fn slot_point_value(
+    control: oc_device_schema::effect_slot::SlotControl,
+    value: &ParamValue,
+) -> Result<f64, String> {
+    slot_point_value_typed(control, value).map_err(|error| error.to_string())
+}
+
+/// Validate one insert-slot automation lane with typed failures.
+pub fn validate_slot_lane_typed(
     lane: &AutomationLane,
     control: oc_device_schema::effect_slot::SlotControl,
-) -> Result<(), String> {
+) -> Result<(), SlotLaneError> {
     use oc_device_schema::effect_slot::SlotControl;
     if control == SlotControl::Enabled
         && (lane.is_lfo()
@@ -259,14 +347,22 @@ pub fn validate_slot_lane(
                 .iter()
                 .any(|p| !matches!(p.curve, Curve::Linear | Curve::Stairs)))
     {
-        return Err("slot/enabled accepts stepped anchors only".into());
+        return Err(SlotLaneError::EnabledRequiresSteppedAnchors);
     }
     if lane.value_mapping.is_none() {
         for point in &lane.points {
-            slot_point_value(control, &point.value)?;
+            slot_point_value_typed(control, &point.value)?;
         }
     }
     Ok(())
+}
+
+/// The enable lane is a sequence of switch writes.
+pub fn validate_slot_lane(
+    lane: &AutomationLane,
+    control: oc_device_schema::effect_slot::SlotControl,
+) -> Result<(), String> {
+    validate_slot_lane_typed(lane, control).map_err(|error| error.to_string())
 }
 
 // ============================================================================
