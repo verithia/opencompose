@@ -9,8 +9,9 @@ To add a device in the GUI, press `+` in the device rack. In the DSL, add an
 entry under `effects:`:
 
 ```ocp
-effects:
-  - compression: ratio=3:1, threshold=-12dB, attack=5ms, release=80ms
+@bus drums
+  effects:
+    - compression: ratio=3:1, threshold=-12dB, attack=5ms, release=80ms
 ```
 
 ## Writing parameters
@@ -22,10 +23,7 @@ error.
 `bypass=true` on any entry takes that device out of the chain and leaves its
 controls as they are; see [Effects](dsl.md#effects).
 
-`sidechain=<name>` feeds the detector from another channel on `compression`,
-`dynamic_eq` and `ducked_send`. A track effect may key from a track. A bus or
-master effect may key from a track or a bus. The key reads the source's
-post-insert, pre-fader, pre-mute signal and never reaches the audio output.
+Route an external key to `drums.fx1.sidechain1` in the sending output's `routes:` list. The detector receives that signal without adding it to the mix. See [Mixer routing](../mixer-routing.md).
 
 ### Fractions and percentages
 
@@ -197,7 +195,7 @@ Dynamic EQ (`dynamic_eq`) has twelve identical band slots plus dedicated cuts.
   `right`), `type` (`bell`, `low_shelf`, `high_shelf`, `low_cut`, `high_cut`,
   `notch`, `band_pass`), `freq`, `q` and `gain`. It can also set `dynamic`,
   `threshold`, `range`, `attack`, `release` and `sidechain`.
-- One `sidechain=` source feeds every band that turns on its `sidechain`
+- One sidechain source feeds every band that turns on its `sidechain`
   switch. The band's `channel` picks the component it processes.
 - The cuts have `low_cut_enabled`, `low_cut_freq` and `low_cut_q`, and the same
   three for `high_cut`.
@@ -269,7 +267,7 @@ Air Exciter has `amount`, `drive`, `character`, `low_freq`, `high_freq` and
 `output`.
 
 Ducked Send has `predelay`, `depth`, `attack`, `release`, `threshold` and
-`width`. Add `sidechain=` to choose the dry key.
+`width`. Route the dry key to the detector input.
 
 Resonance Suppressor has `threshold` (prominence in dB), `depth` (maximum
 reduction), `selectivity` (a proxy for the band count, 12 to 52 bands),

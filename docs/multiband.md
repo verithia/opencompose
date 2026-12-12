@@ -234,16 +234,16 @@ behaviour:
   source: builtin
   plugin: "builtin.open_synth"
 
-@track kick | preset: bass, instrument: synth/bass
-  @phrase hits [1:1 - 2:1]
-    C2 q mf
-
-@track bass | preset: bass, instrument: synth/bass
+@track "Rhythm"
+  @clip line [1:1 - 2:1]
+    - kick | preset: bass, routes: [master, low.fx1.sidechain1]
+      C2 q mf
+    - bass | preset: bass, routes: [low]
+      C2 w mf
+@bus low
   effects:
     - multiband: crossover_1=300Hz, band1_detector=1, band1_threshold=-35dB, band1_ratio=8, band1_range=-18dB
-  route: kick -> multiband
-  @phrase line [1:1 - 2:1]
-    C2 w mf
+
 ```
 
 The enum is written by index in that line: `band1_detector=1` is `Key`, `0` is

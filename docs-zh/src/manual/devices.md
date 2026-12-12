@@ -5,8 +5,9 @@ OpenCompose 自带一套混音器设备库。引擎、GUI 的设备选择器和 
 在 GUI 中，点击设备架上的 `+` 添加设备。在 DSL 中，在 `effects:` 下添加一项：
 
 ```ocp
-effects:
-  - compression: ratio=3:1, threshold=-12dB, attack=5ms, release=80ms
+@bus drums
+  effects:
+    - compression: ratio=3:1, threshold=-12dB, attack=5ms, release=80ms
 ```
 
 ## 参数写法
@@ -15,7 +16,7 @@ effects:
 
 任何一项加上 `bypass=true`，就会把该设备移出效果链，其控制值保持不变；参见 [.ocp 文件](dsl.md)中的“效果器”一节。
 
-在 `compression`、`dynamic_eq` 和 `ducked_send` 上，`sidechain=<name>` 让检测器读取另一个通道的信号。轨道上的效果器可以用一条轨道作为键控源；总线或 master 上的效果器可以用轨道或总线作为键控源。键控信号取自源的插入效果器之后、推子之前、静音之前，并且永远不会进入音频输出。
+将发送端的 `routes:` 指向 `drums.fx1.sidechain1`，检测器即可接收外部键控信号，不会把它混入输出。详见[混音器路由](../mixer-routing.md)。
 
 ### 小数与百分比
 
@@ -130,7 +131,7 @@ Passive EQ（`passive_eq`）包含以下部分：
 Dynamic EQ（`dynamic_eq`）有十二个相同的频段槽位，外加专用的高低切。
 
 - 每个频段有 `enabled`、`solo`、`channel`（`stereo`、`mid`、`side`、`left`、`right`）、`type`（`bell`、`low_shelf`、`high_shelf`、`low_cut`、`high_cut`、`notch`、`band_pass`）、`freq`、`q` 和 `gain`，还可以设置 `dynamic`、`threshold`、`range`、`attack`、`release` 和 `sidechain`。
-- 一个 `sidechain=` 源供给所有打开了 `sidechain` 开关的频段。频段的 `channel` 决定它处理哪一部分信号。
+- 一条侧链供给所有打开了 `sidechain` 开关的频段。频段的 `channel` 决定它处理哪一部分信号。
 - 切滤波器有 `low_cut_enabled`、`low_cut_freq` 和 `low_cut_q`，`high_cut` 也有同样三项。
 - `auto_gain` 补偿电平。
 
@@ -168,7 +169,7 @@ Doubler 有 `voices`、`delay`、`rate`、`depth`、`detune`（音分）、`focu
 
 Air Exciter 有 `amount`、`drive`、`character`、`low_freq`、`high_freq` 和 `output`。
 
-Ducked Send 有 `predelay`、`depth`、`attack`、`release`、`threshold` 和 `width`。用 `sidechain=` 选择干声键控源。
+Ducked Send 有 `predelay`、`depth`、`attack`、`release`、`threshold` 和 `width`。将干声路由到检测器输入。
 
 Resonance Suppressor 有 `threshold`（突出程度，dB）、`depth`（最大衰减量）、`selectivity`（频段数的代理量，12 到 52 个频段）、`attack`、`release`、`mix` 和 `enabled`。它运行 2048/256 的 STFT，报告 48 ms 延迟；旁通时报告 0。规律和实测表格见 [Resonance suppressor](../../resonance.html)（英文）。
 

@@ -14,7 +14,7 @@ starts from the init voice and changes only the listed controls.
 3. Press **Enter**, or double-click the row.
 
 The load replaces the whole patch in one undoable step: the parameters, the
-effect chain and the `patch:` provenance label. Every key the preset does not
+effect chain and the provenance label. Every key the preset does not
 declare is reset. The **LOAD** button next to the field imports an external
 preset file; it does not load from the browser.
 

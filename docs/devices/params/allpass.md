@@ -17,11 +17,13 @@ ring-out separately from alignment latency.
 
 ```ocp
 @project
-@track phase | instrument: synth/lead_sine
+@preset phase | source: builtin, plugin: "builtin.open_synth"
   effects:
     - allpass: coefficient=0.5
-  @phrase line [1:1 - 2:1]
-    C4 q
+@track "Phase"
+  @clip line [1:1 - 2:1]
+    - voice | preset: phase
+      C4 q
 ```
 
 The GUI uses the shared device catalog and parameter control. Agents discover

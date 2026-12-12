@@ -20,7 +20,7 @@ use percentages of a cycle. The mixer compensates the insert's 31-sample
 latency so the dry/wet blend and parallel tracks stay aligned.
 
 ```ocp
-@track texture | instrument: audio/clip
+@bus texture
   effects:
     - frequency_shift: shift=180Hz, sideband_left=100%, sideband_right=-100%, mix=60%
 ```

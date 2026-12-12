@@ -94,8 +94,7 @@ To pick files from another folder yourself, use
 - Without `tracks`, it returns an exact slice of the full mix, including effect
   tails that started before the window. Give either `start`/`end` in seconds or
   `start_bar`/`end_bar` (counted from one), never both. The window is at most
-  600 s. Bars resolve through the written tempo and meter maps, so use seconds
-  when a section repeats.
+  600 s. Bars resolve through the written tempo and meter maps.
 - With `tracks`, it renders a solo window from a reset at the window start. The
   result is not a slice of the full mix. Use it to audition a group of stems, and
   do not compare it against the full render. To get stems that line up with the

@@ -7,12 +7,7 @@ through a preset:
 @preset bass
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.74,
-           sub.level: 0.42, filter.cutoff: 740Hz, filter.resonance: 0.32,
-           filter.env.amount: 3.8, amp.attack: 0.004s, amp.decay: 0.18s,
-           amp.sustain: 0.62, amp.release: 0.14s,
-           voice.mono: true, voice.legato: true, voice.glide: 0.07s,
-           output.gain: 0.26}
+  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.74, sub.level: 0.42, filter.cutoff: 740Hz, filter.resonance: 0.32, filter.env.amount: 3.8, amp.attack: 0.004s, amp.decay: 0.18s, amp.sustain: 0.62, amp.release: 0.14s, voice.mono: true, voice.legato: true, voice.glide: 0.07s, output.gain: 0.26}
 ```
 
 `params:` is a flat `key: value` map of patch fields. The patch editor in the
@@ -32,8 +27,7 @@ the engine accepts. The enum ids in this chapter match that catalog.
 
 The patch field in the workbench header shows the name of the project preset.
 The smaller label after it records where the values came from: a factory patch
-name, a user-library entry or an imported file name. That label is stored as
-the preset's `patch:` field, so a reopened project still shows the origin.
+name, a user-library entry or an imported file name.
 
 Click the field (or its `▾`) to open the preset browser. It lists the factory
 bank and a **User library** section, grouped by category, with a search box.
@@ -51,10 +45,7 @@ and a dot marks the row the current preset was loaded from.
 
 A patch belongs to the project. It does not point back into the factory bank.
 
-- **Rename…** renames the `@preset` and rewrites every track, pattern and
-  `extends:` reference in the same undo entry. The name identifies the preset
-  inside the project. The `patch:` label only records provenance and is never
-  used to resolve a reference.
+- **Rename…** renames the project preset and updates instrument references in the same undo step.
 - **Duplicate** and **Save as…** copy the preset's parameters and effect chain
   and point the players at the copy. The copy and the original are independent,
   and an edit to one never changes the other. An engine test renders the
@@ -101,7 +92,7 @@ inserts, select the parent.
 ### Whole-patch load and the reset rule
 
 A load replaces the whole object in one undo entry: the parameters, the preset's
-`effects:` chain and the `patch:` label. It does not merge with the previous
+`effects:` chain and the label. It does not merge with the previous
 values. Every key the loaded patch does not declare falls back to the patch
 default. The defaults are the table the `Init` patch uses, and they cover the
 oscillators, sub, filters, all four envelopes, the LFOs, the modulation slots,
@@ -288,8 +279,8 @@ The shape output is unipolar, 0–1. The `bipolar` flag of a mod slot recentres 
 The routes are `mod.1` … `mod.64`. Each one has these fields:
 
 ```ocp
-params: {mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.2,
-         mod.1.curve: 0, mod.1.slew_up: 0.01s, mod.1.slew_down: 0.05s}
+@preset motion | source: builtin, plugin: "builtin.open_synth"
+  params: {mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.2, mod.1.curve: 0, mod.1.slew_up: 0.01s, mod.1.slew_down: 0.05s}
 ```
 
 | Field | Meaning |
@@ -333,10 +324,8 @@ The rack runs after the voice sum and before the output stage, and holds up to
 16 modules.
 
 ```ocp
-params: {fx.count: 2,
-         fx.1.type: delay, fx.1.mix: 0.3, fx.1.feedback: 0.35,
-         fx.1.time: 0.375s,
-         fx.2.type: reverb, fx.2.mix: 0.2, fx.2.decay: 2.4s}
+@preset motion | source: builtin, plugin: "builtin.open_synth"
+  params: {fx.count: 2, fx.1.type: delay, fx.1.mix: 0.3, fx.1.feedback: 0.35, fx.1.time: 0.375s, fx.2.type: reverb, fx.2.mix: 0.2, fx.2.decay: 2.4s}
 ```
 
 - `fx.count` sets the length of the chain. Slots count from 1.
@@ -363,7 +352,7 @@ yet.
 
 **LOAD**, and the **IMPORT PRESET** action on the OSC page, open a file picker
 and import one external preset file into the current project preset. The file
-name becomes the `patch:` provenance label in the workbench header. The path is
+name becomes the provenance label in the workbench header. The path is
 stored as `serum_file`, so a reopened project still names its source file.
 
 The importer reads one external preset format: `.SerumPreset`, the preset format
@@ -380,7 +369,7 @@ browser:
   its internal FX rack (`fx.N.*`).
 - Parameters that the previous patch declared and the file does not are removed,
   so they fall back to the patch default. The project preset's `effects:` chain
-  and `patch:` label are replaced in the same undo entry.
+  and label are replaced in the same undo entry.
 - `wavetable.file` and `open_synth_state_file` are cleared, because the imported
   wavetable comes from the source file.
 - The imported file is not auditioned. Only a successful load changes the

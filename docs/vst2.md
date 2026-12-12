@@ -8,9 +8,9 @@ VST3 and AudioUnit. A VST2 plugin is a first-class preset source and effect:
   source: vst2
   plugin: "vst2:comp_3"
 
-@track lead | preset: bass
+@bus lead
   effects:
-    - plugin("vst2.vst2:comp_3")
+    - plugin("vst2.vst2:comp_3"):
 ```
 
 The `plugin:` value is the same identifier any other format uses: the scanner
@@ -82,11 +82,7 @@ synth flag as fallback) and a state fingerprint in `state_abi`.
 
 ## Streaming and offline rendering
 
-Native-architecture VST2 plugins process in the host. A VST2 instrument with
-several outputs exposes one port containing consecutive channel pairs. A
-track's `pair: 1` selects the second pair as its main output. A mixer send
-such as `send(drums.out4->room: 100%)` taps the fourth pair. Both are read
-from one processing call for the instrument block.
+Native-architecture VST2 plugins process in the host. Use a qualified output entry such as `- drums.out4 | routes: [room]` to route an auxiliary pair. See [Multi-output instruments](multi-output-routing.md).
 
 An insert with one input channel receives the average of the track's left
 and right channels. A plugin with one output channel returns that signal
@@ -96,8 +92,7 @@ On Apple Silicon, the translated helper discovers and processes Intel-only
 VST2 instruments and mono or stereo inserts in desktop playback and offline export.
 Projects can identify them by catalogue ID or absolute bundle path. The helper
 restores native state and processes stereo PCM with the score's MIDI and
-transport. For a four-input stereo effect, `route: kick -> fx1` sends the
-key to channels 3 and 4 of effect slot 1. Missing helpers, worker exits
+transport. Missing helpers, worker exits
 and failed control or audio requests surface as playback or export errors.
 Playback sends bounded blocks on its background renderer. The audio device
 callback consumes the same ring buffer it uses for native effects.

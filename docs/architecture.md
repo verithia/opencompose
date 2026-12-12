@@ -6,9 +6,12 @@ stage that owns each decision. The types it mentions are documented in the
 
 ```text
 .ocp text
-  │ parse + validate                     oc-dsl
+  │ parse                                oc-dsl::authored
   ▼
-Project (AST)                            oc-dsl::ast
+Authored project                         oc-dsl::authored::Project
+  │ schedule and lower                   oc-dsl::authored
+  ▼
+Playback score                           oc-dsl::ast::Project
   │ interpret                            oc-engine::interpret
   ▼
 timed channel events per track
@@ -28,28 +31,13 @@ master limiter → 32-bit float mix
 
 ## 1. Parse and validate
 
-`oc_dsl::parse` turns the text into an [`ast::Project`](api/oc_dsl/ast/struct.Project.html);
-`oc_dsl::validate` rejects what the grammar
-accepts but the engine cannot honour: a bus cycle, a section that overlaps its
-neighbour, a note outside the project tempo map, a media file that does not
-exist. `ocp validate` runs both and prints the first failure with its line.
-
-Validation runs before any audio work, so a project that reaches the renderer is
-structurally sound. A render error after this point is a device, plugin or media
-failure, not a syntax one.
+`oc_dsl::authored::parse_document` reads the clip document. Keep the authored project for editing and formatting. Scheduling resolves placement windows and event times. Playback preparation also checks whether the renderer can represent the project. An unsupported source transform or routing layout can fail here even when the file formats correctly. Loading media and devices can still fail later.
 
 ## 2. Interpret the arrangement
 
-`oc_engine::interpret` expands the arrangement into a flat, absolute timeline:
-sections and `repeat:` decide the length, patterns placed as clips expand in
-place, and the tempo and meter maps convert bar:beat positions into quarter
-notes and then into samples. Two inputs are merged here:
+`Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. The score identifies engine channels by instrument or sample. A single placement row can therefore feed several channels. In the remaining stages, a track means one of those channels.
 
-- note and hit events from phrases, patterns and drum kits;
-- `performance:` blocks, which are raw channel commands and are never merged
-  with note-derived events on the same track.
-
-The output is a per-track event list at sample-accurate positions. Nothing is
+`oc_engine::interpret` turns the score into a flat timeline. The tempo and meter maps convert musical positions to sample times. The output is a per-track event list at sample-accurate positions. Nothing is
 rendered yet, which is why a dry interpretation is cheap enough for the GUI to
 run on every edit.
 

@@ -13,6 +13,8 @@ that shows what will be created before anything changes in the project.
 
 ### What is read
 
+The table describes the importer’s internal note and controller data. For hand-written projects see [Clips and instruments](manual/dsl.md).
+
 | SMF | Becomes |
 |---|---|
 | `set_tempo` (all events) | project tempo map (piecewise constant beats) |
@@ -20,7 +22,7 @@ that shows what will be created before anything changes in the project.
 | `key_signature` | project key map |
 | track name / instrument name | track name, and a suggested instrument |
 | `program_change` | instrument suggestion: the GM name, plus a plugin preset whose name matches, if there is one |
-| note on/off | phrase notes (beat, velocity, duration), with the channel preserved |
+| note on/off | notes (beat, velocity, duration), with the channel preserved |
 | CC 1, 7, 10, 11, 64, 74, 71 | automation lanes on the track (`mod`, `volume`, `pan`, `expression`, `sustain`, `brightness`, `resonance`) |
 | pitch bend | `pitch_bend` automation lane (−8192..8191 mapped to −2..+2 semitones unless RPN 0 sets another range) |
 | channel aftertouch | `pressure` automation lane |
@@ -72,9 +74,7 @@ The dialog proposes a mapping, and you can change any part of it:
 - You can map an SMF track onto an existing project track, which appends to
   it, or create a new track.
 
-An append starts after the target track's last written content: the end of a
-phrase, the end of a clip or the written bars of a pattern, whichever is
-latest. This boundary can fall between 480 PPQ ticks. Notes and automation
+An append starts at the latest end of the material already placed on the target track. This boundary can fall between 480 PPQ ticks. Notes and automation
 use the same offset after the file's timing conversion. If a shifted position
 exceeds the document's fraction limits, import refuses the append and leaves
 the project unchanged. Every unit that lands on the same track starts at the
@@ -132,7 +132,7 @@ the loss list described below.
   the widest active range, rounding up fractional cents for RPN 0. The default
   ±2 needs no setup. Wheel values preserve intervals within wheel resolution.
   The original sensitivity changes are lost. The report flags tracks sharing a
-  wheel, including notes routed there by a phrase or note override.
+  wheel, including notes routed there by an instrument or note override.
   Conflicting bends at the same tick on different tracks require
   separate channels.
 - Tempo, meter and key changes at their ticks.
@@ -150,8 +150,7 @@ The loss list is always shown. MIDI cannot carry:
 - tempo ramps finer than the discrete tempo events.
 
 A note or hit that falls outside a clip's slip, loop or trim window is lost
-too, and the report counts it per placement. A named pattern that no clip
-places is never exported, and it is counted the same way, once per object. The
+too, and the report counts it per placement. An unplaced clip is never exported, and it is counted the same way, once per object. The
 dialog lists which of these losses occur in the current selection and how many
 objects each one affects.
 

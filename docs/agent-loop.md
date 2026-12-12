@@ -237,7 +237,7 @@ Replaceable paths: `project` (a whole document), `project.properties` or
 Every replacement is validated before anything is written: it must parse into
 the addressed subtree, the media it declares must exist under the project
 directory, and it must not add an error `oc_dsl::validator` would make a render
-refuse (a `gain_automation` point in dB, a bus route that names nothing). The
+refuse (a gain point in dB, a bus route that names nothing). The
 error text is the validator's own, so a replacement the renderer would reject
 never reaches the project or the undo stack.
 

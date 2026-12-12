@@ -26,8 +26,7 @@ measurement uses the same material:
 
 - **20 tracks**: 8 OpenSynth synth tracks, 8 instrument tracks (SoundFont
   programs), 4 sampler tracks (drum kits).
-- **Automation** on the synth and instrument tracks: filter brightness, volume
-  and pan lanes, so the graph evaluates automation every block rather than once.
+- **Automation** changes volume on all sixteen pitched parts and filter cutoff on the eight synth parts. Each instrument has a fixed pan.
 - **4 buses**, each with a rich chain: compression, EQ, saturation and a
   time-based effect at minimum, plus a send from the tracks that feed it.
 - **Master** with its own compression and limiting.

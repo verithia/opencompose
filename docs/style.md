@@ -23,11 +23,12 @@ Use one word per concept, on every page:
 
 | Term | Meaning |
 |---|---|
-| **track** | One channel of the mixer; the routing identity. |
-| **pattern** | A named, reusable block of events placed by a clip. |
-| **clip** | A placement of a pattern, or an `@audio_clip`, on a track at a timeline range. |
-| **preset** | An instrument and its settings, referenced by name from a track or pattern. |
-| **instrument** | The sound source selected as `category/name` on a track. |
+| **track** | A timeline row holding placements. |
+| **clip** | A named definition of instrument events, sample data or automation. |
+| **placement** | A use of a clip on a row over a timeline range. |
+| **preset** | A reusable sound source with settings and insert chains. |
+| **instrument** | An event stream in a clip that references a preset. |
+| **output** | A port on an instrument or sample with its own mix and routes. |
 | **device** | One entry in an effect chain, or one mixer processor. |
 | **project** | The `.ocp` document as a whole. |
 

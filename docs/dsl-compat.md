@@ -1,23 +1,8 @@
 # DSL compatibility: retired effect shorthand
 
-Five shipped example projects and the README were written against an earlier
-effect vocabulary: `reverb: type=hall, size=large` and `eq: high_shelf=…`,
-`low_shelf=…`, `presence=…`, `notch=…`, `low_cut=…`, `high_pass=…`,
-`high_cut=…`. The parser has always accepted those keys as ordinary
-`key=value` parameters; the device schemas never did, so `ocp validate` passed
-and the typed DSP preflight refused the project.
+The engine still expands some shorthand controls in a prepared score. The table lives in `oc_dsp::schema::SHORTHANDS` next to the device registry. `oc_engine::dsp::resolve_effect` expands those controls while building the graph.
 
-The compatibility layer expands the retired keys into current device controls
-at graph construction:
-
-- The table lives in `oc_dsp::schema::SHORTHANDS` next to the device registry.
-- `oc_engine::dsp::resolve_effect` expands it; parser, AST and serializer are
-  unchanged.
-- `ocp fmt` **keeps the shorthand in the file**. Only `ocp parse --json` shows
-  the raw legacy parameters; the expanded controls exist only in the render
-  graph. New projects should write the current names.
-- `ocp validate`, `ocp validate-builtin-effects` and `ocp render` print the
-  compatibility warnings to stderr.
+The sections below explain the score adapter and its warnings. For new projects use the [current device parameters](manual/devices.md). Write separate EQ gain and frequency controls. A combined band value can survive formatting but fail before it reaches the graph.
 
 ## Precedence
 
