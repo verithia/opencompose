@@ -567,3 +567,35 @@ fn rename_by_identity_updates_references_and_rejects_atomically() {
     let json = serde_json::to_string(&p).unwrap();
     assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), p);
 }
+
+#[test]
+fn reject_invalid_snapshot_references_and_lengths() {
+    let (p, _) = cycle(
+        "@clip s\n  - i | preset: p\n    C4\n  - i.out2\n@track r\n  clip: s [0 - 1], name: a, x3\n@group g | members: [a]",
+    );
+    let original = serde_json::to_value(&p).unwrap();
+    for (pointer, value) in [
+        ("/clips/0/id", 0),
+        ("/clips/0/content/Instrument/outputs/0/selector/Output", 0),
+        ("/clips/0/content/Instrument/outputs/0/instrument", 999),
+        ("/placement_groups/0/members/0", 999),
+        ("/tracks/0/placements/0/loop_length/Quarters/den", 0),
+        ("/tracks/0/placements/0/loop_length/Quarters/num", -1),
+        ("/tracks/0/placements/0/content/Shared/id", 999),
+    ] {
+        let mut json = original.clone();
+        *json.pointer_mut(pointer).unwrap() = serde_json::json!(value);
+        assert!(
+            serde_json::from_value::<Project>(json).is_err(),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
+fn unqualified_main_and_named_fx_keep_their_ids() {
+    let (p, _) = cycle(
+        "@preset z | source: builtin\n  effects:\n    - gain: gain=2dB\n    out(front):\n      - gain: gain=0dB",
+    );
+    assert_eq!(p.presets[0].effects[0].selector, OutputSelector::Main);
+}

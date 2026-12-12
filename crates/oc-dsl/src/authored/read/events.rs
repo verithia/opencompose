@@ -59,10 +59,12 @@ impl Reader {
                 let mut attrs = Fields::attributes(parts)?;
                 let ch = attrs.get("ch", channel)?;
                 let velocity = attrs.get("v", |v| {
-                    seven(v)?
-                        .checked_sub(1)
-                        .map(|n| n + 1)
-                        .ok_or_else(|| expected(v, "nonzero velocity"))
+                    let value = seven(v)?;
+                    if value == 0 {
+                        Err(expected(v, "nonzero velocity"))
+                    } else {
+                        Ok(value)
+                    }
                 })?;
                 let performance = Performance {
                     duration,
@@ -89,7 +91,7 @@ impl Reader {
                 } else {
                     let mut pads = vec![];
                     for pad in members {
-                        if Pitch::from_text(pad).is_some() || pad.contains(',') || pad == "rest" {
+                        if Pitch::from_text(pad).is_some() || pad == "rest" {
                             return Err(expected(pad, "a pad name"));
                         }
                         pads.push(name(pad)?)

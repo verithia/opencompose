@@ -143,7 +143,9 @@ pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_
     let mut comments = vec![];
     let mut lines = vec![];
     for raw in source.lines() {
-        if raw.len() > 65536 || lines.len() + comments.len() >= limits.max_map_entries {
+        if raw.len() > 65536
+            || lines.len() + comments.len() >= limits.max_map_entries.min(limits.max_parse_nodes)
+        {
             return Err(Issue(raw, D::Limit));
         }
         let mut end = raw.len();

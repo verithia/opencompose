@@ -23,7 +23,14 @@ pub use crate::address::OutputSelector;
 macro_rules! identities {
     ($($name:ident),+) => {$(
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+        #[serde(try_from="u64")]
         pub struct $name(pub u64);
+        impl TryFrom<u64> for $name{
+            type Error=&'static str;
+            fn try_from(id:u64)->Result<Self,Self::Error>{
+                (id!=0).then_some(Self(id)).ok_or("zero object identity")
+            }
+        }
     )+}
 }
 
@@ -41,9 +48,27 @@ identities!(
     EventId
 );
 
-#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Project {
+// Keep the session wire shape tied to the public fields. Cross-reference
+// checks require the entire project, including definitions later in the file.
+macro_rules! project_fields {
+    ($(pub $field:ident: $ty:ty,)+) => {
+        #[derive(Default,Clone,Debug,PartialEq,Serialize)]
+        pub struct Project {$(pub $field:$ty,)+}
+
+        impl<'de> Deserialize<'de> for Project {
+            fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error>{
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Wire { $($field:$ty,)+ }
+                let wire=Wire::deserialize(d)?;
+                let project=Project { $($field:wire.$field,)+ };
+                project.check_session().map_err(serde::de::Error::custom)?;
+                Ok(project)
+            }
+        }
+    }
+}
+project_fields! {
     pub revision: u64,
     pub version: Option<String>,
     pub name: Option<String>,
@@ -631,3 +656,5 @@ pub enum LinkSource {
 }
 mod rename;
 pub use rename::RenameError;
+
+mod session;

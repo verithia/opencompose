@@ -152,7 +152,9 @@ fn instruments(out: &mut String, pad: &str, clip: &InstrumentClip) {
         }
         // Retain interleaved port declarations across a standalone reopen.
         let next = clip.instruments.get(index + 1);
-        while let Some(output) = outputs.next_if(|o| next.is_none_or(|n| o.id.0 < n.id.0)) {
+        while let Some(output) = outputs
+            .next_if(|o| names.contains_key(&o.instrument) && next.is_none_or(|n| o.id.0 < n.id.0))
+        {
             let mut f = Props::default();
             mixer::mix(&mut f, &output.mix);
             writeln!(

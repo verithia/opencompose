@@ -186,27 +186,28 @@ impl Reader {
             if !seen.insert(identity) {
                 return Err(duplicate(inner));
             }
-            result.push(OutputEffects {
-                selector,
-                chain: self.chain(line)?,
-            });
+            result.push((selector, line));
         }
+        let mut groups = vec![];
         if !main.is_empty() {
             if seen.contains(&OutputSelector::Main) {
                 return Err(duplicate(main[0].text));
             }
-            result.insert(
-                0,
-                OutputEffects {
-                    selector: OutputSelector::Main,
-                    chain: self.chain_rows(block.text, main)?,
-                },
-            );
+            groups.push(OutputEffects {
+                selector: OutputSelector::Main,
+                chain: self.chain_rows(block.text, main)?,
+            });
         }
-        if result.is_empty() {
+        for (selector, line) in result {
+            groups.push(OutputEffects {
+                selector,
+                chain: self.chain(line)?,
+            });
+        }
+        if groups.is_empty() {
             return Err(expected(block.text, "an effect"));
         }
-        Ok(result)
+        Ok(groups)
     }
     fn chain<'s>(&mut self, block: &Line<'s>) -> Read<'s, Vec<Effect>> {
         self.chain_rows(block.text, block.children.iter().collect())
