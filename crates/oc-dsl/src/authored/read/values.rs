@@ -1,0 +1,245 @@
+use super::*;
+
+pub(super) fn number(s: &str) -> Read<'_, f64> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && !s.contains(['e', 'E']))
+        .ok_or_else(|| expected(s, "a finite number"))
+}
+pub(super) fn positive(s: &str) -> Read<'_, f64> {
+    let n = number(s)?;
+    if n > 0.0 {
+        Ok(n)
+    } else {
+        Err(expected(s, "a positive number"))
+    }
+}
+pub(super) fn pan(s: &str) -> Read<'_, f64> {
+    let n = number(s)?;
+    if (-1.0..=1.0).contains(&n) {
+        Ok(n)
+    } else {
+        Err(expected(s, "pan in -1..1"))
+    }
+}
+pub(super) fn integer<T: std::str::FromStr>(s: &str) -> Read<'_, T> {
+    s.parse().map_err(|_| expected(s, "an integer"))
+}
+pub(super) fn seven(s: &str) -> Read<'_, u8> {
+    let value = integer(s)?;
+    if crate::midi::is_seven_bit(value) {
+        Ok(value)
+    } else {
+        Err(expected(s, "a seven-bit number"))
+    }
+}
+pub(super) fn channel(s: &str) -> Read<'_, MidiChannel> {
+    s.parse::<u8>()
+        .ok()
+        .and_then(|value| MidiChannel::try_from(value).ok())
+        .ok_or(Issue(s, D::Channel))
+}
+pub(super) fn boolean(s: &str) -> Read<'_, bool> {
+    s.parse().map_err(|_| expected(s, "true or false"))
+}
+pub(super) fn unit<'a>(s: &'a str, suffix: &'static str) -> Read<'a, f64> {
+    number(s.strip_suffix(suffix).ok_or_else(|| expected(s, suffix))?)
+}
+pub(super) fn percent(s: &str) -> Read<'_, f64> {
+    unit(s, "%")
+}
+pub(super) fn level(s: &str) -> Read<'_, Level> {
+    if s == "-inf" {
+        Ok(Level::Silence)
+    } else if s.ends_with('%') {
+        Ok(Level::Percent(percent(s)?))
+    } else {
+        Ok(Level::Db(unit(s, "dB")?))
+    }
+}
+pub(super) fn interval(s: &str) -> Read<'_, Interval> {
+    let (head, tail) = s
+        .split_once("st")
+        .ok_or_else(|| expected(s, "semitones with st"))?;
+    let semitones = number(head)?;
+    let cents = if tail.is_empty() {
+        None
+    } else if tail.starts_with(['+', '-']) {
+        Some(unit(tail, "ct")?)
+    } else {
+        return Err(expected(tail, "signed cents"));
+    };
+    Ok(Interval { semitones, cents })
+}
+pub(super) fn pitch(s: &str) -> Read<'_, Pitch> {
+    Pitch::from_text(s)
+        .filter(|p| p.checked_to_midi().is_some())
+        .ok_or_else(|| expected(s, "a MIDI pitch"))
+}
+pub(super) fn key(s: &str) -> Read<'_, KeySignature> {
+    crate::parser::leaf::key(s).ok_or_else(|| expected(s, "a key signature"))
+}
+pub(super) fn meter(s: &str) -> Read<'_, TimeSignature> {
+    let (a, b) = s
+        .split_once('/')
+        .ok_or_else(|| expected(s, "a time signature"))?;
+    let meter = TimeSignature {
+        numerator: integer(a)?,
+        denominator: integer(b)?,
+    };
+    if meter.numerator == 0 || !meter.denominator.is_power_of_two() || meter.denominator > 64 {
+        return Err(expected(s, "a time signature"));
+    }
+    Ok(meter)
+}
+pub(super) fn at<'s>(
+    s: &'s str,
+    context: PositionContext,
+    clock: Option<&ProjectProperties>,
+) -> Read<'s, Position> {
+    let token = s
+        .strip_prefix('@')
+        .ok_or_else(|| expected(s, "@position"))?;
+    position::parse_position(token, context, clock)
+        .map_err(|e| Issue(token, D::Position(e.message)))
+}
+pub(super) fn seconds(s: &str) -> Read<'_, ExactDecimal> {
+    position::parse_source_time(s)
+        .map_err(|e| Issue(s, D::Position(e.message)))?
+        .time_terms()
+        .ok_or_else(|| expected(s, "seconds or milliseconds"))
+}
+pub(super) fn signed_time(s: &str) -> Read<'_, ExactDecimal> {
+    if let Some(t) = s.strip_prefix('-') {
+        seconds(t)?
+            .checked_neg()
+            .map_err(|_| expected(s, "an elapsed time"))
+    } else {
+        seconds(s.strip_prefix('+').unwrap_or(s))
+    }
+}
+pub(super) fn offset(s: &str) -> Read<'_, ClipOffset> {
+    let p = position::parse_position(s, PositionContext::Clip, None)
+        .map_err(|e| Issue(s, D::Position(e.message)))?;
+    let exact = p.exact().ok_or_else(|| expected(s, "an offset"))?;
+    match (exact.has_musical, exact.has_time) {
+        (true, false) if !exact.musical.is_negative() => Ok(ClipOffset::Quarters(exact.musical)),
+        (false, true) if !exact.time.is_negative() => Ok(ClipOffset::Seconds(exact.time)),
+        _ => Err(expected(s, "a nonnegative offset in one domain")),
+    }
+}
+pub(super) fn duration(s: &str) -> Read<'_, PlaybackLength> {
+    match offset(s)? {
+        ClipOffset::Quarters(q) if q.is_positive() => Ok(PlaybackLength::Quarters(q)),
+        ClipOffset::Seconds(t) if !t.is_zero() => Ok(PlaybackLength::Seconds(t)),
+        _ => Err(expected(s, "a positive duration")),
+    }
+}
+pub(super) fn musical(s: &str) -> Read<'_, Rational> {
+    if let PlaybackLength::Quarters(q) = duration(s)? {
+        Ok(q)
+    } else {
+        Err(expected(s, "a musical duration"))
+    }
+}
+pub(super) fn step<'a>(f: &mut Fields<'a>) -> Read<'a, StepMode> {
+    match f.take("step")? {
+        None | Some("follow") => Ok(StepMode::Follow),
+        Some(s) => Ok(StepMode::Fixed(musical(s)?)),
+    }
+}
+pub(super) fn bezier(s: &str) -> Read<'_, Bezier> {
+    let args = wrapped(
+        s.strip_prefix("bezier")
+            .ok_or_else(|| expected(s, "bezier"))?,
+        '(',
+        ')',
+    )?;
+    let [a, b, c, d] = split(args, ',')
+        .try_into()
+        .map_err(|_| expected(args, "four Bezier coordinates"))?;
+    Ok(Bezier([number(a)?, number(b)?, number(c)?, number(d)?]))
+}
+pub(super) fn value(s: &str) -> Read<'_, Value> {
+    if s.starts_with('"') {
+        return Ok(Value::Text(quoted(s)?));
+    }
+    if s == "true" || s == "false" {
+        return Ok(Value::Bool(boolean(s)?));
+    }
+    if s.ends_with("dB") || s.ends_with('%') || s == "-inf" {
+        return Ok(Value::Level(level(s)?));
+    }
+    if s.ends_with("kHz") {
+        return Ok(Value::Kilohertz(unit(s, "kHz")?));
+    }
+    if s.ends_with("Hz") {
+        return Ok(Value::Hertz(unit(s, "Hz")?));
+    }
+    if s.ends_with("st") {
+        return Ok(Value::Semitones(unit(s, "st")?));
+    }
+    if s.ends_with("ct") {
+        return Ok(Value::Cents(unit(s, "ct")?));
+    }
+    if s.ends_with("dBTP") {
+        return Ok(Value::TruePeak(unit(s, "dBTP")?));
+    }
+    if s.ends_with('s') && s.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+') {
+        return Ok(Value::Seconds(signed_time(s)?));
+    }
+    if let Ok(n) = number(s) {
+        return Ok(Value::Number(n));
+    }
+    if s.parse::<f64>().is_ok() {
+        return Err(expected(s, "a finite decimal"));
+    }
+    Ok(Value::Symbol(name(s)?))
+}
+pub(super) fn attributes<'s>(
+    body: &'s str,
+    sep: char,
+) -> Read<'s, Vec<(ParameterIdentity, Value)>> {
+    let mut result = vec![];
+    let mut names = HashSet::new();
+    if body.is_empty() {
+        return Ok(result);
+    }
+    for item in split(body, ',') {
+        let [k, v] = split(item, sep)
+            .try_into()
+            .map_err(|_| expected(item, "a parameter assignment"))?;
+        let key = address::parameter_identity(k).map_err(|e| Issue(k, D::Address(e.kind)))?;
+        if !names.insert(key.clone()) {
+            return Err(duplicate(k));
+        }
+        let val = if sep == '='
+            && !v.starts_with('"')
+            && let Some((gain, freq)) = v.split_once('@')
+        {
+            let frequency = value(freq)?;
+            if !matches!(frequency, Value::Hertz(_) | Value::Kilohertz(_)) {
+                return Err(expected(freq, "a frequency"));
+            }
+            Value::Band {
+                gain: level(gain)?,
+                frequency: Box::new(frequency),
+            }
+        } else if sep == '='
+            && !v.starts_with('"')
+            && let Some((a, b)) = v.split_once(':')
+        {
+            Value::Ratio(positive(a)?, positive(b)?)
+        } else {
+            value(v)?
+        };
+        result.push((key, val));
+    }
+    Ok(result)
+}
+pub(super) fn selector(s: &str) -> Read<'_, OutputSelector> {
+    address::port_selector(s).map_err(|e| Issue(s, D::Address(e.kind)))
+}
+pub(super) fn address(s: &str) -> Read<'_, Address> {
+    address::parse_address(s).map_err(|e| Issue(s, D::Address(e.kind)))
+}

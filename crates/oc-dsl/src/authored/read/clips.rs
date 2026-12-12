@@ -1,0 +1,286 @@
+use super::*;
+
+impl Reader {
+    pub(super) fn track<'s>(&mut self, line: &Line<'s>) -> Read<'s, TrackRow> {
+        let (name, props) = named(line.text)?;
+        let mut f = Fields::new(props)?;
+        let mut placements = vec![];
+        for child in &line.children {
+            let keyword = child.text.split_whitespace().next().unwrap();
+            if child.text.starts_with("clip:")
+                || matches!(keyword, "@clip" | "@pattern" | "@phrase")
+            {
+                placements.push(self.placement(child)?);
+            } else {
+                if !child.children.is_empty() {
+                    return Err(reject(child.text));
+                }
+                f.add(child.text)?;
+            }
+        }
+        let row = TrackRow {
+            id: TrackId(self.id()),
+            name,
+            color: f.get("color", quoted)?,
+            muted: f.flag("mute")?,
+            placements,
+        };
+        f.finish()?;
+        Ok(row)
+    }
+
+    fn placement<'s>(&mut self, line: &Line<'s>) -> Read<'s, Placement> {
+        let (head, props) = header(line.text)?;
+        let shared = head.strip_prefix("clip:");
+        let rest = if let Some(rest) = shared {
+            if props.is_some() {
+                return Err(expected(line.text, "placement fields after a comma"));
+            }
+            leaf(line)?;
+            rest.trim()
+        } else {
+            head.split_once(char::is_whitespace)
+                .ok_or_else(|| expected(head, "an inline clip range"))?
+                .1
+                .trim()
+        };
+        let parts = split(rest, ',');
+        let [symbol, range] = split(parts[0], ' ')
+            .try_into()
+            .map_err(|_| expected(parts[0], "a clip name and pass range"))?;
+        let pass = self.range(range)?;
+        let mut f = Fields::default();
+        for part in &parts[1..] {
+            f.add(part)?
+        }
+        let id = PlacementId(self.id());
+        let label = f.get("name", name)?;
+        if let Some(n) = &label
+            && self.placements.insert(n.clone(), id).is_some()
+        {
+            return Err(duplicate(line.text));
+        }
+        let bare = f.count()?;
+        let explicit = f.take("loop")?;
+        if let (Some(_), Some(v)) = (bare, explicit) {
+            return Err(duplicate(v));
+        }
+        let loop_length = match bare.or(explicit) {
+            None => None,
+            Some(token) if token.starts_with('x') => {
+                let digits = &token[1..];
+                let count = digits
+                    .parse::<i128>()
+                    .ok()
+                    .filter(|n| {
+                        (1..=crate::units::MAX_COEFFICIENT).contains(n)
+                            && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .ok_or(Issue(token, D::Loop))?;
+                let q = self
+                    .pass_length(&pass, range)?
+                    .checked_mul(Rational::from_i128(count))
+                    .map_err(|_| Issue(token, D::Loop))?;
+                if q.numerator() > crate::units::MAX_COEFFICIENT
+                    || q.denominator() > crate::units::MAX_PARSE_DENOMINATOR
+                {
+                    return Err(Issue(token, D::Loop));
+                }
+                Some(PlaybackLength::Quarters(q))
+            }
+            Some(v) => Some(duration(v).map_err(|_| Issue(v, D::Loop))?),
+        };
+        let content = if shared.is_some() {
+            let n = name(symbol)?;
+            PlacedContent::Shared(ClipReference {
+                id: self.clips.get(&n).copied(),
+                name: n,
+            })
+        } else {
+            PlacedContent::Inline(Box::new(self.clip(symbol, props, line)?))
+        };
+        let placement = Placement {
+            id,
+            name: label,
+            content,
+            pass,
+            loop_length,
+            offset: f.get("offset", offset)?,
+            fades: BoundaryFades {
+                fade_in: f.get("fade_in", offset)?,
+                fade_out: f.get("fade_out", offset)?,
+                fade_in_curve: f.get("fade_in_curve", bezier)?,
+                fade_out_curve: f.get("fade_out_curve", bezier)?,
+                crossfade: f.get("crossfade", offset)?,
+            },
+            trim: f.get("trim", level)?,
+            take_group: f.get("take_group", name)?,
+            take: f.get("take", integer)?,
+            stereo_offset: f.get("stereo_offset", signed_time)?,
+            muted: f.flag("mute")?,
+        };
+        f.finish()?;
+        Ok(placement)
+    }
+
+    pub(super) fn clip<'s>(
+        &mut self,
+        symbol: &'s str,
+        props: Option<&'s str>,
+        line: &Line<'s>,
+    ) -> Read<'s, ClipDefinition> {
+        let n = name(symbol)?;
+        if !self.clip_names.insert(n.clone()) {
+            return Err(duplicate(symbol));
+        }
+        let mut f = Fields::new(props)?;
+        let mut rows = vec![];
+        for child in &line.children {
+            let text = child.text;
+            if text.starts_with(['-', '@'])
+                || text.starts_with("tune:")
+                || text.starts_with("harmony:")
+                || text.starts_with("gain_envelope:")
+                || text.starts_with("warp:")
+                || !text.contains(':') && text != "hold"
+            {
+                rows.push(child);
+            } else {
+                if !child.children.is_empty() {
+                    return Err(reject(text));
+                }
+                f.add(text)?;
+            }
+        }
+        let authored_length = f.get("length", musical)?;
+        let color = f.get("color", quoted)?;
+        let content = if let Some(sample) = f.get("sample", quoted)? {
+            ClipContent::Sample(Box::new(samples::sample(sample, &mut f, rows)?))
+        } else if let Some(target) = f.get("automation", address)? {
+            ClipContent::Automation(Box::new(self.automation(target, &mut f, rows)?))
+        } else {
+            let step = step(&mut f)?;
+            f.finish()?;
+            let instruments = self.instruments(step, rows)?;
+            return self.definition(
+                symbol,
+                n,
+                authored_length,
+                color,
+                ClipContent::Instrument(instruments),
+            );
+        };
+        f.finish()?;
+        self.definition(symbol, n, authored_length, color, content)
+    }
+
+    fn definition<'s>(
+        &mut self,
+        symbol: &'s str,
+        name: String,
+        authored_length: Option<Rational>,
+        color: Option<String>,
+        content: ClipContent,
+    ) -> Read<'s, ClipDefinition> {
+        let clip = ClipDefinition {
+            id: ClipId(self.id()),
+            name,
+            color,
+            authored_length,
+            content,
+        };
+        match clip.extent() {
+            Ok(Extent::Musical(length)) if !length.is_positive() => {
+                Err(Issue(symbol, D::MissingExtent))
+            }
+            Err(e) => Err(Issue(symbol, D::Position(e.message))),
+            _ => Ok(clip),
+        }
+    }
+
+    fn instruments<'s>(
+        &mut self,
+        step: StepMode,
+        rows: Vec<&Line<'s>>,
+    ) -> Read<'s, InstrumentClip> {
+        let mut instruments = Vec::new();
+        let mut outputs = Vec::new();
+        let mut names = HashMap::new();
+        let mut ports = HashSet::new();
+        for row in rows {
+            let body = row
+                .text
+                .strip_prefix("- ")
+                .ok_or_else(|| reject(row.text))?;
+            let (head, props) = header(body.trim())?;
+            let mut f = Fields::new(props)?;
+            let mut events = vec![];
+            for child in &row.children {
+                let token = child.text;
+                let key = token.split_once(':').map(|(k, _)| k);
+                if key.is_some_and(|k| k.chars().all(|c| c.is_ascii_alphabetic() || c == '_')) {
+                    if !child.children.is_empty() {
+                        return Err(reject(token));
+                    }
+                    f.add(token)?;
+                } else {
+                    events.push(child)
+                }
+            }
+            let mix = mixer::mix(&mut f)?;
+            match split(head, '.').as_slice() {
+                [n] => {
+                    let n = name(n)?;
+                    let id = InstrumentId(self.id());
+                    if names.insert(n.clone(), id).is_some() {
+                        return Err(duplicate(head));
+                    }
+                    let preset = name(f.required("preset", head)?)?;
+                    let midi_channel = f.aliases(&["ch", "channel"], channel)?;
+                    let transpose = f.get("transpose", interval)?;
+                    f.finish()?;
+                    instruments.push(InstrumentDefinition {
+                        id,
+                        name: n,
+                        preset,
+                        midi_channel,
+                        transpose,
+                        events: events
+                            .into_iter()
+                            .map(|line| self.event(line))
+                            .collect::<Read<_>>()?,
+                        main_mix: (mix != OutputMix::default()).then_some(mix),
+                    });
+                }
+                [n, port] => {
+                    let instrument = *names
+                        .get(&name(n)?)
+                        .ok_or(Issue(n, D::Unresolved("instrument")))?;
+                    let selector = selector(port)?;
+                    if selector.is_main_port() {
+                        return Err(Issue(port, D::MainEntry));
+                    }
+                    if !ports.insert((instrument, selector.clone())) {
+                        return Err(duplicate(port));
+                    }
+                    if let Some(event) = events.first() {
+                        return Err(Issue(event.text, D::OutputEntry));
+                    }
+                    f.finish()?;
+                    outputs.push(ExplicitOutputConfiguration {
+                        id: OutputConfigurationId(self.id()),
+                        instrument,
+                        selector,
+                        mix,
+                    });
+                }
+                _ => return Err(reject(head)),
+            }
+        }
+        Ok(InstrumentClip {
+            step,
+            instruments,
+            outputs,
+        })
+    }
+}

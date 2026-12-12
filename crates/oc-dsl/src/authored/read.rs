@@ -1,0 +1,312 @@
+use super::syntax::*;
+use super::*;
+use crate::{
+    address,
+    ast::ProjectProperties,
+    position::{self, PositionContext},
+    source_map::SourceLimits,
+};
+use DiagnosticKind as D;
+use std::collections::{HashMap, HashSet};
+
+mod clips;
+mod events;
+mod mixer;
+mod samples;
+mod values;
+use values::*;
+
+pub fn parse(source: &str) -> Result<Project, Diagnostic> {
+    Ok(parse_document(source)?.project)
+}
+pub fn parse_document(source: &str) -> Result<Document<'_>, Diagnostic> {
+    parse_with_limits(source, SourceLimits::default())
+}
+pub fn parse_with_limits(text: &str, limits: SourceLimits) -> Result<Document<'_>, Diagnostic> {
+    let source = scan(text, limits).map_err(|e| e.locate(text))?;
+    let project = Reader::default()
+        .project(&source.blocks)
+        .map_err(|e| e.locate(text))?;
+    Ok(Document { project, source })
+}
+
+#[derive(Default)]
+struct Reader {
+    clock: ProjectProperties,
+    next_id: u64,
+    clips: HashMap<String, ClipId>,
+    placements: HashMap<String, PlacementId>,
+    clip_names: HashSet<String>,
+}
+
+impl Reader {
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn project<'s>(mut self, blocks: &[Line<'s>]) -> Read<'s, Project> {
+        let mut p = Project::default();
+        let mut groups = vec![];
+        let mut tracks = vec![];
+        let mut clips = vec![];
+        let mut presets = vec![];
+        let mut buses = vec![];
+        let mut master = None;
+        let mut sections = vec![];
+        let mut names = HashSet::new();
+        let mut project = false;
+        for (index, line) in blocks.iter().enumerate() {
+            let s = line.text;
+            let keyword = s.split_whitespace().next().unwrap();
+            match keyword {
+                "@ocp" if index == 0 => p.version = Some(quoted(leaf(line)?[4..].trim())?),
+                "@project" if !project => {
+                    self.clock(line, &mut p)?;
+                    project = true;
+                }
+                "@section" | "@marker" => sections.push(line),
+                "@clip" | "@pattern" | "@phrase" => clips.push(line),
+                "@track" => tracks.push(line),
+                "@group" => groups.push(line),
+                "@preset" | "@kit" => presets.push(line),
+                "@bus" => buses.push(line),
+                "@master" if master.is_none() => master = Some(line),
+                "@control_source" => p.controls.sources.push(mixer::source(line)?),
+                "@control_link" => p.controls.links.push(mixer::link(line)?),
+                "@project" | "@master" | "@ocp" => return Err(duplicate(keyword)),
+                _ => return Err(reject(s)),
+            }
+        }
+        for line in sections {
+            let (head, props) = header(line.text)?;
+            let parts = split(head, ' ');
+            match parts.as_slice() {
+                ["@section", n, range] => {
+                    let mut fields = Fields::new(props)?;
+                    for child in &line.children {
+                        fields.add(leaf(child)?)?
+                    }
+                    p.sections.push(Section {
+                        name: name(n)?,
+                        pass: self.range(range)?,
+                        label: fields.get("label", quoted)?,
+                    });
+                    fields.finish()?;
+                }
+                ["@marker", n, pos] if props.is_none() => {
+                    leaf(line)?;
+                    p.markers.push(Marker {
+                        name: name(n)?,
+                        position: at(pos, PositionContext::Project, Some(&self.clock))?,
+                    });
+                }
+                _ => return Err(expected(head, "a section range or marker position")),
+            }
+        }
+        // Allocate in canonical object order. Source interleaving and aliases
+        // cannot affect reference binding or equality on a fresh reopen.
+        for line in presets {
+            let preset = self.preset(line)?;
+            if !names.insert(preset.name.clone()) {
+                return Err(duplicate(line.text));
+            }
+            p.presets.push(preset);
+        }
+        for line in clips {
+            let (head, props) = header(line.text)?;
+            let (_, n) = head
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| expected(head, "a clip name"))?;
+            let clip = self.clip(n.trim(), props, line)?;
+            self.clips.insert(clip.name.clone(), clip.id);
+            p.clips.push(clip);
+        }
+        for line in tracks {
+            p.tracks.push(self.track(line)?)
+        }
+        names.clear();
+        for line in groups {
+            let (n, mut fields) = named_fields(line)?;
+            if !names.insert(n.clone()) {
+                return Err(duplicate(line.text));
+            }
+            let mut members = vec![];
+            let mut seen = HashSet::new();
+            for symbol in list(fields.required("members", line.text)?)? {
+                let id = *self
+                    .placements
+                    .get(&name(symbol)?)
+                    .ok_or(Issue(symbol, D::Unresolved("placement")))?;
+                if !seen.insert(id) {
+                    return Err(duplicate(symbol));
+                }
+                members.push(id);
+            }
+            let mut linked_operations = BTreeSet::from([GroupOperation::Selection]);
+            if let Some(ops) = fields.get("link", list)? {
+                for op in ops {
+                    if !linked_operations.insert(match op {
+                        "move" => GroupOperation::Move,
+                        "duplicate" => GroupOperation::Duplicate,
+                        "range" => GroupOperation::Range,
+                        _ => return Err(reject(op)),
+                    }) {
+                        return Err(duplicate(op));
+                    }
+                }
+            } else {
+                linked_operations.extend([GroupOperation::Move, GroupOperation::Duplicate]);
+            }
+            fields.finish()?;
+            p.placement_groups.push(PlacementGroup {
+                id: GroupId(self.id()),
+                name: n,
+                members,
+                linked_operations,
+            });
+        }
+        for line in buses {
+            p.buses.push(self.bus(line)?)
+        }
+        p.master = master.map(|line| self.master(line)).transpose()?;
+        Ok(p)
+    }
+
+    fn clock<'s>(&mut self, line: &Line<'s>, p: &mut Project) -> Read<'s, ()> {
+        let (head, props) = header(line.text)?;
+        if !head[8..].trim().is_empty() {
+            p.name = Some(name(head[8..].trim())?)
+        }
+        let mut f = Fields::new(props)?;
+        let mut changes = HashMap::new();
+        for child in &line.children {
+            let (k, v) = child
+                .text
+                .split_once(':')
+                .ok_or_else(|| reject(child.text))?;
+            if !child.children.is_empty() {
+                if !matches!(k, "key" | "tempo" | "time_signature") {
+                    return Err(reject(k));
+                }
+                if changes.insert(k, &child.children).is_some() {
+                    return Err(duplicate(k));
+                }
+            }
+            if !(k == "key" && v.is_empty() && !child.children.is_empty()) {
+                f.add(child.text)?
+            }
+        }
+        let clock = &mut p.clock;
+        clock.swing = f.get("swing", percent)?;
+        clock.swing_subdivision = f.get("swing_subdivision", |v| match v {
+            "8th" => Ok(SwingSubdivision::Eighth),
+            "16th" => Ok(SwingSubdivision::Sixteenth),
+            _ => Err(reject(v)),
+        })?;
+        clock.key = f.get("key", key)?;
+        clock.tempo = f.get("tempo", positive)?;
+        clock.time_signature = f.get("time_signature", meter)?;
+        if let Some(value) = f.take("export")? {
+            p.export = Some(
+                crate::parser::leaf::export(&format!("export: {value}"))
+                    .ok_or_else(|| expected(value, "export settings"))?,
+            );
+        }
+        f.finish()?;
+        if let Some(tempo) = clock.tempo {
+            self.clock.tempo = tempo
+        }
+        if let Some(signature) = clock.time_signature {
+            self.clock.time_signature = signature
+        }
+        for k in ["time_signature", "tempo", "key"] {
+            if let Some(rows) = changes.remove(k) {
+                for row in rows {
+                    let (pos, v) = leaf(row)?
+                        .split_once(char::is_whitespace)
+                        .ok_or_else(|| reject(row.text))?;
+                    let position = at(pos, PositionContext::Project, Some(&self.clock))?;
+                    let value = v.trim();
+                    match k {
+                        "time_signature" => {
+                            let TimeSignature {
+                                numerator,
+                                denominator,
+                            } = meter(value)?;
+                            self.clock.time_sig_map.push(TimeSigPoint {
+                                position,
+                                numerator,
+                                denominator,
+                            });
+                        }
+                        "tempo" => self.clock.tempo_map.push(TempoPoint {
+                            position,
+                            bpm: positive(value)?,
+                            offset_quarters: 0.0,
+                        }),
+                        _ => clock.key_map.push(KeyPoint {
+                            position,
+                            key: key(value)?,
+                        }),
+                    }
+                }
+            }
+        }
+        clock.time_sig_map.clone_from(&self.clock.time_sig_map);
+        clock.tempo_map.clone_from(&self.clock.tempo_map);
+        crate::timing::ProjectClock::new(&self.clock)
+            .map_err(|msg| Issue(line.text, D::Position(msg)))?;
+        Ok(())
+    }
+    fn range<'s>(&self, s: &'s str) -> Read<'s, ProjectRange> {
+        let body = wrapped(s, '[', ']')?;
+        let (start, end) = position::parse_position_range(body, Some(&self.clock))
+            .map_err(|e| Issue(body, D::Position(e.message)))?;
+        let range = ProjectRange { start, end };
+        if !self.pass_length(&range, s)?.is_positive() {
+            return Err(expected(s, "a positive range"));
+        }
+        Ok(range)
+    }
+    fn pass_length<'s>(&self, range: &ProjectRange, token: &'s str) -> Read<'s, Rational> {
+        if range.start.time_terms().is_none() && range.end.time_terms().is_none() {
+            let q = |pos: &Position| {
+                pos.resolve_musical_exact(Some(&self.clock))
+                    .map_err(|e| Issue(token, D::Position(e)))
+            };
+            return q(&range.end)?
+                .checked_sub(q(&range.start)?)
+                .map_err(|_| Issue(token, D::Loop));
+        }
+        let clock = crate::timing::ProjectClock::new(&self.clock)
+            .map_err(|e| Issue(token, D::Position(e)))?;
+        let q = |pos: &Position| {
+            clock
+                .quarter_notes_at(pos)
+                .map_err(|e| Issue(token, D::Position(e)))
+        };
+        Rational::from_f64_bounded(
+            q(&range.end)? - q(&range.start)?,
+            crate::units::MAX_PARSE_DENOMINATOR,
+        )
+        .ok_or(Issue(token, D::Loop))
+    }
+}
+
+fn named_fields<'s>(line: &Line<'s>) -> Read<'s, (String, Fields<'s>)> {
+    let (n, props) = named(line.text)?;
+    let mut f = Fields::new(props)?;
+    for child in &line.children {
+        f.add(leaf(child)?)?
+    }
+    Ok((n, f))
+}
+
+fn named(text: &str) -> Read<'_, (String, Option<&str>)> {
+    let (head, props) = header(text)?;
+    let (_, n) = head
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| expected(head, "a name"))?;
+    Ok((name(n.trim())?, props))
+}
