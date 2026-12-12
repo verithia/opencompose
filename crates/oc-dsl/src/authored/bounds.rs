@@ -32,7 +32,9 @@ mod tests {
     use std::fmt::Write;
 
     fn limited(text: &str, at: &str) {
-        let err = parse(text).err().expect("expected a source limit");
+        let Err(err) = parse(text) else {
+            panic!("expected a source limit")
+        };
         assert_eq!(err.kind, DiagnosticKind::Limit);
         assert_eq!(err.span.text(text), Some(at));
     }
@@ -164,7 +166,7 @@ mod tests {
             ("q", "@clip c | length: "),
             ("s", "@clip c | sample: \"a\"\n  gain_envelope:\n    @"),
         ] {
-            let mut token = vec![unit; crate::units::MAX_POSITION_TERMS].join("+");
+            let mut token = [unit; crate::units::MAX_POSITION_TERMS].join("+");
             let suffix = if unit == "s" { " -1dB" } else { "" };
             assert!(parse(&format!("{prefix}{token}{suffix}")).is_ok());
             token.push('+');
