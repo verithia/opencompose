@@ -20,8 +20,6 @@ mod position;
 mod tests;
 mod validate;
 
-pub use validate::validate_project;
-
 struct Backend {
     client: Client,
     /// Cached AST per document URI.
@@ -41,21 +39,54 @@ struct DiagnosticInfo {
     range: Range,
     code: &'static str,
     message: String,
+    category: oc_dsl::authored::validation::Category,
+    hint: String,
+    related: Vec<Range>,
     replacement: Option<&'static str>,
     severity: DiagnosticSeverity,
     location: diagnostics::LocationStatus,
 }
 
-fn protocol_diagnostic(info: &DiagnosticInfo) -> Diagnostic {
+fn category(value: oc_dsl::authored::validation::Category) -> &'static str {
+    use oc_dsl::authored::validation::Category::*;
+    match value {
+        Syntax => "syntax",
+        Timing => "timing",
+        Reference => "reference",
+        Performance => "performance",
+        Output => "output",
+        Automation => "automation",
+        Routing => "routing",
+        Capacity => "capacity",
+    }
+}
+
+fn protocol_diagnostic(info: &DiagnosticInfo, uri: Option<&Url>) -> Diagnostic {
+    let related_information = uri.filter(|_| !info.related.is_empty()).map(|uri| {
+        info.related
+            .iter()
+            .map(|&r| DiagnosticRelatedInformation {
+                location: Location::new(uri.clone(), r),
+                message: info.message.clone(),
+            })
+            .collect()
+    });
     Diagnostic {
         range: info.range,
         severity: Some(info.severity),
         code: Some(NumberOrString::String(info.code.into())),
         source: Some("opencompose".into()),
-        message: info.message.clone(),
+        message: if info.hint.is_empty() || info.message == info.hint {
+            info.message.clone()
+        } else {
+            format!("{}\n{}", info.message, info.hint)
+        },
+        related_information,
         // LSP requires a range even when a check has no source subject. Keep
         // that transport anchor distinct from an actual document constraint.
-        data: Some(serde_json::json!({ "source_location": info.location })),
+        data: Some(
+            serde_json::json!({ "source_location": info.location, "category":category(info.category), "hint":info.hint }),
+        ),
         ..Default::default()
     }
 }

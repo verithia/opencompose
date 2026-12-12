@@ -1,22 +1,45 @@
-//! Adapt authored semantic checks without interpreting their display text.
-use crate::{DiagnosticInfo, diagnostics::LocationStatus};
-use oc_dsl::authored::{Document, Project};
+//! Adapt semantic findings without interpreting diagnostic display text.
+use crate::{
+    DiagnosticInfo,
+    diagnostics::{LocationStatus, mapped_range},
+};
+use oc_dsl::authored::{self, Document, validation::Severity};
 use tower_lsp::lsp_types::DiagnosticSeverity;
-pub fn validate_project(project: &Project) -> Result<(), oc_dsl::authored::lowering::LowerError> {
-    project.schedule().map(|_| ())
+
+pub(crate) fn severity(value: Severity) -> DiagnosticSeverity {
+    match value {
+        Severity::Warning => DiagnosticSeverity::WARNING,
+        Severity::Error => DiagnosticSeverity::ERROR,
+    }
 }
 
 pub(crate) fn diagnostics(document: &Document) -> Vec<DiagnosticInfo> {
-    validate_project(&document.project)
-        .err()
+    authored::validate(document)
         .into_iter()
-        .map(|e| DiagnosticInfo {
-            code: "authored.schedule",
-            message: e.to_string(),
-            severity: DiagnosticSeverity::ERROR,
-            range: Default::default(),
-            location: LocationStatus::UnknownSubject,
-            replacement: None,
+        .map(|f| {
+            let (range, location) = f
+                .span
+                .map(|span| mapped_range(document, span))
+                .unwrap_or((Default::default(), LocationStatus::UnknownSubject));
+            let related = f
+                .related
+                .iter()
+                .filter_map(|&span| {
+                    let (range, location) = mapped_range(document, span);
+                    (location == LocationStatus::Located).then_some(range)
+                })
+                .collect();
+            DiagnosticInfo {
+                code: f.code(),
+                message: f.to_string(),
+                hint: f.hint().into(),
+                category: f.category(),
+                severity: severity(f.severity()),
+                range,
+                location,
+                related,
+                replacement: None,
+            }
         })
         .collect()
 }

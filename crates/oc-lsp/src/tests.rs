@@ -95,7 +95,7 @@ fn syntax_diagnostic_columns_are_utf16_and_stay_within_the_line() {
 }
 
 #[test]
-fn lsp_admission_failure_is_a_document_constraint_and_publishes_no_ast() {
+fn lsp_admission_failure_keeps_a_nonempty_span_and_publishes_no_ast() {
     let limits = oc_dsl::source_map::SourceLimits {
         max_map_entries: 0,
         ..Default::default()
@@ -103,11 +103,26 @@ fn lsp_admission_failure_is_a_document_constraint_and_publishes_no_ast() {
     let (project, errors) = diagnostics::parse_with_limits("@project\n", limits);
     assert!(project.is_none());
     assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].location, diagnostics::LocationStatus::Document);
+    assert_eq!(errors[0].location, diagnostics::LocationStatus::Located);
+    let expected = oc_dsl::authored::parse_with_limits("@project\n", limits)
+        .err()
+        .unwrap();
     assert_eq!(
-        protocol_diagnostic(&errors[0]).data,
-        Some(serde_json::json!({"source_location": "document"}))
+        errors[0].range.start,
+        position::location("@project\n", expected.span.start()).unwrap()
     );
+    assert_eq!(
+        errors[0].range.end,
+        position::location("@project\n", expected.span.end()).unwrap()
+    );
+    let published = protocol_diagnostic(&errors[0], None);
+    assert_eq!(
+        published.code,
+        Some(NumberOrString::String("authored.limit".into()))
+    );
+    let data = published.data.unwrap();
+    assert_eq!(data["source_location"], "located");
+    assert_eq!(data["category"], "capacity");
 }
 
 #[tokio::test]
@@ -236,7 +251,7 @@ fn fixes_require_an_exact_rewrite_and_matching_diagnostic() {
             project,
             errors,
         };
-        let mut d = protocol_diagnostic(&doc.errors[0]);
+        let mut d = protocol_diagnostic(&doc.errors[0], Some(&uri));
         let fixes = diagnostics::fixes(&uri, &doc, &[d.clone()]);
         assert_eq!(fixes.len(), count);
         if let Some(CodeActionOrCommand::CodeAction(action)) = fixes.first() {
@@ -246,5 +261,42 @@ fn fixes_require_an_exact_rewrite_and_matching_diagnostic() {
         }
         d.code = None;
         assert!(diagnostics::fixes(&uri, &doc, &[d]).is_empty());
+    }
+}
+
+#[test]
+fn semantic_diagnostics_publish_related_utf16_ranges_and_catalogue_hints() {
+    let uri = Url::parse("file:///writer.ocp").unwrap();
+    let source = "@preset unused | source: soundfont\r\n@clip fade | automation: master.vol\r\n  @1 45%\r\n@track \"🎼\"\r\n  clip: fade [0 - 1], x2, name: \"🎹\"\r\n  clip: fade [1 - 3], name: \"🎸\"\r\n";
+    let document = oc_dsl::authored::parse_document(source).unwrap();
+    let findings = oc_dsl::authored::validate(&document);
+    let (project, diagnostics) = diagnostics::parse_and_diagnose(source);
+    assert!(project.is_some());
+    assert_eq!(findings.len(), 1);
+    assert_eq!(diagnostics.len(), findings.len());
+    let warning = "@clip a | automation: master.vol, hold\n  @1 40%\n@clip b | automation: master.vol\n  @1 30%\n@track t\n  clip: a [0 - 1]\n  clip: b [2 - 3]\n";
+    let (_, warnings) = diagnostics::parse_and_diagnose(warning);
+    assert_eq!(warnings[0].code, "authored.hold_superseded");
+    assert_eq!(warnings[0].severity, DiagnosticSeverity::WARNING);
+    for f in findings {
+        let info = diagnostics.iter().find(|d| d.code == f.code()).unwrap();
+        let published = protocol_diagnostic(info, Some(&uri));
+        assert_eq!(published.data.unwrap()["hint"], f.hint());
+        assert!(published.message.contains(f.hint()));
+        let expected = |span: oc_dsl::source_map::ByteSpan| {
+            Range::new(
+                position::location(source, span.start()).unwrap(),
+                position::location(source, span.end()).unwrap(),
+            )
+        };
+        assert_eq!(published.range, expected(f.span.unwrap()));
+        if f.code() == "authored.automation_overlap" {
+            assert_eq!(published.severity, Some(DiagnosticSeverity::ERROR));
+            let related = published.related_information.unwrap();
+            assert_eq!(related[0].location.uri, uri);
+            assert_eq!(related[0].location.range, expected(f.related[0]));
+        } else {
+            assert_eq!(published.severity, Some(DiagnosticSeverity::WARNING));
+        }
     }
 }

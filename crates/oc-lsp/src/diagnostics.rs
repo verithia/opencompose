@@ -85,6 +85,9 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                                 }
                                 ParseWarningKind::BareDecimal => "authored.bare_decimal",
                             },
+                            category: authored::validation::Category::Timing,
+                            related: vec![],
+                            hint: warning.hint.clone(),
                             message: warning.hint.clone(),
                             severity: DiagnosticSeverity::WARNING,
                             replacement: None,
@@ -119,7 +122,9 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
             let start = crate::position::location(source, error.span.start());
             let end = crate::position::location(source, error.span.end());
             let (range, location) = match start.zip(end) {
-                _ if limited => (Range::default(), LocationStatus::Document),
+                _ if limited && error.span.start() == error.span.end() => {
+                    (Range::default(), LocationStatus::Document)
+                }
                 Some((a, b)) => (Range::new(a, b), LocationStatus::Located),
                 None => (Range::default(), LocationStatus::InvalidSpan),
             };
@@ -137,9 +142,12 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                 errors: vec![DiagnosticInfo {
                     range,
                     location,
-                    code: "authored.syntax",
+                    code: error.code(),
+                    category: error.category(),
+                    related: vec![],
+                    hint: error.hint().into(),
                     message: error.kind.to_string(),
-                    severity: DiagnosticSeverity::ERROR,
+                    severity: crate::validate::severity(error.severity()),
                     replacement,
                 }],
                 warnings: vec![],
@@ -173,7 +181,7 @@ pub(crate) fn fixes(
         .iter()
         .filter_map(|info| {
             let text = info.replacement?;
-            let diagnostic = crate::protocol_diagnostic(info);
+            let diagnostic = crate::protocol_diagnostic(info, Some(uri));
             if !requested.iter().any(|d| {
                 d.range == diagnostic.range
                     && d.code == diagnostic.code
