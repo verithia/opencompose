@@ -167,10 +167,13 @@ ocp clip align <PROJECT> <REFERENCE> <TAKE>...
   [--sample-rate HZ] [--dry-run] [--invert] [--output FILE]
 ```
 
-`REFERENCE` and `TAKE` are sample clip names in `PROJECT`. The command
-analyses every take before writing anything, so a failed take leaves the file
-untouched. It writes the formatted project back to `PROJECT` unless `--output`
-names another file; `--dry-run` prints the report and leaves the project alone.
+`REFERENCE` and `TAKE` name sample clips in `PROJECT`. Use one unlooped
+placement per sample. Leave the reference untrimmed, at its original rate
+and polarity. The [command line guide](manual/cli.md) lists processing to
+remove before alignment. The command analyses every take before writing, so a
+failed take leaves the file untouched. By default it rewrites `PROJECT` in
+canonical form. Use `--output` to preserve the source and comments, or
+`--dry-run` for a report only.
 
 ```sh
 ocp clip align song.ocp lead-take take-a take-b
@@ -294,7 +297,7 @@ Known limits of the GUI half:
 cargo test -p oc-engine --lib -- align
 cargo test -p oc-engine --lib -- absent_polarity
 cargo test -p oc-engine --test all clips::take_alignment::
-cargo test -p oc-cli --test render clip_align::
+cargo test -p oc-cli --test all -- render::clip_align::
 cargo test -p oc-dsl --lib -- audio_clip
 cargo test -p oc-gui --lib -- record
 cargo test -p oc-gui --lib -- take_lanes

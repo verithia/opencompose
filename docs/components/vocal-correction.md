@@ -1,6 +1,6 @@
 # Vocal correction in the engine
 
-The vocal analyzer and shifter operate on decoded windows in the engine's score model. These notes document that pipeline and measurements made with score fixtures. See [Vocal tuning](../vocal-tune.md) for project syntax and playback support. The adapter currently refuses tuned clips before they reach this code. Historical command measurements below describe the engine test setup.
+The vocal analyzer and shifter operate on decoded windows in the engine's score model. These notes document that pipeline and measurements made with score fixtures. See [Vocal tuning](../vocal-tune.md) for project syntax and playback support. For one untrimmed placement, the CLI resolves the tuning decisions against the original recording. Reused or processed takes require a separate print. Measurements below describe the engine test setup.
 
 ## Only decisions are stored
 

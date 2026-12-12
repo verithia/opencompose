@@ -45,7 +45,7 @@ Gain points are relative to `gain:`. Their positions stay in the original file e
 
 Use `stretch:` for a duration ratio, `pitch:` for a pitch shift and `invert: true` for polarity inversion. A placement can have separate fades and curves, crossfade, trim, stereo offset and take metadata. A sample's `vol:`, `pan:` and `routes:` belong to its output.
 
-**Playback limits.** The first example uses the basic playback path. The second shows editable source data. Playback preparation rejects source ranges, gain envelopes, speed, reverse playback, warp anchors, tempo following, source tempo, explicit pitch preservation, tuning and harmony. Render such processing into a separate media file before using it in a playable arrangement.
+**Playback limits.** The first example uses the basic playback path. The second shows editable source data. The CLI supports [vocal tuning](vocal-tune.md) for a single untrimmed, unwarped take. Playback preparation rejects source ranges, gain envelopes, speed, reverse playback, warp anchors, tempo following, source tempo, explicit pitch preservation and harmony. Render unsupported processing into a separate media file before adding it to the arrangement.
 
 ## Import aligned stems
 
