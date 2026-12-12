@@ -255,10 +255,7 @@ impl AppHost {
                 .and_then(|_| inner.transaction.as_ref().map(|tx| tx.id)),
             dsl: inner.dsl_source.clone(),
             revision: inner.revision,
-            track_count: inner
-                .authored
-                .as_ref()
-                .map_or(inner.project.tracks.len(), |d| d.project.tracks.len()),
+            track_count: inner.track_count(),
         }
     }
 
@@ -922,16 +919,14 @@ async fn run_claimed(
         .map(|lease| lease.update().incarnation)
         .ok_or_else(|| AiError::new("accounting_request", "The turn has no accounting owner"))?;
     let messages = Value::Array(start.messages.clone());
-    let tool_tokens = super::wire::offered_tool_tokens(start.toolsets.as_deref(), true);
+    let clips = app.state::<AppState>().lock_inner().authored.is_some();
+    let tool_tokens = super::wire::offered_tool_tokens(start.toolsets.as_deref(), true, clips);
     let permission = Store::config()
         .find(&start.session_id)
         .map(|(_, meta)| meta.permission)
         .unwrap_or_default();
     let permission = turn_permission(attended, permission);
-    let mut names = super::wire::offered_tool_names(start.toolsets.as_deref());
-    if app.state::<AppState>().lock_inner().authored.is_some() {
-        names.retain(|name| crate::agent_tools::clips::offers(name));
-    }
+    let names = super::wire::offered_tool_names(start.toolsets.as_deref(), clips);
     let surface = crate::ai::host_notice::ToolSurface { names, permission };
     // Preparation closes any round a dead turn left open, saves the new user
     // message with its snapshot, and compacts when the window needs it.

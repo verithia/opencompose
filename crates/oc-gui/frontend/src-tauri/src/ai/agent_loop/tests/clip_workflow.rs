@@ -19,6 +19,19 @@ impl Fake {
         format!("panel:{}", self.session)
     }
 
+    pub(super) fn edit_during_send(&self, source: String) {
+        let mut inner = self.clips.as_ref().unwrap().lock_inner();
+        let rev = inner.revision;
+        inner
+            .commit_clip(
+                Candidate::parse(source).unwrap(),
+                UndoEdit::new("User", UndoScope::Project),
+                rev,
+                None,
+            )
+            .unwrap();
+    }
+
     fn clip_fixture() -> Self {
         let mut fake = Self::new(vec![]);
         fake.clips = Some(open(&fake._root.path().join("session.ocp"), true));
@@ -35,7 +48,9 @@ impl Fake {
         let definition = tool_registry::panel_tool(tool).map_err(failure)?;
         tool_registry::validate_args(&definition, args).map_err(failure)?;
         let id = ToolId::parse(tool).unwrap();
-        let mut value = if id == ToolId::AuditionRange {
+        let mut value = if id == ToolId::TransactionBegin {
+            crate::agent_api::transaction_begin(state, None, &self.owner()).map_err(failure)?
+        } else if id == ToolId::AuditionRange {
             let request = RangeRequest {
                 start_s: args["start"].as_f64(),
                 end_s: args["end"].as_f64(),
@@ -115,6 +130,55 @@ fn open(path: &Path, create: bool) -> AppState {
     .unwrap();
     drop(inner);
     state
+}
+
+#[test]
+fn explicit_transaction_begin_admits_the_next_clip_proposal() {
+    let fake = Fake::clip_fixture();
+    let next = SOURCE.replace("C4 q", "D4 q");
+    fake.queue("begin", "transaction_begin", json!({}));
+    fake.edit_clip("edit", &next);
+    block_on(fake.run(SessionPermission::Write));
+    let results = fake.results();
+    assert!(results[0].1["content_epoch"].is_u64(), "{results:?}");
+    assert_eq!(results[1].1["applied"], true, "{results:?}");
+    let inner = fake.clips.as_ref().unwrap().lock_inner();
+    assert_eq!(inner.dsl_source, next);
+    assert_eq!(inner.undo.applied_level(), 1);
+}
+
+#[test]
+fn same_reply_reads_cannot_authorize_a_stale_replacement() {
+    for read in ["project_get", "project_validate"] {
+        let fake = Fake::clip_fixture();
+        let user = SOURCE.replace("C4 q", "D4 q");
+        fake.world().clip_edit_during_send = Some(user.clone());
+        let mut reply = round(&[("read", read), ("stale", "edit_subtree")]);
+        if read == "project_validate" {
+            reply["tool_calls"][0]["function"]["arguments"] =
+                json!(json!({"path":"project", "dsl":SOURCE}).to_string());
+        }
+        reply["tool_calls"][1]["function"]["arguments"] =
+            json!(json!({"path":"project", "new_dsl":SOURCE.replace("C4 q","G4 q")}).to_string());
+        fake.world().replies.push_back(Ok(reply));
+        fake.queue("refresh", "project_dsl", json!({}));
+        let fresh = user.replace("tempo: 110", "tempo: 108");
+        fake.edit_clip("fresh", &fresh);
+        block_on(fake.run(SessionPermission::Write));
+        let results = fake.results();
+        assert!(
+            results[1].1["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("Project changed")),
+            "{read}: {results:?}"
+        );
+        assert_eq!(results[2].1["dsl"], user);
+        assert_eq!(results[3].1["applied"], true, "{results:?}");
+        let mut inner = fake.clips.as_ref().unwrap().lock_inner();
+        assert_eq!(inner.dsl_source, fresh);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, user);
+    }
 }
 
 #[test]

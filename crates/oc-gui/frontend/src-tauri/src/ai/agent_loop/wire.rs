@@ -547,8 +547,8 @@ impl FoldLimits {
 
 /// Tokens the tool list of one request costs: the registry tools the
 /// selection offers, plus the result pager when the request carries it.
-pub fn offered_tool_tokens(toolsets: Option<&[String]>, pager: bool) -> u64 {
-    offered_tool_specs(toolsets, pager)
+pub fn offered_tool_tokens(toolsets: Option<&[String]>, pager: bool, clips: bool) -> u64 {
+    offered_tool_specs(toolsets, pager, clips)
         .iter()
         .map(|spec| {
             crate::ai::sessions::value_tokens(&json!({
@@ -562,8 +562,15 @@ pub fn offered_tool_tokens(toolsets: Option<&[String]>, pager: bool) -> u64 {
 
 /// The tools one request offers, from the same selection the provider request
 /// uses: the registry's panel tools, plus the result pager when it applies.
-pub fn offered_tool_specs(toolsets: Option<&[String]>, pager: bool) -> Vec<crate::ai::ToolSpec> {
+pub fn offered_tool_specs(
+    toolsets: Option<&[String]>,
+    pager: bool,
+    clips: bool,
+) -> Vec<crate::ai::ToolSpec> {
     let mut specs = crate::ai::tool_specs_for(toolsets);
+    if clips {
+        specs.retain(|tool| crate::agent_tools::clips::offers(&tool.name));
+    }
     if pager {
         specs.push(read_toolcall_spec());
     }
@@ -572,8 +579,8 @@ pub fn offered_tool_specs(toolsets: Option<&[String]>, pager: bool) -> Vec<crate
 
 /// The sorted, deduplicated names a loop turn offers under a toolset
 /// selection. The transcript compares these names between turns.
-pub fn offered_tool_names(toolsets: Option<&[String]>) -> Vec<String> {
-    let mut names: Vec<String> = offered_tool_specs(toolsets, true)
+pub fn offered_tool_names(toolsets: Option<&[String]>, clips: bool) -> Vec<String> {
+    let mut names: Vec<String> = offered_tool_specs(toolsets, true, clips)
         .into_iter()
         .map(|spec| spec.name)
         .collect();
@@ -1105,10 +1112,37 @@ mod tests {
     }
 
     #[test]
+    fn clip_turn_budget_only_charges_for_available_specs_and_the_pager() {
+        for selection in [None, Some(vec!["dsl-edit".to_owned()])] {
+            let selection = selection.as_deref();
+            let mut names: Vec<_> = crate::agent_tools::clips::panel_tools(selection, true)
+                .into_iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect();
+            names.push(read_toolcall_spec().name);
+            names.sort();
+            assert_eq!(offered_tool_names(selection, true), names);
+            assert!(!names.iter().any(|name| name == "redo"));
+            assert!(
+                offered_tool_tokens(selection, true, true)
+                    < offered_tool_tokens(selection, true, false)
+            );
+        }
+        assert!(crate::agent_tools::clips::allowed(
+            crate::tool_registry::ToolId::Redo
+        ));
+        assert!(
+            offered_tool_names(None, false)
+                .iter()
+                .any(|name| name == "redo")
+        );
+    }
+
+    #[test]
     fn an_unknown_window_has_no_token_budget() {
         assert!(TokenBudget::new(0, 10).is_none());
         assert!(TokenBudget::new(1, 10).is_none());
-        assert!(offered_tool_tokens(None, true) > offered_tool_tokens(None, false));
+        assert!(offered_tool_tokens(None, true, false) > offered_tool_tokens(None, false, false));
     }
 
     #[test]
@@ -1153,7 +1187,7 @@ mod tests {
             let mut built: Vec<String> = request.tools.into_iter().map(|tool| tool.name).collect();
             built.sort();
             built.dedup();
-            assert_eq!(offered_tool_names(toolsets), built, "{selection:?}");
+            assert_eq!(offered_tool_names(toolsets, false), built, "{selection:?}");
         }
     }
 }

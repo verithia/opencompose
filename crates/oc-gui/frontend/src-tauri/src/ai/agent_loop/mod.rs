@@ -587,7 +587,11 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
     };
     turn.budget = wire::TokenBudget::new(
         turn.spec.context_length,
-        wire::offered_tool_tokens(turn.spec.toolsets.as_deref(), true),
+        wire::offered_tool_tokens(
+            turn.spec.toolsets.as_deref(),
+            true,
+            turn.expected.epoch.is_some(),
+        ),
     )
     .map(|budget| {
         budget.for_compaction(
@@ -608,11 +612,20 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
 
 impl<H: Host> Turn<'_, H> {
     async fn rounds(&mut self) -> Result<Ending, Ending> {
+        let mut observation: Option<(Value, Document)> = None;
         for round in 0..MAX_TOOL_ROUNDS {
             self.stop_if_cancelled()?;
             self.deliver_steering(steering::Boundary::Continue).await?;
             self.compact_saved().await?;
             self.fit_wire()?;
+            // A native reply can contain several calls. Its author has not
+            // seen the reads from that reply until this next request, and
+            // compaction may have removed the observation altogether.
+            if let Some((row, document)) = observation.take()
+                && self.wire.contains(&row)
+            {
+                self.expected = document;
+            }
             let reply = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Err(Ending::Cancelled),
@@ -708,7 +721,8 @@ impl<H: Host> Turn<'_, H> {
                     tool: call.name.clone(),
                 });
                 let ran = self.run_call(call).await?;
-                self.finish_call(call, native, ran, &mut deliveries).await?;
+                self.finish_call(call, native, ran, &mut deliveries, &mut observation)
+                    .await?;
                 if self.cancel.is_cancelled() {
                     self.in_flight = Some(call.name.clone());
                     return Err(Ending::Cancelled);
@@ -1362,6 +1376,7 @@ impl<H: Host> Turn<'_, H> {
         native: bool,
         ran: Ran,
         deliveries: &mut Vec<Value>,
+        observation: &mut Option<(Value, Document)>,
     ) -> Result<(), Ending> {
         let name = call.name.as_str();
         let Ran {
@@ -1374,12 +1389,28 @@ impl<H: Host> Turn<'_, H> {
             rows,
         } = ran;
         let transaction = TRANSACTION_TOOLS.contains(&name);
-        if let Some(revision) = result["revision"].as_u64() {
+        let mut observed = None;
+        if !failed
+            && !declined
+            && let Some(revision) = result["revision"].as_u64()
+        {
             let live = self.host.refresh().await;
             if revision == live.revision
                 && (live.epoch.is_none() || result["content_epoch"].as_u64() == live.epoch)
             {
-                self.expected = live;
+                if name == "transaction_begin" {
+                    // Opening a batch conveys ownership, never an unseen edit.
+                    self.expected.transaction_id = live.transaction_id;
+                } else if mutates || transaction {
+                    *observation = None;
+                    self.expected = live;
+                } else if matches!(
+                    name,
+                    "project_get" | "project_dsl" | "project_extract" | "project_context"
+                ) && live != self.expected
+                {
+                    observed = Some(live);
+                }
             }
         }
         self.done += 1;
@@ -1428,6 +1459,9 @@ impl<H: Host> Turn<'_, H> {
             message[FULL_RESULT] = json!(text);
         }
         self.push(vec![message]).await?;
+        if let (Some(row), Some(document)) = (self.wire.last(), observed) {
+            *observation = Some((row.clone(), document));
+        }
         if rolled_back {
             deliveries.push(host_notice(
                 "Host transaction rollback: every project edit this turn made before the rollback was reverted. Earlier successful results in this turn describe intermediate states, not the current project.",

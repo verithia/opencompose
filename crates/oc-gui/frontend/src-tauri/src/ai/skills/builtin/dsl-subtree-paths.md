@@ -3,15 +3,18 @@ id: dsl-subtree-paths
 title: DSL subtree paths
 when: Before extracting or replacing any subtree, or when a path fails with an unknown segment or an unsupported replace path.
 category: editing
-version: 2
+version: 3
 tools: [project_get, project_extract, project_validate, edit_subtree, project_diff, clip_operation, audition_range]
 ---
-Start with `project_get`. Keep the revision and the IDs from `authored.project`.
+Start with `project_get` and keep the revision.
+In a score project, use exact names or zero-based track indices, for example
+`track:bass`, `track:0.mix`, `bus:room` or `project.properties`. Validate the score text at that path.
+Only a clip project has `authored.project`. Use its IDs for the clip paths and operations below.
 Use the returned IDs even when several items share a display name.
 
 For `Unknown path segment:`, `Unsupported replace path` or `Invalid track child for replace`, check the workspace. Score paths use a different grammar. Refresh IDs and extract before retrying.
 
-## Pick the owner
+## Pick the clip project owner
 - `project` is the complete authored document. Use it to add related definitions and placements together.
 - `track:<id>` is a timeline row. `placement:<id>` selects one use on that row.
 - `clip:<id>` owns shared music, sample processing or automation.

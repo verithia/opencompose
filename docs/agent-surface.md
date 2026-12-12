@@ -114,7 +114,10 @@ A complete replacement for `project` follows. The track plays two passes.
 
 The clip workspace uses the source editor and its placement control. Score-only
 arrangement gestures, recording, score effects commands and import tools are
-unavailable. `GET /ai/tools` applies the same workspace and tool set filters
+unavailable. The panel groups clip edits in a batch and offers `undo`.
+External clients can also call `redo` outside a batch. A read in the same
+model reply as an edit cannot refresh a stale proposal. Read the current
+project and use that result in the next reply. `GET /ai/tools` applies the same workspace and tool set filters
 as the panel. The full MCP catalog remains discoverable. A score-only request
 against a clip document returns a refusal.
 

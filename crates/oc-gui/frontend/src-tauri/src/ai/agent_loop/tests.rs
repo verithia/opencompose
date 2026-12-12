@@ -44,6 +44,7 @@ struct World {
     turn_changes: Option<oc_dsl::change::ChangeSet>,
     /// Someone else edits the project while this tool runs.
     edit_elsewhere_on: Option<String>,
+    clip_edit_during_send: Option<String>,
     /// The model's input window in tokens; 0 when unknown.
     context_length: u64,
     hold_compaction: bool,
@@ -226,6 +227,9 @@ impl Host for Fake {
     async fn send(&self, wire: &[Value], _round: usize) -> Result<Value, AiError> {
         let mut world = self.world();
         world.sent.push(wire.to_vec());
+        if let Some(source) = world.clip_edit_during_send.take() {
+            self.edit_during_send(source);
+        }
         if world.steer_on_send == Some(world.sent.len()) {
             world.steer_on_send = None;
             // The fake reads no receipt; the loop's delivery is checked on the wire.
@@ -832,7 +836,7 @@ fn the_round_cap_commits_and_closes_with_real_results() {
 
 #[test]
 fn context_share_reports_each_threshold_once_and_only_above_it() {
-    let fixed = crate::ai::agent_loop::wire::offered_tool_tokens(None, true);
+    let fixed = crate::ai::agent_loop::wire::offered_tool_tokens(None, true, false);
     let mut second = round(&[]);
     second["tool_calls"] = json!(
         (0..3)
@@ -877,7 +881,7 @@ fn context_share_reports_each_threshold_once_and_only_above_it() {
 
 #[test]
 fn a_context_share_below_the_threshold_stays_silent() {
-    let fixed = crate::ai::agent_loop::wire::offered_tool_tokens(None, true);
+    let fixed = crate::ai::agent_loop::wire::offered_tool_tokens(None, true, false);
     let fake = Fake::new(vec![
         round(&[("a", "project_get")]),
         json!({"role":"assistant","content":"ok"}),
@@ -1500,7 +1504,7 @@ fn a_call_quoted_in_a_native_model_s_answer_never_runs() {
 
 #[test]
 fn a_reported_input_past_the_window_stops_the_turn_before_the_next_send() {
-    let window = wire::offered_tool_tokens(None, true) + 5_000;
+    let window = wire::offered_tool_tokens(None, true, false) + 5_000;
     let mut first = round(&[("a", "project_get")]);
     // The estimate of this small wire is far below the window; the provider's
     // own count for it is not.

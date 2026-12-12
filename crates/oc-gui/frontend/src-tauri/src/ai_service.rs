@@ -1304,8 +1304,12 @@ pub async fn ai_chat(
     }
     // A legacy caller that omits sessionId is explicitly ephemeral. Never
     // recapture whichever conversation happened to become active meanwhile.
+    let clips = tauri::Manager::state::<crate::state::AppState>(&app)
+        .lock_inner()
+        .authored
+        .is_some();
     let tool_tokens = if use_tools {
-        ai::agent_loop::wire::offered_tool_tokens(toolsets.as_deref(), false)
+        ai::agent_loop::wire::offered_tool_tokens(toolsets.as_deref(), false, clips)
     } else {
         0
     };
@@ -1368,10 +1372,6 @@ pub async fn ai_chat(
         Some(turn) => turn.messages.clone(),
         None => messages,
     };
-    let clips = tauri::Manager::state::<crate::state::AppState>(&app)
-        .lock_inner()
-        .authored
-        .is_some();
     let session_provider = p.clone();
     let mut result = cancellable_request(
         &requests,
