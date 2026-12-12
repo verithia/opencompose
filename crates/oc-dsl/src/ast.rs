@@ -2814,7 +2814,32 @@ pub enum ControlLinkSource {
     ControlSource { name: String },
 }
 
-fn default_midi_channel() -> u8 {
+/// Positional arguments of a control link's `cc(controller, channel)` source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlLinkCcArgument {
+    Controller,
+    Channel,
+}
+
+impl ControlLinkCcArgument {
+    pub fn range(self) -> std::ops::RangeInclusive<u8> {
+        match self {
+            Self::Controller => 0..=127,
+            Self::Channel => 1..=16,
+        }
+    }
+}
+
+impl std::fmt::Display for ControlLinkCcArgument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Controller => "controller",
+            Self::Channel => "channel",
+        })
+    }
+}
+
+pub(crate) fn default_midi_channel() -> u8 {
     1
 }
 

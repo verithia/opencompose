@@ -661,14 +661,15 @@ several parameters, each with its own mapping and smoothing:
 
 ```ocp
 @control_link swell
-  from: cc(1, 11)
+  from: cc(11, 1)
   -> track: pad, param: filter.cutoff, formula: exponential, smoothing: 20ms
   -> track: lead, param: filter.cutoff, formula: linear
 ```
 
 `from:` takes one of three sources:
 
-- `cc(<channel>, <controller>)`, with a 1-based channel.
+- `cc(<controller>, <channel>)` selects controller 0–127 on MIDI channel 1–16.
+  Omit the channel to use channel 1. For example, `cc(11)` means `cc(11, 1)`.
 - `macro(<n>)`, one of the eight OpenSynth macros.
 - `lane(<track>, <param>)`, an automation lane whose normalized value becomes
   the control.

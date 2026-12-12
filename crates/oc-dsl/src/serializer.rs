@@ -772,7 +772,7 @@ fn control_link_source_name(source: &ControlLinkSource) -> String {
             channel,
             controller,
         } => {
-            if *channel == 1 {
+            if *channel == default_midi_channel() {
                 format!("cc({controller})")
             } else {
                 format!("cc({controller}, {channel})")

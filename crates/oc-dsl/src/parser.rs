@@ -5409,17 +5409,17 @@ fn parse_control_link_source(pair: Pair) -> Result<ControlLinkSource, ParseError
             col: 0,
             message: "empty @control_link source".into(),
         })?;
-    let numbers = |pair: Pair| -> Vec<u8> {
-        pair.into_inner()
-            .map(|number| number.as_str().parse::<u8>().unwrap_or(0))
-            .collect()
-    };
     match value.as_rule() {
         Rule::control_link_cc => {
-            let values = numbers(value);
+            let mut numbers = value.into_inner();
+            let controller = numbers.next().expect("cc requires a controller");
             Ok(ControlLinkSource::MidiCc {
-                controller: *values.first().unwrap_or(&0),
-                channel: values.get(1).copied().unwrap_or(1),
+                controller: parse_cc_argument(controller, ControlLinkCcArgument::Controller)?,
+                channel: numbers
+                    .next()
+                    .map(|number| parse_cc_argument(number, ControlLinkCcArgument::Channel))
+                    .transpose()?
+                    .unwrap_or_else(default_midi_channel),
             })
         }
         Rule::control_link_macro => {
@@ -5452,6 +5452,22 @@ fn parse_control_link_source(pair: Pair) -> Result<ControlLinkSource, ParseError
             message: format!("unsupported @control_link source '{other:?}'"),
         }),
     }
+}
+
+fn parse_cc_argument(number: Pair, argument: ControlLinkCcArgument) -> Result<u8, ParseError> {
+    let raw = number.as_str();
+    raw.parse::<u8>()
+        .ok()
+        .filter(|value| argument.range().contains(value))
+        .ok_or_else(|| {
+            let (line, col) = number.line_col();
+            ParseError::InvalidControlLinkCc {
+                line,
+                col,
+                argument,
+                value: raw.to_owned(),
+            }
+        })
 }
 
 fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError> {

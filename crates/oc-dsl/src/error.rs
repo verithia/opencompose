@@ -22,6 +22,17 @@ pub enum ParseError {
         col: usize,
     },
 
+    #[error(
+        "Invalid control link CC {argument} '{value}' at line {line}, column {col} (valid range {range:?})",
+        range = .argument.range()
+    )]
+    InvalidControlLinkCc {
+        line: usize,
+        col: usize,
+        argument: crate::ast::ControlLinkCcArgument,
+        value: String,
+    },
+
     #[error("Unexpected end of input")]
     UnexpectedEOF,
 

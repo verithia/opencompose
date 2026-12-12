@@ -1,9 +1,81 @@
 //! Control-link record: formulas, legacy one-target compatibility, round-trip.
 
 use oc_dsl::ast::{
-    ControlLink, ControlLinkSource, ControlLinkTarget, LinkFormula, LinkFormulaInput,
+    ControlLink, ControlLinkCcArgument, ControlLinkSource, ControlLinkTarget, LinkFormula,
+    LinkFormulaInput,
 };
+use oc_dsl::error::ParseError;
 use oc_dsl::{parse, serialize, validator};
+
+fn cc_link(arguments: &str) -> String {
+    format!(
+        "@project\n@track lfo | instrument: synth/lead\n@control_link drive | from: cc({arguments})\n  -> track: lfo, param: filter.cutoff, formula: inverse\n"
+    )
+}
+
+#[test]
+fn cc_link_preserves_controller_then_channel_and_defaults_only_an_omitted_channel() {
+    for (arguments, controller, channel, canonical) in [
+        ("0, 1", 0, 1, "0"),
+        ("127, 16", 127, 16, "127, 16"),
+        ("74, 2", 74, 2, "74, 2"),
+        ("74", 74, 1, "74"),
+    ] {
+        let project = parse(&cc_link(arguments)).unwrap();
+        validator::validate(&project).unwrap();
+        assert_eq!(
+            project.properties.control_links[0].source,
+            ControlLinkSource::MidiCc {
+                controller,
+                channel
+            }
+        );
+        let text = serialize(&project);
+        let header = format!("@control_link drive | from: cc({canonical})");
+        assert!(text.lines().any(|line| line == header), "{text}");
+        let reopened = parse(&text).unwrap();
+        assert_eq!(reopened, project);
+        assert_eq!(serialize(&reopened), text);
+    }
+}
+
+#[test]
+fn cc_link_refuses_out_of_range_arguments_at_the_original_decimal() {
+    use ControlLinkCcArgument::{Channel, Controller};
+    let oversized = "9".repeat(512);
+    for (argument, values, range) in [
+        (
+            Controller,
+            vec!["256", "128", "255", "000128", &oversized],
+            0..=127,
+        ),
+        (
+            Channel,
+            vec!["256", "0", "17", "000017", &oversized],
+            1..=16,
+        ),
+    ] {
+        assert_eq!(argument.range(), range);
+        for raw in values {
+            let (arguments, expected_col) = match argument {
+                Controller => (format!("{raw}, 2"), 32),
+                Channel => (format!("74, {raw}"), 36),
+            };
+            let Err(ParseError::InvalidControlLinkCc {
+                line,
+                col,
+                argument: actual,
+                value,
+            }) = parse(&cc_link(&arguments))
+            else {
+                panic!("expected invalid CC {argument} for {arguments}");
+            };
+            assert_eq!((line, col), (3, expected_col));
+            assert_eq!(actual, argument);
+            assert_eq!(value, raw);
+        }
+    }
+}
 
 #[test]
 fn named_macro_resolves_an_inherited_synth_and_round_trips() {

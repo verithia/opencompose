@@ -1033,13 +1033,16 @@ fn validate_control_links(
                 channel,
                 controller,
             } => {
-                if !(1..=16).contains(channel) {
+                if !ControlLinkCcArgument::Channel.range().contains(channel) {
                     errors.push(ValidationError::InvalidValue {
                         field: format!("control link '{}' channel", link.name),
                         value: channel.to_string(),
                     });
                 }
-                if *controller > 127 {
+                if !ControlLinkCcArgument::Controller
+                    .range()
+                    .contains(controller)
+                {
                     errors.push(ValidationError::InvalidValue {
                         field: format!("control link '{}' controller", link.name),
                         value: controller.to_string(),

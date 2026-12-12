@@ -163,6 +163,17 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                     crate::position::parser_range(source, *line, *col),
                     LocationStatus::Located,
                 ),
+                DocumentParseError::Parse(oc_dsl::error::ParseError::InvalidControlLinkCc {
+                    line,
+                    col,
+                    value,
+                    ..
+                }) => {
+                    let mut range = crate::position::parser_range(source, *line, *col);
+                    // The grammar limits the token to ASCII digits.
+                    range.end.character = range.start.character + value.len() as u32;
+                    (range, LocationStatus::Located)
+                }
                 DocumentParseError::Parse(_) => (Range::default(), LocationStatus::UnknownSubject),
                 DocumentParseError::Source(_) => (Range::default(), LocationStatus::Document),
             };

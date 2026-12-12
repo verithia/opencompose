@@ -427,14 +427,14 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 
 ```ocp
 @control_link swell
-  from: cc(1, 11)
+  from: cc(11, 1)
   -> track: pad, param: filter.cutoff, formula: exponential, smoothing: 20ms
   -> track: lead, param: filter.cutoff, formula: linear
 ```
 
 `from:` 接受三种源：
 
-- `cc(<channel>, <controller>)`，通道从 1 开始计数。
+- `cc(<controller>, <channel>)` 先写控制器编号（0–127），再写 MIDI 通道（1–16）。省略通道时默认为 1，例如 `cc(11)` 等同于 `cc(11, 1)`。
 - `macro(<n>)`，OpenSynth 的八个宏之一。
 - `lane(<track>, <param>)`，一条自动化通道，其归一化值成为控制值。
 
