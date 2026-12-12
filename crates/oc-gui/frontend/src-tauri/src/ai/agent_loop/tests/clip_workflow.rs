@@ -1,0 +1,433 @@
+//! Script the provider while exercising the production edit, history,
+//! rendering and session boundaries on a disposable clip project.
+use super::*;
+use crate::{
+    agent_tools::clips,
+    commands::{self, RangeRequest},
+    state::{AppState, UndoEdit, UndoScope, clip_document::Candidate},
+    tool_registry::{self, ToolId},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const SOURCE: &str = include_str!("../../../../../src/ai/clip-example.ocp");
+
+impl Fake {
+    pub(super) fn owner(&self) -> String {
+        format!("panel:{}", self.session)
+    }
+
+    fn clip_fixture() -> Self {
+        let mut fake = Self::new(vec![]);
+        fake.clips = Some(open(&fake._root.path().join("session.ocp"), true));
+        fake
+    }
+
+    pub(super) fn call_clips(
+        &self,
+        state: &AppState,
+        tool: &str,
+        args: &Value,
+    ) -> Result<Dispatched, Value> {
+        let failure = |reason: String| json!({"error":reason});
+        let definition = tool_registry::panel_tool(tool).map_err(failure)?;
+        tool_registry::validate_args(&definition, args).map_err(failure)?;
+        let id = ToolId::parse(tool).unwrap();
+        let mut value = if id == ToolId::AuditionRange {
+            let request = RangeRequest {
+                start_s: args["start"].as_f64(),
+                end_s: args["end"].as_f64(),
+                ..Default::default()
+            };
+            json!(
+                commands::audition_range_for_agent(
+                    args["path"].as_str().map(String::from),
+                    request,
+                    commands::AuditionChannel::Mono,
+                    16000,
+                    state,
+                    false
+                )
+                .map_err(failure)?
+            )
+        } else if id == ToolId::RenderRange {
+            let request = RangeRequest {
+                start_s: args["start"].as_f64(),
+                end_s: args["end"].as_f64(),
+                ..Default::default()
+            };
+            json!(
+                commands::render_range_for_agent(
+                    args["path"].as_str().unwrap().into(),
+                    request,
+                    None,
+                    state
+                )
+                .map_err(failure)?
+            )
+        } else {
+            clips::dispatch(&mut state.lock_inner(), id, args, &self.owner()).unwrap()
+        };
+        crate::project_persist::after_tool(state, tool, &mut value);
+        Ok(Dispatched {
+            value,
+            changes: None,
+        })
+    }
+    fn queue(&self, id: &str, tool: &str, args: Value) {
+        let mut message = round(&[(id, tool)]);
+        message["tool_calls"][0]["function"]["arguments"] = json!(args.to_string());
+        self.world().replies.push_back(Ok(message));
+    }
+
+    fn edit_clip(&self, id: &str, dsl: &str) {
+        self.queue(id, "edit_subtree", json!({"path":"project","new_dsl":dsl}));
+    }
+
+    fn render_clip(&self, id: &str) -> PathBuf {
+        let path = self._root.path().join(format!("{id}.wav"));
+        self.queue(
+            id,
+            "render_range",
+            json!({"path":path,"start":0.0,"end":4.5}),
+        );
+        path
+    }
+}
+
+fn open(path: &Path, create: bool) -> AppState {
+    let state = AppState::new();
+    let source = if create {
+        SOURCE.into()
+    } else {
+        fs::read_to_string(path).unwrap()
+    };
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    commands::install_clip_project(
+        &mut inner,
+        path.into(),
+        Candidate::parse(source).unwrap(),
+        create,
+    )
+    .unwrap();
+    drop(inner);
+    state
+}
+
+#[test]
+fn correction_renders_the_working_mix_and_reopens_the_evidence() {
+    let mut fake = Fake::clip_fixture();
+    let before = fake.render_clip("before");
+    fake.edit_clip("invalid", "@track oops | instrument: old");
+    let corrected = SOURCE.replace("C4 q", "D4 q");
+    fake.edit_clip("corrected", &corrected);
+    let after = fake.render_clip("after");
+    let outcome = block_on(fake.run(SessionPermission::Autoreview));
+    assert!(!outcome.failed, "{outcome:?}");
+    let world = fake.world();
+    assert_eq!(world.committed, 1);
+    let preview = world
+        .events
+        .iter()
+        .position(|event| matches!(event,TurnEvent::Preview{call_id,..} if call_id=="corrected"))
+        .unwrap();
+    let result=world.events.iter().position(|event|matches!(event,TurnEvent::Message{message} if message["tool_call_id"]=="corrected")).unwrap();
+    assert!(preview < result);
+    drop(world);
+    let results = fake.results();
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert_eq!(results[1].1["valid"], false);
+    assert_eq!(results[2].1["applied"], true, "{results:?}");
+    for (index, path, source) in [(0, &before, SOURCE), (3, &after, corrected.as_str())] {
+        let rendered = &results[index].1;
+        assert_eq!(rendered["path"], json!(path), "{rendered}");
+        assert_eq!(
+            rendered["clip_evidence"]["dsl_sha"],
+            crate::ai::sessions::dsl_digest(source)
+        );
+        assert_eq!(rendered["clip_evidence"]["provisional"], index == 3);
+        assert_eq!(
+            rendered["clip_evidence"]["output_sha256"],
+            crate::project_data::content_sha256(path).unwrap()
+        );
+        assert_eq!(rendered["frames"], 198450);
+        assert!(rendered["pre_encode"]["peak_dbfs"].is_number());
+        assert_eq!(rendered["pre_encode"]["clipped"], false);
+    }
+    assert_ne!(fs::read(&before).unwrap(), fs::read(&after).unwrap());
+    drop(fake.clips.take());
+    let state = open(&fake._root.path().join("session.ocp"), false);
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, corrected);
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SOURCE);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, corrected);
+    let store = Store::new(fake._root.path().join("sessions"));
+    assert_eq!(store.view(&fake.session).unwrap(), fake.saved());
+}
+
+#[test]
+fn failed_tool_cannot_publish_dirty_user_source_or_leave_history() {
+    let fake = Fake::clip_fixture();
+    let state = fake.clips.as_ref().unwrap();
+    let user = SOURCE.replace("C4 q", "G4 q");
+    let revision = {
+        let mut inner = state.lock_inner();
+        let rev = inner.revision;
+        inner
+            .commit_clip(
+                Candidate::parse(user.clone()).unwrap(),
+                UndoEdit::new("User", UndoScope::Project),
+                rev,
+                None,
+            )
+            .unwrap();
+        inner.revision
+    };
+    fake.queue("invalid","clip_operation",json!({"action":"move","placement_id":999,"track_id":999,"start":"3:1","expected_revision":revision}));
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed);
+    assert_eq!(fake.results()[0].1["ok"], false, "{:?}", fake.results());
+    let inner = state.lock_inner();
+    assert!(inner.transaction.is_none());
+    assert_eq!(inner.dsl_source, user);
+    assert_eq!(inner.revision, revision);
+    assert_eq!(inner.undo.applied_level(), 1);
+    assert_eq!(
+        fs::read_to_string(inner.file_path.as_ref().unwrap()).unwrap(),
+        SOURCE
+    );
+}
+
+#[test]
+fn declined_clip_proposal_leaves_the_document_and_project_file_alone() {
+    let fake = Fake::clip_fixture();
+    fake.edit_clip("propose", &SOURCE.replace("C4 q", "D4 q"));
+    fake.world().decisions.push_back(Some(Decision::default()));
+    block_on(fake.run(SessionPermission::RequireApproval));
+    assert_eq!(fake.results()[0].1["declined"], true);
+    assert_eq!(fake.world().committed, 0);
+    let inner = fake.clips.as_ref().unwrap().lock_inner();
+    assert_eq!(inner.undo.applied_level(), 0);
+    assert_eq!(inner.dsl_source, SOURCE);
+}
+
+#[test]
+fn steering_can_rewind_to_the_edit_visible_at_the_instruction_after_reopen() {
+    use crate::ai::recall::{RecallOutcome, RecallRequest, RecallToken, recall_in};
+    let mut fake = Fake::clip_fixture();
+    let second = SOURCE.replace("C4 q", "D4 q");
+    let third = SOURCE.replace("C4 q", "E4 q");
+    fake.edit_clip("first", &second);
+    fake.queue("inspect", "project_get", json!({}));
+    fake.world().steer_on_tool = Some("project_get".into());
+    fake.edit_clip("next", &third);
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    assert_eq!(fake.world().committed, 2);
+    let index = fake
+        .saved()
+        .iter()
+        .position(|message| message["content"] == "soften the highs")
+        .unwrap();
+    drop(fake.clips.take());
+    let state = open(&fake._root.path().join("session.ocp"), false);
+    let token = {
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, third);
+        RecallToken {
+            applied: inner.undo.applied_level(),
+            newest: inner.undo.mark().at,
+        }
+    };
+    let request = RecallRequest {
+        index,
+        undo_edits: true,
+        confirmed: true,
+        token: Some(token),
+    };
+    let result = recall_in(
+        &Default::default(),
+        &state,
+        &fake.store,
+        &fake.session,
+        request,
+    )
+    .unwrap();
+    assert!(
+        matches!(result, RecallOutcome::Recalled { unsaved: None, .. }),
+        "{result:?}"
+    );
+    let inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, second);
+    assert_eq!(inner.undo.applied_level(), 1);
+}
+
+#[test]
+fn discovered_sample_pitch_and_crop_distinguish_renderable_audio_from_authored_source() {
+    use crate::samples::local::{Catalogue, LocalQuery, LocalSearchArgs, copy_into_project};
+    let fake = Fake::clip_fixture();
+    let root = fake._root.path();
+    let sounds = root.join("sounds");
+    fs::create_dir(&sounds).unwrap();
+    let samples: Vec<_> = (0..44100)
+        .flat_map(|i| {
+            let value = (i as f32 * 0.06).sin() * 0.3;
+            [value, value]
+        })
+        .collect();
+    fs::write(
+        sounds.join("soft-kick.wav"),
+        oc_engine::wav::pcm_wav_bytes(&samples, 44100, 2).unwrap(),
+    )
+    .unwrap();
+    let catalog = Catalogue::build(&[sounds], &crate::local_content::sample_files);
+    let query = LocalQuery::from_args(&LocalSearchArgs {
+        query: "kick".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let found = catalog.search(&query);
+    let copy = copy_into_project(Path::new(&found.items[0].path), root).unwrap();
+    let path = copy
+        .path
+        .strip_prefix(root)
+        .unwrap_or(&copy.path)
+        .display()
+        .to_string();
+    copy.keep();
+    let source = format!(
+        "@project\n  tempo: 120\n@clip hit | sample: \"{path}\", pitch: -2st\n@track row\n  clip: hit [0 - 1]\n"
+    );
+    let cropped = source.replace("pitch: -2st", "pitch: -2st, source_range: [0.1s - 0.4s]");
+    let state = fake.clips.as_ref().unwrap();
+    fake.edit_clip("pitch", &source);
+    fake.render_clip("pitched");
+    fake.edit_clip("crop", &cropped);
+    fake.render_clip("unavailable");
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    assert!(!outcome.failed, "{outcome:?}");
+    let results = fake.results();
+    assert_eq!(results[0].1["applied"], true, "{results:?}");
+    assert!(
+        results[1].1["pre_encode"]["peak_dbfs"].is_number(),
+        "{results:?}"
+    );
+    assert_eq!(results[2].1["applied"], true, "{results:?}");
+    assert!(results[3].1["error"].is_string(), "{results:?}");
+    assert!(!root.join("unavailable.wav").exists());
+    let inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, cropped);
+    assert!(inner.require_playback().is_err());
+}
+
+#[test]
+fn a_move_during_approval_survives_the_pending_agent_replacement() {
+    let fake = Fake::clip_fixture();
+    let state = fake.clips.as_ref().unwrap();
+    let mut inner = state.lock_inner();
+    let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+    let args = json!({"action":"move","track_id":row.id.0,"placement_id":row.placements[0].id.0,"start":"3:1","expected_revision":inner.revision});
+    let expected = Document {
+        dsl: inner.dsl_source.clone(),
+        revision: inner.revision,
+        epoch: Some(inner.content_epoch),
+        transaction_id: None,
+        track_count: 1,
+    };
+    let answer = clips::dispatch(&mut inner, ToolId::ClipOperation, &args, "desktop").unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    let moved = inner.dsl_source.clone();
+    assert_ne!(moved, SOURCE);
+    inner
+        .begin_transaction("approval".into(), fake.owner())
+        .unwrap();
+    let mut pending = expected;
+    pending.transaction_id = inner.transaction.as_ref().map(|tx| tx.id);
+    assert!(
+        clips::apply_proposal(
+            &mut inner,
+            "project",
+            &SOURCE.replace("C4", "G4"),
+            &pending,
+            &fake.owner()
+        )
+        .is_err()
+    );
+    inner.commit_transaction().unwrap();
+    assert_eq!(inner.dsl_source, moved);
+    assert_eq!(inner.undo.applied_level(), 1);
+}
+
+#[test]
+fn cancellation_keeps_committed_clip_edits_and_stops_the_next_edit() {
+    let fake = Fake::clip_fixture();
+    let first = SOURCE.replace("C4", "D4");
+    fake.edit_clip("first", &first);
+    fake.world().cancel_on = Some("project_get".into());
+    fake.queue("inspect", "project_get", json!({}));
+    fake.edit_clip("later", &SOURCE.replace("C4", "G4"));
+    block_on(fake.run(SessionPermission::Write));
+    let inner = fake.clips.as_ref().unwrap().lock_inner();
+    assert_eq!(inner.dsl_source, first);
+    assert_eq!(inner.undo.applied_level(), 1);
+    assert!(inner.transaction.is_none());
+    assert_eq!(
+        fs::read_to_string(inner.file_path.as_ref().unwrap()).unwrap(),
+        first
+    );
+}
+
+#[test]
+fn before_and_after_auditions_reopen_with_distinct_bounded_audio_and_full_rate_sources() {
+    let fake = Fake::clip_fixture();
+    let mut paths = vec![];
+    for name in ["before", "after"] {
+        let path = fake._root.path().join(format!("{name}.wav"));
+        if name == "after" {
+            fake.edit_clip("edit", &SOURCE.replace("C4", "G4"));
+        }
+        fake.queue(
+            name,
+            "audition_range",
+            json!({"path":path,"start":0.0,"end":1.0}),
+        );
+        paths.push(path);
+    }
+    let mut spec = fake.spec(SessionPermission::Write);
+    spec.audio = Some(AudioShape {
+        channels: 1,
+        sample_rate: 16000,
+    });
+    let outcome = block_on(run_turn(&fake, spec, fake.cancel.clone()));
+    assert!(!outcome.failed, "{outcome:?}");
+    let results = fake.results();
+    assert_eq!(
+        results[0].1["clip_evidence"]["provisional"], false,
+        "{results:?}"
+    );
+    assert_eq!(results[2].1["clip_evidence"]["provisional"], true);
+    for path in paths {
+        fs::remove_file(path).unwrap();
+    }
+    let store = Store::new(fake._root.path().join("sessions"));
+    let mut sources = vec![];
+    for row in store
+        .view(&fake.session)
+        .unwrap()
+        .iter()
+        .filter(|row| row["context"] == "audition")
+    {
+        let path = row["source_render"].as_str().unwrap();
+        assert!(Path::new(path).is_file());
+        assert!(row["media"].is_array());
+        sources.push(path.to_owned());
+    }
+    assert_eq!(sources.len(), 2);
+    assert_ne!(sources[0], sources[1]);
+}

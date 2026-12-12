@@ -3,13 +3,27 @@ import { createSignal } from "solid-js";
 import { fireEvent, render } from "@solidjs/testing-library";
 import { AiStepGroup, stepDuration } from "../components/AiStepGroup";
 import { i18n } from "../stores/i18n";
-import { restoredTranscript, savedWireIndex, stepTranscript, type ChatMessage } from "../ai/transcript";
+import { restoredTranscript, savedWireIndex, stepTranscript, toolRowOf, type ChatMessage } from "../ai/transcript";
 
 function row(role: ChatMessage["role"], timestamp?: number, content = ""): ChatMessage {
   return { role, content, ...(timestamp === undefined ? {} : { timestamp }) };
 }
 
 describe("transcript step groups", () => {
+  it("shows an invalid local replacement as a failed step live and after reload", () => {
+    const call = { id: "proposal", type: "function", function: { name: "edit_subtree", arguments: "{}" } } as const;
+    const content = JSON.stringify({ valid: false, errors: ["invalid clip"] });
+    const live = toolRowOf(call, content);
+    const restored = restoredTranscript([
+      { role: "assistant", content: "", tool_calls: [call] },
+      { role: "tool", tool_call_id: call.id, content },
+    ]);
+    expect(live.error).toBe(true);
+    expect(restored.at(-1)).toMatchObject({ role: "tool", error: true, tool: { name: "edit_subtree" } });
+    expect(toolRowOf(call, '{"declined":true}').error).toBeUndefined();
+    expect(toolRowOf(call, '{"valid":true,"playback_gap":{"code":"not_yet_playable"}}').error).toBeUndefined();
+  });
+
   it("keeps listening deliveries in the tool step without counting them as calls", () => {
     const entries = stepTranscript([
       row("user", 1000, "Improve the mix"), row("tool", 1100),

@@ -138,3 +138,28 @@ fn every_bundled_clip_exercise_is_a_complete_document() {
     }
     assert!(count >= 8);
 }
+
+#[test]
+fn kit_pad_hits_and_named_outputs_are_different_operations() {
+    let kit = read("assemble-a-sampled-drum-kit").unwrap();
+    let main = super::tests::authored_example(&kit.body);
+    assert!(main.document.playback_gap.is_none());
+    let split = main
+        .source
+        .replace("@track", "  - drums.kick | routes: [master]\n@track");
+    let exercise = crate::state::clip_document::Candidate::parse(split).unwrap();
+    assert_eq!(
+        exercise.document.playback_gap.unwrap().code,
+        "not_yet_playable"
+    );
+}
+
+#[test]
+fn a_missing_send_destination_reports_the_original_location() {
+    let skill = read("write-mix-automation").unwrap();
+    let source = super::tests::authored_example(&skill.body).source;
+    let invalid = source.replace("routes: [room]", "routes: [unknown]");
+    let refusal = crate::state::clip_document::Candidate::parse(invalid.clone()).unwrap_err();
+    let span = refusal.span.unwrap();
+    assert!(invalid[span.start()..span.end()].contains("unknown"));
+}

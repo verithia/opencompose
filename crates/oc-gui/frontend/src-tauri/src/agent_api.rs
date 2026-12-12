@@ -450,6 +450,12 @@ fn route(app: &AppHandle, request: &Request, token: &str) -> (u16, String) {
         }
         return handle_ai_turn(app, &request.body);
     }
+    if request.method == "GET" && path == "/ai/tools" && authorized(&request.headers, token) {
+        return (
+            200,
+            panel_tools_body_for(&request.path, state(app).lock_inner().authored.is_some()),
+        );
+    }
     route_with(
         request,
         token,
@@ -519,6 +525,10 @@ where
 /// `?toolsets=a,b` narrows to those sets; no query keeps the whole surface,
 /// the same default the panel's own call has.
 fn panel_tools_body(path: &str) -> String {
+    panel_tools_body_for(path, false)
+}
+
+fn panel_tools_body_for(path: &str, clips: bool) -> String {
     let selection = path.split_once('?').and_then(|(_, query)| {
         let raw = query.split('&').find_map(|pair| {
             let (key, value) = pair.split_once('=')?;
@@ -531,7 +541,8 @@ fn panel_tools_body(path: &str) -> String {
                 .collect::<Vec<_>>(),
         )
     });
-    json!({ "tools": crate::tool_registry::panel_tools_for(selection.as_deref()) }).to_string()
+    json!({ "tools":crate::agent_tools::clips::panel_tools(selection.as_deref(),clips) })
+        .to_string()
 }
 
 /// `POST /ai/complete`: one provider turn through the same encoder the panel
@@ -892,6 +903,10 @@ async fn complete_turn(
         let (mut turn, _notices) =
             crate::ai::request_from_wire(&entry, outbound.clone(), request.tools, None)
                 .map_err(|error| AiError::new("request", error.message))?;
+        if app.is_some_and(|app| state(app).lock_inner().authored.is_some()) {
+            turn.tools
+                .retain(|tool| crate::agent_tools::clips::offers(&tool.name));
+        }
         if let Some(max_tokens) = request.max_tokens {
             turn.max_tokens = max_tokens;
         }

@@ -764,7 +764,14 @@ impl<H: Host> Turn<'_, H> {
             if !matches!(&result,Err(e) if e.failure==CommitFailure::Commit) {
                 self.batch = false;
             }
-            result.map_err(|e| Ending::Failed(AiError::new("session_save", e.message)))?;
+            if let Err(error) = result {
+                for row in pending {
+                    let _ = row
+                        .receipt
+                        .send(Err(steering::Undelivered::Save(error.message.clone())));
+                }
+                return Err(Ending::Failed(AiError::new("session_save", error.message)));
+            }
             self.expected = self.host.refresh().await;
         }
         let messages: Vec<Value> = pending.iter().map(|row| row.message.clone()).collect();
@@ -1233,10 +1240,10 @@ impl<H: Host> Turn<'_, H> {
         }
         if let Err(errors) = self.host.validate_edit(path, dsl).await {
             return Ok((
-                json!({ "valid": false, "errors": errors }),
+                json!({ "valid": false, "errors": errors, "tool_failed":true }),
                 None,
-                false,
                 true,
+                false,
             ));
         }
         let before = self.host.subtree(path).await;

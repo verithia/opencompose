@@ -822,15 +822,11 @@ pub fn ai_tools(
     state: tauri::State<'_, crate::state::AppState>,
     toolsets: Option<Vec<String>>,
 ) -> Value {
-    let mut tools = crate::tool_registry::panel_tools_for(toolsets.as_deref());
-    if state.lock_inner().authored.is_some() {
-        tools.retain(|tool| {
-            tool["name"]
-                .as_str()
-                .is_some_and(crate::agent_tools::clips::offers)
-        });
-    }
-    Value::Array(tools)
+    let clips = state.lock_inner().authored.is_some();
+    Value::Array(crate::agent_tools::clips::panel_tools(
+        toolsets.as_deref(),
+        clips,
+    ))
 }
 
 /// The switchboard: bundled sets plus the user file's valid additions.
@@ -1372,6 +1368,10 @@ pub async fn ai_chat(
         Some(turn) => turn.messages.clone(),
         None => messages,
     };
+    let clips = tauri::Manager::state::<crate::state::AppState>(&app)
+        .lock_inner()
+        .authored
+        .is_some();
     let session_provider = p.clone();
     let mut result = cancellable_request(
         &requests,
@@ -1381,7 +1381,7 @@ pub async fn ai_chat(
         send(
             p,
             TurnRequest {
-                clips: false,
+                clips,
                 messages: outbound,
                 use_tools,
                 toolsets: toolsets.as_deref(),

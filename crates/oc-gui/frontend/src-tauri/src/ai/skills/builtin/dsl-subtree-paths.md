@@ -20,7 +20,7 @@ For `Unknown path segment:`, `Unsupported replace path` or `Invalid track child 
 - `effect:<id>` selects an insert. Check the chain owner before changing a shared effect.
 
 ## Change one use
-Pass `expected_revision` and `placement_id` to `clip_operation`.
+Pass `expected_revision`, `expected_content_epoch` and `placement_id` from the latest inspection to `clip_operation`. The epoch advances for provisional edits too.
 For a later entrance, choose `action: "move"` with destination `track_id` and `start`.
 Moving the row assignment preserves the routing.
 For different notes on the second use, choose `action: "make_unique"` and a fresh `name`.

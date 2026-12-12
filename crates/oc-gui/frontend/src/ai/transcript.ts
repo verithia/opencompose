@@ -158,7 +158,7 @@ function failedResult(content: string): boolean {
   try {
     const value = JSON.parse(content);
     return value !== null && typeof value === "object"
-      && ("error" in value || (value.result_truncated === true && value.tool_failed === true));
+      && ("error" in value || value.valid === false || value.ok === false || value.tool_failed === true);
   } catch {
     return false;
   }

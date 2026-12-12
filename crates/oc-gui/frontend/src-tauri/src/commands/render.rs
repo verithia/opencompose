@@ -1363,6 +1363,8 @@ pub struct RangeRequest {
 
 #[derive(Debug, Serialize)]
 pub struct RangeRenderResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_evidence: Option<ClipEvidence>,
     pub path: String,
     pub start_s: f64,
     pub end_s: f64,
@@ -1381,6 +1383,17 @@ pub struct RangeRenderResult {
     pub window: Option<&'static str>,
     /// The bus whose return this file contains, when one was requested.
     pub bus: Option<String>,
+}
+
+/// Binds an excerpt to the working document that actually rendered it.
+/// The original output and the conversation's compressed copy may differ.
+#[derive(Debug, Serialize)]
+pub struct ClipEvidence {
+    revision: u64,
+    content_epoch: u64,
+    provisional: bool,
+    dsl_sha: String,
+    output_sha256: Option<String>,
 }
 
 /// Resolve a seconds pair or a notated bar pair (`end_bar` exclusive) through
@@ -1489,7 +1502,17 @@ fn render_window(
 
     let plugins = fork_offline_plugin_instances(state)?;
     let cancel = plugins.native_job.cancel_token();
-    let (project, sample_rate, soundfont_path, resource_root, mut instances, epoch, start, end) = {
+    let (
+        project,
+        sample_rate,
+        soundfont_path,
+        resource_root,
+        mut instances,
+        epoch,
+        mut evidence,
+        start,
+        end,
+    ) = {
         let inner = state.lock_inner();
         plugins.validate(&inner)?;
         if let Some(tracks) = &request.tracks {
@@ -1517,6 +1540,13 @@ fn render_window(
             resource_root,
             instances,
             inner.content_epoch,
+            inner.authored.as_ref().map(|_| ClipEvidence {
+                revision: inner.revision,
+                content_epoch: inner.content_epoch,
+                provisional: inner.transaction.is_some(),
+                dsl_sha: crate::ai::sessions::dsl_digest(&inner.dsl_source),
+                output_sha256: None,
+            }),
             start,
             end,
         )
@@ -1594,6 +1624,14 @@ fn render_window(
     if cancel.is_cancelled() {
         return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
     }
+    if let Some(captured) = &evidence {
+        let inner = state.lock_inner();
+        if inner.revision != captured.revision || inner.content_epoch != captured.content_epoch {
+            return Err(
+                "The clip project changed during rendering. Render the new revision.".into(),
+            );
+        }
+    }
     let tapped = match tapped_bus {
         Some(bus) => Some(cache.captured_bus_range(bus, start_sample, rendered.frames)?),
         None => None,
@@ -1643,8 +1681,12 @@ fn render_window(
         state.store_range_cache(epoch, sample_rate, cache);
     }
 
+    if let Some(captured) = &mut evidence {
+        captured.output_sha256 = crate::project_data::content_sha256(output);
+    }
     Ok((
         RangeRenderResult {
+            clip_evidence: evidence,
             path: output.display().to_string(),
             start_s: start_sample as f64 / f64::from(sample_rate),
             end_s: end_sample as f64 / f64::from(sample_rate),
@@ -1696,6 +1738,8 @@ pub struct AuditionAudio {
 
 #[derive(Debug, Serialize)]
 pub struct AuditionRangeResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_evidence: Option<ClipEvidence>,
     pub path: String,
     /// Immutable full-rate source reserved for the conversation archive.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1767,6 +1811,7 @@ fn audition_range_with_handoff(
         }
     };
     Ok(AuditionRangeResult {
+        clip_evidence: rendered.clip_evidence,
         path: rendered.path,
         source_render,
         source_render_unavailable,

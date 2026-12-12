@@ -24,7 +24,6 @@ pub(crate) use targets::replacement;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
-
 pub enum Action {
     Move,
     MakeUnique,
@@ -46,6 +45,8 @@ typed_arguments! {
         pub start:Option<String>,
         /// New clip name for make_unique.
         pub name:Option<String>,
+        /// Current content_epoch from project_get. Required after an edit inside a transaction.
+        pub expected_content_epoch:Option<u64>,
         pub expected_revision:ProjectRevision,
     }
 }
@@ -61,17 +62,24 @@ impl ClipOperation {
             .as_ref()
             .ok_or_else(|| Issue::refusal("clip.workspace", "Open a clip project first."))?
             .project;
+        if self
+            .expected_content_epoch
+            .is_some_and(|epoch| epoch != inner.content_epoch)
+            || (self.expected_content_epoch.is_none()
+                && inner.transaction.as_ref().is_some_and(|tx| tx.changed))
+        {
+            return Err(Issue::refusal(
+                "clip.stale",
+                "Refresh project_get and pass the current expected_content_epoch.",
+            ));
+        }
         let id = authored::PlacementId(self.placement_id);
         let op = match (&self.action, self.track_id, &self.start, &self.name) {
             (Action::Move, Some(track), Some(start), None) => Edit::Move {
                 id,
                 to: authored::TrackId(track),
-                start: parse_position(
-                    start,
-                    PositionContext::Project,
-                    Some(&inner.project.properties),
-                )
-                .map_err(|error| Issue::refusal("clip.position", error.to_string()))?,
+                start: parse_position(start, PositionContext::Project, Some(&project.properties()))
+                    .map_err(|error| Issue::refusal("clip.position", error.to_string()))?,
                 scope: Scope::Single,
             },
             (Action::MakeUnique, None, None, Some(name)) => Edit::MakeClipUnique {
@@ -106,6 +114,14 @@ pub(crate) fn extract(inner: &AppStateInner, path: &str) -> Result<Value, Issue>
     Ok(
         json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"path":path,"owner":region.owner,"dsl_text":inner.dsl_source[region.bytes],"playback_gap":doc.playback_gap}),
     )
+}
+
+pub(crate) fn panel_tools(selection: Option<&[String]>, clips: bool) -> Vec<Value> {
+    let mut tools = crate::tool_registry::panel_tools_for(selection);
+    if clips {
+        tools.retain(|tool| tool["name"].as_str().is_some_and(offers));
+    }
+    tools
 }
 
 pub(crate) fn offers(name: &str) -> bool {
@@ -147,6 +163,8 @@ pub(crate) fn allowed(id: ToolId) -> bool {
             | ContentLibraries
             | SoundfontsList
             | PluginSearch
+            | AnalyzeNotes
+            | SeparateStems
             | AudioAnalyze
             | AudioCompare
             | RenderRange
@@ -321,11 +339,13 @@ fn execute(
         }
         _ => unreachable!(),
     };
+    let changed = inner.dsl_source != next.source;
     let warnings = next.warnings.clone();
     inner
         .commit_clip(next, edit(), expected.unwrap(), Some(caller))
         .map_err(denied)?;
     let mut result = result(inner);
+    result["publish"] = json!(changed && inner.transaction.is_none());
     result["warnings"] = json!(warnings);
     if id == ToolId::ClipOperation {
         result["placement_id"] = args["placement_id"].clone();

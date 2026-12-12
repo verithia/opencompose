@@ -53,7 +53,10 @@ struct World {
     warning_once: Option<String>,
 }
 
+mod clip_workflow;
+
 struct Fake {
+    clips: Option<crate::state::AppState>,
     world: Mutex<World>,
     store: Store,
     session: String,
@@ -84,6 +87,7 @@ impl Fake {
         let store = Store::new(root.path().join("sessions"));
         let session = store.create(None, None, Some("Fixture"), None).unwrap().id;
         Self {
+            clips: None,
             world: Mutex::new(World {
                 replies: replies.into_iter().map(Ok).collect(),
                 dsl: "@project".into(),
@@ -151,10 +155,35 @@ impl Fake {
 }
 
 impl Host for Fake {
+    fn checkpoint_steering(&self) -> bool {
+        self.clips.is_some()
+    }
+
+    async fn record_steering(&self, messages: &[Value]) -> Result<Vec<Value>, String> {
+        if let Some(state) = &self.clips {
+            let inner = state.lock_inner();
+            return steering::record(
+                &self.store,
+                &self.session,
+                messages,
+                None,
+                &inner.dsl_source,
+                inner.file_path.as_deref(),
+                crate::ai::sessions::HistoryAt::of(&inner).as_ref(),
+            );
+        }
+        self.record(messages).await
+    }
+
     fn steering(&self) -> Option<&steering::Steering> {
         Some(&self.steering)
     }
     async fn begin_batch(&self, label: &str) -> Result<(), String> {
+        if let Some(state) = &self.clips {
+            return state
+                .begin_transaction(label.into(), self.owner())
+                .map(|_| ());
+        }
         if let Some(refusal) = self.world().binding_refusal.clone() {
             return Err(refusal);
         }
@@ -173,6 +202,10 @@ impl Host for Fake {
     }
 
     async fn commit_batch(&self) -> Result<(), CommitError> {
+        if let Some(state) = &self.clips {
+            self.world().committed += 1;
+            return host::commit_batch_and_save(state, &self.owner());
+        }
         let failure = self.world().commit_failure;
         if let Some(failure) = failure {
             // A save failure is a commit that landed and a file that did not.
@@ -219,6 +252,10 @@ impl Host for Fake {
             world.edit_elsewhere_on = None;
             world.revision += 1;
             world.dsl = format!("@project r{}", world.revision);
+        }
+        if let Some(state) = &self.clips {
+            drop(world);
+            return self.call_clips(state, tool, args);
         }
         let result = match tool {
             "transaction_begin" => {
@@ -337,6 +374,16 @@ impl Host for Fake {
     }
 
     async fn refresh(&self) -> Document {
+        if let Some(state) = &self.clips {
+            let inner = state.lock_inner();
+            return Document {
+                epoch: Some(inner.content_epoch),
+                transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
+                dsl: inner.dsl_source.clone(),
+                revision: inner.revision,
+                track_count: inner.authored.as_ref().unwrap().project.tracks.len(),
+            };
+        }
         let world = self.world();
         Document {
             epoch: None,
@@ -348,6 +395,18 @@ impl Host for Fake {
     }
 
     async fn validate_edit(&self, _path: &str, dsl: &str) -> Result<(), Vec<String>> {
+        if let Some(state) = &self.clips {
+            let checked = crate::commands::validate_edit_in_project(
+                &state.lock_inner(),
+                dsl.into(),
+                _path.into(),
+            );
+            return if checked.valid {
+                Ok(())
+            } else {
+                Err(checked.errors)
+            };
+        }
         let errors = self.errors_of(dsl);
         if errors.is_empty() {
             Ok(())
@@ -362,6 +421,20 @@ impl Host for Fake {
         dsl: &str,
         expected: &Document,
     ) -> Result<Edited, String> {
+        if let Some(state) = &self.clips {
+            let (_, warnings) = crate::agent_tools::clips::apply_proposal(
+                &mut state.lock_inner(),
+                _path,
+                dsl,
+                expected,
+                &self.owner(),
+            )?;
+            return Ok(Edited {
+                document: self.refresh().await,
+                changes: None,
+                warnings,
+            });
+        }
         let mut world = self.world();
         if world.dsl != expected.dsl || world.revision != expected.revision {
             return Err("changed".into());
@@ -391,6 +464,9 @@ impl Host for Fake {
     }
 
     async fn subtree(&self, _path: &str) -> String {
+        if let Some(state) = &self.clips {
+            return crate::agent_tools::clips::extract(&state.lock_inner(),_path).unwrap()["dsl_text"].as_str().unwrap().into();
+        }
         "old".into()
     }
 
@@ -962,6 +1038,7 @@ fn an_invalid_replacement_never_reaches_the_person() {
     block_on(fake.run(SessionPermission::RequireApproval));
     assert!(fake.world().asked.is_empty());
     assert_eq!(fake.results()[0].1["valid"], false);
+    assert_eq!(fake.results()[0].1["tool_failed"], true);
     assert!(fake.world().batch.is_none() && fake.world().committed == 0);
 }
 
