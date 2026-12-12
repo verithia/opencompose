@@ -92,16 +92,40 @@ pub(super) fn meter(s: &str) -> Read<'_, TimeSignature> {
     }
     Ok(meter)
 }
-pub(super) fn at<'s>(
-    s: &'s str,
-    context: PositionContext,
-    clock: Option<&ProjectProperties>,
-) -> Read<'s, Position> {
-    let token = s
-        .strip_prefix('@')
-        .ok_or_else(|| expected(s, "@position"))?;
-    position::parse_position(token, context, clock)
-        .map_err(|e| Issue(token, D::Position(e.message)))
+
+impl Reader {
+    pub(super) fn timed<'s, T>(
+        &mut self,
+        token: &'s str,
+        parse: impl FnOnce(&Self, &mut Vec<WarningHit>) -> Result<T, position::PositionError>,
+    ) -> Read<'s, T> {
+        let mut hits = vec![];
+        let result = parse(self, &mut hits).map_err(|e| Issue(token, D::Position(e.message)))?;
+        let offset = token.as_ptr() as usize - self.base;
+        self.warnings.extend(hits.into_iter().map(|mut hit| {
+            hit.offset += offset;
+            hit
+        }));
+        Ok(result)
+    }
+    pub(super) fn at<'s>(&mut self, s: &'s str, context: PositionContext) -> Read<'s, Position> {
+        let token = s
+            .strip_prefix('@')
+            .ok_or_else(|| expected(s, "@position"))?;
+        self.timed(token, |reader, hits| {
+            if context == PositionContext::Project {
+                position::parse_position_cached(
+                    token,
+                    context,
+                    Some(&reader.clock),
+                    Some(&reader.timeline.clock),
+                    hits,
+                )
+            } else {
+                position::parse_position_inner(token, context, None, hits)
+            }
+        })
+    }
 }
 pub(super) fn seconds(s: &str) -> Read<'_, ExactDecimal> {
     position::parse_source_time(s)
@@ -118,34 +142,39 @@ pub(super) fn signed_time(s: &str) -> Read<'_, ExactDecimal> {
         seconds(s.strip_prefix('+').unwrap_or(s))
     }
 }
-pub(super) fn offset(s: &str) -> Read<'_, ClipOffset> {
-    let p = position::parse_position(s, PositionContext::Clip, None)
-        .map_err(|e| Issue(s, D::Position(e.message)))?;
-    let exact = p.exact().ok_or_else(|| expected(s, "an offset"))?;
-    match (exact.has_musical, exact.has_time) {
-        (true, false) if !exact.musical.is_negative() => Ok(ClipOffset::Quarters(exact.musical)),
-        (false, true) if !exact.time.is_negative() => Ok(ClipOffset::Seconds(exact.time)),
-        _ => Err(expected(s, "a nonnegative offset in one domain")),
+impl Reader {
+    pub(super) fn offset<'s>(&mut self, s: &'s str) -> Read<'s, ClipOffset> {
+        let p = self.timed(s, |_, hits| {
+            position::parse_position_inner(s, PositionContext::Clip, None, hits)
+        })?;
+        let exact = p.exact().ok_or_else(|| expected(s, "an offset"))?;
+        match (exact.has_musical, exact.has_time) {
+            (true, false) if !exact.musical.is_negative() => {
+                Ok(ClipOffset::Quarters(exact.musical))
+            }
+            (false, true) if !exact.time.is_negative() => Ok(ClipOffset::Seconds(exact.time)),
+            _ => Err(expected(s, "a nonnegative offset in one domain")),
+        }
     }
-}
-pub(super) fn duration(s: &str) -> Read<'_, PlaybackLength> {
-    match offset(s)? {
-        ClipOffset::Quarters(q) if q.is_positive() => Ok(PlaybackLength::Quarters(q)),
-        ClipOffset::Seconds(t) if !t.is_zero() => Ok(PlaybackLength::Seconds(t)),
-        _ => Err(expected(s, "a positive duration")),
+    pub(super) fn duration<'s>(&mut self, s: &'s str) -> Read<'s, PlaybackLength> {
+        match self.offset(s)? {
+            ClipOffset::Quarters(q) if q.is_positive() => Ok(PlaybackLength::Quarters(q)),
+            ClipOffset::Seconds(t) if !t.is_zero() => Ok(PlaybackLength::Seconds(t)),
+            _ => Err(expected(s, "a positive duration")),
+        }
     }
-}
-pub(super) fn musical(s: &str) -> Read<'_, Rational> {
-    if let PlaybackLength::Quarters(q) = duration(s)? {
-        Ok(q)
-    } else {
-        Err(expected(s, "a musical duration"))
+    pub(super) fn musical<'s>(&mut self, s: &'s str) -> Read<'s, Rational> {
+        if let PlaybackLength::Quarters(q) = self.duration(s)? {
+            Ok(q)
+        } else {
+            Err(expected(s, "a musical duration"))
+        }
     }
-}
-pub(super) fn step<'a>(f: &mut Fields<'a>) -> Read<'a, StepMode> {
-    match f.take("step")? {
-        None | Some("follow") => Ok(StepMode::Follow),
-        Some(s) => Ok(StepMode::Fixed(musical(s)?)),
+    pub(super) fn step<'a>(&mut self, f: &mut Fields<'a>) -> Read<'a, StepMode> {
+        match f.take("step")? {
+            None | Some("follow") => Ok(StepMode::Follow),
+            Some(s) => Ok(StepMode::Fixed(self.musical(s)?)),
+        }
     }
 }
 pub(super) fn bezier(s: &str) -> Read<'_, Bezier> {

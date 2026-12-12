@@ -91,3 +91,20 @@ fn dangling_symbols_are_never_captured_by_rename() {
         assert_eq!(serialize(&p), serialize(&before));
     }
 }
+
+#[test]
+fn document_retains_located_precision_warnings() {
+    let text = "@marker \"caf\u{e9}\" @1.23456\n@clip a | length: 1/129q, step: 1/130q\n  - i | preset: p\n    @2q+1/131q C4 1/132q\n@track t\n  clip: a [0q - 1/133q], offset: 1/134q";
+    let doc = parse_document(text).unwrap();
+    let tokens: Vec<_> = doc
+        .warnings
+        .iter()
+        .map(|warning| warning.span.text(text).unwrap())
+        .collect();
+    assert_eq!(
+        tokens,
+        [
+            "1.23456", "1/129q", "1/130q", "1/131q", "1/132q", "1/133q", "1/134q"
+        ]
+    );
+}

@@ -88,7 +88,7 @@ impl Reader {
                 }
                 Some(PlaybackLength::Quarters(q))
             }
-            Some(v) => Some(duration(v).map_err(|_| Issue(v, D::Loop))?),
+            Some(v) => Some(self.duration(v).map_err(|_| Issue(v, D::Loop))?),
         };
         let content = if shared.is_some() {
             let n = name(symbol)?;
@@ -105,13 +105,13 @@ impl Reader {
             content,
             pass,
             loop_length,
-            offset: f.get("offset", offset)?,
+            offset: f.get("offset", |v| self.offset(v))?,
             fades: BoundaryFades {
-                fade_in: f.get("fade_in", offset)?,
-                fade_out: f.get("fade_out", offset)?,
+                fade_in: f.get("fade_in", |v| self.offset(v))?,
+                fade_out: f.get("fade_out", |v| self.offset(v))?,
                 fade_in_curve: f.get("fade_in_curve", bezier)?,
                 fade_out_curve: f.get("fade_out_curve", bezier)?,
-                crossfade: f.get("crossfade", offset)?,
+                crossfade: f.get("crossfade", |v| self.offset(v))?,
             },
             trim: f.get("trim", level)?,
             take_group: f.get("take_group", name)?,
@@ -152,14 +152,14 @@ impl Reader {
                 f.add(text)?;
             }
         }
-        let authored_length = f.get("length", musical)?;
+        let authored_length = f.get("length", |v| self.musical(v))?;
         let color = f.get("color", quoted)?;
         let content = if let Some(sample) = f.get("sample", quoted)? {
             ClipContent::Sample(Box::new(samples::sample(sample, &mut f, rows)?))
         } else if let Some(target) = f.get("automation", address)? {
             ClipContent::Automation(Box::new(self.automation(target, &mut f, rows)?))
         } else {
-            let step = step(&mut f)?;
+            let step = self.step(&mut f)?;
             f.finish()?;
             let instruments = self.instruments(step, rows)?;
             return self.definition(

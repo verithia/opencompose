@@ -1,25 +1,28 @@
 use super::*;
 
-fn content<'a>(s: &'a str, parts: &mut &[&'a str]) -> Read<'a, (Option<Position>, &'a str)> {
-    let position = if let [first, tail @ ..] = *parts
-        && first.starts_with('@')
-    {
-        *parts = tail;
-        Some(at(first, PositionContext::Clip, None)?)
-    } else {
-        None
-    };
-    let (head, tail) = parts.split_first().ok_or_else(|| expected(s, "an event"))?;
-    *parts = tail;
-    Ok((position, head))
-}
-
 impl Reader {
+    fn content<'a>(
+        &mut self,
+        s: &'a str,
+        parts: &mut &[&'a str],
+    ) -> Read<'a, (Option<Position>, &'a str)> {
+        let position = if let [first, tail @ ..] = *parts
+            && first.starts_with('@')
+        {
+            *parts = tail;
+            Some(self.at(first, PositionContext::Clip)?)
+        } else {
+            None
+        };
+        let (head, tail) = parts.split_first().ok_or_else(|| expected(s, "an event"))?;
+        *parts = tail;
+        Ok((position, head))
+    }
     pub(super) fn event<'s>(&mut self, row: &Line<'s>) -> Read<'s, InstrumentEvent> {
         let s = leaf(row)?;
         let tokens = split(s, ' ');
         let mut parts = tokens.as_slice();
-        let (position, head) = content(s, &mut parts)?;
+        let (position, head) = self.content(s, &mut parts)?;
         let controller = matches!(head, "pressure" | "poly" | "bend")
             || head
                 .strip_prefix("cc")
@@ -40,8 +43,9 @@ impl Reader {
                 && Dynamics::from_token(token).is_none()
             {
                 parts = tail;
-                let length = position::parse_event_duration(token)
-                    .map_err(|e| Issue(token, D::Position(e.message)))?;
+                let length = self.timed(token, |_, hits| {
+                    position::parse_event_duration_inner(token, hits)
+                })?;
                 Some(length.quarters)
             } else {
                 None
@@ -119,13 +123,13 @@ impl Reader {
             .parameter_identity()
             .and_then(|p| p.schema_path())
             .is_some_and(|p| p.len() == 1 && crate::automation::is_pitch_bend_lane(&p[0]));
-        let step = step(f)?;
+        let step = self.step(f)?;
         let mut points = vec![];
         for row in rows {
             let s = leaf(row)?;
             let tokens = split(s, ' ');
             let mut parts = tokens.as_slice();
-            let (position, head) = content(s, &mut parts)?;
+            let (position, head) = self.content(s, &mut parts)?;
             if position.is_none() && step == StepMode::Follow {
                 return Err(expected(head, "@position or a fixed step"));
             }
@@ -167,7 +171,7 @@ impl Reader {
             mode: f.get("mode", |v| {
                 LaneMode::from_keyword(v).ok_or_else(|| reject(v))
             })?,
-            period: f.get("period", duration)?,
+            period: f.get("period", |v| self.duration(v))?,
             amount: f.get("amount", numeric_value)?,
         })
     }

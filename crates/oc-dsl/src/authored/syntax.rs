@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 #[derive(Debug)]
 pub struct Document<'a> {
     pub project: Project,
+    /// Non-fatal precision and denominator hints in source order.
+    pub warnings: Vec<crate::ParseWarning>,
     pub source: SourceTree<'a>,
 }
 

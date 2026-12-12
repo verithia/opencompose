@@ -5,6 +5,8 @@ use crate::{
     ast::ProjectProperties,
     position::{self, PositionContext},
     source_map::SourceLimits,
+    timing::ClockBuilder,
+    warning::{self, WarningHit},
 };
 use DiagnosticKind as D;
 use std::collections::{HashMap, HashSet};
@@ -24,15 +26,25 @@ pub fn parse_document(source: &str) -> Result<Document<'_>, Diagnostic> {
 }
 pub fn parse_with_limits(text: &str, limits: SourceLimits) -> Result<Document<'_>, Diagnostic> {
     let source = scan(text, limits).map_err(|e| e.locate(text))?;
-    let project = Reader::default()
-        .project(&source.blocks)
-        .map_err(|e| e.locate(text))?;
-    Ok(Document { project, source })
+    let mut reader = Reader {
+        base: text.as_ptr() as usize,
+        ..Reader::default()
+    };
+    let project = reader.project(&source.blocks).map_err(|e| e.locate(text))?;
+    let warnings = warning::finish_strict_warnings(text, reader.warnings);
+    Ok(Document {
+        project,
+        source,
+        warnings,
+    })
 }
 
 #[derive(Default)]
 struct Reader {
     clock: ProjectProperties,
+    timeline: ClockBuilder,
+    base: usize,
+    warnings: Vec<WarningHit>,
     next_id: u64,
     clips: HashMap<String, ClipId>,
     placements: HashMap<String, PlacementId>,
@@ -45,7 +57,7 @@ impl Reader {
         self.next_id
     }
 
-    fn project<'s>(mut self, blocks: &[Line<'s>]) -> Read<'s, Project> {
+    fn project<'s>(&mut self, blocks: &[Line<'s>]) -> Read<'s, Project> {
         let mut p = Project::default();
         let mut groups = vec![];
         let mut tracks = vec![];
@@ -98,7 +110,7 @@ impl Reader {
                     leaf(line)?;
                     p.markers.push(Marker {
                         name: name(n)?,
-                        position: at(pos, PositionContext::Project, Some(&self.clock))?,
+                        position: self.at(pos, PositionContext::Project)?,
                     });
                 }
                 _ => return Err(expected(head, "a section range or marker position")),
@@ -220,13 +232,15 @@ impl Reader {
         if let Some(signature) = clock.time_signature {
             self.clock.time_signature = signature
         }
+        self.timeline =
+            ClockBuilder::base(&self.clock).map_err(|msg| Issue(line.text, D::Position(msg)))?;
         for k in ["time_signature", "tempo", "key"] {
             if let Some(rows) = changes.remove(k) {
                 for row in rows {
                     let (pos, v) = leaf(row)?
                         .split_once(char::is_whitespace)
                         .ok_or_else(|| reject(row.text))?;
-                    let position = at(pos, PositionContext::Project, Some(&self.clock))?;
+                    let position = self.at(pos, PositionContext::Project)?;
                     let value = v.trim();
                     match k {
                         "time_signature" => {
@@ -234,17 +248,27 @@ impl Reader {
                                 numerator,
                                 denominator,
                             } = meter(value)?;
-                            self.clock.time_sig_map.push(TimeSigPoint {
+                            let point = TimeSigPoint {
                                 position,
                                 numerator,
                                 denominator,
-                            });
+                            };
+                            self.timeline
+                                .meter(&point)
+                                .map_err(|msg| Issue(pos, D::Position(msg)))?;
+                            self.clock.time_sig_map.push(point);
                         }
-                        "tempo" => self.clock.tempo_map.push(TempoPoint {
-                            position,
-                            bpm: positive(value)?,
-                            offset_quarters: 0.0,
-                        }),
+                        "tempo" => {
+                            let point = TempoPoint {
+                                position,
+                                bpm: positive(value)?,
+                                offset_quarters: 0.0,
+                            };
+                            self.timeline
+                                .tempo(&point)
+                                .map_err(|msg| Issue(pos, D::Position(msg)))?;
+                            self.clock.tempo_map.push(point);
+                        }
                         _ => clock.key_map.push(KeyPoint {
                             position,
                             key: key(value)?,
@@ -255,14 +279,18 @@ impl Reader {
         }
         clock.time_sig_map.clone_from(&self.clock.time_sig_map);
         clock.tempo_map.clone_from(&self.clock.tempo_map);
-        crate::timing::ProjectClock::new(&self.clock)
-            .map_err(|msg| Issue(line.text, D::Position(msg)))?;
         Ok(())
     }
-    fn range<'s>(&self, s: &'s str) -> Read<'s, ProjectRange> {
+    fn range<'s>(&mut self, s: &'s str) -> Read<'s, ProjectRange> {
         let body = wrapped(s, '[', ']')?;
-        let (start, end) = position::parse_position_range(body, Some(&self.clock))
-            .map_err(|e| Issue(body, D::Position(e.message)))?;
+        let (start, end) = self.timed(body, |reader, hits| {
+            position::parse_position_range_cached(
+                body,
+                Some(&reader.clock),
+                Some(&reader.timeline.clock),
+                hits,
+            )
+        })?;
         let range = ProjectRange { start, end };
         if !self.pass_length(&range, s)?.is_positive() {
             return Err(expected(s, "a positive range"));
@@ -272,15 +300,14 @@ impl Reader {
     fn pass_length<'s>(&self, range: &ProjectRange, token: &'s str) -> Read<'s, Rational> {
         if range.start.time_terms().is_none() && range.end.time_terms().is_none() {
             let q = |pos: &Position| {
-                pos.resolve_musical_exact(Some(&self.clock))
+                pos.resolve_with_map(self.timeline.clock.exact_meters())
                     .map_err(|e| Issue(token, D::Position(e)))
             };
             return q(&range.end)?
                 .checked_sub(q(&range.start)?)
                 .map_err(|_| Issue(token, D::Loop));
         }
-        let clock = crate::timing::ProjectClock::new(&self.clock)
-            .map_err(|e| Issue(token, D::Position(e)))?;
+        let clock = &self.timeline.clock;
         let q = |pos: &Position| {
             clock
                 .quarter_notes_at(pos)

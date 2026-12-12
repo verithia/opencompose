@@ -291,7 +291,9 @@ impl Position {
         &self,
         properties: Option<&ProjectProperties>,
     ) -> Result<Rational, String> {
-        let meters = ExactMeterMap::from_properties(properties);
+        self.resolve_with_map(&ExactMeterMap::from_properties(properties))
+    }
+    pub(crate) fn resolve_with_map(&self, meters: &ExactMeterMap) -> Result<Rational, String> {
         match self.exact.as_deref() {
             None => meters.anchor_quarters(self.bar, self.beat, self.subdivision),
             Some(exact) if exact.anchored => {
@@ -447,6 +449,11 @@ pub struct ExactMeterMap {
     spans: Vec<MeterSpan>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static REBUILT_METER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ExactMeterMap {
     /// Whether a position names a bar start: the anchor has no residual or
     /// elapsed-time term, so a meter change can advance the bar map.
@@ -475,6 +482,8 @@ impl ExactMeterMap {
             signature: base,
         }];
         if let Some(properties) = properties {
+            #[cfg(test)]
+            REBUILT_METER_ROWS.set(REBUILT_METER_ROWS.get() + properties.time_sig_map.len());
             for point in &properties.time_sig_map {
                 let signature = TimeSignature {
                     numerator: point.numerator,
@@ -513,7 +522,27 @@ impl ExactMeterMap {
                 });
             }
         }
+        if !spans.is_sorted_by_key(|span| span.bar) {
+            spans.sort_by_key(|span| span.bar);
+        }
         Self { spans }
+    }
+    pub(crate) fn append_change(
+        &mut self,
+        bar: u32,
+        signature: TimeSignature,
+    ) -> Result<(), String> {
+        let start = self.anchor_quarters(bar, 1, 0)?;
+        if bar == 1 {
+            self.spans[0].signature = signature;
+        } else {
+            self.spans.push(MeterSpan {
+                bar,
+                start,
+                signature,
+            });
+        }
+        Ok(())
     }
 
     /// Build from explicit `(bar, quarter-start, signature)` spans.
@@ -547,7 +576,8 @@ impl ExactMeterMap {
         if bar == 0 {
             return None;
         }
-        self.spans.iter().rev().find(|span| span.bar <= bar)
+        let n = self.spans.partition_point(|span| span.bar <= bar);
+        self.spans.get(n.checked_sub(1)?)
     }
 
     /// Exact quarter position of a legacy/anchored bar, beat and 0..3
@@ -945,6 +975,7 @@ fn validate_anchor_bounds(
     bar_offset: usize,
     beat_offset: usize,
     properties: Option<&ProjectProperties>,
+    meters: &ExactMeterMap,
 ) -> Result<(), PositionError> {
     let base = properties
         .map(|properties| properties.time_signature)
@@ -961,7 +992,6 @@ fn validate_anchor_bounds(
             ),
         ));
     }
-    let meters = ExactMeterMap::from_properties(properties);
     let signature = meters.meter_at_bar(bar).ok_or_else(|| {
         PositionError::new(
             bar_offset,
@@ -1843,6 +1873,15 @@ pub(crate) fn parse_position_inner(
     properties: Option<&ProjectProperties>,
     warnings: &mut Vec<WarningHit>,
 ) -> Result<Position, PositionError> {
+    parse_position_cached(input, context, properties, None, warnings)
+}
+pub(crate) fn parse_position_cached(
+    input: &str,
+    context: PositionContext,
+    properties: Option<&ProjectProperties>,
+    clock: Option<&crate::timing::ProjectClock>,
+    warnings: &mut Vec<WarningHit>,
+) -> Result<Position, PositionError> {
     if input.is_empty() {
         return Err(PositionError::new(0, "expected a position"));
     }
@@ -1893,7 +1932,15 @@ pub(crate) fn parse_position_inner(
         let beat = beat_text
             .parse::<u32>()
             .map_err(|_| PositionError::new(leading_digits + 1, "beat number is too large"))?;
-        validate_anchor_bounds(bar, beat, 0, leading_digits + 1, properties)?;
+        let map;
+        let meters = match clock {
+            Some(clock) => clock.exact_meters(),
+            None => {
+                map = ExactMeterMap::from_properties(properties);
+                &map
+            }
+        };
+        validate_anchor_bounds(bar, beat, 0, leading_digits + 1, properties, meters)?;
         if bytes.get(beat_cursor) == Some(&b':') {
             let third = &input[beat_cursor + 1..];
             let suggestion = if third.is_empty() || third.bytes().all(|byte| byte == b'0') {
@@ -1937,7 +1984,6 @@ pub(crate) fn parse_position_inner(
         } else {
             (Rational::zero(), ExactDecimal::zero(), false, None)
         };
-        let meters = ExactMeterMap::from_properties(properties);
         let anchor_quarters = meters
             .anchor_quarters(bar, beat, 0)
             .map_err(|message| PositionError::new(leading_digits, message))?;
@@ -1973,7 +2019,7 @@ pub(crate) fn parse_position_inner(
             authored: authored.map(String::into_boxed_str),
         };
         if has_time {
-            validate_time_position(&position, properties)?;
+            validate_time_position(&position, properties, clock)?;
         }
         return Ok(position);
     }
@@ -2106,7 +2152,7 @@ pub(crate) fn parse_position_inner(
         authored: Some(authored.into_boxed_str()),
     };
     if has_time && has_musical && context != PositionContext::Clip {
-        validate_time_position(&position, properties)?;
+        validate_time_position(&position, properties, clock)?;
     }
     Ok(position)
 }
@@ -2117,7 +2163,16 @@ pub(crate) fn parse_position_inner(
 fn validate_time_position(
     position: &Position,
     properties: Option<&ProjectProperties>,
+    clock: Option<&crate::timing::ProjectClock>,
 ) -> Result<(), PositionError> {
+    if let Some(clock) = clock
+        && properties.is_some_and(|p| !p.tempo_map.is_empty())
+    {
+        return clock
+            .quarter_notes_at(position)
+            .map(|_| ())
+            .map_err(|message| PositionError::new(0, message));
+    }
     if let Some(properties) = properties
         && !properties.tempo_map.is_empty()
     {
@@ -2132,9 +2187,16 @@ fn validate_time_position(
         return Ok(());
     };
     let musical = if exact.anchored {
-        let anchor = ExactMeterMap::from_properties(properties)
-            .anchor_quarters(position.bar, position.beat, 0)
-            .map_err(|message| PositionError::new(0, message))?;
+        let map;
+        let anchor = match clock {
+            Some(clock) => clock.exact_meters(),
+            None => {
+                map = ExactMeterMap::from_properties(properties);
+                &map
+            }
+        }
+        .anchor_quarters(position.bar, position.beat, 0)
+        .map_err(|message| PositionError::new(0, message))?;
         anchor
             .checked_add(exact.musical)
             .map_err(|error| PositionError::new(0, error.message))?
@@ -2316,6 +2378,14 @@ pub(crate) fn parse_position_range_inner(
     properties: Option<&ProjectProperties>,
     warnings: &mut Vec<WarningHit>,
 ) -> Result<(Position, Position), PositionError> {
+    parse_position_range_cached(body, properties, None, warnings)
+}
+pub(crate) fn parse_position_range_cached(
+    body: &str,
+    properties: Option<&ProjectProperties>,
+    clock: Option<&crate::timing::ProjectClock>,
+    warnings: &mut Vec<WarningHit>,
+) -> Result<(Position, Position), PositionError> {
     if body.is_empty() {
         return Err(PositionError::new(0, "expected a range"));
     }
@@ -2370,10 +2440,11 @@ pub(crate) fn parse_position_range_inner(
         ));
     }
     let mut start_warnings = Vec::new();
-    let start = parse_position_inner(
+    let start = parse_position_cached(
         start_text,
         PositionContext::Project,
         properties,
+        clock,
         &mut start_warnings,
     )
     .map_err(|error| PositionError {
@@ -2385,10 +2456,11 @@ pub(crate) fn parse_position_range_inner(
         return Ok((start.clone(), start));
     }
     let mut end_warnings = Vec::new();
-    let end = parse_position_inner(
+    let end = parse_position_cached(
         end_text,
         PositionContext::Project,
         properties,
+        clock,
         &mut end_warnings,
     )
     .map_err(|error| PositionError {
@@ -3074,5 +3146,34 @@ mod tests {
             .unwrap();
         assert_eq!(at120, Rational::new(101, 25).unwrap());
         assert_eq!(at60, Rational::new(201, 50).unwrap());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn authored_meter_history_has_bounded_rebuild_cost() {
+    use std::fmt::Write;
+    for count in [100, 800] {
+        let mut input = String::from("@project\n  time_signature: 4/4\n");
+        for n in 2..=count + 1 {
+            let signature = if n % 2 == 0 { "3/4" } else { "4/4" };
+            writeln!(input, "    @{n}:1 {signature}").unwrap();
+        }
+        for n in 1..=count {
+            writeln!(input, "@marker m{n} @{n}:3+8th").unwrap();
+        }
+        input.push_str("@track t\n  clip: c [2:1 - 4:1], loop: x2\n");
+        REBUILT_METER_ROWS.set(0);
+        let p = crate::authored::parse(&input).unwrap();
+        assert_eq!(
+            p.tracks[0].placements[0].loop_length,
+            Some(crate::authored::PlaybackLength::Quarters(
+                crate::units::Rational::new(14, 1).unwrap()
+            ))
+        );
+        let work = REBUILT_METER_ROWS.get();
+        assert!(work <= 2 * count, "rebuilt {work} rows for {count} changes");
+        input.push_str("@marker bad @2:4\n");
+        assert!(crate::authored::parse(&input).is_err());
     }
 }
