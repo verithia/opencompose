@@ -767,3 +767,50 @@ fn full_midi_port_preserves_each_unconfigured_source_channel() {
         roundtrip_messages(&events, split);
     }
 }
+
+#[test]
+fn per_note_export_checks_only_selected_sounding_placements() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("selection.ocp");
+    let output = temp.path().join("selected.mid");
+    let text = "@preset piano | source: soundfont, program: 0\n@track straight\n  @clip plain [0 - 4]\n    - i | preset: piano\n      @0 C4 q\n@track altered\n  @clip bent [0 - 4]\n    - i | preset: piano\n      @0 A4 q bend=50ct\n";
+    std::fs::write(&source, text).unwrap();
+    let export = |extra: &[&str]| {
+        let mut args = vec!["midi", "export", path(&source), "--out", path(&output)];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    let selected = export(&["--tracks", "0"]);
+    assert!(
+        selected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    let bytes = std::fs::read(&output).unwrap();
+    let keys = Smf::parse(&bytes)
+        .unwrap()
+        .tracks
+        .iter()
+        .flatten()
+        .filter_map(|e| match e.kind {
+            TrackEventKind::Midi {
+                message: MidiMessage::NoteOn { key, .. },
+                ..
+            } => Some(key.as_int()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(keys, [60]);
+    for extra in [&["--tracks", "1"][..], &["--tracks", "0-1"], &[]] {
+        let failed = export(extra);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("bend"));
+        assert_eq!(std::fs::read(&output).unwrap(), bytes);
+    }
+    std::fs::write(
+        &source,
+        text.replace("@track altered", "@track altered | mute"),
+    )
+    .unwrap();
+    assert!(export(&[]).status.success());
+}

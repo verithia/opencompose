@@ -4,41 +4,61 @@
 use anyhow::{Result, bail, ensure};
 use oc_dsl::{
     ast::{self, AutomationLane, AutomationPoint, ControllerKind, ParamValue, PitchBendValue},
-    authored::{ClipContent, EventKind, PlacedContent, Project, lowering::Instance},
+    authored::{
+        ClipContent, EventKind, PlacedContent, PlacementId, Project,
+        lowering::{Instance, Schedule},
+    },
     controller::BendInterval,
     position::Position,
 };
+use oc_engine::midi::ExportScope;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub fn for_export(document: &Project, ppq: u16) -> Result<ast::Project> {
-    // The SMF exporter writes channel lanes, not per-note performance.
-    // Check original events before the score adapter can flatten them.
-    for clip in document.definitions() {
-        let ClipContent::Instrument(content) = &clip.content else {
-            continue;
-        };
-        for instrument in &content.instruments {
-            for event in &instrument.events {
-                let (EventKind::Notes { performance, .. } | EventKind::Hits { performance, .. }) =
-                    &event.kind
-                else {
-                    continue;
-                };
-                let unsupported = if performance.bend.is_some() {
-                    "bend"
-                } else if !performance.expression.is_empty() {
-                    "expression"
-                } else if performance.articulation.is_some() {
-                    "articulation"
-                } else {
-                    continue;
-                };
-                bail!(
-                    "MIDI export cannot preserve per-note {unsupported} on '{}.{}'",
-                    clip.name,
-                    instrument.name
-                );
+pub fn for_export(
+    document: &Project,
+    ppq: u16,
+    requested: ExportScope,
+) -> Result<(ast::Project, ExportScope)> {
+    let rows = match requested {
+        ExportScope::Project => 0..document.tracks.len(),
+        ExportScope::Track(i) => i..i.saturating_add(1),
+        ExportScope::Tracks { start, end } => start..end,
+    };
+    let selected = document
+        .tracks
+        .get(rows)
+        .ok_or_else(|| anyhow::anyhow!("Unknown playlist row"))?;
+    let placements: HashSet<_> = selected
+        .iter()
+        .flat_map(|row| row.placements.iter().map(|p| p.id))
+        .collect();
+    let plan = document.schedule()?;
+    // The writer supports channel lanes. Only guard performances that
+    // actually sound in the selected rows and placement windows.
+    for instance in plan.instances.values() {
+        for event in &instance.events {
+            if !placements.contains(&event.placement) {
+                continue;
             }
+            let (EventKind::Notes { performance, .. } | EventKind::Hits { performance, .. }) =
+                &event.event.kind
+            else {
+                continue;
+            };
+            let unsupported = if performance.bend.is_some() {
+                "bend"
+            } else if !performance.expression.is_empty() {
+                "expression"
+            } else if performance.articulation.is_some() {
+                "articulation"
+            } else {
+                continue;
+            };
+            bail!(
+                "MIDI export cannot preserve per-note {unsupported} on '{}.{}'",
+                instance.clip.name,
+                instance.instrument.name
+            );
         }
     }
     let mut score = match document.lower() {
@@ -46,7 +66,7 @@ pub fn for_export(document: &Project, ppq: u16) -> Result<ast::Project> {
         Err(oc_dsl::authored::lowering::LowerError::NotYetPlayable {
             form: oc_dsl::error::PlaybackGap::ControllerEvent,
             ..
-        }) => with_controllers(document, ppq)?,
+        }) => with_controllers(document, &plan, ppq)?,
         Err(error) => return Err(error.into()),
     };
     // The engine's SMF writer reads a program from track setup. Its
@@ -68,25 +88,21 @@ pub fn for_export(document: &Project, ppq: u16) -> Result<ast::Project> {
             track.instrument = ast::InstrumentPath::new("midi", "out");
         }
     }
-    Ok(score)
+    let scope = if matches!(requested, ExportScope::Project) {
+        ExportScope::Project
+    } else {
+        selection(&plan, &score, &placements)?
+    };
+    Ok((score, scope))
 }
 
 /// The SMF writer selects playback sources. Resolve playlist rows through
 /// stable placement IDs before turning the selected instances into a range.
-pub fn selection(
-    document: &Project,
+fn selection(
+    plan: &Schedule<'_>,
     score: &ast::Project,
-    rows: std::ops::Range<usize>,
-) -> Result<oc_engine::midi::ExportScope> {
-    use oc_engine::midi::ExportScope;
-    let Some(selected) = document.tracks.get(rows) else {
-        bail!("Unknown playlist row")
-    };
-    let placements: HashSet<_> = selected
-        .iter()
-        .flat_map(|row| row.placements.iter().map(|p| p.id))
-        .collect();
-    let plan = document.schedule()?;
+    placements: &HashSet<PlacementId>,
+) -> Result<ExportScope> {
     let mut chosen = Vec::new();
     for (index, track) in score.tracks.iter().enumerate() {
         let Some(instance) = plan.instances.get(&track.name) else {
@@ -123,8 +139,7 @@ pub fn selection(
     })
 }
 
-fn with_controllers(document: &Project, ppq: u16) -> Result<ast::Project> {
-    let plan = document.schedule()?;
+fn with_controllers(document: &Project, plan: &Schedule<'_>, ppq: u16) -> Result<ast::Project> {
     let mut notes = document.clone();
     let mut windows = HashMap::new();
     for p in document.tracks.iter().flat_map(|t| &t.placements) {

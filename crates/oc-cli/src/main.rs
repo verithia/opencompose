@@ -2661,21 +2661,11 @@ fn export_midi_file(
     json_report: bool,
 ) -> Result<()> {
     let document = project::read(input)?;
-    let project = midi_project::for_export(&document, ppq)?;
-    use oc_engine::midi::ExportScope;
-    let scope = match tracks
+    let scope = tracks
         .map(parse_track_scope)
         .transpose()?
-        .unwrap_or(ExportScope::Project)
-    {
-        ExportScope::Project => ExportScope::Project,
-        ExportScope::Track(i) => {
-            midi_project::selection(&document, &project, i..i.saturating_add(1))?
-        }
-        ExportScope::Tracks { start, end } => {
-            midi_project::selection(&document, &project, start..end)?
-        }
-    };
+        .unwrap_or(oc_engine::midi::ExportScope::Project);
+    let (project, scope) = midi_project::for_export(&document, ppq, scope)?;
     let options = oc_engine::midi::ExportOptions {
         format,
         ppq,
