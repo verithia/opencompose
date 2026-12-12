@@ -50,7 +50,10 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
             message: format!("project clock: {message}"),
         })?;
     let selected = selected_tracks(project, &options.scope)?;
-    let channels = assign_channels(project, &selected, &options.channels)?;
+    let mut channels = assign_channels(project, &selected, &options.channels)?;
+    // Overrides outside the selection can reserve channels in the allocator,
+    // but cannot supply setup or automation to the file.
+    channels.retain(|index, _| selected.binary_search(index).is_ok());
     let mut losses = LossBook::default();
     let mut bends = bend::plan(project, &channels, &clock, options.ppq, &mut losses)?;
     let mut payloads = Vec::with_capacity(selected.len());

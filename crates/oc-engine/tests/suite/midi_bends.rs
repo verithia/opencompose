@@ -736,3 +736,36 @@ fn unsplit_single_wheel_warns_when_another_channel_plays_straight() {
     assert_receivers(&result.project, 0, 2.0, &[]);
     assert_receivers(&result.project, 1, 2.0, &[1.0]);
 }
+
+#[test]
+fn excluded_channel_override_cannot_take_ownership_of_selected_bends() {
+    let options = ExportOptions {
+        scope: ExportScope::Track(1),
+        channels: vec![ChannelAssignment {
+            track: 0,
+            channel: 1,
+        }],
+        ..Default::default()
+    };
+    for time in ["1:1", "1:2"] {
+        let project = two_tracks(time, "-50ct");
+        let file = export_smf(&project, &options).unwrap();
+        assert!(
+            !file
+                .report
+                .losses
+                .iter()
+                .any(|loss| loss.kind == LossKind::Automation)
+        );
+        let events = wire_events(&project, &options);
+        let wheels: Vec<_> = events
+            .iter()
+            .filter_map(|(_, ch, message)| match message {
+                MidiMessage::PitchBend { bend } => Some((*ch, bend.as_int())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(wheels, [(0, -2048)]);
+        assert!(!events.iter().any(|(_,_,message)|matches!(message,MidiMessage::Controller{controller,..} if controller.as_int()==6)));
+    }
+}
