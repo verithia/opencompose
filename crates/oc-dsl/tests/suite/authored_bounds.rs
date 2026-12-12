@@ -372,3 +372,34 @@ fn band_frequency_is_a_scalar_on_the_wire() {
     nested["Band"]["frequency"] = band;
     assert!(serde_json::from_value::<Value>(nested).is_err());
 }
+
+#[test]
+fn wide_tuplets_retain_the_whole_atom() {
+    for (expression, num, den) in [
+        ("2q3:2~1/1000q~1/1001q", 4010003, 3003000),
+        ("999999q5:4", 3999996, 5),
+        ("2qt~1/1000q~1/1001q", 4010003, 3003000),
+        ("2*q.3:2", 2, 1),
+        ("2.5q.t", 5, 2),
+        ("1/3q.7:5", 5, 14),
+    ] {
+        let length = parse_event_duration(expression).unwrap();
+        let expected = oc_dsl::units::Rational::new(num, den).unwrap();
+        assert_eq!(length.quarters, expected);
+        let spelling = length.authored.unwrap();
+        assert_eq!(
+            parse_event_duration(&spelling).unwrap().quarters,
+            expected,
+            "{spelling}"
+        );
+        let project = cycle(&format!(
+            "@clip melody\n  - i | preset: p\n    C4 {expression}"
+        ));
+        assert_eq!(
+            project.clips[0].extent().unwrap(),
+            Extent::Musical(expected)
+        );
+    }
+    let ordinary = cycle("@clip melody\n  - i | preset: p\n    C4 2q3:2");
+    assert!(serialize(&ordinary).contains("C4 4/3q"));
+}

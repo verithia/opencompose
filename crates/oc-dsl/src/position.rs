@@ -2790,17 +2790,15 @@ fn parse_duration_atom(
         .and_then(|value| dotted(value, dots))
         .map_err(|error| PositionError::new(start, error.message))?;
     let mut quarters = base;
+    // Only the unit is normalized. The prefix can be a decimal, a fraction
+    // or an explicit multiplier, and dots belong to the base of the tuplet.
     let mut normalized = (canonical_unit != raw_unit).then(|| {
-        if coefficient == Rational::from_i128(1) {
-            format!("{}{}", canonical_unit, ".".repeat(usize::from(dots)))
-        } else {
-            format!(
-                "{}*{}{}",
-                coefficient,
-                canonical_unit,
-                ".".repeat(usize::from(dots))
-            )
-        }
+        format!(
+            "{}{}{}",
+            &token[start..cursor],
+            canonical_unit,
+            ".".repeat(usize::from(dots))
+        )
     });
     // Tuplet `q3:2` or `qt`.
     if let Some(byte) = bytes.get(end) {
@@ -2817,10 +2815,9 @@ fn parse_duration_atom(
                 .checked_mul(triplet)
                 .map_err(|error| PositionError::new(end, error.message))?;
             end += 1;
-            normalized = Some(format!(
-                "{}t",
-                normalized.as_deref().unwrap_or(raw_unit.as_str())
-            ));
+            if let Some(spelling) = &mut normalized {
+                spelling.push('t');
+            }
         } else if byte.is_ascii_digit() {
             // `q3:2`
             let colon_start = end;
@@ -2855,7 +2852,7 @@ fn parse_duration_atom(
                         .map_err(|error| PositionError::new(colon_start, error.message))?;
                     normalized = Some(format!(
                         "{}{}:{}",
-                        normalized.as_deref().unwrap_or(raw_unit.as_str()),
+                        normalized.as_deref().unwrap_or(&token[start..end]),
                         n,
                         m
                     ));
