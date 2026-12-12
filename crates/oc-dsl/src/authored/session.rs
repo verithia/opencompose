@@ -82,6 +82,9 @@ fn check_address(a: &Address) -> Check {
 
 impl Project {
     pub(super) fn check_session(&self) -> Check {
+        self.checked_last_id().map(|_| ())
+    }
+    pub(super) fn checked_last_id(&self) -> Result<u64, &'static str> {
         self.check_clock()?;
         let lengths = &self.length_spellings;
         let mut ids = Ids::default();
@@ -319,7 +322,7 @@ impl Project {
                 }
             }
         }
-        Ok(())
+        Ok(ids.0.into_iter().max().unwrap_or_default())
     }
 }
 

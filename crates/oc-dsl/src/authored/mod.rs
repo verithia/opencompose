@@ -737,3 +737,4 @@ impl DeviceKind {
 mod window;
 pub use window::WindowError;
 pub mod lowering;
+pub mod ops;

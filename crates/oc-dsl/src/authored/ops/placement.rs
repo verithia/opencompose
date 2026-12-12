@@ -1,0 +1,292 @@
+use super::*;
+
+pub(super) fn affected(
+    p: &Project,
+    id: PlacementId,
+    operation: GroupOperation,
+    scope: Scope,
+) -> Result<BTreeSet<PlacementId>> {
+    p.locate(id)?;
+    let mut result = BTreeSet::from([id]);
+    if scope == Scope::Linked {
+        let mut adjacent = BTreeMap::<PlacementId, Vec<usize>>::new();
+        for (index, g) in p
+            .placement_groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.linked_operations.contains(&operation))
+        {
+            for member in &g.members {
+                adjacent.entry(*member).or_default().push(index)
+            }
+        }
+        let mut queue = vec![id];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = queue.pop() {
+            for index in adjacent.remove(&id).unwrap_or_default() {
+                if visited.insert(index) {
+                    for member in &p.placement_groups[index].members {
+                        if result.insert(*member) {
+                            queue.push(*member)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Change {
+    Move(TrackId),
+    Resize,
+    Trim,
+}
+
+fn position(q: Rational) -> Result<Position> {
+    if q.is_negative() {
+        return Err(EditError::Invalid);
+    }
+    Ok(Position::from_quarters(q))
+}
+
+impl Clock {
+    fn shift_offset(
+        &self,
+        p: &Placement,
+        start: Rational,
+        retained: Rational,
+    ) -> Result<ClipOffset> {
+        let offset = match p.offset {
+            Some(ClipOffset::Seconds(value)) => {
+                let elapsed = self.seconds(retained)? - self.seconds(start)?;
+                // Resolve the integrated clock first, then quantize once at the
+                // elapsed-time vocabulary's microsecond precision.
+                let delta = ExactDecimal::new((elapsed * 1_000_000.0).round() as i128, 6)
+                    .ok_or(EditError::Invalid)?;
+                let adjusted = value.checked_add(delta)?;
+                if adjusted.is_negative() {
+                    return Err(EditError::Invalid);
+                }
+                ClipOffset::Seconds(adjusted)
+            }
+            _ => {
+                let origin = self.origin(start, p.offset)?;
+                let adjusted = retained.checked_sub(origin)?;
+                if adjusted.is_negative() {
+                    return Err(EditError::Invalid);
+                }
+                ClipOffset::Quarters(adjusted)
+            }
+        };
+        Ok(offset)
+    }
+}
+
+impl Candidate {
+    pub(super) fn shift(
+        &mut self,
+        id: PlacementId,
+        change: Change,
+        at: &Position,
+        scope: Scope,
+    ) -> Result<()> {
+        let project = &mut self.snapshot.project;
+        let clock = &self.clock;
+        let (row, index) = project.locate(id)?;
+        let source = &project.tracks[row].placements[index];
+        let anchor = if matches!(change, Change::Resize) {
+            &source.pass.end
+        } else {
+            &source.pass.start
+        };
+        let delta = clock.at(at)?.checked_sub(clock.at(anchor)?)?;
+        let operation = if matches!(change, Change::Move(_)) {
+            GroupOperation::Move
+        } else {
+            GroupOperation::Range
+        };
+        let affected = affected(project, id, operation, scope)?;
+        for p in project
+            .tracks
+            .iter_mut()
+            .flat_map(|t| &mut t.placements)
+            .filter(|p| affected.contains(&p.id))
+        {
+            let (start, period, _) = clock.span(p)?;
+            let end = start.checked_add(period)?;
+            let adjusted = if p.id == id {
+                at.clone()
+            } else if matches!(change, Change::Resize) {
+                position(end.checked_add(delta)?)?
+            } else {
+                position(start.checked_add(delta)?)?
+            };
+            match change {
+                Change::Move(_) => {
+                    p.pass.start = adjusted;
+                    p.pass.end = position(end.checked_add(delta)?)?;
+                }
+                Change::Resize => p.pass.end = adjusted,
+                Change::Trim => {
+                    p.offset = Some(clock.shift_offset(p, start, start.checked_add(delta)?)?);
+                    p.pass.start = adjusted;
+                }
+            }
+            clock.span(p)?;
+        }
+        if let Change::Move(to) = change
+            && project.tracks[row].id != to
+        {
+            let placement = project.tracks[row].placements.remove(index);
+            project
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == to)
+                .ok_or(EditError::Target)?
+                .placements
+                .push(placement);
+        }
+        Ok(())
+    }
+
+    pub(super) fn repeat(&mut self, id: PlacementId, total: Repeat) -> Result<()> {
+        let p = self.snapshot.project.placed_mut(id)?;
+        p.loop_length = match total {
+            Repeat::Once => None,
+            Repeat::Length(length) => Some(length),
+            Repeat::Count(count) => {
+                let (_, period, _) = self.clock.span(p)?;
+                if count == 0 || i128::from(count) > crate::units::MAX_COEFFICIENT {
+                    return Err(EditError::Invalid);
+                }
+                Some(PlaybackLength::Quarters(
+                    period.checked_mul(Rational::from_i128(i128::from(count)))?,
+                ))
+            }
+        };
+        self.clock.span(p)?;
+        Ok(())
+    }
+
+    pub(super) fn split(
+        &mut self,
+        id: PlacementId,
+        at: &Position,
+        right_name: Option<String>,
+    ) -> Result<()> {
+        let doc = &mut self.snapshot.project;
+        if let Some(name) = doc.placed(id)?.name.clone() {
+            let mut conflict = None;
+            doc.visit_routes(|r| {
+                if matches!(&r.scope,Some(RouteScope::Placement(n)) if *n==name) {
+                    conflict = Some(Dependency::Sidechain {
+                        destination: r.destination.clone(),
+                        scope: r.scope.clone().unwrap_or_default(),
+                        name: r.name.clone(),
+                    });
+                }
+            });
+            if let Some(dep) = conflict {
+                return Err(EditError::Dependency(Box::new(dep)));
+            }
+        }
+        if matches!(doc.placed(id)?.content, PlacedContent::Inline(_)) {
+            doc.share(id)?
+        }
+        let (t, i) = doc.locate(id)?;
+        let left = &mut doc.tracks[t].placements[i];
+        let (start, period, total) = self.clock.span(left)?;
+        let split = self.clock.at(at)?;
+        let length = split.checked_sub(start)?;
+        let remaining = total.checked_sub(length)?;
+        if !length.is_positive() || !remaining.is_positive() {
+            return Err(EditError::Invalid);
+        }
+        if left.fades.crossfade.is_some() {
+            return Err(EditError::LoopWindow);
+        }
+        let ratio = length.checked_div(period)?;
+        let phase = length.checked_sub(
+            period.checked_mul(Rational::from_i128(ratio.numerator() / ratio.denominator()))?,
+        )?;
+        let mut right = left.clone();
+        right.id = PlacementId(self.ids.next()?);
+        right.name = right_name;
+        right.pass.start = at.clone();
+        if phase.is_zero() {
+            right.pass.end = position(split.checked_add(period)?)?;
+            right.loop_length = Some(PlaybackLength::Quarters(remaining));
+        } else {
+            // A partial first pass followed by a wrap needs a third window.
+            // A single right placement cannot express two different offsets.
+            if remaining > period.checked_sub(phase)? {
+                return Err(EditError::LoopWindow);
+            }
+            right.offset = Some(
+                self.clock
+                    .shift_offset(left, split.checked_sub(phase)?, split)?,
+            );
+            right.pass.end = position(split.checked_add(remaining)?)?;
+            right.loop_length = None;
+        }
+        if length <= period {
+            left.pass.end = at.clone();
+            left.loop_length = None;
+        } else {
+            left.loop_length = Some(PlaybackLength::Quarters(length))
+        }
+        left.fades.fade_out = None;
+        left.fades.fade_out_curve = None;
+        right.fades.fade_in = None;
+        right.fades.fade_in_curve = None;
+        doc.tracks[t].placements.insert(i + 1, right);
+        Ok(())
+    }
+
+    pub(super) fn duplicate(
+        &mut self,
+        id: PlacementId,
+        delta: Rational,
+        scope: Scope,
+    ) -> Result<()> {
+        let doc = &mut self.snapshot.project;
+        let set = affected(doc, id, GroupOperation::Duplicate, scope)?;
+        let mut copies = BTreeMap::new();
+        for id in &set {
+            let (row, i) = doc.locate(*id)?;
+            let mut copy = doc.tracks[row].placements[i].clone();
+            copy.id = PlacementId(self.ids.next()?);
+            copies.insert(*id, copy.id);
+            if let Some(s) = &mut copy.name {
+                *s = format!("{s}_{}", copy.id.0)
+            }
+            if let PlacedContent::Inline(c) = &mut copy.content {
+                let name = format!("{}_{}", c.name, copy.id.0);
+                doc.copy_clip(c, &name, &mut self.ids)?;
+            }
+            for end in [&mut copy.pass.start, &mut copy.pass.end] {
+                *end = position(self.clock.at(end)?.checked_add(delta)?)?;
+            }
+            doc.tracks[row].placements.push(copy)
+        }
+        if scope == Scope::Linked {
+            let mut groups = vec![];
+            for g in &doc.placement_groups {
+                if g.linked_operations.contains(&GroupOperation::Duplicate)
+                    && g.members.iter().any(|id| set.contains(id))
+                {
+                    let mut group = g.clone();
+                    group.id = GroupId(self.ids.next()?);
+                    group.name = format!("{}_{}", group.name, group.id.0);
+                    group.members = group.members.iter().map(|id| copies[id]).collect();
+                    groups.push(group)
+                }
+            }
+            doc.placement_groups.extend(groups)
+        }
+        self.snapshot.selection = copies.into_values().collect();
+        Ok(())
+    }
+}

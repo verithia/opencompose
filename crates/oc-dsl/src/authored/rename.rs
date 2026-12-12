@@ -105,15 +105,7 @@ impl Project {
         Ok(())
     }
 
-    fn visit_clip_references(&mut self, mut visit: impl FnMut(&mut String)) {
-        fn address_symbol(target: &mut Address) -> Option<&mut String> {
-            match target {
-                Address::ClipParameter { clip, .. }
-                | Address::ClipMix { clip, .. }
-                | Address::ClipOutputEffect { clip, .. } => Some(clip),
-                _ => None,
-            }
-        }
+    pub(super) fn visit_clip_references(&mut self, mut visit: impl FnMut(&mut String)) {
         for c in self.definitions_mut() {
             let reference = match &mut c.content {
                 ClipContent::Automation(a) => address_symbol(&mut a.target),
@@ -162,7 +154,7 @@ impl Project {
                 }),
         )
     }
-    fn definitions_mut(&mut self) -> impl Iterator<Item = &mut ClipDefinition> {
+    pub(super) fn definitions_mut(&mut self) -> impl Iterator<Item = &mut ClipDefinition> {
         self.clips.iter_mut().chain(
             self.tracks
                 .iter_mut()
@@ -173,10 +165,13 @@ impl Project {
                 }),
         )
     }
-    fn visit_routes(&mut self, mut visit: impl FnMut(&mut Route)) {
+    pub(super) fn visit_routes(&mut self, mut visit: impl FnMut(&mut Route)) {
+        self.route_lists(|routes| routes.iter_mut().for_each(&mut visit))
+    }
+    pub(super) fn route_lists(&mut self, mut visit: impl FnMut(&mut Vec<Route>)) {
         let mut mix = |m: &mut OutputMix| {
             if let AuthoredRoutes::Explicit(routes) = &mut m.routes {
-                routes.iter_mut().for_each(&mut visit)
+                visit(routes)
             }
         };
         for bus in &mut self.buses {
@@ -196,5 +191,13 @@ impl Project {
                 ClipContent::Automation(_) => {}
             }
         }
+    }
+}
+pub(super) fn address_symbol(target: &mut Address) -> Option<&mut String> {
+    match target {
+        Address::ClipParameter { clip, .. }
+        | Address::ClipMix { clip, .. }
+        | Address::ClipOutputEffect { clip, .. } => Some(clip),
+        _ => None,
     }
 }
