@@ -38,7 +38,8 @@ fn median<T>(mut run: impl FnMut() -> T) -> Duration {
 
 struct Timings {
     parse: Duration,
-    validate: Duration,
+    session: Duration,
+    semantic: Duration,
 }
 
 fn measure(name: &str, text: &str) -> Timings {
@@ -47,14 +48,26 @@ fn measure(name: &str, text: &str) -> Timings {
     let parse = median(|| parse_document(black_box(text)).unwrap());
     let map =
         median(|| crate::source_map::SourceMap::new(black_box(text), Default::default()).unwrap());
-    let validate = median(|| black_box(p).check_session().unwrap());
+    let session = median(|| black_box(p).check_session().unwrap());
+    let findings = validate(&doc);
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.severity() == validation::Severity::Warning),
+        "unexpected semantic findings: {findings:?}"
+    );
+    let semantic = median(|| validate(black_box(&doc)));
     let resolve = median(|| black_box(p).resolve_schedule().unwrap());
     let format = median(|| serialize(black_box(p)));
     println!(
-        "warm median of 7, {name} / {} bytes: parse+map {parse:?} (map alone {map:?}), resolve schedule {resolve:?}, validate session {validate:?}, format {format:?}",
+        "warm median of 7, {name} / {} bytes: parse+map {parse:?} (map alone {map:?}), resolve schedule {resolve:?}, session checks {session:?}, semantic validation {semantic:?}, format {format:?}",
         text.len()
     );
-    Timings { parse, validate }
+    Timings {
+        parse,
+        session,
+        semantic,
+    }
 }
 
 fn generated(rows: usize) -> Timings {
@@ -113,5 +126,6 @@ fn authored_session_growth() {
     let large = generated(64);
     // Four times the notes, placements and groups share the score growth budget.
     assert!(large.parse <= medium.parse * 10);
-    assert!(large.validate <= medium.validate * 10);
+    assert!(large.session <= medium.session * 10);
+    assert!(large.semantic <= medium.semantic * 10);
 }
