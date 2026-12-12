@@ -16,7 +16,7 @@ pub(super) fn positive(s: &str) -> Read<'_, f64> {
 }
 pub(super) fn pan(s: &str) -> Read<'_, f64> {
     let n = number(s)?;
-    if (-1.0..=1.0).contains(&n) {
+    if valid_pan(n) {
         Ok(n)
     } else {
         Err(expected(s, "pan in -1..1"))

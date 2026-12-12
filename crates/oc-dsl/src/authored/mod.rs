@@ -742,3 +742,7 @@ pub mod validation;
 /// Combined source warning and semantic diagnostic budget per document.
 pub const MAX_DIAGNOSTICS: usize = 4096;
 pub use validation::validate;
+
+fn valid_pan(value: f64) -> bool {
+    (-1.0..=1.0).contains(&value)
+}

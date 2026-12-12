@@ -851,3 +851,82 @@ fn controller_aliases_are_scoped_to_their_receiver() {
         assert_eq!(parse(&serialize(&doc.project)).unwrap(), doc.project);
     }
 }
+
+#[test]
+fn mix_points_use_the_target_unit_domain() {
+    for (target, valid, bad, domain) in [
+        (
+            "bus(b).pan",
+            ["-1", "1", "0.999"],
+            ["-1.01", "2", "50%"],
+            ValueDomain::Pan,
+        ),
+        (
+            "master.vol",
+            ["-3dB", "0%", "-inf"],
+            ["440Hz", "-1%", "1s"],
+            ValueDomain::Level,
+        ),
+        (
+            "bus(b).to(master)",
+            ["0dB", "100%", "120%"],
+            ["1st", "-2%", "-0.5"],
+            ValueDomain::Level,
+        ),
+    ] {
+        let source =
+            |n: &str| format!("@bus b\n@clip lane | automation: {target}\n  @1 {n} curve=linear");
+        for n in valid {
+            assert!(
+                validate(&parse_document(&source(n)).unwrap()).is_empty(),
+                "{target} {n}"
+            );
+        }
+        for n in bad {
+            let f = one(&source(n), "authored.invalid_value", "lane", n);
+            assert!(
+                matches!(f.kind,FindingKind::InvalidValue{domain:actual,subject:ValueSubject::Automation{..}} if actual==domain)
+            );
+        }
+    }
+}
+
+#[test]
+fn hosted_values_use_normalized_numbers_or_physical_units() {
+    for (template, owner) in [
+        (
+            "@preset p | source: clap\n  params: {\"A\"#2: 1, \"B\"#7: VALUE}",
+            "p",
+        ),
+        (
+            "@bus b\n  effects:\n    - x | plugin(\"test\"): \"Gain\"#7=VALUE",
+            "b",
+        ),
+        (
+            "@preset p | source: vst3\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: clip(c).x.\"Gain\"#7\n  @1 VALUE",
+            "lane",
+        ),
+    ] {
+        for value in ["0", "0.999", "1", "0%", "100%", "440Hz", "4s", "3dB"] {
+            let s = template.replace("VALUE", value);
+            let doc = parse_document(&s).unwrap();
+            assert!(validate(&doc).is_empty(), "{s}");
+            assert!(doc.project.validate().is_empty());
+        }
+        for value in ["1.5", "1.0001", "-0.01", "-1%", "100.01%"] {
+            let f = one(
+                &template.replace("VALUE", value),
+                "authored.invalid_value",
+                owner,
+                value,
+            );
+            assert!(matches!(
+                f.kind,
+                FindingKind::InvalidValue {
+                    domain: ValueDomain::Hosted,
+                    ..
+                }
+            ));
+        }
+    }
+}

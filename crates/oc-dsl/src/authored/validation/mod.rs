@@ -182,6 +182,8 @@ mod check;
 mod routes;
 mod targets;
 mod timing;
+mod values;
+pub use values::{ValueDomain, ValueSubject};
 
 /// Optional facts from the caller's loaded resources. An absent entry means
 /// unknown capability. An explicitly empty inventory declares no matches.
@@ -271,6 +273,11 @@ pub enum FindingKind {
     },
     #[error("unresolved control or automation target '{target}'")]
     UnknownTarget { target: Address },
+    #[error("invalid {domain:?} value on {subject:?}")]
+    InvalidValue {
+        domain: ValueDomain,
+        subject: ValueSubject,
+    },
     #[error("duplicate parameter {parameter:?} on {device:?}")]
     DuplicateParameter {
         device: Device,
@@ -395,6 +402,7 @@ impl Finding {
                 Automation,
                 "Select one existing parameter, output or send.",
             ),
+            InvalidValue { domain, .. } => ("authored.invalid_value", Automation, domain.hint()),
             DuplicateParameter { .. } => (
                 "authored.duplicate",
                 Reference,

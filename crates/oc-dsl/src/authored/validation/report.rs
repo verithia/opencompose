@@ -117,6 +117,27 @@ impl<'a> Report<'a> {
         }
         selectors.into_iter()
     }
+    pub fn point_value(&self, id: PointId) -> Option<ByteSpan> {
+        let tokens = split(self.line(id.0)?.text, ' ');
+        self.token(tokens.get(usize::from(tokens.first()?.starts_with('@')))?)
+    }
+    pub fn assignment_values(&self, device: Device) -> Option<Vec<ByteSpan>> {
+        let (body, separator) = match device {
+            Device::Preset(id) => {
+                let map = self.value(self.line(id.0), "params")?;
+                (syntax::wrapped(map, '{', '}').ok()?, ':')
+            }
+            Device::Effect(id) => {
+                let entry = self.line(id.0)?.text;
+                let parts = split(entry, ':');
+                (*parts.get(1)?, '=')
+            }
+        };
+        split(body, ',')
+            .into_iter()
+            .map(|p| self.token(split(p, separator).get(1)?))
+            .collect()
+    }
     pub fn reserve(&mut self, n: usize, site: Site) -> Check {
         self.bytes = self.bytes.checked_sub(n).ok_or(site.span)?;
         Ok(())

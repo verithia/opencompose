@@ -328,7 +328,8 @@ impl<'a> Context<'a> {
         r: &mut Report,
     ) -> Check {
         let mut seen = HashSet::new();
-        for (parameter, _) in params {
+        let mut values = None;
+        for (i, (parameter, value)) in params.iter().enumerate() {
             if !seen.insert(parameter.canonical_parameter()) {
                 r.issue(
                     site,
@@ -339,6 +340,21 @@ impl<'a> Context<'a> {
                 )?;
             } else if let Some(issue) = self.missing_id(device, parameter) {
                 r.issue(site, issue)?;
+            } else if parameter.is_hosted() && !ValueDomain::Hosted.accepts(value) {
+                let at = values
+                    .get_or_insert_with(|| r.assignment_values(device).unwrap_or_default())
+                    .get(i)
+                    .copied();
+                r.issue(
+                    site.at(at),
+                    F::InvalidValue {
+                        domain: ValueDomain::Hosted,
+                        subject: ValueSubject::Assignment {
+                            device,
+                            parameter: parameter.clone(),
+                        },
+                    },
+                )?;
             }
         }
         Ok(())

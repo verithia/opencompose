@@ -327,7 +327,7 @@ impl Project {
 }
 
 fn mix(m: &OutputMix) -> Check {
-    let invalid = |v: f64| !(-1.0..=1.0).contains(&v);
+    let invalid = |v: f64| !valid_pan(v);
     if m.pan.is_some_and(invalid) {
         return Err("invalid pan");
     }

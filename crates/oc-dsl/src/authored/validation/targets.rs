@@ -268,6 +268,23 @@ impl<'a> Context<'a> {
                     continue;
                 }
             };
+            if let Some(domain) = ValueDomain::target(&a.target) {
+                for point in &a.points {
+                    if !domain.accepts(&point.value) {
+                        let at = r.site(point.id.0, &clip.name).at(r.point_value(point.id));
+                        r.issue(
+                            at,
+                            F::InvalidValue {
+                                domain,
+                                subject: ValueSubject::Automation {
+                                    target: a.target.clone(),
+                                    point: point.id,
+                                },
+                            },
+                        )?;
+                    }
+                }
+            }
             let receivers = self.receivers(target, site, r)?;
             if receivers.is_empty() && a.target.preset_name().is_some() {
                 r.issue(
