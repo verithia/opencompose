@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use oc_dsl::serializer;
+use oc_dsl::authored;
 use oc_engine::render;
 
 use crate::midi2dsl;
@@ -106,7 +106,20 @@ pub fn process_single(
         result.error = Some(format!("MIDI acceptance: {error}"));
         return result;
     }
-    let project = imported.project;
+    let document = match midi2dsl::authored_import(&imported) {
+        Ok(document) => document,
+        Err(error) => {
+            result.error = Some(error);
+            return result;
+        }
+    };
+    let project = match document.lower() {
+        Ok(project) => project,
+        Err(error) => {
+            result.error = Some(error.to_string());
+            return result;
+        }
+    };
     result.tracks = project.tracks.len();
 
     if project.tracks.is_empty() {
@@ -114,33 +127,71 @@ pub fn process_single(
         return result;
     }
 
-    // Step 2: AST → .ocp text
-    let ocp_text = serializer::serialize(&project);
+    // The text and training audio describe the same reopened document.
+    let ocp_text = authored::serialize(&document);
 
-    // Verify the serialized text parses back
-    if let Err(e) = oc_dsl::parse(&ocp_text) {
-        result.error = Some(format!("Round-trip parse failed: {}", e));
-        return result;
-    }
-
-    // Write .ocp file
-    if let Err(e) = std::fs::write(ocp_path, &ocp_text) {
-        result.error = Some(format!("Write .ocp: {}", e));
-        return result;
-    }
-
-    // Step 3: Render → .wav
-    if let Err(e) = render::render_to_wav(
+    // Do not publish the project until audio conversion has succeeded.
+    // A sibling, create-new file preserves the old document on refusal.
+    if let Err(error) = render_pair(
         &project,
-        soundfont_path,
+        &ocp_text,
+        ocp_path,
         wav_path,
-        oc_engine::encode::EncodeSpec::for_project(&project, sample_rate),
+        soundfont_path,
+        sample_rate,
     ) {
-        result.error = Some(format!("Render: {}", e));
+        result.error = Some(error);
         return result;
     }
-
     result.success = true;
+    result
+}
+
+fn render_pair(
+    project: &oc_dsl::ast::Project,
+    text: &str,
+    ocp_path: &Path,
+    wav_path: &Path,
+    soundfont_path: &Path,
+    sample_rate: u32,
+) -> Result<(), String> {
+    use std::{
+        fs,
+        io::Write,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if ocp_path == wav_path
+        || ocp_path
+            .symlink_metadata()
+            .is_ok_and(|m| !m.is_file() || m.permissions().readonly())
+    {
+        return Err("Expected a distinct writable project file".into());
+    }
+    let stage = ocp_path.with_file_name(format!(
+        ".ocp-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut output = fs::File::create_new(&stage).map_err(|e| format!("Stage .ocp: {e}"))?;
+    let result = (|| {
+        output
+            .write_all(text.as_bytes())
+            .and_then(|()| output.sync_all())
+            .map_err(|e| format!("Write .ocp: {e}"))?;
+        drop(output);
+        render::render_to_wav(
+            project,
+            soundfont_path,
+            wav_path,
+            oc_engine::encode::EncodeSpec::for_project(project, sample_rate),
+        )
+        .map_err(|e| format!("Render: {e}"))?;
+        fs::rename(&stage, ocp_path).map_err(|e| format!("Publish .ocp: {e}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(stage);
+    }
     result
 }
 

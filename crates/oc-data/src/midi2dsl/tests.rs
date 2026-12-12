@@ -463,3 +463,74 @@ fn file_facade_is_strict_while_explicit_summary_api_retains_repairs_and_bounds_r
             .contains("1 unreleased note-ons")
     );
 }
+
+#[test]
+fn authored_midi_keeps_exact_pitched_and_kit_note_data() {
+    use oc_dsl::{authored, units::Rational};
+    for (channel, key) in [(0, 60), (9, 38)] {
+        let data = fixture(
+            997,
+            Format::SingleTrack,
+            vec![vec![(487, on(channel, key, 91)), (720, off(channel, key))]],
+        );
+        let document = authored_import(&import(&data)).unwrap();
+        let text = authored::serialize(&document);
+        assert_eq!(authored::parse(&text).unwrap(), document);
+        let schedule = document.schedule().unwrap();
+        let instance = schedule.instances.values().next().unwrap();
+        let [event] = instance.events.as_slice() else {
+            panic!("expected one note")
+        };
+        assert_eq!(event.start, Rational::new(487, 997).unwrap());
+        assert_eq!(event.end, Some(Rational::new(720, 997).unwrap()));
+        let authored::EventKind::Notes {
+            pitches,
+            performance,
+        } = &event.event.kind
+        else {
+            panic!("expected note")
+        };
+        assert_eq!(performance.velocity, Some(91));
+        assert_eq!(pitches, &[oc_dsl::ast::Pitch::from_midi(key).unwrap()]);
+        document.lower().unwrap();
+    }
+}
+
+#[test]
+fn batch_reopens_exact_clip_text_and_refuses_unsupported_import_before_writing() {
+    use oc_dsl::authored;
+    let midi = MidiFile::new(&fixture(
+        480,
+        Format::SingleTrack,
+        vec![vec![(0, on(0, 60, 96)), (480, off(0, 60))]],
+    ));
+    let project = MidiFile(midi.0.with_extension("ocp"));
+    let audio = MidiFile(midi.0.with_extension("wav"));
+    let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../oc-engine/tests/fixtures/minimal-test.sf2");
+    let run = || crate::pipeline::process_single(&midi.0, &project.0, &audio.0, &font, 48000);
+    let accepted = run();
+    assert!(accepted.success, "{:?}", accepted.error);
+    let text = std::fs::read_to_string(&project.0).unwrap();
+    let document = authored::parse(&text).unwrap();
+    assert_eq!(authored::serialize(&document), text);
+    let wav = std::fs::read(&audio.0).unwrap();
+    assert!(wav.starts_with(b"RIFF"));
+    let change = TrackEventKind::Midi {
+        channel: 9.into(),
+        message: MidiMessage::ProgramChange { program: 2.into() },
+    };
+    std::fs::write(
+        &midi.0,
+        fixture(
+            480,
+            Format::SingleTrack,
+            vec![vec![(0, change), (0, on(9, 36, 96)), (480, off(9, 36))]],
+        ),
+    )
+    .unwrap();
+    let refused = run();
+    assert!(!refused.success);
+    assert_eq!(std::fs::read_to_string(&project.0).unwrap(), text);
+    assert_eq!(std::fs::read(&audio.0).unwrap(), wav);
+}
