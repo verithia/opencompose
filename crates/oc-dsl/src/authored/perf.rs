@@ -41,14 +41,29 @@ struct Timings {
     validate: Duration,
 }
 
-fn measure(rows: usize) -> Timings {
+fn measure(name: &str, text: &str) -> Timings {
+    let doc = parse_document(text).unwrap();
+    let p = &doc.project;
+    let parse = median(|| parse_document(black_box(text)).unwrap());
+    let map =
+        median(|| crate::source_map::SourceMap::new(black_box(text), Default::default()).unwrap());
+    let validate = median(|| black_box(p).check_session().unwrap());
+    let resolve = median(|| black_box(p).resolve_schedule().unwrap());
+    let format = median(|| serialize(black_box(p)));
+    println!(
+        "warm median of 7, {name} / {} bytes: parse+map {parse:?} (map alone {map:?}), resolve schedule {resolve:?}, validate session {validate:?}, format {format:?}",
+        text.len()
+    );
+    Timings { parse, validate }
+}
+
+fn generated(rows: usize) -> Timings {
     let text = session(rows);
-    let doc = parse_document(&text).unwrap();
+    let timings = measure(&format!("{rows} tracks / {} notes", rows * 64), &text);
+    let session = EditSession::open(&text, Default::default()).unwrap();
+    let doc = session.document();
     let p = &doc.project;
     assert_eq!(p.schedule().unwrap().instances.len(), rows);
-    let parse = median(|| parse_document(black_box(&text)).unwrap());
-    let map =
-        median(|| crate::source_map::SourceMap::new(black_box(&text), Default::default()).unwrap());
     let local = median(|| {
         let mut positions = read::LocalPositions::default();
         for clip in &p.clips {
@@ -62,29 +77,40 @@ fn measure(rows: usize) -> Timings {
             }
         }
     });
-    let mut edited = text.clone();
-    let at = text.rfind("C4").unwrap();
-    edited.replace_range(at..at + 2, "F#4");
-    let edit = median(|| parse_document(black_box(&edited)).unwrap());
-    println!(
-        "{rows} tracks, map alone {map:?}, local position checks alone {local:?}, single note full reparse {edit:?}"
-    );
-    let validate = median(|| black_box(p).check_session().unwrap());
-    let resolve = median(|| black_box(p).resolve_schedule().unwrap());
-    let format = median(|| serialize(black_box(p)));
-    println!(
-        "warm median of 7, {rows} tracks / {} notes / {} bytes: parse+map {parse:?}, resolve schedule {resolve:?}, validate session {validate:?}, format {format:?}",
-        rows * 64,
-        text.len()
-    );
-    Timings { parse, validate }
+    println!("{rows} tracks, local position checks alone {local:?}");
+    for (location, at) in [
+        ("first", text.find("C4").unwrap()),
+        ("last", text.rfind("C4").unwrap()),
+    ] {
+        let mut edited = text.clone();
+        edited.replace_range(at..at + 2, "F#4");
+        let edit = median(|| parse_document(black_box(&edited)).unwrap());
+        let range = doc
+            .source
+            .utf16_range(crate::source_map::ByteSpan::checked(&text, at, at + 2).unwrap())
+            .unwrap();
+        let changed = session.reparse(&edited, range).unwrap();
+        assert!(changed.reparsed_block().is_some());
+        assert_eq!(
+            serialize(&changed.document().project),
+            serialize(&super::parse(&edited).unwrap())
+        );
+        let incremental = median(|| session.reparse(black_box(&edited), range).unwrap());
+        println!(
+            "{rows} tracks, {location} note full reparse {edit:?}, incremental {incremental:?}"
+        );
+        if rows == 64 {
+            assert!(incremental < edit);
+        }
+    }
+    timings
 }
 
 #[test]
 fn authored_session_growth() {
-    measure(1);
-    let medium = measure(16);
-    let large = measure(64);
+    generated(1);
+    let medium = generated(16);
+    let large = generated(64);
     // Four times the notes, placements and groups share the score growth budget.
     assert!(large.parse <= medium.parse * 10);
     assert!(large.validate <= medium.validate * 10);
