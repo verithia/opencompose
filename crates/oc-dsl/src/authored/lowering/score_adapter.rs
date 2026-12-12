@@ -57,8 +57,8 @@ impl Project {
             output.tracks.push(track(key, instance, &mut plan.budget)?);
         }
         let samples = media::samples(&plan, &mut output)?;
-        let chains = mixer::project(self, &mut plan, &mut output, &samples)?;
-        lanes::project(self, &mut plan, &mut output, &chains)?;
+        let nodes = mixer::project(self, &mut plan, &mut output, &samples)?;
+        lanes::project(self, &mut plan, &mut output, &nodes)?;
         crate::validate(&output).map_err(LowerError::Score)?;
         Ok(output)
     }
@@ -191,6 +191,7 @@ fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::T
             .end
             .ok_or(LowerError::InvalidProject)?
             .checked_sub(scheduled.start)?;
+        let available = scheduled.window_end.checked_sub(scheduled.start)?.to_f64();
         let unsupported = || gap(key, PlaybackGap::ClipExpression);
         if !performance.expression.is_empty() {
             return Err(unsupported());
@@ -248,12 +249,9 @@ fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::T
                 // A legato gate can extend beyond its written duration. At
                 // re-entry the previous occurrence must release first.
                 modifiers: if articulation == Some(score::Articulation::Legato)
-                    && scheduled.end == Some(scheduled.window_end)
+                    && duration.to_f64() * score::Articulation::LEGATO_GATE_RATIO > available
                 {
-                    vec![(
-                        "gate_quarters".into(),
-                        ParamValue::Number(duration.to_f64()),
-                    )]
+                    vec![("gate_quarters".into(), ParamValue::Number(available))]
                 } else {
                     vec![]
                 },

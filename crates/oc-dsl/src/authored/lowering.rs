@@ -166,8 +166,8 @@ impl Project {
                 } else {
                     0
                 };
-                if sample_bytes > 0 {
-                    max_passes = max_passes.min(plan.budget.payload / sample_bytes);
+                if let Some(limit) = plan.budget.payload.checked_div(sample_bytes) {
+                    max_passes = max_passes.min(limit);
                 }
                 if total > period.checked_mul(Rational::from_i128(max_passes as i128))? {
                     return Err(LowerError::Limit);

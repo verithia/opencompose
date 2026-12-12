@@ -21,7 +21,7 @@ struct Binding {
 
 struct Targets<'a> {
     tracks: BTreeMap<&'a str, usize>,
-    chains: &'a BTreeMap<String, usize>,
+    nodes: &'a mixer::Nodes,
     inherited: BTreeMap<&'a str, Vec<usize>>,
 }
 impl Targets<'_> {
@@ -54,7 +54,7 @@ impl Targets<'_> {
         };
         let effect = |key: Option<&str>, selector: &EffectSelector| {
             let (owner, chain) = if let Some(key) = key {
-                let i = *self.chains.get(key).ok_or_else(bad)?;
+                let i = *self.nodes.inserts.get(key).ok_or_else(bad)?;
                 (Owner::Bus(i), &output.buses[i].effects)
             } else {
                 (
@@ -113,7 +113,14 @@ impl Targets<'_> {
             Address::BusMix {
                 bus,
                 control: MixControl::Vol,
-            } => vec![gain(Owner::Bus(*self.chains.get(bus).ok_or_else(bad)?))],
+            } => {
+                if self.nodes.silent.contains(bus) {
+                    return Err(gap(a.canonical_text(), PlaybackGap::ClipMix));
+                }
+                vec![gain(Owner::Bus(
+                    *self.nodes.faders.get(bus).ok_or_else(bad)?,
+                ))]
+            }
             Address::MasterMix { .. } if output.master.is_some() => vec![gain(Owner::Master)],
             Address::ClipMix {
                 clip,
@@ -122,8 +129,12 @@ impl Targets<'_> {
                 ..
             } => {
                 let i = track(clip, name)?;
+                if self.nodes.silent.contains(&output.tracks[i].name) {
+                    return Err(gap(a.canonical_text(), PlaybackGap::ClipMix));
+                }
                 vec![gain(
-                    self.chains
+                    self.nodes
+                        .faders
                         .get(&output.tracks[i].name)
                         .copied()
                         .map_or(Owner::Track(i), Owner::Bus),
@@ -182,14 +193,17 @@ fn prepare(clock: &Clock, c: &AutomationClip, pass: &Occurrence) -> Result<Autom
     let mut lfo = score::LaneLfo::default();
     if let Some(settings) = c.lfo {
         let unsupported = || gap(c.target.canonical_text(), PlaybackGap::LfoSettings);
-        if settings.phase_degrees.is_some()
-            || settings.random.is_some()
-            || settings.retrigger.is_some()
-            || settings.clock.is_some()
-            || c.hold
-            || pass.placement.offset.is_some()
-        {
-            return Err(unsupported());
+        for (present, field) in [
+            (settings.phase_degrees.is_some(), PlaybackGap::LfoPhase),
+            (settings.random.is_some(), PlaybackGap::LfoRandom),
+            (settings.retrigger.is_some(), PlaybackGap::LfoRetrigger),
+            (settings.clock.is_some(), PlaybackGap::LfoClock),
+            (c.hold, PlaybackGap::LfoHold),
+            (pass.placement.offset.is_some(), PlaybackGap::LfoOffset),
+        ] {
+            if present {
+                return Err(gap(c.target.canonical_text(), field));
+            }
         }
         lfo.speed = match settings.speed {
             LfoSpeed::Hertz(hz) => score::LfoSpeed::Hz { hz },
@@ -231,7 +245,7 @@ pub(super) fn project(
     input: &Project,
     plan: &mut Schedule,
     output: &mut score::Project,
-    chains: &BTreeMap<String, usize>,
+    nodes: &mixer::Nodes,
 ) -> Result<()> {
     let local = input
         .definitions()
@@ -247,7 +261,7 @@ pub(super) fn project(
         .collect::<BTreeSet<_>>();
     let mut targets = Targets {
         tracks: BTreeMap::new(),
-        chains,
+        nodes,
         inherited: BTreeMap::new(),
     };
     for (i, (key, instance)) in plan.instances.iter().enumerate() {

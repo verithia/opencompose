@@ -2569,6 +2569,9 @@ pub enum Articulation {
 }
 
 impl Articulation {
+    /// Default legato gate relative to the written note duration.
+    pub const LEGATO_GATE_RATIO: f64 = 1.05;
+
     /// Every articulation, in declaration order. Editors list this set.
     pub const ALL: [Articulation; 29] = [
         Articulation::Legato,

@@ -250,3 +250,45 @@ fn pitch_lanes_enter_at_their_placement_and_release_once_after_takeover() {
         .collect::<Vec<_>>();
     assert_eq!(wheels, [(24000, 0, 4096), (48000, 0, -4096), (72000, 0, 0)]);
 }
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn a_pre_fader_branch_bypasses_automated_gain() {
+    let dry = render(&lower(
+        "@clip tone\n  - voice | preset: p\n    A4 q\n@track row\n  clip: tone [0 - 1]",
+    ));
+    let actual = render(&lower(
+        "@bus mix | routes: [master: {tap: pre, pan: -1}, out: {tap: post, pan: 1}]\n@bus out\n@clip tone\n  - voice | preset: p, routes: [mix]\n    A4 q\n@clip a | automation: bus(mix).vol\n  @0 25%\n  @1 25%\n@track controls\n  clip: a [0 - 1]\n@track row\n  clip: tone [0 - 1]",
+    ));
+    for (channel, factor) in [1.0, 0.25].into_iter().enumerate() {
+        let r = 1000..24000;
+        let measured = (energy(&actual[r.clone()], channel) / energy(&dry[r], channel)).sqrt();
+        assert!((measured - factor).abs() < 0.0001, "{channel}: {measured}");
+    }
+}
+
+#[test]
+fn legato_extension_alone_cannot_cross_a_pass_boundary() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    C4 q articulation=legato\n@track row\n  clip: a [0 - 1.03125q], x2",
+    );
+    let notes = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .filter_map(|e| match e.event {
+        MidiMessage::NoteOn { .. } => Some((e.time_samples, true)),
+        MidiMessage::NoteOff { .. } => Some((e.time_samples, false)),
+        _ => None,
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(
+        notes,
+        [(0, true), (24750, false), (24750, true), (49500, false)]
+    );
+}

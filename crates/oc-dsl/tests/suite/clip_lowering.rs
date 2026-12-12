@@ -220,19 +220,16 @@ fn overlap_reports_both_writers_and_lfo_settings_never_disappear() {
     assert!(
         matches!(doc.lower(),Err(LowerError::Overlap{first,second,..}) if first==p[0].id&&second==p[1].id)
     );
-    for option in [
-        "phase: 90deg",
-        "clock: free",
-        "retrigger: note",
-        "random: occurrence, seed: 42",
+    for (option, expected) in [
+        ("phase: 90deg", PlaybackGap::LfoPhase),
+        ("clock: free", PlaybackGap::LfoClock),
+        ("retrigger: note", PlaybackGap::LfoRetrigger),
+        ("random: occurrence, seed: 42", PlaybackGap::LfoRandom),
     ] {
         let doc = bus_lane(&format!(", mode: lfo, rate: 2Hz, {option}"), "[0 - 1]");
         assert!(matches!(
             doc.lower(),
-            Err(LowerError::NotYetPlayable {
-                form: PlaybackGap::LfoSettings,
-                ..
-            })
+            Err(LowerError::NotYetPlayable { form, .. }) if form == expected
         ));
     }
     let doc = bus_lane(", mode: lfo, period: h", "[0 - 4], x3");

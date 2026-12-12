@@ -82,10 +82,17 @@ fn balance(pan: f64) -> score::Effect {
 }
 
 #[derive(Default)]
-pub(super) struct Mixer {
+pub(super) struct Nodes {
+    pub inserts: BTreeMap<String, usize>,
+    pub faders: BTreeMap<String, usize>,
+    pub silent: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Mixer {
     buses: Vec<score::Bus>,
     by_name: BTreeMap<String, usize>,
-    pub fx: BTreeMap<String, usize>,
+    nodes: Nodes,
     keys: BTreeMap<(usize, usize), usize>,
     sink: Option<usize>,
     master: Option<usize>,
@@ -163,7 +170,7 @@ impl Mixer {
                 PlaybackGap::SidechainSend,
             )
         };
-        let receiver = *self.fx.get(&name).ok_or_else(unsupported)?;
+        let receiver = *self.nodes.inserts.get(&name).ok_or_else(unsupported)?;
         let effects = &self.buses[receiver].effects;
         let slot = crate::automation::resolve_effect_selector(effects, selector)
             .map_err(|_| unsupported())?;
@@ -224,24 +231,26 @@ impl Mixer {
             input
         };
         self.buses[slot].effects = fx;
-        if self.fx.insert(owner.to_owned(), slot).is_some() {
+        if self.nodes.inserts.insert(owner.to_owned(), slot).is_some() {
             return Err(LowerError::InvalidProject);
         }
         Ok(())
     }
     fn finish(&mut self, owner: &str, input: usize, mix: &OutputMix) -> Result<()> {
-        let insert = self.fx[owner];
+        let insert = self.nodes.inserts[owner];
         let fader = if matches!(&mix.routes,AuthoredRoutes::Explicit(routes) if routes.iter().any(|r|r.tap==Some(RouteTap::Pre)))
         {
             self.through(insert)?
         } else {
             insert
         };
+        self.nodes.faders.insert(owner.to_owned(), fader);
         let pan = mix.pan.unwrap_or_default();
         if pan != 0.0 {
             self.buses[fader].effects.push(balance(pan))
         }
         if matches!(mix.gain, Some(Level::Percent(0.0) | Level::Silence)) {
+            self.nodes.silent.insert(owner.to_owned());
             self.buses[fader].mute = true
         } else {
             self.buses[fader].volume_db = db(mix.gain)?
@@ -301,7 +310,7 @@ pub(super) fn project(
     plan: &mut Schedule,
     output: &mut score::Project,
     samples: &BTreeMap<String, &OutputMix>,
-) -> Result<BTreeMap<String, usize>> {
+) -> Result<Nodes> {
     let mut mixer = Mixer::default();
     let mut nodes = Vec::new();
     for b in &input.buses {
@@ -390,7 +399,9 @@ pub(super) fn project(
             continue;
         };
         let silent = matches!(mix.gain, Some(Level::Silence | Level::Percent(0.0)));
-        if !silent {
+        if silent {
+            mixer.nodes.silent.insert(track.name.clone());
+        } else {
             track.mix.volume_db = db(mix.gain)?
         }
         track.mix.pan = mix.pan.unwrap_or_default();
@@ -431,7 +442,7 @@ pub(super) fn project(
             input_routes: vec![],
         })
     }
-    Ok(mixer.fx)
+    Ok(mixer.nodes)
 }
 
 fn chain(
