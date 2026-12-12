@@ -74,6 +74,7 @@ fn every_example_the_prompt_shows_parses() {
 #[test]
 fn clip_prompt_is_a_playable_document() {
     let example = include_str!("../../../src/ai/clip-example.ocp");
+    assert!(include_str!("../../../../../../docs/agent-surface.md").contains(example));
     let candidate = crate::state::clip_document::Candidate::parse(example.into()).unwrap();
     assert!(candidate.document.playback_gap.is_none());
     assert!(!candidate.score.tracks.is_empty());
