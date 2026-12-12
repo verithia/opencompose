@@ -121,7 +121,7 @@ fn open(path: &Path, create: bool) -> AppState {
 fn correction_renders_the_working_mix_and_reopens_the_evidence() {
     let mut fake = Fake::clip_fixture();
     let before = fake.render_clip("before");
-    fake.edit_clip("invalid", "@track oops | instrument: old");
+    fake.edit_clip("invalid", "@clip ???");
     let corrected = SOURCE.replace("C4 q", "D4 q");
     fake.edit_clip("corrected", &corrected);
     let after = fake.render_clip("after");
@@ -140,6 +140,10 @@ fn correction_renders_the_working_mix_and_reopens_the_evidence() {
     let results = fake.results();
     assert_eq!(results.len(), 4, "{results:?}");
     assert_eq!(results[1].1["valid"], false);
+    assert_eq!(
+        results[1].1["errors"],
+        json!(["authored.expected: Line 1, column 7 — expected a name"])
+    );
     assert_eq!(results[2].1["applied"], true, "{results:?}");
     for (index, path, source) in [(0, &before, SOURCE), (3, &after, corrected.as_str())] {
         let rendered = &results[index].1;

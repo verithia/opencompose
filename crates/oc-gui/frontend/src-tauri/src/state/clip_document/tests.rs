@@ -373,25 +373,41 @@ fn clip_batch_undo_and_approval_require_the_exact_provisional_document() {
 }
 
 #[test]
-fn unsupported_clip_position_uses_its_authored_meter() {
+fn clip_validation_preserves_byte_offsets_separately_from_the_located_message() {
     use serde_json::json;
     let (_dir, state) = opened();
-    let mut inner = state.lock_inner();
-    let source = SONG
-        .replace("@preset", "  time_signature: 3/4\n@preset")
-        .replace("name: second", "name: second, fade_in: 0.1s");
-    let rev = inner.revision;
-    inner
-        .commit_clip(Candidate::parse(source).unwrap(), edit(), rev, None)
-        .unwrap();
-    assert!(inner.require_playback().is_err());
-    assert_eq!(inner.project.properties.time_signature.numerator, 3);
-    let row = &inner.authored.as_ref().unwrap().project.tracks[0];
-    let mut args = json!({"expected_revision":inner.revision,"action":"move","track_id":row.id.0,"placement_id":row.placements[0].id.0,"start":"2:4"});
-    let invalid = clip_tool(&mut inner, "clip_operation", args.clone());
-    assert_eq!(invalid["ok"], false, "{invalid}");
-    args["start"] = json!("2:3");
-    let moved = clip_tool(&mut inner, "clip_operation", args);
-    assert_eq!(moved["ok"], true, "{moved}");
-    assert!(inner.require_playback().is_err());
+    let result = clip_tool(
+        &mut state.lock_inner(),
+        "project_validate",
+        json!({"path":"project","dsl":"@clip ???"}),
+    );
+    assert_eq!(result["code"], "authored.expected");
+    assert_eq!(result["error"], "Line 1, column 7 — expected a name");
+    assert_eq!(result["diagnostic"]["span"], json!({"start":6,"end":9}));
+}
+
+#[test]
+fn unsupported_clip_position_uses_its_authored_meter() {
+    use serde_json::json;
+    for beats in [3, 5] {
+        let (_dir, state) = opened();
+        let mut inner = state.lock_inner();
+        let source = SONG
+            .replace("@preset", &format!("  time_signature: {beats}/4\n@preset"))
+            .replace("name: second", "name: second, fade_in: 0.1s");
+        let rev = inner.revision;
+        inner
+            .commit_clip(Candidate::parse(source).unwrap(), edit(), rev, None)
+            .unwrap();
+        assert!(inner.require_playback().is_err());
+        assert_eq!(inner.project.properties.time_signature.numerator, beats);
+        let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+        let mut args = json!({"expected_revision":inner.revision,"action":"move","track_id":row.id.0,"placement_id":row.placements[0].id.0,"start":format!("2:{}", beats+1)});
+        let invalid = clip_tool(&mut inner, "clip_operation", args.clone());
+        assert_eq!(invalid["ok"], false, "{invalid}");
+        args["start"] = json!(format!("2:{beats}"));
+        let moved = clip_tool(&mut inner, "clip_operation", args);
+        assert_eq!(moved["ok"], true, "{moved}");
+        assert!(inner.require_playback().is_err());
+    }
 }

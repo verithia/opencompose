@@ -73,10 +73,11 @@ pub fn validate_edit_in_project(
             },
             Err(error) => oc_dsl::ai::ValidationResult {
                 valid: false,
-                errors: vec![format!(
-                    "{} at {:?}: {} {}",
-                    error.code, error.span, error.message, error.hint
-                )],
+                errors: vec![if error.message.contains(&*error.hint) {
+                    format!("{}: {}", error.code, error.message)
+                } else {
+                    format!("{}: {}. {}", error.code, error.message, error.hint)
+                }],
                 parsed_dsl: None,
                 warnings: vec![],
             },

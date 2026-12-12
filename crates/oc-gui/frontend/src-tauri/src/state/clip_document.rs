@@ -78,7 +78,7 @@ impl From<authored::Diagnostic> for Issue {
     fn from(value: authored::Diagnostic) -> Self {
         Self {
             code: value.code(),
-            message: value.to_string(),
+            message: value.kind.to_string(),
             span: Some(value.span),
             related: Box::default(),
             owner: None,
