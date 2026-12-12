@@ -492,3 +492,86 @@ fn elapsed_magnitudes_reopen_in_tune_and_parameter_fields() {
     wire["length_spellings"][0][1] = json!("-0.000001ms+1.000003ms");
     assert!(serde_json::from_value::<Project>(wire).is_err());
 }
+
+#[test]
+fn compact_length_spellings_do_not_amplify_equal_values() {
+    let zeros = "0".repeat(200);
+    for reverse in [true, false] {
+        for (wide, kind) in [
+            ("600000q~600000q", "Event"),
+            ("600000q+600000q", "Musical"),
+            ("600000s+600000s", "Elapsed"),
+        ] {
+            let padded = format!("{zeros}{wide}");
+            let (first, last) = if reverse {
+                (wide, padded.as_str())
+            } else {
+                (padded.as_str(), wide)
+            };
+            let text = match kind {
+                "Event" => {
+                    format!("@clip c\n  - x | preset: p\n    C4 {first}\n    D4 {last} ch=1")
+                }
+                "Musical" => format!("@clip c | length: {first}, step: {last}"),
+                _ => format!(
+                    "@clip c | length: q\n@track t\n  clip: c [0 - 1], offset: {first}, loop: {last}"
+                ),
+            };
+            let p = cycle(&text);
+            let result = serialize(&p);
+            assert!(!result.contains(&zeros), "{kind} {result}");
+            let mut wire = serde_json::to_value(&p).unwrap();
+            wire["length_spellings"][0][1] = json!(padded);
+            let loaded: Project = serde_json::from_value(wire).unwrap();
+            assert_eq!(serialize(&loaded), result);
+            assert_eq!(cycle(&result), p);
+        }
+    }
+}
+
+#[test]
+fn compact_lengths_choose_shorter_expressions_by_value() {
+    for (wide, short, kind) in [
+        ("300000q~300000q~600000q", "600000q~600000q", "Event"),
+        ("300000q+300000q+600000q", "600000q+600000q", "Musical"),
+        ("300000s+300000s+600000s", "600000s+600000s", "Elapsed"),
+    ] {
+        for (first, last) in [(wide, short), (short, wide)] {
+            let text = match kind {
+                "Event" => format!("@clip c\n  - x | preset: p\n    C4 {first}\n    D4 {last}"),
+                "Musical" => format!("@clip c | length: {first}, step: {last}"),
+                _ => format!(
+                    "@clip c | length: q\n@track t\n  clip: c [0 - 1], offset: {first}, fade_in: {last}"
+                ),
+            };
+            let p = cycle(&text);
+            let saved = serialize(&p);
+            assert!(!saved.contains(wide), "{saved}");
+            assert!(saved.len() < 150);
+        }
+    }
+    let mut spellings = Vec::new();
+    for (a, b) in [("600000q", "700000q"), ("700000q", "600000q")] {
+        let p = cycle(&format!("@clip c | length: {a}+{b}, step: {b}+{a}"));
+        spellings.push(serialize(&p));
+    }
+    assert_eq!(spellings[0], spellings[1]);
+}
+
+#[test]
+fn compact_fractional_digits_and_ties_fit_a_line_on_reopen() {
+    let p = cycle("@clip c\n  - x | preset: p\n    C4 1/1000q~1/1001q\n    D4 1/1000q~1/1001q");
+    let mut wire = serde_json::to_value(&p).unwrap();
+    let long = format!("1/1000q~1/1001q{}", "~0q".repeat(22000));
+    wire["length_spellings"][0][1] = json!(long);
+    let loaded: Project = serde_json::from_value(wire).unwrap();
+    let saved = serialize(&loaded);
+    assert!(saved.len() < 256);
+    assert_eq!(cycle(&saved), p);
+    let p = cycle(
+        "@clip c | length: 00000.000001q+00001/1001q\n@track t\n  clip: c [0 - 1], offset: 000.000001ms",
+    );
+    let saved = serialize(&p);
+    assert!(saved.contains("0.000001q"));
+    assert!(saved.contains("0.000001ms"));
+}

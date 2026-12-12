@@ -5,13 +5,55 @@ use crate::{
     position::{self, PositionContext},
     units::{MAX_COEFFICIENT, MAX_PARSE_DENOMINATOR},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 enum Domain {
     Event,
     Musical,
     Elapsed,
+}
+
+// Input is a parsed ASCII length. Trim integer padding, preserving fractional
+// leading zeroes and the distinction between a decimal point and unit dots.
+fn compact_digits(token: &str) -> String {
+    let mut text = String::new();
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            text.push(char::from(bytes[i]));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let digits = &token[start..i];
+        let decimal = start >= 2 && bytes[start - 1] == b'.' && bytes[start - 2].is_ascii_digit();
+        let trimmed = if decimal {
+            digits.trim_end_matches('0')
+        } else {
+            digits.trim_start_matches('0')
+        };
+        text.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+    }
+    text
+}
+
+impl Domain {
+    fn compact(self, q: Rational, token: &str) -> String {
+        let reduced = compact_digits(token);
+        // Unlike additive positions a tie can contain arbitrarily many
+        // atoms. A single qN:M tuplet encodes the same reduced M/N ratio
+        // in at most two i128 digit runs, even for a very long tie.
+        const RATIO_WIDTH: usize = 2 * (i128::MAX.ilog10() as usize + 1) + 2;
+        if self == Self::Event && reduced.len() > RATIO_WIDTH {
+            return format!("q{}:{}", q.denominator(), q.numerator());
+        }
+        reduced
+    }
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -85,9 +127,18 @@ impl LengthSpellings {
         q.numerator() > MAX_COEFFICIENT || q.denominator() > MAX_PARSE_DENOMINATOR
     }
     fn remember(&mut self, domain: Domain, q: Rational, token: &str) {
-        self.0
-            .entry((domain, q))
-            .or_insert_with(|| token.to_owned());
+        let candidate = domain.compact(q, token);
+        match self.0.entry((domain, q)) {
+            Entry::Vacant(entry) => {
+                entry.insert(candidate);
+            }
+            Entry::Occupied(mut entry) => {
+                let current = entry.get();
+                if (candidate.len(), &candidate) < (current.len(), current) {
+                    entry.insert(candidate);
+                }
+            }
+        }
     }
     pub(super) fn remember_event(&mut self, q: Rational, token: &str) {
         if Self::wide(q) {
