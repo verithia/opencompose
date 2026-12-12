@@ -460,3 +460,52 @@ fn master_entry_after_pedal_up_or_with_free_members_stays_direct() {
         )));
     }
 }
+
+#[test]
+fn master_note_cannot_be_bent_by_a_later_automatic_member() {
+    for (zone, master) in [("lower: 2-3", 1), ("upper: 15-14", 16)] {
+        let notes = format!("@0 G3 w ch={master}\n    @0.5 A4 q\n    @2 E5 h");
+        // The last note wraps to a member the synth may have given G3.
+        for lane in ["1:1=6st", "1:1=0ct, 1:3=6st"] {
+            assert!(play(&member_project(zone, &notes, lane)).is_err());
+        }
+        assert!(play(&member_project(zone, &notes, "1:1=0ct")).is_ok());
+        let with_expression = format!("{notes} bend=50ct");
+        assert!(play(&member_project(zone, &with_expression, "1:1=0ct")).is_err());
+    }
+}
+
+#[test]
+fn master_reservation_lasts_until_pedal_up_and_follows_dispatch_order() {
+    let zone = "lower: 2-3";
+    let notes = "@0 G3 q ch=1\n    @0.5 A4 q\n    @2 E5 h\n    @0 pedal down\n    @3 pedal up";
+    assert!(play(&member_project(zone, notes, "1:1=0ct, 1:3=6st")).is_err());
+    // A centered member can enter under the held note and move after release.
+    assert!(play(&member_project(zone, notes, "1:1=0ct, 1:4=6st")).is_ok());
+
+    let together = "@0 G3 h ch=1\n    @0 D3 h ch=7\n    @0 A4 h";
+    assert!(play(&member_project(zone, together, "1:1=6st")).is_err());
+    let member_first = "@0 A4 h\n    @0 G3 h ch=1";
+    assert!(play(&member_project(zone, member_first, "1:1=6st")).is_ok());
+}
+
+#[test]
+fn released_and_unrelated_masters_leave_automatic_bends_available() {
+    for (zone, master, notes) in [
+        ("lower: 2-3", 0, "@0 G3 q ch=1\n    @1 A4 q\n    @2 E5 h"),
+        ("lower: 2-3", 0, "@0 A4 q\n    @0.5 G3 h ch=1\n    @2 E5 h"),
+        (
+            "lower: 2-3, upper: 15-14",
+            15,
+            "@0 G3 w ch=16\n    @0.5 A4 q\n    @2 E5 h",
+        ),
+    ] {
+        let project = member_project(zone, notes, "1:1=6st");
+        let events = play(&project).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e.event,
+            Interpreted::NoteOn { note: 55, channel, .. } if channel == master
+        )));
+        assert!(wheel_points(&project).contains(&(48_000, 1, 1024)));
+    }
+}

@@ -572,6 +572,14 @@ may reuse a pedal-held member or steal one in a full zone. If a master note
 would risk changing an independent bend, release the pedal or free a member
 before playing it. Playback refuses the overlap.
 
+If you play the master note first, OpenSynth chooses its member internally.
+Until the note and pedal are released, playback treats every member that
+was free at entry as a possible destination. If the zone was full, any
+member is possible. Playback refuses an automatic bend on a possible
+destination even if OpenSynth might have chosen a different one. Delay
+the bend until release or send the explicit note to a channel outside
+the zone.
+
 On a built-in synth track, validation refuses a name outside that vocabulary and
 lists the names that work. On other instruments, a name the profile does not
 cover produces no events.

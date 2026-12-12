@@ -142,6 +142,35 @@ impl MemberNote {
         }
     }
 
+    /// A master can release while a centered note is still playing. Check
+    /// the first independent movement, including a held interval at entry.
+    fn first_bend(&self, lane: &[(u64, BendInterval)], nonzero: &[u64]) -> Option<u64> {
+        if self.explicit {
+            return None;
+        }
+        let center = BendInterval::from_cents(0.0);
+        let entry = lane.partition_point(|&(time, _)| time < self.start);
+        if lane.get(entry).is_none_or(|p| p.0 != self.start)
+            && lane[..entry]
+                .last()
+                .is_some_and(|&(_, value)| value != center)
+        {
+            return Some(self.start);
+        }
+        let next = nonzero.partition_point(|&time| time < self.start);
+        nonzero
+            .get(next)
+            .copied()
+            .into_iter()
+            .chain(
+                self.offsets
+                    .iter()
+                    .filter_map(|&(time, value)| (value != center).then_some(time)),
+            )
+            .min()
+            .filter(|&time| time < self.end)
+    }
+
     fn emit(
         &self,
         lane: &[(u64, BendInterval)],
@@ -329,15 +358,8 @@ impl Ownership {
         for note in notes {
             let (on, off) = note.voice_indices;
             let key_up = (events[off].time_samples, off);
-            let entry = lane.partition_point(|&(time, _)| time < note.start);
-            let next = nonzero.partition_point(|&time| time < note.start);
-            let bent = !note.explicit
-                && (lane[..entry]
-                    .last()
-                    .is_some_and(|&(_, value)| value != center)
-                    || nonzero.get(next).is_some_and(|&time| time < note.end)
-                    || note.offsets.iter().any(|&(_, v)| v != center));
-            if bent
+            let first_bend = note.first_bend(lane, &nonzero);
+            if first_bend.is_some()
                 && key_up.0 < note.end
                 && let Some(master) = self.master(note.channel)
             {
@@ -347,18 +369,24 @@ impl Ownership {
                     return Err("MPE master note may reuse a sustained bent member. Release the pedal first or select an independent channel.".into());
                 }
             }
-            boundaries.push(((note.start, on), note.channel, true, bent));
-            boundaries.push((key_up, note.channel, false, bent));
+            boundaries.push(((note.start, on), note, true, first_bend));
+            boundaries.push((key_up, note, false, first_bend));
         }
         boundaries.sort_unstable_by_key(|edge| edge.0);
         let mut down = [0usize; 16];
         let mut expressive = [0usize; 16];
-        for (_, channel, pressed, bent) in boundaries {
+        let mut reserved_until = [0u64; 16];
+        for (_, note, pressed, first_bend) in boundaries {
+            let channel = note.channel;
+            let bent = first_bend.is_some();
             let index = channel as usize;
             if !pressed {
                 down[index] -= 1;
                 expressive[index] -= usize::from(bent);
                 continue;
+            }
+            if first_bend.is_some_and(|time| time < reserved_until[index]) {
+                return Err("MPE member bend may retune a sounding master note. Release the master note and pedal first or select an independent channel.".into());
             }
             down[index] += 1;
             expressive[index] += usize::from(bent);
@@ -367,7 +395,7 @@ impl Ownership {
             if requested == 0 {
                 continue;
             }
-            // At most sixteen channel checks per onset, independent of polyphony.
+            // Both scans are bounded by the channel count, independent of polyphony.
             let mut free = 0;
             let mut independent = false;
             for member in WIRE_CHANNEL_MIN..=WIRE_CHANNEL_MAX {
@@ -378,6 +406,18 @@ impl Ownership {
             }
             if independent && requested > free {
                 return Err("MPE zone has too few free members for a master note and independent pitch bends.".into());
+            }
+            if channel == master {
+                // The synth chooses a free member internally. Keep each possible
+                // destination reserved through pedal-up. In an exhausted zone
+                // any member may be stolen, including one with its key down.
+                for member in WIRE_CHANNEL_MIN..=WIRE_CHANNEL_MAX {
+                    let slot = member as usize;
+                    if self.master(member) == Some(master) && (down[slot] == 0 || requested > free)
+                    {
+                        reserved_until[slot] = reserved_until[slot].max(note.end);
+                    }
+                }
             }
         }
         Ok(())
