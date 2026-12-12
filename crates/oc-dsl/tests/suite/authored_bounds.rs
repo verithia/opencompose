@@ -474,7 +474,9 @@ fn elapsed_sign_is_scoped_to_the_correct_grammar() {
             wire["length_spellings"][0][1] = json!("-0.000001ms+0.000002ms");
             let decoded: Project = serde_json::from_value(wire).unwrap();
             assert_eq!(decoded, p);
-            assert_eq!(cycle(&serialize(&decoded)), p);
+            let saved = serialize(&decoded);
+            assert!(!saved.contains("+-") && !saved.contains("--"), "{saved}");
+            assert_eq!(cycle(&saved), p);
         }
     }
 }
