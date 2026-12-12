@@ -1,96 +1,50 @@
 # Ornaments
 
-An ornament mark turns one written note into the notes, or the gate, that a
-performer would play. The mark stays in the score: `ocp fmt` writes it back
-unchanged, and you can remove or replace it later. Playback and MIDI export
-expand it into ordinary notes, so every render path hears the same result.
+Write ornaments as timed notes. To make a trill, divide one quarter between the principal note and its upper neighbour. To make a mordent, return to the principal note after a brief lower neighbour. To hold a fermata, lengthen the note and check that its placement reaches the new end.
 
 ```ocp
 @project "Ornaments"
   tempo: 120
   key: C major
-
-@track lead | instrument: synth/lead_saw
-  @phrase line [1:1 - 3:1]
-    C4 q mf ornament=trill
-    E4 q mf ornament=mordent
-    G4 h mf ornament=fermata
+@preset piano | source: soundfont, program: 0
+@track "Keys"
+  @clip line [1:1 - 3:1]
+    - keys | preset: piano
+      C4 16th mf
+      D4 16th mp
+      C4 16th mf
+      D4 16th mp
+      E4 16th mf
+      D4 16th mp
+      E4 8th mf
+      G4 h. mf
 ```
 
-## Spellings
+## Rolling a chord
 
-| Mark | Result |
-|---|---|
-| `ornament=trill` | Alternates the written pitch with the next scale step. |
-| `ornament=mordent` | Plays the written pitch, the step above, then holds the written pitch. |
-| `ornament=fermata` | Holds the written gate for 1.5 times its length. |
-| `ornament=arpeggio` | Rolls every note that starts with the marked note, in ascending pitch order. |
-
-A note carries at most one ornament. Any other value is refused with a message
-that lists the four spellings, so a misspelled mark never plays as a plain
-note.
-
-## Pitch step
-
-A trill or mordent takes its upper pitch from the project key at the note's
-position. In C major, `B4` steps to `C5` and `E4` steps to `F4`. A note outside
-the scale steps to the nearest scale note above it. Without a project key the
-step is one semitone, so the mark always has an upper pitch and a project
-without a key still plays.
-
-The upper pitch is a scale step, so changing the project key changes the
-ornament. The step comes from the key signature; an accidental on the note does
-not change it.
-
-## Timing
-
-A trill counts the whole sixteenth notes in its gate and divides the gate into
-that many equal parts. The first part sounds the written pitch, the second the
-step above, and so on. An even count would end on the upper pitch, so the trill
-uses one part fewer and closes on the written pitch. A quarter note therefore
-plays three parts of a third of a beat each. A note shorter than three
-sixteenths has no room for an alternation and stays whole.
-
-A mordent plays the written pitch and the step above for one sixteenth each,
-then holds the written pitch for the rest of the gate. On a note shorter than
-three sixteenths the three parts share the gate equally, so the closing written
-pitch is kept. A note shorter than two sixteenths stays whole.
-
-Both marks keep the written dynamics and velocity. A note with a trill or
-mordent cannot also carry an articulation, bend, vibrato, expression curve or
-glissando, because each of those describes a second pitch or level path for the
-same note. Remove the other mark, or leave the ornament off. A trill or mordent
-needs a note of its own; mark a comma-list chord with `arpeggio`.
-
-A fermata scales the gate after the articulation and instrument corrections. A
-staccato note with a fermata is therefore still shorter than a sustained one.
-The written duration, the following notes and the bar arithmetic stay where
-they are.
-
-## Arpeggio
-
-An arpeggio delays the members of one onset by a thirty-second note each, in
-ascending pitch order. Marking any member rolls the whole onset, so a chord
-written as one comma list needs the mark only once:
+Give the notes separate start positions. The three notes below end together at 1q. Change the offsets to change the speed of the roll. Use `[C4 E4 G4] q mf` to strike all three together.
 
 ```ocp
-@track keys | instrument: piano/acoustic_grand
-  @phrase chord [1:1 - 2:1]
-    @0 C4 q mf ornament=arpeggio, E4 q mf ornament=arpeggio, G4 q mf ornament=arpeggio
+@clip roll
+  - keys | preset: piano
+    @0 C4 q mf
+    @16th E4 8th. mf
+    @8th G4 8th mf
 ```
 
-The chord still fills the beat it is written on. The delay is a thirty-second
-note in project time, so it follows a tempo map. No member moves before the
-start of its clip or phrase. An arpeggio keeps every note's written duration
-and every articulation.
+Use [musical units](manual/units.md) to keep the figure in time across tempo changes. For fixed human timing use elapsed terms such as `@20ms` instead.
 
-## Playback and export
+## Pick a neighbour
 
-The marks are shorthand. They add no DSL primitive and no engine state. The
-interpreter expands them before it emits note events, so offline render,
-streaming playback, pattern preview, range render and MIDI export all receive
-the same notes. A project that uses no marks plays exactly as written.
+In C major, the next diatonic pitch above B4 is C5 and the next above E4 is F4. For a chromatic figure use the adjacent semitone. Check the key active at every placement. Explicit pitches stay fixed when the project key changes.
 
-The written gate bounds the expansion. A long trill produces at most one part
-per sixteenth note, and a note too short for the grid stays whole, so no part
-has zero length.
+For a trill that returns to the starting pitch, choose an odd number of equal notes. Three `12th` notes fill 1q. If the figure is too fast for a clean attack, reduce the number of notes or leave the principal note whole. To extend a final note without shifting later attacks, set their starts explicitly.
+
+```ocp
+@clip turn
+  - keys | preset: piano
+    B4 12th mf
+    C5 12th mp
+    B4 12th mf
+    @1 A4 h mf
+```

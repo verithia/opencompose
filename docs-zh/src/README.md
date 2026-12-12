@@ -1,6 +1,6 @@
 # OpenCompose 文档
 
-OpenCompose 是一款以文本文件保存歌曲的数字音频工作站。一个 `.ocp` 文档用可读的文本行写下轨道、乐段、音符、混音器设置和效果器。同一个文件可以手工编辑，可以交给模型生成，可以用命令行渲染，也可以在桌面应用里播放。
+OpenCompose 是一款以文本文件保存歌曲的数字音频工作站。一个 `.ocp` 文档用可读的文本行写下轨道、片段、音符、混音器设置和效果器。在桌面应用中，用工作区里的**创建入门示例**开始编辑。仓库中的片段示例请用[命令行](manual/cli.md)检查和渲染。两种格式目前都使用 `.ocp` 扩展名，桌面编辑器还不能打开这些示例。
 
 ## 你会用到的部分
 
@@ -59,7 +59,7 @@ API 参考由 `cargo doc` 从源码生成，发布在 [`api/`](../api/index.html
 |---|---|
 | [`vocal-chain.md`](../vocal-chain.html)（英文） | 人声链的顺序和理由；延迟账目。从这里开始。 |
 | [`vocal-analysis.md`](../vocal-analysis.html)（英文） | 离线单音音高分析器：帧与音符约定、缓存键、实测精度和 CPU 占用。 |
-| [`vocal-tune.md`](../vocal-tune.html)（英文） | `@vocal_tune` 音符模型：保存的决定、目标解析、amount=0 直通和 `ocp vocal apply`。 |
+| [`vocal-tune.md`](vocal-tune.md) | 采样修音目标、时间调整和和声声部。 |
 | [`vocal-comp.md`](../vocal-comp.html)（英文） | 电平调节器（包括 `ocp level`）和光电压缩器。 |
 | [`vocal-tone.md`](../vocal-tone.html)（英文） | 变压器级和无源 EQ。 |
 | [`vocal-fx.md`](../vocal-fx.html)（英文） | 加倍器、空气感激励器和闪避发送。 |
@@ -82,17 +82,17 @@ API 参考由 `cargo doc` 从源码生成，发布在 [`api/`](../api/index.html
 
 | 文档 | 内容 |
 |---|---|
-| [`arrangement.md`](arrangement.md) | 段落、重复，以及渲染长度如何确定。 |
+| [`arrangement.md`](arrangement.md) | 放置范围、循环总时长和联动编辑。 |
 | [`autosave.md`](autosave.md) | 恢复副本：存放位置、写入时机、保留数量、恢复和丢弃。 |
 | [`export-format.md`](export-format.md) | 采样格式（`i16`/`i24`/`f32`）、抖动、确定性，以及哪个设置优先。 |
-| [`audio-clip.md`](../audio-clip.html)（英文） | 音频片段：导入、峰值、裁剪、分割、流式播放。 |
+| [`audio-clip.md`](audio-clip.md) | 音频片段：导入、峰值、裁剪、分割、流式播放。 |
 | [`audio-clip-stretch.md`](../audio-clip-stretch.html)（英文） | 时间伸缩：派生媒体缓存、WSOLA、相位声码器。 |
 | [`mixer-routing.md`](mixer-routing.md) | 轨道、总线与主输出的路由，发送，以及声像与平衡规律。 |
-| [`multi-output-routing.md`](../multi-output-routing.html)（英文） | 多输出乐器和辅助返回轨道。 |
+| [`multi-output-routing.md`](multi-output-routing.md) | 多输出乐器和辅助返回轨道。 |
 | [`midi-import-export.md`](midi-import-export.md) | MIDI 导入与导出，包括可取消的导入。 |
 | [`midi-live.md`](midi-live.md) | 实时 MIDI 设备与路由。 |
 | [`mpe.md`](../mpe.html)（英文） | 逐音符表情。 |
-| [`automation.md`](automation.md) | 三种自动化通道形式、它们的曲线和平滑，以及它们如何作用到效果器参数。 |
+| [`automation.md`](automation.md) | 自动化片段、目标、曲线、低频振荡器和控制链接。 |
 | [`comping.md`](../comping.html)（英文） | 离线录音对齐和 `ocp clip align`：起音点、偏移、伸缩、极性和拼接交叉淡化。 |
 | [`dsl-compat.md`](../dsl-compat.html)（英文） | 解析器仍然接受的旧效果器简写，以及它打印的警告。 |
 | [`playback-latency.md`](../playback-latency.html)（英文） | 按下空格、跳转或试听如何到达第一个音频块，以及每种启动路径的开销。 |

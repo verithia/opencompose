@@ -339,11 +339,16 @@ fn factory_bank_preset_keys_and_fx_labels_are_known() {
 #[test]
 fn factory_load_marks_dirty_and_pushes_one_undo_entry() {
     let mut inner = test_state();
-    inner.project = oc_dsl::parse(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../../examples/opensynth_showcase.ocp"
-    )))
-    .unwrap();
+    // The score editor replaces a named patch and drops unmentioned keys.
+    inner.project = oc_dsl::parse(r#"@project
+@preset neon_bass
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.74, filter.cutoff: 740Hz, voice.mono: true}
+@track bass | preset: neon_bass, instrument: synth/virtual_analog
+  @phrase bassline [1:1 - 2:1]
+    C2 q f
+"#).unwrap();
     let old_project = inner.project.clone();
     replace_synth_patch(
         &mut inner.project,
@@ -674,7 +679,7 @@ fn measure_preset_plugin_load_latency() {
     let path = std::env::var("OCP_PRESET_PROJECT")
         .map(PathBuf::from)
         .expect("set OCP_PRESET_PROJECT to a project with vst3 presets");
-    let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let project = crate::probe_project::read(&path).unwrap();
     let names: Vec<String> = project
         .presets
         .iter()

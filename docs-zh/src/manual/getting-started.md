@@ -1,6 +1,6 @@
 # 快速上手
 
-本教程从仓库源码构建 OpenCompose，并播放随附的示例工程。不需要签名的安装包。
+本教程从源码构建 OpenCompose，在桌面应用中创建入门示例，并用命令行渲染仓库里的片段示例。不需要签名的安装包。
 
 ## 准备工作
 
@@ -25,7 +25,9 @@ npm ci
 npm run tauri dev -- --release
 ```
 
-另开一个终端，在仓库根目录构建命令行。
+在工作区选择界面中点**创建入门示例**，指定新的文件名。工程使用内置乐器。按 **Space** 播放。已有文件不会被覆盖。
+
+桌面编辑器与命令行使用的工程格式不同，扩展名都是 `.ocp`。目前桌面应用无法打开仓库的片段示例。请在另一个终端中回到仓库根目录，构建命令行工具来检查和渲染这些示例。
 
 ```sh
 # 命令行
@@ -35,7 +37,7 @@ cargo build --release -p oc-cli
 
 可执行文件名为 `ocp`。直接运行 `cargo build --release` 还会构建语言服务器 `ocp-lsp`，VS Code 扩展会用到它。
 
-## 示例工程
+## 命令行示例工程
 
 先从 `examples/opensynth_showcase.ocp` 开始。它大约一百行，使用三个 OpenSynth 音色补丁，不需要 SoundFont，也不需要插件。
 
@@ -45,7 +47,7 @@ cargo build --release -p oc-cli
     --output /tmp/showcase.wav --sample-rate 48000
 ```
 
-第二个示例 `examples/dynamic_eq.ocp` 只有 25 行：一个持续音，主输出上挂一个六段动态 EQ。
+`examples/dynamic_eq.ocp` 每小节触发一次测试音，共四小节。主输出上的六段动态 EQ 便于比较动态滤波与固定增益。
 
 ```sh
 ./target/release/ocp render examples/dynamic_eq.ocp \
@@ -54,16 +56,15 @@ cargo build --release -p oc-cli
 
 ## 其他常用命令
 
-下面四个命令一开始就会用到：
-
 ```sh
-ocp validate song.ocp                    # 解析并做语义检查；失败时打印原因
-ocp fmt -w song.ocp                      # 规范格式化，原地写回
-ocp export song.ocp --format midi -o song.mid
-ocp midi2ocp input.mid -o song.ocp       # 把 MIDI 文件转换成工程
+ocp check song.ocp                       # 检查文档
+ocp validate song.ocp                    # 检查播放支持、媒体和效果器
+ocp fmt song.ocp > formatted.ocp          # 保留源文件和注释
+ocp export examples/dynamic_eq.ocp --format midi -o tone.mid
+ocp midi2ocp input.mid -o song.ocp
 ```
 
-不加 `-w` 时，`ocp fmt` 把结果写到标准输出。可以先运行 `ocp fmt song.ocp > /tmp/x`，和原文件比较之后再决定是否保留。`ocp parse --json` 打印 AST，`ocp export --format json` 则打印可直接渲染的工程状态，渐强渐弱等记谱标记已经展开。全部子命令见 [命令行](cli.md)。
+`ocp fmt` 输出规范文本，会丢失手工排版和注释。比较两个文件后再决定是否用 `-w` 覆盖原稿。`ocp parse --json` 和 `ocp export --format json` 都输出工程数据。详见[命令行](cli.md)。
 
 ## 构建文档站点
 
@@ -74,10 +75,10 @@ scripts/docs.sh serve    # 在 http://127.0.0.1:3000 上提供手册
 
 ## 先试试这五件事
 
-1. 检查文档。`ocp validate examples/opensynth_showcase.ocp` 会解析并校验工程；如果工程里有音频片段，还会解码每个引用的媒体文件。成功时打印工程名和轨道数。
-2. 渲染。上面的 `ocp render` 命令会写出一个 48 kHz 的 WAV 文件，任何播放器都能打开。整个混音（包括主输出效果器）都是离线渲染的。
-3. 在图形界面中打开。点击工具栏上的 **打开文件**（或按 **Mod+O**），选择 `examples/opensynth_showcase.ocp`。按 **Space** 从光标处播放，点击标尺即可跳转。
-4. 改一个数字。按 **D** 打开 DSL 侧栏，修改某个预设里的 `amp.release`，再按 **Mod+Enter** 解析并应用。**Mod+Z** 可以撤销这次修改。
-5. 导出分轨。`ocp render examples/opensynth_showcase.ocp -o /tmp/mix.wav --stems /tmp/stems` 会为每条轨道和每条总线各写一个主输出之前的 WAV 文件，外加一份 `stems.json` 清单。
+1. 用 `ocp parse examples/opensynth_showcase.ocp` 查看轨道及每行的放置次数。再运行上面的 `validate` 命令做播放预检，成功时会显示输入路径。
+2. 渲染。上面的 `ocp render` 会把包含主输出处理的混音离线写成 48 kHz WAV。
+3. 复制示例，在文本编辑器中找出引用 `glass_pad` 的乐器，再查看预设中第一个调制槽的来源和目标。
+4. 改一个数字。调低副本中 `mod.1.amount` 的值，运行 `ocp check` 后把副本渲染到另一文件，比较调制深度。
+5. 导出分轨。`ocp render examples/opensynth_showcase.ocp -o /tmp/mix.wav --stems /tmp/stems` 会写出主输出处理前的通道和总线信号，以及 `stems.json` 清单。此例包含三个乐器分轨和两条由插入效果生成的总线分轨。合并文件前请检查 stderr 中的延迟补偿警告。
 
 接下来请读 [.ocp 文件](dsl.md)。如果想先在应用里上手，请读 [主窗口](gui.md)。

@@ -109,12 +109,7 @@ threshold read `0 dB`, so the fill disappears when nothing is moving.
 
 ## Sidechain
 
-The dynamic EQ accepts an external detector key. The DSL key is the existing
-per-effect source (`dynamic_eq: sidechain=kick`). A track chain may key another
-track; a bus or master chain may key a track or another bus. Each dynamic band
-then opts in with `bandN_sidechain=1`, so one device can have some bands on its
-own signal and some on the key. The inspector exposes the switch as "External
-key" and the band list marks opted-in bands with `SC`.
+Route a detector key to the external input, for example `routes: [master, room.fx1.sidechain1]`. Each dynamic band opts in with `bandN_sidechain=1`. The inspector labels the switch **External key** and the band list marks those bands with **SC**. See [Mixer routing](mixer-routing.md).
 
 Routing is real, not a UI state:
 

@@ -26,8 +26,7 @@ measurement uses the same material:
 
 - **20 tracks**: 8 OpenSynth synth tracks, 8 instrument tracks (SoundFont
   programs), 4 sampler tracks (drum kits).
-- **Automation** on the synth and instrument tracks: filter brightness, volume
-  and pan lanes, so the graph evaluates automation every block rather than once.
+- **Automation** changes volume on all sixteen pitched parts. Pan stays fixed. Playback omits CC74 brightness curves and per-note vibrato.
 - **4 buses**, each with a rich chain: compression, EQ, saturation and a
   time-based effect at minimum, plus a send from the tracks that feed it.
 - **Master** with its own compression and limiting.
@@ -52,7 +51,15 @@ OCP_RENDER_THREADS=4 taskpolicy -t 0 cargo test --release -p oc-engine \
   synth::range_window_perf::cold_full_mix_ten_second_budget -- --exact --nocapture
 ```
 
-`OCP_RANGE_PROJECT` and `OCP_SF2` select another project and resource bank;
+For a debug check, use the same cold path with one run and the full PCM
+comparison. The debug check makes no speed assertion.
+
+```sh
+cargo test -p oc-engine --features perf-tests --test all \
+  synth::range_window_perf::cold_full_mix_matches_the_reference -- --exact --nocapture
+```
+
+`OCP_RANGE_PROJECT` and `OCP_SF2` select another authored clip project and resource bank.
 `OCP_RANGE_REPEAT` controls repetition. Report cold-window and warm-cache
 measurements separately. External plugins may add loading or readiness delays;
 those remain part of the measured cold duration and are not a passing result
@@ -98,7 +105,7 @@ Rules:
   interleaved A/B taken in the same window, never against a ratio recorded on a
   different day.
 - **The first-block target** is measured by the playback harness in
-  `crates/oc-gui` (`commands::tests::review_preview_latency` prints the stage
+  `crates/oc-gui` (`commands::tests::host::review_preview_latency` prints the stage
   table) and by the app's own log (`Play dispatched` → first callback), not by
   the offline renderer.
 
@@ -141,7 +148,21 @@ measure):
 cargo test --workspace --features perf-tests --profile perf
 ```
 
-The DSL check parses 1,024 and 4,096 notes in both phrases and named patterns,
+Measure the 20-track clip project and the generated sessions in the same
+process. Run the cases serially so the comparison uses the same machine load.
+
+```sh
+cargo test -p oc-dsl --features perf-tests --lib -- authored::perf --nocapture --test-threads=1
+```
+
+The harness reports warm medians of seven runs for parsing with source maps,
+schedule resolution, session checks, semantic validation, formatting and
+checked readback. The generated cases also compare local reparsing against
+a fresh parse after edits near the beginning and end of a session. The
+ordinary example tests check diagnostics and source ranges after breaking
+and restoring a preset reference in every shipped project.
+
+The separate internal score check parses 1,024 and 4,096 notes in both phrases and named patterns,
 including source-map construction. Four times the notes must take at most ten
 times the median parse time on the same machine. This catches repeated scans
 from the document start for each note location without imposing a CPU-speed
@@ -164,7 +185,7 @@ A scoped harness run works the same way:
 
 ```sh
 OCP_RENDER_THREADS=4 cargo test -p oc-engine --features perf-tests --profile perf \
-    --test synth range_window_perf:: -- --nocapture
+    --test all synth::range_window_perf::range_window_cost -- --exact --nocapture
 ```
 
 ## Reference measurement (example)
@@ -280,7 +301,7 @@ often enough that it has its own harness and protocol:
 
 ```sh
 OCP_RENDER_THREADS=4 cargo test -p oc-engine --features perf-tests --profile perf \
-    --test synth range_window_perf:: -- --nocapture
+    --test all synth::range_window_perf::range_window_cost -- --exact --nocapture
 ```
 
 The harness renders `benchmarks/session-20tracks.ocp` in one process and times,
@@ -357,7 +378,7 @@ process boundary on every call pays that round trip a few times per chunk.
 Measure a project with the opt-in harness:
 
 ```sh
-OCP_STREAM_PROJECT=path/to/project.ocp OCP_STREAM_SECONDS=60 \
+OCP_STREAM_PROJECT=/path/to/project.ocp OCP_STREAM_SECONDS=60 \
   OCP_STREAM_SEEK_SECONDS=30 cargo test -p oc-gui --profile perf --lib \
   render_thread::stream_budget_tests::review_stream_chunk_budget \
   -- --exact --ignored --nocapture

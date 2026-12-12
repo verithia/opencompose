@@ -6,8 +6,7 @@ belongs to the project, and the loop region belongs to the playback session.
 
 ## Markers
 
-Write a marker with `@marker`, a name and an `at` position. The position uses
-the same `bar:beat:subdivision` form as every other timeline position.
+Write `@marker`, a name and a [position](units.md) such as `@9:1` or `@41:1+8th`.
 
 ```ocp
 @marker "Verse 2" @9:1
@@ -16,7 +15,7 @@ the same `bar:beat:subdivision` form as every other timeline position.
 ```
 
 Markers are project data. They survive save and load, they appear in the DSL
-text, and `ocp fmt` keeps them in timeline order. A project without markers
+text, and `ocp fmt` preserves their written order. A project without markers
 writes no marker lines.
 
 A marker annotates the timeline and has no effect on the arrangement:
@@ -24,11 +23,10 @@ A marker annotates the timeline and has no effect on the arrangement:
 - It may sit after the last audio. The ruler shows it there, and the
   arrangement does not change.
 - It never changes what `ocp render` or an export produces.
-- Two markers cannot have the same name. The validator and the marker commands
-  refuse a duplicate and name the marker that already uses it.
+- Use distinct names. The marker editor rejects a duplicate and names the
+  marker that already uses it.
 - A position with bar or beat `0` is refused, because bars and beats start at
-  `1`. A subdivision of `4` or more is refused, because a beat holds
-  subdivisions `0` to `3`.
+  `1`. Choose a beat within the active bar.
 
 ## Marker controls on the ruler
 
@@ -113,24 +111,6 @@ The region is drawn on the written timeline that the streaming transport plays.
 Only the project end bounds it. When the playhead is already past the region end
 and Loop is armed, pressing Play jumps back to the region start.
 
-## Sections, repeats and the loop
+## Sections, placements and the loop
 
-`@section` repeats are expanded only when the project is rendered offline. The
-streaming transport plays the written timeline. A loop region wraps the same
-written positions the transport plays, so a repeat never moves, duplicates or
-shortens it. Arming a loop never changes the arrangement or its rendered
-length.
-
-Take a project with a repeated section and a loop near the end of that section.
-The rendered arrangement is longer than the written one, so a region placed
-against the rendered end would wrap on different music. The loop is therefore
-mapped against written quarter notes, and the arrangement stays untouched. The
-test `section_repeats_do_not_move_a_loop_region` pins that mapping.
-
-## What the loop does not affect
-
-Rendering and exporting ignore the loop region. The offline renderer receives a
-project, and the region is never part of one, so both gate fixtures stay
-byte-identical with a loop armed. The test
-`a_loop_region_does_not_change_the_offline_render` pins this, together with the
-byte-identity test for a project without markers.
+`@section` labels a range. To play a part twice in the project, add `x2` to its [placement](../arrangement.md). For rehearsal, set a transport loop. If the loop covers only the end of the second pass, the transport repeats just that passage. Both written passes remain when you disable the loop.

@@ -116,10 +116,11 @@ fn probe_preset_click_latency() {
     let source = std::fs::read_to_string(&path).expect("probe project");
     let dir = TempDir::new("preset-load-probe");
     // Leaked so the blocking task can borrow it; the probe runs once.
-    let state: &'static AppState = Box::leak(Box::new(state_with_project(&source, dir.path())));
+    let state: &'static AppState = Box::leak(Box::new(state_with_project("@project", dir.path())));
     {
         let mut inner = state.lock_inner();
-        inner.project = with_hosted_presets(inner.project.clone());
+        let project = crate::probe_project::parse(&source).unwrap();
+        inner.project = with_hosted_presets(project);
         inner.dsl_source = oc_dsl::serialize(&inner.project);
     }
 

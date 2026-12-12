@@ -1,7 +1,7 @@
 # Getting started
 
-In this tutorial you build OpenCompose from the repository and play the bundled
-sample project. You do not need a signed installer.
+Build OpenCompose from source, create a starter sketch in the desktop app
+and render a clip project with the CLI. You do not need a signed installer.
 
 ## What you need
 
@@ -39,7 +39,14 @@ npm ci
 npm run tauri dev -- --release
 ```
 
-In a separate terminal, build the CLI from the repository root.
+In the workspace chooser, click **Create starter sketch** and choose a new
+file name. The sketch uses built-in instruments. Press **Space** to play.
+The chooser refuses to overwrite an existing file.
+
+The desktop editor and CLI use different formats with the same `.ocp`
+extension. The desktop app cannot open the repository's clip examples yet.
+To check and render them, build the CLI from the repository root in a
+separate terminal.
 
 ```sh
 # CLI
@@ -50,7 +57,7 @@ cargo build --release -p oc-cli
 The binary is `ocp`. A plain `cargo build --release` also builds the language
 server `ocp-lsp`, which the VS Code extension uses.
 
-## The sample project
+## The command-line example
 
 Start with `examples/opensynth_showcase.ocp`. It is about a hundred lines long
 and uses three OpenSynth patches, with no SoundFont and no plugins.
@@ -61,8 +68,8 @@ and uses three OpenSynth patches, with no SoundFont and no plugins.
     --output /tmp/showcase.wav --sample-rate 48000
 ```
 
-The second sample, `examples/dynamic_eq.ocp`, is 25 lines: one held tone and a
-six-band dynamic EQ on the master.
+In `examples/dynamic_eq.ocp` the test tone starts once per bar for four
+bars. Compare the dynamic bands with the fixed gains on the master EQ.
 
 ```sh
 ./target/release/ocp render examples/dynamic_eq.ocp \
@@ -71,20 +78,18 @@ six-band dynamic EQ on the master.
 
 ## The other commands
 
-You will use these four commands from the start:
-
 ```sh
-ocp validate song.ocp                    # parse plus semantic checks; prints a reason on failure
-ocp fmt -w song.ocp                      # canonical formatting, in place
-ocp export song.ocp --format midi -o song.mid
-ocp midi2ocp input.mid -o song.ocp       # a MIDI file to a project
+ocp check song.ocp                       # check the document
+ocp validate song.ocp                    # check playback, media and effects
+ocp fmt song.ocp > formatted.ocp          # keep the source and its comments
+ocp export examples/dynamic_eq.ocp --format midi -o tone.mid
+ocp midi2ocp input.mid -o song.ocp
 ```
 
-Without `-w`, `ocp fmt` writes to stdout. Run `ocp fmt song.ocp > /tmp/x` to
-compare the result with your file before you keep it. `ocp parse --json` prints
-the AST, and `ocp export --format json` prints the render-ready project with
-notation such as hairpins expanded. [Command line](cli.md) lists every
-subcommand.
+`ocp fmt` prints canonical text, dropping comments and manual layout. Compare
+the files before using `-w` to replace the original. `ocp parse --json` and
+`ocp export --format json` both print the authored project. See
+[Command line](cli.md) for details.
 
 ## Build the documentation site
 
@@ -95,22 +100,20 @@ scripts/docs.sh serve    # the book on http://127.0.0.1:3000
 
 ## Five things to try first
 
-1. Check the document. `ocp validate examples/opensynth_showcase.ocp` parses
-   and validates the project. For a project with audio clips it also decodes
-   every referenced media file. On success it prints the project name and the
-   track count.
-2. Render it. The `ocp render` command above writes a 48 kHz WAV that you can
-   open in any player. The whole mix, master effects included, is rendered
-   offline.
-3. Open it in the GUI. Click **Open file** in the toolbar (or press **Mod+O**)
-   and select `examples/opensynth_showcase.ocp`. Press **Space** to play from
-   the cursor. Click the ruler to seek.
-4. Change one number. Press **D** to open the DSL sidebar, change `amp.release`
-   in a preset, and press **Mod+Enter** to parse and apply the text. **Mod+Z**
-   undoes the change.
+1. Run `ocp parse examples/opensynth_showcase.ocp` to see the tracks and
+   placement counts. Run `validate` as shown above to check playback support.
+   Success prints the input path.
+2. Render the project. The `ocp render` command above writes the mix, including
+   master processing, to a 48 kHz WAV offline.
+3. Copy the example. In a text editor, find the instrument that uses `glass_pad`.
+   Look up the source and destination of its first modulation slot.
+4. Reduce `mod.1.amount` in the copy. Run `ocp check` and render the copy to a
+   separate file to compare modulation depth.
 5. Export stems. `ocp render examples/opensynth_showcase.ocp -o /tmp/mix.wav
-   --stems /tmp/stems` writes one pre-master WAV per track and bus, plus a
-   `stems.json` manifest.
+   --stems /tmp/stems` writes channel and bus signals before master processing,
+   plus a `stems.json` manifest. For this example, expect three instrument
+   stems and two additional buses for insert processing. Check stderr for
+   latency compensation warnings before combining files.
 
 Next, read [The .ocp file](dsl.md). If you prefer to start in the app, read
 [The window](gui.md).

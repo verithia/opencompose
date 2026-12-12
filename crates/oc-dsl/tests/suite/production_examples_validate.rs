@@ -1,10 +1,8 @@
 //! Every shipped sample project must parse and pass semantic validation.
+use oc_dsl::authored::{self, validation::Severity};
 use std::path::{Path, PathBuf};
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
+// External score fixtures exercise the score validator.
 fn validate_file(path: &Path) {
     let source =
         std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
@@ -23,16 +21,31 @@ fn validate_file(path: &Path) {
 
 #[test]
 fn every_example_is_semantically_valid() {
-    let dir = repo_root().join("examples");
-    let mut paths = std::fs::read_dir(&dir)
-        .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("ocp"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    assert!(paths.len() >= 10, "expected the ten shipped examples");
-    for path in &paths {
-        validate_file(path);
+    for path in super::parse_examples::projects() {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let document = authored::parse_document(&source)
+            .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        assert!(
+            document.warnings.is_empty(),
+            "{}: {:?}",
+            path.display(),
+            document.warnings
+        );
+        let errors: Vec<_> = authored::validate(&document)
+            .into_iter()
+            .filter(|issue| issue.severity() == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "{}: {errors:#?}", path.display());
+        let project = document.project;
+        assert!(project.master.is_some(), "{} has no master", path.display());
+        let score = project
+            .lower()
+            .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        oc_dsl::validate(&score).unwrap();
+        if path.ends_with(super::parse_examples::BENCHMARK) {
+            assert_eq!(project.tracks.len(), 20);
+            assert_eq!(score.tracks.len(), 20);
+        }
     }
 }
 

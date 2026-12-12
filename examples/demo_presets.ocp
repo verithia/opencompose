@@ -1,14 +1,13 @@
-// OpenCompose Preset Example
-// Demonstrates user-defined presets: soundfont, CLAP plugin, sample, builtin
+// Compare three SoundFont presets with distinct insert chains over an electric bass.
+// Playback uses attack dynamics. The dynamics ramp is a cue for performers.
+// Keep this source copy. Formatting removes the performance cues.
 
-@ocp "0.2.0"
+@ocp "0.1.0"
 
 @project "Preset Demo"
   tempo: 120
   time_signature: 4/4
   key: C major
-
-// === User-defined presets ===
 
 @preset bright_piano
   source: soundfont
@@ -26,93 +25,77 @@
   program: 4
   effects:
     - distortion: drive=30%, mix=20%
-    - eq: high_shelf=-4dB@8kHz
+    - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=8kHz, band4_gain=-4dB, band4_q=0.707
 
 @preset test_sine
   source: builtin
   plugin: "builtin.test_tone"
   params: {frequency: 440, amplitude: 0.5, waveform: 0}
 
-// === Tracks using presets ===
+@preset bass | source: soundfont, program: 33
 
-@track piano | preset: bright_piano
-  mix: | vol: -3dB, pan: -0.1
+@track "piano"
+  @clip melody [1:1 - 5:1]
+    - piano | preset: bright_piano, vol: -3dB, pan: -0.1
+      C4 q mf
+      E4 q mf articulation=legato
+      G4 h f
+      A4 q. f
+      G4 8th mf
+      F4 h mp
+      E4 q mp
+      D4 q p
+      C4 h p
+      rest w
 
-  @phrase melody [1:1 - 5:1]
-    C4  q   mf
-    E4  q   mf  articulation=legato
-    G4  h   f
-    |
-    A4  q.  f
-    G4  8th mf
-    F4  h   mp
-    |
-    E4  q   mp
-    D4  q   p
-    C4  h   p
-    |
-    rest w
+@track "pads"
+  @clip chords [1:1 - 5:1]
+    - pads | preset: warm_pad, vol: -10dB, pan: 0
+      C3 w pp articulation=sustained
+      F3 w pp
+      G3 w p // Dynamics from pp to p.
+      C3 w pp
 
-@track pads | preset: warm_pad
-  mix: | vol: -10dB, pan: 0
+@track "keys"
+  @clip riff [1:1 - 5:1]
+    - keys | preset: lofi_keys, vol: -6dB, pan: 0.15
+      C4 8th mf articulation=staccato
+      E4 8th mf articulation=staccato
+      G4 q f
+      E4 8th mf
+      C4 8th mf
+      G3 q mf
+      rest w
+      C4 8th mf articulation=staccato
+      E4 8th mf articulation=staccato
+      G4 q f
+      E4 8th mf
+      C4 8th mf
+      G3 q mf
+      rest w
 
-  @phrase chords [1:1 - 5:1]
-    C3  w   pp  articulation=sustained
-    |
-    F3  w   pp
-    |
-    G3  w   p   expression={dynamics: pp->p}
-    |
-    C3  w   pp
-
-@track keys | preset: lofi_keys
-  mix: | vol: -6dB, pan: 0.15
-
-  @phrase riff [1:1 - 5:1]
-    C4  8th mf  articulation=staccato
-    E4  8th mf  articulation=staccato
-    G4  q   f
-    E4  8th mf
-    C4  8th mf
-    G3  q   mf
-    |
-    rest w
-    |
-    C4  8th mf  articulation=staccato
-    E4  8th mf  articulation=staccato
-    G4  q   f
-    E4  8th mf
-    C4  8th mf
-    G3  q   mf
-    |
-    rest w
-
-@track bass | instrument: bass/electric_finger
-  mix: | vol: -2dB, pan: 0
-
-  @phrase bassline [1:1 - 5:1]
-    C2  q   f
-    rest q
-    C2  8th mf
-    rest 8th
-    C2  q   f
-    |
-    F2  q   f
-    rest q
-    F2  8th mf
-    rest 8th
-    F2  q   f
-    |
-    G2  q   f
-    rest q
-    G2  8th mf
-    rest 8th
-    G2  q   f
-    |
-    C2  w   f
+@track "bass"
+  @clip bassline [1:1 - 5:1]
+    - bass | preset: bass, vol: -2dB, pan: 0
+      C2 q f
+      rest q
+      C2 8th mf
+      rest 8th
+      C2 q f
+      F2 q f
+      rest q
+      F2 8th mf
+      rest 8th
+      F2 q f
+      G2 q f
+      rest q
+      G2 8th mf
+      rest 8th
+      G2 q f
+      C2 w f
 
 @master
   effects:
-    - eq: low_shelf=+1dB@80Hz
+    - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=80Hz, band1_gain=+1dB, band1_q=0.707
     - compression: ratio=2:1, threshold=-8dB, attack=20ms, release=150ms
     - limiter: ceiling=-0.3dB

@@ -173,7 +173,8 @@ sampler can run, such as 44100 or 48000
 A project can state the rate it exports at:
 
 ```ocp
-export: {container: wav, wav: {depth: i24, dither: true}, sample_rate: 48000}
+@project
+  export: {container: wav, wav: {depth: i24, dither: true}, sample_rate: 48000}
 ```
 
 `ocp render` uses `--sample-rate` when you pass it, then `export.sample_rate`,
@@ -263,7 +264,8 @@ The canonical project form nests the options for each container:
 A FLAC project adds a `flac:` block:
 
 ```ocp
-export: {container: flac, wav: {depth: i16, dither: false}, flac: {depth: i24, level: 8}}
+@project
+  export: {container: flac, wav: {depth: i16, dither: false}, flac: {depth: i24, level: 8}}
 ```
 
 The `flac:` block defaults to `{depth: i16, level: 5}`. The serializer omits it
@@ -274,7 +276,8 @@ flags win over the project block.
 An MP3 project states a bitrate or a VBR quality:
 
 ```ocp
-export: {container: mp3, wav: {depth: i16, dither: false}, mp3: {bitrate: 256, vbr_quality: 2}}
+@project
+  export: {container: mp3, wav: {depth: i16, dither: false}, mp3: {bitrate: 256, vbr_quality: 2}}
 ```
 
 The `mp3:` block defaults to `{bitrate: 192}` with no `vbr_quality`, and is

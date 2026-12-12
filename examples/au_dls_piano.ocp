@@ -1,7 +1,6 @@
-// AudioUnit offline render — macOS ships this instrument (CoreAudio.component).
-// `ocp render examples/au_dls_piano.ocp --output /tmp/au-dls.wav --report`
-// prints a non-silent level report; nothing needs to be installed.
-@ocp "0.2.0"
+// This Audio Unit instrument requires macOS.
+
+@ocp "0.1.0"
 
 @project "AU DLS piano"
   tempo: 120
@@ -12,12 +11,13 @@
   source: au
   plugin: "Apple: DLSMusicDevice"
 
-@track keys | preset: dls_piano, instrument: keys/piano
-  @phrase motif [1:1 - 3:1]
-    C4  q  mf
-    E4  q  mf
-    G4  q  mf
-    C5  h  f
+@track "keys"
+  @clip motif [1:1 - 3:1]
+    - keys | preset: dls_piano
+      C4 q mf
+      E4 q mf
+      G4 q mf
+      C5 h f
 
 @master
   effects:

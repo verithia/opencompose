@@ -1,12 +1,6 @@
 # Synthesised drum voices
 
-`@kit` currently plays only sample layers. A pad with no `layer` entry is silent:
-`DrumKit::from_kit` records a warning and the pad produces nothing. That makes the
-first beat of a new project depend on finding a sample folder, and it means a kit
-written by hand from the pad table alone cannot be heard.
-
-This document specifies a **synthesised fallback voice per pad**, so a kit without
-samples is audible, deterministic and mixable like any other source.
+A pad in a [drum kit](drum-kit.md) can play a synthesized voice without a sample file.
 
 ## Where it fits
 
@@ -19,12 +13,10 @@ samples and a pad with a synthesised voice are interchangeable in a project.
 Resolution order for a pad's voice:
 
 1. a `layer` entry whose file decodes — unchanged behaviour;
-2. an explicit `voice:` field on the pad (`kick`, `snare`, `hat_closed`,
-   `hat_open`, `tom`, `clap`, `rim`);
-3. the pad name, matched against the same table (so `pad kick | note: C2` works
+2. the pad name, matched against the voice table (so `pad kick | note: C2` works
    with no other fields);
-4. the note number through the general-MIDI percussion map;
-5. nothing — the pad stays silent and keeps its warning.
+3. the note number through the general-MIDI percussion map;
+4. nothing — the pad stays silent and keeps its warning.
 
 ## Voices
 
@@ -65,14 +57,11 @@ in the direction of being measurable rather than aspirational:
   synthesised tail of a pad that has no layer, capped by the renderer's 30 s
   bound, so a sample-less kit is not cut off at the end of its last pattern.
 
-A pad's `voice:` field overrides the name-based guess; an unknown name warns once
-and falls through to the pad name, then to the note.
-
 ## Headroom
 
 The targets above are ~7 dB below where the voices would sit if each were
 normalised to 0 dBFS, which leaves room for four pads to hit on the same beat
-without the bus compressor working for a living. `mix: | vol:` on the track and the
+without the bus compressor working for a living. `vol:` on the instrument and the
 kit's `max_voices` change nothing about the targets.
 
 ## What is deliberately not here

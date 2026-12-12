@@ -13,15 +13,16 @@ cargo build --release -p oc-cli
 
 | 命令 | 用途 |
 |---|---|
-| `parse` | 解析一个文件，输出摘要或 AST。 |
-| `validate` | 解析并做语义校验，同时解码音频片段的媒体文件。 |
+| `parse` | 读取并检查工程，输出摘要或完整工程 JSON。 |
+| `check` | 检查文档语法、引用、单位和语义，无需媒体文件。 |
+| `validate` | 在文档检查后预检播放支持、媒体和效果器参数。 |
 | `fmt` | 输出或写回规范格式。 |
 | `export` | 把工程导出为 JSON 或标准 MIDI 文件。 |
 | `render` | 离线混音并输出音频文件，可同时输出分轨。 |
 | `bounce` | 在一段拍位范围内渲染单条轨道经过效果器后的信号。 |
 | `clip align` | 把多个录音片段对齐到参考片段，并写入偏移和伸缩。 |
 | `vocal analyze`、`vocal apply` | 分析一个音频片段的音高，或烘焙它已存的音符决策。 |
-| `level` | 把轨道上 leveler 的增益决策烘焙进增益自动化。 |
+| `level` | 预览电平调节器的增益变化，工程保持原样。 |
 | `randomize` | 为工程中的 OpenSynth 音色补丁写出带种子的随机变体。 |
 | `play` | 通过音频设备播放工程，可接入实时 MIDI。 |
 | `midi` | MIDI 导入、导出、端口列表和监视。 |
@@ -38,7 +39,7 @@ cargo build --release -p oc-cli
 | `plugin install` | 解析、下载、校验并安装一个目录条目。 |
 | `plugin migrate-vst2` | 把不透明的 VST2 FXB 音色库转换为 VST3 预设。 |
 | `plugin conformance` | 对每个已安装的插件包运行 VST3 一致性测试。 |
-| `compile-project` | 把完整的工程 AST JSON 编译为规范的 OCP。 |
+| `compile-project` | 把完整的工程 JSON 编译为规范的 OCP。 |
 | `plugin-index` | 构建、校验远程插件索引，或为其生成签名密钥。 |
 | `sample` | 搜索采样目录并下载一个采样。 |
 
@@ -47,28 +48,32 @@ cargo build --release -p oc-cli
 ```sh
 ocp parse examples/opensynth_showcase.ocp
 ocp parse --json examples/demo_ballad.ocp > /tmp/ballad.json
-ocp validate examples/demo_full_featured.ocp
+ocp check examples/demo_full_featured.ocp
+ocp check --json examples/demo_ballad.ocp
+ocp validate examples/opensynth_showcase.ocp
 ocp fmt examples/demo_ballad.ocp
 ocp fmt -w song.ocp
 ```
 
-`parse` 逐条轨道输出摘要。加上 `--json` 时输出 JSON 格式的 AST。
+`parse` 输出工程名、轨道、片段、总线和段落的数量，以及每一行的放置次数。`--json` 输出工程数据。`check` 检查文档，引用的采样或插件尚未安装时也可以运行。
 
-`validate` 在解析之外还会检查名称和引用、数值范围、总线环路，并解码音频片段；渲染器无法使用的效果器参数值也会被拒绝。通过时输出 `Valid: "<name>" — N tracks`。
+`validate` 还会准备播放数据、检查媒体引用、解码采样片段并检查效果器参数。文档可以保存，但某个控制事件可能暂时无法播放。遇到这种情况，保留源文件，在副本中移除不支持的控制事件，再检查一次。预检成功并不保证外部插件能加载。
 
-`fmt` 把规范格式写到 stdout。加上 `-w` 时直接改写文件。
+`check` 和 `validate` 成功时输出 `Valid:` 和输入路径。加 `--json` 可读取 `valid` 和 `diagnostics`。按 `code` 和 `severity` 筛选，存在 `start`、`end` 时，用它们定位 UTF-8 字节区间，包含起点、不含终点。`project.preflight` 表示文档已通过检查，问题出在播放准备阶段。
+
+`fmt` 把规范文本写到 stdout。`-w` 会改写文件。先保留原稿，规范文本会丢失注释和手工排版。
 
 ## 导出
 
 ```sh
 ocp export examples/demo_ballad.ocp --format json -o /tmp/ballad.json
-ocp export examples/demo_ballad.ocp --format midi -o /tmp/ballad.mid
+ocp export examples/dynamic_eq.ocp --format midi -o /tmp/tone.mid
 ```
 
 `--format` 接受 `json` 和 `midi`。
 
-- JSON 是工程可直接渲染的状态，所以渐强/渐弱记号会以它展开后的增益片段出现。需要源 AST 时请用 `parse --json`。不加 `-o` 时 JSON 输出到 stdout。
-- MIDI 必须指定 `--output`。它与 `ocp midi export` 使用同一个写入器：格式 1，480 PPQ，整个工程。
+- JSON 与 `parse --json` 输出相同的工程数据，保留片段定义和放置。省略 `-o` 时写入 stdout。
+- MIDI 必须指定 `--output`。写入器与 `ocp midi export` 相同，导出整个工程，格式 1，每四分音符 480 个脉冲。示例导出四个音符，音源和主输出 EQ 不会写入 MIDI。逐音弯音、表情曲线和奏法无法保留时，命令会拒绝导出。可另存简化副本，或渲染音频来保留声音。
 
 没有 MusicXML 选项。命令在解析参数时就会拒绝 `--format musicxml`，不会先开始任何工作。
 
@@ -102,7 +107,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--reruns N` | 在 N 个相互隔离的插件实例中渲染并比较输出。 |
 | `--require-identical` | 只要有一次重复渲染的字节不同就失败。 |
 | `--pre-roll S` | 每个插件实例按真实时间静默预热的时长（0 到 600 秒，默认 4）。 |
-| `--stems DIR` | 额外为每条轨道和每条总线写出一个母带前文件，并写出 `stems.json`。 |
+| `--stems DIR` | 为播放通道和总线写出主输出处理前的文件，并写出 `stems.json`。 |
 | `--stem-bus NAME` | 配合 `--stems`，只保留指定总线的分轨；可重复以指定多条总线。整个音频图仍然运行。 |
 | `--no-track-stems` | 配合 `--stems`，不写出轨道分轨。 |
 | `--stem-pre-master` | 配合 `--stems`，另外写出主输出效果器和推子之前的信号。 |
@@ -113,6 +118,8 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--dither`、`--no-dither` | 打开 WAV 抖动；或在工程启用抖动时仍将其关闭。 |
 | `--resample-quality STEP` | 重采样质量档位，0（最快）到 7（最好）。 |
 | `--report` | 输出渲染文件的峰值、真峰值、RMS、峰值因数和综合响度。 |
+
+一个放置行可能对应多个播放通道，乐器的插入效果也可能生成额外的总线分轨。请根据 `stems.json` 的 `mix_sum_member` 选择用来还原混音的分轨，避免把原信号和处理后的信号重复相加。即使导出成功，也请查看 stderr 中的延迟补偿警告。
 
 `--stems` 只做一次导出，不能与 `--reruns`、`--require-identical`、`--per-track-mix` 或 `--output-gain-db` 同时使用。
 
@@ -140,7 +147,9 @@ ocp render song.ocp -o mix.wav --stems taps \
 ocp bounce song.ocp --track lead --from 9:1 --to 17:1 --output /tmp/lead.wav
 ```
 
-`bounce` 在一段拍位范围内渲染单条轨道经过插入效果器、推子之前的信号，写出 32 位浮点立体声 WAV。这个范围取自完整混音所渲染的同一条时间线，所以效果器状态和延迟处理都与混音一致。发送、总线和 master 效果链不包括在内。`--from` 和 `--to` 使用 `bar:beat[:subdivision]` 写法，`--to` 是开区间，文件恰好包含这段长度。
+用 `--track` 选择名称唯一的放置行。该行必须只对应一个有效播放音源，且不能与其他行共用片段。遇到歧义时，可在副本中把音源拆到不同行，并为每行建立独立片段。
+
+`bounce` 输出所选引擎通道的立体声 32 位浮点 WAV，在通道插入效果之后、推子之前取信号。引擎从工程开头运行以保持状态与延迟一致。发送、总线和主输出不在文件中。乐器输出效果可能在下游总线上，需要包含这些效果时请渲染混音。`--from` 和 `--to` 都用 `bar:beat[:subdivision]`，包含起点，不含终点。
 
 | 选项 | 含义 |
 |---|---|
@@ -151,7 +160,7 @@ ocp bounce song.ocp --track lead --from 9:1 --to 17:1 --output /tmp/lead.wav
 | `--sample-rate HZ` | 渲染采样率。默认取工程的导出采样率，没有则为 44100。 |
 | `--soundfont PATH` | 为没有工程自带乐器的轨道提供后备 SoundFont；也可从 `OCP_SOUNDFONT` 读取。 |
 
-文件按渲染结果原样写出：没有抖动、没有响度标准化、也不削波，所以电平偏高的轨道会保留它的余量。GUI 的单轨渲染走的是同一条路径，因此不打开应用也能检查渲染结果。具体语义和效果器烘焙规则见[音频片段第 11 节](../../audio-clip.html#11-bounce-and-consolidate)（英文）。
+文件按渲染结果原样写出：没有抖动、没有响度标准化、也不削波，所以电平偏高的轨道会保留它的余量。GUI 的单轨渲染走的是同一条路径，因此不打开应用也能检查渲染结果。具体语义和效果器烘焙规则见[音频片段的渲染及合并](../audio-clip.md#11-bounce-and-consolidate)。
 
 ## 拼接录音
 
@@ -162,34 +171,33 @@ ocp clip align song.ocp lead-take take-a --dry-run
 ocp clip align song.ocp lead-take take-a --invert
 ```
 
-`clip align` 把指定的 `@audio_clip` 录音与参考片段对比分析，把开头裁剪量写入 `offset:`，把速度校正写入 `stretch:`，并报告对齐后的相关系数。加上 `--invert` 时，相关系数低于 `-0.25` 就写入 `invert: true`，否则清除该标记。
+`clip align` 比较录音和参考片段。每个采样片段只放置一次，关闭循环。参考录音须保持原始起点、速率和极性。请先移除反转、变调、时间扭曲、立体声偏移等处理。静音的录音也参与测量。
+
+命令把开头裁剪量写到放置的 `offset:`，把速率校正写到采样片段的 `stretch:`，并报告对齐后的相关系数。加上 `--invert` 时，系数低于 `-0.25` 就设置 `invert: true`，否则清除反相。
 
 `--sample-rate` 设置分析用的采样率（默认 48000）。写入的秒数和比例与这个采样率无关。所有录音都分析完之后才会写入，所以任何一条失败都不会改动工程。默认改写输入文件；`--output` 写到别处，`--dry-run` 只报告。
 
 校正是仿射的：一个偏移加一个固定速率，不会对录音做非线性变形。超出 `0.25..=4.0` 的比例会被拒绝，命令不会把它截断到范围内。超过 ±10 % 的速度校正会被接受，但会给出警告。设计、实测数据和现有限制见 [拼接录音](../../comping.html)（英文）。
 
-## 烘焙 leveler
+## 预览电平调节器
 
 ```sh
-ocp level song.ocp --track lead --write
-ocp level song.ocp --track lead --output baked.ocp
+ocp level song.ocp --track lead
 ocp level song.ocp --track lead --json
 ```
 
-`level` 先干渲染一条轨道，再用设备自身的检测规律让该轨道的 leveler 在渲染出的信号上逐步运行。结果写入轨道的 `gain_automation` 自动化，每个 10 ms 控制边界放一个点；线性增益插值在 0.05 dB 以内就能还原的点会被去掉。随后 leveler 从轨道上移除，工程里保存的是增益决策，不再实时调节电平。
+选择名称唯一的行，只用一个播放音源，避免与其他行共用片段。把 `leveler` 放在乐器主输出效果链的末尾。预览要求效果链独立、启用，不能有旁通、侧链或额外发送。
+
+命令保留前面的插入效果，暂时移除调节器来渲染输入信号，再用设备的检测算法计算增益。每 10 ms 取一点，线性增益插值能在 0.05 dB 以内还原的点可以省去。报告列出增益范围、控制次数和精简前后的点数。
 
 | 选项 | 含义 |
 |---|---|
-| `--track NAME` | 要烘焙的轨道（必填）。 |
-| `-w, --write` | 替换输入工程。 |
-| `-o, --output FILE` | 把烘焙后的工程写到 `FILE`。 |
-| `--json` | 以 JSON 输出烘焙报告。 |
-| `--sample-rate HZ` | 干渲染的采样率（默认 48000）。 |
-| `--soundfont PATH` | 为没有工程自带乐器的轨道提供后备 SoundFont。 |
+| `--track NAME` | 要预览的放置行（必填） |
+| `--json` | 输出结构化报告，`project_out` 为 `null` |
+| `--sample-rate HZ` | 分析采样率，默认 48000 |
+| `--soundfont PATH` | 为需要音色库的音源指定 SoundFont |
 
-不加 `--write` 或 `--output` 时，命令只报告，不写任何文件。
-
-干渲染会运行去掉 leveler 后的轨道效果链，因此 leveler 之前的效果器都包括在内。leveler 必须是轨道上的最后一个效果器，并且轨道上必须有片段。烘焙会替换该轨道上已有的增益片段。自动化只对应一组设置，所以改了 leveler 的设置就要重新烘焙。设备本身不变。检测规律和实测吻合度见 [人声压缩设备](../../vocal-comp.html)（英文）。
+放置行无法保存插入效果后的增益曲线，因此命令拒绝 `--write` 和 `--output`。原工程和调节器都保留。修改参数后请重新预览。检测规律和实测误差见[人声压缩设备](../../vocal-comp.html)（英文）。
 
 ## 播放与 MIDI
 
@@ -214,7 +222,9 @@ ocp batch-data midi/ -o training_data/ --soundfont soundfonts/MS_Basic.sf2
 ocp generate-midi -o data/midi_raw -c 100 --seed 42
 ```
 
-`midi import` 是完整的导入器，带映射选项、速度/拍号/调号映射、CC 自动化和摘要。`midi2ocp` 是数据管线使用的较早的批量转换器；不加 `-o` 时输出到 stdout。`batch-data` 需要一个 SoundFont，每写出一个 `.ocp` 就渲染一个对应的 WAV。
+`midi import` 可按通道拆分、保留空轨，并输出导入摘要。导入后先运行 `ocp check`。控制器事件可以保存和导出，但播放准备可能会拒绝。用 `--tracks` 导出时，所选行需要对应一段连续且独立的 MIDI 音源。其他行共用同一音源时，可导出整个工程。
+
+`midi2ocp` 使用数据管线的转换规则。省略 `-o` 时写入 stdout。`batch-data` 需要 SoundFont，每写出一个 `.ocp` 就渲染对应的 WAV。
 
 ## 设备与插件
 

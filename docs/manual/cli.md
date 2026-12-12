@@ -18,15 +18,16 @@ that log. `ocp` prints the log path on stderr.
 
 | Command | Purpose |
 |---|---|
-| `parse` | Parse one file and print a summary or its AST. |
-| `validate` | Parse, run semantic validation and decode audio-clip media. |
+| `parse` | Read and check the project, then print a summary or its full JSON. |
+| `check` | Check syntax, references, units and semantics without requiring media. |
+| `validate` | Also check playback support, media and effect parameters. |
 | `fmt` | Print or write the canonical formatting. |
 | `export` | Export the project as JSON or a Standard MIDI File. |
 | `render` | Offline mixdown to an audio file, optionally with stems. |
 | `bounce` | Render one track's post-FX signal over a beat range. |
 | `clip align` | Align take clips to a reference take and write offset and stretch. |
 | `vocal analyze`, `vocal apply` | Analyse one audio clip's pitch, or bake its stored note decisions. |
-| `level` | Bake a track leveler's gain decision into its gain automation. |
+| `level` | Preview leveler gain changes without changing the project. |
 | `randomize` | Write seeded variations of a project's OpenSynth patch. |
 | `play` | Stream a project through the audio device, with optional live MIDI. |
 | `midi` | MIDI import, export, port listing and monitoring. |
@@ -43,7 +44,7 @@ that log. `ocp` prints the log path on stderr.
 | `plugin install` | Resolve, download, verify and install one catalog entry. |
 | `plugin migrate-vst2` | Convert an opaque VST2 FXB bank to a VST3 preset. |
 | `plugin conformance` | Run the VST3 conformance battery over every installed bundle. |
-| `compile-project` | Compile a complete project AST JSON to canonical OCP. |
+| `compile-project` | Compile a complete project JSON to canonical OCP. |
 | `plugin-index` | Build, verify or key-sign the remote plugin index. |
 | `sample` | Search a sample catalogue and pull one sample. |
 
@@ -52,34 +53,47 @@ that log. `ocp` prints the log path on stderr.
 ```sh
 ocp parse examples/opensynth_showcase.ocp
 ocp parse --json examples/demo_ballad.ocp > /tmp/ballad.json
-ocp validate examples/demo_full_featured.ocp
+ocp check examples/demo_full_featured.ocp
+ocp check --json examples/demo_ballad.ocp
+ocp validate examples/opensynth_showcase.ocp
 ocp fmt examples/demo_ballad.ocp
 ocp fmt -w song.ocp
 ```
 
-`parse` prints a track-by-track summary. With `--json` it prints the AST as
-JSON.
+`parse` reports the project name, counts of tracks, clips, buses and sections,
+and the number of placements on each row. `--json` prints the project data.
+Use `check` while editing, even when samples or plugins are unavailable.
 
-`validate` adds name and reference checks, range checks, bus-cycle detection
-and audio-clip decoding, and refuses effect parameter values the renderer cannot
-use. On success it prints `Valid: "<name>" — N tracks`.
+`validate` also prepares playback, checks media references, decodes sample
+clips and checks effect parameters. For example, a controller event can be
+valid to save while playback still refuses it. Keep the source, remove the
+unsupported event from a copy and run the check again. A successful preflight
+does not guarantee that an external plugin will load.
 
-`fmt` writes the canonical form to stdout. With `-w` it rewrites the file.
+On success `check` and `validate` print `Valid:` and the input path. With
+`--json` both return `valid` and `diagnostics`. Filter by `code` and `severity`.
+When present, `start` and `end` mark a half-open range of UTF-8 bytes.
+`project.preflight` means the document passed and playback preparation failed.
+
+`fmt` writes canonical text to stdout. With `-w` it rewrites the file. Keep
+the original first because canonical text discards comments and manual layout.
 
 ## Export
 
 ```sh
 ocp export examples/demo_ballad.ocp --format json -o /tmp/ballad.json
-ocp export examples/demo_ballad.ocp --format midi -o /tmp/ballad.mid
+ocp export examples/dynamic_eq.ocp --format midi -o /tmp/tone.mid
 ```
 
 `--format` accepts `json` and `midi`.
 
-- JSON is the render-ready state of the project, so a hairpin appears as the
-  gain clip it expands to. Use `parse --json` when you want the source AST.
-  Without `-o` the JSON goes to stdout.
-- MIDI requires `--output`. It writes a Standard MIDI File through the same
-  writer as `ocp midi export`: format 1, 480 PPQ, whole project.
+- JSON contains the same project data as `parse --json`, including clip
+  definitions and placements. Without `-o` it goes to stdout.
+- MIDI requires `--output`. The same writer as `ocp midi export` writes the
+  whole project in format 1 at 480 PPQ. This example exports four notes.
+  The tone generator and master EQ stay in the project. Export refuses
+  per-note bends, expression and articulations that it cannot preserve.
+  Simplify a copy or render audio to keep the performance.
 
 There is no MusicXML option. The command rejects `--format musicxml` while it
 parses its arguments, before any work starts.
@@ -122,7 +136,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--reruns N` | Render in N isolated plugin instances and compare the outputs. |
 | `--require-identical` | Fail unless every rerun is byte-identical. |
 | `--pre-roll S` | Silent wall-clock warm-up per plugin instance (0 to 600 s, default 4). |
-| `--stems DIR` | Also write one pre-master file per track and bus, plus `stems.json`. |
+| `--stems DIR` | Write pre-master files for playback channels and buses, plus `stems.json`. |
 | `--stem-bus NAME` | With `--stems`, keep only the named bus stems; repeat it for several buses. The whole graph still runs. |
 | `--no-track-stems` | With `--stems`, leave out the track stems. |
 | `--stem-pre-master` | With `--stems`, also write the signal before the master effects and fader. |
@@ -133,6 +147,11 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--dither`, `--no-dither` | Turn WAV dither on, or off even when the project enables it. |
 | `--resample-quality STEP` | Resampling quality step, 0 (fastest) to 7 (best). |
 | `--report` | Print peak, true peak, RMS, crest and integrated loudness of the rendered file. |
+
+One playlist row can feed several playback channels. Instrument inserts can
+also generate extra bus stems. Use `mix_sum_member` in `stems.json` to choose
+which files to sum and avoid doubling a source and its processed signal.
+Review latency compensation warnings on stderr even when export succeeds.
 
 `--stems` performs a single export pass. You cannot combine it with
 `--reruns`, `--require-identical`, `--per-track-mix` or `--output-gain-db`.
@@ -179,12 +198,17 @@ It does not prove that a load finished. See
 ocp bounce song.ocp --track lead --from 9:1 --to 17:1 --output /tmp/lead.wav
 ```
 
-`bounce` renders one track's post-insert, pre-fader signal over a beat range
-and writes a 32-bit float stereo WAV. The range is a slice of the same timeline
-a full mix renders, so effect state and latency handling match the mix. Sends,
-buses and the master chain are left out. `--from` and `--to` take
-`bar:beat[:subdivision]`. The `--to` end is exclusive, and the file holds
-exactly that span.
+Use `--track` to choose a uniquely named playlist row. It must select one
+active playback source and cannot share a clip with another row. If selection
+is ambiguous, split the sources onto separate rows in a copy and give each
+row its own clip definition.
+
+`bounce` writes a 32-bit float stereo WAV from the selected engine channel
+after its inserts and before its fader. The engine runs from the start of the
+project to preserve state and latency. Sends, buses and master processing are
+excluded. Instrument output effects can run on a downstream bus, so render
+the mix when you need those effects. `--from` and `--to` take
+`bar:beat[:subdivision]`. The start is inclusive and the end exclusive.
 
 | Option | Meaning |
 |---|---|
@@ -199,7 +223,7 @@ The file is written exactly as rendered, with no dither, no loudness
 normalisation and no clipping, so a hot track keeps its headroom. The GUI bounce
 uses the same path, so you can check a bounce without opening the app. The
 semantics and the FX-baking rule are in
-[Audio clips, section 11](../audio-clip.md#11-bounce-and-consolidate).
+[Bounce and consolidate](../audio-clip.md#11-bounce-and-consolidate).
 
 ## Comping
 
@@ -210,10 +234,14 @@ ocp clip align song.ocp lead-take take-a --dry-run
 ocp clip align song.ocp lead-take take-a --invert
 ```
 
-`clip align` analyses the named `@audio_clip` takes against a reference clip.
-It writes a head trim to `offset:` and a tempo correction to `stretch:` in the
-project, and reports the aligned correlation. With `--invert` it writes
-`invert: true` when that correlation is below `-0.25`, and clears the flag
+`clip align` compares takes against a reference. Place each sample clip
+once without looping. Keep the reference at its original start, rate and
+polarity. Remove reverse, pitch shifts, warping and stereo offsets before
+alignment. Muted takes are included in the measurement.
+
+The command writes the head trim to the placement's `offset:` and the rate
+correction to the sample clip's `stretch:`. It reports the aligned correlation.
+With `--invert` it sets `invert: true` below `-0.25` and clears inversion
 otherwise.
 
 `--sample-rate` sets the analysis rate (default 48000). The seconds and ratios
@@ -228,38 +256,35 @@ does not clamp it. A tempo correction beyond ±10 % is accepted with a warning.
 The design, the measured numbers and the remaining limits are in
 [Comping](../comping.md).
 
-## Leveler bake
+## Leveler preview
 
 ```sh
-ocp level song.ocp --track lead --write
-ocp level song.ocp --track lead --output baked.ocp
+ocp level song.ocp --track lead
 ocp level song.ocp --track lead --json
 ```
 
-`level` renders one track dry, then steps that track's leveler over the
-rendered signal with the device's own detector law. It writes the result into
-the track's `gain_automation` lane, one point on each 10 ms control boundary,
-and drops points that linear gain interpolation reproduces within 0.05 dB. It
-then removes the leveler from the track, so the project stores the gain
-decision and no longer rides the level in real time.
+Choose a uniquely named row with one playback source and no clips shared with
+other rows. Put `leveler` last in the instrument's main output chain. The
+preview requires one isolated, active chain without bypassed inserts,
+sidechains or extra sends.
+
+The preview renders the input with the preceding inserts and temporarily
+removes the leveler. It applies the device's detector to that signal at 10 ms
+intervals. Thinning drops points that linear gain interpolation reproduces
+within 0.05 dB. The report includes gain range, control ticks and the number
+of points before and after thinning.
 
 | Option | Meaning |
 |---|---|
-| `--track NAME` | Track to bake (required). |
-| `-w, --write` | Replace the input project. |
-| `-o, --output FILE` | Write the baked project to `FILE`. |
-| `--json` | Emit the bake report as JSON. |
-| `--sample-rate HZ` | Rate of the dry pass (default 48000). |
-| `--soundfont PATH` | Fallback SoundFont for tracks with no project-owned instrument. |
+| `--track NAME` | Playlist row to preview (required) |
+| `--json` | Print a structured report with `project_out` set to `null` |
+| `--sample-rate HZ` | Analysis rate, default 48000 |
+| `--soundfont PATH` | SoundFont for sources that need a bank |
 
-Without `--write` or `--output` the command reports and writes nothing.
-
-The dry pass runs the track's chain without the leveler, so effects before it
-are included. The leveler must be the track's last effect, and the track must
-own a clip. The bake replaces any gain clips already on that track. The lane
-encodes one setting, so if you change the leveler's settings you bake again. The
-device itself does not change. The law and the measured match are in
-[Vocal compression](../vocal-comp.md).
+The command refuses `--write` and `--output` because a playlist row cannot
+store a post-insert gain curve. The project and leveler stay intact. Run the
+preview again after a settings change. See [Vocal compression](../vocal-comp.md)
+for the detector law and measured error.
 
 ## Play and MIDI
 
@@ -289,10 +314,15 @@ ocp batch-data midi/ -o training_data/ --soundfont soundfonts/MS_Basic.sf2
 ocp generate-midi -o data/midi_raw -c 100 --seed 42
 ```
 
-`midi import` is the full importer, with mapping options, tempo, meter and key
-maps, CC lanes and a summary. `midi2ocp` is the older bulk converter that the
-data pipeline uses; it writes to stdout unless you pass `-o`. `batch-data`
-requires a SoundFont and renders a WAV for each `.ocp` it writes.
+`midi import` can split channels, keep empty tracks and report the import.
+Run `ocp check` first. A controller event may survive import and MIDI export
+even when playback refuses it. For `--tracks`, select rows that map to a
+contiguous set of MIDI sources. If another row shares a source, export the
+whole project.
+
+`midi2ocp` uses the data pipeline's conversion rules and writes to stdout
+without `-o`. `batch-data` requires a SoundFont and renders a WAV for each
+`.ocp` it writes.
 
 ## Devices and plugins
 

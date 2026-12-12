@@ -1,12 +1,27 @@
-// OpenCompose Example: Orchestral Arrangement
-// Demonstrates: multiple instrument families, sections, complex articulations
+// The orchestra enters in stages. Timpani mark beats one and three in 3/4.
+// Playback uses attack dynamics. Dynamics ramps and vibrato are cues for performers.
+// Keep this source copy. Formatting removes the performance cues.
 
-@ocp "0.2.0"
+@ocp "0.1.0"
 
 @project "Dawn"
   tempo: 88
   time_signature: 3/4
   key: D major
+
+@preset violins | source: soundfont, program: 48
+
+@preset violas | source: soundfont, program: 48
+
+@preset celli | source: soundfont, program: 48
+
+@preset flute | source: soundfont, program: 73
+
+@preset clarinet | source: soundfont, program: 71
+
+@preset french_horn | source: soundfont, program: 60
+
+@preset timpani | source: soundfont, program: 47
 
 @section intro [1:1 - 9:1]
   label: "Strings alone, building"
@@ -14,190 +29,124 @@
 @section main_theme [9:1 - 25:1]
   label: "Full orchestra statement"
 
-// --- STRINGS ---
+@track "violins"
+  @clip violins_intro [1:1 - 9:1]
+    - violins | preset: violins, vol: -4dB, pan: -0.3, routes: [master, concert_hall: 45%]
+      D5 h. pp articulation=sul_tasto
+      E5 h. pp articulation=legato
+      F#5 h pp articulation=legato
+      G5 q p // Dynamics from pp to p.
+      A5 h. p // Vibrato at 5 Hz, 20 cents after 0.4 s.
+      F#5 h. mp articulation=legato // Dynamics from p to mp.
+      D5 h. mp // Vibrato at 5.5 Hz, 25 cents from attack.
+      E5 q mp articulation=legato
+      F#5 q mf
+      G5 q mf // Dynamics from mp to mf.
+      A5 h. mf articulation=sustained
+  @clip violins_main_theme [9:1 - 17:1]
+    - violins | preset: violins, vol: -4dB, pan: -0.3, routes: [master, concert_hall: 45%]
+      D5 q f articulation=marcato
+      F#5 q f articulation=legato
+      A5 q f
+      B5 h. ff // Vibrato at 6 Hz, 30 cents from attack.
+      A5 q f articulation=legato
+      G5 q f
+      F#5 q mf
+      E5 h. mf // Dynamics from f to mf.
+      D5 h mf articulation=legato
+      E5 q mf
+      F#5 h. f // Vibrato at 5.5 Hz, 25 cents after 0.2 s.
+      G5 q f articulation=legato
+      A5 q ff
+      B5 q ff articulation=accent
+      A5 h. ff articulation=sustained // Dynamics from ff to f.
 
-@track violins | instrument: strings/violin_section
-  mix: | vol: -4dB, pan: -0.3, send(concert_hall: 45%)
+@track "violas"
+  @clip violas_intro [1:1 - 9:1]
+    - violas | preset: violas, vol: -6dB, pan: -0.1, routes: [master, concert_hall: 45%]
+      A3 h. pp articulation=sustained
+      A3 h. pp articulation=tremolo
+      B3 h. pp articulation=tremolo
+      C#4 h. p // Dynamics from pp to p.
+      D4 h. p articulation=legato
+      A3 h. mp
+      B3 h. mp articulation=legato
+      C#4 h. mf // Dynamics from mp to mf.
 
-  @phrase intro [1:1 - 9:1]
-    D5  h.  pp  articulation=sul_tasto
-    |
-    E5  h.  pp  articulation=legato
-    |
-    F#5 h   pp  articulation=legato
-    G5  q   p   expression={dynamics: pp->p}
-    |
-    A5  h.  p   vibrato={rate: 5Hz, depth: 20ct, delay: 0.4s}
-    |
-    F#5 h.  mp  expression={dynamics: p->mp} articulation=legato
-    |
-    D5  h.  mp  vibrato={rate: 5.5Hz, depth: 25ct}
-    |
-    E5  q   mp  articulation=legato
-    F#5 q   mf
-    G5  q   mf  expression={dynamics: mp->mf}
-    |
-    A5  h.  mf  articulation=sustained
+@track "celli"
+  @clip celli_intro [1:1 - 9:1]
+    - celli | preset: celli, vol: -5dB, pan: 0.1, routes: [master, concert_hall: 45%]
+      D3 h. pp articulation=sustained
+      D3 h. pp
+      D3 h. p // Dynamics from pp to p.
+      A2 h. p articulation=legato
+      D3 h. mp
+      F#3 h. mp articulation=legato // Vibrato at 4.5 Hz, 15 cents from attack.
+      G3 h. mf articulation=legato
+      A3 h. mf // Dynamics from mf to f.
 
-  @phrase main_theme [9:1 - 17:1]
-    D5  q   f   articulation=marcato
-    F#5 q   f   articulation=legato
-    A5  q   f
-    |
-    B5  h.  ff  vibrato={rate: 6Hz, depth: 30ct}
-    |
-    A5  q   f   articulation=legato
-    G5  q   f
-    F#5 q   mf
-    |
-    E5  h.  mf  expression={dynamics: f->mf}
-    |
-    D5  h   mf  articulation=legato
-    E5  q   mf
-    |
-    F#5 h.  f   vibrato={rate: 5.5Hz, depth: 25ct, delay: 0.2s}
-    |
-    G5  q   f   articulation=legato
-    A5  q   ff
-    B5  q   ff  articulation=accent
-    |
-    A5  h.  ff  articulation=sustained expression={dynamics: ff->f}
+@track "flute"
+  @clip flute_main_theme [9:1 - 17:1]
+    - flute | preset: flute, vol: -8dB, pan: 0.25, routes: [master, concert_hall: 50%]
+      D6 q mf articulation=tenuto
+      rest q
+      A5 q mp
+      B5 h. f // Vibrato at 5 Hz, 15 cents after 0.3 s.
+      rest h.
+      rest h.
+      D6 q f articulation=legato
+      E6 q f
+      F#6 q f
+      G6 h. ff // Vibrato at 5.5 Hz, 20 cents from attack.
+      F#6 q f articulation=staccato
+      E6 q mf articulation=staccato
+      D6 q mf articulation=staccato
+      E6 h. mf // Dynamics from f to mf.
 
-@track violas | instrument: strings/viola_section
-  mix: | vol: -6dB, pan: -0.1, send(concert_hall: 45%)
+@track "clarinet"
+  @clip clarinet_main_theme [9:1 - 17:1]
+    - clarinet | preset: clarinet, vol: -8dB, pan: -0.25, routes: [master, concert_hall: 50%]
+      F#4 h. mf articulation=legato
+      G4 h. mf
+      A4 q mf articulation=legato
+      B4 q f
+      A4 q mf
+      G4 h. mp // Dynamics from mf to mp.
+      F#4 h. mf articulation=sustained
+      A4 h. f // Vibrato at 5 Hz, 20 cents from attack.
+      G4 q mf articulation=staccato
+      F#4 q mf articulation=staccato
+      E4 q mp articulation=staccato
+      D4 h. mp articulation=sustained
 
-  @phrase intro [1:1 - 9:1]
-    A3  h.  pp  articulation=sustained
-    |
-    A3  h.  pp  articulation=tremolo
-    |
-    B3  h.  pp  articulation=tremolo
-    |
-    C#4 h.  p   expression={dynamics: pp->p}
-    |
-    D4  h.  p   articulation=legato
-    |
-    A3  h.  mp
-    |
-    B3  h.  mp  articulation=legato
-    |
-    C#4 h.  mf  expression={dynamics: mp->mf}
+@track "french_horn"
+  @clip french_horn_main_theme [9:1 - 17:1]
+    - french_horn | preset: french_horn, vol: -7dB, pan: 0.2, routes: [master, concert_hall: 55%]
+      rest h.
+      rest h.
+      rest h.
+      rest h.
+      D4 h. f articulation=sustained
+      D4 h f articulation=legato
+      E4 q f
+      F#4 h. ff articulation=marcato
+      D4 h. f // Dynamics from ff to f.
 
-@track celli | instrument: strings/cello_section
-  mix: | vol: -5dB, pan: 0.1, send(concert_hall: 45%)
-
-  @phrase intro [1:1 - 9:1]
-    D3  h.  pp  articulation=sustained
-    |
-    D3  h.  pp
-    |
-    D3  h.  p   expression={dynamics: pp->p}
-    |
-    A2  h.  p   articulation=legato
-    |
-    D3  h.  mp
-    |
-    F#3 h.  mp  articulation=legato vibrato={rate: 4.5Hz, depth: 15ct}
-    |
-    G3  h.  mf  articulation=legato
-    |
-    A3  h.  mf  expression={dynamics: mf->f}
-
-// --- WOODWINDS ---
-
-@track flute | instrument: woodwinds/flute
-  mix: | vol: -8dB, pan: 0.25, send(concert_hall: 50%)
-
-  @phrase main_theme [9:1 - 17:1]
-    D6  q   mf  articulation=tenuto
-    rest q
-    A5  q   mp
-    |
-    B5  h.  f   vibrato={rate: 5Hz, depth: 15ct, delay: 0.3s}
-    |
-    rest h.
-    |
-    rest h.
-    |
-    D6  q   f   articulation=legato
-    E6  q   f
-    F#6 q   f
-    |
-    G6  h.  ff  vibrato={rate: 5.5Hz, depth: 20ct}
-    |
-    F#6 q   f   articulation=staccato
-    E6  q   mf  articulation=staccato
-    D6  q   mf  articulation=staccato
-    |
-    E6  h.  mf  expression={dynamics: f->mf}
-
-@track clarinet | instrument: woodwinds/clarinet
-  mix: | vol: -8dB, pan: -0.25, send(concert_hall: 50%)
-
-  @phrase main_theme [9:1 - 17:1]
-    F#4 h.  mf  articulation=legato
-    |
-    G4  h.  mf
-    |
-    A4  q   mf  articulation=legato
-    B4  q   f
-    A4  q   mf
-    |
-    G4  h.  mp  expression={dynamics: mf->mp}
-    |
-    F#4 h.  mf  articulation=sustained
-    |
-    A4  h.  f   vibrato={rate: 5Hz, depth: 20ct}
-    |
-    G4  q   mf  articulation=staccato
-    F#4 q   mf  articulation=staccato
-    E4  q   mp  articulation=staccato
-    |
-    D4  h.  mp  articulation=sustained
-
-// --- BRASS ---
-
-@track french_horn | instrument: brass/french_horn
-  mix: | vol: -7dB, pan: 0.2, send(concert_hall: 55%)
-
-  @phrase main_theme [9:1 - 17:1]
-    rest h.
-    |
-    rest h.
-    |
-    rest h.
-    |
-    rest h.
-    |
-    D4  h.  f   articulation=sustained
-    |
-    D4  h   f   articulation=legato
-    E4  q   f
-    |
-    F#4 h.  ff  articulation=marcato
-    |
-    D4  h.  f   expression={dynamics: ff->f}
-
-// --- PERCUSSION ---
-
-@track timpani | instrument: percussion/timpani
-  mix: | vol: -6dB, pan: 0.05, send(concert_hall: 40%)
-
-  @pattern main_rhythm [9:1 - 10:1], x8
-    kick  1:0  f   articulation=accent
-    rest  2:0
-    kick  3:0  mp
-
-// --- BUSES & MASTER ---
+@track "timpani"
+  @clip main_rhythm [9:1 - 10:1], x8
+    - timpani | preset: timpani, vol: -6dB, pan: 0.05, routes: [master, concert_hall: 40%]
+      @0 C2 16th f articulation=accent
+      @1 rest 16th
+      @2 C2 16th mp
 
 @bus concert_hall
   routes: [master]
   effects:
     - reverb: type=hall, size=large, decay=2.8s, predelay=25ms, damping=0.4, mix=100%
-    - eq: high_shelf=-2dB@9kHz, low_cut=80Hz
+    - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=9kHz, band4_gain=-2dB, band4_q=0.707, low_cut_enabled=true, low_cut_freq=80Hz
 
 @master
   effects:
-    - eq: low_shelf=+1dB@80Hz, presence=+1.5dB@3kHz
+    - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=80Hz, band1_gain=+1dB, band1_q=0.707, band2_enabled=true, band2_type=bell, band2_freq=3kHz, band2_gain=+1.5dB
     - compression: ratio=2:1, threshold=-10dB, attack=20ms, release=150ms
     - limiter: ceiling=-0.5dB

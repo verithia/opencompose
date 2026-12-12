@@ -344,8 +344,7 @@ fn four_vst3_project() -> Project {
 fn session_project() -> Option<Project> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../../benchmarks/session-20tracks.ocp");
-    let source = std::fs::read_to_string(&path).ok()?;
-    let mut project = oc_dsl::parse(&source).ok()?;
+    let mut project = crate::probe_project::read(&path).expect("playable reference session");
     // Sampler pads read a checked-in tone relative to the project directory.
     let root = path.parent()?.to_path_buf();
     project = oc_engine::block_source::prepare_project(&project, Some(&root)).ok()?;
@@ -998,7 +997,7 @@ fn review_fresh_project_first_block() {
     let path = std::path::PathBuf::from(
         std::env::var_os("OCP_STREAM_PROJECT").expect("set OCP_STREAM_PROJECT to the project path"),
     );
-    let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let project = crate::probe_project::read(&path).unwrap();
     let mut audio = test_audio(fixture_soundfont());
     audio.resource_root = path.parent().map(std::path::Path::to_path_buf);
     let path = if std::env::var_os("OCP_STREAM_PRELOAD").is_some() {
@@ -1055,7 +1054,7 @@ fn review_progressive_load_playback() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(40.0);
-    let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let project = crate::probe_project::read(&path).unwrap();
     let mut audio = test_audio(fixture_soundfont());
     audio.resource_root = path.parent().map(std::path::Path::to_path_buf);
     let started = Instant::now();

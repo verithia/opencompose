@@ -6,12 +6,7 @@ OpenSynth（`builtin.open_synth`）是内置合成器。轨道通过预设来使
 @preset bass
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.74,
-           sub.level: 0.42, filter.cutoff: 740Hz, filter.resonance: 0.32,
-           filter.env.amount: 3.8, amp.attack: 0.004s, amp.decay: 0.18s,
-           amp.sustain: 0.62, amp.release: 0.14s,
-           voice.mono: true, voice.legato: true, voice.glide: 0.07s,
-           output.gain: 0.26}
+  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.74, sub.level: 0.42, filter.cutoff: 740Hz, filter.resonance: 0.32, filter.env.amount: 3.8, amp.attack: 0.004s, amp.decay: 0.18s, amp.sustain: 0.62, amp.release: 0.14s, voice.mono: true, voice.legato: true, voice.glide: 0.07s, output.gain: 0.26}
 ```
 
 `params:` 是由音色补丁字段组成的扁平 `key: value` 映射。窗口里的音色补丁编辑器（见[主窗口](gui.md)）写入的也是这张映射，所以用鼠标调出来的音色补丁和手写的完全通用。`voice.mono`、`lfo.sync`、`mod.N.bipolar`、`fx.N.enabled` 这类开关接受 `true`/`false` 或 `1`/`0`，两种写法表示同一个值。
@@ -20,7 +15,7 @@ OpenSynth（`builtin.open_synth`）是内置合成器。轨道通过预设来使
 
 ## 出厂音色补丁 {#factory-patches}
 
-工作台标题栏中的音色补丁字段显示工程预设的名称。名称后面较小的标签记录这些数值的来源：出厂音色补丁名、用户库条目或导入的文件名。这个标签保存为预设的 `patch:` 字段，所以重新打开工程时仍能看到来源。
+工作台标题栏中的音色补丁字段显示工程预设的名称。名称后面较小的标签记录这些数值的来源：出厂音色补丁名、用户库条目或导入的文件名。
 
 点击该字段（或它的 `▾`）打开预设浏览器。浏览器列出出厂音色库和 **用户库** 两部分，按类别分组，并带搜索框。**加载** 是另一个操作：它打开文件选择器，把一个外部预设文件导入当前工程预设（见[预设导入](#preset-import)）。
 
@@ -30,7 +25,7 @@ OpenSynth（`builtin.open_synth`）是内置合成器。轨道通过预设来使
 
 音色补丁属于工程本身，不会回头引用出厂音色库。
 
-- **重命名…** 重命名 `@preset`，并在同一个撤销步骤里改写所有轨道、乐段和 `extends:` 引用。名称是预设在工程内的身份；`patch:` 标签只记录来源，解析引用时从不使用它。
+- **重命名…** 重命名工程预设，并在同一个撤销步骤中更新片段里的乐器引用。
 - **复制** 和 **另存为…** 复制预设的参数和效果链，并让使用它的轨道改用副本。副本和原件相互独立，改动其中一个不会影响另一个。引擎测试会在编辑副本前后各渲染一次原轨道，要求两次的采样完全相同。
 - **保存到音色库…** 以你输入的名称把当前生效的音色补丁写入用户库。基于文件的 OpenSynth 音色会连同波表和收集到的采样文件一起保存为原生状态，所以源工程移动后它依然可用。
   - 要迁移音色库，复制整个目录（包括 `assets/`），并在启动应用前把 `OCP_PRESET_LIBRARY_DIR` 设为新位置。已有工程会记住加载时的位置，所以需要在这些工程中重新加载库里的音色补丁。
@@ -47,7 +42,7 @@ OpenSynth（`builtin.open_synth`）是内置合成器。轨道通过预设来使
 
 ### 整体加载与重置规则
 
-一次加载会在同一个撤销步骤中替换整个对象：参数、预设的 `effects:` 链和 `patch:` 标签。它不会与原有数值合并。加载的音色补丁没有声明的键一律回到音色补丁默认值。默认值就是 `Init` 音色补丁使用的那张表，涵盖振荡器、副振荡器、滤波器、全部四个包络、LFO、调制槽、宏和步进音序器。同理，`fx.count: 0` 会清空合成器效果架。依次加载 A、B、A，得到的参数集与 A 完全一致；有一个 Rust 测试会比较完整的预设快照。
+一次加载会在同一个撤销步骤中替换整个对象：参数、预设的 `effects:` 链和 标签。它不会与原有数值合并。加载的音色补丁没有声明的键一律回到音色补丁默认值。默认值就是 `Init` 音色补丁使用的那张表，涵盖振荡器、副振荡器、滤波器、全部四个包络、LFO、调制槽、宏和步进音序器。同理，`fx.count: 0` 会清空合成器效果架。依次加载 A、B、A，得到的参数集与 A 完全一致；有一个 Rust 测试会比较完整的预设快照。
 
 这批参数是规范化的：每个键只出现一次，所以同一个音色补丁加载两次，参数不变。如果其中有合成器不认识的键，整批参数都会被拒绝，错误信息列出这些键名。该信息直接显示在合成器工作台中（`role="alert"`），而不只出现在全局状态栏里。
 
@@ -179,8 +174,8 @@ OpenSynth 有三个振荡器（A、B、C）、一个副振荡器、一个噪声�
 调制路由为 `mod.1` … `mod.64`，每条路由有以下字段：
 
 ```ocp
-params: {mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.2,
-         mod.1.curve: 0, mod.1.slew_up: 0.01s, mod.1.slew_down: 0.05s}
+@preset motion | source: builtin, plugin: "builtin.open_synth"
+  params: {mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.2, mod.1.curve: 0, mod.1.slew_up: 0.01s, mod.1.slew_down: 0.05s}
 ```
 
 | 字段 | 含义 |
@@ -218,10 +213,8 @@ params: {mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.2,
 效果架位于各发声求和之后、输出级之前，最多容纳 16 个模块。
 
 ```ocp
-params: {fx.count: 2,
-         fx.1.type: delay, fx.1.mix: 0.3, fx.1.feedback: 0.35,
-         fx.1.time: 0.375s,
-         fx.2.type: reverb, fx.2.mix: 0.2, fx.2.decay: 2.4s}
+@preset motion | source: builtin, plugin: "builtin.open_synth"
+  params: {fx.count: 2, fx.1.type: delay, fx.1.mix: 0.3, fx.1.feedback: 0.35, fx.1.time: 0.375s, fx.2.type: reverb, fx.2.mix: 0.2, fx.2.decay: 2.4s}
 ```
 
 - `fx.count` 设定链的长度。槽位从 1 开始计数。
@@ -236,7 +229,7 @@ params: {fx.count: 2,
 
 ## 预设导入 {#preset-import}
 
-**加载**，以及振荡器页面上的 **导入预设** 操作，都会打开文件选择器，把一个外部预设文件导入当前工程预设。文件名成为工作台标题栏中的 `patch:` 来源标签。路径保存为 `serum_file`，所以重新打开工程时仍能看到源文件名。
+**加载**，以及振荡器页面上的 **导入预设** 操作，都会打开文件选择器，把一个外部预设文件导入当前工程预设。文件名成为工作台标题栏中的 来源标签。路径保存为 `serum_file`，所以重新打开工程时仍能看到源文件名。
 
 导入器只读取一种外部预设格式：`.SerumPreset`，即一款波表合成器的预设格式。出厂音色库和用户库都不会经由这条路径加载。其他扩展名的文件会被拒绝，提示中会给出文件名和支持的格式。
 
@@ -244,7 +237,7 @@ params: {fx.count: 2,
 
 - 后端解析文件，把整个音色补丁作为工程参数返回。前端不做任何解析。
 - 文件声明的每个值都会生效，包括其中的调制路由和内部效果架（`fx.N.*`）。
-- 原音色补丁声明了而文件没有声明的参数会被移除，回到音色补丁默认值。工程预设的 `effects:` 链和 `patch:` 标签在同一个撤销步骤中被替换。
+- 原音色补丁声明了而文件没有声明的参数会被移除，回到音色补丁默认值。工程预设的 `effects:` 链和 标签在同一个撤销步骤中被替换。
 - `wavetable.file` 和 `open_synth_state_file` 会被清除，因为导入的波表来自源文件。
 - 导入的文件不会被试听。只有成功的加载才会改变工程。如果文件格式不受支持、无法读取或无法解析，工作台会显示文件名和解析器给出的原因，预设保持不变。
 - 文件选择器会在上次导入的文件夹中重新打开（该位置保存在本机）。第一次导入时，它打开在系统对话框的默认位置。

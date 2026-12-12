@@ -119,13 +119,7 @@ target is "the same project sounds the same", not "the specification's letter":
 
 ## Dynamic layers
 
-A phrase `@0 cresc` or `@0 dim` mark sends CC11 expression to the player, and
-the player also follows that ramp's position through the bank's velocity
-layers. A note that starts inside the mark's span sounds the layers it would
-select between the start and target dynamics, crossfaded linearly in amplitude
-and moving with the ramp, so the spectrum follows the level instead of only the
-level moving. A pattern mark keeps a gain clip instead, because a pattern may
-name its own preset.
+The player can follow a CC11 expression ramp through the bank’s velocity layers. This describes the engine when it receives such a ramp. A note starting during a ramp blends the relevant layers in proportion to the current position, so the spectrum moves with the level. For authored clips, change the velocities of successive notes to select layers. A fader curve changes the output level alone.
 
 Two details keep the documented level law intact:
 
@@ -136,29 +130,24 @@ Two details keep the documented level law intact:
   that starts late in the swell enters at the layer the ramp is already at.
 
 A bank with one velocity layer for the note renders exactly as before: the
-crossfade needs at least two layer signatures, and a project without a mark
+crossfade needs at least two layer signatures, and a score without a ramp
 installs no ramps at all, so its bytes do not move. The layer ladder is capped
 at eight layers per note.
 
 Live monitoring renders the same blend. The streaming lane receives the track's
 ramp table in project frames and the project frame it joins at, then only moves
 its clock as blocks advance, so it computes the ramp position for a block from
-the table and allocates nothing per block. A block that starts before the mark
+the table and allocates nothing per block. A block that starts before the ramp
 or after it keeps hard layer selection, exactly as offline does; a seek moves
 the clock and the next block reads the ramp where the new position falls.
 Streaming and offline output agree within 1e-6 per sample over the same span of
-a phrase under a mark.
+a passage with a ramp.
 
-The crossfade is **on by default** for a SoundFont track. Opt out with
-`dynamic_layers: off` in the track's `engine_params:` or the preset's `params:`;
-the track value wins. Both the offline and the streaming path then get hard layer
-selection, the behaviour before this feature: the mark moves level only. The
-synth voice's own velocity-to-level law is unchanged; this path is the SoundFont
-player's alone.
+The SoundFont player enables crossfades by default. Select hard layers on the preset when you want a dynamic change to affect only the level.
 
-```text
-@track strings | preset: warm_strings, instrument: strings/violin
-  engine_params: {dynamic_layers: off}
+```ocp
+@preset warm_strings | source: soundfont, program: 48
+  params: {dynamic_layers: off}
 ```
 
 ## Modulation

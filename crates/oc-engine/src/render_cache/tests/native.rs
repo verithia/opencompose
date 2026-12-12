@@ -180,6 +180,13 @@ fn builtin_sampler_track_renders_through_the_block_source_path() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn showcase() -> oc_dsl::authored::Project {
+    oc_dsl::authored::parse(include_str!(
+        "../../../../../examples/opensynth_showcase.ocp"
+    ))
+    .unwrap()
+}
+
 #[test]
 fn relative_wavetable_replays_and_missing_table_rejects() {
     let root = std::env::temp_dir().join(format!("ocp-wavetable-replay-{}", std::process::id()));
@@ -198,10 +205,7 @@ fn relative_wavetable_replays_and_missing_table_rejects() {
             .unwrap();
     }
     writer.finalize().unwrap();
-    let mut project = oc_dsl::parse(include_str!(
-        "../../../../../examples/opensynth_showcase.ocp"
-    ))
-    .unwrap();
+    let mut project = showcase().lower().unwrap();
     project.tracks.truncate(1);
     let name = project.tracks[0].preset.clone().unwrap();
     let preset = project.presets.iter_mut().find(|p| p.name == name).unwrap();
@@ -294,10 +298,7 @@ fn native_document_project_relocates_and_rejects_missing_state() {
     );
     document.patch.oscillator_a_wavetable_position = 0.43;
     std::fs::write(root.join("voice.json"), document.to_json().unwrap()).unwrap();
-    let mut project = oc_dsl::parse(include_str!(
-        "../../../../../examples/opensynth_showcase.ocp"
-    ))
-    .unwrap();
+    let mut project = showcase().lower().unwrap();
     project.tracks.truncate(1);
     let preset_name = project.tracks[0].preset.clone().unwrap();
     let preset = project
@@ -368,10 +369,7 @@ fn native_document_project_relocates_and_rejects_missing_state() {
 
 #[test]
 fn native_synth_track_override_changes_audio_and_preserves_preset() {
-    let mut project = oc_dsl::parse(include_str!(
-        "../../../../../examples/opensynth_showcase.ocp"
-    ))
-    .unwrap();
+    let mut project = showcase().lower().unwrap();
     project.tracks.truncate(1);
     let render = |p: &oc_dsl::ast::Project| {
         super::RenderCache::new()
@@ -477,12 +475,13 @@ fn native_performance_send_binding_reopens_and_reaches_declared_bus() {
 
 #[test]
 fn native_synth_project_reopens_with_identical_audio() {
-    let project = oc_dsl::parse(include_str!(
-        "../../../../../examples/opensynth_showcase.ocp"
-    ))
-    .unwrap();
+    let authored = showcase();
+    let project = authored.lower().unwrap();
     oc_dsl::validate(&project).unwrap();
-    let restored = oc_dsl::parse(&oc_dsl::serialize(&project)).unwrap();
+    let restored = oc_dsl::authored::parse(&oc_dsl::authored::serialize(&authored))
+        .unwrap()
+        .lower()
+        .unwrap();
     let render = |p: &oc_dsl::ast::Project| {
         super::RenderCache::new()
             .render_full(

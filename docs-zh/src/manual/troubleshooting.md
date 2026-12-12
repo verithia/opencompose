@@ -42,15 +42,13 @@ invalid typed effect parameter: high_gain=+2dB@8kHz (high_gain expects a gain in
 unsupported effect parameter: high_shelf
 ```
 
-经过检查的 DSP 路径会拒绝设备无法识别类型的值。错误信息会给出它读到的值，以及设备接受的一种写法。`ocp validate` 和 `ocp render` 执行同样的检查，因此能通过校验的工程也能建立它的效果链。用 `ocp devices list --json` 或 [内置设备](devices.md) 查找设备，使用其中列出的参数名。
+先用 `ocp check --json song.ocp` 查看语法和引用错误，再用 `ocp validate --json song.ocp` 检查播放准备。若只有后者失败，请查看 `project.preflight` 中的说明，核对设备名称、参数单位和媒体文件。预检通过后，插件加载或实际采样率仍可能影响渲染。
 
-数值需要带单位（`%`、`dB`、`Hz`、`ms`）。`mix=18%` 是 18 %，而 `mix=0.18` 是 0.18 %。像 `+2dB@8kHz` 这样的复合值来自已停用的简写（`high_shelf=…`），不对应任何现有控件。
-
-旧文件可能使用已停用的写法，例如 `reverb: type=plate, size=large`，或 `eq: high_shelf=-2dB@10kHz`、`low_cut=30Hz`、`notch=…` 和 `presence=…`。渲染路径仍通过兼容层接受这些写法，并为每次展开打印一条警告（见 [DSL compatibility](../../dsl-compat.html)（英文））。它们不是设备参数，有空时请参照 `ocp devices list --json` 改写。兼容层无法表示的值会被报告并跳过，绝不会悄悄生效。要找出出错的效果器，用 `ocp parse --json` 解析文件。
+用 `ocp devices list --json` 或[内置设备](devices.md)查找参数名。请明确写单位，如 `mix=18%`。复合增益与频率值可能在进入引擎之前就被拒绝。例如要在 10 kHz 把高频搁架衰减 2 dB，在 `dynamic_eq` 中分别设置 `band4_enabled=true`、`band4_type=high_shelf`、`band4_freq=10kHz`、`band4_gain=-2dB` 和 `band4_q=0.707`。内部乐谱的效果器简写规则见[效果器兼容性](../../dsl-compat.html)（英文）。
 
 ## 音频片段：找不到文件、长度不对或超出预算
 
-- `audio clip 'intro': file not found: /project/media/intro.flac` 表示 `file:` 路径没有解析到文件。该路径相对于 `.ocp` 文件，DSL 不接受绝对路径。`ocp validate` 会解码每个引用的片段，所以请在渲染前先运行它。
+- `audio clip 'intro': file not found: /project/media/intro.flac` 表示 `sample:` 路径没有解析到文件。该路径相对于 `.ocp` 文件，DSL 不接受绝对路径。`ocp validate` 会解码每个引用的片段，所以请在渲染前先运行它。
 - 片段比媒体短时，播放媒体从开头到片段结尾的部分。片段比媒体长时，媒体结束后是静音。`stretch:` 超出 `0.25`–`4.0` 会被拒绝。
 - 使用 `tempo_follow: true` 的片段不能分割，因为两半会从同一媒体推算出不同的比例。请先设置明确的 `stretch:`。
 - 伸缩后的媒体超出内存中的派生媒体预算（默认 256 MiB，用 `OCP_DERIVED_CACHE_MEMORY_BYTES` 设置）时，会溢出到磁盘上的派生媒体缓存。如果磁盘缓存也放不下，加载就会失败：
@@ -61,7 +59,7 @@ unsupported effect parameter: high_shelf
   ```
 
   请缩短片段，或用 `OCP_DERIVED_CACHE_BYTES` 提高磁盘上限（默认 2 GiB）。
-- 重命名轨道不会改写指向它的 `@audio_clip ... | track:` 引用，校验随后会报告这个失效的引用。请把片段的 `track:` 改成新名称。
+- 音频片段无声时，请检查放置或轨道是否静音，并确认采样路径相对于工程目录。
 
 ## 混音器与路由
 

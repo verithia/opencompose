@@ -479,8 +479,8 @@ download URL is the one previewed. The add still resolves the item and checks
 the declared size and checksum.
 
 **Add** downloads the file, writes the sidecar and receipt, and
-places an `@audio_clip` on the selected track. With no track selected, it adds
-an `audio/clip` track named `Samples` (`Samples 2` and so on if that name is
+places a sample clip on the selected track. With no track selected, it adds
+a row named `Samples` (`Samples 2` and so on if that name is
 taken). The clip starts on the beat at or before the playhead and keeps the
 sample's real length. If the project changes while the file downloads (you
 edit it or open another project), the clip is not placed; the file stays in the

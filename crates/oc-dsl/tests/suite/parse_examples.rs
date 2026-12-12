@@ -1,6 +1,35 @@
 //! Integration tests: parse the example .ocp files from the repo
 
-use oc_dsl::ast::*;
+use oc_dsl::ast::{KeyMode, NoteName};
+use oc_dsl::authored::{self, ClipContent, DeviceKind, PlacedContent, PresetSource, Project};
+
+fn first_instrument(project: &Project, row: usize) -> &authored::InstrumentDefinition {
+    let PlacedContent::Inline(c) = &project.tracks[row].placements[0].content else {
+        panic!("expected inline clip")
+    };
+    let ClipContent::Instrument(content) = &c.content else {
+        panic!("expected instrument")
+    };
+    &content.instruments[0]
+}
+
+fn soundfont(project: &Project, row: usize) -> u8 {
+    let entry = first_instrument(project, row);
+    let preset = project
+        .presets
+        .iter()
+        .find(|p| p.name == entry.preset)
+        .unwrap();
+    let PresetSource::Device {
+        kind: DeviceKind::Soundfont,
+        program: Some(program),
+        ..
+    } = preset.source
+    else {
+        panic!("expected SoundFont")
+    };
+    program
+}
 
 fn examples_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -15,27 +44,24 @@ fn examples_dir() -> std::path::PathBuf {
 fn parse_demo_ballad() {
     let path = examples_dir().join("demo_ballad.ocp");
     let source = std::fs::read_to_string(&path).expect("Failed to read demo_ballad.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse demo_ballad.ocp");
+    let project = authored::parse(&source).expect("Failed to parse demo_ballad.ocp");
 
     assert_eq!(project.name, Some("Autumn Leaves".to_string()));
-    assert_eq!(project.properties.tempo, 72.0);
-    assert_eq!(project.properties.time_signature.numerator, 4);
+    assert_eq!(project.clock.tempo.unwrap(), 72.0);
+    assert_eq!(project.clock.time_signature.as_ref().unwrap().numerator, 4);
 
-    let key = project.properties.key.unwrap();
+    let key = project.clock.key.as_ref().unwrap();
     assert_eq!(key.root, NoteName::A);
     assert_eq!(key.mode, KeyMode::Minor);
 
     // 3 tracks: piano, cello, strings_pad
     assert_eq!(project.tracks.len(), 3);
     assert_eq!(project.tracks[0].name, "piano");
-    assert_eq!(
-        project.tracks[0].instrument.as_path(),
-        "piano/acoustic_grand"
-    );
+    assert_eq!(soundfont(&project, 0), 0);
     assert_eq!(project.tracks[1].name, "cello");
-    assert_eq!(project.tracks[1].instrument.as_path(), "strings/cello");
+    assert_eq!(soundfont(&project, 1), 42);
     assert_eq!(project.tracks[2].name, "strings_pad");
-    assert_eq!(project.tracks[2].instrument.as_path(), "strings/section");
+    assert_eq!(soundfont(&project, 2), 48);
 
     // 1 bus
     assert_eq!(project.buses.len(), 1);
@@ -49,24 +75,38 @@ fn parse_demo_ballad() {
 fn parse_demo_electronic() {
     let path = examples_dir().join("demo_electronic.ocp");
     let source = std::fs::read_to_string(&path).expect("Failed to read demo_electronic.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse demo_electronic.ocp");
+    let project = authored::parse(&source).expect("Failed to parse demo_electronic.ocp");
 
     assert_eq!(project.name, Some("Neon Drive".to_string()));
-    assert_eq!(project.properties.tempo, 128.0);
+    assert_eq!(project.clock.tempo.unwrap(), 128.0);
 
-    let key = project.properties.key.unwrap();
+    let key = project.clock.key.as_ref().unwrap();
     assert_eq!(key.root, NoteName::F);
     assert_eq!(key.mode, KeyMode::Minor);
 
     // 4 tracks: lead, bass, pad, drums
     assert_eq!(project.tracks.len(), 4);
     assert_eq!(project.tracks[0].name, "lead");
-    assert_eq!(project.tracks[0].instrument.as_path(), "synth/lead_saw");
+    let lead = first_instrument(&project, 0);
+    let patch = project
+        .presets
+        .iter()
+        .find(|p| p.name == lead.preset)
+        .unwrap();
+    assert!(
+        matches!(&patch.source,PresetSource::Device{kind:DeviceKind::Builtin,plugin:Some(id),..} if id=="builtin.open_synth")
+    );
+    assert!(patch.params.iter().any(
+        |(id, v)| id.canonical_text() == "osc.a.waveform" && *v == authored::Value::Number(1.0)
+    ));
     assert_eq!(project.tracks[3].name, "drums");
-    assert_eq!(project.tracks[3].instrument.as_path(), "drums/electronic");
+    assert_eq!(
+        first_instrument(&project, 3).midi_channel.unwrap().get(),
+        oc_dsl::midi::DRUM_CHANNEL
+    );
 
-    // Drums should have patterns
-    assert!(!project.tracks[3].patterns.is_empty());
+    assert_eq!(project.tracks[3].placements.len(), 2);
+    assert!(!first_instrument(&project, 3).events.is_empty());
 
     // 2 buses
     assert_eq!(project.buses.len(), 2);
@@ -76,14 +116,17 @@ fn parse_demo_electronic() {
 fn parse_demo_orchestral() {
     let path = examples_dir().join("demo_orchestral.ocp");
     let source = std::fs::read_to_string(&path).expect("Failed to read demo_orchestral.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse demo_orchestral.ocp");
+    let project = authored::parse(&source).expect("Failed to parse demo_orchestral.ocp");
 
     assert_eq!(project.name, Some("Dawn".to_string()));
-    assert_eq!(project.properties.tempo, 88.0);
-    assert_eq!(project.properties.time_signature.numerator, 3);
-    assert_eq!(project.properties.time_signature.denominator, 4);
+    assert_eq!(project.clock.tempo.unwrap(), 88.0);
+    assert_eq!(project.clock.time_signature.as_ref().unwrap().numerator, 3);
+    assert_eq!(
+        project.clock.time_signature.as_ref().unwrap().denominator,
+        4
+    );
 
-    let key = project.properties.key.unwrap();
+    let key = project.clock.key.as_ref().unwrap();
     assert_eq!(key.root, NoteName::D);
     assert_eq!(key.mode, KeyMode::Major);
 
@@ -102,7 +145,7 @@ fn parse_demo_orchestral() {
 fn parse_free_clap_plugins() {
     let path = examples_dir().join("free_clap_plugins.ocp");
     let source = std::fs::read_to_string(&path).expect("Failed to read free_clap_plugins.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse free_clap_plugins.ocp");
+    let project = authored::parse(&source).expect("Failed to parse free_clap_plugins.ocp");
 
     assert_eq!(
         project.name,
@@ -110,12 +153,13 @@ fn parse_free_clap_plugins() {
     );
     assert_eq!(project.presets.len(), 3);
     assert_eq!(project.tracks.len(), 3);
-    assert!(
-        project
-            .presets
-            .iter()
-            .all(|preset| preset.source.as_deref() == Some("clap"))
-    );
+    assert!(project.presets.iter().all(|preset| matches!(
+        preset.source,
+        PresetSource::Device {
+            kind: DeviceKind::Clap,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -123,13 +167,255 @@ fn parse_free_plugin_warning_cases() {
     let path = examples_dir().join("free_plugin_warning_cases.ocp");
     let source =
         std::fs::read_to_string(&path).expect("Failed to read free_plugin_warning_cases.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse free_plugin_warning_cases.ocp");
+    let project = authored::parse(&source).expect("Failed to parse free_plugin_warning_cases.ocp");
 
     assert_eq!(project.name, Some("Free Plugin Warning Cases".to_string()));
     assert_eq!(project.presets.len(), 4);
     assert_eq!(project.tracks.len(), 4);
-    assert!(project.tracks.iter().any(|track| !track.effects.is_empty()));
+    assert!(
+        project
+            .presets
+            .iter()
+            .any(|preset| !preset.effects.is_empty())
+    );
 }
+
+fn scheduled_onsets(file: &str, key: &str, start_quarters: i128, eighths: &[i128]) {
+    use oc_dsl::units::Rational;
+    let source = std::fs::read_to_string(examples_dir().join(file)).unwrap();
+    let project = authored::parse(&source).unwrap();
+    let plan = project.schedule().unwrap();
+    let onsets: Vec<_> = plan.instances[key]
+        .events
+        .iter()
+        .map(|event| event.start)
+        .collect();
+    let expected: Vec<_> = eighths
+        .iter()
+        .map(|&n| {
+            Rational::from_i128(2 * start_quarters + n)
+                .checked_div(Rational::from_i128(2))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(onsets, expected, "{file}: {key}");
+}
+
+#[test]
+fn successive_bars_use_clip_relative_onsets() {
+    // Explicit positions are clip-relative even in later bars. Count in
+    // eighths to pin offbeats, three-note chords and the final pickup.
+    let clap = "free_clap_plugins.ocp";
+    scheduled_onsets(
+        clap,
+        "clip.bassline.bass",
+        0,
+        &[
+            0, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 19, 20, 22, 24, 28, 29, 30,
+        ],
+    );
+    scheduled_onsets(
+        clap,
+        "clip.hook.lead",
+        0,
+        &[
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 18, 20, 21, 22, 24, 25, 26,
+        ],
+    );
+    scheduled_onsets(
+        clap,
+        "clip.pad.modular_pad",
+        0,
+        &[0, 0, 8, 8, 16, 16, 24, 24],
+    );
+    let warnings = "free_plugin_warning_cases.ocp";
+    scheduled_onsets(
+        warnings,
+        "clip.riff.clean_reference",
+        0,
+        &[
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 26, 28, 30,
+        ],
+    );
+    scheduled_onsets(
+        warnings,
+        "clip.chords.dexed_keys",
+        0,
+        &[0, 0, 0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 24, 24, 24],
+    );
+    scheduled_onsets(
+        warnings,
+        "clip.lead.surge_vst3_lead",
+        0,
+        &[0, 2, 3, 4, 6, 8, 10, 12, 13, 14, 16, 18, 20, 24, 25, 26],
+    );
+    scheduled_onsets(
+        warnings,
+        "clip.pluck.vital_vst3_pluck",
+        0,
+        &[
+            0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 14, 16, 17, 18, 19, 20, 22, 24, 26, 28,
+        ],
+    );
+    scheduled_onsets(
+        "demo_full_featured.ocp",
+        "clip.chord_pad.pad",
+        64,
+        &[
+            0, 0, 0, 4, 4, 4, 8, 8, 8, 12, 12, 12, 16, 16, 16, 20, 20, 20, 24, 24, 24,
+        ],
+    );
+}
+
+#[test]
+fn muted_passing_note_and_exclusive_brass_end_are_independent() {
+    use oc_dsl::authored::EventKind;
+    use oc_dsl::units::Rational;
+    let source = std::fs::read_to_string(examples_dir().join("demo_full_featured.ocp")).unwrap();
+    let q = Rational::from_i128;
+    let bass = "clip.passing.bass";
+    let brass = "clip.brass_chorus_hits.brass";
+    let pitches = |event: &authored::lowering::ScheduledEvent<'_>| {
+        let EventKind::Notes { pitches, .. } = &event.event.kind else {
+            panic!("expected pitched notes");
+        };
+        pitches
+            .iter()
+            .map(|p| p.checked_to_midi().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let project = authored::parse(&source).unwrap();
+    let plan = project.schedule().unwrap();
+    assert!(!plan.instances.contains_key(bass));
+    let hits = &plan.instances[brass].events;
+    assert_eq!(hits.len(), 7);
+    assert!(
+        hits.iter()
+            .all(|e| e.start < q(96) && e.window_end == q(96))
+    );
+
+    // Unmuting the one-beat placement restores Eb2 at 23:3.
+    let unmuted = source.replace(
+        "@clip passing [23:3 - 23:4], mute",
+        "@clip passing [23:3 - 23:4]",
+    );
+    let project = authored::parse(&unmuted).unwrap();
+    let plan = project.schedule().unwrap();
+    let passing = &plan.instances[bass].events;
+    assert_eq!(passing.len(), 1);
+    assert_eq!(pitches(&passing[0]), [39]);
+    assert_eq!((passing[0].start, passing[0].end), (q(90), Some(q(91))));
+    assert_eq!(plan.instances[brass].events.len(), hits.len());
+
+    // Extending only the brass through 25:3 includes the entire final Eb5.
+    let extended = source.replace(
+        "clip: brass_chorus_hits [17:1 - 25:1]",
+        "clip: brass_chorus_hits [17:1 - 25:3]",
+    );
+    let project = authored::parse(&extended).unwrap();
+    let plan = project.schedule().unwrap();
+    assert!(!plan.instances.contains_key(bass));
+    let longer = &plan.instances[brass].events;
+    assert_eq!(longer.len(), hits.len() + 1);
+    let last = longer.last().unwrap();
+    assert_eq!(pitches(last), [75]);
+    assert_eq!((last.start, last.end), (q(96), Some(q(98))));
+}
+
+fn setting(preset: &oc_dsl::ast::PresetDef, key: &str) -> f64 {
+    preset
+        .params
+        .iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| v.as_f64())
+        .unwrap_or_else(|| panic!("missing {key} in {}", preset.name))
+}
+
+#[test]
+fn indexed_sound_settings_reach_the_score() {
+    for (file, amount) in [("opensynth_showcase.ocp", 0.2), (BENCHMARK, 0.12)] {
+        let path = projects()
+            .into_iter()
+            .find(|path| path.ends_with(file))
+            .unwrap();
+        let source = std::fs::read_to_string(path).unwrap();
+        let score = authored::parse(&source).unwrap().lower().unwrap();
+        let patch = score
+            .presets
+            .iter()
+            .find(|p| p.params.iter().any(|(k, _)| k == "mod.1.amount"))
+            .unwrap();
+        assert_eq!(setting(patch, "mod.1.source"), 0.0);
+        assert_eq!(setting(patch, "mod.1.destination"), 4.0);
+        assert_eq!(setting(patch, "mod.1.amount"), amount);
+        if file == BENCHMARK {
+            for (name, pads) in [
+                (
+                    "kit_house",
+                    [
+                        ("kick", -24.0),
+                        ("snare", -5.0),
+                        ("hat_closed", 24.0),
+                        ("hat_open", 19.0),
+                        ("clap", 12.0),
+                        ("crash", 24.0),
+                    ],
+                ),
+                (
+                    "kit_break",
+                    [
+                        ("kick", -22.0),
+                        ("snare", -3.0),
+                        ("hat_closed", 22.0),
+                        ("tom_low", -14.0),
+                        ("tom_high", -7.0),
+                        ("crash", 21.0),
+                    ],
+                ),
+                (
+                    "kit_hats",
+                    [
+                        ("hat_closed", 24.0),
+                        ("hat_open", 17.0),
+                        ("shaker", 26.0),
+                        ("rim", 19.0),
+                        ("clap", 14.0),
+                        ("crash", 24.0),
+                    ],
+                ),
+                (
+                    "kit_perc",
+                    [
+                        ("kick", -25.0),
+                        ("snare", -2.0),
+                        ("tom_low", -16.0),
+                        ("tom_high", -8.0),
+                        ("crash", 23.0),
+                        ("rim", 20.0),
+                    ],
+                ),
+            ] {
+                let instance = format!("clip.{name}_track_part.{name}_track");
+                let kit = score.presets.iter().find(|p| p.name == instance).unwrap();
+                for (pad, semitones) in pads {
+                    assert_eq!(
+                        setting(kit, &format!("pad.{pad}.tune")),
+                        semitones,
+                        "{name} {pad}"
+                    );
+                }
+            }
+            let kit = score
+                .presets
+                .iter()
+                .find(|p| p.params.iter().any(|(k, _)| k == "pad.shaker.gain"))
+                .unwrap();
+            assert_eq!(setting(kit, "pad.shaker.tune"), 26.0);
+            assert_eq!(setting(kit, "pad.shaker.gain"), -3.0);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Canonical text: formatting a shipped project must not move a single byte.
 //
@@ -147,13 +433,17 @@ fn fingerprint(text: &str) -> (usize, u64) {
     (text.len(), hash)
 }
 
-fn check_canonical(name: &str, source: &str) {
+fn check_gate_score(name: &str, source: &str) {
     let project =
         oc_dsl::parse(source).unwrap_or_else(|error| panic!("{name}: parse failed: {error}"));
     let canonical = oc_dsl::serialize(&project);
     let again = oc_dsl::serialize(&oc_dsl::parse(&canonical).expect("the canonical text parses"));
     assert_eq!(again, canonical, "{name}: formatting is not idempotent");
-    let (length, hash) = fingerprint(&canonical);
+    check_fingerprint(name, &canonical);
+}
+
+fn check_fingerprint(name: &str, canonical: &str) {
+    let (length, hash) = fingerprint(canonical);
     if std::env::var_os("OCP_PRINT_CANONICAL").is_some() {
         println!("    (\"{name}\", {length}, 0x{hash:016x}),");
         return;
@@ -171,46 +461,115 @@ fn check_canonical(name: &str, source: &str) {
 
 /// Length and FNV-1a fingerprint of the canonical text of every shipped project.
 const CANONICAL: &[(&str, usize, u64)] = &[
-    ("au_dls_piano.ocp", 335, 0x678a_dc6e_8ae4_b83d),
-    ("demo_ballad.ocp", 1884, 0x0046_ba4c_1608_97fd),
-    ("demo_electronic.ocp", 2589, 0x8da7_dee0_0db7_610e),
-    ("demo_full_featured.ocp", 11889, 0x64b1_0a92_45da_f542),
-    ("demo_orchestral.ocp", 4021, 0x3dfd_97a1_4665_0488),
-    ("demo_presets.ocp", 1831, 0x31d6_c94d_8e9e_ce2d),
-    ("dynamic_eq.ocp", 1232, 0x2ffd_ae48_1a96_767a),
-    ("free_clap_plugins.ocp", 2184, 0x9399_6b1a_5995_a148),
-    ("free_plugin_warning_cases.ocp", 2439, 0x1acd_6e24_4ee9_8c34),
+    ("au_dls_piano.ocp", 334, 0x8c883c105fcc0e97),
+    ("demo_ballad.ocp", 2216, 0xc4f0198538604c2e),
+    ("demo_electronic.ocp", 2918, 0x79f8ec0a59d35221),
+    ("demo_full_featured.ocp", 13375, 0x6888f761b84d181b),
+    ("demo_orchestral.ocp", 4309, 0xb88f0be1c5ed6c1c),
+    ("demo_presets.ocp", 2060, 0xde037198172e582a),
+    ("dynamic_eq.ocp", 1211, 0x716e7805781753b9),
+    ("free_clap_plugins.ocp", 2150, 0x92a4a8fb2e66430f),
+    ("free_plugin_warning_cases.ocp", 2592, 0x762b17c7fc2f0d8c),
     ("opensynth.ocp", 3553, 0xa32d_ed2d_090e_a8a6),
     ("opensynth_hot.ocp", 3582, 0x5886_9f9b_555f_c2fd),
-    ("opensynth_showcase.ocp", 2682, 0x546f_ccb2_71b1_3de1),
-    ("tests/reused_clap_preset.ocp", 411, 0x7e92_eb1c_6b6e_8ef1),
+    ("opensynth_showcase.ocp", 2813, 0xcdd38ac98881f982),
+    ("session-20tracks.ocp", 36702, 0xdd3bc3fe055e1e6a),
+    ("tests/reused_clap_preset.ocp", 399, 0xdd02de946794941c),
 ];
+
+pub(super) const BENCHMARK: &str = "session-20tracks.ocp";
+
+pub(super) fn projects() -> Vec<std::path::PathBuf> {
+    let root = examples_dir();
+    let mut paths = Vec::new();
+    ocp_files_under(&root, &mut paths);
+    paths.sort();
+    let found: Vec<_> = paths
+        .iter()
+        .map(|p| p.strip_prefix(&root).unwrap())
+        .collect();
+    let expected: Vec<_> = CANONICAL
+        .iter()
+        .map(|(name, _, _)| *name)
+        .filter(|n| !GATE_FIXTURES.contains(n) && *n != BENCHMARK)
+        .map(std::path::Path::new)
+        .collect();
+    assert_eq!(
+        found, expected,
+        "every example needs a canonical fingerprint"
+    );
+    paths.push(root.with_file_name("benchmarks").join(BENCHMARK));
+    paths
+}
+
+#[test]
+fn each_shipped_project_recovers_from_an_unresolved_instrument_edit() {
+    use crate::authored_edits::same_as_reopen;
+    use oc_dsl::authored::{EditSession, validation::Severity};
+    use oc_dsl::source_map::ByteSpan;
+
+    for path in projects() {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let session = EditSession::open(&source, Default::default()).unwrap();
+        // Insert a prefix at a real instrument reference. The longer name
+        // moves all subsequent source ranges and creates a semantic error.
+        let at = source.find(" | preset: ").unwrap() + " | preset: ".len();
+        let prefix = "missing_";
+        let mut edited = source.clone();
+        edited.insert_str(at, prefix);
+        let insertion = session
+            .document()
+            .source
+            .utf16_range(ByteSpan::checked(&source, at, at).unwrap())
+            .unwrap();
+        let broken = session.reparse(&edited, insertion).unwrap();
+        assert!(broken.reparsed_block().is_some(), "{}", path.display());
+        same_as_reopen(broken.document(), &edited);
+        assert!(
+            authored::validate(broken.document())
+                .iter()
+                .any(|f| f.severity() == Severity::Error),
+            "{}",
+            path.display()
+        );
+
+        let deletion = broken
+            .document()
+            .source
+            .utf16_range(ByteSpan::checked(&edited, at, at + prefix.len()).unwrap())
+            .unwrap();
+        let restored = broken.reparse(&source, deletion).unwrap();
+        assert!(restored.reparsed_block().is_some(), "{}", path.display());
+        same_as_reopen(restored.document(), &source);
+        assert_eq!(restored.document().project, session.document().project);
+    }
+}
 
 const GATE_FIXTURES: [&str; 2] = ["opensynth.ocp", "opensynth_hot.ocp"];
 
 #[test]
 fn every_example_formats_to_its_pinned_text() {
     let root = examples_dir();
-    let mut paths = Vec::new();
-    ocp_files_under(&root, &mut paths);
-    paths.sort();
-    if std::env::var_os("OCP_PRINT_CANONICAL").is_none() {
-        assert_eq!(
-            paths.len(),
-            CANONICAL.len() - GATE_FIXTURES.len(),
-            "every shipped example must have a canonical fingerprint"
-        );
-    }
+    let paths = projects();
     for path in &paths {
         let source = std::fs::read_to_string(path).expect("the example reads");
         let name = path
             .strip_prefix(&root)
-            .expect("under examples")
+            .unwrap_or_else(|_| std::path::Path::new(BENCHMARK))
             .components()
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        check_canonical(&name, &source);
+        let project = authored::parse(&source).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let canonical = authored::serialize(&project);
+        let reopened = authored::parse(&canonical).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(reopened, project, "{name}: semantic round trip");
+        assert_eq!(
+            authored::serialize(&reopened),
+            canonical,
+            "{name}: canonical round trip"
+        );
+        check_fingerprint(&name, &canonical);
     }
 }
 
@@ -226,15 +585,12 @@ fn the_gate_fixtures_format_to_their_pinned_text() {
     }
     for name in GATE_FIXTURES {
         let source = std::fs::read_to_string(dir.join(name)).expect("the gate fixture reads");
-        check_canonical(name, &source);
+        check_gate_score(name, &source);
     }
 }
 
 fn ocp_files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
+    let entries = std::fs::read_dir(dir).expect("the examples directory reads");
     for entry in entries {
         let path = entry.expect("the directory entry reads").path();
         if path.is_dir() {
@@ -246,52 +602,23 @@ fn ocp_files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 // ---------------------------------------------------------------------------
-// JSON document shape: `.ocpc` files and the agent API read this.
+// Editable project JSON and the internal score have independent contracts.
 // ---------------------------------------------------------------------------
-
-/// The clip-carrying parts of a project document: `properties.audio_clips`
-/// and, per track, `clips` and `automation`.
-fn clip_json(project: &oc_dsl::ast::Project) -> (serde_json::Value, Vec<serde_json::Value>) {
-    let value = serde_json::to_value(project).expect("the project serialises");
-    let audio_clips = value["properties"]["audio_clips"].clone();
-    let tracks = value["tracks"]
-        .as_array()
-        .expect("tracks are a JSON array")
-        .iter()
-        .map(|track| serde_json::json!([track["clips"], track["automation"]]))
-        .collect();
-    (audio_clips, tracks)
-}
 
 #[test]
 fn every_example_json_round_trips_through_the_dsl() {
-    let mut paths = Vec::new();
-    ocp_files_under(&examples_dir(), &mut paths);
-    paths.sort();
-    for path in &paths {
-        let source = std::fs::read_to_string(path).expect("the example reads");
-        let project = oc_dsl::parse(&source).expect("the example parses");
-        let json = serde_json::to_string(&project).expect("the project serialises");
-        let loaded: oc_dsl::ast::Project = serde_json::from_str(&json).expect("the JSON loads");
-        assert!(
-            loaded == project,
-            "{}: JSON lost project state",
-            path.display()
-        );
-        let text = oc_dsl::serialize(&loaded);
-        let reopened = oc_dsl::parse(&text).expect("the saved text parses");
-        // The three stores keep their shape and their order across a load and
-        // a save. Other fields may exercise an older serializer limitation, so
-        // this compares the clip subtrees rather than the whole document.
-        assert!(
-            clip_json(&reopened) == clip_json(&project),
-            "{}: load -> save changed the clip JSON",
-            path.display()
-        );
+    for path in projects() {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let project = authored::parse(&source).unwrap();
+        let json = serde_json::to_string(&project).unwrap();
+        let loaded: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, project, "{}", path.display());
+        let reopened = authored::parse(&authored::serialize(&loaded)).unwrap();
+        assert_eq!(reopened, project, "{}", path.display());
     }
 }
 
-/// A project that uses all three clip stores: project-level `@audio_clip`
+/// The internal score has three clip stores: project-level `@audio_clip`
 /// blocks, a track's pattern clips and its automation.
 const THREE_STORES: &str = r#"@ocp "0.2.0"
 @project "Three stores"
@@ -346,4 +673,24 @@ fn the_json_shape_keeps_the_three_stores_where_they_were() {
             "a track must not grow an audio_clips key"
         );
     }
+}
+
+#[test]
+fn internal_score_json_and_text_preserve_all_three_clip_stores() {
+    fn stores(project: &oc_dsl::ast::Project) -> (serde_json::Value, Vec<serde_json::Value>) {
+        let value = serde_json::to_value(project).unwrap();
+        let tracks = value["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|track| serde_json::json!([track["clips"], track["automation"]]))
+            .collect();
+        (value["properties"]["audio_clips"].clone(), tracks)
+    }
+    let score = oc_dsl::parse(THREE_STORES).unwrap();
+    let json = serde_json::to_string(&score).unwrap();
+    let loaded: oc_dsl::ast::Project = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded, score);
+    let reopened = oc_dsl::parse(&oc_dsl::serialize(&loaded)).unwrap();
+    assert_eq!(stores(&reopened), stores(&score));
 }

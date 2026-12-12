@@ -7,17 +7,15 @@ and mute flags in the DSL.
 
 ## 1. What it does
 
-Several takes of one performance are placed as `@audio_clip` blocks. One clip is
+Several takes of one performance are placed as sample clips. One clip is
 the reference; every other take is analysed against it. The result is written
 back into the same clip fields the renderer already consumes:
 
 ```ocp
 @project "Comp"
-@track take_b | instrument: audio/clip
-@audio_clip take_b [1:1 - 5:1] | track: take_b
-  file: "media/take_b.wav"
-  offset: 0.0295s     // head trim, output time
-  stretch: 0.985222   // output duration / media duration
+@track "Takes"
+  @clip take_b [1:1 - 5:1], offset: 0.0295s | sample: "media/take_b.wav"
+    stretch: 0.985222
 ```
 
 No new DSL field, no new render path and no second stretch implementation: the
@@ -120,7 +118,7 @@ unrelated material near 0. A take is out of phase when `r < -0.25`
 (`align::POLARITY_THRESHOLD`). The threshold leaves room for noise and small
 performance differences; the value is a polarity test, not a similarity score.
 
-`invert: true` on an `@audio_clip` reverses the clip at mix time. Analysis always
+`invert: true` on a sample clip reverses the clip at mix time. Analysis always
 reads raw media, so re-running an alignment measures the same polarity and never
 compounds the flag.
 
@@ -169,10 +167,13 @@ ocp clip align <PROJECT> <REFERENCE> <TAKE>...
   [--sample-rate HZ] [--dry-run] [--invert] [--output FILE]
 ```
 
-`REFERENCE` and `TAKE` are `@audio_clip` names in `PROJECT`. The command
-analyses every take before writing anything, so a failed take leaves the file
-untouched. It writes the formatted project back to `PROJECT` unless `--output`
-names another file; `--dry-run` prints the report and leaves the project alone.
+`REFERENCE` and `TAKE` name sample clips in `PROJECT`. Use one unlooped
+placement per sample. Leave the reference untrimmed, at its original rate
+and polarity. The [command line guide](manual/cli.md) lists processing to
+remove before alignment. The command analyses every take before writing, so a
+failed take leaves the file untouched. By default it rewrites `PROJECT` in
+canonical form. Use `--output` to preserve the source and comments, or
+`--dry-run` for a report only.
 
 ```sh
 ocp clip align song.ocp lead-take take-a take-b
@@ -197,9 +198,7 @@ rate.
   stretch algorithms become audible as timbre and attack damage on most
   material. Re-record or split the take instead.
 - **Pure shifts** can only trim the head. A take that starts before the
-  reference would need a negative offset; placement is a bar:beat:subdivision
-  grid that cannot express a millisecond delay, so the command fails with the
-  required amount. A trim that consumes the media or the clip range also fails.
+  reference would need a negative offset. If the command refuses, delay both placement endpoints by the required amount. A trim that consumes the media or the clip range also fails.
 - **One onset** gives a shift only; tempo needs at least two matched onsets.
 - **Affine only.** The correction is one offset plus one constant rate. Slow
   drift that is not linear is reported as a residual, not interpolated. A
@@ -298,7 +297,7 @@ Known limits of the GUI half:
 cargo test -p oc-engine --lib -- align
 cargo test -p oc-engine --lib -- absent_polarity
 cargo test -p oc-engine --test all clips::take_alignment::
-cargo test -p oc-cli --test render clip_align::
+cargo test -p oc-cli --test all -- render::clip_align::
 cargo test -p oc-dsl --lib -- audio_clip
 cargo test -p oc-gui --lib -- record
 cargo test -p oc-gui --lib -- take_lanes

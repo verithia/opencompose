@@ -140,11 +140,11 @@ reports the other app folders and the clip PCM cache. See
 A track header has a colour bar, the name (double-click to rename), the
 instrument or preset label, **▸ Preview**, **M** (mute) and **S** (solo).
 
-Clips are blocks on the track's lane. Click a block to select its pattern;
+Clips are blocks on the track's lane. Click a block to select the clip;
 double-click it to open the **Inspector** with the clip's source and placement,
 plus a piano roll for note clips.
 
-Named pattern clips, inline phrases and inline drum patterns all drag the same
+Named and inline clips all drag the same
 way. The block follows the pointer on the shared grid, the move snaps on
 release, and dropping the block on another lane moves it to that track. Drag the
 right edge to change the end while the start stays put. Alt-drag copies a named
@@ -160,9 +160,9 @@ new state.
 
 Right-click a clip for its menu: open editor, rename, copy, cut, paste,
 duplicate, split at the playhead and delete (**Mod+Z** restores a deleted
-clip). Inline phrases and inline drum patterns have a shorter menu (open
+clip). Inline clips have a shorter menu (open
 editor, copy, paste), and audio clips offer split and delete. Right-click a
-track to rename it, add a track, create a pattern at the playhead, open the
+track to rename it, add a track, create a clip at the playhead, open the
 mixer or reach the MIDI actions.
 
 Every menu starts with the name of the object it acts on. Opening a menu never
@@ -172,7 +172,7 @@ selects, drags or resizes; a secondary click, including Ctrl-click on macOS,
 only opens the menu. **Open editor** is the one item that also selects the
 clip.
 
-The clip menu and **Delete** reach every clip kind through one path. Pattern
+The clip menu and **Delete** reach every clip kind through one path. Instrument
 clips, audio clips and automation blocks are all named by the same clip pool.
 A gesture that the kind supports runs that kind's own command; a gesture it does
 not support is disabled and shows the reason. An audio clip cannot be
@@ -342,8 +342,7 @@ placement all resolve positions through them.
 
 ## Piano roll
 
-The piano roll edits the selected pattern, or the clip you opened from a phrase
-or the timeline. Its toolbar has the two tools and a zoom control (10–200 px per
+The piano roll edits the open clip. Its toolbar has the two tools and a zoom control (10–200 px per
 beat, also **Mod+wheel**).
 
 The roll shows the opened clip. Its left edge is the clip's first beat, and the
@@ -365,24 +364,18 @@ removes the selection with either tool.
 
 ### Drum lane
 
-A drum pattern whose preset is a kit (`builtin.drumkit`) gets a drum lane with
+A drum clip whose preset is a kit (`builtin.drumkit`) gets a drum lane with
 one row per pad, in the kit's own order. Each row carries the pad name, and the
 toolbar shows the kit name beside the instrument. A note that the kit does not
 declare gets an `Other <n>` row, where `<n>` is its MIDI note. A semitone that
 the kit does not name and no hit uses gets no row, so the lane shows the kit's
 pads instead of 72 lines. A plain drum track keeps the General MIDI rows.
 
-Hits are placed on the current grid, including triplets and 1/32 notes. The DSL
-stores a sixteenth anchor and the exact grid displacement as
-`grid_offset_beats`, in quarter notes, up to ±0.125. The written position
-decides whether the hit fits the clip; swing and an optional
-`timing_offset_beats` then shift the onset you hear. A hit placed on an `Other`
-row writes that row's MIDI note in `midi_note`, so the kit plays the pad that
-holds the note.
+Hits are placed on the current grid, including triplets and 1/32 notes. Use an exact position relative to the clip start. For example, `@1/3q` lands one third of a quarter into the clip. Use a declared pad name to select a sound.
 
 Markers and velocity bars show each authored hit once, including its explicit
 timing offset. An outlined hit has no onset that plays in this placement once
-the clip's slip, repeat, swing and timing bounds are applied. You can still
+the clip's offset, loop and time bounds are applied. You can still
 select an outlined hit and edit its velocity.
 
 ### Menus and keys
@@ -478,11 +471,10 @@ restores the parameter's default.
 
 The patch field shows the name of the project preset. The smaller label after it
 names the patch it was loaded from (a factory patch, a user-library entry or an
-imported file name), and that label is saved in the `.ocp` file. The `⋯` menu
+imported file name). The `⋯` menu
 manages the patch:
 
-- **Rename…** renames the project preset and rewrites every track, pattern and
-  `extends:` reference in the same undo step.
+- **Rename…** renames the project preset and updates instrument references in the same undo step.
 - **Duplicate** and **Save as…** create an independent copy and point the
   players at it, so editing the copy leaves the original alone.
 - **Save to library…** stores the whole patch (parameters, effect chain and

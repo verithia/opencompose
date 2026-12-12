@@ -1173,8 +1173,7 @@ fn review_cold_first_press_latency() {
     use std::time::{Duration, Instant};
 
     let path = PathBuf::from(std::env::var_os("OCP_STREAM_PROJECT").unwrap());
-    let source = std::fs::read_to_string(&path).unwrap();
-    let project = oc_dsl::parse(&source).unwrap();
+    let project = crate::probe_project::read(&path).unwrap();
     let mut inner = test_state();
     inner.audio.resource_root = path.parent().map(Path::to_path_buf);
 
@@ -1240,11 +1239,10 @@ fn review_preview_latency() {
     C4 h mf
 "#;
     let path = std::env::var_os("OCP_PREVIEW_PROJECT").map(PathBuf::from);
-    let source = match &path {
-        Some(path) => std::fs::read_to_string(path).unwrap(),
-        None => DEFAULT_PROJECT.to_string(),
+    let project = match &path {
+        Some(path) => crate::probe_project::read(path).unwrap(),
+        None => oc_dsl::parse(DEFAULT_PROJECT).expect("internal preview score"),
     };
-    let project = oc_dsl::parse(&source).unwrap();
     let state = crate::state::AppState::new();
     {
         let mut inner = state.lock_inner();

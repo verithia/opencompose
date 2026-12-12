@@ -65,6 +65,15 @@ fn measure(name: &str, text: &str) {
     );
 }
 
+#[test]
+fn reference_session_stages() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/session-20tracks.ocp");
+    let text = std::fs::read_to_string(path).unwrap();
+    assert_eq!(parse(&text).unwrap().tracks.len(), 20);
+    measure("20-track reference session", &text);
+}
+
 fn generated(rows: usize) {
     let text = session(rows);
     measure(&format!("{rows} tracks / {} notes", rows * 64), &text);

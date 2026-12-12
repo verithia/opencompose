@@ -124,27 +124,31 @@ fn median(mut values: Vec<Duration>) -> Duration {
     values[values.len() / 2]
 }
 
+fn benchmark_score(path: &Path) -> oc_dsl::ast::Project {
+    let source = std::fs::read_to_string(path).expect("benchmark project file");
+    oc_dsl::authored::parse(&source)
+        .expect("benchmark project parses")
+        .lower()
+        .expect("benchmark is playable")
+}
+
 /// Includes project loading, fresh-cache preparation, the complete mix graph
 /// and file publication. A previously rendered slice cannot satisfy this gate.
-#[test]
-fn cold_full_mix_ten_second_budget() {
+fn cold_full_mix(runs: usize) -> Duration {
     let path = project_path();
     let font = soundfont_path();
     let rate = 48_000;
     let duration = 10.0;
-    let budget = Duration::from_secs(1);
     let directory = tempfile::tempdir().expect("guarded range benchmark outputs");
     let mut elapsed_runs = Vec::new();
     let mut first_audio = None;
     let mut reference_project = None;
 
-    for run in 0..repeat() {
+    for run in 0..runs {
         let output_path = directory.path().join(format!("range-{run}.wav"));
         oc_engine::stage_log::begin();
         let started = Instant::now();
-        let project = oc_engine::project_file::load(&path)
-            .expect("load benchmark project")
-            .project;
+        let project = benchmark_score(&path);
         let mut cache = RenderCache::new();
         cache.set_resource_root(path.parent().map(Path::to_path_buf));
         let output = cache
@@ -205,18 +209,30 @@ fn cold_full_mix_ten_second_budget() {
         .zip(&reference[..rate as usize * 10 * 2])
         .position(|(window, full)| window != full);
     assert_eq!(mismatch, None, "cold window differs at this sample index");
-    let measured = median(elapsed_runs);
+    median(elapsed_runs)
+}
+
+#[test]
+fn cold_full_mix_ten_second_budget() {
+    let measured = cold_full_mix(repeat());
     assert!(
-        measured <= budget,
+        measured <= Duration::from_secs(1),
         "cold 10-second full mix takes {:.3}s; the 1-second budget is missed",
         measured.as_secs_f64()
     );
 }
 
+/// Exercise the complete cold path and PCM comparison without interpreting
+/// debug timings as the optimized budget.
+#[cfg(debug_assertions)]
+#[test]
+fn cold_full_mix_matches_the_reference() {
+    cold_full_mix(1);
+}
+
 #[test]
 fn range_window_cost() {
-    let project_text = std::fs::read_to_string(project_path()).expect("project file");
-    let project = oc_dsl::parse(&project_text).expect("benchmark project parses");
+    let project = benchmark_score(&project_path());
     let rate = 48_000;
     let runs = repeat();
     println!(

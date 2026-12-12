@@ -1,8 +1,6 @@
 # MPE: channel model, bend law and routing
 
-Status: implemented for OpenSynth (built-in instrument), the interpreter, offline
-render, streaming playback and live MIDI input. Existing v0.2 projects and
-non-MPE controllers keep the legacy path.
+OpenSynth receives MPE through its voice allocator. The clip document stores per-note data separately from the live receiver configuration.
 
 Source: `crates/oc-synth-core/src/synth.rs` (`MpeConfig`, `MpeMemberRange`, `Voice`,
 `mpe_note_on_channel`, `set_pitch_bend`, `set_timbre`, `set_channel_pressure`),
@@ -21,29 +19,16 @@ most one sounding note plus that note's pitch bend, channel pressure and CC74.
 | Lower | 1 | 2–16 (alone) | 0-based channels 1–15 |
 | Upper | 16 | 15–2 (alone) | 0-based channels 14–1 |
 
-When both zones are configured the member ranges must be split so they do not
-overlap and do not contain the other zone's master, for example
-`lower: 2-8, upper: 15-9`.
-
-A project records zones in the `@project` header:
+Keep the member ranges disjoint. For instance, reserve 2–8 for the lower zone and 15–9 for the upper zone. Configure zones in the live input settings. A clip can specify the public MIDI channel directly.
 
 ```ocp
-@project
-  tempo: 120
-  mpe: { lower: 2-8, upper: 15-9, bend_range: 48 }
+@clip lead
+  - voice | preset: mpe_lead, ch: 2
+    C4 q mf
+    @0 E4 q mf ch=3
 ```
 
-- `lower` / `upper` are inclusive 1-based MIDI channel ranges and are optional.
-  Omitting a zone disables it.
-- `bend_range` is the pitch-bend range in semitones (0–96). When omitted it
-  defaults to 48. Validation rejects a lower range that includes channel 1, an
-  upper range that includes channel 16, and out-of-range values.
-- The whole `mpe` block is optional and is skipped when serialising JSON, so
-  existing v0.2 files are byte-for-byte unchanged.
-
-The same fields are available on the live-input settings
-(`MidiPreferences.mpe`, persisted in `~/.opencompose/midi.json`) and are pushed
-to an open audition through `Command::Mpe`.
+The receiver's zone configuration determines how it interprets those channels. Live MIDI settings persist in `MidiPreferences.mpe`.
 
 ### Note-on assignment
 
@@ -84,10 +69,11 @@ once per sample. The effective range is:
 - otherwise 2 semitones, which is exactly the legacy
   `value / 8192 * 2` law.
 
-The range also scales `cents_to_pitch_bend` in the interpreter, so `bend=`,
-`expression` and vibrato events produced for an MPE project land at the right
-pitch. A range change invalidates the cached voice frequency and takes effect on
-the next sample.
+The range also scales `cents_to_pitch_bend` in the interpreter. A range
+change invalidates the cached voice frequency and takes effect on the next
+sample. The engine can process generated MPE events, while authored note
+events only support a fixed bend for playback. The reader accepts expression
+maps for editing and rejects per-note vibrato.
 
 ## 3. Per-voice expression and routing
 
@@ -129,23 +115,16 @@ uses the newest active voice for these per-voice sources, like velocity.
 
 ## 4. Recorded per-note expression
 
-Projects can record expression with the existing optional note attributes:
+Put the pitch interval and per-note curves on a note event.
 
 ```ocp
-@track lead | instrument: synth/lead_square, preset: mpe_lead
-  @phrase notes [1:1 - 1:3]
-    C4 q mf bend=100ct expression={pressure: 20%->90%, timbre: 10%->80%}
+@track "Lead"
+  @clip notes [1:1 - 1:3]
+    - voice | preset: mpe_lead
+      C4 q mf bend=100ct expression={pressure: 20%->90%, timbre: 10%->80%}
 ```
 
-- `bend=` records a pitch curve in cents. Its value is converted with the
-  project bend range.
-- `expression={pressure: a->b}` emits `ChannelPressure` at the note edges.
-- `expression={timbre: a->b}` emits CC74 (the interpreter already maps
-  `brightness`/`timbre` to CC74).
-- Multiple `expression` modifiers on one note are merged rather than
-  overwriting each other.
-- All of it is plain AST data: `fmt`/parse/JSON round-trip with no extra keys
-  for projects that do not use it.
+Use one expression map per note. The reader preserves pressure and timbre curves. Playback preparation rejects expression maps. For playback with a supported receiver, use a bend within its range and omit the map.
 
 ## 5. Offline and streaming
 

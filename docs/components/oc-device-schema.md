@@ -71,7 +71,7 @@ signed-zero behavior.
 |---|---|
 | [`DeviceSchema`](../api/oc_device_schema/struct.DeviceSchema.html) | One device: keyword, category, parameters, ports, shorthand forms. |
 | [`ParamSchema`](../api/oc_device_schema/struct.ParamSchema.html) | One parameter: key, unit, range, default, curve and kind (continuous, switch, choice). |
-| [`PortSchema`](../api/oc_device_schema/struct.PortSchema.html) | An input: audio, key, or control. A control port is what a `route: control` edge can address. |
+| [`PortSchema`](../api/oc_device_schema/struct.PortSchema.html) | An input: audio, key, or control. A detector route addresses an auxiliary input. |
 | [`DEVICES`](../api/oc_device_schema/static.DEVICES.html) | The catalog itself; 29 device schemas, covering the built-in devices and their variants. |
 | `synth` module | The same contract for OpenSynth: parameter families, controls, macros and FX types. |
 
@@ -87,7 +87,7 @@ readable by the parser and the GUI without pulling in the engine.
   range cannot be validated, and one without a unit cannot be rendered into a
   fader.
 - Ports are part of the contract. Adding a key input to a device means adding a
-  port here first, or `route:` and `sidechain=` cannot address it.
+  port here first, so `routes:` can address its input.
 - Renaming a parameter is a project-format change: old documents name the old
   key. Add an alias or a compatibility warning in `oc-dsl` instead.
 

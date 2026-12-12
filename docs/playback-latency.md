@@ -372,6 +372,11 @@ open and the dispatch, then streams; the build itself continues on the worker.
 
 ### Measurement harness
 
+For these probes, set `OCP_STREAM_PROJECT` or `OCP_PREVIEW_PROJECT` to the
+absolute path of an authored clip project. The test reader prepares an engine
+score from the file. These measurements exercise the audio subsystem and do
+not test opening the file through the desktop editor.
+
 Ignored test `audio::tests::review_open_to_first_sound_latency` drives the real
 `AudioState` path: parse → `preload_project` (the same call `replace_project`
 makes) → wait for `WARM_READY` → press → pause → second press, plus a press
@@ -384,7 +389,7 @@ export CARGO_TARGET_DIR=target/ui-first-play
 export OCP_PLUGIN_SCAN_RECEIPTS=/tmp/receipts-ui-first-play.json
 export OCP_STREAM_PROJECT=/path/to/compare.ocp
 export OCP_PROFILE_PLAYBACK=1
-cargo test -p oc-gui --lib review_open_to_first_sound_latency -- --ignored --nocapture
+cargo test -p oc-gui --lib audio::tests::review_open_to_first_sound_latency -- --ignored --exact --nocapture
 ```
 
 `compare.ocp`, 48 kHz, 4 × VST3. Ranges cover repeated runs.
@@ -505,8 +510,8 @@ identical; 4,248,432 bytes).
 export CARGO_TARGET_DIR=target/preview-latency
 export OCP_PLUGIN_SCAN_RECEIPTS=/tmp/receipts-preview.json
 export OCP_STREAM_PROJECT=/path/to/compare.ocp
-cargo test -p oc-gui --lib review_edit_to_first_chunk_latency -- --ignored --nocapture
-cargo test -p oc-gui --lib review_open_to_first_sound_latency -- --ignored --nocapture
+cargo test -p oc-gui --lib audio::tests::review_edit_to_first_chunk_latency -- --ignored --exact --nocapture
+cargo test -p oc-gui --lib audio::tests::review_open_to_first_sound_latency -- --ignored --exact --nocapture
 ```
 
 Set `OCP_PROFILE_PLAYBACK=1` for the per-phase timers used by the tables above.
@@ -580,10 +585,10 @@ builtin `test_tone`, simulated output).
 
 ### Measured
 
-In-process harness `audition::tests::review_preset_audition_latency` on
-`/tmp/audition-bench.ocp` (10 × a VST3 instrument, `builtin.test_tone`,
-`builtin.open_synth`) at the default 44.1 kHz, with simulated output so no
-device is opened. A monitor thread samples `lock_inner` every 100 µs and
+The in-process harness `audition::tests::review_preset_audition_latency`
+requires an explicit `OCP_AUDITION_PROJECT` path. The measurements used
+ten instances of a VST3 instrument, `builtin.test_tone` and
+`builtin.open_synth` at the default 44.1 kHz with simulated output. A monitor thread samples `lock_inner` every 100 µs and
 records the longest continuous hold.
 
 | Measurement | Measured |
@@ -633,7 +638,7 @@ out of reach:
 
 ### Measured
 
-`cargo test -p oc-gui --lib commands::tests::review_cold_first_press_latency`
+`cargo test -p oc-gui --lib commands::tests::host::review_cold_first_press_latency -- --ignored --exact --nocapture`
 in a cold process with the built scan helper:
 
 | Project | press: warnings | press: CLAP prep | press: `AudioState::play` |
@@ -664,7 +669,7 @@ export CARGO_TARGET_DIR=target/space-first
 export OCP_PLUGIN_SCAN_HELPER=$CARGO_TARGET_DIR/debug/opencompose-plugin-scan-helper
 export OCP_PLUGIN_SCAN_RECEIPTS=/tmp/receipts-space-first.json
 export OCP_STREAM_PROJECT=$PWD/examples/opensynth_showcase.ocp
-cargo test -p oc-gui --lib commands::tests::review_cold_first_press_latency -- --ignored --nocapture
+cargo test -p oc-gui --lib commands::tests::host::review_cold_first_press_latency -- --ignored --exact --nocapture
 ```
 
 ## Preview budget: the audition streams its phrase
@@ -708,7 +713,7 @@ the first sample.
 
 ### Measured stages
 
-`commands::tests::review_preview_latency`, debug build, 48 kHz, simulated sink
+`commands::tests::host::review_preview_latency`, debug build, 48 kHz, simulated sink
 (the production callback on the production ring). Preset rows are
 `examples/opensynth_showcase.ocp` presets; track rows are the same project's
 tracks.
@@ -751,9 +756,9 @@ benchmark project lands in the same 24–27 ms band.
 - `audition::tests::builtin_synth_preview_streams_instead_of_rendering_its_phrase_first`
   asserts the builtin path publishes a stream (no buffer), leaves the transport
   cursor untouched, and reaches the device without a full render.
-- `commands::tests::review_preview_latency` prints the stage table above. It
-  uses a one-track OpenSynth project by default; set `OCP_PREVIEW_PROJECT` to a
-  real project, and `OCP_TEST_PLUGINS=1` to include VST3 presets (third-party
+- `commands::tests::host::review_preview_latency` prints the stage table above. It
+  uses an internal one-track OpenSynth score by default. Set `OCP_PREVIEW_PROJECT` to an
+  authored clip project and `OCP_TEST_PLUGINS=1` to include VST3 presets (third-party
   instances).
 - `audition::tests::the_streamed_preview_plays_at_or_below_the_ceiling` runs the
   whole press path on the simulated device and asserts the loudest sample the
@@ -763,7 +768,7 @@ benchmark project lands in the same 24–27 ms band.
 ```sh
 export CARGO_TARGET_DIR=target/preview-latency
 export OCP_PROFILE_PLAYBACK=1
-cargo test -p oc-gui --lib review_preview_latency -- --ignored --nocapture
+cargo test -p oc-gui --lib commands::tests::host::review_preview_latency -- --ignored --exact --nocapture
 ```
 
 ### The level ceiling costs no figure render
@@ -831,11 +836,7 @@ cannot bound rather than truncating a tail it cannot see.
 
 ### Opting out
 
-The switch is per plugin and defaults to enabled:
-
-- a track's instrument: `mix: | smart_disable: false`;
-- one hosted insert effect: `smart_disable=false` in the effect's parameter
-  list, for example `- plugin("vendor.reverb"): smart_disable=false`.
+The engine defaults to allowing pauses. An instrument opt-out is internal to the engine. For an insert, use `- plugin("vendor.reverb"): smart_disable=false`.
 
 The effect key is reserved and never reaches the plugin. Pausing a track keeps
 that track's other plugins running; the switch is not a solo/mute style gate.

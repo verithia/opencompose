@@ -3038,7 +3038,7 @@ fn review_project_startup_profile() {
     oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
         .expect("test application executor");
     let path = std::path::PathBuf::from(std::env::var("OCP_STREAM_PROJECT").unwrap());
-    let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let project = crate::probe_project::read(&path).unwrap();
     let project = oc_engine::block_source::prepare_project(&project, path.parent()).unwrap();
     let mut timings = Vec::new();
     for trial in 0..3 {
@@ -3076,7 +3076,7 @@ fn review_project_startup_profile() {
 fn native_review_stream_latency_and_replay() {
     let path = std::env::var("OCP_STREAM_PROJECT").unwrap();
     let path = std::path::Path::new(&path).canonicalize().unwrap();
-    let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let project = crate::probe_project::read(&path).unwrap();
     let mut project = oc_engine::block_source::prepare_project(&project, path.parent()).unwrap();
     if let Ok(track) = std::env::var("OCP_STREAM_TRACK") {
         project.tracks.retain(|t| t.name == track);

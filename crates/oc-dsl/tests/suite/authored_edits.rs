@@ -10,7 +10,7 @@ fn range(doc: &Document<'_>, start: usize, end: usize) -> Utf16Range {
         .unwrap()
 }
 
-fn same_as_reopen(doc: &Document<'_>, text: &str) {
+pub(super) fn same_as_reopen(doc: &Document<'_>, text: &str) {
     let full = parse_document(text).unwrap();
     assert_eq!(doc.source.text, text);
     assert_eq!(serialize(&doc.project), serialize(&full.project));

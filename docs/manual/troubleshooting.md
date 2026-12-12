@@ -67,29 +67,23 @@ invalid typed effect parameter: high_gain=+2dB@8kHz (high_gain expects a gain in
 unsupported effect parameter: high_shelf
 ```
 
-The checked DSP path refuses a value that a device cannot type. The message
-names the value it read and one spelling the device accepts. `ocp validate`
-runs the same check as `ocp render`, so a project that validates can also build
-its effect chain. Look the device up with `ocp devices list --json` or in
-[Built-in devices](devices.md), and use the parameter names listed there.
+Run `ocp check --json song.ocp` for syntax and reference errors, then
+`ocp validate --json song.ocp` for playback preparation. If only the latter
+fails, look for `project.preflight`. Check the device name, units and media.
+Plugin loading and the actual sample rate can still affect a render.
 
-Values need their unit (`%`, `dB`, `Hz`, `ms`). `mix=18%` is 18 %, and
-`mix=0.18` is 0.18 %. A compound value such as `+2dB@8kHz` comes from the
-retired shorthand (`high_shelf=…`) and matches no current control.
-
-Older files may use the retired vocabulary, such as
-`reverb: type=plate, size=large`, or `eq: high_shelf=-2dB@10kHz`,
-`low_cut=30Hz`, `notch=…` and `presence=…`. The render path still accepts these
-through a compatibility layer and prints a warning for each expansion (see
-[DSL compatibility](../dsl-compat.md)). They are not device parameters, so
-rewrite them with the help of `ocp devices list --json` when you can. A value
-the layer cannot represent is reported and skipped; it is never applied
-silently. To find the effect that fails, parse the file with `ocp parse --json`.
+Look up parameter names with `ocp devices list --json` or in
+[Built-in devices](devices.md). Give units explicitly, as in `mix=18%`.
+A combined gain and frequency can fail before it reaches the engine. For
+a 2 dB high-shelf cut at 10 kHz, use `dynamic_eq` with `band4_enabled=true`,
+`band4_type=high_shelf`, `band4_freq=10kHz`, `band4_gain=-2dB` and
+`band4_q=0.707`. See [Effect compatibility](../dsl-compat.md) for the
+shorthand rules inside a prepared score.
 
 ## Audio clips: missing, wrong length or over budget
 
 - `audio clip 'intro': file not found: /project/media/intro.flac` means the
-  `file:` path did not resolve. The path is relative to the `.ocp` file, and
+  `sample:` path did not resolve. The path is relative to the `.ocp` file, and
   the DSL refuses absolute paths. `ocp validate` decodes every referenced clip,
   so run it before you render.
 - A clip shorter than its media plays the start of the media up to the clip
@@ -110,9 +104,7 @@ silently. To find the effect that fails, parse the file with `ocp parse --json`.
 
   Shorten the clips, or raise the disk cap with `OCP_DERIVED_CACHE_BYTES`
   (2 GiB by default).
-- Renaming a track does not rewrite the `@audio_clip ... | track:` references
-  to it. Validation then reports the stale reference. Change the clip's
-  `track:` to the new name.
+- If a sample is silent, check for a muted placement or row. Resolve the sample path relative to the project folder.
 
 ## Mixer and routing
 

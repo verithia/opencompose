@@ -254,7 +254,10 @@ fn examples_dir() -> PathBuf {
 }
 
 fn builtin_project(source: &str) -> Project {
-    let project = oc_dsl::parse(source).expect("example should parse");
+    let project = oc_dsl::authored::parse(source)
+        .expect("example should parse")
+        .lower()
+        .expect("example should lower");
     oc_dsl::validate(&project).expect("example should validate");
     let mut project = oc_dsl::preset::resolve(&project).expect("presets should resolve");
     fn keep_builtin(effects: &mut Vec<oc_dsl::ast::Effect>) {

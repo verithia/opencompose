@@ -198,7 +198,10 @@ mod tests {
     fn reference_prefix_reports_unproved_pan_widths() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let path = root.join("benchmarks/session-20tracks.ocp");
-        let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let project = oc_dsl::authored::parse(&std::fs::read_to_string(&path).unwrap())
+            .unwrap()
+            .lower()
+            .unwrap();
         let selected: Vec<_> = (0..project.tracks.len()).collect();
         let mut cache = RenderCache::new();
         cache.set_resource_root(path.parent().map(Path::to_path_buf));

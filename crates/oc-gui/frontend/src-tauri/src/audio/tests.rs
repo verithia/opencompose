@@ -705,7 +705,7 @@ fn simulated_scrub_mute_advances_clock_and_acknowledges_seek() {
 #[ignore = "requires OCP_AUDITION_PROJECT; real project / all presets and tracks with simulated device"]
 fn review_project_audition_lifecycle() {
     let path = PathBuf::from(std::env::var_os("OCP_AUDITION_PROJECT").unwrap());
-    let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let project = crate::probe_project::read(&path).unwrap();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let mut audio = AudioState::new();
     audio.simulate_output = true;
@@ -1942,15 +1942,10 @@ fn native_project_gui_offline_smoke() {
     use std::io::Write;
     let input = PathBuf::from(std::env::var("OCP_GUI_SMOKE_PROJECT").unwrap());
     let output = PathBuf::from(std::env::var("OCP_GUI_SMOKE_OUTPUT").unwrap());
-    let project = oc_dsl::parse(&std::fs::read_to_string(input).unwrap()).unwrap();
-    oc_dsl::validate(&project).unwrap();
-    let serialized = oc_dsl::serialize(&project);
-    let reopened = oc_dsl::parse(&serialized).unwrap();
-    assert_eq!(
-        serde_json::to_value(&project).unwrap(),
-        serde_json::to_value(&reopened).unwrap()
-    );
+    let source = std::fs::read_to_string(&input).unwrap();
+    let (serialized, reopened) = crate::probe_project::reopen(&source);
     let mut audio = AudioState::new();
+    audio.resource_root = input.parent().map(std::path::Path::to_path_buf);
     audio.soundfont_path = std::env::var_os("OCP_GUI_SMOKE_SOUNDFONT").map(PathBuf::from);
     if let Some(path) = &audio.soundfont_path {
         assert!(path.is_file(), "explicit smoke SoundFont must exist");
@@ -2638,7 +2633,7 @@ fn a_worker_read_failure_after_start_pauses_and_explains_the_stop() {
 #[ignore = "requires OCP_STREAM_PROJECT; measures edit-to-first-chunk and mute latency"]
 fn review_edit_to_first_chunk_latency() {
     let path = PathBuf::from(std::env::var_os("OCP_STREAM_PROJECT").unwrap());
-    let base = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let base = crate::probe_project::read(&path).unwrap();
     let clock = oc_dsl::timing::ProjectClock::new(&base.properties).unwrap();
     let mut audio = AudioState::new();
     audio.simulate_output = true;
@@ -2792,7 +2787,7 @@ fn review_open_to_first_sound_latency() {
     let path = PathBuf::from(std::env::var_os("OCP_STREAM_PROJECT").unwrap());
     let source = std::fs::read_to_string(&path).unwrap();
     let open_start = std::time::Instant::now();
-    let project = oc_dsl::parse(&source).unwrap();
+    let project = crate::probe_project::parse(&source).unwrap();
     eprintln!(
         "[measure] parse_ms={:.2}",
         open_start.elapsed().as_secs_f64() * 1000.0

@@ -117,7 +117,8 @@ sampler can run, such as 44100 or 48000
 工程可以声明自己的导出采样率：
 
 ```ocp
-export: {container: wav, wav: {depth: i24, dither: true}, sample_rate: 48000}
+@project
+  export: {container: wav, wav: {depth: i24, dither: true}, sample_rate: 48000}
 ```
 
 `ocp render` 优先使用你传入的 `--sample-rate`，其次是 `export.sample_rate`，最后是 44100。导出对话框会把渲染所用的采样率写进同一个字段，这样工程再次渲染时会使用混音时的采样率。
@@ -176,7 +177,8 @@ export: {container: wav, wav: {depth: i24, dither: true}, sample_rate: 48000}
 FLAC 工程加一个 `flac:` 块：
 
 ```ocp
-export: {container: flac, wav: {depth: i16, dither: false}, flac: {depth: i24, level: 8}}
+@project
+  export: {container: flac, wav: {depth: i16, dither: false}, flac: {depth: i24, level: 8}}
 ```
 
 `flac:` 块默认为 `{depth: i16, level: 5}`。取默认值时序列化器会省略它，所以 WAV 工程的写法保持不变。对应的命令行是 `--format flac --sample-format i24 --flac-level 8`，命令行参数优先于工程中的块。
@@ -184,7 +186,8 @@ export: {container: flac, wav: {depth: i16, dither: false}, flac: {depth: i24, l
 MP3 工程声明码率或 VBR 质量：
 
 ```ocp
-export: {container: mp3, wav: {depth: i16, dither: false}, mp3: {bitrate: 256, vbr_quality: 2}}
+@project
+  export: {container: mp3, wav: {depth: i16, dither: false}, mp3: {bitrate: 256, vbr_quality: 2}}
 ```
 
 `mp3:` 块默认为 `{bitrate: 192}`，不带 `vbr_quality`，取默认值时会被省略。`bitrate` 是 CBR 码率，单位 kbps。`vbr_quality` 是 0-9 的质量档，出现时取代 CBR 码率。对应的命令行是 `--format mp3 --mp3-bitrate 256` 或 `--format mp3 --mp3-vbr 2`。

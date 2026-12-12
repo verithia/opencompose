@@ -100,33 +100,29 @@ reached; only the program level moves the gain.
 `max_gain_reduction_db()` its peak. A boost is not a reduction and reads 0 dB.
 `latency_samples()` and `tail_samples()` are 0.
 
-### Baking the decision into a project
+### Previewing the leveler
 
-`ocp level` runs the same law offline over a track's dry signal and writes the
-decision into the track's `gain_automation` lane, then removes the device. The
-lane stores linear gain factors on the project clock's `ppq=4800` grid, so the
-control points follow the tempo map. The dry pass renders the track with the
-leveler removed but with every effect before it, so the leveler must be the
-track's last effect. The bake reads the device's six parameters from the
-project; it does not take a separate setting.
+[`ocp level`](manual/cli.md) runs the law offline and reports the gain range
+and point counts. Choose one isolated instrument and place the device last
+in its main output chain. The dry pass includes the preceding effects.
+The command reads all six parameters from the device. It leaves the project
+and its leveler in place. A playlist row has no post-insert gain lane, so
+both file-writing options are refused.
+
+The following measurements exercise the engine's internal gain curve. It
+stores linear gain factors at 4800 ticks per quarter so control points follow
+the tempo map.
 
 One point lands on every 10 ms control boundary and thinning drops the points a
 linear gain interpolation reproduces within 0.05 dB. A 22 s take falling 10 dB
 (4 dB/s, 800 ms window) kept 16 of 2200 points and reproduced the device to a
 worst per-100 ms RMS difference of **0.048 dB** (mean 0.028 dB, 220 windows).
 
-Limits:
-
-- the lane encodes one law; changing `target`, `speed`, `window`, `gate`,
-  `range` or `gate_release` needs a re-bake;
-- the bake replaces the track's existing gain clips; a track whose phrases
-  carry hairpins is refused, because the hairpin expands into its own gain clip
-  and would overlap the baked lane;
-- the device ramps its gain linearly in amplitude, so the lane interpolates the
-  same way and the 0.05 dB thinning bound is measured against that
-  interpolation;
-- bake at the sample rate you will render with. The law's time constants are
-  rate-independent, but the K-weighting coefficients are not.
+The curve depends on `target`, `speed`, `window`, `gate`, `range` and
+`gate_release`. Repeat the preview after changing any of these. The device
+ramps gain linearly in amplitude, which is also the interpolation used to
+measure the thinning bound. Use the final render rate. The time constants
+are rate-independent, but the K-weighting coefficients change with rate.
 
 ## Opto
 
