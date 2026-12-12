@@ -586,7 +586,8 @@ fn import_with_profile(
                             });
                         };
                         if let Some(phrase) = phrase {
-                            let mut phrase = append_phrase(*phrase, offset, &clock)?;
+                            let mut phrase =
+                                append_phrase(*phrase, offset, &clock, &project.properties)?;
                             phrase.name = unique_phrase_name(target, &progress)?;
                             added = phrase.events.len();
                             target.phrases.push(phrase);
@@ -603,8 +604,8 @@ fn import_with_profile(
                     ensure_import_bend_range(
                         &mut project,
                         *target_index,
-                        unit.bend_range,
-                        unit.program,
+                        &unit,
+                        Destination::Append,
                         &progress,
                     )?;
                     let target = &project.tracks[*target_index];
@@ -677,8 +678,8 @@ fn import_with_profile(
                     ensure_import_bend_range(
                         &mut project,
                         target,
-                        unit.bend_range,
-                        unit.program,
+                        &unit,
+                        Destination::New,
                         &progress,
                     )?;
                     let mut summary = unit.summary(&clock, Some(target), false);
@@ -2025,14 +2026,15 @@ fn append_phrase(
     mut phrase: Phrase,
     offset: f64,
     clock: &ProjectClock,
+    properties: &ProjectProperties,
 ) -> Result<Phrase, MidiError> {
     let length = match &phrase.time_range {
         Some(range) => quarter_at(clock, &range.end)? - quarter_at(clock, &range.start)?,
         None => bar_end_quarter(clock, phrase_content_quarters(&phrase))?,
     };
     phrase.time_range = Some(TimeRange {
-        start: position_at_quarter(clock, offset)?,
-        end: position_at_quarter(clock, offset + length)?,
+        start: position_at_quarter(clock, properties, offset)?,
+        end: position_at_quarter(clock, properties, offset + length)?,
     });
     Ok(phrase)
 }
@@ -2045,20 +2047,18 @@ fn shift_lanes(
     properties: &ProjectProperties,
 ) -> Result<Vec<AutomationLane>, MidiError> {
     let meters = ExactMeterMap::from_properties(Some(properties));
+    // The source points already use the import grid. Do not quantize the
+    // destination's clip boundary to that grid a second time.
+    let offset = append_quarter(offset)?;
     let mut shifted = Vec::with_capacity(lanes.len());
     for mut lane in lanes {
         for point in &mut lane.points {
-            let quarter = if lane.ppq == 0 {
-                quarter_at(clock, &point.position)?
-            } else {
-                clock
-                    .quarter_notes_at_ppq(&point.position, lane.ppq)
-                    .map_err(|message| MidiError::InvalidEvent { offset: 0, message })?
-            };
-            let tick = ((quarter + offset) * f64::from(TARGET_PPQ)).round();
-            let tick = if tick <= 0.0 { 0 } else { tick as u64 };
-            point.position =
-                automation_point(&meters, TARGET_PPQ, tick, point.value.clone())?.position;
+            let quarter = lane_point_quarter(&point.position, lane.ppq, &meters, Some(clock))
+                .ok_or_else(|| invalid_event(0, "invalid automation position"))?;
+            let shifted_quarter = quarter
+                .checked_add(offset)
+                .map_err(|error| invalid_event(0, error.to_string()))?;
+            point.position = exact_project_position(&meters, shifted_quarter, 0)?;
         }
         shifted.push(lane);
     }
@@ -2071,10 +2071,21 @@ fn quarter_at(clock: &ProjectClock, position: &BarBeat) -> Result<f64, MidiError
         .map_err(|message| MidiError::InvalidEvent { offset: 0, message })
 }
 
-fn position_at_quarter(clock: &ProjectClock, quarter: f64) -> Result<BarBeat, MidiError> {
-    clock
-        .bar_beat_at_quarter(quarter)
-        .map_err(|message| MidiError::InvalidEvent { offset: 0, message })
+fn append_quarter(quarter: f64) -> Result<Rational, MidiError> {
+    Rational::from_f64_bounded(quarter, MAX_PARSE_DENOMINATOR)
+        .ok_or_else(|| invalid_event(0, "invalid append position"))
+}
+
+fn position_at_quarter(
+    clock: &ProjectClock,
+    properties: &ProjectProperties,
+    quarter: f64,
+) -> Result<BarBeat, MidiError> {
+    if let Ok(position) = clock.bar_beat_at_quarter(quarter) {
+        return Ok(position);
+    }
+    let meters = ExactMeterMap::from_properties(Some(properties));
+    exact_project_position(&meters, append_quarter(quarter)?, 0)
 }
 
 /// Start of the bar that contains `quarter`, or of the bar that starts at it.
@@ -2146,6 +2157,11 @@ fn unique_phrase_name(track: &Track, progress: &Progress<'_>) -> Result<String, 
     unique_name("main", &used, progress)
 }
 
+enum Destination {
+    New,
+    Append,
+}
+
 /// Persist an imported file's MIDI bend range on the track's preset.
 ///
 /// Keep an existing wide preset. For a narrower receiver, the track adapter
@@ -2154,16 +2170,32 @@ fn unique_phrase_name(track: &Track, progress: &Progress<'_>) -> Result<String, 
 fn ensure_import_bend_range(
     project: &mut Project,
     track_index: usize,
-    bend_range: Option<f64>,
-    program: Option<u8>,
+    unit: &Unit,
+    destination: Destination,
     progress: &Progress<'_>,
 ) -> Result<(), MidiError> {
-    let Some(range) = bend_range.filter(|range| range.is_finite() && *range > 0.0) else {
+    let Some(range) = unit
+        .bend_range
+        .filter(|range| range.is_finite() && *range > 0.0)
+    else {
         return Ok(());
     };
     let current = project.tracks[track_index].preset.clone();
     let receiver = oc_dsl::preset::bend_range_semitones(&project.presets, current.as_deref());
-    if range == receiver || (current.is_some() && range < receiver) {
+    // An implicit receiver can already be carrying authored intervals.
+    // Only widen it when the incoming points need the extra range, or an
+    // explicit setup-only RPN asks for a wider range.
+    let append = matches!(destination, Destination::Append);
+    if range == receiver || ((append || current.is_some()) && range < receiver) {
+        return Ok(());
+    }
+    if append
+        && !unit.bends.is_empty()
+        && unit
+            .bends
+            .iter()
+            .all(|bend| bend.interval.validate(receiver).is_ok())
+    {
         return Ok(());
     }
     progress.check()?;
@@ -2200,7 +2232,9 @@ fn ensure_import_bend_range(
                 name: String::new(),
                 source: None,
                 plugin: None,
-                program: program.or_else(|| gm::instrument_gm_program(&instrument)),
+                program: unit
+                    .program
+                    .or_else(|| gm::instrument_gm_program(&instrument)),
                 patch: None,
                 file: None,
                 root_note: None,

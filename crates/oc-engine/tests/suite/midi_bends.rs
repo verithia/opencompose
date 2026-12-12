@@ -79,8 +79,8 @@ fn assert_receivers(project: &Project, channel: u8, range: f64, expected: &[f64]
                 _ => {}
             },
             MidiMessage::PitchBend { bend } => {
-                let sensitivity = f64::from(coarse) + f64::from(fine) / 100.0;
-                assert_eq!(sensitivity, (range * 100.0).ceil() / 100.0);
+                let sensitivity = f64::from(u16::from(coarse) * 100 + u16::from(fine)) / 100.0;
+                assert!(sensitivity >= range && sensitivity - range < 0.01);
                 assert_pitch(bend.as_int(), sensitivity, *pitches.next().unwrap());
             }
             _ => {}
@@ -375,5 +375,98 @@ fn append_refuses_to_hide_bend_points_in_an_incompatible_lane() {
             }
         ));
         assert_eq!(base, before);
+    }
+}
+
+fn append_first() -> ImportOptions {
+    ImportOptions {
+        mappings: vec![TrackMapping {
+            source_track: 0,
+            channel: None,
+            target: TrackTarget::ExistingTrack(0),
+            name: None,
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn implicit_receiver_survives_append_and_reopen() {
+    let base = parsed_project(
+        "@project\n@track t | instrument: synth/lead\n  @phrase intro [1:1 - 1:2]\n    C4 q\n  automation: pitch_bend {1:1=150ct}\n",
+    );
+    for (range, receiver) in [(1, 2.0), (2, 2.0), (3, 2.0), (12, 12.0)] {
+        let project = import_smf(&wheel_file(Some(range)), None, &append_first(), Some(&base))
+            .unwrap()
+            .project;
+        oc_dsl::validate(&project).unwrap();
+        let half = f64::from(range) / 2.0;
+        assert_eq!(project.presets.is_empty(), receiver == 2.0);
+        assert_receivers(&project, 0, receiver, &[1.5, half, -half]);
+    }
+    let setup = import_smf(&rpn_bend_fixture(1), None, &append_first(), Some(&base))
+        .unwrap()
+        .project;
+    assert_eq!(setup.presets, base.presets);
+    assert_receivers(&setup, 0, 2.0, &[1.5]);
+    assert_receivers(&import(&wheel_file(Some(1))).project, 0, 1.0, &[0.5, -0.5]);
+}
+
+#[test]
+fn append_keeps_off_grid_phrase_and_wheel_aligned() {
+    let base = parsed_project(
+        "@project\n@track t | instrument: synth/lead\n  @phrase intro [1:1 - 1:2+1/7q]\n    C4 q\n",
+    );
+    let project = import_smf(&wheel_file(None), None, &append_first(), Some(&base))
+        .unwrap()
+        .project;
+    let reopened = parsed_project(&oc_dsl::serialize(&project));
+    let track = &reopened.tracks[0];
+    let start = &track.phrases[1].time_range.as_ref().unwrap().start;
+    let points = &lane(track, "pitch_bend").points;
+    assert_eq!(start, &points[0].position);
+    let clock = ProjectClock::new(&reopened.properties).unwrap();
+    for (point, expected) in points.iter().zip([8.0 / 7.0, 23.0 / 14.0]) {
+        assert!((clock.quarter_notes_at(&point.position).unwrap() - expected).abs() < 1e-12);
+    }
+}
+
+fn wire_events(project: &Project, options: &ExportOptions) -> Vec<(u32, u8, MidiMessage)> {
+    let file = export_smf(project, options).unwrap();
+    let mut events = Vec::new();
+    for track in Smf::parse(&file.bytes).unwrap().tracks {
+        let mut tick = 0;
+        for event in track {
+            tick += event.delta.as_int();
+            if let TrackEventKind::Midi { channel, message } = event.kind {
+                events.push((tick, channel.as_int(), message));
+            }
+        }
+    }
+    events
+}
+
+#[test]
+fn rpn_fine_rounds_only_subcent_ranges_outward() {
+    let file = smf_bytes(
+        Format::SingleTrack,
+        480,
+        vec![vec![
+            (0, cc(0, 101, 0)),
+            (0, cc(0, 100, 0)),
+            (0, cc(0, 6, 1)),
+            (0, cc(0, 38, 14)),
+            (0, note_on(0, 62, 90)),
+            (120, bend(0, 4096)),
+            (480, note_off(0, 62)),
+            (480, end_of_track()),
+        ]],
+    );
+    let mut project = import(&file).project;
+    assert_eq!(project.presets[0].bend_range, Some(1.14));
+    for (range, fine) in [(1.14, 14), (1.0 + 14.0 / 100.0, 14), (2.501, 51)] {
+        project.presets[0].bend_range = Some(range);
+        let events = wire_events(&project, &ExportOptions::default());
+        assert!(events.iter().any(|(_,_,msg)| matches!(msg, MidiMessage::Controller{controller,value} if controller.as_int()==38 && value.as_int()==fine)));
     }
 }

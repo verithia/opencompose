@@ -37,7 +37,7 @@ impl ChannelBend {
     }
 
     fn sensitivity(&self) -> f64 {
-        f64::from(self.coarse) + f64::from(self.fine) / 100.0
+        f64::from(u16::from(self.coarse) * 100 + u16::from(self.fine)) / 100.0
     }
 }
 

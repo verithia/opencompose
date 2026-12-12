@@ -1036,7 +1036,8 @@ impl RpnSensitivity {
     fn new(range: f64) -> Self {
         let cents = range * 100.0;
         let rounded = cents.round();
-        let representable = if rounded / 100.0 >= range {
+        // Summing coarse and fine components can land one ULP above a whole cent.
+        let representable = if rounded / 100.0 >= range.next_down() {
             rounded
         } else {
             cents.ceil()
