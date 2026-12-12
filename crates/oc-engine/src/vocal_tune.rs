@@ -1690,6 +1690,42 @@ impl BakeKey {
         )
     }
 
+    /// Cache identity for the actual pitch plan. Inherited scales and
+    /// project key changes can produce different corrections even when the
+    /// tune block and source audio are byte-for-byte identical.
+    pub fn for_resolved(
+        resolved: &ResolvedTune,
+        tune: &VocalTune,
+        reference: Option<&VocalAnalysisKey>,
+    ) -> Result<Self, String> {
+        use std::fmt::Write;
+        if let Some(name) = &tune.reference
+            && reference.is_none()
+        {
+            return Err(format!(
+                "@vocal_tune '{}': reference clip '{name}' not found",
+                tune.name
+            ));
+        }
+        let mut key = Self::new(resolved.analysis_key.clone(), tune, reference);
+        let mut stamp = format!("{:016x}", key.decisions);
+        for note in resolved.notes.iter().chain(&resolved.proposals) {
+            let Some(index) = note.detected_index else {
+                continue;
+            };
+            write!(
+                &mut stamp,
+                ";{index}:{}:{}:{:016x}",
+                option_bits(note.target_cents),
+                option_bits(note.shift_cents),
+                note.formant_cents.to_bits()
+            )
+            .expect("write to string");
+        }
+        key.decisions = oc_dsp::vocal_analysis::fnv1a(stamp.as_bytes());
+        Ok(key)
+    }
+
     /// Key for an analysis and tune at explicit versions.
     pub fn with_versions(
         analysis: VocalAnalysisKey,
@@ -1809,35 +1845,6 @@ fn shared_bake_path(key: &BakeKey, clip: &str) -> Option<PathBuf> {
     })
 }
 
-/// The clip a block names as its reference, plus the analysis key it bakes
-/// against. `None` when the block has no reference.
-///
-/// Computing the key reads the reference's playback window, so a reference
-/// block pays one extra decode per render; the analysis itself is cached.
-fn reference_key(
-    project: &Project,
-    tune: &VocalTune,
-    sample_rate: u32,
-    root: Option<&Path>,
-) -> Result<Option<(usize, VocalAnalysisKey)>, String> {
-    let Some(name) = &tune.reference else {
-        return Ok(None);
-    };
-    let Some(index) = project
-        .audio_clips()
-        .iter()
-        .position(|clip| &clip.name == name)
-    else {
-        return Err(format!(
-            "@vocal_tune '{}': reference clip '{name}' not found",
-            tune.name
-        ));
-    };
-    let clip = project.audio_clip(index).unwrap();
-    let (key, _) = crate::vocal_analysis::clip_stereo_playback(project, clip, sample_rate, root)?;
-    Ok(Some((index, key)))
-}
-
 /// Realised automatic targets: the reference analysis when the block asks for
 /// one. The caller resolves it once and passes it to
 /// [`resolve_tune_with_reference`].
@@ -1870,9 +1877,8 @@ fn analyse_reference(
 
 /// Baked window for the render path, or `None` when the clip has no block.
 ///
-/// A cache hit skips the analysis and the shift, so a second render of the same
-/// decisions is free. Cache writes are best effort: a read-only cache directory
-/// must not fail a render.
+/// Resolve the effective targets against the cached analysis before looking
+/// up a bake. A hit skips the pitch shift. Cache writes are best effort.
 pub fn render_window(
     project: &Project,
     clip: &AudioClip,
@@ -1897,15 +1903,6 @@ pub(crate) fn render_window_with_key(
     };
     let (key, window) =
         crate::vocal_analysis::clip_stereo_playback(project, clip, sample_rate, root)?;
-    let reference = reference_key(project, tune, sample_rate, root)?;
-    let bake_key = BakeKey::new(key.clone(), tune, reference.as_ref().map(|(_, key)| key));
-    let frames = window.len() / 2;
-    let cached = shared_bake_path(&bake_key, &clip.name);
-    if let Some(path) = &cached
-        && let Some(samples) = read_baked(path, frames, sample_rate)
-    {
-        return Ok(Some((key, samples)));
-    }
     let analysis = crate::vocal_analysis::analyze_clip(
         project,
         clip,
@@ -1917,6 +1914,18 @@ pub(crate) fn render_window_with_key(
     let reference_analysis = analyse_reference(project, tune, sample_rate, root)?;
     let resolved =
         resolve_tune_with_reference(project, clip, tune, &analysis, reference_analysis.as_ref())?;
+    if key.stamp() != resolved.analysis_key.stamp() {
+        return Err("The input changed during tune analysis".into());
+    }
+    let bake_key =
+        BakeKey::for_resolved(&resolved, tune, reference_analysis.as_ref().map(|r| &r.key))?;
+    let frames = window.len() / 2;
+    let cached = shared_bake_path(&bake_key, &clip.name);
+    if let Some(path) = &cached
+        && let Some(samples) = read_baked(path, frames, sample_rate)
+    {
+        return Ok(Some((key, samples)));
+    }
     for warning in &resolved.warnings {
         crate::render_warnings::push(format!("@vocal_tune '{}': {warning}", tune.name));
     }
@@ -2076,8 +2085,8 @@ pub fn apply(
             "the analysis key changed between analysis and bake; re-run the analysis".to_string(),
         );
     }
-    let reference = reference_key(project, tune, sample_rate, Some(parent_dir(project_path)))?;
-    let bake_key = BakeKey::new(key, tune, reference.as_ref().map(|(_, key)| key));
+    let bake_key =
+        BakeKey::for_resolved(&resolved, tune, reference_analysis.as_ref().map(|r| &r.key))?;
     let stem = output_path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -2756,6 +2765,32 @@ mod tests {
             key: Some(key),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn bake_identity_follows_resolved_pitch_even_with_the_same_source_and_tune() {
+        let c = key(NoteName::C, Accidental::Natural, KeyMode::Major);
+        let a = key(NoteName::A, Accidental::Natural, KeyMode::Major);
+        let tune = VocalTune {
+            clip: Some("lead".into()),
+            ..Default::default()
+        };
+        let analysis = analysis_of(vec![detected(0.2, 274.0, 0.9)], 0.0);
+        let stamp = |project: &Project| {
+            let resolved = resolve_tune(project, &test_clip(), &tune, &analysis).unwrap();
+            BakeKey::for_resolved(&resolved, &tune, None)
+                .unwrap()
+                .stamp()
+        };
+        let original = project_with_key(c);
+        let mut mapped = project_with_key(c);
+        mapped.properties.key_map.push(KeyPoint {
+            position: BarBeat::new(1, 1, 0),
+            key: a,
+        });
+        assert_eq!(stamp(&original), stamp(&project_with_key(c)));
+        assert_ne!(stamp(&original), stamp(&project_with_key(a)));
+        assert_eq!(stamp(&mapped), stamp(&project_with_key(a)));
     }
 
     #[test]

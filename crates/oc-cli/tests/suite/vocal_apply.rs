@@ -789,3 +789,66 @@ fn a_shared_or_offset_window_cannot_be_baked_over_the_take() {
         );
     }
 }
+
+#[test]
+fn vocal_cache_tracks_resolved_scale_and_project_key_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("take.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut file = hound::WavWriter::create(&path, spec).unwrap();
+    for frame in 0..RATE * 2 {
+        let value = if (5001..89000).contains(&frame) {
+            (10_000.0 * (std::f64::consts::TAU * 274.0 * f64::from(frame) / f64::from(RATE)).sin())
+                as i16
+        } else {
+            0
+        };
+        file.write_sample(value).unwrap();
+    }
+    file.finalize().unwrap();
+    let apply = |key: &str, out: &str| {
+        let source = project_text("  tune: | snap: scale\n", "take.wav")
+            .replace("tempo: 120", &format!("tempo: 120\n  key: {key}"));
+        std::fs::write(dir.join("source.ocp"), source).unwrap();
+        let result = run_ok(
+            dir,
+            &[
+                "vocal",
+                "apply",
+                "source.ocp",
+                "lead",
+                "--output",
+                out,
+                "--sample-rate",
+                "48000",
+                "--json",
+            ],
+        );
+        let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let cache = json["baked"]["cache"].as_str().unwrap().to_owned();
+        let audio = std::fs::read(json["baked"]["path"].as_str().unwrap()).unwrap();
+        (cache, audio)
+    };
+    let (status, c) = apply("C major", "result.ocp");
+    assert_eq!(status, "miss");
+    assert_eq!(
+        apply("C major", "result.ocp"),
+        ("hit".to_owned(), c.clone())
+    );
+    let (status, a) = apply("A major", "result.ocp");
+    assert_eq!(status, "miss");
+    assert!(a != c);
+    assert!(a == apply("A major", "fresh.ocp").1);
+    let (status, mapped) = apply("A major\n    @0.1q C major", "map.ocp");
+    assert_eq!(status, "miss");
+    assert!(mapped == c);
+    let (status, changed) = apply("A major\n    @0.1q A major", "map.ocp");
+    assert_eq!(status, "miss");
+    assert!(changed == a);
+}

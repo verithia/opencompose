@@ -157,11 +157,10 @@ fn a_non_zero_amount_is_baked_by_the_render_path() {
     // reads the baked window instead of shifting again.
     let clip = vocal_analysis::resolve_clip(&project, "lead").unwrap();
     let (key, _) = vocal_analysis::clip_stereo_playback(&project, clip, RATE, Some(&dir)).unwrap();
-    let bake_key = vocal_tune::BakeKey::new(
-        key,
-        vocal_tune::tune_for_clip(&project, clip).unwrap(),
-        None,
-    );
+    let tune = vocal_tune::tune_for_clip(&project, clip).unwrap();
+    let resolved = vocal_tune::resolve_tune(&project, clip, tune, &analysis).unwrap();
+    assert_eq!(resolved.analysis_key.stamp(), key.stamp());
+    let bake_key = vocal_tune::BakeKey::for_resolved(&resolved, tune, None).unwrap();
     let cache = vocal_analysis::default_cache_dir()
         .unwrap()
         .join("bake")

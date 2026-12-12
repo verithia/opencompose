@@ -261,7 +261,8 @@ pub fn apply(
         key.stamp() == analysis.key.stamp(),
         "The input changed during analysis"
     );
-    let bake = BakeKey::new(key, &tune, reference.as_ref().map(|r| &r.key));
+    let bake = BakeKey::for_resolved(&result.resolved, &tune, reference.as_ref().map(|r| &r.key))
+        .map_err(anyhow::Error::msg)?;
     let stem = output
         .file_stem()
         .and_then(|s| s.to_str())
