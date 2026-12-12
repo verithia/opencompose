@@ -99,13 +99,6 @@ import { AiThinking, thinkingState } from "./AiThinking";
 
 type ExportFormat = "markdown" | "json";
 
-/** The workspace and conversation a queued message was taken from. */
-interface FlushOrigin {
-  /** Bumped by every workspace change, so a stale value names another panel. */
-  scope: number;
-  conversation: string | null;
-}
-
 /** A backend turn this view did not start: it follows it, or waits for its stop. */
 interface InheritedTurn {
   requestId: string;
@@ -351,6 +344,11 @@ export function AiPanel(props: { onClose?: () => void }) {
    * second flush, which would take the next row and supersede the first turn.
    */
   let flushing = false;
+  // The composer stays in its conversation until its snapshot is ready.
+  const [pendingSend, setPendingSend] = createSignal<symbol>();
+  createEffect(on([openId, store.filePath, store.documentIdentity, store.documentRevision, store.dslSource], () => {
+    setPendingSend(undefined);
+  }, { defer: true }));
   /** Delivery holds its queue row until the backend confirms it was saved; the
    * mark lives in the store, so a reopened panel sees a steer still in flight. */
   const steering = () => aiSession.steering() !== null;
@@ -766,8 +764,7 @@ export function AiPanel(props: { onClose?: () => void }) {
   /** A turn let go of the conversation: a file opened meanwhile is next. */
   const turnReleased = () => void followOpenProject(openId());
 
-  /** Paints a saved conversation. The draft is the caller's business: a switch
-   * clears it, a remount keeps it. */
+  /** Paints a saved conversation and installs its own draft and attachments. */
   async function paintSession(id: string): Promise<boolean> {
     const epoch = scopeEpoch;
     bindingFollower.reset();
@@ -882,17 +879,21 @@ export function AiPanel(props: { onClose?: () => void }) {
    * The `@` palette: project paths the next request can be scoped to. A path
    * that no longer exists in the open project is dropped rather than sent.
    */
+  // A score path cannot identify an authored target, even if the track names match.
+  const queuedScorePath = () => !!store.authored() && !!aiSession.queued()[0]?.reference;
+  const clipReference = () => !!store.authored() && commandQuery() === null && referenceQuery(input()) !== null;
+  createEffect(on([openId, store.documentIdentity, store.authored], () => clearScope(), { defer: true }));
   const referenceMatches = createMemo(() => {
     // A draft that starts with `/` is a command, so the command palette owns
     // the arrow keys and Enter for as long as that token is being typed.
-    if (commandQuery() !== null) return [];
+    if (store.authored() || commandQuery() !== null) return [];
     const query = referenceQuery(input());
     if (query === null) return [];
     return filterReferences(projectReferences(store.project), query);
   });
   /** The path as the open project knows it: a stale one reads the project. */
   const knownReference = (path: string | null): string | null => {
-    if (!path) return null;
+    if (!path || store.authored()) return null;
     return projectReferences(store.project).some(reference => reference.path === path) ? path : null;
   };
   const activeScope = createMemo(() => knownReference(scope()));
@@ -1369,8 +1370,7 @@ export function AiPanel(props: { onClose?: () => void }) {
     setSessionError(null);
     try {
       if (await paintSession(id)) {
-        setInput("");
-        setAttachments([]);
+        // setOpenScoped installs this conversation's draft and media.
         aiSession.clearQueue();
         setSessionsOpen(false);
       }
@@ -1668,6 +1668,8 @@ export function AiPanel(props: { onClose?: () => void }) {
       setOpenId(null);
     }
     if (!(await refreshSessions()) || disposed || epoch !== scopeEpoch) return;
+    // A direct send may have created its conversation while the initial list loaded.
+    if (turnToken !== 0) return;
     // A panel that was unmounted (sidebar closed, tab switched) comes back on
     // the conversation this workspace/project had open, repainted from the
     // store or from the per-scope cache.
@@ -2003,6 +2005,10 @@ export function AiPanel(props: { onClose?: () => void }) {
     // Captured once: a later draft or a switch of reference must not move the
     // context of a turn that already started.
     const reference = turn.reference ?? null;
+    const documentGeneration = store.documentIdentity().generation;
+    const revision = store.projectRevision;
+    const path = store.filePath();
+    const source = store.dslSource();
     const question = turn.user ?? (resumed ? userTurnOf(resumed.messages) : null);
     if (!question) return false;
     // Installing the conversation's own store slot clears the staged goal when
@@ -2116,6 +2122,12 @@ export function AiPanel(props: { onClose?: () => void }) {
         // Every request carries this text, so the context figure counts it.
         setRequestOverhead(systemPrompt, tools);
       }
+      // A context reply can arrive after a same-folder load or a provisional edit.
+      if (cancelledFor(token)) return posted;
+      if (documentGeneration !== store.documentIdentity().generation || revision !== store.projectRevision ||
+          path !== store.filePath() || source !== store.dslSource() || sessionId !== openId()) {
+        throw new Error(i18n.t("ai.turn.notStarted"));
+      }
       const outbound = resumed ? sent.filter(message => message.role === "system") : sent;
       posted = true;
       noteSentEstimate(textTokens(JSON.stringify(outbound)), id, sessionId);
@@ -2216,7 +2228,7 @@ export function AiPanel(props: { onClose?: () => void }) {
     text: string,
     media: MediaAttachment[],
     reference: string | null,
-    origin?: FlushOrigin,
+    admit: () => boolean,
     queued?: QueuedMessage,
   ): Promise<boolean> => {
     const refusal = imageRefusal(media);
@@ -2239,9 +2251,8 @@ export function AiPanel(props: { onClose?: () => void }) {
         // A session that cannot store the snapshot still sends the message.
       }
     }
-    // The panel moved to another workspace or conversation while the snapshot
-    // was on its way: the message no longer belongs to this turn.
-    if (origin && (origin.scope !== scopeEpoch || origin.conversation !== openId())) return false;
+    // Only consume a draft once the snapshot still belongs to this send.
+    if (!admit()) return false;
     const userMsg: ChatMessage = {
       role: "user",
       content: text,
@@ -2396,42 +2407,44 @@ export function AiPanel(props: { onClose?: () => void }) {
   };
 
   const handleSend = async () => {
-    const msg = input().trim();
-    if (!msg || !getActiveProvider().model.trim()) return;
-    // A conversation opened from the list may work on another file; it
-    // follows the open one before the turn, so the model reads the notice.
-    if (followsOpenProject(binding())) await followOpenProject(openId());
-    // The scope belongs to this one request, so the send takes it and the
-    // composer forgets it. A refused send keeps both the text and the scope.
-    const reference = activeScope();
-    // Enter reaches this path without the disabled button: the same refusal the
-    // composer shows has to hold here.
-    if (hasAnyKeyDraft()) return;
-    // The turn sends the provider and model on screen, so a draft that was never
-    // written would label the request with something the backend does not have.
-    // The failure banner names the reason and the draft stays in the composer.
-    if (hasUnsavedConfig() && !(await aiConfig.flushSave())) return;
-    // A turn in flight takes the message as a queued one. The composer clears
-    // either way, so a send is never a click that leaves the draft behind. A
-    // turn this window inherited is still a turn, until its stop has settled:
-    // it is queued behind it too.
-    if (loading() || reattached() || stoppingInherited()) {
-      enqueue(msg, reference);
-      clearScope();
-      return;
-    }
+    if (pendingSend() || flushing || sessionBusy() || sendBlocked()) return;
+    const draft = input();
+    const msg = draft.trim();
+    if (!msg) return;
     const attached = attachments();
-    const refusal = imageRefusal(attached);
-    if (refusal) {
-      setMediaError(refusal);
-      return;
+    const reference = activeScope();
+    const conversation = openId();
+    const epoch = scopeEpoch;
+    const paint = paintRequest;
+    const token = Symbol();
+    setPendingSend(token);
+    const current = () => pendingSend() === token && !disposed && !sessionBusy() &&
+      epoch === scopeEpoch && paint === paintRequest && conversation === openId() &&
+      draft === input() && attached === attachments() && reference === activeScope();
+    try {
+      // A conversation opened from the list follows the open file before Send.
+      if (followsOpenProject(binding())) await followOpenProject(conversation);
+      if (!current()) return;
+      if (hasUnsavedConfig() && !(await aiConfig.flushSave())) return;
+      if (!current()) return;
+      if (loading() || reattached() || stoppingInherited()) {
+        enqueue(msg, reference);
+        clearScope();
+        return;
+      }
+      await sendUserMessage(msg, attached, reference, () => {
+        if (!current() || conversationLocked() || sendBlocked()) return false;
+        setPendingSend(undefined);
+        setInput("");
+        clearScope();
+        setAttachments([]);
+        setMediaError(null);
+        setMediaNotice(null);
+        return true;
+      });
+    } finally {
+      if (pendingSend() === token) setPendingSend(undefined);
     }
-    setInput("");
-    clearScope();
-    setAttachments([]);
-    setMediaError(null);
-    setMediaNotice(null);
-    await sendUserMessage(msg, attached, reference);
   };
 
   /**
@@ -2443,7 +2456,7 @@ export function AiPanel(props: { onClose?: () => void }) {
     // One flush holds the row it took until its turn sets `loading`; without
     // this, two calls in that window take two rows and the first turn is
     // abandoned with its message gone.
-    if (flushing || steering()) return;
+    if (flushing || pendingSend() || steering() || queuedScorePath()) return;
     const next: QueuedMessage | undefined = aiSession.queued()[0];
     if (disposed || !next || loading() || reattached() || stoppingInherited() || !getActiveProvider().model.trim()) return;
     // A refused image keeps the row queued instead of losing the message.
@@ -2459,7 +2472,9 @@ export function AiPanel(props: { onClose?: () => void }) {
       flushing = false;
       return;
     }
-    const origin: FlushOrigin = { scope: scopeEpoch, conversation: openId() };
+    const epoch = scopeEpoch;
+    const conversation = openId();
+    const generation = store.documentIdentity().generation;
     const taken = aiSession.takeQueued();
     setQueuedEditing(null);
     setMediaError(null);
@@ -2468,7 +2483,9 @@ export function AiPanel(props: { onClose?: () => void }) {
       flushing = false;
       return;
     }
-    const ran = await sendUserMessage(taken.text, taken.media, knownReference(taken.reference ?? null), origin, taken);
+    const ran = await sendUserMessage(taken.text, taken.media, knownReference(taken.reference ?? null),
+      () => !disposed && epoch === scopeEpoch && conversation === openId() &&
+        generation === store.documentIdentity().generation && !(taken.reference && store.authored()), taken);
     if (!ran) {
       // The panel moved on before the turn started: the message waits at the
       // head of the queue instead of disappearing with the abandoned turn.
@@ -3281,6 +3298,7 @@ export function AiPanel(props: { onClose?: () => void }) {
                     <button
                       type="button"
                       class="ai-queue-send"
+                      disabled={queuedScorePath() || !!pendingSend()}
                       title={i18n.t("ai.queue.sendNowHint")}
                       onClick={() => void flushQueued()}
                     >{i18n.t("ai.queue.sendNow")}</button>
@@ -3328,6 +3346,11 @@ export function AiPanel(props: { onClose?: () => void }) {
         </div>
       </Show>
 
+      <Show when={clipReference() || queuedScorePath()}>
+        <div class="ai-model-notice ai-reference-unavailable" role="status">
+          {i18n.t("ai.reference.title")} · {i18n.t("palette.disabledFallback")}
+        </div>
+      </Show>
       <AiComposer
         blockedNotice={blockedNotice()}
         goal={sessionStateView().goal ?? ""}
@@ -3355,7 +3378,7 @@ export function AiPanel(props: { onClose?: () => void }) {
         sendAction={sendAction()}
         sendLabel={sendLabel()}
         sendTitle={sendTitle()}
-        sendDisabled={!!sendBlocked()}
+        sendDisabled={!!pendingSend() || sessionBusy() || !!sendBlocked()}
         onSend={handleSend}
         onCancel={cancel}
       />
