@@ -358,7 +358,7 @@ fn adjacent_occurrences_reuse_one_key_after_a_real_release() {
 #[test]
 fn inactive_detector_has_no_audible_key_even_with_a_same_named_bus() {
     let score = lower(
-        "  effects:\n    - duck | compression: ratio=4:1\n@bus \"clip.idle.x\"\n  effects:\n    - duck | compression: ratio=4:1\n@clip idle\n  - x | preset: p\n    C4 q\n@clip src\n  - key | preset: p, routes: [clip(idle).x.out(main).fx(duck).sidechain1]\n    A4 q\n@track t\n  clip: src [0 - 1]",
+        "  effects:\n    - duck | compression: ratio=4:1\n@bus \"clip.idle.x\"\n  effects:\n    - duck | compression: ratio=4:1\n@clip idle\n  - x | preset: p\n    C4 q\n@clip other\n  - x | preset: p\n    D4 q\n@bus keys | routes: [clip(idle).x.out(main).fx(duck).sidechain1, clip(other).x.out(main).fx(duck).sidechain1]\n@clip src\n  - key | preset: p, routes: [keys]\n    A4 q\n@track t\n  clip: src [0 - 1]",
     );
     let bus = score
         .buses

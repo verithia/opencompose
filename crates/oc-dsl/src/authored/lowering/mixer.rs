@@ -204,22 +204,21 @@ impl Mixer<'_> {
         {
             return Err(unsupported());
         }
-        // Definition-wide sends survive the last active placement. Validate
-        // the dormant receiver but give its key no audible return.
-        let Some(receiver) = receiver else {
-            return self.sink();
-        };
-        let key = if let Some(index) = self.keys.get(&(receiver, slot)) {
-            *index
-        } else {
-            let key = self.stage()?;
-            let sink = self.sink()?;
-            self.connect(key, &sink);
+        if let Some(receiver) = receiver
+            && let Some(&index) = self.keys.get(&(receiver, slot))
+        {
+            return Ok(self.buses[index].name.clone());
+        }
+        // Dormant keys still need distinct destinations when multiple
+        // definition-wide sends leave the same bus. None has a return.
+        let key = self.stage()?;
+        let sink = self.sink()?;
+        self.connect(key, &sink);
+        if let Some(receiver) = receiver {
             self.buses[receiver].effects[slot].sidechain_source =
                 Some(self.buses[key].name.clone());
             self.keys.insert((receiver, slot), key);
-            key
-        };
+        }
         Ok(self.buses[key].name.clone())
     }
     fn destination(&mut self, r: &Route, budget: &mut Budget) -> Result<String> {

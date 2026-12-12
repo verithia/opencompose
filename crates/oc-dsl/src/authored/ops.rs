@@ -398,3 +398,27 @@ fn inline_copy_allowance_counts_the_whole_gesture() {
     assert_eq!(editor.project().tracks[0].placements.len(), 1);
     assert_eq!(editor.undo_len(), 0);
 }
+
+#[cfg(test)]
+#[test]
+fn scoped_detector_renames_share_the_gesture_copy_allowance() {
+    let p=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip song\n  - x | preset: p\n    A4 q\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]\n@bus c | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]\n@track t\n  clip: song [0 - 1], name: a").unwrap();
+    let clip_bytes = serde_json::to_vec(&p.clips[0]).unwrap().len();
+    let name = "copy";
+    let bytes = serde_json::to_vec(name).unwrap().len();
+    let id = p.tracks[0].placements[0].id;
+    let editor = Editor::new(p, 2).unwrap();
+    let mut g = editor.begin();
+    g.push(Edit::MakeClipUnique {
+        id,
+        name: name.into(),
+    })
+    .unwrap();
+    editor.stage_with_limit(&g, clip_bytes + 2 * bytes).unwrap();
+    assert!(matches!(
+        editor.stage_with_limit(&g, clip_bytes + bytes),
+        Err(EditError::Limit)
+    ));
+    assert_eq!(editor.project().clips.len(), 1);
+    assert_eq!(editor.undo_len(), 0);
+}

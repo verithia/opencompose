@@ -534,6 +534,17 @@ fn unique_preserves_detector_membership_even_when_the_original_falls_idle() {
             score.tracks.len()
         );
         assert_eq!(e.project().clips.len(), 2);
+        apply(
+            &mut e,
+            vec![Edit::MakeClipUnique {
+                id,
+                name: "again".into(),
+            }],
+        );
+        assert_eq!(e.project().clips.len(), 3);
+        assert_eq!(e.project().lower().unwrap().tracks.len(), active);
+        e.undo().unwrap();
+        e.project().lower().unwrap();
         e.undo().unwrap();
         assert_eq!(serialize(e.project()), before);
         e.project().lower().unwrap();

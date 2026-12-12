@@ -205,14 +205,18 @@ impl Project {
                 if clip != &old {
                     continue;
                 }
-                if let Some(RouteScope::Placement(n)) = &r.scope {
-                    if selected.as_ref() == Some(n) {
-                        name.clone_into(clip)
-                    }
-                    continue;
-                }
                 if budget.is_err() {
                     return;
+                }
+                if let Some(RouteScope::Placement(n)) = &r.scope {
+                    if selected.as_ref() == Some(n) {
+                        budget = ids.reserve(&name);
+                        if budget.is_err() {
+                            return;
+                        }
+                        name.clone_into(clip);
+                    }
+                    continue;
                 }
                 budget = ids.reserve(r).and_then(|_| ids.reserve(&name));
                 if budget.is_err() {
