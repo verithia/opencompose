@@ -26,6 +26,7 @@ use self::mapping::*;
 use self::params::*;
 use self::pattern::*;
 
+pub(crate) use self::automation::effective_lane_points;
 pub(crate) use self::pattern::{
     pattern_occurrences, placed_pedal_marks, shifted_pattern_onset, swing_offset_quarters,
     transpose_pattern_note,

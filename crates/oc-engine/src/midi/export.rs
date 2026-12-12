@@ -16,6 +16,8 @@ use super::{
 };
 use super::{gm, smf};
 
+mod bend;
+
 const RANK_META: u8 = 0;
 const RANK_PROGRAM: u8 = 1;
 const RANK_CONTROL: u8 = 2;
@@ -50,6 +52,7 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
     let selected = selected_tracks(project, &options.scope)?;
     let channels = assign_channels(project, &selected, &options.channels)?;
     let mut losses = LossBook::default();
+    let mut bends = bend::plan(project, &channels, &clock, options.ppq, &mut losses)?;
     let mut payloads = Vec::with_capacity(selected.len());
     let mut reports = Vec::with_capacity(selected.len());
 
@@ -68,17 +71,11 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
                 EventKind::Program(program),
             ));
         }
-        let bend_range = RpnSensitivity::new(oc_dsl::preset::bend_range_semitones(
-            &project.presets,
-            track.preset.as_deref(),
-        ));
-        if bend_range.semitones() != oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES
-            && track
-                .automation()
-                .any(|lane| gm::is_pitch_bend_lane(&lane.param))
-        {
-            push_rpn_range(&mut events, &mut sequence, channel, bend_range);
-        }
+        let bend_count = if let Some(stream) = bends.remove(&index) {
+            stream.write(&mut events, &mut sequence, channel)?
+        } else {
+            0
+        };
 
         let TrackMusic {
             notes,
@@ -130,14 +127,14 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
                 },
             ));
         }
-        let automation = pedals.len()
+        let automation = bend_count
+            + pedals.len()
             + expression.len()
             + collect_automation(
                 track,
                 channel,
                 &clock,
                 options.ppq,
-                bend_range.semitones(),
                 &mut EventSink {
                     events: &mut events,
                     sequence: &mut sequence,
@@ -936,20 +933,18 @@ fn collect_automation(
     channel: u8,
     clock: &ProjectClock,
     ppq: u16,
-    bend_range: f64,
     sink: &mut EventSink<'_>,
 ) -> Result<usize, MidiError> {
     let mut written = 0;
     for lane in track.automation() {
-        if lane.effect_lane().is_some() {
+        if lane.muted || lane.effect_lane().is_some() || gm::is_pitch_bend_lane(&lane.param) {
             continue;
         }
         if let Some(controller) = gm::lane_to_cc(&lane.param) {
-            for point in &lane.points {
+            for (tick, point) in lane_ticks(clock, lane, ppq)? {
                 let Some(value) = param_to_cc(&point.value) else {
                     continue;
                 };
-                let tick = lane_tick(clock, lane, &point.position, ppq)?;
                 sink.events.push(PayloadEvent::new(
                     tick,
                     if controller == 64 {
@@ -965,31 +960,11 @@ fn collect_automation(
             }
             continue;
         }
-        if gm::is_pitch_bend_lane(&lane.param) {
-            for point in &lane.points {
-                let wheel = oc_dsl::controller::BendInterval::from_point(&point.value)
-                    .and_then(|interval| interval.to_wire(bend_range))
-                    .map_err(|reason| MidiError::InvalidExport {
-                        message: format!("{} pitch bend at ±{bend_range}st: {reason}", track.name),
-                    })?;
-                let tick = lane_tick(clock, lane, &point.position, ppq)?;
-                sink.events.push(PayloadEvent::new(
-                    tick,
-                    RANK_CONTROL,
-                    sink.sequence,
-                    channel,
-                    EventKind::Bend(wheel),
-                ));
-                written += 1;
-            }
-            continue;
-        }
         if gm::is_pressure_lane(&lane.param) {
-            for point in &lane.points {
+            for (tick, point) in lane_ticks(clock, lane, ppq)? {
                 let Some(value) = param_to_normalized(&point.value) else {
                     continue;
                 };
-                let tick = lane_tick(clock, lane, &point.position, ppq)?;
                 sink.events.push(PayloadEvent::new(
                     tick,
                     RANK_CONTROL,
@@ -1012,68 +987,18 @@ fn collect_automation(
     Ok(written)
 }
 
-fn lane_tick(
+fn lane_ticks<'a>(
     clock: &ProjectClock,
-    lane: &AutomationLane,
-    position: &BarBeat,
+    lane: &'a AutomationLane,
     ppq: u16,
-) -> Result<u64, MidiError> {
-    let quarter = if lane.ppq == 0 {
-        clock.quarter_notes_at(position)
-    } else {
-        clock.quarter_notes_at_ppq(position, lane.ppq)
-    }
+) -> Result<impl Iterator<Item = (u64, &'a AutomationPoint)>, MidiError> {
+    let points = crate::interpret::effective_lane_points(lane, |position| {
+        oc_dsl::automation::lane_quarter(clock, lane, position)
+    })
     .map_err(|message| MidiError::InvalidExport { message })?;
-    Ok((quarter * f64::from(ppq)).round().max(0.0) as u64)
-}
-
-/// RPN 0 has cent resolution. Round the range outwards so every admitted
-/// interval still fits, then encode the wheel against the announced range.
-#[derive(Clone, Copy)]
-struct RpnSensitivity(u16);
-
-impl RpnSensitivity {
-    fn new(range: f64) -> Self {
-        let cents = range * 100.0;
-        let rounded = cents.round();
-        // Summing coarse and fine components can land one ULP above a whole cent.
-        let representable = if rounded / 100.0 >= range.next_down() {
-            rounded
-        } else {
-            cents.ceil()
-        };
-        Self((representable as u16).max(1))
-    }
-
-    fn semitones(self) -> f64 {
-        f64::from(self.0) / 100.0
-    }
-}
-
-fn push_rpn_range(
-    events: &mut Vec<PayloadEvent>,
-    sequence: &mut usize,
-    channel: u8,
-    range: RpnSensitivity,
-) {
-    let coarse = (range.0 / 100) as u8;
-    let fine = (range.0 % 100) as u8;
-    for (controller, value) in [
-        (101, 0),
-        (100, 0),
-        (6, coarse),
-        (38, fine),
-        (101, 127),
-        (100, 127),
-    ] {
-        events.push(PayloadEvent::new(
-            0,
-            RANK_CONTROL,
-            sequence,
-            channel,
-            EventKind::Cc { controller, value },
-        ));
-    }
+    Ok(points
+        .into_iter()
+        .map(move |(quarter, point)| ((quarter * f64::from(ppq)).round().max(0.0) as u64, point)))
 }
 
 fn param_to_cc(value: &ParamValue) -> Option<u8> {

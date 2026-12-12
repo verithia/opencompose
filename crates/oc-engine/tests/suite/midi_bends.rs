@@ -470,3 +470,151 @@ fn rpn_fine_rounds_only_subcent_ranges_outward() {
         assert!(events.iter().any(|(_,_,msg)| matches!(msg, MidiMessage::Controller{controller,value} if controller.as_int()==38 && value.as_int()==fine)));
     }
 }
+
+#[test]
+fn export_uses_playback_scope_for_bend_modulation_and_pressure() {
+    for (attr, expected) in [
+        ("", vec![(0, 683), (960, 1365), (1440, 0)]),
+        ("[1:2 - 1:4]", vec![(480, 1365), (960, 1365)]),
+        ("muted", vec![]),
+        ("[1:2 - 1:3]", vec![]),
+    ] {
+        let project = parsed_project(&format!(
+            r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@track t | preset: p, instrument: synth/lead
+  @phrase intro [1:1 - 2:1]
+    C4 w
+  automation: pitch_bend {attr} {{1:1=1st, 1:3=2st, 1:4=0st}}
+  automation: mod {attr} {{1:1=10%, 1:3=20%, 1:4=0%}}
+  automation: pressure {attr} {{1:1=10%, 1:3=20%, 1:4=0%}}
+"#
+        ));
+        let settings = InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        };
+        let playback: Vec<_> = try_interpret(&project, &settings)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.event {
+                Interpreted::PitchBend { value, .. } => {
+                    Some(((event.time_samples / 50) as u32, value))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut wheels = Vec::new();
+        let mut rpn = Vec::new();
+        let mut modulation = Vec::new();
+        let mut pressure = Vec::new();
+        for (tick, _, message) in wire_events(&project, &ExportOptions::default()) {
+            match message {
+                MidiMessage::PitchBend { bend } => wheels.push((tick, bend.as_int())),
+                MidiMessage::Controller { controller, value } => match controller.as_int() {
+                    1 => modulation.push((tick, value.as_int())),
+                    101 | 100 | 6 | 38 => rpn.push((tick, controller.as_int(), value.as_int())),
+                    _ => {}
+                },
+                MidiMessage::ChannelAftertouch { vel } => pressure.push((tick, vel.as_int())),
+                _ => {}
+            }
+        }
+        assert_eq!(playback, expected);
+        assert_eq!(wheels, expected);
+        assert_eq!(rpn.len(), if expected.is_empty() { 0 } else { 6 });
+        let other: Vec<_> = expected
+            .iter()
+            .map(|&(tick, bend)| {
+                (
+                    tick,
+                    match bend {
+                        683 => 13,
+                        1365 => 25,
+                        _ => 0,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(modulation, other);
+        assert_eq!(pressure, other);
+    }
+}
+
+fn two_tracks(second_position: &str, second_amount: &str) -> Project {
+    parsed_project(&format!(
+        r#"@project
+@preset p | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@track a | preset: p, instrument: synth/lead, ch: 1
+  @phrase first [1:1 - 1:2]
+    C4 q
+  automation: pitch_bend {{1:1=50ct}}
+@track b | instrument: synth/lead, ch: 1
+  @phrase second [1:2 - 1:3]
+    D4 q
+  automation: pitch_bend {{{second_position}={second_amount}}}
+"#
+    ))
+}
+
+#[test]
+fn export_uses_one_sensitivity_per_output_channel() {
+    let project = two_tracks("1:2", "50ct");
+    for format in [0, 1] {
+        for separate in [false, true] {
+            let options = ExportOptions {
+                format,
+                channels: if separate {
+                    vec![ChannelAssignment {
+                        track: 1,
+                        channel: 2,
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            let file = export_smf(&project, &options).unwrap();
+            assert_eq!(
+                file.report
+                    .losses
+                    .iter()
+                    .any(|item| item.kind == LossKind::Automation),
+                !separate
+            );
+            let mut wheels = Vec::new();
+            let mut setups = Vec::new();
+            let mut attacks = Vec::new();
+            for (tick, channel, message) in wire_events(&project, &options) {
+                match message {
+                    MidiMessage::PitchBend { bend } => wheels.push((tick, channel, bend.as_int())),
+                    MidiMessage::Controller { controller, value } if controller.as_int() == 6 => {
+                        setups.push((tick, channel, value.as_int()))
+                    }
+                    MidiMessage::NoteOn { .. } => attacks.push((tick, channel)),
+                    _ => {}
+                }
+            }
+            assert_eq!(setups, [(0, 0, 12)]);
+            assert_eq!(attacks, [(0, 0), (480, u8::from(separate))]);
+            assert_eq!(
+                wheels,
+                [
+                    (0, 0, 341),
+                    (480, u8::from(separate), if separate { 2048 } else { 341 })
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn export_rejects_simultaneous_conflicting_wheels_on_a_shared_channel() {
+    let options = ExportOptions::default();
+    assert!(matches!(
+        export_smf(&two_tracks("1:1", "-50ct"), &options),
+        Err(MidiError::InvalidExport { .. })
+    ));
+    assert!(export_smf(&two_tracks("1:1", "0.5st"), &options).is_ok());
+}
