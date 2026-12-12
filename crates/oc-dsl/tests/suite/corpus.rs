@@ -316,7 +316,7 @@ fn playback_gap(source: &str, expected: oc_dsl::error::PlaybackGap) {
 }
 
 #[test]
-fn per_note_dynamics_and_vibrato_have_distinct_limits() {
+fn per_note_dynamics_survive_editing_but_refuse_playback() {
     // Keep the original attacks and contour endpoints together. They can
     // differ, so rewriting the attack cannot stand in for a dynamics ramp.
     for note in [
@@ -374,11 +374,72 @@ fn per_note_dynamics_and_vibrato_have_distinct_limits() {
             oc_dsl::error::PlaybackGap::ClipExpression,
         );
     }
-    let vibrato = "@clip melody\n  - piano | preset: keys\n    A4 q. f vibrato={rate: 4.5Hz, depth: 15ct, delay: 0.2s}";
-    assert_eq!(
-        parse(vibrato).unwrap_err().kind,
-        oc_dsl::authored::DiagnosticKind::Unknown("vibrato".into())
-    );
+}
+
+#[test]
+fn note_vibrato_is_distinct_from_sample_tuning() {
+    // These performance directions vary by note. A preset-wide pitch LFO
+    // would also change the neighboring notes and the attacks.
+    for (event, settings) in [
+        // demo_ballad.ocp
+        ("A4 q. f", "rate: 4.5Hz, depth: 15ct, delay: 0.2s"),
+        ("D2 w mp articulation=tremolo", "rate: 5Hz, depth: 20ct"),
+        ("D3 w mf", "rate: 5.5Hz, depth: 25ct, delay: 0.3s"),
+        // demo_electronic.ocp
+        (
+            "Bb4 q ff articulation=accent",
+            "rate: 6Hz, depth: 30ct, delay: 0.1s",
+        ),
+        ("Eb4 h mf", "rate: 5Hz, depth: 25ct"),
+        ("Ab4 w f", "rate: 5.5Hz, depth: 35ct, delay: 0.2s"),
+        // demo_full_featured.ocp
+        (
+            "Eb5 h ff articulation=sustained",
+            "rate: 5Hz, depth: 20ct, delay: 0.3s",
+        ),
+        (
+            "Eb4 w mf articulation=sustained",
+            "rate: 4Hz, depth: 15ct, delay: 0.5s",
+        ),
+        ("Gb5 8th f articulation=accent", "rate: 6Hz, depth: 25ct"),
+        (
+            "Bb5 q. ff articulation=accent",
+            "rate: 5.5Hz, depth: 30ct, delay: 0.15s",
+        ),
+        ("Bb4 h mf", "rate: 5Hz, depth: 20ct"),
+        ("F5 w ff", "rate: 6Hz, depth: 35ct, delay: 0.2s"),
+        ("C5 q~h mf", "rate: 5Hz, depth: 25ct"),
+        ("Eb5 q5:4 f", "rate: 5.5Hz, depth: 30ct"),
+        // demo_orchestral.ocp
+        ("A5 h. p", "rate: 5Hz, depth: 20ct, delay: 0.4s"),
+        ("D5 h. mp", "rate: 5.5Hz, depth: 25ct"),
+        ("B5 h. ff", "rate: 6Hz, depth: 30ct"),
+        ("F#5 h. f", "rate: 5.5Hz, depth: 25ct, delay: 0.2s"),
+        ("F#3 h. mp articulation=legato", "rate: 4.5Hz, depth: 15ct"),
+        ("B5 h. f", "rate: 5Hz, depth: 15ct, delay: 0.3s"),
+        ("G6 h. ff", "rate: 5.5Hz, depth: 20ct"),
+        ("A4 h. f", "rate: 5Hz, depth: 20ct"),
+        // session-20tracks.ocp
+        ("C5 h f", "rate: 5Hz, depth: 18ct, delay: 0.2s"),
+        ("C5 h. f", "rate: 5.5Hz, depth: 22ct, delay: 0.15s"),
+        ("@0 C5 h. mf", "rate: 4.8Hz, depth: 16ct, delay: 0.25s"),
+        ("@4 Ab4 h. mf", "rate: 5Hz, depth: 18ct, delay: 0.2s"),
+        ("@8 Bb4 h. mf", "rate: 5.2Hz, depth: 17ct, delay: 0.22s"),
+        ("@12 D5 h. f", "rate: 5.1Hz, depth: 20ct, delay: 0.18s"),
+        ("@16 C5 h. mf", "rate: 4.9Hz, depth: 18ct, delay: 0.24s"),
+        ("@20 Db5 h. f", "rate: 5.3Hz, depth: 20ct, delay: 0.18s"),
+        ("@24 G4 h. mf", "rate: 5Hz, depth: 16ct, delay: 0.22s"),
+        ("@28 C5 w f", "rate: 5.4Hz, depth: 22ct, delay: 0.15s"),
+    ] {
+        let clip = format!("@clip melody\n  - voice | preset: keys\n    {event}");
+        parse(&clip).unwrap_or_else(|e| panic!("{clip}: {e:?}"));
+        let unsupported = format!("{clip} vibrato={{{settings}}}");
+        assert_eq!(
+            parse(&unsupported).unwrap_err().kind,
+            oc_dsl::authored::DiagnosticKind::Unknown("vibrato".into()),
+            "{unsupported}"
+        );
+    }
 }
 
 fn unsupported_lane(device: &str, parameter: &str, points: &str) {
