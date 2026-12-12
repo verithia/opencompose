@@ -550,8 +550,12 @@ and `pan` always map to MIDI CC. The other General MIDI controls
 (`modulation`, `expression`, `sustain`, `resonance`, `brightness`, `pressure`)
 depend on the instrument's control profile. Write every `pitch_bend` point
 with `ct` or `st`, including `0ct`. The formatter writes points in cents.
-On a
-built-in synth track, validation refuses a name outside that vocabulary and
+The preset range limits the written interval. During playback OpenSynth uses
+the patch's effective sensitivity to encode the wheel. With project MPE
+enabled, a track's `engine_params` setting for `mpe.bend_range` takes
+precedence over the project range.
+
+On a built-in synth track, validation refuses a name outside that vocabulary and
 lists the names that work. On other instruments, a name the profile does not
 cover produces no events.
 

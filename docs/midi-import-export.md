@@ -34,14 +34,22 @@ without being listed.
 ### Pitch sensitivity
 
 A half-wheel bend at ±12 semitones imports as `600ct`. The same wheel value
-at ±2 imports as `100ct`. The importer follows RPN 0 in message order for
-each channel of a source track. CC6 gives whole semitones and CC38 gives cents.
-A range change with the wheel away from centre also writes a pitch point.
+at ±2 imports as `100ct`. RPN 0 sets the sensitivity for a channel. CC6 gives
+whole semitones and CC38 gives cents. A range change with the wheel away from
+centre also writes a pitch point.
+
+Format 1 tracks share the same channel state. A range change in one track
+affects later bends in any track on that channel. Commands at the same tick
+keep their order within a track. Put simultaneous pitch commands for one
+channel in the same track. Import refuses them across tracks because their
+order is ambiguous. Format 2 sequences have independent channel state.
 
 Choose **Split by channel** to preserve independent bends. One combined lane
-cannot reproduce two channel states. Import warns when combining multiple
-wheel streams. It stores the resulting intervals and uses a static range that
-covers them. A wider destination preset keeps its range when you append.
+cannot reproduce two channel states. Import warns even when only one of the
+combined note channels has wheel data. It stores the resulting intervals
+and uses a static range that covers them. When you append, the destination
+keeps its current range, including the implicit ±2, if the bends fit. An
+explicit sensitivity setting without bends can still widen the range.
 If the destination pitch lane is muted, time-limited, mapped or outside envelope
 mode, import to a separate track. Appending to such a lane is refused.
 The built-in sampler and SoundFont player have a fixed ±2 range and refuse
@@ -65,7 +73,8 @@ The dialog proposes a mapping, and you can change any part of it:
 
 An append starts after the target track's last written content: the end of a
 phrase, the end of a clip or the written bars of a pattern, whichever is
-latest. From that point the file's internal timing is kept. Every unit that
+latest. This boundary can fall between 480 PPQ ticks. Notes and automation
+use the same offset after the file's timing conversion. Every unit that
 lands on the same track starts at the same point, so the parts of a multi-track
 file stay in sync. The appended material is one undo entry, and the existing
 content is not touched.
@@ -112,11 +121,16 @@ the loss list described below.
   a GM program. Plugins without a GM mapping export no program change, and the
   report counts them.
 - Automation as CC lanes for the controllers that have a CC equivalent
-  (volume, pan, expression, mod, sustain, brightness, resonance). Pitch bend is
-  exported as wheel messages. RPN 0 declares a non-default range to the next
-  whole cent, and the wheel uses that same sensitivity. Export preserves
-  intervals within wheel resolution. The original sequence of sensitivity
-  changes is lost. Curves with no CC equivalent are dropped and listed.
+  (volume, pan, expression, mod, sustain, brightness, resonance), plus channel
+  pressure and pitch wheel messages. Muted lanes and clips without an active
+  point send nothing. A clip starts with its first in-range value and excludes
+  its end. Unsupported curves are dropped and listed.
+- One wheel sensitivity per output channel with active bends. Export uses
+  the widest active range, rounding up fractional cents for RPN 0. The default
+  ±2 needs no setup. Wheel values preserve intervals within wheel resolution.
+  The original sensitivity changes are lost. The report flags tracks sharing a
+  wheel. Conflicting bends at the same tick on different tracks require
+  separate channels.
 - Tempo, meter and key changes at their ticks.
 
 ### Loss list

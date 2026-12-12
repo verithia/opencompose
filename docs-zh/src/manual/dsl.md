@@ -368,7 +368,9 @@ automation: filter.resonance [3:1 - 5:1] muted {3:1=20%, 5:1=60%}
 
 同一所有者、同一目标的两条通道不能同时写值。重叠的片段会被拒绝，片段与覆盖整条时间线的通道同时存在也会被拒绝。在边界处相接的片段可以共存，例如 `[1:1 - 3:1]` 和 `[3:1 - 5:1]`。
 
-通道名称选择轨道乐器能理解的控制。`volume` 和 `pan` 总是映射到 MIDI CC。其他 General MIDI 控制（`modulation`、`expression`、`sustain`、`resonance`、`brightness`、`pressure`）取决于乐器的控制配置。每个 `pitch_bend` 点都必须带 `ct` 或 `st` 单位，包括 `0ct`。格式化时统一写成音分。在内置合成器轨道上，校验会拒绝这套词汇之外的名称，并列出可用的名称。在其他乐器上，配置中没有的名称不产生任何事件。
+通道名称选择轨道乐器能理解的控制。`volume` 和 `pan` 总是映射到 MIDI CC。其他 General MIDI 控制（`modulation`、`expression`、`sustain`、`resonance`、`brightness`、`pressure`）取决于乐器的控制配置。每个 `pitch_bend` 点都必须带 `ct` 或 `st` 单位，包括 `0ct`。格式化时统一写成音分。预设范围限制所写的音程。播放时，OpenSynth 按音色实际生效的灵敏度换算弯音轮值。工程启用 MPE 时，轨道 `engine_params` 中的 `mpe.bend_range` 优先于工程范围。
+
+在内置合成器轨道上，校验会拒绝这套词汇之外的名称，并列出可用的名称。在其他乐器上，配置中没有的名称不产生任何事件。
 
 内置合成器的音色补丁参数只能以 `pluginparam_<hex>` 形式作为控制通道，名称是参数名字节的十六进制：`pluginparam_66696c7465722e6375746f6666` 就是 `filter.cutoff`。在预设中声明 `control_cutoff_param: "filter.cutoff"`，即可为该参数提供可读的通道名 `cutoff`。
 
