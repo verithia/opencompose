@@ -10,7 +10,7 @@
 import { chromium, expect } from "@playwright/test";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { baseUrl, createFullFeaturedSnapshot, installTauriMock, invokeCommands } from "./ui-fixture.mjs";
+import { assertNoUnexpectedInvokes, baseUrl, createFullFeaturedSnapshot, installTauriMock, invokeCommands, lastInvoke } from "./ui-fixture.mjs";
 
 const outDir = path.resolve("tmp/ui-preset-click");
 // A load of this length is what a large plugin costs before its params arrive.
@@ -30,7 +30,7 @@ function importedPreset(name) {
     file: null,
     root_note: null,
     extends: null,
-    params: [["serum_file", { String: `/tmp/${name}.SerumPreset` }]],
+    params: [["serum_file", { String: `presets/${name}.SerumPreset` }]],
     effects: [],
   };
 }
@@ -44,31 +44,22 @@ const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, deviceScaleFactor: 1 });
 const pageErrors = [];
 page.on("pageerror", (error) => pageErrors.push(error.message));
-await installTauriMock(page, snapshot);
-
-// Simulate a native plugin load that takes its time off the main thread. A fixed
-// params payload keeps the detail pane usable after the wait.
-await page.addInitScript((delayMs) => {
-  const internals = window.__TAURI_INTERNALS__;
-  const original = internals.invoke;
-  internals.invoke = async (cmd, args) => {
-    if (cmd === "load_plugin_for_preset") {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      return [{
-        id: 1,
-        name: "Cutoff",
-        module: "Oscillators/Osc 1",
-        min: 0,
-        max: 1,
-        default: 0.5,
-        current: 0.5,
-        display: "0.5000",
-        flags: 0,
-      }];
-    }
-    return original(cmd, args);
-  };
-}, LOAD_DELAY_MS);
+await installTauriMock(page, snapshot, {
+  presetLoad: {
+    delayMs: LOAD_DELAY_MS,
+    params: [{
+      id: 1,
+      name: "Cutoff",
+      module: "Oscillators/Osc 1",
+      min: 0,
+      max: 1,
+      default: 0.5,
+      current: 0.5,
+      display: "0.5000",
+      flags: 0,
+    }],
+  },
+});
 
 try {
   await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
@@ -109,6 +100,8 @@ try {
     const clickMs = await page.evaluate(() => window.__OCP_CLICK_MS__);
     await expect(page.locator(".preset-detail-name")).toHaveText(name);
     measurements.push({ name, clickMs });
+    // A selection superseded before painting can cancel its queued load.
+    await expect.poll(async () => (await lastInvoke(page, "load_plugin_for_preset"))?.args.presetName).toBe(name);
   }
 
   const longTasks = await page.evaluate(() => window.__OCP_LONG_TASKS__);
@@ -130,6 +123,7 @@ try {
   await page.waitForSelector(".plugin-params-grouped", { timeout: 10_000 });
   await expect(page.getByLabel("Reload parameters")).toBeVisible();
 
+  await assertNoUnexpectedInvokes(page);
   if (pageErrors.length) throw new Error(`Browser errors: ${pageErrors.join("; ")}`);
   if (loadCalls !== PRESETS.length) throw new Error(`Expected one load per opened preset, got ${loadCalls}`);
   if (worstClick > CLICK_BUDGET_MS) throw new Error(`Selection took ${worstClick.toFixed(1)} ms (budget ${CLICK_BUDGET_MS} ms)`);
