@@ -114,6 +114,8 @@ pub enum EditError {
     Target,
     #[error("invalid edit candidate")]
     Invalid,
+    #[error(transparent)]
+    Validation(Box<validation::Finding>),
     #[error("edit exceeds available identity, revision or document limits")]
     Limit,
     #[error("operation cannot preserve the selected loop window")]
@@ -138,6 +140,7 @@ struct Snapshot {
 #[derive(Debug)]
 pub struct Editor {
     owner: Arc<()>,
+    capabilities: validation::Capabilities,
     active: Snapshot,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
@@ -154,12 +157,25 @@ pub struct Gesture {
 
 impl Editor {
     pub fn new(project: Project, history_capacity: usize) -> Result<Self> {
+        Self::with_capabilities(
+            project,
+            history_capacity,
+            validation::Capabilities::default(),
+        )
+    }
+
+    pub fn with_capabilities(
+        project: Project,
+        history_capacity: usize,
+        capabilities: validation::Capabilities,
+    ) -> Result<Self> {
         let last_id = project.checked_last_id().map_err(|_| EditError::Invalid)?;
         if history_capacity == 0 {
             return Err(EditError::Limit);
         }
         Ok(Self {
             owner: Arc::new(()),
+            capabilities,
             active: Snapshot {
                 project,
                 selection: BTreeSet::new(),
@@ -233,6 +249,15 @@ impl Editor {
         }
         let p = &candidate.snapshot.project;
         p.check_session().map_err(|_| EditError::Invalid)?;
+        // Only the completed gesture is a publication candidate. Intermediate
+        // positions may overlap, and valid controller data may lack a player.
+        if let Some(issue) = p
+            .validate_with(&self.capabilities)
+            .into_iter()
+            .find(|f| f.severity() == validation::Severity::Error)
+        {
+            return Err(EditError::Validation(Box::new(issue)));
+        }
         // The strict reader enforces text-only size and spelling constraints
         // before a newly generated name or position enters history.
         parse(&serialize(p)).map_err(|_| EditError::Invalid)?;
