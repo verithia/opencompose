@@ -2,8 +2,10 @@
 
 OpenCompose is a digital audio workstation that stores a song as a text file.
 An `.ocp` document lists the tracks, clips, notes, mixer settings and effects
-as readable lines. You can edit that file by hand, have a model generate it,
-render it with the command line or play it in the desktop app.
+as readable lines. In the desktop app, choose **Create starter sketch** in
+the workspace chooser. Use the [command line](manual/cli.md) to check and render
+the repository's clip examples. Both formats use `.ocp`, but the desktop
+editor cannot open those examples yet.
 
 ## What you work with
 

@@ -2,14 +2,15 @@
 
 OpenCompose is a digital audio workstation that stores a song as a text file.
 A `.ocp` document lists the tracks, clips, notes, mixer settings and effects
-as readable lines. You can edit that file by hand, have a model generate it,
-render it with the command line or play it in the desktop app.
+as readable lines. In the desktop app, choose **Create starter sketch** in
+the workspace chooser. Use the [command line](cli.md) to check and render
+the repository's clip examples. Both formats use `.ocp`, but the desktop
+editor cannot open those examples yet.
 
 ## What you work with
 
-The DSL is the `.ocp` project format, currently version 0.1.0 — the only
-version, because the format is unreleased and its grammar can still change
-between builds. It is plain text that you can read and diff in version control,
+Clip projects use DSL version 0.1.0. The format is unreleased and its
+grammar can still change between builds. It is plain text that you can read and diff in version control,
 and it does not depend on one engine. See [The .ocp file](dsl.md).
 
 The `ocp` CLI parses, validates, formats, exports and renders a project. It
@@ -34,8 +35,8 @@ other tools can depend on them.
 
 ## Chapters
 
-1. [Getting started](getting-started.md): build the CLI and the GUI, open the
-   sample project, and try five first steps.
+1. [Getting started](getting-started.md): build both tools, create a
+   desktop starter sketch and render an example with the CLI.
 2. [The .ocp file](dsl.md): clips, instruments, placements and routes. See also
    [Units and positions](units.md) and [Syntax and migration](syntax.md).
 3. [Command line](cli.md): every `ocp` subcommand with an example.

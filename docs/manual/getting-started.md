@@ -1,7 +1,7 @@
 # Getting started
 
-In this tutorial you build OpenCompose from the repository and play the bundled
-sample project. You do not need a signed installer.
+Build OpenCompose from source, create a starter sketch in the desktop app
+and render a clip project with the CLI. You do not need a signed installer.
 
 ## What you need
 
@@ -39,7 +39,14 @@ npm ci
 npm run tauri dev -- --release
 ```
 
-In a separate terminal, build the CLI from the repository root.
+In the workspace chooser, click **Create starter sketch** and choose a new
+file name. The sketch uses built-in instruments. Press **Space** to play.
+The chooser refuses to overwrite an existing file.
+
+The desktop editor and CLI use different formats with the same `.ocp`
+extension. The desktop app cannot open the repository's clip examples yet.
+To check and render them, build the CLI from the repository root in a
+separate terminal.
 
 ```sh
 # CLI
@@ -50,7 +57,7 @@ cargo build --release -p oc-cli
 The binary is `ocp`. A plain `cargo build --release` also builds the language
 server `ocp-lsp`, which the VS Code extension uses.
 
-## The sample project
+## The command-line example
 
 Start with `examples/opensynth_showcase.ocp`. It is about a hundred lines long
 and uses three OpenSynth patches, with no SoundFont and no plugins.

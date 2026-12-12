@@ -1,8 +1,8 @@
 # OpenCompose
 
 OpenCompose is a desktop DAW, a text format for music projects, and an audio
-engine. The same `.ocp` project can be edited on the timeline, changed as text
-or through the agent tools, and rendered from the command line.
+engine. Use the desktop timeline and agent tools to arrange music. Use the
+command line to check and render the clip projects in this repository.
 
 Source and issue tracker are on [GitHub](https://github.com/verithia/opencompose).
 
@@ -28,12 +28,13 @@ npm ci
 npm run tauri dev -- --release
 ```
 
-Choose **File → Open** and select
-[`examples/opensynth_showcase.ocp`](examples/opensynth_showcase.ocp). This
-project uses only built-in instruments. Press **Space** to play.
+In the workspace chooser, select **Create starter sketch**, choose a new file
+name and press **Space** to play. The starter uses built-in instruments.
 
-From the repository root, build the command-line tool and render the same
-project:
+The desktop editor and the command line currently read different project
+formats with the same `.ocp` extension. Use the CLI for the repository
+examples. From the repository root, build it and render the
+[OpenSynth showcase](examples/opensynth_showcase.ocp).
 
 ```sh
 cargo build --release -p oc-cli
