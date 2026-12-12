@@ -116,6 +116,8 @@ fn authored_aliases_keep_their_spelling_and_lower_to_one_reset_key() {
         ("sustain", "amp.sustain", "amp.sustain"),
         ("amp.sustain", "sustain", "amp.sustain"),
         ("mod.01.amount", "mod.1.amount", "mod.1.amount"),
+        ("detune", "unison.detune", "osc.a.detune"),
+        ("unison.width", "stereo_width", "osc.a.width"),
     ] {
         let s = format!(
             "@preset p | source: {SYNTH}\n  params: {{{base}: 0.5}}\n@clip c\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(c).x.{lane}\n  @0 0.25\n  @1 0.75\n@track t\n  clip: c [0 - 4]\n  clip: a [0 - 2]"
@@ -135,4 +137,56 @@ fn authored_aliases_keep_their_spelling_and_lower_to_one_reset_key() {
             );
         }
     }
+}
+
+#[test]
+fn unison_ids_share_only_oscillator_a_controls() {
+    for (field, aliases) in [
+        ("unison", &["unison.voices"][..]),
+        ("detune", &["unison.detune", "detune"]),
+        ("width", &["unison.width", "stereo_width"]),
+    ] {
+        let canonical = format!("osc.a.{field}");
+        let descriptor = oc_device_schema::synth::find_param(&canonical).unwrap();
+        assert_eq!(descriptor.canonical(), canonical);
+        assert_eq!(&descriptor.ids[1..], aliases);
+        let b = format!("osc.b.{field}");
+        let c = format!("osc.c.{field}");
+        valid(&writers(SYNTH, &b, &c, "1"));
+        for alias in aliases {
+            let conflict = writers(SYNTH, alias, &canonical, "1");
+            one(
+                &conflict,
+                "authored.automation_overlap",
+                "b",
+                "clip: b [0 - 1]",
+            );
+            valid(&conflict.replace("clip: b [0 - 1]", "clip: b [1 - 2]"));
+            valid(&writers(SYNTH, alias, &b, "1"));
+            let patch =
+                format!("@preset p | source: {SYNTH}\n  params: {{{alias}: 1, {canonical}: 1}}");
+            one(&patch, "authored.duplicate", "p", &canonical);
+            valid(&patch.replace(&canonical, &format!("{b}: 1, {c}")));
+        }
+    }
+}
+
+#[test]
+fn unison_voice_count_keeps_the_existing_playback_boundary() {
+    let s = format!(
+        "@preset p | source: {SYNTH}\n  params: {{unison.voices: 2}}\n@clip c\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(c).x.osc.a.unison\n  @0 1\n  @1 2\n@track t\n  clip: c [0 - 4]\n  clip: a [0 - 2]"
+    );
+    let p = valid(&s);
+    assert!(matches!(
+        p.lower(),
+        Err(lowering::LowerError::NotYetPlayable {
+            form: oc_dsl::error::PlaybackGap::ParameterValue,
+            ..
+        })
+    ));
+    let patch = valid(&s.replace("  clip: a [0 - 2]", ""));
+    assert_eq!(
+        patch.lower().unwrap().presets[0].params[0].0,
+        "osc.a.unison"
+    );
 }

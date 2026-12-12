@@ -15,7 +15,13 @@ impl PresetSource {
 /// IDs can share one description (for example env3 and env4).
 pub(super) fn bind(key: &mut String) -> bool {
     if let Some(param) = synth::find_param(key) {
-        if param.aliases.contains(&key.as_str()) {
+        // Oscillator A uses the original global unison controls. The
+        // catalogue lists those spellings as IDs on the same descriptor.
+        let shared_unison = matches!(
+            param.canonical(),
+            "osc.a.unison" | "osc.a.detune" | "osc.a.width"
+        );
+        if shared_unison || param.aliases.contains(&key.as_str()) {
             *key = param.canonical().to_owned();
         }
         return true;
