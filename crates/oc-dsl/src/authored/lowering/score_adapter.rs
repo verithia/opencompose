@@ -21,6 +21,9 @@ impl Project {
             markers: vec![],
             groups: vec![],
         };
+        if !plan.instances.is_empty() && self.clock.swing.is_some_and(|s| s != 50.0) {
+            return Err(gap("swing", PlaybackGap::PlacementProcessing));
+        }
         if let Some(s) = self.controls.sources.first() {
             return Err(gap(&s.name, PlaybackGap::ClipControlTap));
         }
@@ -48,15 +51,14 @@ impl Project {
                 ClipContent::Instrument(_) => {}
             }
         }
-        if !self.buses.is_empty() || self.master.is_some() {
-            return Err(gap("mixer", PlaybackGap::ClipMix));
-        }
         for (key, instance) in &plan.instances {
             output
                 .presets
                 .push(preset(key, instance.preset, &mut plan.budget)?);
             output.tracks.push(track(key, instance, &mut plan.budget)?);
         }
+        mixer::project(self, &mut plan, &mut output)?;
+        crate::validate(&output).map_err(LowerError::Score)?;
         Ok(output)
     }
 }
@@ -78,7 +80,7 @@ pub(super) fn value(v: &Value) -> Result<ParamValue> {
     })
 }
 
-fn params(
+pub(super) fn params(
     values: &[(ParameterIdentity, Value)],
     budget: &mut Budget,
 ) -> Result<Vec<(String, ParamValue)>> {
@@ -105,9 +107,6 @@ fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score:
     else {
         return Err(gap(key, PlaybackGap::ClipSource));
     };
-    if !p.effects.is_empty() {
-        return Err(gap(key, PlaybackGap::ClipMix));
-    }
     Ok(score::PresetDef {
         name: key.into(),
         source: Some(kind.token().into()),
@@ -134,11 +133,6 @@ fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::T
     {
         // Projecting only in-window events would also lose chased state.
         return Err(gap(key, PlaybackGap::ControllerEvent));
-    }
-    if entry.main_mix.is_some()
-        || matches!(&instance.clip.content,ClipContent::Instrument(c) if !c.outputs.is_empty())
-    {
-        return Err(gap(key, PlaybackGap::ClipMix));
     }
     let mut phrase = score::Phrase {
         name: key.into(),
@@ -217,7 +211,18 @@ fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::T
                 muted: false,
                 grace: false,
                 text: None,
-                modifiers: vec![],
+                // A legato gate can extend beyond its written duration. At
+                // re-entry the previous occurrence must release first.
+                modifiers: if articulation == Some(score::Articulation::Legato)
+                    && scheduled.end == Some(scheduled.window_end)
+                {
+                    vec![(
+                        "gate_quarters".into(),
+                        ParamValue::Number(duration.to_f64()),
+                    )]
+                } else {
+                    vec![]
+                },
             });
         }
     }

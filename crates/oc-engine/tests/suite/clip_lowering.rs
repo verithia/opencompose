@@ -113,3 +113,102 @@ fn slipped_partial_loop_matches_score_audio_bit_for_bit() {
         None
     );
 }
+#[cfg(feature = "plugin-host")]
+fn energy(pcm: &[f32], channel: usize) -> f64 {
+    pcm.iter()
+        .skip(channel)
+        .step_by(2)
+        .map(|v| f64::from(*v).powi(2))
+        .sum::<f64>()
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn source_and_bus_routes_tap_the_right_processing_stage() {
+    for source_fx in [false, true] {
+        let probe = |tap: &str| {
+            let route = format!("vol: -6dB, routes: [master: {{tap: {tap}, level: 50%, pan: 1}}]");
+            let effects = "  effects:\n    - gain: factor=0.25";
+            let (preset, mix, bus) = if source_fx {
+                (effects, route, String::new())
+            } else {
+                (
+                    "",
+                    "routes: [sum]".to_owned(),
+                    format!("@bus sum | {route}\n{effects}\n"),
+                )
+            };
+            let pcm = render(&lower(&format!(
+                "{preset}\n{bus}@clip a\n  - voice | preset: p, {mix}\n    A4 q\n@track row\n  clip: a [0 - 1]"
+            )));
+            assert_eq!(energy(&pcm, 0), 0.0);
+            energy(&pcm, 1)
+        };
+        let dry = render(&lower(
+            "@clip a\n  - voice | preset: p\n    A4 q\n@track row\n  clip: a [0 - 1]",
+        ));
+        let reference = energy(&dry, 1);
+        assert!(reference > 0.001);
+        for (tap, gain) in [
+            ("pre_fx", 0.5),
+            ("pre", 0.125),
+            ("post", 0.125 * 10.0f64.powf(-6.0 / 20.0)),
+        ] {
+            let ratio = (probe(tap) / reference).sqrt();
+            assert!((ratio - gain).abs() < 0.00001, "{source_fx} {tap} {ratio}");
+        }
+    }
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn external_key_controls_only_the_detector() {
+    let run = |note: &str, level: &str| {
+        let score = lower(&format!(
+            "@bus sum\n  effects:\n    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%\n@clip a\n  - key | preset: p, routes: [bus(sum).fx(duck).sidechain1: {level}]\n    D3 q\n  - program | preset: p, routes: [sum]\n    {note} q\n@track row\n  clip: a [0 - 1]"
+        ));
+        energy(&render(&score), 0)
+    };
+    assert_eq!(run("rest", "100%"), 0.0);
+    let dry = run("A4", "0%");
+    let ducked = run("A4", "100%");
+    assert!(
+        dry > 0.001 && ducked > 0.0 && ducked < dry * 0.5,
+        "{dry} {ducked}"
+    );
+}
+#[test]
+fn crossing_legato_releases_before_reentry_without_shortening_interior_legato() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    C4 q articulation=legato\n    D4 h articulation=legato\n@track row\n  clip: a [0 - 2], x2",
+    );
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let keys = events
+        .into_iter()
+        .filter_map(|e| match e.event {
+            MidiMessage::NoteOn { note, .. } => Some((e.time_samples, note, true)),
+            MidiMessage::NoteOff { note, .. } => Some((e.time_samples, note, false)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        [
+            (0, 60, true),
+            (24000, 62, true),
+            (25200, 60, false),
+            (48000, 62, false),
+            (48000, 60, true),
+            (72000, 62, true),
+            (73200, 60, false),
+            (96000, 62, false)
+        ]
+    );
+}

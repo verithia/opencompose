@@ -89,7 +89,7 @@ fn equal_time_order_channels_and_bend_domains_survive_preparation() {
 #[test]
 fn expansion_bounds_reject_short_huge_repeats() {
     let doc = fixture("C4 q", "[0 - 1], loop: 1000000q");
-    assert_eq!(doc.schedule().unwrap_err(), LowerError::Limit);
+    assert!(matches!(doc.schedule(), Err(LowerError::Limit)));
 }
 
 #[test]
@@ -122,4 +122,62 @@ fn omitted_pedal_history_cannot_turn_into_a_plain_note() {
         doc.tracks.clear();
         assert!(doc.lower().unwrap().tracks.is_empty());
     }
+}
+#[test]
+fn hosted_extra_outputs_keep_their_source_and_exclude_implicit_main() {
+    let doc=parse("@preset p | source: clap, plugin: \"instrument\"\n@bus room\n@clip a\n  - x | preset: p\n    C4 q\n  - x.out2 | routes: [room]\n  - x.out3 | routes: [master]\n@track row\n  clip: a [0 - 1]").unwrap();
+    let score = doc.lower().unwrap();
+    let t = &score.tracks[0];
+    let sources = t
+        .mix
+        .sends
+        .iter()
+        .map(|s| s.source.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|s| (s.owner.as_str(), s.output))
+            .collect::<Vec<_>>(),
+        [("clip.a.x", 2), ("clip.a.x", 3)]
+    );
+    assert!(
+        score
+            .buses
+            .iter()
+            .any(|b| Some(&b.name) == t.mix.output.as_ref() && b.mute)
+    );
+}
+
+#[test]
+fn unknown_routes_invalid_detectors_and_swing_never_fall_through() {
+    let doc = fixture("A4 q", "[0 - 1]");
+    for route in [
+        "missing",
+        "bus(room).fx1.sidechain1",
+        "bus(room).fx1.sidechain2",
+    ] {
+        let text = serialize(&doc).replace("preset: p", &format!("preset: p, routes: [{route}]"));
+        let doc = parse(&format!(
+            "{text}\n@bus room\n  effects:\n    - gain: factor=1"
+        ))
+        .unwrap();
+        assert!(matches!(
+            doc.lower(),
+            Err(LowerError::UnknownBus(_)
+                | LowerError::NotYetPlayable {
+                    form: PlaybackGap::SidechainSend,
+                    ..
+                })
+        ));
+    }
+    let mut swung = doc;
+    swung.clock.swing = Some(66.0);
+    assert!(matches!(
+        swung.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::PlacementProcessing,
+            ..
+        })
+    ));
 }

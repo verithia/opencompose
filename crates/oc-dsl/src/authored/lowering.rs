@@ -5,10 +5,14 @@ use super::*;
 use crate::{ast as score, error::PlaybackGap, units::UnitError};
 use std::collections::BTreeMap;
 
-#[derive(Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum LowerError {
     #[error("invalid project snapshot")]
     InvalidProject,
+    #[error("unknown bus {0}")]
+    UnknownBus(String),
+    #[error("invalid playback score: {0:?}")]
+    Score(Vec<crate::error::ValidationError>),
     #[error("missing shared clip on placement {0:?}")]
     MissingClip(PlacementId),
     #[error("missing preset for instrument {0:?}")]
@@ -48,6 +52,7 @@ pub struct ScheduledEvent<'a> {
     /// Exclusive note end. Controllers are instantaneous.
     pub end: Option<Rational>,
     pub channel: u8,
+    pub window_end: Rational,
 }
 
 #[derive(Debug)]
@@ -224,6 +229,7 @@ impl<'a> Instance<'a> {
             self.events.push(ScheduledEvent {
                 placement: pass.placement.id,
                 pass: pass.index,
+                window_end: w.end,
                 event,
                 start: start.max(w.start),
                 end: end.map(|q| q.min(w.end)),
@@ -238,3 +244,5 @@ impl<'a> Instance<'a> {
 }
 
 mod score_adapter;
+
+mod mixer;

@@ -5072,6 +5072,10 @@ impl RouteTargetIssue {
     }
 }
 
+pub(crate) fn accepts_sidechain_input(effect: &Effect, input: u32) -> bool {
+    validate_sidechain_input(effect, input).is_ok()
+}
+
 fn validate_sidechain_input(effect: &Effect, input: u32) -> Result<(), RouteTargetIssue> {
     let Some(device) = effect
         .effect_type
