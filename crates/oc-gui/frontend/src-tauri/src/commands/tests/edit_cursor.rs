@@ -215,3 +215,109 @@ fn a_failed_edit_leaves_a_playing_transport_alone() {
         None
     );
 }
+
+fn shortened(name: &str) -> (AppState, TempDir) {
+    let (state, dir) = playing_at(name, 20.0);
+    update_dsl_inner(SHORT.into(), &mut state.lock_inner()).unwrap();
+    let parked = transport_state_inner(&state).unwrap();
+    assert!(!parked.playing);
+    assert_eq!(parked.position_seconds, 4.0);
+    (state, dir)
+}
+
+#[test]
+fn play_at_the_edit_endpoint_restarts_with_new_audio() {
+    let (state, _dir) = shortened("restart-shortened");
+    let heard = state.lock_inner().audio.simulated_output_heard_blocks();
+    let start = play_inner(&state).unwrap();
+    assert!(start.playing && start.position_seconds < 1.0, "{start:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let playing = transport_state_inner(&state).unwrap();
+        assert!(
+            playing.playing && playing.position_seconds < 2.0,
+            "{playing:?}"
+        );
+        if !playing.starting
+            && playing.position_seconds > 0.0
+            && state.lock_inner().audio.simulated_output_heard_blocks() > heard
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing audio from the opening bar"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_seek_to_the_same_endpoint_replaces_the_edit_position() {
+    let (state, _dir) = shortened("seek-endpoint");
+    seek_inner(8.0, &state).unwrap();
+    assert_eq!(
+        crate::commands::shared::snapshot(&state.lock_inner()).settled_transport,
+        None
+    );
+    let start = play_inner(&state).unwrap();
+    assert!(start.playing && start.position_seconds >= 4.0, "{start:?}");
+}
+
+#[test]
+fn extending_the_arrangement_keeps_the_parked_position_inside_it() {
+    let (state, _dir) = shortened("extend-shortened");
+    let reply = update_dsl_inner(LONG.into(), &mut state.lock_inner())
+        .unwrap()
+        .0;
+    assert_eq!(reply.settled_transport, None);
+    let start = play_inner(&state).unwrap();
+    assert!((4.0..5.0).contains(&start.position_seconds), "{start:?}");
+}
+
+#[test]
+fn a_different_seek_after_a_trim_plays_the_requested_bar() {
+    let (state, _dir) = shortened("seek-after-trim");
+    seek_inner(4.0, &state).unwrap();
+    let start = play_inner(&state).unwrap();
+    assert!((2.0..3.0).contains(&start.position_seconds), "{start:?}");
+}
+
+#[test]
+fn pausing_in_the_tail_resumes_in_the_tail() {
+    let (state, _dir) = playing_at("resume-tail", 33.0);
+    let paused = pause_inner(&state).unwrap();
+    assert!(paused.position_seconds > 16.0);
+    let resumed = play_inner(&state).unwrap();
+    assert!(
+        resumed.playing && resumed.position_seconds > 16.0,
+        "{resumed:?}"
+    );
+}
+
+#[test]
+fn an_armed_loop_keeps_its_seam_when_playing_after_a_trim() {
+    let (state, _dir) = shortened("loop-after-trim");
+    {
+        let mut inner = state.lock_inner();
+        let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties).unwrap();
+        inner
+            .audio
+            .set_loop_region(Some(4.0), Some(8.0), true, &clock)
+            .unwrap();
+    }
+    let start = play_inner(&state).unwrap();
+    assert!(start.playing && start.position_seconds >= 2.0, "{start:?}");
+}
+
+#[test]
+fn stop_clears_even_an_edit_position_at_zero() {
+    let (state, _dir) = shortened("stop-after-trim");
+    update_dsl_inner(EMPTY.into(), &mut state.lock_inner()).unwrap();
+    let stopped = crate::commands::transport::stop_inner(&state).unwrap();
+    assert_eq!(stopped.position_seconds, 0.0);
+    assert_eq!(
+        crate::commands::shared::snapshot(&state.lock_inner()).settled_transport,
+        None
+    );
+}

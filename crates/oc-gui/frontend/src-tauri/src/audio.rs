@@ -175,7 +175,7 @@ pub struct AudioState {
     /// Shared with an open editor's preview monitor: false while the transport
     /// plays, so the same instrument is not heard twice.
     monitor_gate: Arc<AtomicBool>,
-    pending_seek_frame: Option<u64>,
+    parked_cursor: Option<ParkedCursor>,
     /// Latest live seek and its worker acknowledgement generation.
     pending_live_seek: Option<(u64, u64)>,
     /// End frame for the next play only; a track preview stops here.
@@ -192,8 +192,6 @@ pub struct AudioState {
     load_queued: bool,
     /// Written length of the last document handed over, to tell a shorter one.
     arrangement_seconds: Option<f64>,
-    /// The parked frame an edit moved the cursor to; see [`edit_cursor`].
-    settled_frame: Option<u64>,
     /// How many times an edit has settled the cursor.
     settles: u64,
     /// The CLAP instrument state the worker's document carries; see
@@ -505,7 +503,7 @@ impl AudioState {
             streaming_active: false,
             playback_state: PlaybackState::Stopped,
             monitor_gate: Arc::new(AtomicBool::new(true)),
-            pending_seek_frame: None,
+            parked_cursor: None,
             pending_live_seek: None,
             pending_play_end_frame: None,
             track_preview: None,
@@ -514,7 +512,6 @@ impl AudioState {
             transport_status: None,
             load_queued: false,
             arrangement_seconds: None,
-            settled_frame: None,
             settles: 0,
             clap_states: std::collections::BTreeMap::new(),
             clap_states_unconfirmed: false,
@@ -939,19 +936,22 @@ impl AudioState {
             let frame = (u128::from(frame) * u128::from(rate) + old_rate / 2) / old_rate;
             frame.min(u128::from(u64::MAX)) as u64
         };
-        self.pending_seek_frame = self
-            .pending_seek_frame
+        self.parked_cursor = self
+            .parked_cursor
             .or_else(|| {
-                self.render_thread
-                    .as_ref()
-                    .map(|rt| rt.playback.play_cursor_frames.load(Ordering::Acquire))
+                self.render_thread.as_ref().map(|rt| {
+                    ParkedCursor::Seek(rt.playback.play_cursor_frames.load(Ordering::Acquire))
+                })
             })
             .or_else(|| {
                 self.playback
                     .as_ref()
-                    .map(|pb| pb.cursor.load(Ordering::Acquire) / 2)
+                    .map(|pb| ParkedCursor::Seek(pb.cursor.load(Ordering::Acquire) / 2))
             })
-            .map(rescale);
+            .map(|cursor| match cursor {
+                ParkedCursor::Seek(frame) => ParkedCursor::Seek(rescale(frame)),
+                ParkedCursor::EditEnd(frame) => ParkedCursor::EditEnd(rescale(frame)),
+            });
         self.pending_play_end_frame = self.pending_play_end_frame.map(rescale);
         self.track_preview = self
             .track_preview
@@ -980,7 +980,7 @@ impl AudioState {
         let Some(rt) = self.render_thread.as_ref() else {
             return Ok(());
         };
-        let requested = self.pending_seek_frame.take();
+        let requested = self.parked_cursor.take().map(ParkedCursor::frame);
         let resume = requested.is_none();
         let frame =
             requested.unwrap_or_else(|| rt.playback.play_cursor_frames.load(Ordering::Acquire));
@@ -1078,7 +1078,7 @@ impl AudioState {
             return None;
         };
         let pb = &rt.playback;
-        if self.pending_seek_frame.is_some()
+        if self.parked_cursor.is_some()
             || self.pending_count_in.is_some()
             || self.pending_start.is_some_and(|start| {
                 pb.play_applied.load(Ordering::Acquire) == start.before_applied
@@ -1093,7 +1093,7 @@ impl AudioState {
     /// The timeline position used for starting takes and placing material.
     /// The parked seek is authoritative even before a render thread exists.
     pub(crate) fn timeline_cursor_frame(&self) -> u64 {
-        if let Some(frame) = self.pending_seek_frame {
+        if let Some(frame) = self.parked_cursor.map(ParkedCursor::frame) {
             return frame;
         }
         if (self.streaming_active || self.playback.is_none())
@@ -1251,7 +1251,7 @@ impl AudioState {
         let track_preview_rebuild = self.track_preview_needs_rebuild();
         let audition_active = self.audition_active();
         let first_block = self.first_block_snapshot();
-        if let Some(frame) = self.pending_seek_frame {
+        if let Some(frame) = self.parked_cursor.map(ParkedCursor::frame) {
             return Ok(TransportSnapshot {
                 playing: false,
                 position_beats: clock.position_at_sample(frame, self.sample_rate)?.quarter,
@@ -1509,7 +1509,7 @@ impl AudioState {
         };
         self.pending_start = None;
         if !pending.resume {
-            self.pending_seek_frame = Some(pending.frame);
+            self.parked_cursor = Some(ParkedCursor::Seek(pending.frame));
         }
         self.set_playback_state(PlaybackState::Paused);
         if let Some(rt) = self.render_thread.as_ref() {
@@ -1543,7 +1543,7 @@ impl AudioState {
             .map_or(StartPath::Play, |(_, path)| path);
         self.first_block_start = Some((now_ns(), path));
         // What plays is the length a later edit is compared with.
-        self.arrangement_seconds = crate::project_extent::arrangement_seconds(project).ok();
+        self.remember_arrangement(project);
         let prepared =
             oc_engine::block_source::prepare_project(project, self.resource_root.as_deref())?;
         #[cfg(test)]
@@ -1684,9 +1684,18 @@ impl AudioState {
             .playback
             .play_applied
             .load(Ordering::Acquire);
-        // An explicit seek wins. A naturally drained arrangement starts over.
-        let (start_frame, resume) = match self.pending_seek_frame.take() {
-            Some(frame) => (frame, false),
+        // Only ordinary Play restarts at an edit endpoint. An armed loop
+        // keeps its seam, and previews and takes own their start position.
+        let (start_frame, resume) = match self.parked_cursor.take() {
+            Some(ParkedCursor::EditEnd(_))
+                if !self.loop_enabled
+                    && play_end_frame.is_none()
+                    && !self.recorder.recording()
+                    && !self.midi_recorder.recording() =>
+            {
+                (0, false)
+            }
+            Some(cursor) => (cursor.frame(), false),
             None if played_out => (0, false),
             None => (
                 self.render_thread
@@ -1754,7 +1763,7 @@ impl AudioState {
                     .send(RenderCommand::Pause);
                 playback.first_block.cancel();
                 self.first_block_start = None;
-                self.pending_seek_frame = Some(start_frame);
+                self.parked_cursor = Some(ParkedCursor::Seek(start_frame));
                 return Err(error);
             }
             self.streaming_active = true;
@@ -2006,12 +2015,12 @@ impl AudioState {
             if let Some((frame, requested)) = seek
                 && pb.position_applied.load(Ordering::Acquire) != requested
             {
-                self.pending_seek_frame = Some(frame);
+                self.parked_cursor = Some(ParkedCursor::Seek(frame));
             } else if let Some(pending) = start
                 && !pending.resume
                 && pb.play_applied.load(Ordering::Acquire) == pending.before_applied
             {
-                self.pending_seek_frame = Some(pending.frame);
+                self.parked_cursor = Some(ParkedCursor::Seek(pending.frame));
             }
         }
         self.transport_status = None;
@@ -2282,7 +2291,7 @@ impl AudioState {
         self.stop_audition();
         // Commands are asynchronous: retain the requested zero until next Play
         // so an immediate snapshot/restart cannot reuse the worker's old cursor.
-        self.pending_seek_frame = Some(0);
+        self.parked_cursor = Some(ParkedCursor::Seek(0));
         self.pending_live_seek = None;
         self.pending_play_end_frame = None;
         self.pending_start = None;
@@ -2345,7 +2354,8 @@ impl AudioState {
         let sample = frame
             .checked_mul(2)
             .ok_or("Stereo seek position overflow")?;
-        self.pending_seek_frame = (self.playback_state != PlaybackState::Playing).then_some(frame);
+        self.parked_cursor =
+            (self.playback_state != PlaybackState::Playing).then_some(ParkedCursor::Seek(frame));
 
         if self.streaming_active && self.playback_state == PlaybackState::Playing {
             if let Some(pending) = self.pending_start.as_mut() {
@@ -3307,7 +3317,7 @@ impl AudioState {
         self.resource_root = resource_root.map(std::path::Path::to_path_buf);
         self.mark_dirty();
         let end_frame = self.pending_play_end_frame;
-        let start_frame = self.pending_seek_frame.unwrap_or(0);
+        let start_frame = self.parked_cursor.map_or(0, ParkedCursor::frame);
         self.first_block_start = Some((started_ns, StartPath::TrackPreview));
         let result = self.play(&solo_project, plugin_instances).map(|_| ());
         #[cfg(test)]
@@ -3319,7 +3329,7 @@ impl AudioState {
             if start_paused {
                 self.pause();
                 // The worker may not have applied the first Play yet.
-                self.pending_seek_frame = Some(start_frame);
+                self.parked_cursor = Some(ParkedCursor::Seek(start_frame));
             }
         }
         result.map_err(|error| format!("Track '{}': {error}", project.tracks[track_index].name))
@@ -3350,7 +3360,7 @@ impl AudioState {
         if active_index != track_index {
             return Err("Only the matching paused track preview can resume".into());
         }
-        let start_frame = self.pending_seek_frame.unwrap_or(0);
+        let start_frame = self.parked_cursor.map_or(0, ParkedCursor::frame);
         if end_frame.is_some_and(|end| start_frame >= end) {
             return Err("Track preview has finished; start it again".into());
         }
@@ -3363,7 +3373,7 @@ impl AudioState {
             self.transport_pause_intent.store(false, Ordering::Release);
         } else {
             self.pending_play_end_frame = None;
-            self.pending_seek_frame = Some(start_frame);
+            self.parked_cursor = Some(ParkedCursor::Seek(start_frame));
         }
         result.map(|_| ())
     }
@@ -3386,7 +3396,7 @@ impl AudioState {
         if let Some(error) = rt.load_error() {
             return Err(format!("Track preview failed: {error}"));
         }
-        let requested = self.pending_seek_frame;
+        let requested = self.parked_cursor.map(ParkedCursor::frame);
         let start_frame =
             requested.unwrap_or_else(|| rt.playback.play_cursor_frames.load(Ordering::Acquire));
         let resume = requested.is_none();
@@ -3405,7 +3415,7 @@ impl AudioState {
             resume,
             before_applied,
         });
-        self.pending_seek_frame = None;
+        self.parked_cursor = None;
         self.transport_pause_intent.store(false, Ordering::Release);
         self.transport_status = None;
         self.set_playback_state(PlaybackState::Playing);
@@ -4868,6 +4878,7 @@ fn default_soundfont_in(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
 }
 
 mod edit_cursor;
+use edit_cursor::ParkedCursor;
 pub use edit_cursor::SettledTransport;
 mod live_clap;
 

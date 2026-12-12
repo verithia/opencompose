@@ -390,7 +390,7 @@ fn seek_before_first_play_survives_without_a_render_worker() {
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let mut audio = AudioState::new();
     audio.seek(64.0, &clock).unwrap();
-    assert_eq!(audio.pending_seek_frame, Some(32 * 44100));
+    assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(32 * 44100)));
     assert_eq!(
         audio.transport_snapshot(&clock).unwrap().position_beats,
         64.0
@@ -1083,6 +1083,26 @@ fn track_preview_range_is_empty_without_content() {
 }
 
 #[test]
+fn a_rate_change_preserves_the_edit_endpoint_and_restart() {
+    let project = native_test_project();
+    let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    let mut audio = AudioState::new();
+    audio.enable_simulated_output();
+    audio.settle_cursor_on(&late_clip_project());
+    audio.seek(10.0, &clock).unwrap();
+    audio.settle_cursor_on(&project);
+    audio.adopt_sample_rate(48_000);
+    assert_eq!(
+        audio.settled_transport(&project).unwrap().position_seconds,
+        2.0
+    );
+    audio
+        .play(&project, &mut std::collections::HashMap::new())
+        .unwrap();
+    assert!(audio.transport_snapshot(&clock).unwrap().position_seconds < 1.0);
+}
+
+#[test]
 fn play_after_an_effect_drain_restarts_the_arrangement_at_zero() {
     let mut project = late_phrase_project();
     project.presets[0].effects.push(oc_dsl::ast::Effect {
@@ -1134,7 +1154,7 @@ fn track_preview_installs_paused_and_resumes_at_the_requested_first_frame() {
     let paused = audio.transport_snapshot(&clock).unwrap();
     assert!(!paused.playing);
     assert_eq!(paused.position_beats, 16.0);
-    let first_frame = audio.pending_seek_frame.unwrap();
+    let first_frame = audio.parked_cursor.unwrap().frame();
 
     // An unapplied worker cursor from the previous pass cannot supply the resume origin.
     playback.play_cursor_frames.store(0, Ordering::Release);
@@ -1184,11 +1204,14 @@ fn track_preview_rebuilds_at_the_same_time_after_an_output_rate_change() {
         if !start_paused {
             wait_for_audio(|| worker.play_cursor_frames.load(Ordering::Acquire) > 64_000);
         }
-        let old_frame = audio.pending_seek_frame.unwrap_or_else(|| {
-            audio.pause();
-            wait_for_audio(|| !worker.active.load(Ordering::Acquire));
-            worker.play_cursor_frames.load(Ordering::Acquire)
-        });
+        let old_frame = audio
+            .parked_cursor
+            .map(ParkedCursor::frame)
+            .unwrap_or_else(|| {
+                audio.pause();
+                wait_for_audio(|| !worker.active.load(Ordering::Acquire));
+                worker.play_cursor_frames.load(Ordering::Acquire)
+            });
         let old_end = audio.track_preview.unwrap().1.unwrap();
         assert!(
             audio
@@ -1241,7 +1264,7 @@ fn paused_arrangement_seek_repositions_the_renderer_before_play() {
             && playback.play_cursor_frames.load(Ordering::Acquire) == frame
     });
     assert!(!playback.active.load(Ordering::Acquire));
-    assert_eq!(audio.pending_seek_frame, Some(frame));
+    assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(frame)));
     assert_eq!(
         audio.transport_snapshot(&clock).unwrap().position_beats,
         16.0
@@ -1284,7 +1307,7 @@ fn pause_retains_the_latest_unacknowledged_seek_when_the_worker_cursor_is_stale(
     release.send(()).unwrap();
     assert_eq!(paused.position_beats, 18.0);
     audio.adopt_sample_rate(16_000);
-    assert_eq!(audio.pending_seek_frame, Some(144_000));
+    assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(144_000)));
 }
 
 #[test]
@@ -2610,7 +2633,7 @@ fn pending_play_does_not_report_a_first_block_timeout_during_project_loading() {
         audio.transport_status.as_deref(),
         Some("Playback failed: Cannot decode media")
     );
-    assert_eq!(audio.pending_seek_frame, Some(48_000));
+    assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(48_000)));
 }
 
 #[test]
@@ -3679,10 +3702,10 @@ fn a_take_ignores_the_previous_runs_cursor_until_the_new_roll() {
     audio.render_thread = Some(RenderThreadHandle::spawn(audio.sample_rate));
     let pb = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
     pb.play_cursor_frames.store(96_000, Ordering::Release);
-    audio.pending_seek_frame = Some(24_000);
+    audio.parked_cursor = Some(ParkedCursor::Seek(24_000));
     assert_eq!(audio.take_progress_frame(), 0);
 
-    audio.pending_seek_frame = None;
+    audio.parked_cursor = None;
     audio.pending_start = Some(super::PendingStart {
         started: std::time::Instant::now(),
         frame: 24_000,
