@@ -318,6 +318,8 @@ pub fn dataset(input: &Path) -> Result<Project, String> {
     oc_data::midi2dsl::authored_import(&imported)
 }
 
+mod variations;
+
 pub fn randomize(
     input: &Path,
     preset: Option<&str>,
@@ -406,16 +408,9 @@ pub fn randomize(
             .collect::<Result<Vec<_>>>()?;
         canonical(&variant)
     };
-    // Validate every conversion before publishing the first variation.
-    // Recompute by seed rather than accumulating N complete documents.
+    variations::write(input, output, &slug, count, variation)?;
     for i in 0..count {
-        variation(i)?;
-    }
-    std::fs::create_dir_all(output)?;
-    for i in 0..count {
-        let path = output.join(format!("{slug}-{i:03}.ocp"));
-        publish(&path, variation(i)?.as_bytes())?;
-        println!("{}", path.display());
+        println!("{}", output.join(format!("{slug}-{i:03}.ocp")).display());
     }
     println!(
         "Wrote {count} variation(s) of '{}' to {}",

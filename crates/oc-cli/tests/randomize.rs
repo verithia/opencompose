@@ -144,3 +144,59 @@ fn typed_patch_units_preserve_unchanged_parameters_and_refuse_unresolved_units()
     assert_eq!(std::fs::read_to_string(file).unwrap(), before);
     assert_eq!(std::fs::read_to_string(source).unwrap(), bad);
 }
+
+#[test]
+fn randomize_protects_source_aliases_and_preflights_every_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let input = dir.join("input.ocp");
+    let first = dir.join("probe-000.ocp");
+    let second = dir.join("probe-001.ocp");
+    let randomize = |input: &Path| {
+        run(&[
+            "randomize",
+            path(input),
+            "--count",
+            "2",
+            "--output",
+            path(dir),
+        ])
+    };
+    let source = PROJECT.replace("filter.cutoff: 800", "filter.cutoff: 3000");
+    std::fs::write(&first, &source).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let refused = randomize(&first);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("would replace the input"));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), source);
+    std::fs::write(&input, &source).unwrap();
+    std::fs::write(&first, b"existing variation").unwrap();
+    assert!(!randomize(&input).status.success());
+    assert_eq!(std::fs::read(&first).unwrap(), b"existing variation");
+    std::fs::remove_dir(&second).unwrap();
+    std::fs::hard_link(&input, &second).unwrap();
+    assert!(!randomize(&input).status.success());
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), source);
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), source);
+    assert_eq!(std::fs::read(&first).unwrap(), b"existing variation");
+    std::fs::remove_file(&second).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&input, &second).unwrap();
+        assert!(!randomize(&input).status.success());
+        assert_eq!(std::fs::read(&first).unwrap(), b"existing variation");
+        assert!(second.is_symlink());
+        std::fs::remove_file(&second).unwrap();
+    }
+    let result = randomize(&input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for variant in [first, second] {
+        oc_dsl::authored::parse(&std::fs::read_to_string(variant).unwrap()).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(input).unwrap(), source);
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3);
+}
