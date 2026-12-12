@@ -7,11 +7,34 @@ use oc_dsl::{
     position::Position,
     units::Rational,
 };
-use oc_engine::midi::ImportResult;
+use oc_engine::midi::{ImportResult, ImportSummary};
 
 /// Build and verify the exact text consumed by both interactive and batch
 /// commands. Dataset pairs render the reopened document.
 pub fn authored_import(import: &ImportResult) -> Result<Project, String> {
+    authored_import_with_channels(import, false).map(|(project, _)| project)
+}
+
+struct Part<'a> {
+    source: usize,
+    unit: usize,
+    track: &'a ast::Track,
+    preset: String,
+    count: usize,
+}
+
+/// The importer must separate channels before building any events. Group
+/// those intact instrument entries into playlist rows only after import.
+/// Each channel remains identifiable in the summary. Target indices and
+/// preset names refer to the published project, including grouped rows.
+pub fn authored_import_with_channels(
+    import: &ImportResult,
+    split_channels: bool,
+) -> Result<(Project, ImportSummary), String> {
+    let mut summary = import.summary.clone();
+    if import.summary.sustain_expanded_notes != 0 {
+        return Err("MIDI authoring needs the original key releases and pedal messages".into());
+    }
     for unit in &import.summary.tracks {
         // The MIDI reader records unsupported events as typed kind/count
         // pairs. A metadata skip is reportable. Never discard a performance
@@ -60,7 +83,13 @@ pub fn authored_import(import: &ImportResult) -> Result<Project, String> {
     let mut ids = 1_u64..;
     let mut id = || ids.next().expect("bounded MIDI import");
     let mut tracks = Vec::new();
-    for unit in import.summary.tracks.iter().filter(|s| !s.dropped) {
+    for (unit_index, unit) in import
+        .summary
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.dropped)
+    {
         let index = unit.target_track.ok_or("missing MIDI target")?;
         if index != tracks.len() {
             return Err(
@@ -80,6 +109,8 @@ pub fn authored_import(import: &ImportResult) -> Result<Project, String> {
             .as_ref()
             .and_then(|name| score.presets.iter().find(|p| p.name == *name))
             .and_then(|preset| preset.bend_range);
+        // With no program change, use the owner's default instrument,
+        // leaving the receiver's MIDI program unconfigured.
         let preset = format!("sound_{}", index + 1);
         project.presets.push(PresetDefinition {
             id: PresetId(id()),
@@ -90,15 +121,23 @@ pub fn authored_import(import: &ImportResult) -> Result<Project, String> {
                     pads: vec![],
                     layers: vec![],
                 }
-            } else {
+            } else if unit.program.is_some() {
                 PresetSource::Device {
                     kind: DeviceKind::Soundfont,
                     plugin: None,
-                    program: Some(
-                        unit.program.unwrap_or_else(|| {
-                            oc_dsl::gm::instrument_to_program(&track.instrument)
-                        }),
+                    program: unit.program,
+                    file: None,
+                    root_note: None,
+                }
+            } else {
+                PresetSource::Device {
+                    kind: DeviceKind::Builtin,
+                    plugin: Some(
+                        oc_dsl::instruments::default_patch_plugin(&track.instrument)
+                            .ok_or("No default source for an unconfigured MIDI instrument")?
+                            .into(),
                     ),
+                    program: None,
                     file: None,
                     root_note: None,
                 }
@@ -109,12 +148,19 @@ pub fn authored_import(import: &ImportResult) -> Result<Project, String> {
             params: vec![],
             effects: vec![],
         });
-        tracks.push((track, preset, unit.note_count));
+        tracks.push(Part {
+            source: unit.source_track,
+            unit: unit_index,
+            track,
+            preset,
+            count: unit.note_count,
+        });
     }
     if tracks.len() != score.tracks.len() {
         return Err("unexpected MIDI destination tracks".into());
     }
-    for (track, preset, count) in tracks {
+    for group in tracks.chunk_by(|a, b| !split_channels && a.source == b.source) {
+        let track = group[0].track;
         let mut row = TrackRow {
             id: TrackId(0),
             name: track.name.clone(),
@@ -123,113 +169,16 @@ pub fn authored_import(import: &ImportResult) -> Result<Project, String> {
             placements: vec![],
         };
         let placement = PlacementId(id());
-        let instrument = InstrumentId(id());
-        let mut events = vec![];
         let mut end = Rational::zero();
-        for lane in track.automation() {
-            for point in &lane.points {
-                let at = point.position.resolve_musical_exact(Some(properties))?;
-                let controller = message(&lane.param, &point.value)?;
-                events.push(InstrumentEvent {
-                    id: EventId(id()),
-                    position: Some(Position::from_quarters(at)),
-                    channel: None,
-                    kind: EventKind::Controller(controller),
-                });
-                let tick = Rational::new(1, import.summary.target_ppq.into())
-                    .map_err(|e| e.to_string())?;
-                end = end.max(at.checked_add(tick).map_err(|e| e.to_string())?);
-            }
-        }
-        let mut notes = 0;
-        for phrase in &track.phrases {
-            for note in &phrase.events {
-                let at = note
-                    .position
-                    .as_deref()
-                    .ok_or("missing MIDI start")?
-                    .resolve_musical_exact(None)?;
-                let gate = ast::performance_gate_quarters(&note.modifiers)?
-                    .ok_or("missing MIDI duration")?;
-                let duration = Rational::from_f64_bounded(gate, import.summary.target_ppq.into())
-                    .filter(|q| q.to_f64() == gate)
-                    .ok_or("unrepresentable MIDI duration")?;
-                end = end.max(at.checked_add(duration).map_err(|e| e.to_string())?);
-                events.push(InstrumentEvent {
-                    id: EventId(id()),
-                    position: Some(Position::from_quarters(at)),
-                    channel: note.channel.map(MidiChannel::try_from).transpose()?,
-                    kind: EventKind::Notes {
-                        pitches: vec![note.pitch],
-                        performance: Performance {
-                            duration: Some(duration),
-                            velocity: note.velocity,
-                            dynamics: note.dynamics,
-                            articulation: None,
-                            bend: None,
-                            expression: vec![],
-                        },
-                    },
-                });
-                notes += 1;
-            }
-        }
-        for pattern in &track.patterns {
-            for hit in &pattern.hits {
-                let tick = |key: &str| -> Result<Rational, String> {
-                    let value = hit
-                        .modifiers
-                        .iter()
-                        .find_map(|(k, v)| match v {
-                            ParamValue::Number(n)
-                                if k == key && n.is_finite() && n.fract() == 0.0 =>
-                            {
-                                Some(*n as i128)
-                            }
-                            _ => None,
-                        })
-                        .ok_or_else(|| format!("missing drum timing field {key}"))?;
-                    Rational::new(value, import.summary.target_ppq.into())
-                        .map_err(|e| e.to_string())
-                };
-                let pitch = hit
-                    .modifiers
-                    .iter()
-                    .find_map(|(k, v)| match v {
-                        ParamValue::Number(n)
-                            if k == "midi_note"
-                                && (u8::MIN as f64..=u8::MAX as f64).contains(n)
-                                && n.fract() == 0.0 =>
-                        {
-                            ast::Pitch::from_midi(*n as u8)
-                        }
-                        _ => None,
-                    })
-                    .ok_or("missing MIDI percussion key")?;
-                let at = tick("midi_start_tick")?;
-                let duration = tick("midi_duration_ticks")?;
-                end = end.max(at.checked_add(duration).map_err(|e| e.to_string())?);
-                events.push(InstrumentEvent {
-                    id: EventId(id()),
-                    position: Some(Position::from_quarters(at)),
-                    channel: None,
-                    kind: EventKind::Notes {
-                        pitches: vec![pitch],
-                        performance: Performance {
-                            duration: Some(duration),
-                            velocity: hit.velocity,
-                            dynamics: hit.dynamics,
-                            articulation: None,
-                            bend: None,
-                            expression: vec![],
-                        },
-                    },
-                });
-                notes += 1;
-            }
-        }
-        if count != notes {
-            return Err("MIDI notes do not match import summary".into());
+        let mut instruments = Vec::with_capacity(group.len());
+        for part in group {
+            let (entry, extent) = instrument(part, import.summary.target_ppq, properties, &mut id)?;
+            end = end.max(extent);
+            let report = &mut summary.tracks[part.unit];
+            report.target_track = Some(project.tracks.len());
+            report.name = row.name.clone();
+            report.preset = Some(entry.preset.clone());
+            instruments.push(entry);
         }
         let definition = ClipDefinition {
             id: ClipId(id()),
@@ -243,15 +192,7 @@ pub fn authored_import(import: &ImportResult) -> Result<Project, String> {
             content: ClipContent::Instrument(InstrumentClip {
                 step: StepMode::Follow,
                 outputs: vec![],
-                instruments: vec![InstrumentDefinition {
-                    id: instrument,
-                    name: "part".into(),
-                    preset,
-                    midi_channel: track.channel.map(MidiChannel::try_from).transpose()?,
-                    transpose: None,
-                    events,
-                    main_mix: None,
-                }],
+                instruments,
             }),
         };
         row.placements.push(Placement {
@@ -286,7 +227,133 @@ pub fn authored_import(import: &ImportResult) -> Result<Project, String> {
         return Err("MIDI import cannot round-trip in clip notation".into());
     }
     reopened.schedule().map_err(|e| e.to_string())?;
-    Ok(reopened)
+    Ok((reopened, summary))
+}
+
+fn instrument(
+    part: &Part<'_>,
+    ppq: u16,
+    properties: &ast::ProjectProperties,
+    id: &mut impl FnMut() -> u64,
+) -> Result<(InstrumentDefinition, Rational), String> {
+    let track = part.track;
+    let count = part.count;
+    let instrument = InstrumentId(id());
+    let mut events = vec![];
+    let mut end = Rational::zero();
+    for lane in track.automation() {
+        for point in &lane.points {
+            let at = point.position.resolve_musical_exact(Some(properties))?;
+            let controller = message(&lane.param, &point.value)?;
+            events.push(InstrumentEvent {
+                id: EventId(id()),
+                position: Some(Position::from_quarters(at)),
+                channel: None,
+                kind: EventKind::Controller(controller),
+            });
+            let tick = Rational::new(1, ppq.into()).map_err(|e| e.to_string())?;
+            end = end.max(at.checked_add(tick).map_err(|e| e.to_string())?);
+        }
+    }
+    let mut notes = 0;
+    for phrase in &track.phrases {
+        for note in &phrase.events {
+            let at = note
+                .position
+                .as_deref()
+                .ok_or("missing MIDI start")?
+                .resolve_musical_exact(None)?;
+            let gate =
+                ast::performance_gate_quarters(&note.modifiers)?.ok_or("missing MIDI duration")?;
+            let duration = Rational::from_f64_bounded(gate, ppq.into())
+                .filter(|q| q.to_f64() == gate)
+                .ok_or("unrepresentable MIDI duration")?;
+            end = end.max(at.checked_add(duration).map_err(|e| e.to_string())?);
+            events.push(InstrumentEvent {
+                id: EventId(id()),
+                position: Some(Position::from_quarters(at)),
+                channel: note.channel.map(MidiChannel::try_from).transpose()?,
+                kind: EventKind::Notes {
+                    pitches: vec![note.pitch],
+                    performance: Performance {
+                        duration: Some(duration),
+                        velocity: note.velocity,
+                        dynamics: note.dynamics,
+                        articulation: None,
+                        bend: None,
+                        expression: vec![],
+                    },
+                },
+            });
+            notes += 1;
+        }
+    }
+    for pattern in &track.patterns {
+        for hit in &pattern.hits {
+            let tick = |key: &str| -> Result<Rational, String> {
+                let value = hit
+                    .modifiers
+                    .iter()
+                    .find_map(|(k, v)| match v {
+                        ParamValue::Number(n) if k == key && n.is_finite() && n.fract() == 0.0 => {
+                            Some(*n as i128)
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| format!("missing drum timing field {key}"))?;
+                Rational::new(value, ppq.into()).map_err(|e| e.to_string())
+            };
+            let pitch = hit
+                .modifiers
+                .iter()
+                .find_map(|(k, v)| match v {
+                    ParamValue::Number(n)
+                        if k == "midi_note"
+                            && (u8::MIN as f64..=u8::MAX as f64).contains(n)
+                            && n.fract() == 0.0 =>
+                    {
+                        ast::Pitch::from_midi(*n as u8)
+                    }
+                    _ => None,
+                })
+                .ok_or("missing MIDI percussion key")?;
+            let at = tick("midi_start_tick")?;
+            let duration = tick("midi_duration_ticks")?;
+            end = end.max(at.checked_add(duration).map_err(|e| e.to_string())?);
+            events.push(InstrumentEvent {
+                id: EventId(id()),
+                position: Some(Position::from_quarters(at)),
+                channel: None,
+                kind: EventKind::Notes {
+                    pitches: vec![pitch],
+                    performance: Performance {
+                        duration: Some(duration),
+                        velocity: hit.velocity,
+                        dynamics: hit.dynamics,
+                        articulation: None,
+                        bend: None,
+                        expression: vec![],
+                    },
+                },
+            });
+            notes += 1;
+        }
+    }
+    if count != notes {
+        return Err("MIDI notes do not match import summary".into());
+    }
+    let entry = InstrumentDefinition {
+        id: instrument,
+        name: track
+            .channel
+            .map_or_else(|| "part".into(), |ch| format!("part_{ch}")),
+        preset: part.preset.clone(),
+        midi_channel: track.channel.map(MidiChannel::try_from).transpose()?,
+        transpose: None,
+        events,
+        main_mix: None,
+    };
+    Ok((entry, end))
 }
 
 fn message(param: &str, value: &ParamValue) -> Result<ControllerKind, String> {

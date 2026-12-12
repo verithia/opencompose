@@ -106,13 +106,14 @@ pub fn process_single(
         result.error = Some(format!("MIDI acceptance: {error}"));
         return result;
     }
-    let document = match midi2dsl::authored_import(&imported) {
+    let (document, summary) = match midi2dsl::authored_import_with_channels(&imported, false) {
         Ok(document) => document,
         Err(error) => {
             result.error = Some(error);
             return result;
         }
     };
+    result.import_summary = Some(summary);
     let project = match document.lower() {
         Ok(project) => project,
         Err(error) => {
@@ -120,7 +121,7 @@ pub fn process_single(
             return result;
         }
     };
-    result.tracks = project.tracks.len();
+    result.tracks = document.tracks.len();
 
     if project.tracks.is_empty() {
         result.error = Some("No tracks found".into());

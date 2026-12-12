@@ -70,4 +70,4 @@ pub fn validate_dataset_summary(summary: &ImportSummary) -> Result<(), String> {
 mod tests;
 
 mod authored;
-pub use authored::{authored_import, midi_lane};
+pub use authored::{authored_import, authored_import_with_channels, midi_lane};

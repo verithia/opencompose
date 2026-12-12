@@ -534,3 +534,59 @@ fn batch_reopens_exact_clip_text_and_refuses_unsupported_import_before_writing()
     assert_eq!(std::fs::read_to_string(&project.0).unwrap(), text);
     assert_eq!(std::fs::read(&audio.0).unwrap(), wav);
 }
+
+#[test]
+fn shared_dataset_bridge_groups_source_tracks_without_merging_channels_or_pedal_gates() {
+    use oc_dsl::{authored::EventKind, units::Rational};
+    let pedal = |value: u8| TrackEventKind::Midi {
+        channel: 2.into(),
+        message: MidiMessage::Controller {
+            controller: 64.into(),
+            value: value.into(),
+        },
+    };
+    let source = fixture(
+        480,
+        Format::Parallel,
+        vec![
+            vec![
+                (0, on(2, 60, 96)),
+                (30, on(3, 61, 96)),
+                (60, on(9, 38, 95)),
+                (90, pedal(127)),
+                (120, off(9, 38)),
+                (330, off(2, 60)),
+                (360, off(3, 61)),
+                (390, pedal(0)),
+            ],
+            vec![(0, on(2, 64, 76)), (200, off(2, 64))],
+        ],
+    );
+    let imported = import(&source);
+    assert_eq!(imported.summary.sustain_expanded_notes, 0);
+    let project = authored_import(&imported).unwrap();
+    assert_eq!(project.tracks.len(), 2);
+    let plan = project.schedule().unwrap();
+    assert_eq!(plan.instances.len(), 4);
+    let mut gates = Vec::new();
+    let mut pedals = Vec::new();
+    for event in plan.instances.values().flat_map(|i| &i.events) {
+        let tick = |q: Rational| (q.to_f64() * 480.0).round() as u32;
+        match &event.event.kind {
+            EventKind::Notes { .. } => {
+                gates.push((event.channel, tick(event.start), tick(event.end.unwrap())))
+            }
+            EventKind::Controller(oc_dsl::ast::ControllerKind::ControlChange {
+                controller: 64,
+                value,
+            }) => pedals.push((event.channel, tick(event.start), *value)),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    gates.sort_unstable();
+    assert_eq!(
+        gates,
+        [(3, 0, 200), (3, 0, 330), (4, 30, 360), (10, 60, 120)]
+    );
+    assert_eq!(pedals, [(3, 90, 127), (3, 390, 0)]);
+}
