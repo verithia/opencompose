@@ -163,3 +163,60 @@ fn a_missing_send_destination_reports_the_original_location() {
     let span = refusal.span.unwrap();
     assert!(invalid[span.start()..span.end()].contains("unknown"));
 }
+
+#[test]
+fn the_routing_example_keeps_the_kick_out_of_the_bass_sum() {
+    use crate::state::clip_document::Candidate;
+    use oc_device_schema::{PortKind, find_device};
+    use oc_dsl::{address::RouteEntry, authored::lowering::instance_key};
+
+    let exercise = super::tests::authored_example(&read("route-groups-and-returns").unwrap().body);
+    let score = &exercise.score;
+    let bus = |name: &str| score.buses.iter().find(|b| b.name == name).unwrap();
+    let mix = |name: &str| {
+        let key = instance_key("groove", name);
+        &score.tracks.iter().find(|t| t.name == key).unwrap().mix
+    };
+    let duck = &bus("bass").effects[0];
+    assert_eq!(duck.label.as_deref(), Some("duck"));
+    let device = find_device(duck.effect_type.device_id().unwrap()).unwrap();
+    for kind in [PortKind::Audio, PortKind::Control] {
+        assert!(
+            device
+                .ports
+                .iter()
+                .any(|port| port.kind == kind && !port.sums)
+        );
+    }
+
+    let kick = mix("kick");
+    let [direct, key] = kick.sends.as_slice() else {
+        panic!("expected only a master feed and a detector send")
+    };
+    assert_eq!(
+        bus(&direct.target).route_entries,
+        [RouteEntry::plain_name("master")]
+    );
+    assert_eq!(duck.sidechain_source.as_ref(), Some(&key.target));
+    let sink = kick.output.as_deref().unwrap();
+    assert!(bus(sink).mute);
+    assert_eq!(
+        bus(&key.target).route_entries,
+        [RouteEntry::plain_name(sink)]
+    );
+    assert_eq!(mix("bass").sends.len(), 1);
+    assert_eq!(mix("bass").sends[0].target, "bass");
+
+    let invalid = exercise.source.replace("sidechain1", "sidechain2");
+    assert_eq!(
+        Candidate::parse(invalid).unwrap_err().code,
+        "authored.sidechain_input"
+    );
+    let control = format!(
+        "{}\n@control_source env | from: clip(groove).kick.out(main)\n",
+        exercise.source
+    );
+    let document = Candidate::parse(control).unwrap().document;
+    let gap = document.playback_gap.unwrap();
+    assert_eq!(gap.form.as_deref(), Some("ClipControlTap"));
+}

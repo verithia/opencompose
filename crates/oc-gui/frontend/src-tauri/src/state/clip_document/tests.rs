@@ -500,3 +500,54 @@ fn unsupported_clip_position_uses_its_authored_meter() {
         assert!(inner.require_playback().is_err());
     }
 }
+
+#[test]
+fn clip_workspace_save_as_reopens_with_only_the_copied_assets() {
+    let (original, state) = opened();
+    let source = r#"@kit drums
+  pad kick | note: C2
+  layer kick | low: 1, high: 127, sample: "media/kick.wav"
+@preset keys | source: vst3, plugin: "keys", create_from: file("media/keys.vstpreset")
+  state: "media/keys.ocstate"
+  effects:
+    - plugin("room"): state_file="media/room.bin"
+@track takes
+  @clip muted [0 - 1], mute | sample: "media/take.wav"
+"#;
+    let assets = [
+        "media/kick.wav",
+        "media/keys.vstpreset",
+        "media/keys.ocstate",
+        "media/room.bin",
+        "media/take.wav",
+    ];
+    fs::create_dir(original.path().join("media")).unwrap();
+    for path in assets {
+        fs::write(original.path().join(path), path).unwrap();
+    }
+    {
+        let next = Candidate::parse(source.into()).unwrap();
+        let mut inner = state.lock_inner();
+        let revision = inner.revision;
+        inner.commit_clip(next, edit(), revision, None).unwrap();
+    }
+
+    let copy = tempfile::tempdir().unwrap();
+    let file = copy.path().join("Copy.ocp");
+    let saved = commands::save_document(Some(file.display().to_string()), &state).unwrap();
+    assert!(saved.repointed);
+    drop(state);
+    original.close().unwrap();
+
+    let reopened = AppState::new();
+    let mut inner = reopened.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let candidate = Candidate::parse(fs::read_to_string(&file).unwrap()).unwrap();
+    commands::install_clip_project(&mut inner, file, candidate, false).unwrap();
+    assert_eq!(inner.dsl_source, source);
+    let root = inner.audio.resource_root.as_deref().unwrap();
+    assert_eq!(root, copy.path());
+    for path in assets {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), path);
+    }
+}
