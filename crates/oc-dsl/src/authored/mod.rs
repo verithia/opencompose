@@ -52,16 +52,26 @@ identities!(
 // checks require the entire project, including definitions later in the file.
 macro_rules! project_fields {
     ($(pub $field:ident: $ty:ty,)+) => {
-        #[derive(Default,Clone,Debug,PartialEq,Serialize)]
-        pub struct Project {$(pub $field:$ty,)+}
+        #[derive(Default,Clone,Debug,Serialize)]
+        pub struct Project {
+            $(pub $field:$ty,)+
+            #[serde(skip_serializing_if="LengthSpellings::is_empty")]
+            pub length_spellings:LengthSpellings,
+        }
+
+        // Spellings preserve bounded syntax. The exact numeric fields carry
+        // timing semantics, including after edits leave unused spellings.
+        impl PartialEq for Project {
+            fn eq(&self,other:&Self)->bool { true $(&& self.$field==other.$field)+ }
+        }
 
         impl<'de> Deserialize<'de> for Project {
             fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error>{
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
-                struct Wire { $($field:$ty,)+ }
+                struct Wire { $($field:$ty,)+ #[serde(default)] length_spellings:LengthSpellings, }
                 let wire=Wire::deserialize(d)?;
-                let project=Project { $($field:wire.$field,)+ };
+                let project=Project { $($field:wire.$field,)+ length_spellings:wire.length_spellings, };
                 project.check_session().map_err(serde::de::Error::custom)?;
                 Ok(project)
             }
@@ -636,6 +646,8 @@ pub struct LinkTarget {
     pub smoothing: Option<ExactDecimal>,
 }
 
+mod lengths;
+pub use lengths::LengthSpellings;
 mod resolve;
 pub use resolve::*;
 mod read;

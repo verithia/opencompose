@@ -108,3 +108,43 @@ fn document_retains_located_precision_warnings() {
         ]
     );
 }
+#[test]
+fn wide_tie_survives_text_and_snapshot() {
+    cycle("@clip melody\n  - i | preset: p\n    C4 1/1000q~1/1001q\n    rest 600000q~600000q");
+}
+#[test]
+fn wide_lengths_survive_text_and_snapshot() {
+    let wide = "1/1000q+1/1001q";
+    cycle(&format!(
+        "@clip melody | length: {wide}, step: {wide}\n  - i | preset: p\n    C4\n@track t\n  clip: melody [0 - 1], offset: {wide}, fade_out: {wide}, loop: {wide}"
+    ));
+}
+
+#[test]
+fn wide_elapsed_times_in_source_and_placement_domains() {
+    cycle(
+        "@clip mono | sample: \"dry.wav\"\n  source_range: [0.000001ms - 600000s+600000s]\n@track t\n  clip: mono [0q - 1q], offset: 600000s+600000s, stereo_offset: -600000s+600000s, loop: 600000s+600000s",
+    );
+}
+
+#[test]
+fn wide_length_edits_are_authoritative() {
+    let mut p =
+        cycle("@clip c | length: 1/1000q+1/1001q\n  - i | preset: p\n    C4 1/1000q~1/1001q");
+    let mut wire = serde_json::to_value(&p).unwrap();
+    wire["length_spellings"][0][1] = serde_json::json!("1/1000q~1/1001q\n    C4 q");
+    assert!(serde_json::from_value::<Project>(wire).is_err());
+    let q = Some(oc_dsl::units::Rational::from_i128(2));
+    p.clips[0].authored_length = q;
+    let ClipContent::Instrument(i) = &mut p.clips[0].content else {
+        unreachable!()
+    };
+    let EventKind::Notes { performance, .. } = &mut i.instruments[0].events[0].kind else {
+        unreachable!()
+    };
+    performance.duration = q;
+    let text = serialize(&p);
+    assert!(text.contains("length: 2q") && text.contains("C4 2q"));
+    assert!(!text.contains("1001"));
+    assert_eq!(cycle(&text), p);
+}

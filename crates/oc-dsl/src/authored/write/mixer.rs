@@ -35,12 +35,12 @@ fn route(r: &Route) -> String {
     }
 }
 
-pub(super) fn controls(out: &mut String, controls: &ControlDefinitions) {
+pub(super) fn controls(lengths: &LengthSpellings, out: &mut String, controls: &ControlDefinitions) {
     for source in &controls.sources {
         let mut f = Props::default();
         f.add("from", source.from.canonical_text());
-        f.opt("attack", source.attack.map(seconds));
-        f.opt("release", source.release.map(seconds));
+        f.opt("attack", source.attack.map(|v| lengths.seconds(v)));
+        f.opt("release", source.release.map(|v| lengths.seconds(v)));
         writeln!(
             out,
             "\n@control_source {}{}",
@@ -67,28 +67,32 @@ pub(super) fn controls(out: &mut String, controls: &ControlDefinitions) {
             let mut f = Props::default();
             f.add("target", target.target.canonical_text());
             f.add("formula", target.formula);
-            f.opt("amount", target.amount.as_ref().map(value));
-            f.opt("smoothing", target.smoothing.map(seconds));
+            f.opt("amount", target.amount.as_ref().map(|v| value(lengths, v)));
+            f.opt("smoothing", target.smoothing.map(|v| lengths.seconds(v)));
             writeln!(out, "  -> {}", f.join()).unwrap();
         }
     }
 }
 
-fn parameters(params: &[(ParameterIdentity, Value)], sep: &str) -> String {
+fn parameters(
+    lengths: &LengthSpellings,
+    params: &[(ParameterIdentity, Value)],
+    sep: &str,
+) -> String {
     params
         .iter()
-        .map(|(k, v)| format!("{}{sep}{}", k.canonical_text(), value(v)))
+        .map(|(k, v)| format!("{}{sep}{}", k.canonical_text(), value(lengths, v)))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-pub(super) fn inserts(out: &mut String, effects: &[Effect]) {
+pub(super) fn inserts(lengths: &LengthSpellings, out: &mut String, effects: &[Effect]) {
     if !effects.is_empty() {
         out.push_str("  effects:\n");
-        chain(out, "    ", effects);
+        chain(lengths, out, "    ", effects);
     }
 }
-fn chain(out: &mut String, indent: &str, effects: &[Effect]) {
+fn chain(lengths: &LengthSpellings, out: &mut String, indent: &str, effects: &[Effect]) {
     for effect in effects {
         let label = effect
             .label
@@ -101,13 +105,13 @@ fn chain(out: &mut String, indent: &str, effects: &[Effect]) {
         };
         write!(out, "{indent}- {label}{device}:").unwrap();
         if !effect.attributes.is_empty() {
-            write!(out, " {}", parameters(&effect.attributes, "=")).unwrap()
+            write!(out, " {}", parameters(lengths, &effect.attributes, "=")).unwrap()
         }
         out.push('\n');
     }
 }
 
-pub(super) fn preset(out: &mut String, p: &PresetDefinition) {
+pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefinition) {
     let mut f = Props::default();
     match &p.source {
         PresetSource::Device {
@@ -149,7 +153,7 @@ pub(super) fn preset(out: &mut String, p: &PresetDefinition) {
                 let mut f = Props::default();
                 f.add("note", pad.note.to_text());
                 f.opt("gain", pad.gain.map(level));
-                f.opt("decay", pad.decay.map(seconds));
+                f.opt("decay", pad.decay.map(|v| lengths.seconds(v)));
                 f.opt("one_shot", pad.one_shot);
                 f.opt("choke", pad.choke);
                 writeln!(out, "  pad {}{}", name(&pad.name), f.header()).unwrap();
@@ -178,20 +182,25 @@ pub(super) fn preset(out: &mut String, p: &PresetDefinition) {
         writeln!(out, "  state: {}", quote(path)).unwrap()
     }
     if !p.params.is_empty() {
-        writeln!(out, "  params: {{{}}}", parameters(&p.params, ": ")).unwrap()
+        writeln!(
+            out,
+            "  params: {{{}}}",
+            parameters(lengths, &p.params, ": ")
+        )
+        .unwrap()
     }
     if !p.effects.is_empty() {
         out.push_str("  effects:\n");
         for fx in &p.effects {
             if fx.selector == OutputSelector::Main && p.effects.len() == 1 {
-                chain(out, "    ", &fx.chain);
+                chain(lengths, out, "    ", &fx.chain);
             } else {
                 let selector = match fx.selector {
                     OutputSelector::Output(n) => n.to_string(),
                     _ => fx.selector.canonical_selector(),
                 };
                 writeln!(out, "    out({selector}):").unwrap();
-                chain(out, "      ", &fx.chain);
+                chain(lengths, out, "      ", &fx.chain);
             }
         }
     }

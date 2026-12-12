@@ -98,7 +98,7 @@ impl Reader {
                         name: pad,
                         note,
                         gain: pf.get("gain", level)?,
-                        decay: pf.get("decay", seconds)?,
+                        decay: pf.get("decay", |s| seconds(&mut self.lengths, s))?,
                         one_shot: pf.get("one_shot", boolean)?,
                         choke: pf.get("choke", integer)?,
                     });
@@ -147,7 +147,9 @@ impl Reader {
                 }
             })?,
             params: f
-                .get("params", |s| attributes(wrapped(s, '{', '}')?, ':'))?
+                .get("params", |s| {
+                    attributes(&mut self.lengths, wrapped(s, '{', '}')?, ':')
+                })?
                 .unwrap_or_default(),
             effects: effects.unwrap_or_default(),
         };
@@ -251,7 +253,7 @@ impl Reader {
                 id: EffectId(self.id()),
                 label,
                 device,
-                attributes: attributes(attrs.trim(), '=')?,
+                attributes: attributes(&mut self.lengths, attrs.trim(), '=')?,
             });
         }
         Ok(result)
@@ -301,19 +303,22 @@ impl Reader {
     }
 }
 
-pub(super) fn source<'s>(line: &Line<'s>) -> Read<'s, ControlSource> {
+pub(super) fn source<'s>(
+    lengths: &mut LengthSpellings,
+    line: &Line<'s>,
+) -> Read<'s, ControlSource> {
     let (name, mut f) = named_fields(line)?;
     let from = f.required("from", line.text)?;
     let source = ControlSource {
         name,
         from: address::parse_tap_address(from).map_err(|e| Issue(from, D::Address(e.kind)))?,
-        attack: f.get("attack", seconds)?,
-        release: f.get("release", seconds)?,
+        attack: f.get("attack", |s| seconds(lengths, s))?,
+        release: f.get("release", |s| seconds(lengths, s))?,
     };
     f.finish()?;
     Ok(source)
 }
-pub(super) fn link<'s>(line: &Line<'s>) -> Read<'s, ControlLink> {
+pub(super) fn link<'s>(lengths: &mut LengthSpellings, line: &Line<'s>) -> Read<'s, ControlLink> {
     let (n, props) = named(line.text)?;
     let mut f = Fields::new(props)?;
     let mut targets = vec![];
@@ -328,8 +333,8 @@ pub(super) fn link<'s>(line: &Line<'s>) -> Read<'s, ControlLink> {
                 formula: row
                     .get("formula", |s| s.parse().map_err(|_| reject(s)))?
                     .ok_or_else(|| expected(body, "formula"))?,
-                amount: row.get("amount", events::numeric_value)?,
-                smoothing: row.get("smoothing", seconds)?,
+                amount: row.get("amount", |s| events::numeric_value(lengths, s))?,
+                smoothing: row.get("smoothing", |s| seconds(lengths, s))?,
             });
             row.finish()?;
         } else {

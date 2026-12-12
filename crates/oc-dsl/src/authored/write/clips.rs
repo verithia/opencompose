@@ -1,31 +1,31 @@
 use super::*;
 
-pub(super) fn placement(out: &mut String, p: &Placement) {
+pub(super) fn placement(lengths: &LengthSpellings, out: &mut String, p: &Placement) {
     match &p.content {
         PlacedContent::Shared(reference) => {
             writeln!(
                 out,
                 "  clip: {}{}",
                 name(&reference.name),
-                placement_fields(p)
+                placement_fields(lengths, p)
             )
             .unwrap();
         }
-        PlacedContent::Inline(c) => clip(out, c, Some(p)),
+        PlacedContent::Inline(c) => clip(lengths, out, c, Some(p)),
     }
 }
-fn placement_fields(p: &Placement) -> String {
+fn placement_fields(lengths: &LengthSpellings, p: &Placement) -> String {
     let mut f = Props::default();
     f.opt("name", p.name.as_deref().map(name));
-    f.opt("offset", p.offset.map(offset));
-    f.opt("loop", p.loop_length.map(duration));
-    f.opt("fade_in", p.fades.fade_in.map(offset));
-    f.opt("fade_out", p.fades.fade_out.map(offset));
+    f.opt("offset", p.offset.map(|v| offset(lengths, v)));
+    f.opt("loop", p.loop_length.map(|v| duration(lengths, v)));
+    f.opt("fade_in", p.fades.fade_in.map(|v| offset(lengths, v)));
+    f.opt("fade_out", p.fades.fade_out.map(|v| offset(lengths, v)));
     f.opt("fade_in_curve", p.fades.fade_in_curve.map(bezier));
     f.opt("fade_out_curve", p.fades.fade_out_curve.map(bezier));
-    f.opt("crossfade", p.fades.crossfade.map(offset));
+    f.opt("crossfade", p.fades.crossfade.map(|v| offset(lengths, v)));
     f.opt("trim", p.trim.map(level));
-    f.opt("stereo_offset", p.stereo_offset.map(seconds));
+    f.opt("stereo_offset", p.stereo_offset.map(|v| lengths.seconds(v)));
     f.opt("take_group", p.take_group.as_deref().map(quote));
     f.opt("take", p.take);
     f.flag("mute", p.muted);
@@ -36,9 +36,14 @@ fn placement_fields(p: &Placement) -> String {
     suffix
 }
 
-pub(super) fn clip(out: &mut String, c: &ClipDefinition, p: Option<&Placement>) {
+pub(super) fn clip(
+    lengths: &LengthSpellings,
+    out: &mut String,
+    c: &ClipDefinition,
+    p: Option<&Placement>,
+) {
     let pad = if p.is_some() { "  " } else { "" };
-    let placement = p.map(placement_fields).unwrap_or_default();
+    let placement = p.map(|v| placement_fields(lengths, v)).unwrap_or_default();
     write!(out, "{pad}@clip {}{placement}", name(&c.name)).unwrap();
     let mut f = Props::default();
     match &c.content {
@@ -46,26 +51,26 @@ pub(super) fn clip(out: &mut String, c: &ClipDefinition, p: Option<&Placement>) 
         ClipContent::Automation(a) => f.add("automation", a.target.canonical_text()),
         ClipContent::Instrument(_) => {}
     }
-    f.opt("length", c.authored_length.map(|q| format!("{q}q")));
+    f.opt("length", c.authored_length.map(|q| lengths.musical(q)));
     f.opt("color", c.color.as_deref().map(quote));
     let pad = &format!("{pad}  ");
     match &c.content {
         ClipContent::Instrument(i) => {
-            step(&mut f, i.step);
+            step(lengths, &mut f, i.step);
             writeln!(out, "{}", f.header()).unwrap();
-            instruments(out, pad, i);
+            instruments(lengths, out, pad, i);
         }
         ClipContent::Sample(s) => {
             mixer::mix(&mut f, &s.mix);
             writeln!(out, "{}", f.header()).unwrap();
-            sample(out, pad, s);
+            sample(lengths, out, pad, s);
         }
         ClipContent::Automation(a) => {
-            step(&mut f, a.step);
-            f.opt("smoothing", a.smoothing.map(seconds));
+            step(lengths, &mut f, a.step);
+            f.opt("smoothing", a.smoothing.map(|v| lengths.seconds(v)));
             f.opt("mode", a.mode.map(|m| m.keyword()));
-            f.opt("period", a.period.map(duration));
-            f.opt("amount", a.amount.as_ref().map(value));
+            f.opt("period", a.period.map(|v| duration(lengths, v)));
+            f.opt("amount", a.amount.as_ref().map(|v| value(lengths, v)));
             f.flag("hold", a.hold);
             writeln!(out, "{}", f.header()).unwrap();
             for point in &a.points {
@@ -78,7 +83,7 @@ pub(super) fn clip(out: &mut String, c: &ClipDefinition, p: Option<&Placement>) 
                     out,
                     "{pad}{}{}{}",
                     position(&point.position),
-                    value(&point.value),
+                    value(lengths, &point.value),
                     f.attributes()
                 )
                 .unwrap();
@@ -91,13 +96,13 @@ fn position(p: &Option<Position>) -> String {
         .map(|p| format!("@{} ", p.canonical_clip_text()))
         .unwrap_or_default()
 }
-fn step(f: &mut Props, mode: StepMode) {
+fn step(lengths: &LengthSpellings, f: &mut Props, mode: StepMode) {
     if let StepMode::Fixed(q) = mode {
-        f.add("step", format!("{q}q"))
+        f.add("step", lengths.musical(q))
     }
 }
 
-fn instruments(out: &mut String, pad: &str, clip: &InstrumentClip) {
+fn instruments(lengths: &LengthSpellings, out: &mut String, pad: &str, clip: &InstrumentClip) {
     let mut outputs = clip.outputs.iter().peekable();
     let mut names = HashMap::new();
     for (index, instrument) in clip.instruments.iter().enumerate() {
@@ -117,18 +122,20 @@ fn instruments(out: &mut String, pad: &str, clip: &InstrumentClip) {
                 EventKind::Rest { duration } => {
                     out.push_str("rest");
                     if let Some(q) = duration {
-                        write!(out, " {q}q").unwrap()
+                        write!(out, " {}", lengths.event(*q)).unwrap()
                     }
                 }
                 EventKind::Notes {
                     pitches,
                     performance,
                 } => play(
+                    lengths,
                     out,
                     pitches.iter().map(Pitch::to_text).collect(),
                     performance,
                 ),
                 EventKind::Hits { pads, performance } => play(
+                    lengths,
                     out,
                     pads.iter()
                         .map(|n| {
@@ -168,14 +175,14 @@ fn instruments(out: &mut String, pad: &str, clip: &InstrumentClip) {
         }
     }
 }
-fn play(out: &mut String, targets: Vec<String>, p: &Performance) {
+fn play(lengths: &LengthSpellings, out: &mut String, targets: Vec<String>, p: &Performance) {
     if let [only] = targets.as_slice() {
         out.push_str(only)
     } else {
         write!(out, "[{}]", targets.join(" ")).unwrap()
     }
     if let Some(q) = p.duration {
-        write!(out, " {q}q").unwrap()
+        write!(out, " {}", lengths.event(q)).unwrap()
     }
     if let Some(d) = &p.dynamics {
         write!(out, " {}", serializer::format_dynamics(d)).unwrap()
@@ -183,7 +190,7 @@ fn play(out: &mut String, targets: Vec<String>, p: &Performance) {
     let mut f = Props::default();
     f.opt("v", p.velocity);
     f.opt("articulation", p.articulation.as_deref().map(name));
-    f.opt("bend", p.bend.as_ref().map(value));
+    f.opt("bend", p.bend.as_ref().map(|v| value(lengths, v)));
     if !p.expression.is_empty() {
         let expr = p
             .expression
@@ -191,9 +198,9 @@ fn play(out: &mut String, targets: Vec<String>, p: &Performance) {
             .map(|e| {
                 let to =
                     e.to.as_ref()
-                        .map(|v| format!("->{}", value(v)))
+                        .map(|v| format!("->{}", value(lengths, v)))
                         .unwrap_or_default();
-                format!("{}: {}{to}", name(&e.parameter), value(&e.from))
+                format!("{}: {}{to}", name(&e.parameter), value(lengths, &e.from))
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -202,12 +209,16 @@ fn play(out: &mut String, targets: Vec<String>, p: &Performance) {
     out.push_str(&f.attributes())
 }
 
-fn sample(out: &mut String, pad: &str, s: &SampleClip) {
+fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip) {
     let mut f = Props::default();
     if let Some(r) = &s.source_range {
         f.add(
             "source_range",
-            format!("[{} - {}]", seconds(r.start), seconds(r.end)),
+            format!(
+                "[{} - {}]",
+                lengths.seconds(r.start),
+                lengths.seconds(r.end)
+            ),
         )
     }
     f.opt("gain", s.gain.map(level));
@@ -229,15 +240,21 @@ fn sample(out: &mut String, pad: &str, s: &SampleClip) {
         writeln!(
             out,
             "{pad}warp: {} -> {}",
-            seconds(w.source),
-            seconds(w.destination)
+            lengths.seconds(w.source),
+            lengths.seconds(w.destination)
         )
         .unwrap()
     }
     if !s.gain_envelope.is_empty() {
         writeln!(out, "{pad}gain_envelope:").unwrap();
         for point in &s.gain_envelope {
-            writeln!(out, "{pad}  @{} {}", seconds(point.at), level(point.level)).unwrap()
+            writeln!(
+                out,
+                "{pad}  @{} {}",
+                lengths.seconds(point.at),
+                level(point.level)
+            )
+            .unwrap()
         }
     }
     if let Some(t) = &s.tune {
@@ -253,13 +270,13 @@ fn sample(out: &mut String, pad: &str, s: &SampleClip) {
         f.opt("reference", t.reference.as_deref().map(name));
         f.opt("cap", t.cap.map(|n| format!("{n}ct")));
         f.opt("window", t.window.map(|n| format!("{n}ct")));
-        f.opt("max_move", t.max_move.map(seconds));
-        settings(&mut f, &t.settings);
+        f.opt("max_move", t.max_move.map(|v| lengths.seconds(v)));
+        settings(lengths, &mut f, &t.settings);
         writeln!(out, "{pad}tune:{}", f.header()).unwrap();
         for note in &t.notes {
             let mut f = Props::default();
-            settings(&mut f, &note.settings);
-            f.opt("start", note.start.map(seconds));
+            settings(lengths, &mut f, &note.settings);
+            f.opt("start", note.start.map(|v| lengths.seconds(v)));
             f.opt("length", note.length);
             f.opt("bypass", note.bypass);
             let target = note
@@ -270,7 +287,7 @@ fn sample(out: &mut String, pad: &str, s: &SampleClip) {
             writeln!(
                 out,
                 "{pad}  @{}{target}{}",
-                seconds(note.at),
+                lengths.seconds(note.at),
                 f.attributes()
             )
             .unwrap();
@@ -284,9 +301,9 @@ fn sample(out: &mut String, pad: &str, s: &SampleClip) {
         writeln!(out, "{pad}harmony:{}", f.header()).unwrap();
     }
 }
-fn settings(f: &mut Props, s: &TuneSettings) {
+fn settings(lengths: &LengthSpellings, f: &mut Props, s: &TuneSettings) {
     f.opt("amount", s.amount.map(|v| format!("{v}%")));
-    f.opt("retune", s.retune.map(seconds));
+    f.opt("retune", s.retune.map(|v| lengths.seconds(v)));
     f.opt("formant", s.formant.map(|v| format!("{v}ct")));
     f.opt("vibrato", s.vibrato.map(|v| v.as_str()));
 }

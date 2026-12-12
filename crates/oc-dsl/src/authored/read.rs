@@ -43,6 +43,7 @@ pub fn parse_with_limits(text: &str, limits: SourceLimits) -> Result<Document<'_
 struct Reader {
     clock: ProjectProperties,
     timeline: ClockBuilder,
+    lengths: LengthSpellings,
     base: usize,
     warnings: Vec<WarningHit>,
     next_id: u64,
@@ -84,8 +85,11 @@ impl Reader {
                 "@preset" | "@kit" => presets.push(line),
                 "@bus" => buses.push(line),
                 "@master" if master.is_none() => master = Some(line),
-                "@control_source" => p.controls.sources.push(mixer::source(line)?),
-                "@control_link" => p.controls.links.push(mixer::link(line)?),
+                "@control_source" => p
+                    .controls
+                    .sources
+                    .push(mixer::source(&mut self.lengths, line)?),
+                "@control_link" => p.controls.links.push(mixer::link(&mut self.lengths, line)?),
                 "@project" | "@master" | "@ocp" => return Err(duplicate(keyword)),
                 _ => return Err(reject(s)),
             }
@@ -182,6 +186,7 @@ impl Reader {
             p.buses.push(self.bus(line)?)
         }
         p.master = master.map(|line| self.master(line)).transpose()?;
+        p.length_spellings = std::mem::take(&mut self.lengths);
         Ok(p)
     }
 

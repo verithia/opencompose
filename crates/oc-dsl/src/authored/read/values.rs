@@ -127,19 +127,21 @@ impl Reader {
         })
     }
 }
-pub(super) fn seconds(s: &str) -> Read<'_, ExactDecimal> {
-    position::parse_source_time(s)
-        .map_err(|e| Issue(s, D::Position(e.message)))?
+pub(super) fn seconds<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, ExactDecimal> {
+    let p = position::parse_source_time(s).map_err(|e| Issue(s, D::Position(e.message)))?;
+    let t = p
         .time_terms()
-        .ok_or_else(|| expected(s, "seconds or milliseconds"))
+        .ok_or_else(|| expected(s, "seconds or milliseconds"))?;
+    lengths.remember_seconds(t, p.authored_text().unwrap_or(s));
+    Ok(t)
 }
-pub(super) fn signed_time(s: &str) -> Read<'_, ExactDecimal> {
+pub(super) fn signed_time<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, ExactDecimal> {
     if let Some(t) = s.strip_prefix('-') {
-        seconds(t)?
+        seconds(lengths, t)?
             .checked_neg()
             .map_err(|_| expected(s, "an elapsed time"))
     } else {
-        seconds(s.strip_prefix('+').unwrap_or(s))
+        seconds(lengths, s.strip_prefix('+').unwrap_or(s))
     }
 }
 impl Reader {
@@ -150,9 +152,15 @@ impl Reader {
         let exact = p.exact().ok_or_else(|| expected(s, "an offset"))?;
         match (exact.has_musical, exact.has_time) {
             (true, false) if !exact.musical.is_negative() => {
+                self.lengths
+                    .remember_musical(exact.musical, p.authored_text().unwrap_or(s));
                 Ok(ClipOffset::Quarters(exact.musical))
             }
-            (false, true) if !exact.time.is_negative() => Ok(ClipOffset::Seconds(exact.time)),
+            (false, true) if !exact.time.is_negative() => {
+                self.lengths
+                    .remember_seconds(exact.time, p.authored_text().unwrap_or(s));
+                Ok(ClipOffset::Seconds(exact.time))
+            }
             _ => Err(expected(s, "a nonnegative offset in one domain")),
         }
     }
@@ -189,7 +197,7 @@ pub(super) fn bezier(s: &str) -> Read<'_, Bezier> {
         .map_err(|_| expected(args, "four Bezier coordinates"))?;
     Ok(Bezier([number(a)?, number(b)?, number(c)?, number(d)?]))
 }
-pub(super) fn value(s: &str) -> Read<'_, Value> {
+pub(super) fn value<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, Value> {
     if s.starts_with('"') {
         return Ok(Value::Text(quoted(s)?));
     }
@@ -215,7 +223,7 @@ pub(super) fn value(s: &str) -> Read<'_, Value> {
         return Ok(Value::TruePeak(unit(s, "dBTP")?));
     }
     if s.ends_with('s') && s.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+') {
-        return Ok(Value::Seconds(signed_time(s)?));
+        return Ok(Value::Seconds(signed_time(lengths, s)?));
     }
     if let Ok(n) = number(s) {
         return Ok(Value::Number(n));
@@ -226,6 +234,7 @@ pub(super) fn value(s: &str) -> Read<'_, Value> {
     Ok(Value::Symbol(name(s)?))
 }
 pub(super) fn attributes<'s>(
+    lengths: &mut LengthSpellings,
     body: &'s str,
     sep: char,
 ) -> Read<'s, Vec<(ParameterIdentity, Value)>> {
@@ -246,7 +255,7 @@ pub(super) fn attributes<'s>(
             && !v.starts_with('"')
             && let Some((gain, freq)) = v.split_once('@')
         {
-            let frequency = value(freq)?;
+            let frequency = value(lengths, freq)?;
             if !matches!(frequency, Value::Hertz(_) | Value::Kilohertz(_)) {
                 return Err(expected(freq, "a frequency"));
             }
@@ -260,7 +269,7 @@ pub(super) fn attributes<'s>(
         {
             Value::Ratio(positive(a)?, positive(b)?)
         } else {
-            value(v)?
+            value(lengths, v)?
         };
         result.push((key, val));
     }

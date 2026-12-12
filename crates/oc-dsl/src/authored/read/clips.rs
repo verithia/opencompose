@@ -116,7 +116,7 @@ impl Reader {
             trim: f.get("trim", level)?,
             take_group: f.get("take_group", name)?,
             take: f.get("take", integer)?,
-            stereo_offset: f.get("stereo_offset", signed_time)?,
+            stereo_offset: f.get("stereo_offset", |s| signed_time(&mut self.lengths, s))?,
             muted: f.flag("mute")?,
         };
         f.finish()?;
@@ -155,7 +155,12 @@ impl Reader {
         let authored_length = f.get("length", |v| self.musical(v))?;
         let color = f.get("color", quoted)?;
         let content = if let Some(sample) = f.get("sample", quoted)? {
-            ClipContent::Sample(Box::new(samples::sample(sample, &mut f, rows)?))
+            ClipContent::Sample(Box::new(samples::sample(
+                &mut self.lengths,
+                sample,
+                &mut f,
+                rows,
+            )?))
         } else if let Some(target) = f.get("automation", address)? {
             ClipContent::Automation(Box::new(self.automation(target, &mut f, rows)?))
         } else {

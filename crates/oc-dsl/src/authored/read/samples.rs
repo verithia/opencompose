@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) fn sample<'s>(
+    lengths: &mut LengthSpellings,
     sample: String,
     f: &mut Fields<'s>,
     rows: Vec<&Line<'s>>,
@@ -20,7 +21,7 @@ pub(super) fn sample<'s>(
                         .try_into()
                         .map_err(|_| expected(point.text, "a gain point"))?;
                     gain_envelope.push(GainPoint {
-                        at: source_time(pos)?,
+                        at: source_time(lengths, pos)?,
                         level: level(gain)?,
                     });
                 }
@@ -30,7 +31,7 @@ pub(super) fn sample<'s>(
                 let mut notes = vec![];
                 for child in &row.children {
                     if child.text.starts_with('@') {
-                        notes.push(note(leaf(child)?)?)
+                        notes.push(note(lengths, leaf(child)?)?)
                     } else {
                         f.add(leaf(child)?)?
                     }
@@ -53,8 +54,8 @@ pub(super) fn sample<'s>(
                     reference: f.get("reference", name)?,
                     cap: f.get("cap", cents)?,
                     window: f.get("window", cents)?,
-                    max_move: f.get("max_move", seconds)?,
-                    settings: settings(&mut f)?,
+                    max_move: f.get("max_move", |s| seconds(lengths, s))?,
+                    settings: settings(lengths, &mut f)?,
                     notes,
                 });
                 f.finish()?;
@@ -77,8 +78,8 @@ pub(super) fn sample<'s>(
                     .split_once("->")
                     .ok_or_else(|| expected(s, "a warp point"))?;
                 warp.push(WarpPoint {
-                    source: seconds(a.trim())?,
-                    destination: seconds(b.trim())?,
+                    source: seconds(lengths, a.trim())?,
+                    destination: seconds(lengths, b.trim())?,
                 });
             }
             _ => return Err(reject(head)),
@@ -87,7 +88,7 @@ pub(super) fn sample<'s>(
     Ok(SampleClip {
         sample,
         mix: mixer::mix(f)?,
-        source_range: f.get("source_range", source_range)?,
+        source_range: f.get("source_range", |s| source_range(lengths, s))?,
         gain: f.get("gain", level)?,
         gain_envelope,
         speed: f.get("speed", positive)?,
@@ -107,19 +108,20 @@ pub(super) fn sample<'s>(
     })
 }
 
-fn source_time(s: &str) -> Read<'_, ExactDecimal> {
+fn source_time<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, ExactDecimal> {
     seconds(
+        lengths,
         s.strip_prefix('@')
             .ok_or_else(|| expected(s, "@source time"))?,
     )
 }
-fn source_range(s: &str) -> Read<'_, SourceRange> {
+fn source_range<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, SourceRange> {
     let (a, b) = wrapped(s, '[', ']')?
         .split_once(" - ")
         .ok_or_else(|| expected(s, "a source range"))?;
     let range = SourceRange {
-        start: seconds(a)?,
-        end: seconds(b)?,
+        start: seconds(lengths, a)?,
+        end: seconds(lengths, b)?,
     };
     if range
         .end
@@ -134,10 +136,10 @@ fn source_range(s: &str) -> Read<'_, SourceRange> {
 fn cents(s: &str) -> Read<'_, f64> {
     unit(s, "ct")
 }
-fn settings<'s>(f: &mut Fields<'s>) -> Read<'s, TuneSettings> {
+fn settings<'s>(lengths: &mut LengthSpellings, f: &mut Fields<'s>) -> Read<'s, TuneSettings> {
     Ok(TuneSettings {
         amount: f.get("amount", percent)?,
-        retune: f.get("retune", seconds)?,
+        retune: f.get("retune", |s| seconds(lengths, s))?,
         formant: f.get("formant", cents)?,
         vibrato: f.get("vibrato", |v| match v {
             "preserve" => Ok(VocalVibratoMode::Preserve),
@@ -147,9 +149,9 @@ fn settings<'s>(f: &mut Fields<'s>) -> Read<'s, TuneSettings> {
         })?,
     })
 }
-fn note(s: &str) -> Read<'_, TuneNote> {
+fn note<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, TuneNote> {
     let tokens = split(s, ' ');
-    let at = source_time(tokens[0])?;
+    let at = source_time(lengths, tokens[0])?;
     let mut parts = &tokens[1..];
     let target = if let [first, rest @ ..] = parts
         && !first.contains('=')
@@ -170,8 +172,8 @@ fn note(s: &str) -> Read<'_, TuneNote> {
     let note = TuneNote {
         at,
         target,
-        settings: settings(&mut f)?,
-        start: f.get("start", signed_time)?,
+        settings: settings(lengths, &mut f)?,
+        start: f.get("start", |s| signed_time(lengths, s))?,
         length: f.get("length", positive)?,
         bypass: f.get("bypass", boolean)?,
     };

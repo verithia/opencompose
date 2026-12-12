@@ -46,6 +46,8 @@ impl Reader {
                 let length = self.timed(token, |_, hits| {
                     position::parse_event_duration_inner(token, hits)
                 })?;
+                self.lengths
+                    .remember_event(length.quarters, length.authored.as_deref().unwrap_or(token));
                 Some(length.quarters)
             } else {
                 None
@@ -75,8 +77,10 @@ impl Reader {
                     dynamics,
                     velocity,
                     articulation: attrs.get("articulation", name)?,
-                    bend: attrs.get("bend", bend)?,
-                    expression: attrs.get("expression", expression)?.unwrap_or_default(),
+                    bend: attrs.get("bend", |s| bend(&mut self.lengths, s))?,
+                    expression: attrs
+                        .get("expression", |s| expression(&mut self.lengths, s))?
+                        .unwrap_or_default(),
                 };
                 attrs.finish()?;
                 let members = if head.starts_with('[') {
@@ -134,9 +138,9 @@ impl Reader {
                 return Err(expected(head, "@position or a fixed step"));
             }
             let value = if pitch {
-                bend(head)?
+                bend(&mut self.lengths, head)?
             } else {
-                numeric_value(head)?
+                numeric_value(&mut self.lengths, head)?
             };
             let mut attrs = Fields::attributes(parts)?;
             let mut bezier_shape = attrs.get("bezier", bezier)?;
@@ -166,45 +170,45 @@ impl Reader {
             target,
             step,
             points,
-            smoothing: f.get("smoothing", seconds)?,
+            smoothing: f.get("smoothing", |s| seconds(&mut self.lengths, s))?,
             hold: f.flag("hold")?,
             mode: f.get("mode", |v| {
                 LaneMode::from_keyword(v).ok_or_else(|| reject(v))
             })?,
             period: f.get("period", |v| self.duration(v))?,
-            amount: f.get("amount", numeric_value)?,
+            amount: f.get("amount", |s| numeric_value(&mut self.lengths, s))?,
         })
     }
 }
 
-fn bend(s: &str) -> Read<'_, Value> {
-    let val = value(s)?;
+fn bend<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, Value> {
+    let val = value(lengths, s)?;
     if matches!(val, Value::Cents(_) | Value::Semitones(_)) {
         Ok(val)
     } else {
         Err(expected(s, "a bend in st or ct"))
     }
 }
-pub(super) fn numeric_value(s: &str) -> Read<'_, Value> {
-    match value(s)? {
+pub(super) fn numeric_value<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, Value> {
+    match value(lengths, s)? {
         Value::Text(_) | Value::Symbol(_) | Value::Bool(_) => Err(expected(s, "a numeric value")),
         n => Ok(n),
     }
 }
-fn expression(s: &str) -> Read<'_, Vec<Expression>> {
+fn expression<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, Vec<Expression>> {
     let mut result = vec![];
     for item in split(wrapped(s, '{', '}')?, ',') {
         let (k, v) = item
             .split_once(':')
             .ok_or_else(|| expected(item, "an expression curve"))?;
         let (before, after) = if let Some((a, b)) = v.split_once("->") {
-            (a, Some(value(b.trim())?))
+            (a, Some(value(lengths, b.trim())?))
         } else {
             (v, None)
         };
         result.push(Expression {
             parameter: name(k.trim())?,
-            from: value(before.trim())?,
+            from: value(lengths, before.trim())?,
             to: after,
         });
     }
