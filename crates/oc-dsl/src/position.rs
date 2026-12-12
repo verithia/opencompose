@@ -2499,6 +2499,14 @@ pub(crate) fn parse_event_duration_inner(
     token: &str,
     warnings: &mut Vec<WarningHit>,
 ) -> Result<LengthValue, PositionError> {
+    parse_event_duration_bounded(token, warnings, usize::MAX)
+}
+
+pub(crate) fn parse_event_duration_bounded(
+    token: &str,
+    warnings: &mut Vec<WarningHit>,
+    remaining: usize,
+) -> Result<LengthValue, PositionError> {
     let mut cursor = 0_usize;
     let mut total = Rational::zero();
     let mut authored = token.to_string();
@@ -2575,6 +2583,11 @@ pub(crate) fn parse_event_duration_inner(
             }
         }
         let term = parse_duration_atom(token, cursor, warnings)?;
+        // Tied atoms share a token. Stop before collecting warnings for
+        // the rest of the tie and leave the first excess location intact.
+        if let Some(hit) = warnings.get(remaining) {
+            return Err(PositionError::new(hit.offset, "diagnostic budget exceeded"));
+        }
         if let Some(normalized) = &term.normalized {
             edits.push((term.start, term.end, normalized.clone()));
         }

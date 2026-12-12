@@ -100,7 +100,11 @@ impl Reader {
         parse: impl FnOnce(&Self, &mut Vec<WarningHit>) -> Result<T, position::PositionError>,
     ) -> Read<'s, T> {
         let mut hits = vec![];
-        let result = parse(self, &mut hits).map_err(|e| Issue(token, D::Position(e.message)))?;
+        let result = parse(self, &mut hits);
+        if let Some(hit) = hits.get(MAX_DIAGNOSTICS - self.warnings.len()) {
+            return Err(Issue(&token[hit.offset..hit.offset + hit.length], D::Limit));
+        }
+        let result = result.map_err(|e| Issue(token, D::Position(e.message)))?;
         let offset = token.as_ptr() as usize - self.base;
         self.warnings.extend(hits.into_iter().map(|mut hit| {
             hit.offset += offset;

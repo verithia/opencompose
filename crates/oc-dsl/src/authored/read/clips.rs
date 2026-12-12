@@ -157,6 +157,7 @@ impl Reader {
         let content = if let Some(sample) = f.get("sample", quoted)? {
             ClipContent::Sample(Box::new(samples::sample(
                 &mut self.lengths,
+                &mut self.edges,
                 sample,
                 &mut f,
                 rows,
@@ -240,7 +241,7 @@ impl Reader {
                     events.push(child)
                 }
             }
-            let mix = mixer::mix(&mut f)?;
+            let mix = mixer::mix(&mut self.edges, &mut f)?;
             match split(head, '.').as_slice() {
                 [n] => {
                     let n = name(n)?;

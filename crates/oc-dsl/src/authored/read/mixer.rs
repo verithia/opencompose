@@ -1,13 +1,18 @@
 use super::*;
 
-pub(super) fn mix<'a>(f: &mut Fields<'a>) -> Read<'a, OutputMix> {
+pub(super) fn mix<'a>(edges: &mut bounds::Edges, f: &mut Fields<'a>) -> Read<'a, OutputMix> {
     Ok(OutputMix {
         gain: f.aliases(&["vol", "volume"], level)?,
         pan: f.get("pan", pan)?,
         routes: match f.get("routes", list)? {
             None => AuthoredRoutes::Omitted,
             Some(items) => {
-                AuthoredRoutes::Explicit(items.into_iter().map(route).collect::<Read<_>>()?)
+                let mut routes = Vec::new();
+                for item in items {
+                    edges.charge(item)?;
+                    routes.push(route(item)?);
+                }
+                AuthoredRoutes::Explicit(routes)
             }
         },
     })
@@ -280,7 +285,7 @@ impl Reader {
             id: BusId(self.id(line)),
             name,
             muted: f.flag("mute")?,
-            mix: mix(&mut f)?,
+            mix: mix(&mut self.edges, &mut f)?,
             effects,
         };
         f.finish()?;
@@ -318,12 +323,17 @@ pub(super) fn source<'s>(
     f.finish()?;
     Ok(source)
 }
-pub(super) fn link<'s>(lengths: &mut LengthSpellings, line: &Line<'s>) -> Read<'s, ControlLink> {
+pub(super) fn link<'s>(
+    lengths: &mut LengthSpellings,
+    edges: &mut bounds::Edges,
+    line: &Line<'s>,
+) -> Read<'s, ControlLink> {
     let (n, props) = named(line.text)?;
     let mut f = Fields::new(props)?;
     let mut targets = vec![];
     for child in &line.children {
         if let Some(body) = child.text.strip_prefix("->") {
+            edges.charge(child.text)?;
             let mut row = Fields::new(Some(body.trim()))?;
             for item in &child.children {
                 row.add(leaf(item)?)?

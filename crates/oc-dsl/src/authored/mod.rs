@@ -701,7 +701,7 @@ mod resolve;
 pub use resolve::*;
 mod read;
 mod syntax;
-pub use read::{parse, parse_document, parse_with_limits};
+pub use read::{parse, parse_bytes, parse_document, parse_with_limits};
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
 pub use write::serialize;
@@ -758,3 +758,6 @@ fn valid_pan(value: f64) -> bool {
 
 #[cfg(all(test, feature = "perf-tests"))]
 mod perf;
+
+mod bounds;
+pub use bounds::{MAX_EDGES, MAX_GROUPS, MAX_LINE_BYTES};

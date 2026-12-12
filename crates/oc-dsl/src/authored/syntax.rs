@@ -45,6 +45,8 @@ pub enum DiagnosticKind {
     },
     #[error("source limit exceeded")]
     Limit,
+    #[error("invalid UTF-8 text")]
+    InvalidUtf8,
     #[error("invalid indentation")]
     Indentation,
     #[error("unbalanced delimiters or quote")]
@@ -163,13 +165,17 @@ pub(super) fn reject(token: &str) -> Issue<'_> {
 }
 
 pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_>> {
-    let map = SourceMap::new(source, limits).map_err(|_| Issue(&source[..0], D::Limit))?;
+    let bytes = limits.max_source_bytes();
+    if source.len() > bytes {
+        let excess =
+            &source[source.floor_char_boundary(bytes)..source.ceil_char_boundary(bytes + 1)];
+        return Err(Issue(excess, D::Limit));
+    }
+    let entries = limits.max_map_entries.min(limits.max_parse_nodes);
     let mut comments = vec![];
     let mut lines = vec![];
     for raw in source.lines() {
-        if raw.len() > 65536
-            || lines.len() + comments.len() >= limits.max_map_entries.min(limits.max_parse_nodes)
-        {
+        if raw.len() > super::MAX_LINE_BYTES {
             return Err(Issue(raw, D::Limit));
         }
         let mut end = raw.len();
@@ -194,10 +200,12 @@ pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_
             }
             if raw[i..].starts_with("//") {
                 end = i;
-                comments.push(span(source, &raw[i..]));
                 break;
             }
             match ch {
+                '(' | '[' | '{' if stack.len() >= limits.max_parse_depth => {
+                    return Err(Issue(&raw[i..i + 1], D::Limit));
+                }
                 '(' => stack.push(')'),
                 '[' => stack.push(']'),
                 '{' => stack.push('}'),
@@ -206,18 +214,25 @@ pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_
                 }
                 _ => {}
             }
-            if stack.len() > limits.max_parse_depth {
-                return Err(Issue(raw, D::Limit));
-            }
         }
         let text = raw[..end].trim();
         if quote || !stack.is_empty() {
             return Err(Issue(text, D::Delimiter));
         }
         if !text.is_empty() {
+            if lines.len() + comments.len() >= entries {
+                return Err(Issue(text, D::Limit));
+            }
             lines.push((raw.len() - raw.trim_start().len(), text));
         }
+        if end < raw.len() {
+            if lines.len() + comments.len() >= entries {
+                return Err(Issue(&raw[end..], D::Limit));
+            }
+            comments.push(span(source, &raw[end..]));
+        }
     }
+    let map = SourceMap::new(source, limits).map_err(|_| Issue(&source[..0], D::Limit))?;
     let mut input = lines.as_slice();
     let blocks = level(source, &mut input, 0, limits.max_parse_depth.min(64))?;
     Ok(SourceTree {
@@ -262,10 +277,14 @@ fn level<'s>(
 /// The scanner has already checked pairs. Delimiters inside quotes and
 /// nested maps, chords and selectors never split an enclosing property list.
 pub(super) fn split(s: &str, sep: char) -> Vec<&str> {
+    split_tokens(s, sep).collect()
+}
+
+fn split_tokens(s: &str, sep: char) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut escape = false;
     let mut depth = 0i32;
-    s.split(|c: char| {
+    s.split(move |c: char| {
         if escape {
             escape = false;
             return false;
@@ -289,8 +308,7 @@ pub(super) fn split(s: &str, sep: char) -> Vec<&str> {
         depth == 0 && (c == sep || (sep == ' ' && c == '\t'))
     })
     .map(str::trim)
-    .filter(|part| sep != ' ' || !part.is_empty())
-    .collect()
+    .filter(move |part| sep != ' ' || !part.is_empty())
 }
 
 pub(super) fn header(s: &str) -> Read<'_, (&str, Option<&str>)> {
@@ -307,13 +325,9 @@ pub(super) fn wrapped(s: &str, open: char, close: char) -> Read<'_, &str> {
         .map(str::trim)
         .ok_or_else(|| expected(s, "a delimited list"))
 }
-pub(super) fn list(s: &str) -> Read<'_, Vec<&str>> {
+pub(super) fn list(s: &str) -> Read<'_, impl Iterator<Item = &str>> {
     let body = wrapped(s, '[', ']')?;
-    Ok(if body.is_empty() {
-        vec![]
-    } else {
-        split(body, ',')
-    })
+    Ok(split_tokens(body, ',').filter(move |_| !body.is_empty()))
 }
 
 pub(super) fn name(s: &str) -> Read<'_, String> {

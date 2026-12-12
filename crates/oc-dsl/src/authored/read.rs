@@ -20,6 +20,19 @@ mod samples;
 mod values;
 use values::*;
 
+/// Check the wire size before UTF-8 decoding. A malformed byte sequence
+/// points to the end of the valid prefix, including on truncated input.
+pub fn parse_bytes(bytes: &[u8], limits: SourceLimits) -> Result<Document<'_>, Diagnostic> {
+    if bytes.len() > limits.max_source_bytes() {
+        return Err(Issue("", D::Limit).locate(""));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|err| {
+        let prefix = std::str::from_utf8(&bytes[..err.valid_up_to()]).expect("valid UTF-8 prefix");
+        Issue(&prefix[prefix.len()..], D::InvalidUtf8).locate(prefix)
+    })?;
+    parse_with_limits(text, limits)
+}
+
 pub fn parse(source: &str) -> Result<Project, Diagnostic> {
     Ok(parse_document(source)?.project)
 }
@@ -30,6 +43,7 @@ pub fn parse_with_limits(text: &str, limits: SourceLimits) -> Result<Document<'_
     let source = scan(text, limits).map_err(|e| e.locate(text, &[]))?;
     let mut reader = Reader {
         base: text.as_ptr() as usize,
+        edges: bounds::Edges::new(limits.max_parse_nodes),
         ..Reader::default()
     };
     let project = reader
@@ -50,6 +64,7 @@ struct Reader {
     timeline: ClockBuilder,
     lengths: LengthSpellings,
     base: usize,
+    edges: bounds::Edges,
     warnings: Vec<WarningHit>,
     lines: Vec<crate::source_map::ByteSpan>,
     clips: HashMap<String, ClipId>,
@@ -86,7 +101,12 @@ impl Reader {
                 "@section" | "@marker" => sections.push(line),
                 "@clip" | "@pattern" | "@phrase" => clips.push(line),
                 "@track" => tracks.push(line),
-                "@group" => groups.push(line),
+                "@group" => {
+                    if groups.len() >= MAX_GROUPS {
+                        return Err(Issue(keyword, D::Limit));
+                    }
+                    groups.push(line);
+                }
                 "@preset" | "@kit" => presets.push(line),
                 "@bus" => buses.push(line),
                 "@master" if master.is_none() => master = Some(line),
@@ -94,7 +114,11 @@ impl Reader {
                     .controls
                     .sources
                     .push(mixer::source(&mut self.lengths, line)?),
-                "@control_link" => p.controls.links.push(mixer::link(&mut self.lengths, line)?),
+                "@control_link" => {
+                    p.controls
+                        .links
+                        .push(mixer::link(&mut self.lengths, &mut self.edges, line)?)
+                }
                 "@project" | "@master" | "@ocp" => return Err(duplicate(keyword)),
                 _ => return Err(reject(s)),
             }
@@ -155,6 +179,7 @@ impl Reader {
             let mut members = vec![];
             let mut seen = HashSet::new();
             for symbol in list(fields.required("members", line.text)?)? {
+                self.edges.charge(symbol)?;
                 let id = *self
                     .placements
                     .get(&name(symbol)?)

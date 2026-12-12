@@ -163,6 +163,14 @@ pub struct SourceLimits {
     pub max_map_entries: usize,
     pub max_index_entries: usize,
 }
+impl SourceLimits {
+    pub(crate) fn max_source_bytes(self) -> usize {
+        self.document
+            .max_encoded_bytes
+            .min(self.document.max_decoded_bytes)
+    }
+}
+
 impl Default for SourceLimits {
     fn default() -> Self {
         Self {
@@ -255,9 +263,7 @@ fn advance_position(
 impl SourceMap {
     /// Build a map and its sparse position checkpoints.
     pub(crate) fn new(source: &str, limits: SourceLimits) -> Result<Self, SourceMapError> {
-        if source.len() > limits.document.max_encoded_bytes
-            || source.len() > limits.document.max_decoded_bytes
-        {
+        if source.len() > limits.max_source_bytes() {
             return Err(SourceMapError::SourceLimit);
         }
         let mut checkpoints = Vec::new();
