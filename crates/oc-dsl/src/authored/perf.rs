@@ -23,26 +23,25 @@ fn session(rows: usize) -> String {
     text
 }
 
+fn elapsed<T>(run: impl FnOnce() -> T) -> Duration {
+    let start = Instant::now();
+    let result = black_box(run());
+    let duration = start.elapsed();
+    drop(result);
+    duration
+}
+
 fn median<T>(mut run: impl FnMut() -> T) -> Duration {
     black_box(run());
     let mut samples = [Duration::ZERO; 7];
     for sample in &mut samples {
-        let start = Instant::now();
-        let result = black_box(run());
-        *sample = start.elapsed();
-        drop(result);
+        *sample = elapsed(&mut run);
     }
     samples.sort_unstable();
     samples[samples.len() / 2]
 }
 
-struct Timings {
-    parse: Duration,
-    session: Duration,
-    semantic: Duration,
-}
-
-fn measure(name: &str, text: &str) -> Timings {
+fn measure(name: &str, text: &str) {
     let doc = parse_document(text).unwrap();
     let p = &doc.project;
     let parse = median(|| parse_document(black_box(text)).unwrap());
@@ -59,20 +58,16 @@ fn measure(name: &str, text: &str) -> Timings {
     let semantic = median(|| validate(black_box(&doc)));
     let resolve = median(|| black_box(p).resolve_schedule().unwrap());
     let format = median(|| serialize(black_box(p)));
+    let checked = median(|| serialize_checked(black_box(p)).unwrap());
     println!(
-        "warm median of 7, {name} / {} bytes: parse+map {parse:?} (map alone {map:?}), resolve schedule {resolve:?}, session checks {session:?}, semantic validation {semantic:?}, format {format:?}",
+        "warm median of 7, {name} / {} bytes: parse+map {parse:?} (map alone {map:?}), resolve schedule {resolve:?}, session checks {session:?}, semantic validation {semantic:?}, format {format:?}, format with readback {checked:?}",
         text.len()
     );
-    Timings {
-        parse,
-        session,
-        semantic,
-    }
 }
 
-fn generated(rows: usize) -> Timings {
+fn generated(rows: usize) {
     let text = session(rows);
-    let timings = measure(&format!("{rows} tracks / {} notes", rows * 64), &text);
+    measure(&format!("{rows} tracks / {} notes", rows * 64), &text);
     let session = EditSession::open(&text, Default::default()).unwrap();
     let doc = session.document();
     let p = &doc.project;
@@ -116,16 +111,94 @@ fn generated(rows: usize) -> Timings {
             assert!(incremental < edit);
         }
     }
-    timings
+}
+
+// Keep the two sizes adjacent so a change in CPU load affects both
+// measurements. Alternate which size runs first.
+fn growth<T>(stage: &str, medium: impl Fn() -> T, large: impl Fn() -> T) {
+    black_box(medium());
+    black_box(large());
+    let mut ratios = [0.0; 7];
+    for (i, ratio) in ratios.iter_mut().enumerate() {
+        let (a, b) = if i % 2 == 0 {
+            (elapsed(&medium), elapsed(&large))
+        } else {
+            let b = elapsed(&large);
+            (elapsed(&medium), b)
+        };
+        *ratio = b.as_secs_f64() / a.as_secs_f64();
+    }
+    ratios.sort_by(f64::total_cmp);
+    let ratio = ratios[ratios.len() / 2];
+    println!("{stage}: 4x notes, median paired time ratio {ratio:.2}");
+    assert!(
+        ratio <= 10.,
+        "{stage} growth exceeded the budget: {ratios:?}"
+    );
 }
 
 #[test]
 fn authored_session_growth() {
-    generated(1);
-    let medium = generated(16);
-    let large = generated(64);
-    // Four times the notes, placements and groups share the score growth budget.
-    assert!(large.parse <= medium.parse * 10);
-    assert!(large.session <= medium.session * 10);
-    assert!(large.semantic <= medium.semantic * 10);
+    for rows in [1, 16, 64] {
+        generated(rows);
+    }
+    let medium = session(16);
+    let large = session(64);
+    growth(
+        "parse",
+        || parse_document(&medium).unwrap(),
+        || parse_document(&large).unwrap(),
+    );
+    let medium = parse_document(&medium).unwrap();
+    let large = parse_document(&large).unwrap();
+    growth(
+        "session",
+        || medium.project.check_session().unwrap(),
+        || large.project.check_session().unwrap(),
+    );
+    growth("semantic", || validate(&medium), || validate(&large));
+}
+
+fn kit(size: usize) -> String {
+    let mut text = String::from("@kit drums\n");
+    for n in 0..size {
+        writeln!(text, "  pad k{n} | note: 60").unwrap();
+    }
+    text.push_str("@clip beat\n  - d | preset: drums\n");
+    for _ in 0..size {
+        writeln!(text, "    k{} q", size - 1).unwrap();
+    }
+    text
+}
+
+fn scoped_routes(size: usize) -> String {
+    let mut text = String::from(
+        "@preset p | source: builtin\n  effects:\n    - compression: ratio=2:1\n@clip c\n  - x | preset: p\n    C4 q\n@track row\n",
+    );
+    for n in 0..size {
+        writeln!(text, "  clip: c [{n}q - {}q], name: take{n}", n + 1).unwrap();
+    }
+    for n in 0..size {
+        writeln!(
+            text,
+            "@bus b{n} | routes: [clip(c).x.out(main).fx1.sidechain1: {{scope: placement(take{})}}]",
+            size - 1
+        ).unwrap();
+    }
+    text
+}
+
+#[test]
+fn repeated_validation_lookups() {
+    for size in [1024, 4096] {
+        for (case, text) in [
+            ("kit pads and hits", kit(size)),
+            ("placements and scoped routes", scoped_routes(size)),
+        ] {
+            let doc = parse_document(&text).unwrap();
+            assert_eq!(validate(&doc).first(), None);
+            let time = median(|| validate(black_box(&doc)));
+            println!("warm median of 7, {size} {case}, semantic validation {time:?}");
+        }
+    }
 }
