@@ -744,6 +744,14 @@ pub mod validation;
 pub const MAX_DIAGNOSTICS: usize = 4096;
 pub use validation::validate;
 
+/// Resolve a declared OpenSynth key for receiver comparisons. Aliases and
+/// equivalent family indices share a key. Keep the original spelling in
+/// authored data. Unknown keys and other devices need their own resolution.
+pub fn synth_receiver_key(key: &str) -> Option<String> {
+    let mut key = key.to_owned();
+    synth_control::bind(&mut key).then_some(key)
+}
+
 fn valid_pan(value: f64) -> bool {
     (-1.0..=1.0).contains(&value)
 }

@@ -190,3 +190,21 @@ fn unison_voice_count_keeps_the_existing_playback_boundary() {
         "osc.a.unison"
     );
 }
+
+#[test]
+fn synth_receiver_keys_resolve_only_declared_identities() {
+    for (alias, key) in [
+        ("sustain", "amp.sustain"),
+        ("unison.detune", "osc.a.detune"),
+        ("osc.b.detune", "osc.b.detune"),
+        ("osc.c.detune", "osc.c.detune"),
+        ("mod.01.amount", "mod.1.amount"),
+        ("mpe_first_channel", "mpe.lower_first"),
+    ] {
+        assert_eq!(synth_receiver_key(alias).as_deref(), Some(key));
+        assert_eq!(synth_receiver_key(key).as_deref(), Some(key));
+    }
+    for unknown in ["foreign.gain", "mod.65.amount", "pitch_bend"] {
+        assert_eq!(synth_receiver_key(unknown), None);
+    }
+}
