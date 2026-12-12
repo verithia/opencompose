@@ -37,6 +37,50 @@ Choose one suffix. An explicit total stays fixed when you edit the pass length. 
 
 Name each placement you want to group. Selection always travels with the group. The default links are move and duplicate. Include `range` to link boundary edits. A group creates no audio connection. To repeat a section containing several placements, duplicate those placements together. To vary one use of a shared clip, give that placement its own copy of the definition.
 
+## Split and trim without losing the source
+
+Suppose `walk` lasts 4q and its placement lasts 9q. The arrangement plays two full passes and one quarter of a third. To edit the second pass separately, split at 4q. The left use ends after 4q and the right starts from the same source position for 5q in total.
+
+```ocp
+@track "Bass"
+  clip: walk [0 - 4], name: opening
+  clip: walk [4 - 8], name: reply, loop: 5q
+```
+
+A cut at 3q would need to play the remaining quarter first, then restart at zero. One placement has only one offset. If the editor rejects this split, cut at the next wrap first. Remove a crossfade before splitting. Check sidechain routes scoped to the original placement and decide which part should feed the detector.
+
+Split inside a long note and each half gets a separate event window. An attack may sound again at the seam. The two placements share one definition. Fade-in stays at the outer start and fade-out at the outer end. To make an independent variation, copy the definition before changing any notes.
+
+An elapsed offset follows the tempo map when trimming. If the first two quarters run at 120 and the next two at 60, trimming 4q removes three seconds. A recording that already skipped one second now begins four seconds into the audio.
+
 ## Mapped time seen by plugins
 
 Placements keep their project times. The project tempo and meter determine bar boundaries. A transport loop wraps playback without changing placement lengths or adding plays to the file. See [Markers and the loop region](manual/markers.md).
+
+Hosted instruments and effects receive one clock context per `process` call,
+offline and in streaming playback. The renderer splits a block at the next
+authored tempo or meter change. While a map is active it also splits
+instruments at the 128-frame source quantum, and effects at every 1024th frame
+of the timeline, so an effect sees the same calls in an offline pass as in
+streaming chunks. No call spans a change, and a split never drops or repeats a
+frame. A change exactly on a block boundary starts the next call. A change on
+the first frame of a block applies to that call.
+
+The values passed to a plugin follow one convention:
+
+- PPQ is quarter notes since the start of the written timeline. It is
+  continuous across tempo changes, so a plugin never sees it jump: the frame
+  where a change lands belongs to the new tempo, and the PPQ accumulated before
+  it stays as integrated.
+- A beat is the meter's denominator note. In 4/4 one beat is a quarter note; in
+  6/8 it is an eighth note. Musical position queries derive beat boundaries and
+  the measure downbeat from the meter in force.
+- The bar number is zero-based on the host side (a plugin sees the first bar as
+  0) and counts on across meter changes. A meter change always starts a bar, so
+  bars never merge or restart at the change.
+- The measure downbeat is the quarter-note position of the current bar's first
+  beat. When a new meter starts, it moves to the authored change point.
+
+The same snapshots feed CLAP transport events, the VST3 process context and
+AUv2 host callbacks. A tempo-synced delay, LFO or arpeggiator therefore computes
+the same time in every hosted format, offline and in streaming playback.
