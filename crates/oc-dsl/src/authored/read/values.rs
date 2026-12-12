@@ -116,7 +116,13 @@ impl Reader {
         let token = s
             .strip_prefix('@')
             .ok_or_else(|| expected(s, "@position"))?;
-        self.timed(token, |reader, hits| {
+        if context == PositionContext::Clip
+            && let Some(p) = self.local.get(token)
+        {
+            return Ok(p.clone());
+        }
+        let before = self.warnings.len();
+        let p = self.timed(token, |reader, hits| {
             if context == PositionContext::Project {
                 position::parse_position_cached(
                     token,
@@ -128,7 +134,17 @@ impl Reader {
             } else {
                 position::parse_position_inner(token, context, None, hits)
             }
-        })
+        })?;
+        // Only short, context-free spellings without per-occurrence hints
+        // can be replayed without clock or source-location dependencies.
+        if context == PositionContext::Clip
+            && self.warnings.len() == before
+            && token.len() <= 32
+            && self.local.len() < CACHED_POSITIONS
+        {
+            self.local.insert(token.to_owned(), p.clone());
+        }
+        Ok(p)
     }
 }
 pub(super) fn seconds<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, ExactDecimal> {
@@ -288,4 +304,26 @@ pub(super) fn selector(s: &str) -> Read<'_, OutputSelector> {
 }
 pub(super) fn address(s: &str) -> Read<'_, Address> {
     address::parse_address(s).map_err(|e| Issue(s, D::Address(e.kind)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_clip_positions_keep_each_warning_and_exclude_project_time() {
+        let text = "@clip c\n  - lead | preset: p\n    @1/129q C4\n    @1/129q E4\n    @32th G4\n    @32th A4";
+        let doc = parse_document(text).unwrap();
+        let offsets: Vec<_> = doc.warnings.iter().map(|w| w.span.start()).collect();
+        assert_eq!(
+            offsets,
+            [text.find("1/129q").unwrap(), text.rfind("1/129q").unwrap()]
+        );
+        let mut reader = Reader::default();
+        reader.at("@1q", PositionContext::Clip).unwrap();
+        reader.at("@2q", PositionContext::Project).unwrap();
+        assert_eq!(reader.local.len(), 1);
+        assert!(reader.local.contains_key("1q"));
+        assert_eq!(serialize(&doc.project).matches("@32nd").count(), 2);
+    }
 }

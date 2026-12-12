@@ -86,6 +86,7 @@ impl Project {
     }
     pub(super) fn checked_last_id(&self) -> Result<u64, &'static str> {
         self.check_clock()?;
+        let mut positions = read::LocalPositions::default();
         let lengths = &self.length_spellings;
         let mut ids = Ids::default();
         let mut names = HashSet::new();
@@ -203,6 +204,9 @@ impl Project {
                         }
                         for event in &d.events {
                             ids.add(event.id.0)?;
+                            if let Some(p) = &event.position {
+                                positions.check(p)?;
+                            }
                             lengths.event_fields(event)?;
                         }
                     }
@@ -242,7 +246,7 @@ impl Project {
                     for point in &a.points {
                         ids.add(point.id.0)?;
                         if let Some(p) = &point.position {
-                            read::check_local(p)?;
+                            positions.check(p)?;
                         } else if a.step == StepMode::Follow {
                             return Err("automation point without position or step");
                         }
@@ -422,9 +426,6 @@ impl LengthSpellings {
         Ok(())
     }
     fn event_fields(&self, event: &InstrumentEvent) -> Check {
-        if let Some(p) = &event.position {
-            read::check_local(p)?;
-        }
         let duration = match &event.kind {
             EventKind::Notes {
                 pitches,

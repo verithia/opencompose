@@ -50,12 +50,15 @@ fn measure(rows: usize) -> Timings {
     let map =
         median(|| crate::source_map::SourceMap::new(black_box(&text), Default::default()).unwrap());
     let local = median(|| {
+        let mut positions = read::LocalPositions::default();
         for clip in &p.clips {
             let ClipContent::Instrument(c) = &clip.content else {
                 unreachable!()
             };
             for event in &c.instruments[0].events {
-                read::check_local(black_box(event.position.as_ref().unwrap())).unwrap();
+                positions
+                    .check(black_box(event.position.as_ref().unwrap()))
+                    .unwrap();
             }
         }
     });

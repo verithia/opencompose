@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 mod clips;
 mod snapshot;
-pub(super) use snapshot::check_local;
+pub(super) use snapshot::LocalPositions;
 mod events;
 mod mixer;
 mod samples;
@@ -58,8 +58,11 @@ pub fn parse_with_limits(text: &str, limits: SourceLimits) -> Result<Document<'_
     })
 }
 
+const CACHED_POSITIONS: usize = 256;
+
 #[derive(Default)]
 struct Reader {
+    local: HashMap<String, Position>,
     clock: ProjectProperties,
     timeline: ClockBuilder,
     lengths: LengthSpellings,
