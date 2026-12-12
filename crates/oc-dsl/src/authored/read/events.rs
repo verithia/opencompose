@@ -166,19 +166,88 @@ impl Reader {
             });
             attrs.finish()?;
         }
+        let mode = f.take("mode")?;
+        let lfo = if let Some(token @ "lfo") = mode {
+            Some(self.lfo(token, f)?)
+        } else {
+            None
+        };
         Ok(AutomationClip {
             target,
             step,
             points,
             smoothing: f.get("smoothing", |s| seconds(&mut self.lengths, s))?,
             hold: f.flag("hold")?,
-            mode: f.get("mode", |v| {
-                LaneMode::from_keyword(v).ok_or_else(|| reject(v))
-            })?,
-            period: f.get("period", |v| self.duration(v))?,
+            mode: mode
+                .map(|v| LaneMode::from_keyword(v).ok_or_else(|| reject(v)))
+                .transpose()?,
+            lfo,
             amount: f.get("amount", |s| numeric_value(&mut self.lengths, s))?,
         })
     }
+    fn lfo<'s>(&mut self, mode: &'s str, f: &mut Fields<'s>) -> Read<'s, Lfo> {
+        let speed = match (f.take("rate")?, f.take("period")?) {
+            (Some(rate), None) => LfoSpeed::Hertz(positive(
+                rate.strip_suffix("Hz")
+                    .ok_or_else(|| expected(rate, "a positive rate in Hz"))?,
+            )?),
+            (None, Some(period)) => LfoSpeed::Period(self.musical(period)?),
+            (_, period) => {
+                return Err(expected(
+                    period.unwrap_or(mode),
+                    "exactly one rate or musical period",
+                ));
+            }
+        };
+        let random = match (f.take("random")?, f.take("seed")?) {
+            (None, None) => None,
+            (Some(policy), Some(token)) => {
+                let seed = integer(token)?;
+                Some(match policy {
+                    "fixed" => LfoRandom::Fixed { seed },
+                    "occurrence" => LfoRandom::Occurrence { seed },
+                    _ => return Err(expected(policy, "fixed or occurrence")),
+                })
+            }
+            (Some(s), None) | (None, Some(s)) => {
+                return Err(expected(s, "a random policy with an explicit seed"));
+            }
+        };
+        Ok(Lfo {
+            speed,
+            phase_degrees: f.get("phase", phase)?,
+            clock: f.get("clock", |s| match s {
+                "free" => Ok(LfoClock::Free),
+                "transport" => Ok(LfoClock::Transport),
+                _ => Err(expected(s, "free or transport")),
+            })?,
+            retrigger: f.get("retrigger", |s| match s {
+                "off" => Ok(LfoRetrigger::Off),
+                "note" => Ok(LfoRetrigger::Note),
+                "transport" => Ok(LfoRetrigger::Transport),
+                _ => Err(expected(s, "off, note or transport")),
+            })?,
+            random,
+        })
+    }
+}
+
+fn phase(s: &str) -> Read<'_, ExactDecimal> {
+    let bad = || expected(s, "a finite phase in cycles or deg");
+    let (number, factor) = if let Some(n) = s.strip_suffix("cycles") {
+        (n, 360)
+    } else {
+        (s.strip_suffix("deg").ok_or_else(bad)?, 1)
+    };
+    let magnitude = number.strip_prefix(['-', '+']).unwrap_or(number);
+    let decimal = ExactDecimal::parse_decimal(magnitude).map_err(|_| bad())?;
+    let multiplier = if number.starts_with('-') {
+        -factor
+    } else {
+        factor
+    };
+    let scaled = decimal.mantissa().checked_mul(multiplier).ok_or_else(bad)?;
+    ExactDecimal::new(scaled, decimal.scale()).ok_or_else(bad)
 }
 
 fn bend<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, Value> {

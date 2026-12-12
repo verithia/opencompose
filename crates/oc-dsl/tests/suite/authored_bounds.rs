@@ -246,3 +246,109 @@ fn generated_positions_reopen_in_their_original_domains() {
     wire["markers"][0]["position"]["bar"] = json!(0);
     assert!(serde_json::from_value::<Project>(wire).is_err());
 }
+#[test]
+fn lfo_requires_exactly_one_positive_clock_rate() {
+    for (prop, valid) in [
+        ("rate: 2Hz", true),
+        ("period: q", true),
+        ("period: 2s", false),
+        ("period: 0q", false),
+        ("rate: 0Hz", false),
+        ("rate: 1", false),
+        ("rate: 3Hz, period: q", false),
+        ("amount: 0.2", false),
+    ] {
+        let text = format!("@clip a | automation: master.vol, mode: lfo, {prop}\n  @1 20%");
+        assert_eq!(parse(&text).is_ok(), valid, "{prop}");
+        if valid {
+            cycle(&text);
+        }
+    }
+}
+
+#[test]
+fn lfo_clock_retrigger_and_random_are_independent() {
+    for clock in ["free", "transport"] {
+        for retrigger in ["off", "note", "transport"] {
+            for policy in ["fixed", "occurrence"] {
+                let p = cycle(&format!(
+                    "@clip a | automation: master.vol, mode: lfo, period: 1/1000q+1/1001q, phase: -0.125cycles, clock: {clock}, retrigger: {retrigger}, random: {policy}, seed: 24\n  @1 20%"
+                ));
+                let ClipContent::Automation(lane) = &p.clips[0].content else {
+                    unreachable!()
+                };
+                let lfo = lane.lfo.unwrap();
+                assert_eq!(lfo.phase_degrees.unwrap().to_plain_string(), "-45");
+                assert!(matches!(lfo.speed, LfoSpeed::Period(_)));
+                let canonical = serialize(&p);
+                assert!(canonical.contains(&format!("phase: -45deg, clock: {clock}, retrigger: {retrigger}, random: {policy}, seed: 24")));
+            }
+        }
+    }
+    let p =
+        cycle("@clip a | automation: master.vol, mode: lfo, rate: 2.5Hz, phase: 1deg\n  @1 20%");
+    let ClipContent::Automation(lane) = &p.clips[0].content else {
+        unreachable!()
+    };
+    assert_eq!(lane.lfo.unwrap().speed, LfoSpeed::Hertz(2.5));
+    assert!(lane.lfo.unwrap().random.is_none());
+    assert!(lane.lfo.unwrap().clock.is_none());
+    assert!(lane.lfo.unwrap().retrigger.is_none());
+}
+
+#[test]
+fn malformed_lfo_settings_and_snapshots_are_refused() {
+    for tail in [
+        "phase: 2",
+        "phase: NaNcycles",
+        "phase: 1e3deg",
+        "phase: 170141183460469231731687303715884105727cycles",
+        "clock: note",
+        "retrigger: free",
+        "random: fixed",
+        "seed: 3",
+        "random: fixed, seed: -1",
+        "random: auto, seed: 4",
+        "random: occurrence, seed: 18446744073709551616",
+    ] {
+        let text =
+            format!("@clip a | automation: master.vol, mode: lfo, rate: 2Hz, {tail}\n  @1 20%");
+        assert!(parse(&text).is_err(), "{tail}");
+    }
+    for tail in [
+        "rate: 2Hz",
+        "period: q",
+        "retrigger: note",
+        "phase: 0deg",
+        "clock: free",
+        "random: fixed, seed: 2",
+    ] {
+        assert!(
+            parse(&format!(
+                "@clip a | automation: master.vol, mode: envelope, {tail}\n  @1 20%"
+            ))
+            .is_err()
+        );
+    }
+    let p = cycle(
+        "@clip a | automation: master.vol, mode: lfo, rate: 2.5Hz, phase: 1deg, random: fixed, seed: 42\n  @1 20%",
+    );
+    for (path, bad) in [
+        ("mode", json!("Recorded")),
+        ("lfo", json!(null)),
+        ("lfo/speed", json!({"Hertz":-1})),
+        ("lfo/speed", json!({"Hertz":1,"Period":{"num":1,"den":1}})),
+        ("lfo/speed", json!({"Period":{"num":0,"den":1}})),
+        ("lfo/speed", json!({"Period":{"num":1,"den":0}})),
+        ("lfo/phase_degrees/scale", json!(19)),
+        ("lfo/random", json!({"Occurrence":{}})),
+        ("lfo/random", json!({"Fixed":{"seed":-1}})),
+        ("lfo/random", json!({"Fixed":{"seed":1,"unknown":1}})),
+    ] {
+        let mut wire = serde_json::to_value(&p).unwrap();
+        *wire
+            .pointer_mut(&format!("/clips/0/content/Automation/{path}"))
+            .unwrap() = bad;
+        assert!(serde_json::from_value::<Project>(wire).is_err(), "{path}");
+    }
+}

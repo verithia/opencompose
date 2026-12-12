@@ -69,7 +69,9 @@ pub(super) fn clip(
             step(lengths, &mut f, a.step);
             f.opt("smoothing", a.smoothing.map(|v| lengths.seconds(v)));
             f.opt("mode", a.mode.map(|m| m.keyword()));
-            f.opt("period", a.period.map(|v| duration(lengths, v)));
+            if let Some(lfo) = a.lfo {
+                modulation(&mut f, lengths, lfo);
+            }
             f.opt("amount", a.amount.as_ref().map(|v| value(lengths, v)));
             f.flag("hold", a.hold);
             writeln!(out, "{}", f.header()).unwrap();
@@ -306,4 +308,39 @@ fn settings(lengths: &LengthSpellings, f: &mut Props, s: &TuneSettings) {
     f.opt("retune", s.retune.map(|v| lengths.seconds(v)));
     f.opt("formant", s.formant.map(|v| format!("{v}ct")));
     f.opt("vibrato", s.vibrato.map(|v| v.as_str()));
+}
+
+fn modulation(f: &mut Props, lengths: &LengthSpellings, lfo: Lfo) {
+    match lfo.speed {
+        LfoSpeed::Hertz(hz) => f.add("rate", format!("{hz}Hz")),
+        LfoSpeed::Period(q) => f.add("period", lengths.musical(q)),
+    }
+    f.opt(
+        "phase",
+        lfo.phase_degrees
+            .map(|d| format!("{}deg", d.to_plain_string())),
+    );
+    f.opt(
+        "clock",
+        lfo.clock.map(|c| match c {
+            LfoClock::Free => "free",
+            LfoClock::Transport => "transport",
+        }),
+    );
+    f.opt(
+        "retrigger",
+        lfo.retrigger.map(|r| match r {
+            LfoRetrigger::Off => "off",
+            LfoRetrigger::Note => "note",
+            LfoRetrigger::Transport => "transport",
+        }),
+    );
+    if let Some(policy) = lfo.random {
+        let (kind, seed) = match policy {
+            LfoRandom::Fixed { seed } => ("fixed", seed),
+            LfoRandom::Occurrence { seed } => ("occurrence", seed),
+        };
+        f.add("random", kind);
+        f.add("seed", seed);
+    }
 }

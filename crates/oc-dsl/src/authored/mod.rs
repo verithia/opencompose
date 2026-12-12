@@ -481,9 +481,47 @@ pub struct AutomationClip {
     pub smoothing: Option<ExactDecimal>,
     pub hold: bool,
     pub mode: Option<LaneMode>,
-    pub period: Option<PlaybackLength>,
+    pub lfo: Option<Lfo>,
     pub amount: Option<Value>,
     pub points: Vec<AutomationPoint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lfo {
+    pub speed: LfoSpeed,
+    /// Degrees are canonical. Converting authored cycles is exact.
+    pub phase_degrees: Option<ExactDecimal>,
+    pub clock: Option<LfoClock>,
+    pub retrigger: Option<LfoRetrigger>,
+    pub random: Option<LfoRandom>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LfoSpeed {
+    Hertz(f64),
+    Period(Rational),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LfoClock {
+    Free,
+    Transport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LfoRetrigger {
+    Off,
+    Note,
+    Transport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LfoRandom {
+    Fixed { seed: u64 },
+    Occurrence { seed: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

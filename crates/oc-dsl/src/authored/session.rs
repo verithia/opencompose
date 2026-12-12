@@ -190,6 +190,21 @@ impl Project {
                 }
                 ClipContent::Automation(a) => {
                     check_address(&a.target)?;
+                    if (a.mode == Some(LaneMode::Lfo)) != a.lfo.is_some() {
+                        return Err("inconsistent LFO mode");
+                    }
+                    if let Some(lfo) = a.lfo {
+                        match lfo.speed {
+                            LfoSpeed::Period(q) => lengths.positive(q)?,
+                            LfoSpeed::Hertz(hz) if !hz.is_finite() || hz <= 0.0 => {
+                                return Err("invalid LFO rate");
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(v) = &a.amount {
+                        lengths.numeric(v)?;
+                    }
                     lengths.step(a.step)?;
                     if let Some(t) = a.smoothing {
                         lengths.elapsed(t)?;
@@ -209,8 +224,8 @@ impl Project {
                     lengths.sample(s)?;
                 }
             }
-            if matches!(c.extent().map_err(|_|"invalid extent")?,Extent::Musical(q)|Extent::Seconds(q) if !q.is_positive())
-            {
+            let extent = c.extent().map_err(|_| "invalid extent")?;
+            if matches!(extent, Extent::Musical(q) | Extent::Seconds(q) if !q.is_positive()) {
                 return Err("empty clip extent");
             }
         }
