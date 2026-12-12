@@ -43,8 +43,51 @@ pub fn ai_validate_edit(
     target_path: String,
     state: State<AppState>,
 ) -> Result<oc_dsl::ai::ValidationResult, String> {
+    Ok(validate_agent_edit(&state, new_dsl, target_path))
+}
+
+pub(crate) fn validate_agent_edit(
+    state: &AppState,
+    new_dsl: String,
+    target_path: String,
+) -> oc_dsl::ai::ValidationResult {
     let inner = state.lock_inner();
-    Ok(validate_edit_in_project(&inner, new_dsl, target_path))
+    let Some(input) = crate::agent_tools::clips::ClipInput::capture(&inner) else {
+        return validate_edit_in_project(&inner, new_dsl, target_path);
+    };
+    drop(inner);
+    validate_clip(
+        &input.document.project,
+        &input.source,
+        &new_dsl,
+        &target_path,
+    )
+}
+
+fn validate_clip(
+    project: &oc_dsl::authored::Project,
+    source: &str,
+    new_dsl: &str,
+    target_path: &str,
+) -> oc_dsl::ai::ValidationResult {
+    match crate::agent_tools::clips::replacement(project, source, target_path, new_dsl) {
+        Ok(candidate) => oc_dsl::ai::ValidationResult {
+            valid: true,
+            errors: vec![],
+            parsed_dsl: Some(candidate.source),
+            warnings: candidate.warnings.into_iter().map(|w| w.message).collect(),
+        },
+        Err(error) => oc_dsl::ai::ValidationResult {
+            valid: false,
+            errors: vec![if error.message.contains(&*error.hint) {
+                format!("{}: {}", error.code, error.message)
+            } else {
+                format!("{}: {}. {}", error.code, error.message, error.hint)
+            }],
+            parsed_dsl: None,
+            warnings: vec![],
+        },
+    }
 }
 
 /// Validate an edit and the media it declares against the project directory.
@@ -59,29 +102,7 @@ pub fn validate_edit_in_project(
     target_path: String,
 ) -> oc_dsl::ai::ValidationResult {
     if let Some(doc) = &inner.authored {
-        return match crate::agent_tools::clips::replacement(
-            &doc.project,
-            &inner.dsl_source,
-            &target_path,
-            &new_dsl,
-        ) {
-            Ok(candidate) => oc_dsl::ai::ValidationResult {
-                valid: true,
-                errors: vec![],
-                parsed_dsl: Some(candidate.source),
-                warnings: candidate.warnings.into_iter().map(|w| w.message).collect(),
-            },
-            Err(error) => oc_dsl::ai::ValidationResult {
-                valid: false,
-                errors: vec![if error.message.contains(&*error.hint) {
-                    format!("{}: {}", error.code, error.message)
-                } else {
-                    format!("{}: {}. {}", error.code, error.message, error.hint)
-                }],
-                parsed_dsl: None,
-                warnings: vec![],
-            },
-        };
+        return validate_clip(&doc.project, &inner.dsl_source, &new_dsl, &target_path);
     }
     let edit = oc_dsl::ai::AiEdit {
         new_dsl,
@@ -135,11 +156,7 @@ pub fn introduced_by_change(
     after: &str,
 ) -> Result<Vec<String>, String> {
     if inner.authored.is_some() {
-        return Ok(crate::state::clip_document::Candidate::parse(after.into())
-            .err()
-            .map(|e| e.message)
-            .into_iter()
-            .collect());
+        return Ok(clip_errors(after.to_owned()));
     }
     let base = oc_dsl::parse(before).map_err(|error| error.to_string())?;
     let candidate = match oc_dsl::parse(after) {
@@ -150,6 +167,14 @@ pub fn introduced_by_change(
     let mut errors = oc_dsl::ai::introduced_errors(&base, &candidate, root.as_deref());
     errors.extend(introduced_engine_errors(&base, &candidate, root.as_deref()));
     Ok(errors)
+}
+
+pub(crate) fn clip_errors(after: String) -> Vec<String> {
+    crate::state::clip_document::Candidate::parse(after)
+        .err()
+        .map(|error| error.message)
+        .into_iter()
+        .collect()
 }
 
 /// Apply a validated AI edit to the project.

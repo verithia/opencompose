@@ -379,14 +379,7 @@ impl Host for Fake {
 
     async fn refresh(&self) -> Document {
         if let Some(state) = &self.clips {
-            let inner = state.lock_inner();
-            return Document {
-                epoch: Some(inner.content_epoch),
-                transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
-                dsl: inner.dsl_source.clone(),
-                revision: inner.revision,
-                track_count: inner.authored.as_ref().unwrap().project.tracks.len(),
-            };
+            return Document::capture(&state.lock_inner());
         }
         let world = self.world();
         Document {
@@ -400,11 +393,7 @@ impl Host for Fake {
 
     async fn validate_edit(&self, _path: &str, dsl: &str) -> Result<(), Vec<String>> {
         if let Some(state) = &self.clips {
-            let checked = crate::commands::validate_edit_in_project(
-                &state.lock_inner(),
-                dsl.into(),
-                _path.into(),
-            );
+            let checked = crate::commands::validate_agent_edit(state, dsl.into(), _path.into());
             return if checked.valid {
                 Ok(())
             } else {
@@ -426,18 +415,13 @@ impl Host for Fake {
         expected: &Document,
     ) -> Result<Edited, String> {
         if let Some(state) = &self.clips {
-            let (_, warnings) = crate::agent_tools::clips::apply_proposal(
-                &mut state.lock_inner(),
+            return crate::agent_tools::clips::apply_proposal(
+                state,
                 _path,
                 dsl,
                 expected,
                 &self.owner(),
-            )?;
-            return Ok(Edited {
-                document: self.refresh().await,
-                changes: None,
-                warnings,
-            });
+            );
         }
         let mut world = self.world();
         if world.dsl != expected.dsl || world.revision != expected.revision {
@@ -469,7 +453,11 @@ impl Host for Fake {
 
     async fn subtree(&self, _path: &str) -> String {
         if let Some(state) = &self.clips {
-            return crate::agent_tools::clips::extract(&state.lock_inner(),_path).unwrap()["dsl_text"].as_str().unwrap().into();
+            let input = crate::agent_tools::clips::ClipInput::capture(&state.lock_inner()).unwrap();
+            return input.extract(_path).unwrap()["dsl_text"]
+                .as_str()
+                .unwrap()
+                .into();
         }
         "old".into()
     }

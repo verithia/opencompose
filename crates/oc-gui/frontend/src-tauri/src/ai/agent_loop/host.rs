@@ -247,16 +247,7 @@ impl AppHost {
     fn document(&self) -> Document {
         let state = self.state();
         let inner = state.lock_inner();
-        Document {
-            epoch: inner.authored.as_ref().map(|_| inner.content_epoch),
-            transaction_id: inner
-                .authored
-                .as_ref()
-                .and_then(|_| inner.transaction.as_ref().map(|tx| tx.id)),
-            dsl: inner.dsl_source.clone(),
-            revision: inner.revision,
-            track_count: inner.track_count(),
-        }
+        Document::capture(&inner)
     }
 
     /// Publishes the document. The panel running the turn hears every change;
@@ -639,8 +630,7 @@ impl Host for AppHost {
         let result = self
             .blocking(move |app| {
                 let state = app.state::<AppState>();
-                let inner = state.lock_inner();
-                crate::commands::validate_edit_in_project(&inner, dsl, path)
+                crate::commands::validate_agent_edit(&state, dsl, path)
             })
             .await
             .map_err(|error| vec![error])?;
@@ -659,6 +649,21 @@ impl Host for AppHost {
     ) -> Result<Edited, String> {
         let (path, dsl, expected) = (path.to_owned(), dsl.to_owned(), expected.to_owned());
         let owner = self.owner.clone();
+        if expected.epoch.is_some() {
+            let edited = self
+                .blocking(move |app| {
+                    let _acting = crate::edit_history::act_as(
+                        crate::edit_history::Author::from_caller(&owner),
+                    );
+                    let state = app.state::<AppState>();
+                    crate::agent_tools::clips::apply_proposal(
+                        &state, &path, &dsl, &expected, &owner,
+                    )
+                })
+                .await??;
+            self.publish();
+            return Ok(edited);
+        }
         let (snapshot, changes, warnings) = self
             .blocking(move |app| {
                 let _acting =
@@ -670,18 +675,8 @@ impl Host for AppHost {
                         "Project changed during approval. Read it again before editing.".into(),
                     );
                 }
-                if let Some(current) = &inner.authored {
-                    let original = current.project.clone();
-                    return crate::agent_tools::clips::apply_proposal(
-                        &mut inner, &path, &dsl, &expected, &owner,
-                    )
-                    .map(|(snapshot, warnings)| {
-                        let changes = crate::state::clip_document::changes(
-                            &original,
-                            &inner.authored.as_ref().unwrap().project,
-                        );
-                        (snapshot, (!changes.is_empty()).then_some(changes), warnings)
-                    });
+                if inner.authored.is_some() {
+                    return Err("The document changed during approval.".into());
                 }
                 let before = inner.project.clone();
                 let snapshot =
@@ -708,8 +703,10 @@ impl Host for AppHost {
     async fn subtree(&self, path: &str) -> String {
         let state = self.state();
         let inner = state.lock_inner();
-        if inner.authored.is_some() {
-            return crate::agent_tools::clips::extract(&inner, path)
+        if let Some(input) = crate::agent_tools::clips::ClipInput::capture(&inner) {
+            drop(inner);
+            return input
+                .extract(path)
                 .ok()
                 .and_then(|v| v["dsl_text"].as_str().map(str::to_owned))
                 .unwrap_or_default();
@@ -724,6 +721,10 @@ impl Host for AppHost {
         self.blocking(move |app| {
             let state = app.state::<AppState>();
             let inner = state.lock_inner();
+            if inner.authored.is_some() {
+                drop(inner);
+                return Ok(crate::commands::clip_errors(after));
+            }
             crate::commands::introduced_by_change(&inner, &before, &after)
         })
         .await?

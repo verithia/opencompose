@@ -2950,9 +2950,7 @@ fn dispatch_tool(
     reply_projection: ReplyProjection,
 ) -> Result<Value, ToolError> {
     let id = ToolId::parse(tool).ok_or_else(|| format!("unknown tool '{tool}'"))?;
-    if let Some(result) =
-        crate::agent_tools::clips::dispatch(&mut state(app).lock_inner(), id, args, caller)
-    {
+    if let Some(result) = crate::agent_tools::clips::dispatch(&state(app), id, args, caller) {
         return Ok(result);
     }
     match id {

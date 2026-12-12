@@ -122,6 +122,21 @@ pub struct Document {
     pub track_count: usize,
 }
 
+impl Document {
+    pub(crate) fn capture(inner: &crate::state::AppStateInner) -> Self {
+        Self {
+            epoch: inner.authored.as_ref().map(|_| inner.content_epoch),
+            transaction_id: inner
+                .authored
+                .as_ref()
+                .and_then(|_| inner.transaction.as_ref().map(|tx| tx.id)),
+            dsl: inner.dsl_source.clone(),
+            revision: inner.revision,
+            track_count: inner.track_count(),
+        }
+    }
+}
+
 /// An applied edit: the document it left and the typed facts of what it
 /// changed, which the call's row shows.
 pub struct Edited {
@@ -514,6 +529,10 @@ struct Turn<'a, H: Host> {
     cancel: Cancel,
     wire: Vec<Value>,
     expected: Document,
+    // Only a batch opened on observed clip content may restore that base.
+    known_base_epoch: Option<u64>,
+    // Steering checkpoints survive a rollback of the next instruction.
+    committed_edits: usize,
     batch: bool,
     planned: usize,
     done: usize,
@@ -571,6 +590,8 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
         cancel,
         wire,
         expected,
+        known_base_epoch: None,
+        committed_edits: 0,
         batch: false,
         planned: 0,
         done: 0,
@@ -774,6 +795,7 @@ impl<H: Host> Turn<'_, H> {
         // A steering row is a rewind anchor. Its document must already
         // have a real journal position when the session records the row.
         if self.batch && self.host.checkpoint_steering() {
+            let observed = self.host.refresh().await == self.expected;
             let result = self.host.commit_batch().await;
             if !matches!(&result,Err(e) if e.failure==CommitFailure::Commit) {
                 self.batch = false;
@@ -786,7 +808,20 @@ impl<H: Host> Turn<'_, H> {
                 }
                 return Err(Ending::Failed(AiError::new("session_save", error.message)));
             }
-            self.expected = self.host.refresh().await;
+            self.committed_edits = self.edits;
+            self.known_base_epoch = None;
+            // An empty batch can close on a user's unseen change. Advance
+            // only the stamp of the exact working copy this turn edited.
+            let live = self.host.refresh().await;
+            if observed
+                && self.expected.dsl == live.dsl
+                && live.transaction_id.is_none()
+                && ((live.revision == self.expected.revision && live.epoch == self.expected.epoch)
+                    || (live.revision == self.expected.revision.saturating_add(1)
+                        && live.epoch == self.expected.epoch.map(|epoch| epoch.wrapping_add(1))))
+            {
+                self.expected = live;
+            }
         }
         let messages: Vec<Value> = pending.iter().map(|row| row.message.clone()).collect();
         let result = self
@@ -925,6 +960,12 @@ impl<H: Host> Turn<'_, H> {
         }
     }
 
+    fn bind_batch(&mut self, live: &Document) {
+        // A begin receipt proves ownership, not that the model has read the base.
+        self.expected.transaction_id = live.transaction_id;
+        self.known_base_epoch = (self.expected == *live).then_some(live.epoch).flatten();
+    }
+
     /// Opens the turn's batch before its first edit.
     async fn open_batch(&mut self) -> Result<(), Value> {
         if self.batch {
@@ -937,7 +978,7 @@ impl<H: Host> Turn<'_, H> {
         self.batch = true;
         if self.expected.epoch.is_some() {
             let live = self.host.refresh().await;
-            self.expected.transaction_id = live.transaction_id;
+            self.bind_batch(&live);
         }
         Ok(())
     }
@@ -1399,8 +1440,16 @@ impl<H: Host> Turn<'_, H> {
                 && (live.epoch.is_none() || result["content_epoch"].as_u64() == live.epoch)
             {
                 if name == "transaction_begin" {
-                    // Opening a batch conveys ownership, never an unseen edit.
-                    self.expected.transaction_id = live.transaction_id;
+                    self.bind_batch(&live);
+                } else if transaction && live.epoch.is_some() {
+                    // Rolling back closes the batch even when the model never
+                    // saw its starting document. Only a known base is safe.
+                    if name == "transaction_rollback" && live.epoch == self.known_base_epoch {
+                        *observation = None;
+                        self.expected = live;
+                    } else {
+                        self.expected.transaction_id = None;
+                    }
                 } else if mutates || transaction {
                     *observation = None;
                     self.expected = live;
@@ -1422,8 +1471,11 @@ impl<H: Host> Turn<'_, H> {
         if transaction && !failed && !declined && !deferred {
             self.batch = name == "transaction_begin";
             if !self.batch {
-                self.edits = 0;
+                self.known_base_epoch = None;
                 rolled_back = name == "transaction_rollback";
+                if rolled_back {
+                    self.edits = self.committed_edits;
+                }
             }
         }
         let shaped = if (mutates || name == "project_get") && !failed && !declined {
@@ -1464,7 +1516,7 @@ impl<H: Host> Turn<'_, H> {
         }
         if rolled_back {
             deliveries.push(host_notice(
-                "Host transaction rollback: every project edit this turn made before the rollback was reverted. Earlier successful results in this turn describe intermediate states, not the current project.",
+                "The host rolled back the current batch. Edits committed before a steering message remain in the project. Read the current project before editing again.",
             ));
         }
         let source = name == "audition_clip_source";

@@ -50,6 +50,8 @@ impl Fake {
         let id = ToolId::parse(tool).unwrap();
         let mut value = if id == ToolId::TransactionBegin {
             crate::agent_api::transaction_begin(state, None, &self.owner()).map_err(failure)?
+        } else if id == ToolId::TransactionRollback {
+            crate::agent_api::transaction_rollback(state, &self.owner()).map_err(failure)?
         } else if id == ToolId::AuditionRange {
             let request = RangeRequest {
                 start_s: args["start"].as_f64(),
@@ -83,7 +85,7 @@ impl Fake {
                 .map_err(failure)?
             )
         } else {
-            clips::dispatch(&mut state.lock_inner(), id, args, &self.owner()).unwrap()
+            clips::dispatch(state, id, args, &self.owner()).unwrap()
         };
         crate::project_persist::after_tool(state, tool, &mut value);
         Ok(Dispatched {
@@ -179,6 +181,112 @@ fn same_reply_reads_cannot_authorize_a_stale_replacement() {
         inner.undo_step().unwrap();
         assert_eq!(inner.dsl_source, user);
     }
+}
+
+#[test]
+fn rollback_cannot_authorize_a_same_reply_overwrite_of_an_unseen_edit() {
+    let fake = Fake::clip_fixture();
+    let user = SOURCE.replace("C4 q", "D4 q");
+    fake.world().clip_edit_during_send = Some(user.clone());
+    fake.world().decisions.push_back(Some(Decision {
+        approved: true,
+        ..Decision::default()
+    }));
+    let mut reply = round(&[
+        ("inspect", "project_get"),
+        ("open", "transaction_begin"),
+        ("rollback", "transaction_rollback"),
+        ("stale", "edit_subtree"),
+    ]);
+    reply["tool_calls"][3]["function"]["arguments"] =
+        json!(json!({"path":"project", "new_dsl":SOURCE.replace("C4 q","G4 q")}).to_string());
+    fake.world().replies.push_back(Ok(reply));
+    block_on(fake.run(SessionPermission::Write));
+    let results = fake.results();
+    assert_eq!(results[1].1["active"], true);
+    assert_eq!(results[2].1["rolled_back"], true);
+    assert!(
+        results[3].1["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("Project changed"))
+    );
+    assert_eq!(fake.world().asked.len(), 1);
+    let inner = fake.clips.as_ref().unwrap().lock_inner();
+    assert_eq!(inner.dsl_source, user);
+    assert_eq!(inner.undo.applied_level(), 1);
+    assert!(inner.transaction.is_none());
+    assert_eq!(
+        fs::read_to_string(inner.file_path.as_ref().unwrap()).unwrap(),
+        SOURCE
+    );
+}
+
+#[test]
+fn steering_after_an_empty_batch_does_not_adopt_an_unseen_edit() {
+    for explicit in [true, false] {
+        let fake = Fake::clip_fixture();
+        let user = SOURCE.replace("C4 q", "D4 q");
+        fake.world().clip_edit_during_send = Some(user.clone());
+        fake.world().steer_on_send = Some(1);
+        if explicit {
+            fake.queue("open", "transaction_begin", json!({}));
+        } else {
+            let rev = fake.clips.as_ref().unwrap().lock_inner().revision;
+            fake.queue("stale-op", "clip_operation", json!({"action":"move","track_id":1,"placement_id":2,"start":"3:1","expected_revision":rev}));
+        }
+        fake.edit_clip("stale", &SOURCE.replace("C4 q", "G4 q"));
+        block_on(fake.run(SessionPermission::Write));
+        let results = fake.results();
+        assert_eq!(fake.world().committed, 1);
+        assert!(
+            results[1].1["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("Project changed"))
+        );
+        let inner = fake.clips.as_ref().unwrap().lock_inner();
+        assert_eq!(inner.dsl_source, user);
+        assert_eq!(inner.undo.applied_level(), 1);
+        assert_eq!(
+            fs::read_to_string(inner.file_path.as_ref().unwrap()).unwrap(),
+            SOURCE
+        );
+    }
+}
+
+#[test]
+fn a_rollback_after_steering_keeps_earlier_committed_edits_in_the_transcript() {
+    let fake = Fake::clip_fixture();
+    let retained = SOURCE.replace("C4 q", "D4 q");
+    fake.world().steer_on_send = Some(1);
+    fake.world().decisions.push_back(Some(Decision {
+        approved: true,
+        ..Decision::default()
+    }));
+    fake.edit_clip("first", &retained);
+    fake.edit_clip("second", &SOURCE.replace("C4 q", "E4 q"));
+    fake.queue("rollback", "transaction_rollback", json!({}));
+    fake.world()
+        .replies
+        .push_back(Ok(json!({"role":"assistant","content":""})));
+    let outcome = block_on(fake.run(SessionPermission::Write));
+    let stop = outcome.stop.unwrap();
+    assert_eq!(stop.edits, 1);
+    assert!(stop.committed);
+    let results = fake.results();
+    assert_eq!(results[1].1["applied"], true);
+    assert_eq!(results[2].1["rolled_back"], true);
+    assert!(fake.saved().iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|s| s.contains("rolled back the current batch"))
+    }));
+    let inner = fake.clips.as_ref().unwrap().lock_inner();
+    assert_eq!(inner.dsl_source, retained);
+    assert_eq!(inner.undo.applied_level(), 1);
+    assert_eq!(
+        fs::read_to_string(inner.file_path.as_ref().unwrap()).unwrap(),
+        retained
+    );
 }
 
 #[test]
@@ -398,7 +506,7 @@ fn discovered_sample_pitch_and_crop_distinguish_renderable_audio_from_authored_s
 fn a_move_during_approval_survives_the_pending_agent_replacement() {
     let fake = Fake::clip_fixture();
     let state = fake.clips.as_ref().unwrap();
-    let mut inner = state.lock_inner();
+    let inner = state.lock_inner();
     let row = &inner.authored.as_ref().unwrap().project.tracks[0];
     let args = json!({"action":"move","track_id":row.id.0,"placement_id":row.placements[0].id.0,"start":"3:1","expected_revision":inner.revision});
     let expected = Document {
@@ -408,7 +516,9 @@ fn a_move_during_approval_survives_the_pending_agent_replacement() {
         transaction_id: None,
         track_count: 1,
     };
-    let answer = clips::dispatch(&mut inner, ToolId::ClipOperation, &args, "desktop").unwrap();
+    drop(inner);
+    let answer = clips::dispatch(state, ToolId::ClipOperation, &args, "desktop").unwrap();
+    let mut inner = state.lock_inner();
     assert_eq!(answer["ok"], true, "{answer}");
     let moved = inner.dsl_source.clone();
     assert_ne!(moved, SOURCE);
@@ -417,9 +527,10 @@ fn a_move_during_approval_survives_the_pending_agent_replacement() {
         .unwrap();
     let mut pending = expected;
     pending.transaction_id = inner.transaction.as_ref().map(|tx| tx.id);
+    drop(inner);
     assert!(
         clips::apply_proposal(
-            &mut inner,
+            state,
             "project",
             &SOURCE.replace("C4", "G4"),
             &pending,
@@ -427,6 +538,7 @@ fn a_move_during_approval_survives_the_pending_agent_replacement() {
         )
         .is_err()
     );
+    let mut inner = state.lock_inner();
     inner.commit_transaction().unwrap();
     assert_eq!(inner.dsl_source, moved);
     assert_eq!(inner.undo.applied_level(), 1);
