@@ -618,3 +618,121 @@ fn export_rejects_simultaneous_conflicting_wheels_on_a_shared_channel() {
     ));
     assert!(export_smf(&two_tracks("1:1", "0.5st"), &options).is_ok());
 }
+
+fn shared_stream_file(format: Format, wheel_tick: u64) -> Vec<u8> {
+    smf_bytes(
+        format,
+        480,
+        vec![
+            vec![
+                (0, cc(0, 101, 0)),
+                (0, cc(0, 100, 0)),
+                (0, cc(0, 6, 12)),
+                (240, cc(0, 6, 3)),
+                (240, cc(0, 38, 50)),
+                (480, end_of_track()),
+            ],
+            vec![
+                (0, note_on(0, 60, 90)),
+                (wheel_tick, bend(0, 4096)),
+                (480, note_off(0, 60)),
+                (480, end_of_track()),
+            ],
+        ],
+    )
+}
+
+#[test]
+fn parallel_tracks_share_sensitivity_and_held_wheel_in_tick_order() {
+    let file = shared_stream_file(Format::Parallel, 120);
+    let project = import(&file).project;
+    let clock = ProjectClock::new(&project.properties).unwrap();
+    assert_eq!(project.tracks.len(), 1);
+    assert_eq!(
+        lane_ticks(&clock, lane(&project.tracks[0], "pitch_bend")),
+        [(120, 600.0), (240, 175.0)]
+    );
+    assert_receivers(&project, 0, 12.0, &[6.0, 1.75]);
+}
+
+#[test]
+fn sequential_tracks_keep_independent_wheel_state() {
+    let file = shared_stream_file(Format::Sequential, 0);
+    let project = import(&file).project;
+    assert_eq!(project.tracks.len(), 1);
+    assert_receivers(&project, 0, 2.0, &[1.0]);
+}
+
+#[test]
+fn simultaneous_parallel_pitch_commands_have_no_track_order() {
+    for time in [0, 240] {
+        let file = shared_stream_file(Format::Parallel, time);
+        assert!(matches!(
+            import_smf(&file, None, &Default::default(), None),
+            Err(MidiError::InvalidEvent { .. })
+        ));
+    }
+}
+
+#[test]
+fn parallel_channel_wheel_reaches_each_track_playing_that_channel() {
+    let file = smf_bytes(
+        Format::Parallel,
+        480,
+        vec![
+            vec![
+                (0, note_on(0, 60, 80)),
+                (480, note_off(0, 60)),
+                (480, end_of_track()),
+            ],
+            vec![
+                (0, note_on(0, 64, 80)),
+                (120, bend(0, 4096)),
+                (480, note_off(0, 64)),
+                (480, end_of_track()),
+            ],
+        ],
+    );
+    let project = import(&file).project;
+    assert_eq!(project.tracks.len(), 2);
+    let clock = ProjectClock::new(&project.properties).unwrap();
+    for track in &project.tracks {
+        assert_eq!(
+            lane_ticks(&clock, lane(track, "pitch_bend")),
+            [(120, 100.0)]
+        );
+    }
+}
+
+#[test]
+fn unsplit_single_wheel_warns_when_another_channel_plays_straight() {
+    let file = smf_bytes(
+        Format::SingleTrack,
+        480,
+        vec![vec![
+            (0, note_on(0, 60, 80)),
+            (0, note_on(1, 64, 80)),
+            (120, bend(1, 4096)),
+            (480, note_off(0, 60)),
+            (480, note_off(1, 64)),
+            (480, end_of_track()),
+        ]],
+    );
+    let result = import(&file);
+    assert!(!result.summary.warnings.is_empty());
+    assert!(
+        result.summary.tracks[0]
+            .ignored
+            .iter()
+            .any(|loss| loss.kind == "combined_channel_bends" && loss.count == 2)
+    );
+    let options = ImportOptions {
+        split_channels: true,
+        ..Default::default()
+    };
+    let result = import_smf(&file, None, &options, None).unwrap();
+    assert!(result.summary.warnings.is_empty());
+    assert_eq!(result.project.tracks.len(), 2);
+    assert_receivers(&result.project, 0, 2.0, &[]);
+    assert_receivers(&result.project, 1, 2.0, &[1.0]);
+}

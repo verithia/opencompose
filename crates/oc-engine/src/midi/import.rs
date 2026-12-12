@@ -51,7 +51,7 @@ fn exact_project_position(
 }
 
 mod bend;
-use bend::{ChannelBend, RawBend};
+use bend::{BendInput, Command, RawBend};
 
 #[path = "dataset.rs"]
 mod dataset;
@@ -381,6 +381,7 @@ fn import_with_profile(
     let mut tracks = Vec::with_capacity(parsed.tracks.len());
     let total_events = parsed.tracks.iter().map(Vec::len).sum::<usize>().max(1);
     let mut scanned_events = 0_usize;
+    let mut bend_inputs = Vec::new();
     for (index, events) in parsed.tracks.iter().enumerate() {
         progress.check()?;
         let offset = raw
@@ -395,6 +396,7 @@ fn import_with_profile(
             &mut clocks,
             &mut warnings,
             &mut progress,
+            &mut bend_inputs,
             &mut scanned_events,
             total_events,
             profile,
@@ -434,6 +436,14 @@ fn import_with_profile(
     if profile == ImportProfile::Dataset {
         dataset::validate_clocks(&clocks)?;
     }
+    let is_parallel = matches!(raw.format, midly::Format::Parallel);
+    bend::resolve(
+        &mut tracks,
+        bend_inputs,
+        is_parallel,
+        &mut warnings,
+        &progress,
+    )?;
     let units = make_units(&tracks, options, &mut tick_map, &mut progress)?;
     for unit in &units {
         if unit.mixed_bend_range || unit.combined_bends {
@@ -480,7 +490,6 @@ fn import_with_profile(
         project.name = name;
     }
 
-    let is_parallel = matches!(raw.format, midly::Format::Parallel);
     let unit_count = units.len().max(1);
     let mut prepared = Vec::with_capacity(units.len());
     for (index, unit) in units.into_iter().enumerate() {
@@ -839,7 +848,7 @@ struct RawTrack {
     bends: Vec<RawBend>,
     pressures: Vec<RawPressure>,
     programs: BTreeMap<u8, u8>,
-    bend_states: BTreeMap<u8, ChannelBend>,
+    bend_ranges: BTreeMap<u8, f64>,
     ignored: BTreeMap<String, usize>,
     has_clock: bool,
     overlapping: usize,
@@ -875,6 +884,7 @@ fn read_track(
     clocks: &mut ClockCollector,
     warnings: &mut Vec<String>,
     progress: &mut Progress<'_>,
+    bend_inputs: &mut Vec<BendInput>,
     scanned: &mut usize,
     total: usize,
     profile: ImportProfile,
@@ -931,7 +941,12 @@ fn read_track(
                         let value = value.as_int();
                         match controller {
                             101 | 100 | 99 | 98 | 6 | 38 => {
-                                track.bend_control(tick, channel, controller, value, warnings);
+                                bend_inputs.push(BendInput {
+                                    tick,
+                                    channel,
+                                    source_track,
+                                    command: Command::Control(controller, value),
+                                });
                             }
                             _ => {
                                 if gm::cc_to_lane(controller).is_some() {
@@ -957,7 +972,12 @@ fn read_track(
                         }
                     }
                     MidiMessage::PitchBend { bend } => {
-                        track.record_bend(tick, channel, bend.as_int(), false);
+                        bend_inputs.push(BendInput {
+                            tick,
+                            channel,
+                            source_track,
+                            command: Command::Wheel(bend.as_int()),
+                        });
                     }
                     MidiMessage::ChannelAftertouch { vel } => {
                         track.pressures.push(RawPressure {
@@ -1545,6 +1565,7 @@ fn build_unit(
         Some(channel) => event_channel == channel,
         None => channels.contains(&event_channel),
     };
+    let mut sounding_channels = BTreeSet::new();
     let mut notes = Vec::new();
     for note in &track.notes {
         progress.check()?;
@@ -1555,6 +1576,7 @@ fn build_unit(
         if done.is_multiple_of(PROGRESS_STRIDE) {
             progress.span(ImportStage::Tracks, READ_END, TRACK_END, *done, total);
         }
+        sounding_channels.insert(note.channel);
         let start_tick = ticks.convert(note.start_tick);
         let mut end_tick = ticks.convert(note.end_tick);
         if end_tick <= start_tick {
@@ -1586,7 +1608,6 @@ fn build_unit(
         });
     }
     let mut widest = 0.0_f64;
-    let mut bend_channels = BTreeSet::new();
     let mut bends = Vec::new();
     for bend in &track.bends {
         progress.check()?;
@@ -1597,7 +1618,7 @@ fn build_unit(
         if done.is_multiple_of(PROGRESS_STRIDE) {
             progress.span(ImportStage::Tracks, READ_END, TRACK_END, *done, total);
         }
-        bend_channels.insert(bend.channel);
+        sounding_channels.insert(bend.channel);
         widest = widest.max(bend.range);
         bends.push(BendTick {
             tick: ticks.convert(bend.tick),
@@ -1627,10 +1648,11 @@ fn build_unit(
                 .find_map(|channel| track.programs.get(channel).copied())
         });
     let mut ranges = channels.iter().filter(|&&ch| wanted(ch)).map(|ch| {
-        track.bend_states.get(ch).map_or(
-            oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES,
-            ChannelBend::range,
-        )
+        track
+            .bend_ranges
+            .get(ch)
+            .copied()
+            .unwrap_or(oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES)
     });
     let first_range = ranges.next();
     let mixed_bend_range = first_range.is_some_and(|first| ranges.any(|range| range != first));
@@ -1644,11 +1666,11 @@ fn build_unit(
         first_range.filter(|range| *range != oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES)
     };
     let mut ignored = ignored;
-    let combined_bends = bend_channels.len() > 1;
+    let combined_bends = !bends.is_empty() && sounding_channels.len() > 1;
     if combined_bends {
         ignored.push(IgnoredEvent {
             kind: "combined_channel_bends".into(),
-            count: bend_channels.len(),
+            count: sounding_channels.len(),
         });
     }
     if mixed_bend_range {
