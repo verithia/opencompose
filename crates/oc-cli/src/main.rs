@@ -1731,38 +1731,40 @@ fn run() -> Result<()> {
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .map(str::to_string);
+                // Preserve channels and physical releases at the engine
+                // boundary. The CLI flag controls playlist grouping only.
                 let options = oc_engine::midi::ImportOptions {
-                    split_channels,
+                    split_channels: true,
+                    expand_sustain: false,
                     drop_empty: !keep_empty,
                     ..Default::default()
                 };
                 let result = oc_engine::midi::import_smf(&data, name, &options, None)?;
-                let document =
-                    oc_data::midi2dsl::authored_import(&result).map_err(anyhow::Error::msg)?;
+                let (document, summary) =
+                    oc_data::midi2dsl::authored_import_with_channels(&result, split_channels)
+                        .map_err(anyhow::Error::msg)?;
                 project::write(&out, &document)?;
                 if json_summary {
-                    println!("{}", serde_json::to_string_pretty(&result.summary)?);
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
                 } else {
                     println!(
                         "Imported {} track(s) from {} ({} notes, {} tempo change(s), {} CC lane(s)) → {}",
-                        result.project.tracks.len(),
+                        document.tracks.len(),
                         input.display(),
-                        result
-                            .summary
+                        summary
                             .tracks
                             .iter()
                             .map(|track| track.note_count)
                             .sum::<usize>(),
-                        result.summary.tempo_changes,
-                        result
-                            .summary
+                        summary.tempo_changes,
+                        summary
                             .tracks
                             .iter()
                             .map(|track| track.lanes.len())
                             .sum::<usize>(),
                         out.display(),
                     );
-                    for track in &result.summary.tracks {
+                    for track in &summary.tracks {
                         for event in &track.ignored {
                             eprintln!(
                                 "warning: {} omitted {} {} event(s)",
@@ -1770,7 +1772,7 @@ fn run() -> Result<()> {
                             );
                         }
                     }
-                    for warning in &result.summary.warnings {
+                    for warning in &summary.warnings {
                         eprintln!("warning: {warning}");
                     }
                 }
@@ -2651,22 +2653,11 @@ fn export_midi_file(
         .unwrap_or(ExportScope::Project)
     {
         ExportScope::Project => ExportScope::Project,
-        ExportScope::Track(i) => ExportScope::Track(project::track_index(&document, &project, i)?),
+        ExportScope::Track(i) => {
+            midi_project::selection(&document, &project, i..i.saturating_add(1))?
+        }
         ExportScope::Tracks { start, end } => {
-            if end > document.tracks.len() {
-                anyhow::bail!("Unknown playlist row");
-            }
-            let mut selection = (start..end)
-                .map(|i| project::track_index(&document, &project, i))
-                .collect::<Result<Vec<_>>>()?;
-            selection.sort_unstable();
-            if selection.windows(2).any(|w| w[0] + 1 != w[1]) {
-                anyhow::bail!("Selected rows do not map to a contiguous MIDI range");
-            }
-            ExportScope::Tracks {
-                start: selection[0],
-                end: selection[0] + selection.len(),
-            }
+            midi_project::selection(&document, &project, start..end)?
         }
     };
     let options = oc_engine::midi::ExportOptions {

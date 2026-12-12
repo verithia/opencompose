@@ -32,9 +32,65 @@ pub fn for_export(document: &Project, ppq: u16) -> Result<ast::Project> {
                 .engine_params
                 .get_or_insert_default()
                 .push(("midi_program".into(), ParamValue::Number((*program).into())));
+        } else if !oc_dsl::instruments::is_drum_instrument(&track.instrument) {
+            // The generic playback instrument would infer a GM patch.
+            // No configured program means no outgoing setup message.
+            track.instrument = ast::InstrumentPath::new("midi", "out");
         }
     }
     Ok(score)
+}
+
+/// The SMF writer selects playback sources. Resolve playlist rows through
+/// stable placement IDs before turning the selected instances into a range.
+pub fn selection(
+    document: &Project,
+    score: &ast::Project,
+    rows: std::ops::Range<usize>,
+) -> Result<oc_engine::midi::ExportScope> {
+    use oc_engine::midi::ExportScope;
+    let Some(selected) = document.tracks.get(rows) else {
+        bail!("Unknown playlist row")
+    };
+    let placements: HashSet<_> = selected
+        .iter()
+        .flat_map(|row| row.placements.iter().map(|p| p.id))
+        .collect();
+    let plan = document.schedule()?;
+    let mut chosen = Vec::new();
+    for (index, track) in score.tracks.iter().enumerate() {
+        let Some(instance) = plan.instances.get(&track.name) else {
+            continue;
+        };
+        let selected_count = instance
+            .events
+            .iter()
+            .filter(|e| placements.contains(&e.placement))
+            .count();
+        if selected_count > 0 {
+            ensure!(
+                selected_count == instance.events.len(),
+                "Selected rows share MIDI source '{}' with another row",
+                track.name
+            );
+            chosen.push(index);
+        }
+    }
+    let Some(&first) = chosen.first() else {
+        bail!("Selected rows have no active MIDI events")
+    };
+    ensure!(
+        chosen.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+        "Selected rows do not map to a contiguous MIDI range"
+    );
+    Ok(if chosen.len() == 1 {
+        ExportScope::Track(first)
+    } else {
+        ExportScope::Tracks {
+            start: first,
+            end: first + chosen.len(),
+        }
+    })
 }
 
 fn with_controllers(document: &Project, ppq: u16) -> Result<ast::Project> {
