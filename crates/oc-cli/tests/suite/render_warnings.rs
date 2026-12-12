@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 
 // At 8 kHz the inserts delay their returns by 16 frames. The tones peak
 // together above full scale, so encoding the float mix also emits a warning.
-const TRIO: &str = r#"@project "trio"
+const TRIO: &str = r#"@project "trio🎹\u2028🎶"
   tempo: 120
 @preset low | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 200, amplitude: 0.65}
@@ -15,7 +15,7 @@ const TRIO: &str = r#"@project "trio"
     - limiter: lookahead=2ms
 @preset dry | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 1800, amplitude: 0.65}
-@track first
+@track "first🎹\u2029🎶"
   @clip a [1:1 - 1:2]
     - bass | preset: low
       C3 q
@@ -29,25 +29,47 @@ const TRIO: &str = r#"@project "trio"
       G4 q
 "#;
 
+const INPUT: &str = "in\u{2028}.ocp";
+const OUTPUT: &str = "out\u{2029}.wav";
+
 fn run(root: &Path, args: &[&str], expected_code: i32) -> String {
-    fs::write(root.join("trio.ocp"), TRIO).unwrap();
+    fs::write(root.join(INPUT), TRIO).unwrap();
     let output = crate::ocp()
         .current_dir(root)
         .env("OPENCOMPOSE_CONFIG_DIR", root.join("profile"))
         .env_remove("OCP_SOUNDFONT")
         .env_remove("OCP_RENDER_STAGES")
         .args(args)
-        .args(["--sample-rate", "8000", "-o", "out.wav"])
+        .args(["--sample-rate", "8000", "-o", OUTPUT])
         .output()
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(expected_code), "{stderr:?}");
-    assert!(
-        !stderr
-            .split('\n')
-            .any(|line| line.contains(char::is_control)),
-        "{stderr:?}"
-    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for text in [&stdout, &stderr] {
+        assert!(
+            !text
+                .chars()
+                .any(|ch| ch != '\n' && (ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))),
+            "{text:?}"
+        );
+    }
+    if args[0] == "render" {
+        assert!(stdout.contains(r"in\u{2028}.ocp"), "{stdout:?}");
+        assert!(stdout.contains(r"trio🎹\u{2028}🎶"), "{stdout:?}");
+        let count = if expected_code == 0 { 2 } else { 1 };
+        assert_eq!(
+            stdout.matches(r"out\u{2029}.wav").count(),
+            count,
+            "{stdout:?}"
+        );
+    } else {
+        assert!(stdout.contains(r"first🎹\u{2029}🎶"), "{stdout:?}");
+        assert!(stdout.contains(r"out\u{2029}.wav"), "{stdout:?}");
+    }
+    if cfg!(unix) && expected_code == 0 && args.contains(&"--stems") {
+        assert!(stdout.contains(r"set\u{1b}[31m\nmore"), "{stdout:?}");
+    }
     stderr
 }
 
@@ -63,11 +85,7 @@ fn assert_latency(stderr: &str, source: &str, stage: &str) {
 #[test]
 fn render_and_bounce_escape_generated_stage_names() {
     let dir = tempfile::tempdir().unwrap();
-    let stderr = run(
-        dir.path(),
-        &["render", "trio.ocp", "--sample-format", "f32"],
-        0,
-    );
+    let stderr = run(dir.path(), &["render", INPUT, "--sample-format", "f32"], 0);
     assert_latency(&stderr, "clip.a.bass", r"\u{1f}stage.0");
     assert_latency(&stderr, "clip.b.pad", r"\u{1f}stage.1");
 
@@ -75,7 +93,14 @@ fn render_and_bounce_escape_generated_stage_names() {
     let stderr = run(
         dir.path(),
         &[
-            "bounce", "trio.ocp", "--track", "first", "--from", "1:1", "--to", "1:2",
+            "bounce",
+            INPUT,
+            "--track",
+            "first🎹\u{2029}🎶",
+            "--from",
+            "1:1",
+            "--to",
+            "1:2",
         ],
         0,
     );
@@ -87,10 +112,10 @@ fn stem_render_reports_latency_even_if_publication_fails() {
     let dir = tempfile::tempdir().unwrap();
     let blocked = dir.path().join("stems");
     fs::write(&blocked, b"occupied").unwrap();
-    let stderr = run(dir.path(), &["render", "trio.ocp", "--stems", "stems"], 1);
+    let stderr = run(dir.path(), &["render", INPUT, "--stems", "stems"], 1);
     assert_latency(&stderr, "clip.a.bass", r"\u{1f}stage.0");
     assert_eq!(fs::read(blocked).unwrap(), b"occupied");
-    assert!(!dir.path().join("out.wav").exists());
+    assert!(!dir.path().join(OUTPUT).exists());
 }
 
 fn samples(path: &Path) -> Vec<f32> {
@@ -111,14 +136,7 @@ fn stem_export_escapes_encoder_paths_and_preserves_the_three_mix_contributors() 
     };
     let stderr = run(
         root,
-        &[
-            "render",
-            "trio.ocp",
-            "--stems",
-            folder,
-            "--sample-format",
-            "f32",
-        ],
+        &["render", INPUT, "--stems", folder, "--sample-format", "f32"],
         0,
     );
     assert_latency(&stderr, "clip.a.bass", r"\u{1f}stage.0");
@@ -133,7 +151,7 @@ fn stem_export_escapes_encoder_paths_and_preserves_the_three_mix_contributors() 
     assert_eq!(manifest["dithered"], false);
     let entries = manifest["stems"].as_array().unwrap();
     assert_eq!(entries.len(), 5);
-    let mix = samples(&root.join("out.wav"));
+    let mix = samples(&root.join(OUTPUT));
     assert_eq!(mix, samples(&stems.join("trio-mix.wav")));
     let mut sum = vec![0.0; mix.len()];
     for (name, role, output, contributes, file) in [

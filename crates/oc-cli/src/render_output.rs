@@ -1,15 +1,19 @@
-//! Render diagnostics can include generated routing identifiers and file paths.
+//! Render warnings and progress can include generated identifiers and file paths.
 //! Escape at the terminal boundary so the engine keeps the original identities.
 
-pub(super) fn print() {
+pub(super) fn print_warnings() {
     for warning in oc_engine::render_warnings::take() {
         eprintln!("warning: {}", single_line(&warning));
     }
 }
 
-fn single_line(warning: &str) -> String {
-    let mut line = String::with_capacity(warning.len());
-    for ch in warning.chars() {
+pub(super) fn path(path: &std::path::Path) -> String {
+    single_line(&path.to_string_lossy())
+}
+
+pub(super) fn single_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for ch in text.chars() {
         if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
             line.extend(ch.escape_debug());
         } else {
