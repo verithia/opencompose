@@ -3,7 +3,10 @@
 use super::window::{Clock, WindowError};
 use super::*;
 use crate::{address::SidechainOwner, units::UnitError};
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 mod definitions;
 mod placement;
 
@@ -103,6 +106,8 @@ pub enum Dependency {
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum EditError {
+    #[error("gesture belongs to another editor")]
+    ForeignEditor,
     #[error("stale edit at revision {expected}, current revision is {actual}")]
     Conflict { expected: u64, actual: u64 },
     #[error("missing or incompatible edit target")]
@@ -132,6 +137,7 @@ struct Snapshot {
 
 #[derive(Debug)]
 pub struct Editor {
+    owner: Arc<()>,
     active: Snapshot,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
@@ -141,6 +147,7 @@ pub struct Editor {
 
 #[derive(Debug)]
 pub struct Gesture {
+    owner: Arc<()>,
     revision: u64,
     edits: Vec<Edit>,
 }
@@ -152,6 +159,7 @@ impl Editor {
             return Err(EditError::Limit);
         }
         Ok(Self {
+            owner: Arc::new(()),
             active: Snapshot {
                 project,
                 selection: BTreeSet::new(),
@@ -181,6 +189,7 @@ impl Editor {
     }
     pub fn begin(&self) -> Gesture {
         Gesture {
+            owner: self.owner.clone(),
             revision: self.project().revision,
             edits: Vec::new(),
         }
@@ -192,6 +201,17 @@ impl Editor {
             .ok_or(EditError::Limit)
     }
     fn stage(&self, g: &Gesture) -> Result<Candidate> {
+        self.stage_with_limit(
+            g,
+            crate::source_map::SourceLimits::default()
+                .document
+                .max_decoded_bytes,
+        )
+    }
+    fn stage_with_limit(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
+        if !Arc::ptr_eq(&self.owner, &g.owner) {
+            return Err(EditError::ForeignEditor);
+        }
         let actual = self.project().revision;
         if g.revision != actual {
             return Err(EditError::Conflict {
@@ -201,7 +221,10 @@ impl Editor {
         }
         let mut candidate = Candidate {
             snapshot: self.active.clone(),
-            ids: Ids(self.last_id),
+            ids: Ids {
+                last: self.last_id,
+                copies: CopyBudget(bytes),
+            },
             clock: Clock::new(&self.project().properties())?,
         };
         for edit in &g.edits {
@@ -227,7 +250,7 @@ impl Editor {
         }
         let revision = self.next()?;
         c.snapshot.project.revision = revision;
-        self.last_id = c.ids.0;
+        self.last_id = c.ids.last;
         if self.undo.len() == self.history_capacity {
             self.undo.pop_front();
         }
@@ -269,11 +292,32 @@ struct Candidate {
     ids: Ids,
     clock: Clock,
 }
-struct Ids(u64);
+// Measure copies in the session wire format without allocating a second
+// serialized document. One allowance is shared by the entire gesture.
+struct CopyBudget(usize);
+impl std::io::Write for CopyBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("edit copy limit"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+struct Ids {
+    last: u64,
+    copies: CopyBudget,
+}
 impl Ids {
+    fn reserve(&mut self, item: &impl Serialize) -> Result<()> {
+        serde_json::to_writer(&mut self.copies, item).map_err(|_| EditError::Limit)
+    }
     fn next(&mut self) -> Result<u64> {
-        self.0 = self.0.checked_add(1).ok_or(EditError::Limit)?;
-        Ok(self.0)
+        self.last = self.last.checked_add(1).ok_or(EditError::Limit)?;
+        Ok(self.last)
     }
 }
 
@@ -328,4 +372,29 @@ impl Candidate {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inline_copy_allowance_counts_the_whole_gesture() {
+    let p = parse("@track row\n  @clip audio [0 - 1] | sample: \"a.wav\"").unwrap();
+    let placement = &p.tracks[0].placements[0];
+    let allowance = serde_json::to_vec(placement).unwrap().len();
+    let id = placement.id;
+    let editor = Editor::new(p, 2).unwrap();
+    let mut g = editor.begin();
+    let duplicate = Edit::Duplicate {
+        id,
+        delta: Rational::from_i128(2),
+        scope: Scope::Single,
+    };
+    g.push(duplicate.clone()).unwrap();
+    editor.stage_with_limit(&g, allowance).unwrap();
+    g.push(duplicate).unwrap();
+    assert!(matches!(
+        editor.stage_with_limit(&g, allowance),
+        Err(EditError::Limit)
+    ));
+    assert_eq!(editor.project().tracks[0].placements.len(), 1);
+    assert_eq!(editor.undo_len(), 0);
 }

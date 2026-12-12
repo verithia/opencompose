@@ -478,3 +478,26 @@ fn splitting_a_scoped_receiver_cannot_drop_a_named_send() {
     };
     assert!(matches!(*dep,Dependency::Sidechain{name:Some(ref n),..} if n=="duck"));
 }
+
+#[test]
+fn identical_revisions_do_not_transfer_gestures_between_editors() {
+    let mut source = editor(SHARED);
+    let mut other = editor(&SHARED.replace("A4", "G4"));
+    let id = first(&source).id;
+    source.select(id, Scope::Single).unwrap();
+    other.select(id, Scope::Single).unwrap();
+    let g = gesture(
+        &source,
+        vec![Edit::Resize {
+            id,
+            end: at(4),
+            scope: Scope::Single,
+        }],
+    );
+    let before = source.project().clone();
+    assert_eq!(other.preview(&g), Err(EditError::ForeignEditor));
+    assert_eq!(reject(&mut other, g), EditError::ForeignEditor);
+    assert_eq!(source.project(), &before);
+    assert_eq!(source.selection(), other.selection());
+    assert_eq!((source.undo_len(), source.redo_len()), (0, 0));
+}

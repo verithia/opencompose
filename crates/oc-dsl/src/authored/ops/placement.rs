@@ -211,6 +211,7 @@ impl Candidate {
         let phase = length.checked_sub(
             period.checked_mul(Rational::from_i128(ratio.numerator() / ratio.denominator()))?,
         )?;
+        self.ids.reserve(left)?;
         let mut right = left.clone();
         right.id = PlacementId(self.ids.next()?);
         right.name = right_name;
@@ -256,6 +257,7 @@ impl Candidate {
         let mut copies = BTreeMap::new();
         for id in &set {
             let (row, i) = doc.locate(*id)?;
+            self.ids.reserve(&doc.tracks[row].placements[i])?;
             let mut copy = doc.tracks[row].placements[i].clone();
             copy.id = PlacementId(self.ids.next()?);
             copies.insert(*id, copy.id);
@@ -277,6 +279,7 @@ impl Candidate {
                 if g.linked_operations.contains(&GroupOperation::Duplicate)
                     && g.members.iter().any(|id| set.contains(id))
                 {
+                    self.ids.reserve(g)?;
                     let mut group = g.clone();
                     group.id = GroupId(self.ids.next()?);
                     group.name = format!("{}_{}", group.name, group.id.0);

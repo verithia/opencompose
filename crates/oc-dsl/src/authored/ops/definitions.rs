@@ -120,12 +120,13 @@ impl Project {
                 _ => None,
             })
             .ok_or(EditError::Target)?;
-        let mut copy = self
+        let copy = self
             .presets
             .iter()
             .find(|p| p.name == entry.preset)
-            .cloned()
             .ok_or(EditError::Target)?;
+        ids.reserve(copy)?;
+        let mut copy = copy.clone();
         let local=self.definitions().any(|c|matches!(&c.content,ClipContent::Automation(a) if matches!(&a.target,Address::ClipParameter{clip:n,instrument,..} if *n==clip && *instrument==entry.name)));
         for c in self.definitions() {
             if let ClipContent::Automation(a) = &c.content
@@ -135,7 +136,7 @@ impl Project {
                 return Err(dependency(Dependency::Automation(c.id)));
             }
         }
-        self.copy_links(&entry.preset, name, preset_symbol);
+        self.copy_links(&entry.preset, name, preset_symbol, ids)?;
         copy.id = PresetId(ids.next()?);
         name.clone_into(&mut copy.name);
         for e in copy.effects.iter_mut().flat_map(|g| &mut g.chain) {
@@ -156,37 +157,41 @@ impl Project {
         old: &str,
         new: &str,
         symbol: fn(&mut Address) -> Option<&mut String>,
-    ) {
+        ids: &mut Ids,
+    ) -> Result<()> {
         for link in &mut self.controls.links {
             let mut targets = Vec::new();
-            for t in &link.targets {
-                let mut copy = t.clone();
-                if let Some(s) = symbol(&mut copy.target)
-                    && s == old
-                {
-                    new.clone_into(s);
+            for t in &mut link.targets {
+                if symbol(&mut t.target).is_some_and(|s| s == old) {
+                    ids.reserve(t)?;
+                    ids.reserve(&new)?;
+                    let mut copy = t.clone();
+                    new.clone_into(symbol(&mut copy.target).ok_or(EditError::Target)?);
                     targets.push(copy)
                 }
             }
             link.targets.extend(targets)
         }
+        Ok(())
     }
     pub(super) fn unique_clip(&mut self, id: PlacementId, name: &str, ids: &mut Ids) -> Result<()> {
         let placement = self.placed(id)?;
         let PlacedContent::Shared(r) = &placement.content else {
             return Err(EditError::Target);
         };
-        let mut copy = self
+        let copy = self
             .clips
             .iter()
             .find(|c| Some(c.id) == r.id)
-            .cloned()
             .ok_or(EditError::Target)?;
+        ids.reserve(copy)?;
+        let mut copy = copy.clone();
         let selected = placement.name.clone();
         let old = copy.name.clone();
         self.copy_clip(&mut copy, name, ids)?;
         self.placed_mut(id)?.content = reference(&copy);
         self.clips.push(copy);
+        let mut budget = Ok(());
         self.route_lists(|routes| {
             let mut additions = Vec::new();
             for r in routes.iter_mut() {
@@ -206,6 +211,13 @@ impl Project {
                     }
                     continue;
                 }
+                if budget.is_err() {
+                    return;
+                }
+                budget = ids.reserve(r).and_then(|_| ids.reserve(&name));
+                if budget.is_err() {
+                    return;
+                }
                 let mut next = r.clone();
                 if let RouteDestination::Sidechain {
                     owner: SidechainOwner::Clip { clip, .. },
@@ -221,7 +233,7 @@ impl Project {
             }
             routes.extend(additions);
         });
-        Ok(())
+        budget
     }
     pub(super) fn copy_clip(
         &mut self,
@@ -240,7 +252,7 @@ impl Project {
             return Err(RenameError::Duplicate.into());
         }
         self.single_target_dependencies(&c.name)?;
-        self.copy_links(&c.name, name, address_symbol);
+        self.copy_links(&c.name, name, address_symbol, ids)?;
         c.id = ClipId(ids.next()?);
         name.clone_into(&mut c.name);
         match &mut c.content {
