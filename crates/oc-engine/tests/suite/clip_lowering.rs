@@ -324,14 +324,7 @@ fn stepped_patch_slip_chases_previous_value_only_up_to_the_next_anchor() {
         assert_eq!(got.len(), expected.len(), "{got:?}");
         for ((sample, value), (at, model)) in got.into_iter().zip(expected) {
             assert_eq!(sample, at);
-            let context = oc_engine::automation::patch_normalization(&score, &score.tracks[0]);
-            let expected = oc_engine::automation::patch_point_value(
-                context,
-                "filter.model",
-                &oc_dsl::ast::ParamValue::Number(model),
-            )
-            .unwrap();
-            assert_eq!(value, expected);
+            assert!((value - model / 11.).abs() < 1e-10, "{value}");
         }
     }
 }
@@ -388,4 +381,68 @@ fn separate_channels_keep_overlapping_unisons_alive_after_the_first_release() {
     let early = energy(&pcm[24000..36000], 0);
     let late = energy(&pcm[120000..132000], 0);
     assert!(early > 0.01 && late > early * 0.1, "{early} {late}");
+}
+
+#[test]
+fn native_patch_values_percentages_and_resets_reach_the_receiver() {
+    let doc = authored::parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {filter.model: 1, amp.attack: 0.125, filter.env.amount: 25%}
+@clip a
+  - x | preset: p
+    A4 w
+@clip model | automation: clip(a).x.filter.model
+  @0 1 curve=stairs
+  @1 2 curve=stairs
+  @2 100%
+@clip time | automation: clip(a).x.amp.attack
+  @0 0.5 curve=stairs
+  @1 50% curve=stairs
+  @2 1
+@track t
+  clip: a [0 - 4]
+  clip: model [0 - 3]
+  clip: time [0 - 3]
+"#,
+    )
+    .unwrap();
+    let before = authored::serialize(&doc);
+    let score = doc.lower().unwrap();
+    assert_eq!(authored::serialize(&doc), before);
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let value_at = |key: &str, beat: u64| {
+        events
+            .iter()
+            .find_map(|e| match &e.event {
+                MidiMessage::PluginParam { name, value }
+                    if name == key && e.time_samples == beat * 24000 =>
+                {
+                    Some(*value)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    for (i, expected) in [1. / 11., 2. / 11., 1., 1. / 11.].into_iter().enumerate() {
+        let value = value_at("filter.model", i as u64);
+        assert!((expected - value).abs() < 1e-10, "{i} {value}");
+    }
+    // Attack has a 0..10 second native range and a cubic DSP law.
+    for (i, seconds) in [0.5f64, 5., 1., 0.125].into_iter().enumerate() {
+        let value = value_at("amp.attack", i as u64);
+        assert!((seconds / 10. - value.powi(3)).abs() < 1e-10, "{i} {value}");
+    }
+    assert!(
+        score.presets[0]
+            .params
+            .iter()
+            .any(|(k, v)| k == "filter.env.amount" && v.as_f64() == Some(-4.))
+    );
 }

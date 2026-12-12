@@ -350,13 +350,14 @@ pub(super) fn project(
                     plan.budget.payload(text.len())?;
                 }
             }
-            use oc_device_schema::synth::{SynthValueKind, find_param};
-            let discrete = crate::automation::decode_plugin_automation_param(&binding.parameter)
-                .and_then(|name| find_param(&name))
-                .is_some_and(|param| {
-                    matches!(param.kind, SynthValueKind::Enum | SynthValueKind::Bool)
-                });
-            let mut lane = prepare(&clock, c, pass, discrete)?;
+            let name = crate::automation::decode_plugin_automation_param(&binding.parameter);
+            let patch = name.as_deref().map(patch::PatchControl::new).transpose()?;
+            let mut lane = prepare(&clock, c, pass, patch.as_ref().is_some_and(|p| p.discrete))?;
+            if let Some(patch) = patch {
+                for point in &mut lane.points {
+                    point.value = patch.point(&point.value)?;
+                }
+            }
             lane.param.clone_from(&binding.parameter);
             groups.entry(binding).or_default().push(Write {
                 window: w,
@@ -417,7 +418,8 @@ pub(super) fn project(
                                 .ok_or_else(|| gap(&name, PlaybackGap::AutomationWindow))?;
                             let mut reset = w.lane.clone();
                             reset.time_range = Some(range(end, stop));
-                            reset.points = vec![point(end, base.1.clone())];
+                            reset.points =
+                                vec![point(end, patch::PatchControl::new(&name)?.point(&base.1)?)];
                             output.tracks[i].push_automation(w.lane);
                             output.tracks[i].push_automation(reset);
                         } else {

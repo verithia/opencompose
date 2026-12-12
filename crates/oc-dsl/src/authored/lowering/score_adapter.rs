@@ -126,6 +126,15 @@ fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score:
     };
     budget
         .payload(plugin.as_ref().map_or(0, String::len) + file.as_ref().map_or(0, String::len))?;
+    let mut parameters = params(&p.params, budget)?;
+    if plugin.as_deref() == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID) {
+        for (name, value) in &mut parameters {
+            if let ParamValue::Percentage(amount) = value {
+                *value =
+                    ParamValue::Number(patch::PatchControl::new(name)?.native_percent(*amount)?);
+            }
+        }
+    }
     Ok(score::PresetDef {
         name: key.into(),
         source: Some(kind.token().into()),
@@ -134,7 +143,7 @@ fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score:
         patch: None,
         file: file.clone(),
         root_note: *root_note,
-        params: params(&p.params, budget)?,
+        params: parameters,
         effects: vec![],
         extends: None,
         create_from: p.create_from.clone(),

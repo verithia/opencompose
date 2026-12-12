@@ -283,6 +283,7 @@ impl<'a> Instance<'a> {
 }
 
 mod ownership;
+mod patch;
 mod score_adapter;
 
 mod mixer;
