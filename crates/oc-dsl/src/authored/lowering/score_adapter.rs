@@ -92,12 +92,25 @@ pub(super) fn params(
             if k.is_hosted() {
                 return Err(gap(k.canonical_text(), PlaybackGap::ParameterValue));
             }
-            Ok((k.canonical_text(), value(v)?))
+            let key = k.canonical_text();
+            budget.payload(key.len())?;
+            if let Value::Text(text) | Value::Symbol(text) = v {
+                budget.payload(text.len())?;
+            }
+            Ok((key, value(v)?))
         })
         .collect()
 }
 
 fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score::PresetDef> {
+    // Preset, track, reference and phrase each retain the instance key.
+    budget.payload(key.len() * 4)?;
+    if let Some(state) = &p.state {
+        budget.payload(state.len())?;
+    }
+    if let Some(CreateFrom::Native(s) | CreateFrom::File(s)) = &p.create_from {
+        budget.payload(s.len())?;
+    }
     let PresetSource::Device {
         kind,
         plugin,
@@ -108,6 +121,8 @@ fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score:
     else {
         return media::kit(key, p, budget);
     };
+    budget
+        .payload(plugin.as_ref().map_or(0, String::len) + file.as_ref().map_or(0, String::len))?;
     Ok(score::PresetDef {
         name: key.into(),
         source: Some(kind.token().into()),

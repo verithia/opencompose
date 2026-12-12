@@ -13,6 +13,10 @@ pub(super) fn effects(chain: &[Effect], budget: &mut Budget) -> Result<Vec<score
     chain
         .iter()
         .map(|e| {
+            if let EffectType::Plugin(id) = &e.device {
+                budget.payload(id.len())?;
+            }
+            budget.payload(e.label.as_ref().map_or(0, String::len))?;
             let mut attributes = params(&e.attributes, budget)?;
             let mut bypass = false;
             if let Some(i) = attributes.iter().position(|(name, _)| name == "bypass") {

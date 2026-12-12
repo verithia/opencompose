@@ -85,10 +85,21 @@ pub struct Schedule<'a> {
 }
 
 #[derive(Debug)]
-struct Budget(usize);
+struct Budget {
+    work: usize,
+    payload: usize,
+}
+
 impl Budget {
     fn charge(&mut self, n: usize) -> Result<()> {
-        self.0 = self.0.checked_sub(n).ok_or(LowerError::Limit)?;
+        self.work = self.work.checked_sub(n).ok_or(LowerError::Limit)?;
+        Ok(())
+    }
+
+    // A small number of expanded nodes may still carry large shared paths
+    // or preset states. Bound their copies separately from event counts.
+    fn payload(&mut self, bytes: usize) -> Result<()> {
+        self.payload = self.payload.checked_sub(bytes).ok_or(LowerError::Limit)?;
         Ok(())
     }
 }
@@ -100,10 +111,14 @@ impl Project {
         self.check_session()
             .map_err(|_| LowerError::InvalidProject)?;
         let clock = Clock::new(&self.properties())?;
+        let limits = crate::source_map::SourceLimits::default();
         let mut plan = Schedule {
             instances: BTreeMap::new(),
             occurrences: Vec::new(),
-            budget: Budget(crate::source_map::SourceLimits::default().max_index_entries),
+            budget: Budget {
+                work: limits.max_index_entries,
+                payload: limits.document.max_decoded_bytes,
+            },
         };
         let mut entries = BTreeMap::new();
         let mut clips = BTreeMap::new();
@@ -143,15 +158,25 @@ impl Project {
                     ClipContent::Automation(c) => 1 + c.points.len(),
                     ClipContent::Sample(_) => 1,
                 };
-                if total
-                    > period.checked_mul(Rational::from_i128((plan.budget.0 / work) as i128))?
-                {
+                let mut max_passes = plan.budget.work / work;
+                let sample_bytes = if let ClipContent::Sample(s) = &clip.content {
+                    s.sample.len()
+                        + 2 * instance_key(&clip.name, "sample").len()
+                        + p.take_group.as_ref().map_or(0, String::len)
+                } else {
+                    0
+                };
+                if sample_bytes > 0 {
+                    max_passes = max_passes.min(plan.budget.payload / sample_bytes);
+                }
+                if total > period.checked_mul(Rational::from_i128(max_passes as i128))? {
                     return Err(LowerError::Limit);
                 }
                 let mut at = start;
                 let mut index = 0;
                 while at < end {
                     plan.budget.charge(1)?;
+                    plan.budget.payload(sample_bytes)?;
                     let stop = at.checked_add(period)?.min(end);
                     let occurrence = Occurrence {
                         clip,
@@ -169,6 +194,7 @@ impl Project {
                             let key = entries
                                 .entry(entry.id)
                                 .or_insert_with(|| instance_key(&clip.name, &entry.name));
+                            plan.budget.payload(key.len())?;
                             let preset = *presets
                                 .get(entry.preset.as_str())
                                 .ok_or(LowerError::MissingPreset(entry.id))?;

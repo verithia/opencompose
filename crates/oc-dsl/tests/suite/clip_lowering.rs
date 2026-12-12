@@ -90,6 +90,12 @@ fn equal_time_order_channels_and_bend_domains_survive_preparation() {
 fn expansion_bounds_reject_short_huge_repeats() {
     let doc = fixture("C4 q", "[0 - 1], loop: 1000000q");
     assert!(matches!(doc.schedule(), Err(LowerError::Limit)));
+    let media = "a".repeat(4096);
+    let doc = parse(&format!(
+        "@clip s | sample: \"{media}.wav\"\n@track t\n  clip: s [0 - 1], loop: 70000q"
+    ))
+    .unwrap();
+    assert!(matches!(doc.schedule(), Err(LowerError::Limit)));
 }
 
 #[test]

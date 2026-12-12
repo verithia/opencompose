@@ -137,6 +137,7 @@ pub(super) fn kit(
     }
     let mut indices = BTreeMap::new();
     for pad in pads {
+        budget.payload(5 * pad.name.len())?;
         if pad.name.contains('.') || indices.insert(&pad.name, 0).is_some() {
             return Err(gap(&pad.name, PlaybackGap::ClipSource));
         }
@@ -159,6 +160,7 @@ pub(super) fn kit(
         }
     }
     for layer in layers {
+        budget.payload(3 * layer.pad.len() + layer.sample.len())?;
         let index = indices
             .get_mut(&layer.pad)
             .ok_or_else(|| gap(&layer.pad, PlaybackGap::ClipSource))?;

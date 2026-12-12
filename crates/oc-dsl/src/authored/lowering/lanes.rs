@@ -276,6 +276,12 @@ pub(super) fn project(
         let receivers = targets.resolve(&c.target, output)?;
         for binding in receivers {
             plan.budget.charge(c.points.len() + 1)?;
+            plan.budget.payload(binding.parameter.len())?;
+            for p in &c.points {
+                if let Value::Text(text) | Value::Symbol(text) = &p.value {
+                    plan.budget.payload(text.len())?;
+                }
+            }
             let mut lane = prepare(&clock, c, pass)?;
             lane.param.clone_from(&binding.parameter);
             groups.entry(binding).or_default().push(Write {
