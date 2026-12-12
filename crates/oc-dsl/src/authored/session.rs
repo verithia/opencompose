@@ -33,7 +33,34 @@ fn output(s: &OutputSelector) -> Check {
     Ok(())
 }
 
+fn check_parameter(key: &ParameterIdentity) -> Check {
+    let token = key.canonical_text();
+    // The line scanner terminates a bare token at a comment. Inside a
+    // quoted hosted label the same characters are ordinary display text.
+    if (!key.is_hosted() && token.contains("//"))
+        || crate::address::parameter_identity(&token).as_ref().ok() != Some(key)
+    {
+        return Err("invalid parameter identity");
+    }
+    Ok(())
+}
+
+fn check_parameters(parameters: &[(ParameterIdentity, Value)], lengths: &LengthSpellings) -> Check {
+    let mut names = HashSet::new();
+    for (key, value) in parameters {
+        check_parameter(key)?;
+        if !names.insert(key) {
+            return Err("duplicate parameter identity");
+        }
+        lengths.value(value)?;
+    }
+    Ok(())
+}
+
 fn check_address(a: &Address) -> Check {
+    if let Some(key) = a.parameter_identity() {
+        check_parameter(key)?;
+    }
     if crate::address::parse_address(&a.canonical_text())
         .as_ref()
         .ok()
@@ -240,9 +267,7 @@ impl Project {
                     }
                 }
             }
-            for (_, v) in &p.params {
-                lengths.value(v)?;
-            }
+            check_parameters(&p.params, lengths)?;
             if !names.insert(&p.name) {
                 return Err("duplicate preset name");
             }
@@ -250,9 +275,7 @@ impl Project {
                 output(&group.selector)?;
                 for e in &group.chain {
                     ids.add(e.id.0)?;
-                    for (_, v) in &e.attributes {
-                        lengths.value(v)?;
-                    }
+                    check_parameters(&e.attributes, lengths)?;
                 }
             }
         }
@@ -262,17 +285,13 @@ impl Project {
             mix(&b.mix)?;
             for e in &b.effects {
                 ids.add(e.id.0)?;
-                for (_, v) in &e.attributes {
-                    lengths.value(v)?;
-                }
+                check_parameters(&e.attributes, lengths)?;
             }
         }
         if let Some(m) = &self.master {
             for e in &m.effects {
                 ids.add(e.id.0)?;
-                for (_, v) in &e.attributes {
-                    lengths.value(v)?;
-                }
+                check_parameters(&e.attributes, lengths)?;
             }
         }
         for s in &self.controls.sources {

@@ -403,3 +403,49 @@ fn wide_tuplets_retain_the_whole_atom() {
     let ordinary = cycle("@clip melody\n  - i | preset: p\n    C4 2q3:2");
     assert!(serialize(&ordinary).contains("C4 4/3q"));
 }
+
+#[test]
+fn parameter_keys_cannot_change_shape_in_snapshot() {
+    let p = cycle(
+        r##"@preset p | source: builtin, params: {filter.gain: 2, "drive \"A\" // \\ b"#2: 0.1}
+  effects:
+    - gain: gain=2dB
+@bus b
+  effects:
+    - gain: gain=1dB
+@master
+  effects:
+    - gain: gain=1dB"##,
+    );
+    for path in [
+        "/presets/0/params/0/0",
+        "/presets/0/effects/0/chain/0/attributes/0/0",
+        "/buses/0/effects/0/attributes/0/0",
+        "/master/effects/0/attributes/0/0",
+    ] {
+        for bad in [
+            json!({"SchemaPath":["gain\nbad"]}),
+            json!({"SchemaPath":["bad.name"]}),
+            json!({"SchemaPath":["gain//x"]}),
+            json!({"SchemaPath":["gain=2"]}),
+            json!({"Hosted":{"label":"x\nbad","id":1}}),
+        ] {
+            let mut wire = serde_json::to_value(&p).unwrap();
+            *wire.pointer_mut(path).unwrap() = bad.clone();
+            assert!(
+                serde_json::from_value::<Project>(wire).is_err(),
+                "{path} {bad}"
+            );
+        }
+    }
+
+    let mut wire = serde_json::to_value(&p).unwrap();
+    wire["presets"][0]["params"][1][0] = wire["presets"][0]["params"][0][0].clone();
+    assert!(serde_json::from_value::<Project>(wire).is_err());
+    let lane = cycle("@clip l | automation: clip(c).i.filter.gain\n  @1 0.25");
+    let mut wire = serde_json::to_value(lane).unwrap();
+    let target = &mut wire["clips"][0]["content"]["Automation"]["target"];
+    let variant = target.as_object_mut().unwrap().values_mut().next().unwrap();
+    variant["parameter"]["SchemaPath"][0] = json!("filter//comment");
+    assert!(serde_json::from_value::<Project>(wire).is_err());
+}
