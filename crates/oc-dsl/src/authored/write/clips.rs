@@ -25,7 +25,10 @@ fn placement_fields(lengths: &LengthSpellings, p: &Placement) -> String {
     f.opt("fade_out_curve", p.fades.fade_out_curve.map(bezier));
     f.opt("crossfade", p.fades.crossfade.map(|v| offset(lengths, v)));
     f.opt("trim", p.trim.map(level));
-    f.opt("stereo_offset", p.stereo_offset.map(|v| lengths.seconds(v)));
+    f.opt(
+        "stereo_offset",
+        p.stereo_offset.map(|v| lengths.signed_seconds(v)),
+    );
     f.opt("take_group", p.take_group.as_deref().map(quote));
     f.opt("take", p.take);
     f.flag("mute", p.muted);
@@ -278,7 +281,7 @@ fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip
         for note in &t.notes {
             let mut f = Props::default();
             settings(lengths, &mut f, &note.settings);
-            f.opt("start", note.start.map(|v| lengths.seconds(v)));
+            f.opt("start", note.start.map(|v| lengths.signed_seconds(v)));
             f.opt("length", note.length);
             f.opt("bypass", note.bypass);
             let target = note

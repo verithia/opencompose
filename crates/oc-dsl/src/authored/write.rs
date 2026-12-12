@@ -236,7 +236,7 @@ fn value(lengths: &LengthSpellings, v: &Value) -> String {
         Value::Level(v) => level(*v),
         Value::Hertz(n) => format!("{n}Hz"),
         Value::Kilohertz(n) => format!("{n}kHz"),
-        Value::Seconds(t) => lengths.seconds(*t),
+        Value::Seconds(t) => lengths.signed_seconds(*t),
         Value::Semitones(n) => format!("{n}st"),
         Value::Cents(n) => format!("{n}ct"),
         Value::TruePeak(n) => format!("{n}dBTP"),

@@ -449,3 +449,46 @@ fn parameter_keys_cannot_change_shape_in_snapshot() {
     variant["parameter"]["SchemaPath"][0] = json!("filter//comment");
     assert!(serde_json::from_value::<Project>(wire).is_err());
 }
+
+#[test]
+fn elapsed_sign_is_scoped_to_the_correct_grammar() {
+    for sign in ["", "-", "+"] {
+        for reverse in [false, true] {
+            let a = "  clip: c [0 - 1], offset: -0.000001ms+0.000002ms";
+            let b = &format!("  clip: c [1 - 2], stereo_offset: {sign}0.000001ms");
+            let lines = if reverse {
+                format!("{b}\n{a}")
+            } else {
+                format!("{a}\n{b}")
+            };
+            let p = cycle(&format!("@clip c | length: q\n@track row\n{lines}"));
+            let expected = if sign == "-" { -1 } else { 1 };
+            let stereo = p.tracks[0].placements[usize::from(!reverse)]
+                .stereo_offset
+                .unwrap();
+            assert_eq!(
+                stereo,
+                oc_dsl::units::ExactDecimal::new(expected, 9).unwrap()
+            );
+            let mut wire = serde_json::to_value(&p).unwrap();
+            wire["length_spellings"][0][1] = json!("-0.000001ms+0.000002ms");
+            let decoded: Project = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded, p);
+            assert_eq!(cycle(&serialize(&decoded)), p);
+        }
+    }
+}
+
+#[test]
+fn elapsed_magnitudes_reopen_in_tune_and_parameter_fields() {
+    let p = cycle(
+        "@preset p | source: builtin, params: {attack: +ms+0.000001ms}\n@clip c | sample: \"in.wav\"\n  tune:\n    @1s A4 start=-1.000001ms",
+    );
+    let mut wire = serde_json::to_value(&p).unwrap();
+    wire["length_spellings"][0][1] = json!("-0.000001ms+1.000002ms");
+    let loaded: Project = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(loaded, p);
+    assert_eq!(cycle(&serialize(&loaded)), p);
+    wire["length_spellings"][0][1] = json!("-0.000001ms+1.000003ms");
+    assert!(serde_json::from_value::<Project>(wire).is_err());
+}

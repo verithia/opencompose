@@ -103,7 +103,17 @@ impl LengthSpellings {
         if let Ok(q) = t.to_rational()
             && (q > Rational::from_i128(MAX_COEFFICIENT) || q.denominator() > MAX_PARSE_DENOMINATOR)
         {
-            self.remember(Domain::Elapsed, q, token);
+            // A sign in a signed-time field applies to the entire magnitude.
+            // Rotate negative leading terms behind the first positive term,
+            // keeping the same bounded sum in both source and clip grammars.
+            let token = token.strip_prefix('+').unwrap_or(token);
+            if token.starts_with('-') {
+                if let Some((negative, positive)) = token.split_once('+') {
+                    self.remember(Domain::Elapsed, q, &format!("{positive}{negative}"));
+                }
+            } else {
+                self.remember(Domain::Elapsed, q, token);
+            }
         }
     }
     pub(super) fn event(&self, q: Rational) -> String {
@@ -119,20 +129,26 @@ impl LengthSpellings {
             .unwrap_or_else(|| format!("{q}q"))
     }
     pub(super) fn seconds(&self, t: ExactDecimal) -> String {
-        let positive = if t.is_negative() {
-            t.checked_neg().ok()
-        } else {
-            Some(t)
-        };
-        if let Some(q) = positive.and_then(|t| t.to_rational().ok())
+        if let Ok(q) = t.to_rational()
             && let Some(token) = self.0.get(&(Domain::Elapsed, q))
         {
-            return if t.is_negative() {
-                format!("-{token}")
-            } else {
-                token.clone()
-            };
+            return token.clone();
         }
         format!("{}s", t.to_plain_string())
+    }
+
+    pub(super) fn signed_seconds(&self, t: ExactDecimal) -> String {
+        if t.is_negative() {
+            return match t.checked_neg() {
+                Ok(magnitude) => format!("-{}", self.seconds(magnitude)),
+                Err(_) => format!("{}s", t.to_plain_string()),
+            };
+        }
+        let magnitude = self.seconds(t);
+        if magnitude.starts_with(|c: char| c.is_ascii_digit()) {
+            magnitude
+        } else {
+            format!("+{magnitude}")
+        }
     }
 }
