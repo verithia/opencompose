@@ -362,7 +362,7 @@ fn imports_tracks_clock_controllers_bend_and_sustain() {
     let clock = ProjectClock::new(&result.project.properties).unwrap();
     let bends = lane_ticks(&clock, lane(piano, "pitch_bend"));
     assert_eq!(bends[0].0, 0);
-    assert!((bends[1].1 - 2.0).abs() < 0.001);
+    assert!((bends[1].1 - 200.0).abs() < 0.1);
     assert_eq!(
         lane(piano, "mod")
             .points
@@ -2103,3 +2103,6 @@ fn twenty_thousand_notes_import_in_linear_time() {
         "import took {elapsed:?}, expected linear-ish behavior"
     );
 }
+
+#[path = "midi_bends.rs"]
+mod midi_bends;

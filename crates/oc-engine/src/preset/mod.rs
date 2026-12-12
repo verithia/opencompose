@@ -711,6 +711,18 @@ pub(crate) fn builtin_track_params_untrimmed(
     if let Some(overrides) = &track.engine_params {
         params.extend(overrides.iter().cloned());
     }
+    // A preset range applies to note expression as well as automation.
+    // Setting only the sensitivity leaves the member zones as configured.
+    if project.properties.mpe.is_none()
+        && let Some(preset) = preset
+        && preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
+        && let Some(range) = preset.bend_range
+    {
+        params.push((
+            "mpe.bend_range".into(),
+            oc_dsl::ast::ParamValue::Number(range),
+        ));
+    }
     params
 }
 

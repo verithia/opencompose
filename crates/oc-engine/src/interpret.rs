@@ -178,12 +178,6 @@ fn try_interpret_with_setup(
     }
     let mut settings = settings.clone();
     settings.mpe = project.properties.mpe;
-    settings.pitch_bend_range = settings
-        .mpe
-        .map_or(oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES, |config| {
-            config.bend_range_semitones()
-        });
-    let settings = &settings;
     let mut events = Vec::new();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
     let project_swing = project.properties.swing;
@@ -196,6 +190,8 @@ fn try_interpret_with_setup(
         if track.performance.is_some() {
             return Err("performance timeline playback is not yet qualified; refusing silent or doubled rendering".into());
         }
+        settings.pitch_bend_range = crate::mpe::playback_range(project, track);
+        let settings = &settings;
         let public_channel = channel_plan[&track_idx];
         let channel = public_to_wire_channel(public_channel)?;
 

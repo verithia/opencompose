@@ -193,15 +193,18 @@ pub(super) fn interpret_automation(
                         track_index,
                     });
                 }
-            } else if matches!(lane.param.as_str(), "pitch_bend" | "bend")
-                && let Some(value) = point.value.as_f64()
-            {
+            } else if oc_dsl::automation::is_pitch_bend_lane(&lane.param) {
+                let value = oc_dsl::controller::BendInterval::from_point(&point.value)
+                    .and_then(|interval| interval.to_wire(settings.pitch_bend_range))
+                    .map_err(|reason| {
+                        format!(
+                            "{} pitch bend at ±{}st: {reason}",
+                            track.name, settings.pitch_bend_range
+                        )
+                    })?;
                 events.push(MidiEvent {
                     time_samples,
-                    event: MidiMessage::PitchBend {
-                        channel,
-                        value: cents_to_pitch_bend(value, settings.pitch_bend_range),
-                    },
+                    event: MidiMessage::PitchBend { channel, value },
                     track_index,
                 });
             }

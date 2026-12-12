@@ -74,9 +74,7 @@ pub(crate) fn lane_to_cc(param: &str) -> Option<u8> {
     })
 }
 
-pub(crate) fn is_pitch_bend_lane(param: &str) -> bool {
-    matches!(normalize_param(param).as_str(), "pitchbend" | "bend")
-}
+pub(crate) use oc_dsl::automation::is_pitch_bend_lane;
 
 pub(crate) fn is_pressure_lane(param: &str) -> bool {
     normalize_param(param) == "pressure"
@@ -89,8 +87,6 @@ pub(crate) fn normalize_param(param: &str) -> String {
         .flat_map(|c| c.to_lowercase())
         .collect()
 }
-
-pub(crate) use oc_dsl::midi::{pitch_bend_to_semitones, semitones_to_pitch_bend};
 
 pub(crate) fn midi_key_signature(sharps_flats: i8, minor: bool) -> KeySignature {
     let (root, accidental) = key_spelling(sharps_flats, minor);

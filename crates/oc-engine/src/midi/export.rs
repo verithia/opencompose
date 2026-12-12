@@ -68,9 +68,11 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
                 EventKind::Program(program),
             ));
         }
-        let bend_range =
-            oc_dsl::preset::bend_range_semitones(&project.presets, track.preset.as_deref());
-        if (bend_range - oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES).abs() > f64::EPSILON
+        let bend_range = RpnSensitivity::new(oc_dsl::preset::bend_range_semitones(
+            &project.presets,
+            track.preset.as_deref(),
+        ));
+        if bend_range.semitones() != oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES
             && track
                 .automation()
                 .any(|lane| gm::is_pitch_bend_lane(&lane.param))
@@ -135,7 +137,7 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
                 channel,
                 &clock,
                 options.ppq,
-                bend_range,
+                bend_range.semitones(),
                 &mut EventSink {
                     events: &mut events,
                     sequence: &mut sequence,
@@ -965,16 +967,18 @@ fn collect_automation(
         }
         if gm::is_pitch_bend_lane(&lane.param) {
             for point in &lane.points {
-                let Some(semitones) = point.value.as_f64() else {
-                    continue;
-                };
+                let wheel = oc_dsl::controller::BendInterval::from_point(&point.value)
+                    .and_then(|interval| interval.to_wire(bend_range))
+                    .map_err(|reason| MidiError::InvalidExport {
+                        message: format!("{} pitch bend at ±{bend_range}st: {reason}", track.name),
+                    })?;
                 let tick = lane_tick(clock, lane, &point.position, ppq)?;
                 sink.events.push(PayloadEvent::new(
                     tick,
                     RANK_CONTROL,
                     sink.sequence,
                     channel,
-                    EventKind::Bend(gm::semitones_to_pitch_bend(semitones, bend_range)),
+                    EventKind::Bend(wheel),
                 ));
                 written += 1;
             }
@@ -1023,9 +1027,44 @@ fn lane_tick(
     Ok((quarter * f64::from(ppq)).round().max(0.0) as u64)
 }
 
-fn push_rpn_range(events: &mut Vec<PayloadEvent>, sequence: &mut usize, channel: u8, range: f64) {
-    let range = range.round().clamp(1.0, 127.0) as u8;
-    for (controller, value) in [(101, 0), (100, 0), (6, range), (101, 127), (100, 127)] {
+/// RPN 0 has cent resolution. Round the range outwards so every admitted
+/// interval still fits, then encode the wheel against the announced range.
+#[derive(Clone, Copy)]
+struct RpnSensitivity(u16);
+
+impl RpnSensitivity {
+    fn new(range: f64) -> Self {
+        let cents = range * 100.0;
+        let rounded = cents.round();
+        let representable = if rounded / 100.0 >= range {
+            rounded
+        } else {
+            cents.ceil()
+        };
+        Self((representable as u16).max(1))
+    }
+
+    fn semitones(self) -> f64 {
+        f64::from(self.0) / 100.0
+    }
+}
+
+fn push_rpn_range(
+    events: &mut Vec<PayloadEvent>,
+    sequence: &mut usize,
+    channel: u8,
+    range: RpnSensitivity,
+) {
+    let coarse = (range.0 / 100) as u8;
+    let fine = (range.0 % 100) as u8;
+    for (controller, value) in [
+        (101, 0),
+        (100, 0),
+        (6, coarse),
+        (38, fine),
+        (101, 127),
+        (100, 127),
+    ] {
         events.push(PayloadEvent::new(
             0,
             RANK_CONTROL,

@@ -259,7 +259,7 @@ fn export_uses_preset_bend_range_as_the_one_source() {
 @track lead | preset: lead, instrument: synth/lead
   @phrase p [1:1 - 2:1]
     C4 q ff
-  automation: pitch_bend {1:1=-2, 2:1=2}
+  automation: pitch_bend {1:1=-2st, 2:1=2st}
 "#;
     let project = oc_dsl::parse(source).expect("project parses");
     let result = export_smf(&project, &ExportOptions::default()).expect("export succeeds");
@@ -493,4 +493,59 @@ fn legacy_midi_bend_range_is_refused_on_track_and_preset() {
             "{errors:?}"
         );
     }
+}
+
+#[test]
+fn note_override_keeps_matching_releases_without_injecting_setup() {
+    let source = "@project\n@track t | instrument: piano/acoustic_grand, ch: 1\n  @phrase p [1:1 - 2:1]\n    C4 q ff\n    D4 q ff ch=2\n    E4 q ff\n  automation: volume {1:1=112}\n";
+    let project = oc_dsl::parse(source).unwrap();
+    let expected = [(60, 0), (62, 1), (64, 0)];
+    let mut attacks = Vec::new();
+    let mut releases = Vec::new();
+    let mut explicit = false;
+    for event in try_interpret(&project, &InterpretSettings::default()).unwrap() {
+        match event.event {
+            InterpretedMessage::NoteOn { channel, note, .. } => attacks.push((note, channel)),
+            InterpretedMessage::NoteOff { channel, note } => releases.push((note, channel)),
+            InterpretedMessage::ProgramChange { channel, .. } => assert_eq!(channel, 0),
+            InterpretedMessage::ControlChange {
+                channel,
+                controller,
+                value,
+            } => {
+                assert_eq!(channel, 0);
+                explicit |= controller == 7 && value == 112;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(attacks, expected);
+    assert_eq!(releases, expected);
+    assert!(explicit);
+    attacks.clear();
+    releases.clear();
+    explicit = false;
+    let file = export_smf(&project, &ExportOptions::default()).unwrap();
+    for event in midly::Smf::parse(&file.bytes)
+        .unwrap()
+        .tracks
+        .iter()
+        .flatten()
+    {
+        if let TrackEventKind::Midi { channel, message } = event.kind {
+            match message {
+                MidiMessage::NoteOn { key, .. } => attacks.push((key.as_int(), channel.as_int())),
+                MidiMessage::NoteOff { key, .. } => releases.push((key.as_int(), channel.as_int())),
+                MidiMessage::ProgramChange { .. } => assert_eq!(channel.as_int(), 0),
+                MidiMessage::Controller { controller, value } => {
+                    assert_eq!(channel.as_int(), 0);
+                    explicit |= controller.as_int() == 7 && value.as_int() == 112;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(attacks, expected);
+    assert_eq!(releases, expected);
+    assert!(explicit);
 }

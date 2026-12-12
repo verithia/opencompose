@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use oc_dsl::ast::*;
+use oc_dsl::controller::BendInterval;
 use oc_dsl::position::{ExactMeterMap, Position};
 use oc_dsl::timing::ProjectClock;
 use oc_dsl::units::{MAX_PARSE_DENOMINATOR, Rational};
@@ -48,6 +49,9 @@ fn exact_project_position(
         Ok(Position::anchored_quarters(bar, beat, residual))
     }
 }
+
+mod bend;
+use bend::{ChannelBend, RawBend};
 
 #[path = "dataset.rs"]
 mod dataset;
@@ -432,11 +436,10 @@ fn import_with_profile(
     }
     let units = make_units(&tracks, options, &mut tick_map, &mut progress)?;
     for unit in &units {
-        if unit.mixed_bend_range {
+        if unit.mixed_bend_range || unit.combined_bends {
             warnings.push(format!(
-                "Track {} has mixed MIDI bend ranges; the default {} st bend range applies",
-                unit.source_track + 1,
-                oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES
+                "Track {} has mixed MIDI bend ranges or channel bends. Split channels to retain independent channel state.",
+                unit.source_track + 1
             ));
         }
     }
@@ -447,7 +450,10 @@ fn import_with_profile(
         .map(|project| project.properties.clone())
         .unwrap_or_default();
     if options.import_clock {
+        let mpe = properties.mpe;
         properties = build_properties(&clocks, &mut tick_map, &mut warnings, &mut progress)?;
+        // A clock import cannot change the receiver's pitch sensitivity.
+        properties.mpe = mpe;
     }
     progress.stage(ImportStage::Clock, CLOCK_END);
     progress.check()?;
@@ -590,7 +596,8 @@ fn import_with_profile(
                             &mut merged,
                             shift_lanes(lanes, offset, &clock, &project.properties)?,
                             &project.properties,
-                        );
+                            unit.source_track,
+                        )?;
                         target.set_automation_lanes(merged);
                     }
                     ensure_import_bend_range(
@@ -815,13 +822,6 @@ struct RawCc {
 }
 
 #[derive(Clone)]
-struct RawBend {
-    tick: u64,
-    channel: u8,
-    value: i16,
-}
-
-#[derive(Clone)]
 struct RawPressure {
     tick: u64,
     channel: u8,
@@ -838,7 +838,7 @@ struct RawTrack {
     bends: Vec<RawBend>,
     pressures: Vec<RawPressure>,
     programs: BTreeMap<u8, u8>,
-    bend_ranges: BTreeMap<u8, f64>,
+    bend_states: BTreeMap<u8, ChannelBend>,
     ignored: BTreeMap<String, usize>,
     has_clock: bool,
     overlapping: usize,
@@ -884,7 +884,6 @@ fn read_track(
     };
     let mut tick = 0_u64;
     let mut active: BTreeMap<(u8, u8), Vec<(u64, u8)>> = BTreeMap::new();
-    let mut rpn: BTreeMap<u8, (u8, u8)> = BTreeMap::new();
 
     for event in events {
         progress.check()?;
@@ -902,7 +901,6 @@ fn read_track(
         match &event.kind {
             TrackEventKind::Midi { channel, message } => {
                 let channel = channel.as_int();
-                let control = rpn.entry(channel).or_insert((127, 127));
                 match message {
                     MidiMessage::NoteOn { key, vel } if vel.as_int() != 0 => {
                         let key = key.as_int();
@@ -931,31 +929,8 @@ fn read_track(
                         let controller = controller.as_int();
                         let value = value.as_int();
                         match controller {
-                            101 => control.0 = value,
-                            100 => control.1 = value,
-                            6 => {
-                                if *control == (0, 0) {
-                                    let raw = f64::from(value.max(1));
-                                    let range = if raw > oc_dsl::midi::BEND_RANGE_MAX_SEMITONES {
-                                        track.ignore("bend_range_clamped");
-                                        warnings.push(format!(
-                                            "Clamped bend range {raw} st to {} st at tick {tick}",
-                                            oc_dsl::midi::BEND_RANGE_MAX_SEMITONES
-                                        ));
-                                        oc_dsl::midi::BEND_RANGE_MAX_SEMITONES
-                                    } else {
-                                        raw
-                                    };
-                                    track.bend_ranges.insert(channel, range);
-                                    *control = (127, 127);
-                                } else {
-                                    track.ignore("cc_6");
-                                }
-                            }
-                            38 => {
-                                if *control != (0, 0) {
-                                    track.ignore("cc_38");
-                                }
+                            101 | 100 | 99 | 98 | 6 | 38 => {
+                                track.bend_control(tick, channel, controller, value, warnings);
                             }
                             _ => {
                                 if gm::cc_to_lane(controller).is_some() {
@@ -981,12 +956,7 @@ fn read_track(
                         }
                     }
                     MidiMessage::PitchBend { bend } => {
-                        let value = bend.0.as_int() as i32 - 8192;
-                        track.bends.push(RawBend {
-                            tick,
-                            channel,
-                            value: value as i16,
-                        });
+                        track.record_bend(tick, channel, bend.as_int(), false);
                     }
                     MidiMessage::ChannelAftertouch { vel } => {
                         track.pressures.push(RawPressure {
@@ -1333,7 +1303,7 @@ struct CcTick {
 
 struct BendTick {
     tick: u64,
-    semitones: f64,
+    interval: BendInterval,
 }
 
 struct PressureTick {
@@ -1356,6 +1326,7 @@ struct Unit {
     program: Option<u8>,
     bend_range: Option<f64>,
     mixed_bend_range: bool,
+    combined_bends: bool,
     ignored: Vec<IgnoredEvent>,
     has_clock: bool,
     channel_events: bool,
@@ -1613,7 +1584,8 @@ fn build_unit(
             value: cc.value,
         });
     }
-    let channel_range = channel.and_then(|channel| track.bend_ranges.get(&channel).copied());
+    let mut widest = 0.0_f64;
+    let mut bend_channels = BTreeSet::new();
     let mut bends = Vec::new();
     for bend in &track.bends {
         progress.check()?;
@@ -1624,12 +1596,11 @@ fn build_unit(
         if done.is_multiple_of(PROGRESS_STRIDE) {
             progress.span(ImportStage::Tracks, READ_END, TRACK_END, *done, total);
         }
-        let range = channel_range
-            .or_else(|| track.bend_ranges.get(&bend.channel).copied())
-            .unwrap_or(oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES);
+        bend_channels.insert(bend.channel);
+        widest = widest.max(bend.range);
         bends.push(BendTick {
             tick: ticks.convert(bend.tick),
-            semitones: gm::pitch_bend_to_semitones(bend.value, range),
+            interval: bend.interval,
         });
     }
     let mut pressures = Vec::new();
@@ -1654,35 +1625,31 @@ fn build_unit(
                 .iter()
                 .find_map(|channel| track.programs.get(channel).copied())
         });
-    let default_bend_range = oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES;
-    let selected_ranges: Vec<f64> = if let Some(channel) = channel {
-        vec![
-            track
-                .bend_ranges
-                .get(&channel)
-                .copied()
-                .unwrap_or(default_bend_range),
-        ]
-    } else {
-        channels
-            .iter()
-            .map(|channel| {
-                track
-                    .bend_ranges
-                    .get(channel)
-                    .copied()
-                    .unwrap_or(default_bend_range)
-            })
-            .collect()
-    };
-    let first_range = selected_ranges.first().copied();
-    let mixed_bend_range = first_range.is_some_and(|first| {
-        selected_ranges
-            .iter()
-            .any(|range| (range - first).abs() > f64::EPSILON)
+    let mut ranges = channels.iter().filter(|&&ch| wanted(ch)).map(|ch| {
+        track.bend_states.get(ch).map_or(
+            oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES,
+            ChannelBend::range,
+        )
     });
-    let bend_range = if mixed_bend_range { None } else { first_range };
+    let first_range = ranges.next();
+    let mixed_bend_range = first_range.is_some_and(|first| ranges.any(|range| range != first));
+    // A static preset can express every sampled interval at the widest
+    // sensitivity in use. Preserve a setup-only RPN when no wheel is present.
+    let bend_range = if widest > 0.0 {
+        Some(widest)
+    } else if mixed_bend_range {
+        None
+    } else {
+        first_range.filter(|range| *range != oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES)
+    };
     let mut ignored = ignored;
+    let combined_bends = bend_channels.len() > 1;
+    if combined_bends {
+        ignored.push(IgnoredEvent {
+            kind: "combined_channel_bends".into(),
+            count: bend_channels.len(),
+        });
+    }
     if mixed_bend_range {
         ignored.push(IgnoredEvent {
             kind: "mixed_bend_range".into(),
@@ -1715,6 +1682,7 @@ fn build_unit(
         program,
         bend_range,
         mixed_bend_range,
+        combined_bends,
         ignored,
         has_clock: track.has_clock && channel.is_none(),
         channel_events,
@@ -1820,7 +1788,8 @@ fn build_lanes(
     let meters = ExactMeterMap::from_properties(Some(properties));
     let total = (unit.ccs.len() + unit.bends.len() + unit.pressures.len()).max(1);
     let mut done = 0_usize;
-    let mut lanes: BTreeMap<&'static str, BTreeMap<u64, AutomationPoint>> = BTreeMap::new();
+    let mut lanes: BTreeMap<&'static str, BTreeMap<(u64, usize), AutomationPoint>> =
+        BTreeMap::new();
     for cc in &unit.ccs {
         progress.check()?;
         done += 1;
@@ -1838,7 +1807,7 @@ fn build_lanes(
         };
         let value = ParamValue::Percentage(f64::from(cc.value) / 127.0 * 100.0);
         lanes.entry(param).or_default().insert(
-            cc.tick,
+            (cc.tick, 0),
             automation_point(&meters, unit.ppq, cc.tick, value)?,
         );
     }
@@ -1855,13 +1824,8 @@ fn build_lanes(
             );
         }
         lanes.entry("pitch_bend").or_default().insert(
-            bend.tick,
-            automation_point(
-                &meters,
-                unit.ppq,
-                bend.tick,
-                ParamValue::Number(bend.semitones),
-            )?,
+            (bend.tick, done),
+            automation_point(&meters, unit.ppq, bend.tick, bend.interval.point())?,
         );
     }
     for pressure in &unit.pressures {
@@ -1878,7 +1842,7 @@ fn build_lanes(
         }
         let value = ParamValue::Percentage(f64::from(pressure.value) / 127.0 * 100.0);
         lanes.entry("pressure").or_default().insert(
-            pressure.tick,
+            (pressure.tick, 0),
             automation_point(&meters, unit.ppq, pressure.tick, value)?,
         );
     }
@@ -1944,15 +1908,39 @@ fn merge_lanes(
     target: &mut Vec<AutomationLane>,
     lanes: Vec<AutomationLane>,
     properties: &ProjectProperties,
-) {
+    source_track: usize,
+) -> Result<(), MidiError> {
     let meters = ExactMeterMap::from_properties(Some(properties));
     let clock = ProjectClock::new(properties).ok();
     for lane in lanes {
-        if let Some(existing) = target
-            .iter_mut()
-            .find(|existing| existing.param == lane.param && existing.ppq == lane.ppq)
-        {
-            let ppq = lane.ppq;
+        let pitch_bend = oc_dsl::automation::is_pitch_bend_lane(&lane.param);
+        if let Some(existing) = target.iter_mut().find(|existing| {
+            if pitch_bend {
+                oc_dsl::automation::is_pitch_bend_lane(&existing.param)
+            } else {
+                existing.param == lane.param && existing.ppq == lane.ppq
+            }
+        }) {
+            let ppq = existing.ppq;
+            if pitch_bend {
+                if existing.time_range.is_some()
+                    || existing.muted
+                    || existing.mode != LaneMode::Envelope
+                    || existing.value_mapping.is_some()
+                {
+                    return Err(MidiError::InvalidMapping {
+                        source_track,
+                        message: "pitch-bend append requires an active, unscoped envelope without value mapping. Import to a separate track to preserve the bends".into(),
+                    });
+                }
+                // Shifted SMF anchors use exact positions, independent of the
+                // destination lane's PPQ. Preserve the existing point order at ties.
+                existing.points.extend(lane.points);
+                existing.points.sort_by_cached_key(|point| {
+                    lane_point_quarter(&point.position, ppq, &meters, clock.as_ref())
+                });
+                continue;
+            }
             let mut merged: BTreeMap<String, (AutomationPoint, Option<Rational>)> = BTreeMap::new();
             let all: Vec<AutomationPoint> = existing.points.drain(..).chain(lane.points).collect();
             for point in all {
@@ -1975,6 +1963,7 @@ fn merge_lanes(
             target.push(lane);
         }
     }
+    Ok(())
 }
 
 // ============================================================================
@@ -2159,10 +2148,9 @@ fn unique_phrase_name(track: &Track, progress: &Progress<'_>) -> Result<String, 
 
 /// Persist an imported file's MIDI bend range on the track's preset.
 ///
-/// `bend_range:` is the single owner of the range. Only a non-default range
-/// needs a preset: an existing preset is extended by a child that sets only
-/// `bend_range:`, while a track without a preset receives the same default
-/// source it would have had from the instrument family boundary.
+/// Keep an existing wide preset. For a narrower receiver, the track adapter
+/// can extend its preset without changing other users of the same sound.
+/// A bare instrument retains its default source when it needs a preset.
 fn ensure_import_bend_range(
     project: &mut Project,
     track_index: usize,
@@ -2173,14 +2161,9 @@ fn ensure_import_bend_range(
     let Some(range) = bend_range.filter(|range| range.is_finite() && *range > 0.0) else {
         return Ok(());
     };
-    if (range - oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES).abs() <= f64::EPSILON {
-        return Ok(());
-    }
     let current = project.tracks[track_index].preset.clone();
-    if let Some(name) = &current
-        && (oc_dsl::preset::bend_range_semitones(&project.presets, Some(name)) - range).abs()
-            <= f64::EPSILON
-    {
+    let receiver = oc_dsl::preset::bend_range_semitones(&project.presets, current.as_deref());
+    if range == receiver || (current.is_some() && range < receiver) {
         return Ok(());
     }
     progress.check()?;
