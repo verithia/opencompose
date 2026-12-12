@@ -65,7 +65,7 @@ fn read_document<'a>(
     let project = reader
         .project(&source.blocks)
         .map_err(|e| e.locate(text, &source.blocks))?;
-    let warnings = warning::finish_strict_warnings(text, std::mem::take(&mut reader.warnings));
+    let warnings = std::mem::take(&mut reader.warnings).finish(text);
     Ok(Document {
         project,
         source,
@@ -85,7 +85,7 @@ struct Reader {
     lengths: LengthSpellings,
     base: usize,
     edges: bounds::Edges,
-    warnings: Vec<WarningHit>,
+    warnings: warning::AuthoringWarnings,
     id_base: usize,
     lines: Vec<crate::source_map::ByteSpan>,
     clips: HashMap<String, ClipId>,

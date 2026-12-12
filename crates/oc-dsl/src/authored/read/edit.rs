@@ -120,7 +120,14 @@ impl<'s> EditSession<'s> {
         let source = &self.document.source;
         let old = source.text;
         let limits = self.limits;
-        if text.len() > limits.max_source_bytes()
+        // A summary cannot supply hidden hint locations when edits
+        // change which occurrences belong inside the retained prefix.
+        if self
+            .document
+            .warnings
+            .last()
+            .is_some_and(|w| matches!(w.kind, crate::ParseWarningKind::Omitted { .. }))
+            || text.len() > limits.max_source_bytes()
             || !self.document.project.length_spellings.is_empty()
             || text.len().checked_sub(old.len() - end)? < start
             || !text.starts_with(&old[..start])

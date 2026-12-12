@@ -198,17 +198,35 @@ fn crlf_on_a_sparse_checkpoint_uses_the_line_end_before_cr() {
 #[test]
 fn incremental_hints_share_the_whole_document_budget() {
     let mut text = String::from("@marker m @1\n@clip c\n  - lead | preset: p\n");
-    text.push_str(&"    C4 1/129q\n".repeat(MAX_DIAGNOSTICS));
+    text.push_str(&"    C4 1/129q\n".repeat(MAX_AUTHORING_WARNINGS));
     let session = EditSession::open(&text, Default::default()).unwrap();
     let at = text.find("@1\n").unwrap() + 2;
     let mut changed = text.clone();
     changed.insert_str(at, ".23456");
-    let err = session
+    let added = session
         .reparse(&changed, range(session.document(), at, at))
-        .unwrap_err();
-    assert_eq!(err.kind, DiagnosticKind::Limit);
-    assert_eq!(err, parse_document(&changed).unwrap_err());
-    assert_eq!(session.document().warnings.len(), MAX_DIAGNOSTICS);
+        .unwrap();
+    same_as_reopen(added.document(), &changed);
+    let summary = added.document().warnings.last().unwrap();
+    assert_eq!(summary.kind, oc_dsl::ParseWarningKind::Omitted { count: 2 });
+    assert_eq!(
+        summary.span.start(),
+        changed
+            .match_indices("1/129q")
+            .nth(MAX_AUTHORING_WARNINGS - 2)
+            .unwrap()
+            .0
+    );
+    let restored = added
+        .reparse(&text, range(added.document(), at, at + 6))
+        .unwrap();
+    same_as_reopen(restored.document(), &text);
+    assert_eq!(restored.document().warnings, session.document().warnings);
+    assert_eq!(
+        restored.document().warnings.last().unwrap().kind,
+        oc_dsl::ParseWarningKind::UnitDenominator
+    );
+    assert_eq!(session.document().warnings.len(), MAX_AUTHORING_WARNINGS);
 }
 
 #[test]
@@ -277,4 +295,73 @@ fn changing_line_breaks_never_extends_an_inline_comment() {
     let err = parse_document(bad).unwrap_err();
     assert_eq!(err.kind, DiagnosticKind::Loop);
     assert_eq!(err.span.text(bad), Some("invalid"));
+}
+
+fn stable_within_budget(doc: &Document<'_>, total: usize) {
+    let text = serialize(&doc.project);
+    let reopened = parse_document(&text).unwrap();
+    assert_eq!(doc.project, reopened.project);
+    assert_eq!(serialize(&reopened.project), text);
+    assert_eq!(reopened.warnings.len(), MAX_AUTHORING_WARNINGS);
+    let count = total - (MAX_AUTHORING_WARNINGS - 1);
+    assert_eq!(
+        reopened.warnings.last().unwrap().kind,
+        oc_dsl::ParseWarningKind::Omitted { count }
+    );
+}
+
+#[test]
+fn canonical_fractions_reopen_after_editing_a_large_tuplet_score() {
+    let mut text = String::from("@clip c\n  - lead | preset: p\n");
+    let note = "    C4 q129:1\n";
+    text.push_str(&note.repeat(MAX_DIAGNOSTICS));
+    let initial = EditSession::open(&text, Default::default()).unwrap();
+    let added = format!("{text}{note}");
+    let changed = initial
+        .reparse(&added, range(initial.document(), text.len(), text.len()))
+        .unwrap();
+    let back = changed
+        .reparse(&text, range(changed.document(), text.len(), added.len()))
+        .unwrap();
+    for (snapshot, total) in [
+        (changed, MAX_DIAGNOSTICS + 1),
+        (initial, MAX_DIAGNOSTICS),
+        (back, MAX_DIAGNOSTICS),
+    ] {
+        assert!(snapshot.document().warnings.is_empty());
+        stable_within_budget(snapshot.document(), total);
+    }
+}
+
+#[test]
+fn normalized_lengths_summarize_new_hints_on_reopen() {
+    let mut prefix = String::new();
+    for i in 0..MAX_DIAGNOSTICS {
+        use std::fmt::Write;
+        writeln!(prefix, "@marker m{i} @1.23456").unwrap();
+    }
+    for (body, extra) in [
+        (
+            "@clip c\n  - lead | preset: p\n    rest q./127\n    C4 q/125~q/127",
+            2,
+        ),
+        (
+            "@clip c | length: q/125+q/127, step: q./127\n@track t\n  clip: c [0 - 1], offset: q/125+q/127",
+            3,
+        ),
+        (
+            "@clip c | automation: master.vol, mode: lfo, period: q/125+q/127\n  @1 30%",
+            1,
+        ),
+        ("@marker m @1/128th", 1),
+        (
+            "@project\n  tempo: 120\n@track t\n  clip: c [0s - 0.001s], x1",
+            1,
+        ),
+    ] {
+        let text = format!("{prefix}{body}");
+        let doc = parse_document(&text).unwrap();
+        assert_eq!(doc.warnings.len(), MAX_AUTHORING_WARNINGS);
+        stable_within_budget(&doc, MAX_DIAGNOSTICS + extra);
+    }
 }

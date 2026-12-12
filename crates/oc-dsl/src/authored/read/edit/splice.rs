@@ -85,7 +85,7 @@ impl EditSession<'_> {
             changed.warnings,
             span,
             delta,
-            MAX_DIAGNOSTICS,
+            MAX_AUTHORING_WARNINGS,
             |w| w.span,
             |w, n| w.span = shifted(text, w.span, n),
         )?;

@@ -1,6 +1,7 @@
 //! Non-fatal parse warnings emitted alongside a parsed project.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::source_map::ByteSpan;
@@ -14,6 +15,53 @@ pub enum ParseWarningKind {
     DecimalCoefficient,
     /// A lone bare decimal outside the hand-authoring limits.
     BareDecimal,
+    /// The first omitted authoring hint and the number it represents.
+    Omitted { count: usize },
+}
+
+/// Reserve at least half of the document's diagnostic slots for semantic
+/// findings. The last authoring slot holds a summary only on overflow.
+pub const MAX_AUTHORING_WARNINGS: usize = crate::authored::MAX_DIAGNOSTICS / 2;
+
+/// Declarations are parsed in dependency order. Retain the earliest hints
+/// in source order, breaking ties in emission order, with bounded storage.
+#[derive(Default)]
+pub(crate) struct AuthoringWarnings {
+    first: BTreeMap<(usize, usize), WarningHit>,
+    total: usize,
+}
+
+impl AuthoringWarnings {
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    pub fn record(&mut self, base: usize, mut hit: WarningHit) {
+        hit.offset += base;
+        self.total += 1;
+        let key = (hit.offset, self.total);
+        if self.first.len() == MAX_AUTHORING_WARNINGS {
+            if self
+                .first
+                .last_key_value()
+                .is_some_and(|(last, _)| key >= *last)
+            {
+                return;
+            }
+            self.first.pop_last();
+        }
+        self.first.insert(key, hit);
+    }
+
+    pub fn finish(mut self, source: &str) -> Vec<ParseWarning> {
+        if self.total > MAX_AUTHORING_WARNINGS {
+            let mut first_omitted = self.first.last_entry().expect("nonempty warning budget");
+            first_omitted.get_mut().kind = ParseWarningKind::Omitted {
+                count: self.total - (MAX_AUTHORING_WARNINGS - 1),
+            };
+        }
+        finish_strict_warnings(source, self.first.into_values().collect())
+    }
 }
 
 /// A located authoring warning. `span` covers the position term or duration
@@ -100,7 +148,12 @@ fn finish_warnings_with(
                 .map(|span| ParseWarning {
                     span,
                     kind: hit.kind,
-                    hint: hit.hint.to_string(),
+                    hint: match hit.kind {
+                        ParseWarningKind::Omitted { count } => {
+                            format!("{count} additional authoring warnings omitted.")
+                        }
+                        _ => hit.hint.to_string(),
+                    },
                 })
         })
         .collect()

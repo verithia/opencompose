@@ -759,5 +759,6 @@ fn valid_pan(value: f64) -> bool {
 #[cfg(all(test, feature = "perf-tests"))]
 mod perf;
 
+pub use crate::warning::MAX_AUTHORING_WARNINGS;
 mod bounds;
 pub use bounds::{MAX_EDGES, MAX_GROUPS, MAX_LINE_BYTES};

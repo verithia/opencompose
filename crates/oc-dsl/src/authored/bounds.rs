@@ -99,27 +99,48 @@ mod tests {
     }
 
     #[test]
-    fn a_long_tie_stops_collecting_at_the_first_excess_hint() {
-        let tie = format!("{}1/130q~1/131q", "1/129q~".repeat(MAX_DIAGNOSTICS));
+    fn a_long_tie_summarizes_hints_without_skipping_validation() {
+        let tie = format!(
+            "{}1/130q~1/131q",
+            "1/129q~".repeat(MAX_AUTHORING_WARNINGS - 1)
+        );
         let text = format!("@clip c\n  - lead | preset: p\n    C4 {tie}");
-        limited(&text, "1/130q");
-        let mut hints = vec![];
-        let err = crate::position::parse_event_duration_bounded(&tie, &mut hints, MAX_DIAGNOSTICS)
-            .unwrap_err();
-        assert_eq!(err.offset, tie.find("1/130q").unwrap());
-        assert_eq!(hints.len(), MAX_DIAGNOSTICS + 1);
+        let doc = parse_document(&text).unwrap();
+        let (_, hints) = crate::position::parse_event_duration_with_warnings(&tie).unwrap();
+        for (source, hints) in [(text.as_str(), doc.warnings), (tie.as_str(), hints)] {
+            assert_eq!(hints.len(), MAX_AUTHORING_WARNINGS);
+            let summary = hints.last().unwrap();
+            assert_eq!(summary.kind, crate::ParseWarningKind::Omitted { count: 2 });
+            assert_eq!(summary.span.text(source), Some("1/130q"));
+        }
+        assert!(matches!(
+            parse(&format!("{text}~invalid")).unwrap_err().kind,
+            DiagnosticKind::Position(_)
+        ));
     }
 
     #[test]
-    fn precision_hints_have_a_document_budget() {
+    fn precision_hints_are_retained_in_source_order() {
+        // The reader binds project markers before clip events.
         let mut text = String::from("@clip c\n  - lead | preset: p\n");
-        text.push_str(&"    C4 1/129q\n".repeat(MAX_DIAGNOSTICS));
+        text.push_str(&"    @1/129q C4\n".repeat(MAX_AUTHORING_WARNINGS + 2));
+        text.push_str("@marker m @1.23456");
+        let warnings = parse_document(&text).unwrap().warnings;
+        assert_eq!(warnings.len(), MAX_AUTHORING_WARNINGS);
+        let summary = warnings.last().unwrap();
+        assert_eq!(summary.kind, crate::ParseWarningKind::Omitted { count: 4 });
         assert_eq!(
-            parse_document(&text).unwrap().warnings.len(),
-            MAX_DIAGNOSTICS
+            summary.span.start(),
+            text.match_indices("1/129q")
+                .nth(MAX_AUTHORING_WARNINGS - 1)
+                .unwrap()
+                .0
         );
-        text.push_str("    @1.23456 C4");
-        limited(&text, "1.23456");
+        assert!(
+            warnings[..warnings.len() - 1]
+                .iter()
+                .all(|w| w.kind == crate::ParseWarningKind::UnitDenominator)
+        );
     }
 
     #[test]
@@ -181,6 +202,40 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn saturated_hints_do_not_turn_valid_fields_into_errors() {
+        let mut prefix = String::new();
+        for i in 0..MAX_DIAGNOSTICS {
+            writeln!(prefix, "@marker m{i} @1.23456").unwrap();
+        }
+        for field in [
+            "@track t\n  clip: c [0 - 1], offset: ",
+            "@track t\n  clip: c [0 - 1], loop: ",
+            "@clip c | length: q, step: ",
+            "@clip c | automation: master.vol, length: q, mode: lfo, period: ",
+        ] {
+            let text = format!("{prefix}{field}1/129q+q");
+            let doc = parse_document(&text).unwrap();
+            let summary = doc.warnings.last().unwrap();
+            assert_eq!(
+                summary.kind,
+                crate::ParseWarningKind::Omitted {
+                    count: MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS + 2
+                }
+            );
+            assert_eq!(
+                summary.span.start(),
+                prefix
+                    .match_indices("1.23456")
+                    .nth(MAX_AUTHORING_WARNINGS - 1)
+                    .unwrap()
+                    .0
+            );
+        }
+        let err = parse("@track t\n  clip: c [0 - 1], loop: -1q").unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Loop);
     }
 
     #[test]

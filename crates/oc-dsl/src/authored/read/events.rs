@@ -43,13 +43,11 @@ impl Reader {
                 && Dynamics::from_token(token).is_none()
             {
                 parts = tail;
-                let length = self.timed(token, |reader, hits| {
-                    position::parse_event_duration_bounded(
-                        token,
-                        hits,
-                        MAX_DIAGNOSTICS - reader.warnings.len(),
-                    )
-                })?;
+                let base = token.as_ptr() as usize - self.base;
+                let length = position::parse_duration_recording(token, |hit| {
+                    self.warnings.record(base, hit)
+                })
+                .map_err(|err| Issue(token, D::Position(err.message)))?;
                 self.lengths
                     .remember_event(length.quarters, length.authored.as_deref().unwrap_or(token));
                 Some(length.quarters)

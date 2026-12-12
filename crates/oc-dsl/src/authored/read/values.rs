@@ -100,16 +100,11 @@ impl Reader {
         parse: impl FnOnce(&Self, &mut Vec<WarningHit>) -> Result<T, position::PositionError>,
     ) -> Read<'s, T> {
         let mut hits = vec![];
-        let result = parse(self, &mut hits);
-        if let Some(hit) = hits.get(MAX_DIAGNOSTICS - self.warnings.len()) {
-            return Err(Issue(&token[hit.offset..hit.offset + hit.length], D::Limit));
-        }
-        let result = result.map_err(|e| Issue(token, D::Position(e.message)))?;
+        let result = parse(self, &mut hits).map_err(|e| Issue(token, D::Position(e.message)))?;
         let offset = token.as_ptr() as usize - self.base;
-        self.warnings.extend(hits.into_iter().map(|mut hit| {
-            hit.offset += offset;
-            hit
-        }));
+        for hit in hits {
+            self.warnings.record(offset, hit);
+        }
         Ok(result)
     }
     pub(super) fn at<'s>(&mut self, s: &'s str, context: PositionContext) -> Read<'s, Position> {
@@ -121,7 +116,7 @@ impl Reader {
         {
             return Ok(p.clone());
         }
-        let before = self.warnings.len();
+        let before = self.warnings.total();
         let p = self.timed(token, |reader, hits| {
             if context == PositionContext::Project {
                 position::parse_position_cached(
@@ -138,7 +133,7 @@ impl Reader {
         // Only short, context-free spellings without per-occurrence hints
         // can be replayed without clock or source-location dependencies.
         if context == PositionContext::Clip
-            && self.warnings.len() == before
+            && self.warnings.total() == before
             && token.len() <= 32
             && self.local.len() < CACHED_POSITIONS
         {
