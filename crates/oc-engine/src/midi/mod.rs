@@ -22,8 +22,9 @@ mod smf;
 
 pub use export::export_smf;
 pub use import::{
-    import_smf, import_smf_cancellable, import_smf_cancellable_with_limits, import_smf_dataset,
-    import_smf_dataset_with_limits, import_smf_with_limits,
+    AuthoringProfile, import_smf, import_smf_authored, import_smf_cancellable,
+    import_smf_cancellable_with_limits, import_smf_dataset, import_smf_dataset_with_limits,
+    import_smf_with_limits,
 };
 
 use serde::{Deserialize, Serialize};
