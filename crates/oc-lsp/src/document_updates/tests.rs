@@ -463,3 +463,45 @@ async fn combined_summary_stays_visible_on_open() {
         format!("{MAX_DIAGNOSTICS} authoring warnings and 1 semantic warning omitted.")
     );
 }
+
+#[tokio::test]
+async fn changing_only_the_semantic_count_never_reintroduces_hints() {
+    use oc_dsl::authored::{MAX_AUTHORING_WARNINGS, MAX_DIAGNOSTICS};
+    use std::fmt::Write;
+    let (service, _socket) = LspService::new(Backend::new);
+    let backend = service.inner();
+    let publisher = GatedPublisher::new(usize::MAX);
+    let count = MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS + 1;
+    let mut text = String::from("@preset p | source: builtin\n");
+    for i in 0..count {
+        writeln!(
+            text,
+            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+        )
+        .unwrap();
+    }
+    assert_eq!(analyze(backend, &open(backend, 1), &text).len(), count);
+    let mut longer = text.clone();
+    longer.insert(longer.rfind("length: q").unwrap() + "length: ".len(), '3');
+    for (version, source, expected) in [(2, &longer, count - 1), (3, &text, count)] {
+        let lease = change(backend, version);
+        let diagnostics = analyze(backend, &lease, source);
+        assert_eq!(diagnostics.len(), expected);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.code == Some(NumberOrString::String("authored.short_length".into())))
+        );
+        backend
+            .publish_document(lease, diagnostics, &publisher)
+            .await;
+    }
+    // New hints beyond the display prefix should expose the summary once.
+    text.push_str("    F4 1/129q\n    G4 1/129q\n");
+    let diagnostics = analyze(backend, &change(backend, 4), &text);
+    assert_eq!(diagnostics.len(), count + 1);
+    assert_eq!(
+        diagnostics.last().unwrap().message,
+        "5 additional authoring warnings omitted."
+    );
+}
