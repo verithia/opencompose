@@ -1,13 +1,20 @@
+@ocp "0.1.0"
+
 @project "Independent tracks reuse one CLAP preset"
   tempo: 120
+
 @preset piano
   source: clap
   plugin: "com.digital-suburban.dexed"
-@track left | preset: piano, instrument: synth/lead
-  mix: | vol: -12dB, pan: -0.5
-  @phrase phrase [1:1 - 3:1]
-    @0 C4 h mf
-@track right | preset: piano, instrument: synth/lead
-  mix: | vol: -18dB, pan: 0.5
-  @phrase phrase [1:1 - 3:1]
-    @1 E5 q mp
+
+@track "left"
+  @clip left_phrase [1:1 - 3:1]
+    - left | preset: piano, vol: -12dB, pan: -0.5
+      @0 C4 h mf
+
+@track "right"
+  @clip right_phrase [1:1 - 3:1]
+    - right | preset: piano, vol: -18dB, pan: 0.5
+      @1 E5 q mp
+
+@master | vol: 0dB

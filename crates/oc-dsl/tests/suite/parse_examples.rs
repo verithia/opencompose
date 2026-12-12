@@ -1,6 +1,35 @@
 //! Integration tests: parse the example .ocp files from the repo
 
-use oc_dsl::ast::*;
+use oc_dsl::ast::{KeyMode, NoteName};
+use oc_dsl::authored::{self, ClipContent, DeviceKind, PlacedContent, PresetSource, Project};
+
+fn first_instrument(project: &Project, row: usize) -> &authored::InstrumentDefinition {
+    let PlacedContent::Inline(c) = &project.tracks[row].placements[0].content else {
+        panic!("expected inline clip")
+    };
+    let ClipContent::Instrument(content) = &c.content else {
+        panic!("expected instrument")
+    };
+    &content.instruments[0]
+}
+
+fn soundfont(project: &Project, row: usize) -> u8 {
+    let entry = first_instrument(project, row);
+    let preset = project
+        .presets
+        .iter()
+        .find(|p| p.name == entry.preset)
+        .unwrap();
+    let PresetSource::Device {
+        kind: DeviceKind::Soundfont,
+        program: Some(program),
+        ..
+    } = preset.source
+    else {
+        panic!("expected SoundFont")
+    };
+    program
+}
 
 fn examples_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -15,27 +44,24 @@ fn examples_dir() -> std::path::PathBuf {
 fn parse_demo_ballad() {
     let path = examples_dir().join("demo_ballad.ocp");
     let source = std::fs::read_to_string(&path).expect("Failed to read demo_ballad.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse demo_ballad.ocp");
+    let project = authored::parse(&source).expect("Failed to parse demo_ballad.ocp");
 
     assert_eq!(project.name, Some("Autumn Leaves".to_string()));
-    assert_eq!(project.properties.tempo, 72.0);
-    assert_eq!(project.properties.time_signature.numerator, 4);
+    assert_eq!(project.clock.tempo.unwrap(), 72.0);
+    assert_eq!(project.clock.time_signature.as_ref().unwrap().numerator, 4);
 
-    let key = project.properties.key.unwrap();
+    let key = project.clock.key.as_ref().unwrap();
     assert_eq!(key.root, NoteName::A);
     assert_eq!(key.mode, KeyMode::Minor);
 
     // 3 tracks: piano, cello, strings_pad
     assert_eq!(project.tracks.len(), 3);
     assert_eq!(project.tracks[0].name, "piano");
-    assert_eq!(
-        project.tracks[0].instrument.as_path(),
-        "piano/acoustic_grand"
-    );
+    assert_eq!(soundfont(&project, 0), 0);
     assert_eq!(project.tracks[1].name, "cello");
-    assert_eq!(project.tracks[1].instrument.as_path(), "strings/cello");
+    assert_eq!(soundfont(&project, 1), 42);
     assert_eq!(project.tracks[2].name, "strings_pad");
-    assert_eq!(project.tracks[2].instrument.as_path(), "strings/section");
+    assert_eq!(soundfont(&project, 2), 48);
 
     // 1 bus
     assert_eq!(project.buses.len(), 1);
@@ -49,24 +75,38 @@ fn parse_demo_ballad() {
 fn parse_demo_electronic() {
     let path = examples_dir().join("demo_electronic.ocp");
     let source = std::fs::read_to_string(&path).expect("Failed to read demo_electronic.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse demo_electronic.ocp");
+    let project = authored::parse(&source).expect("Failed to parse demo_electronic.ocp");
 
     assert_eq!(project.name, Some("Neon Drive".to_string()));
-    assert_eq!(project.properties.tempo, 128.0);
+    assert_eq!(project.clock.tempo.unwrap(), 128.0);
 
-    let key = project.properties.key.unwrap();
+    let key = project.clock.key.as_ref().unwrap();
     assert_eq!(key.root, NoteName::F);
     assert_eq!(key.mode, KeyMode::Minor);
 
     // 4 tracks: lead, bass, pad, drums
     assert_eq!(project.tracks.len(), 4);
     assert_eq!(project.tracks[0].name, "lead");
-    assert_eq!(project.tracks[0].instrument.as_path(), "synth/lead_saw");
+    let lead = first_instrument(&project, 0);
+    let patch = project
+        .presets
+        .iter()
+        .find(|p| p.name == lead.preset)
+        .unwrap();
+    assert!(
+        matches!(&patch.source,PresetSource::Device{kind:DeviceKind::Builtin,plugin:Some(id),..} if id=="builtin.open_synth")
+    );
+    assert!(patch.params.iter().any(
+        |(id, v)| id.canonical_text() == "osc.a.waveform" && *v == authored::Value::Number(1.0)
+    ));
     assert_eq!(project.tracks[3].name, "drums");
-    assert_eq!(project.tracks[3].instrument.as_path(), "drums/electronic");
+    assert_eq!(
+        first_instrument(&project, 3).midi_channel.unwrap().get(),
+        oc_dsl::midi::DRUM_CHANNEL
+    );
 
-    // Drums should have patterns
-    assert!(!project.tracks[3].patterns.is_empty());
+    assert_eq!(project.tracks[3].placements.len(), 2);
+    assert!(!first_instrument(&project, 3).events.is_empty());
 
     // 2 buses
     assert_eq!(project.buses.len(), 2);
@@ -76,14 +116,17 @@ fn parse_demo_electronic() {
 fn parse_demo_orchestral() {
     let path = examples_dir().join("demo_orchestral.ocp");
     let source = std::fs::read_to_string(&path).expect("Failed to read demo_orchestral.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse demo_orchestral.ocp");
+    let project = authored::parse(&source).expect("Failed to parse demo_orchestral.ocp");
 
     assert_eq!(project.name, Some("Dawn".to_string()));
-    assert_eq!(project.properties.tempo, 88.0);
-    assert_eq!(project.properties.time_signature.numerator, 3);
-    assert_eq!(project.properties.time_signature.denominator, 4);
+    assert_eq!(project.clock.tempo.unwrap(), 88.0);
+    assert_eq!(project.clock.time_signature.as_ref().unwrap().numerator, 3);
+    assert_eq!(
+        project.clock.time_signature.as_ref().unwrap().denominator,
+        4
+    );
 
-    let key = project.properties.key.unwrap();
+    let key = project.clock.key.as_ref().unwrap();
     assert_eq!(key.root, NoteName::D);
     assert_eq!(key.mode, KeyMode::Major);
 
@@ -102,7 +145,7 @@ fn parse_demo_orchestral() {
 fn parse_free_clap_plugins() {
     let path = examples_dir().join("free_clap_plugins.ocp");
     let source = std::fs::read_to_string(&path).expect("Failed to read free_clap_plugins.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse free_clap_plugins.ocp");
+    let project = authored::parse(&source).expect("Failed to parse free_clap_plugins.ocp");
 
     assert_eq!(
         project.name,
@@ -110,12 +153,13 @@ fn parse_free_clap_plugins() {
     );
     assert_eq!(project.presets.len(), 3);
     assert_eq!(project.tracks.len(), 3);
-    assert!(
-        project
-            .presets
-            .iter()
-            .all(|preset| preset.source.as_deref() == Some("clap"))
-    );
+    assert!(project.presets.iter().all(|preset| matches!(
+        preset.source,
+        PresetSource::Device {
+            kind: DeviceKind::Clap,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -123,12 +167,17 @@ fn parse_free_plugin_warning_cases() {
     let path = examples_dir().join("free_plugin_warning_cases.ocp");
     let source =
         std::fs::read_to_string(&path).expect("Failed to read free_plugin_warning_cases.ocp");
-    let project = oc_dsl::parse(&source).expect("Failed to parse free_plugin_warning_cases.ocp");
+    let project = authored::parse(&source).expect("Failed to parse free_plugin_warning_cases.ocp");
 
     assert_eq!(project.name, Some("Free Plugin Warning Cases".to_string()));
     assert_eq!(project.presets.len(), 4);
     assert_eq!(project.tracks.len(), 4);
-    assert!(project.tracks.iter().any(|track| !track.effects.is_empty()));
+    assert!(
+        project
+            .presets
+            .iter()
+            .any(|preset| !preset.effects.is_empty())
+    );
 }
 // ---------------------------------------------------------------------------
 // Canonical text: formatting a shipped project must not move a single byte.
@@ -147,13 +196,17 @@ fn fingerprint(text: &str) -> (usize, u64) {
     (text.len(), hash)
 }
 
-fn check_canonical(name: &str, source: &str) {
+fn check_gate_score(name: &str, source: &str) {
     let project =
         oc_dsl::parse(source).unwrap_or_else(|error| panic!("{name}: parse failed: {error}"));
     let canonical = oc_dsl::serialize(&project);
     let again = oc_dsl::serialize(&oc_dsl::parse(&canonical).expect("the canonical text parses"));
     assert_eq!(again, canonical, "{name}: formatting is not idempotent");
-    let (length, hash) = fingerprint(&canonical);
+    check_fingerprint(name, &canonical);
+}
+
+fn check_fingerprint(name: &str, canonical: &str) {
+    let (length, hash) = fingerprint(canonical);
     if std::env::var_os("OCP_PRINT_CANONICAL").is_some() {
         println!("    (\"{name}\", {length}, 0x{hash:016x}),");
         return;
@@ -171,46 +224,72 @@ fn check_canonical(name: &str, source: &str) {
 
 /// Length and FNV-1a fingerprint of the canonical text of every shipped project.
 const CANONICAL: &[(&str, usize, u64)] = &[
-    ("au_dls_piano.ocp", 335, 0x678a_dc6e_8ae4_b83d),
-    ("demo_ballad.ocp", 1884, 0x0046_ba4c_1608_97fd),
-    ("demo_electronic.ocp", 2589, 0x8da7_dee0_0db7_610e),
-    ("demo_full_featured.ocp", 11889, 0x64b1_0a92_45da_f542),
-    ("demo_orchestral.ocp", 4021, 0x3dfd_97a1_4665_0488),
-    ("demo_presets.ocp", 1831, 0x31d6_c94d_8e9e_ce2d),
-    ("dynamic_eq.ocp", 1232, 0x2ffd_ae48_1a96_767a),
-    ("free_clap_plugins.ocp", 2184, 0x9399_6b1a_5995_a148),
-    ("free_plugin_warning_cases.ocp", 2439, 0x1acd_6e24_4ee9_8c34),
+    ("au_dls_piano.ocp", 334, 0x8c883c105fcc0e97),
+    ("demo_ballad.ocp", 2051, 0xff6165268766421b),
+    ("demo_electronic.ocp", 3085, 0x3970ed950e251ece),
+    ("demo_full_featured.ocp", 12028, 0x7a20903e9db85e14),
+    ("demo_orchestral.ocp", 4104, 0x540636c814755821),
+    ("demo_presets.ocp", 1923, 0x81db2085e0ec70b5),
+    ("dynamic_eq.ocp", 1211, 0x716e7805781753b9),
+    ("free_clap_plugins.ocp", 2081, 0x03b0e18afeb49bfc),
+    ("free_plugin_warning_cases.ocp", 2524, 0x2fff37241f487f70),
     ("opensynth.ocp", 3553, 0xa32d_ed2d_090e_a8a6),
     ("opensynth_hot.ocp", 3582, 0x5886_9f9b_555f_c2fd),
-    ("opensynth_showcase.ocp", 2682, 0x546f_ccb2_71b1_3de1),
-    ("tests/reused_clap_preset.ocp", 411, 0x7e92_eb1c_6b6e_8ef1),
+    ("opensynth_showcase.ocp", 2900, 0xf414933348be6b53),
+    ("session-20tracks.ocp", 37668, 0x855c2c7082fccdaa),
+    ("tests/reused_clap_preset.ocp", 399, 0xdd02de946794941c),
 ];
+
+pub(super) const BENCHMARK: &str = "session-20tracks.ocp";
+
+pub(super) fn projects() -> Vec<std::path::PathBuf> {
+    let root = examples_dir();
+    let mut paths = Vec::new();
+    ocp_files_under(&root, &mut paths);
+    paths.sort();
+    let found: Vec<_> = paths
+        .iter()
+        .map(|p| p.strip_prefix(&root).unwrap())
+        .collect();
+    let expected: Vec<_> = CANONICAL
+        .iter()
+        .map(|(name, _, _)| *name)
+        .filter(|n| !GATE_FIXTURES.contains(n) && *n != BENCHMARK)
+        .map(std::path::Path::new)
+        .collect();
+    assert_eq!(
+        found, expected,
+        "every example needs a canonical fingerprint"
+    );
+    paths.push(root.with_file_name("benchmarks").join(BENCHMARK));
+    paths
+}
 
 const GATE_FIXTURES: [&str; 2] = ["opensynth.ocp", "opensynth_hot.ocp"];
 
 #[test]
 fn every_example_formats_to_its_pinned_text() {
     let root = examples_dir();
-    let mut paths = Vec::new();
-    ocp_files_under(&root, &mut paths);
-    paths.sort();
-    if std::env::var_os("OCP_PRINT_CANONICAL").is_none() {
-        assert_eq!(
-            paths.len(),
-            CANONICAL.len() - GATE_FIXTURES.len(),
-            "every shipped example must have a canonical fingerprint"
-        );
-    }
+    let paths = projects();
     for path in &paths {
         let source = std::fs::read_to_string(path).expect("the example reads");
         let name = path
             .strip_prefix(&root)
-            .expect("under examples")
+            .unwrap_or_else(|_| std::path::Path::new(BENCHMARK))
             .components()
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        check_canonical(&name, &source);
+        let project = authored::parse(&source).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let canonical = authored::serialize(&project);
+        let reopened = authored::parse(&canonical).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(reopened, project, "{name}: semantic round trip");
+        assert_eq!(
+            authored::serialize(&reopened),
+            canonical,
+            "{name}: canonical round trip"
+        );
+        check_fingerprint(&name, &canonical);
     }
 }
 
@@ -226,15 +305,12 @@ fn the_gate_fixtures_format_to_their_pinned_text() {
     }
     for name in GATE_FIXTURES {
         let source = std::fs::read_to_string(dir.join(name)).expect("the gate fixture reads");
-        check_canonical(name, &source);
+        check_gate_score(name, &source);
     }
 }
 
 fn ocp_files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
+    let entries = std::fs::read_dir(dir).expect("the examples directory reads");
     for entry in entries {
         let path = entry.expect("the directory entry reads").path();
         if path.is_dir() {
@@ -249,45 +325,16 @@ fn ocp_files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 // JSON document shape: `.ocpc` files and the agent API read this.
 // ---------------------------------------------------------------------------
 
-/// The clip-carrying parts of a project document: `properties.audio_clips`
-/// and, per track, `clips` and `automation`.
-fn clip_json(project: &oc_dsl::ast::Project) -> (serde_json::Value, Vec<serde_json::Value>) {
-    let value = serde_json::to_value(project).expect("the project serialises");
-    let audio_clips = value["properties"]["audio_clips"].clone();
-    let tracks = value["tracks"]
-        .as_array()
-        .expect("tracks are a JSON array")
-        .iter()
-        .map(|track| serde_json::json!([track["clips"], track["automation"]]))
-        .collect();
-    (audio_clips, tracks)
-}
-
 #[test]
 fn every_example_json_round_trips_through_the_dsl() {
-    let mut paths = Vec::new();
-    ocp_files_under(&examples_dir(), &mut paths);
-    paths.sort();
-    for path in &paths {
-        let source = std::fs::read_to_string(path).expect("the example reads");
-        let project = oc_dsl::parse(&source).expect("the example parses");
-        let json = serde_json::to_string(&project).expect("the project serialises");
-        let loaded: oc_dsl::ast::Project = serde_json::from_str(&json).expect("the JSON loads");
-        assert!(
-            loaded == project,
-            "{}: JSON lost project state",
-            path.display()
-        );
-        let text = oc_dsl::serialize(&loaded);
-        let reopened = oc_dsl::parse(&text).expect("the saved text parses");
-        // The three stores keep their shape and their order across a load and
-        // a save. Other fields may exercise an older serializer limitation, so
-        // this compares the clip subtrees rather than the whole document.
-        assert!(
-            clip_json(&reopened) == clip_json(&project),
-            "{}: load -> save changed the clip JSON",
-            path.display()
-        );
+    for path in projects() {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let project = authored::parse(&source).unwrap();
+        let json = serde_json::to_string(&project).unwrap();
+        let loaded: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, project, "{}", path.display());
+        let reopened = authored::parse(&authored::serialize(&loaded)).unwrap();
+        assert_eq!(reopened, project, "{}", path.display());
     }
 }
 

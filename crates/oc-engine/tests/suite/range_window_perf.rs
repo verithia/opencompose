@@ -216,7 +216,10 @@ fn cold_full_mix_ten_second_budget() {
 #[test]
 fn range_window_cost() {
     let project_text = std::fs::read_to_string(project_path()).expect("project file");
-    let project = oc_dsl::parse(&project_text).expect("benchmark project parses");
+    let project = oc_dsl::authored::parse(&project_text)
+        .expect("benchmark project parses")
+        .lower()
+        .expect("benchmark is playable");
     let rate = 48_000;
     let runs = repeat();
     println!(

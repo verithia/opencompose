@@ -345,7 +345,7 @@ fn session_project() -> Option<Project> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../../benchmarks/session-20tracks.ocp");
     let source = std::fs::read_to_string(&path).ok()?;
-    let mut project = oc_dsl::parse(&source).ok()?;
+    let mut project = oc_dsl::authored::parse(&source).ok()?.lower().ok()?;
     // Sampler pads read a checked-in tone relative to the project directory.
     let root = path.parent()?.to_path_buf();
     project = oc_engine::block_source::prepare_project(&project, Some(&root)).ok()?;
