@@ -275,13 +275,10 @@ impl<'a> Context<'a> {
             }
         }
         let mut seen = HashMap::new();
+        let mut selectors = r.effect_selectors(p.id);
         for group in &p.effects {
             self.effect_ids(&group.chain, &p.name, r)?;
-            let at = group
-                .chain
-                .first()
-                .and_then(|e| r.line(e.id.0))
-                .map(|l| l.span);
+            let at = selectors.next();
             let Some(output) = self.selected(p, &group.selector, site.at(at), r)? else {
                 continue;
             };
@@ -361,9 +358,10 @@ impl<'a> Context<'a> {
             };
             events(d, p, site, r)?;
             let aux = outputs.remove(&d.id).unwrap_or_default();
-            if d.main_mix.is_some() || aux.is_empty() {
-                self.mixes
-                    .insert((d.id, CanonicalOutput::Port(1)), d.main_mix.as_ref());
+            if (d.main_mix.is_some() || aux.is_empty())
+                && let Some(port) = self.selected(p, &OutputSelector::Main, site, r)?
+            {
+                self.mixes.insert((d.id, port), d.main_mix.as_ref());
             }
             let mut used = HashMap::from([(1, (OutputSelector::Main, site.span))]);
             for o in aux {

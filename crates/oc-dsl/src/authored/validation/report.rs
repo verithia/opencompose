@@ -97,6 +97,26 @@ impl<'a> Report<'a> {
     pub fn field(&self, id: u64, key: &str) -> Option<ByteSpan> {
         self.token(self.value(self.line(id), key)?)
     }
+    /// The reader puts an unqualified list first, then named groups in
+    /// declaration order. Its implicit selector belongs to the effects key.
+    pub fn effect_selectors(&self, preset: PresetId) -> std::vec::IntoIter<ByteSpan> {
+        let mut selectors = vec![];
+        if let Some(block) = self
+            .line(preset.0)
+            .and_then(|l| l.children.iter().find(|l| l.text == "effects:"))
+        {
+            if block.children.iter().any(|l| l.text.starts_with("- ")) {
+                selectors.push(block.span);
+            }
+            selectors.extend(block.children.iter().filter_map(|l| {
+                l.text
+                    .strip_suffix(':')
+                    .filter(|s| s.starts_with("out("))
+                    .and_then(|selector| self.token(selector))
+            }));
+        }
+        selectors.into_iter()
+    }
     pub fn reserve(&mut self, n: usize, site: Site) -> Check {
         self.bytes = self.bytes.checked_sub(n).ok_or(site.span)?;
         Ok(())

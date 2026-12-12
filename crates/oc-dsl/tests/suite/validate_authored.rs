@@ -669,3 +669,105 @@ fn warning_budget_combines_source_and_semantic_diagnostics() {
         Some("clip: missing [0 - 1]")
     );
 }
+
+#[test]
+fn complete_port_inventory_controls_main_selection() {
+    use oc_dsl::address::resolve_output_selector;
+    for selector in [OutputSelector::Main, OutputSelector::Output(1)] {
+        assert!(matches!(
+            resolve_output_selector(&selector, &[]),
+            Err(OutputSelectorError::UnknownPort { number: 1, .. })
+        ));
+    }
+    let main = OutputPortDeclaration {
+        number: 1,
+        name: None,
+    };
+    let aux = OutputPortDeclaration {
+        number: 2,
+        name: Some("room".into()),
+    };
+    for settings in ["", ", vol: 0dB", ", routes: []"] {
+        let s =
+            format!("@preset p | source: clap\n@clip song\n  - x | preset: p{settings}\n    C4");
+        let doc = parse_document(&s).unwrap();
+        let ClipContent::Instrument(c) = &doc.project.clips[0].content else {
+            panic!()
+        };
+        let id = c.instruments[0].id;
+        let mut caps = Capabilities::default();
+        assert!(validate(&doc).is_empty());
+        for ports in [vec![], vec![aux.clone()], vec![main.clone()]] {
+            let valid = ports.iter().any(|p| p.number == 1);
+            assert_eq!(c.selected_outputs(id, &ports).is_ok(), valid);
+            caps.outputs.insert(doc.project.presets[0].id, ports);
+            let findings = validate_with(&doc, &caps);
+            assert_eq!(doc.project.validate_with(&caps).is_empty(), valid);
+            if valid {
+                assert!(findings.is_empty());
+                continue;
+            }
+            assert!(matches!(
+                &findings[..],
+                [Finding {
+                    kind: FindingKind::InvalidOutput {
+                        selector: OutputSelector::Main,
+                        ..
+                    },
+                    ..
+                }]
+            ));
+            assert_eq!(
+                findings[0].span.unwrap().text(&s),
+                Some(s.lines().nth(2).unwrap().trim())
+            );
+        }
+    }
+    let doc = parse_document(
+        "@preset p | source: clap\n@clip song\n  - x | preset: p\n    C4\n  - x.room",
+    )
+    .unwrap();
+    let mut caps = Capabilities::default();
+    caps.outputs.insert(doc.project.presets[0].id, vec![aux]);
+    assert!(validate_with(&doc, &caps).is_empty());
+}
+
+#[test]
+fn preset_output_diagnostics_locate_selectors() {
+    let source = "@preset \"響\" | source: clap\r\n  effects:\r\n    out(main):\r\n      - gain: factor=1\r\n    out(\"部屋\"):\r\n      - gain: factor=1\r\n    out(2):\r\n      - gain: factor=1";
+    let doc = parse_document(source).unwrap();
+    let id = doc.project.presets[0].id;
+    let mut caps = Capabilities::default();
+    caps.outputs.insert(
+        id,
+        vec![OutputPortDeclaration {
+            number: 2,
+            name: Some("部屋".into()),
+        }],
+    );
+    let findings = validate_with(&doc, &caps);
+    assert_eq!(findings.len(), 2);
+    assert_eq!(findings[0].span.unwrap().text(source), Some("out(main)"));
+    assert!(matches!(
+        findings[0].kind,
+        FindingKind::InvalidOutput { .. }
+    ));
+    assert_eq!(findings[1].span.unwrap().text(source), Some("out(2)"));
+    assert_eq!(findings[1].related[0].text(source), Some("out(\"部屋\")"));
+    assert_eq!(
+        doc.source
+            .utf16_range(findings[1].related[0])
+            .unwrap()
+            .start
+            .line,
+        4
+    );
+    assert!(matches!(
+        findings[1].kind,
+        FindingKind::DuplicateOutput { port: 2, .. }
+    ));
+    let doc = parse_document("@preset p | source: clap\n  effects:\n    - gain: factor=1").unwrap();
+    caps.outputs.insert(doc.project.presets[0].id, vec![]);
+    let f = validate_with(&doc, &caps).pop().unwrap();
+    assert_eq!(f.span.unwrap().text(doc.source.text), Some("effects:"));
+}

@@ -167,7 +167,8 @@ impl InstrumentClip {
             selected.insert(
                 0,
                 SelectedOutput {
-                    port: 1,
+                    port: resolve_output_selector(&OutputSelector::Main, ports)
+                        .map_err(OutputError::Selector)?,
                     mix: declaration.main_mix.as_ref(),
                 },
             );
