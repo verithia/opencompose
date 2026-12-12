@@ -601,3 +601,169 @@ fn midi_import_refuses_program_retiming_and_collapsed_controls_before_publicatio
         );
     }
 }
+
+fn at_resolution(events: &[Message], ppq: u16) -> Vec<Message> {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("input.mid");
+    let project = temp.path().join("result.ocp");
+    let output = temp.path().join("output.mid");
+    let mut bytes = timed_source(events);
+    bytes[12..14].copy_from_slice(&ppq.to_be_bytes());
+    std::fs::write(&source, bytes).unwrap();
+    let imported = run(&[
+        "midi",
+        "import",
+        path(&source),
+        "--out",
+        path(&project),
+        "--json-summary",
+    ]);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let exported = run(&[
+        "midi",
+        "export",
+        path(&project),
+        "--out",
+        path(&output),
+        "--ppq",
+        &ppq.to_string(),
+    ]);
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let bytes = std::fs::read(output).unwrap();
+    let smf = Smf::parse(&bytes).unwrap();
+    assert_eq!(smf.header.timing, Timing::Metrical(ppq.into()));
+    let mut decoded = vec![];
+    for track in smf.tracks {
+        let mut tick = 0;
+        for event in track {
+            tick += event.delta.as_int();
+            if let TrackEventKind::Midi { channel, message } = event.kind {
+                if matches!(message,MidiMessage::Controller{controller,..} if matches!(controller.as_int(),101|100|6|38))
+                {
+                    continue;
+                }
+                decoded.push((tick, channel.as_int() + 1, message));
+            }
+        }
+    }
+    let report: serde_json::Value = serde_json::from_slice(&imported.stdout).unwrap();
+    assert_eq!(report["target_ppq"], ppq);
+    decoded
+}
+
+#[test]
+fn exact_midi_ticks_survive_high_and_nondivisible_source_ppq() {
+    for ppq in [960, 953] {
+        let events = [
+            (1, 6, key_down(57, 87)),
+            (2, 6, cc(1, 70)),
+            (3, 6, key_up(57)),
+        ];
+        assert_eq!(at_resolution(&events, ppq), events);
+    }
+}
+
+#[test]
+fn pedal_key_release_order_is_preserved_or_refused_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("input.mid");
+    let project = temp.path().join("result.ocp");
+    std::fs::write(&project, b"original").unwrap();
+    for release in [key_up(57), key_down(57, 0)] {
+        let mut events = [
+            (0, 6, key_down(57, 87)),
+            (120, 6, cc(64, 127)),
+            (120, 6, release),
+            (390, 6, cc(64, 0)),
+        ];
+        std::fs::write(&source, timed_source(&events)).unwrap();
+        for args in [
+            &["midi", "import", path(&source), "--out", path(&project)][..],
+            &["midi2ocp", path(&source), "-o", path(&project)],
+        ] {
+            let result = run(args);
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("CC64"));
+            assert_eq!(std::fs::read(&project).unwrap(), b"original");
+        }
+        events.swap(1, 2);
+        let decoded = at_resolution(&events, 480);
+        events[1].2 = key_up(57);
+        assert_eq!(decoded, events);
+    }
+}
+
+#[test]
+fn independent_sequences_are_never_merged_for_authoring() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("sequence.mid");
+    let project = temp.path().join("saved.ocp");
+    std::fs::write(&project, b"original").unwrap();
+    let first = timed_source(&[(0, 3, MidiMessage::ProgramChange { program: 53.into() })]);
+    let second = timed_source(&[(0, 3, key_down(60, 90)), (120, 3, key_up(60))]);
+    let mut smf = Smf::parse(&first).unwrap();
+    smf.header.format = Format::Sequential;
+    smf.tracks.extend(Smf::parse(&second).unwrap().tracks);
+    smf.write_std(std::fs::File::create(&source).unwrap())
+        .unwrap();
+    for args in [
+        &["midi", "import", path(&source), "--out", path(&project)][..],
+        &["midi2ocp", path(&source), "-o", path(&project)],
+    ] {
+        let failed = run(args);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("type 2"));
+        assert_eq!(std::fs::read(&project).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn midi_export_refuses_per_note_controls_before_replacing_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("input.ocp");
+    let output = temp.path().join("saved.mid");
+    std::fs::write(&output, b"original").unwrap();
+    for control in [
+        "bend=50ct",
+        "expression={pressure: 50%}",
+        "articulation=legato",
+    ] {
+        let text = format!(
+            "@preset p | source: soundfont, program: 0\n@track lead\n  @clip c [0 - 4]\n    - i | preset: p\n      @0 A4 q {control}\n"
+        );
+        oc_dsl::authored::parse(&text).unwrap();
+        std::fs::write(&source, text).unwrap();
+        let failed = run(&["midi", "export", path(&source), "--out", path(&output)]);
+        assert!(!failed.status.success(), "{control}");
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            error.contains(control.split_once('=').unwrap().0),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn full_midi_port_preserves_each_unconfigured_source_channel() {
+    let mut events = vec![];
+    for ch in 1..=16 {
+        let key = if ch == 10 { 38 } else { 60 };
+        events.push((0, ch, key_down(key, 96)));
+    }
+    for ch in 1..=16 {
+        let key = if ch == 10 { 38 } else { 60 };
+        events.push((120, ch, key_up(key)));
+    }
+    for split in [false, true] {
+        roundtrip_messages(&events, split);
+    }
+}

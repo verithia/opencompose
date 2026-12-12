@@ -315,9 +315,11 @@ pub fn import_smf_authored(
     name: Option<String>,
     mode: AuthoringProfile,
 ) -> Result<ImportResult, MidiError> {
-    let (profile, drop_empty) = match mode {
-        AuthoringProfile::Application { keep_empty } => (ImportProfile::Application, !keep_empty),
-        AuthoringProfile::Dataset => (ImportProfile::Dataset, true),
+    // Editable clips share the exact source clock and explicit release
+    // policy. Independent type-2 sequences must stay separate.
+    let drop_empty = match mode {
+        AuthoringProfile::Application { keep_empty } => !keep_empty,
+        AuthoringProfile::Dataset => true,
     };
     import_with_profile(
         data,
@@ -332,7 +334,7 @@ pub fn import_smf_authored(
         &AtomicBool::new(false),
         &mut |_, _| {},
         ImportConfiguration {
-            profile,
+            profile: ImportProfile::Dataset,
             limits: ImportLimits::default(),
             authored: true,
         },
@@ -1017,6 +1019,16 @@ impl AuthoringOrder {
             MidiMessage::NoteOn { vel, .. } if vel.as_int() != 0 => {
                 self.sounding.insert(channel);
                 return Ok(());
+            }
+            // The writer places key-up before sustain at a shared tick.
+            // Inverting that pair can release a note instead of holding it.
+            MidiMessage::NoteOff { .. } | MidiMessage::NoteOn { .. }
+                if self.controls.get(&(channel, ControlTarget::Cc(64)))
+                    == Some(&map.quantized(tick)) =>
+            {
+                return Err(invalid(
+                    "CC64 before key release at the same tick cannot be preserved".into(),
+                ));
             }
             MidiMessage::Controller { controller, .. }
                 if gm::cc_to_lane(controller.as_int()).is_some() =>

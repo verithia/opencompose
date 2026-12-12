@@ -11,6 +11,36 @@ use oc_dsl::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub fn for_export(document: &Project, ppq: u16) -> Result<ast::Project> {
+    // The SMF exporter writes channel lanes, not per-note performance.
+    // Check original events before the score adapter can flatten them.
+    for clip in document.definitions() {
+        let ClipContent::Instrument(content) = &clip.content else {
+            continue;
+        };
+        for instrument in &content.instruments {
+            for event in &instrument.events {
+                let (EventKind::Notes { performance, .. } | EventKind::Hits { performance, .. }) =
+                    &event.kind
+                else {
+                    continue;
+                };
+                let unsupported = if performance.bend.is_some() {
+                    "bend"
+                } else if !performance.expression.is_empty() {
+                    "expression"
+                } else if performance.articulation.is_some() {
+                    "articulation"
+                } else {
+                    continue;
+                };
+                bail!(
+                    "MIDI export cannot preserve per-note {unsupported} on '{}.{}'",
+                    clip.name,
+                    instrument.name
+                );
+            }
+        }
+    }
     let mut score = match document.lower() {
         Ok(score) => score,
         Err(oc_dsl::authored::lowering::LowerError::NotYetPlayable {
