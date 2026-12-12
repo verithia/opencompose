@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { invokeMock, listenMock, makeSnapshot, saveDialogMock, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import App from "../../App";
+import { DslEditor } from "../../components/DslEditor";
 
 const windowMock = vi.hoisted(() => ({
   destroy: vi.fn(),
@@ -67,6 +68,61 @@ describe("Save and Quit", () => {
     expect(preventDefault).toHaveBeenCalledOnce();
     expect(order).toContain("quit_now");
     expect(windowMock.destroy).not.toHaveBeenCalled();
+  });
+
+  it("protects an invalid hidden clip draft on a clean document until explicit discard", async () => {
+    const clean = { ...makeSnapshot(), file_path: "/old/song.ocp",
+      authored: { project: { tracks: [], buses: [] }, playback_gap: null } };
+    mockCommands({
+      take_startup_project: () => null,
+      get_project: () => clean,
+      update_clip_source: () => { throw new Error("Invalid clip"); },
+      discard_unsaved: () => clean,
+    });
+    const { container } = render(() => <App />);
+    await waitFor(() => expect(windowMock.onCloseRequested).toHaveBeenCalled());
+    await waitFor(() => expect(store.authored()).toBe(clean.authored));
+    expect(store.dirty()).toBe(false);
+    const editor = render(() => <DslEditor />);
+    fireEvent.input(editor.container.querySelector("textarea")!, { target: { value: "{{ invalid" } });
+    editor.unmount();
+
+    const close = () => windowMock.onCloseRequested.mock.calls.at(-1)![0]({ preventDefault: vi.fn() });
+    await close();
+    expect(order).toEqual(["prepare_quit"]);
+    expect(container.querySelector(".quit-overlay")).toBeInTheDocument();
+    fireEvent.click(container.querySelector(".quit-btn-save")!);
+    await waitFor(() => expect(container.querySelector(".quit-dialog [role=alert]")).toHaveTextContent("Invalid clip"));
+    expect(order).toEqual(["prepare_quit"]);
+    await waitFor(() => expect(container.querySelector(".quit-btn-cancel")).toBeEnabled());
+    fireEvent.click(container.querySelector(".quit-btn-cancel")!);
+    expect(container.querySelector(".quit-overlay")).toBeNull();
+    const restored = render(() => <DslEditor />);
+    expect(restored.container.querySelector("textarea")!.value).toBe("{{ invalid");
+    expect(store.dirty()).toBe(true);
+
+    await close();
+    fireEvent.click(container.querySelector(".quit-btn-discard")!);
+    await waitFor(() => expect(order).toEqual(["prepare_quit", "prepare_quit", "discard_unsaved", "quit_now"]));
+    expect(store.dirty()).toBe(false);
+    expect(restored.container.querySelector("textarea")!.value).toBe(clean.dsl_source);
+  });
+
+  it("does not exit if a new draft arrives while the file is being written", async () => {
+    let finish!: () => void;
+    mockCommands({
+      take_startup_project: () => null,
+      save_file: () => new Promise(resolve => { finish = () => resolve({ path: "/old/song.ocp", snapshot: null }); }),
+    });
+    const { container } = await requestQuit();
+    fireEvent.click(container.querySelector(".quit-btn-save")!);
+    await waitFor(() => expect(order).toContain("save_file"));
+    store.editDraft("later edit");
+    finish();
+    await waitFor(() => expect(container.querySelector(".quit-btn-cancel")).toBeEnabled());
+    expect(order).not.toContain("quit_now");
+    expect(store.dslDraft()?.source).toBe("later edit");
+    fireEvent.click(container.querySelector(".quit-btn-cancel")!);
   });
 
   it("offers to save an active take in a clean document and keeps it running on Cancel", async () => {

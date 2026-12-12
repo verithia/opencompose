@@ -1,16 +1,8 @@
-import { createSignal, createMemo, createEffect, on, onCleanup, Show, For } from "solid-js";
+import { createSignal, createMemo, createEffect, on, Show, For } from "solid-js";
 import { store } from "../stores/project";
 import { highlightOcp } from "../editor/highlight";
 import { useTooltip } from "./Tooltip";
 import { i18n } from "../stores/i18n";
-
-/**
- * The unsaved draft survives a panel switch: the editor unmounts whenever the
- * sidebar shows another tab, and losing typed DSL without a word is not a
- * cancel the user asked for.
- */
-type Draft = { base: string; revision: number; generation: number; source: string };
-let rememberedDraft: Draft | null = null;
 
 /**
  * DSL code editor with syntax highlighting.
@@ -22,30 +14,12 @@ export function DslEditor() {
   let textareaRef: HTMLTextAreaElement | undefined;
   let preRef: HTMLPreElement | undefined;
   const generation = () => store.documentIdentity().generation;
-  const fresh = (): Draft => ({
-    generation: generation(), source: store.dslSource(), base: store.dslSource(), revision: store.documentRevision(),
-  });
-  const [draft, setDraft] = createSignal(rememberedDraft?.generation === generation() ? rememberedDraft : fresh());
-  const localSource = () => draft().source;
-  const setLocalSource = (source: string) => setDraft(current => ({ ...current, source }));
+  const localSource = () => store.dslDraft()?.source ?? store.dslSource();
   const [parseError, setParseError] = createSignal<string | null>(null);
   const [applying, setApplying] = createSignal(false);
-  const dirty = () => localSource() !== store.dslSource();
-  const stale = () => !!store.authored() && dirty() &&
-    (draft().revision !== store.documentRevision() || draft().base !== store.dslSource());
-  const reload = () => {
-    rememberedDraft = null;
-    setParseError(null);
-    setDraft(fresh());
-  };
-
-  // A placement can move while a user is typing. Keep the original revision
-  // even if another edit restores byte-identical text before Apply.
-  createEffect(on([store.dslSource, generation, store.documentRevision], () => {
-    if (draft().generation !== generation() || !dirty() || draft().base === localSource()
-        || (!store.authored() && draft().base !== store.dslSource())) reload();
-  }));
-  onCleanup(() => { rememberedDraft = dirty() ? draft() : null; });
+  const dirty = () => store.dslDraft() !== null;
+  const stale = store.staleDraft;
+  createEffect(on([store.dslDraft, generation, store.documentRevision], () => setParseError(null)));
 
   const placements = () => (store.authored()?.project.tracks ?? []).flatMap(track =>
     track.placements.map(placement => ({ id: placement.id, track: track.id,
@@ -61,7 +35,7 @@ export function DslEditor() {
   }));
   const prepareMove = (start: string) => {
     const item = selectedItem();
-    setMotion(item && { start, id: item.id, track: item.track, revision: draft().revision, generation: generation() });
+    setMotion(item && { start, id: item.id, track: item.track, revision: store.documentRevision(), generation: generation() });
   };
   const move = async () => {
     const item = motion();
@@ -83,7 +57,7 @@ export function DslEditor() {
     if (!dirty() || applying() || stale()) return;
     setApplying(true);
     try {
-      await store.updateDsl(localSource(), draft().revision);
+      await store.applyDraft();
       setParseError(null);
     } catch (err) {
       setParseError(String(err));
@@ -105,18 +79,18 @@ export function DslEditor() {
 
   const handleInput = (e: InputEvent) => {
     const source = (e.target as HTMLTextAreaElement).value;
-    setLocalSource(source);
+    store.editDraft(source);
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Tab") {
+    if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
       e.preventDefault();
       const textarea = textareaRef!;
       const start = textarea.selectionStart;
       const end = textarea.selectionEnd;
       const value = textarea.value;
       const newValue = value.substring(0, start) + "  " + value.substring(end);
-      setLocalSource(newValue);
+      store.editDraft(newValue);
       requestAnimationFrame(() => {
         textarea.selectionStart = textarea.selectionEnd = start + 2;
       });
@@ -158,7 +132,7 @@ export function DslEditor() {
       <Show when={stale()}>
         <div class="dsl-clip-tools" role="status">
           {i18n.t("dsl.stale")}
-          <button type="button" class="toolbar-btn text-btn" onClick={reload}>{i18n.t("dsl.reload")}</button>
+          <button type="button" class="toolbar-btn text-btn" onClick={() => store.editDraft(store.dslSource())}>{i18n.t("dsl.reload")}</button>
         </div>
       </Show>
       <Show when={store.authored()?.playback_gap}>

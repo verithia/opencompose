@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, fireEvent } from "@solidjs/testing-library";
-import { invokeMock, makeSnapshot, expectInvoked } from "../setup";
+import { askDialogMock, invokeMock, makeSnapshot, makeSavedFile, expectInvoked } from "../setup";
 import { store } from "../../stores/project";
 import { DslEditor } from "../../components/DslEditor";
 
@@ -53,11 +53,10 @@ describe("DslEditor", () => {
     textarea.selectionStart = 6;
     textarea.selectionEnd = 6;
 
-    fireEvent.keyDown(textarea, { key: "Tab" });
-    // The handler prevents default and inserts spaces into localSource signal
-    // In jsdom the DOM value update depends on signal → attribute binding
-    // Just verify no crash
-    expect(true).toBe(true);
+    expect(fireEvent.keyDown(textarea, { key: "Tab", shiftKey: true })).toBe(true);
+    expect(textarea.value).toBe("line1\nline2");
+    expect(fireEvent.keyDown(textarea, { key: "Tab" })).toBe(false);
+    expect(textarea.value).toBe("line1\n  line2");
   });
 
   it("Ctrl+Enter triggers updateDsl", async () => {
@@ -146,7 +145,9 @@ it("keeps a conflicting clip draft across a move, undo and panel switch", async 
   expect(input.value).toBe(draft);
   expect(restored.container.querySelector(".dsl-apply")).toBeDisabled();
   fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+  expect(await store.saveFile()).toBe(false);
   expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("update_clip_source");
+  expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("save_file");
   fireEvent.click(restored.container.querySelector('[role="status"] button')!);
   expect(input.value).toBe(snapshot.dsl_source);
 });
@@ -181,4 +182,103 @@ it.each(["replace", "remove"])("clears a pending move when the target changes (%
   expect(input().value).toBe("");
   fireEvent.submit(view.container.querySelector("form")!);
   expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("clip_operation");
+});
+
+function typeClipDraft() {
+  const snapshot = { ...clipSnapshot(store.projectRevision + 1), file_path: "/song.ocp" };
+  store.applyPreviewSnapshot(snapshot);
+  const editor = render(() => <DslEditor />);
+  const input = editor.container.querySelector("textarea")!;
+  const source = snapshot.dsl_source + "\n// new text";
+  fireEvent.input(input, { target: { value: source } });
+  return { snapshot, editor, input, source };
+}
+
+it.each([true, false])("guards a draft until discard and successful replacement (mounted=%s)", async mounted => {
+  const { editor, input, source } = typeClipDraft();
+  if (!mounted) editor.unmount();
+  const visibleSource = () => mounted ? input.value : store.dslDraft()?.source;
+  expect(store.dirty()).toBe(true);
+  const cancelled = store.confirmDiscardChanges();
+  expect(store.unsavedPrompt()).toBeTypeOf("function");
+  store.answerUnsavedPrompt("cancel");
+  expect(await cancelled).toBe(false);
+  expect(visibleSource()).toBe(source);
+
+  for (const success of [false, true]) {
+    const proceed = store.confirmDiscardChanges();
+    store.answerUnsavedPrompt("discard");
+    expect(await proceed).toBe(true);
+    expect(visibleSource()).toBe(source);
+    invokeMock.mockImplementation(async command => {
+      if (command !== "clip_project") return makeSnapshot();
+      if (!success) throw new Error("Open failed");
+      return { ...clipSnapshot(8), file_path: "/next.ocp", dsl_source: "next" };
+    });
+    expect(await store.openClipFile("/next.ocp")).toBe(success);
+    if (!success) expect(visibleSource()).toBe(source);
+  }
+  expect(store.dirty()).toBe(false);
+  const view = mounted ? editor : render(() => <DslEditor />);
+  expect(view.container.querySelector("textarea")!.value).toBe("next");
+  expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("save_file");
+});
+
+it("applies a hidden draft at its captured revision before saving and allowing Open", async () => {
+  const { editor, snapshot, source } = typeClipDraft();
+  editor.unmount();
+  invokeMock.mockImplementation(async command => {
+    if (command === "update_clip_source") return { ...snapshot, revision: snapshot.revision + 1, dsl_source: source, dirty: true };
+    if (command === "save_file") return makeSavedFile(snapshot.file_path);
+    return makeSnapshot();
+  });
+  const proceed = store.confirmDiscardChanges();
+  await store.saveForUnsavedPrompt();
+  expect(store.unsavedPrompt()).toBeNull();
+  expect(await proceed).toBe(true);
+  expect(invokeMock).toHaveBeenCalledWith("update_clip_source", { source, expectedRevision: snapshot.revision });
+  expect(invokeMock.mock.calls.map(([command]) => command).filter(c => ["update_clip_source", "save_file"].includes(c)))
+    .toEqual(["update_clip_source", "save_file"]);
+  expect(store.dirty()).toBe(false);
+  expect(store.dslSource()).toBe(source);
+});
+
+it.each(["append", "revert"])("keeps text entered during Save (%s)", async action => {
+  const { input, source, snapshot } = typeClipDraft();
+  let finish!: () => void;
+  invokeMock.mockImplementation(async command => {
+    if (command !== "update_clip_source") return makeSnapshot();
+    await new Promise<void>(resolve => { finish = resolve; });
+    return { ...snapshot, dsl_source: source, dirty: true, revision: snapshot.revision + 1 };
+  });
+  const saving = store.saveFile();
+  const next = action === "append" ? source + "!" : snapshot.dsl_source;
+  fireEvent.input(input, { target: { value: next } });
+  finish();
+  expect(await saving).toBe(false);
+  expect(input.value).toBe(next);
+  expect(store.dirty()).toBe(true);
+  expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("save_file");
+});
+
+it("keeps an unapproved draft separate from an external replacement", async () => {
+  const { editor, snapshot, source } = typeClipDraft();
+  editor.unmount();
+  expect(store.applyExternalSnapshot({ ...snapshot, revision: snapshot.revision + 1, file_path: "/other.ocp" }, true)).toBe(true);
+  const restored = render(() => <DslEditor />);
+  expect(restored.container.querySelector("textarea")!.value).toBe(source);
+  expect(restored.container.querySelector(".dsl-apply")).toBeDisabled();
+  expect(await store.saveFile()).toBe(false);
+  expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("save_file");
+});
+
+it("requires explicit draft discard before recovery replaces a project", async () => {
+  const { input, source } = typeClipDraft();
+  askDialogMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  expect(await store.restoreFromRecovery("/backup.ocp")).toBe(false);
+  expect(input.value).toBe(source);
+  expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("restore_recovery");
+  expect(await store.restoreFromRecovery("/backup.ocp")).toBe(true);
+  expect(input.value).toBe(store.dslSource());
+  expect(store.dslDraft()).toBeNull();
 });

@@ -51,7 +51,29 @@ const [authored, setAuthored] = createSignal<ProjectSnapshot["authored"]>();
 const [documentRevision, setDocumentRevision] = createSignal(-1);
 const [dslSource, setDslSource] = createSignal("");
 const [filePath, setFilePath] = createSignal<string | null>(null);
-const [dirty, setDirty] = createSignal(false);
+const [appliedDirty, setDirty] = createSignal(false);
+
+// File and quit actions must see typed text even when the editor is unmounted.
+type DslDraft = { base: string; revision: number; generation: number; source: string };
+const [dslDraft, setDslDraft] = createSignal<DslDraft | null>(null);
+const dirty = () => appliedDirty() || dslDraft() !== null;
+let applyingDraft: Promise<void> | null = null;
+
+function staleDraft() {
+  const draft = dslDraft();
+  return !!draft && (draft.generation !== documentIdentity().generation ||
+    draft.revision !== documentRevision() || draft.base !== dslSource());
+}
+
+function editDraft(source: string) {
+  const draft = dslDraft();
+  // Reverting to the current text during Apply is itself a new edit if
+  // the in-flight parse succeeds and replaces that text.
+  const base = draft ?? { base: dslSource(), revision: documentRevision(), generation: documentIdentity().generation };
+  setDslDraft(!applyingDraft && source === dslSource() ? null : { ...base, source });
+  if (!!draft !== !!dslDraft()) updateWindowTitle(project.name, filePath(), dirty());
+}
+
 const [loading, setLoading] = createSignal(false);
 const [error, setError] = createSignal<string | null>(null);
 const [buildFloor, setBuildFloor] = createSignal(0);
@@ -243,14 +265,22 @@ let snapshotEpoch = 0;
 let appliedRevision = -1;
 const [parameterTargetStamp, setParameterTargetStamp] = createSignal<import("../types/project").ParameterTargetStamp | null>(null);
 
+// A cancelled picker or failed load must keep the draft. Discard only the
+// exact text covered by the decision, never text typed during the load.
+let discardOnLoad: DslDraft | null = null;
+
 /** Announce that the snapshot of `loadEpoch` replaces the whole document. */
-function beginDocumentLoad(loadEpoch: number): void {
+function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): void {
+  discardOnLoad = discard;
   documentLoadPending = loadEpoch;
 }
 
 /** Withdraw a load that failed or was superseded before it applied a snapshot. */
 function cancelDocumentLoad(loadEpoch: number): void {
-  if (documentLoadPending === loadEpoch) documentLoadPending = null;
+  if (documentLoadPending === loadEpoch) {
+    documentLoadPending = null;
+    discardOnLoad = null;
+  }
 }
 
 /** Record the path the open document lives at; the document itself is unchanged. */
@@ -269,6 +299,8 @@ function noteDocument(snap: ProjectSnapshot): void {
     return;
   }
   documentLoadPending = null;
+  if (discardOnLoad === dslDraft()) setDslDraft(null);
+  discardOnLoad = null;
   setDocumentIdentity({
     path: snap.file_path,
     generation: documentIdentity().generation + 1,
@@ -335,6 +367,8 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
   setAuthored(snap.authored);
   setDocumentRevision(appliedRevision);
   setDslSource(snap.dsl_source);
+  if (!replacing && dslDraft()?.generation === documentIdentity().generation &&
+      dslDraft()?.source === snap.dsl_source) setDslDraft(null);
   setFilePath(snap.file_path);
   setDirty(snap.dirty);
   setError(null);
@@ -350,7 +384,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
     setBuildFloor(floor => Math.max(floor, snap.build_generation!));
   }
   // Update window title
-  updateWindowTitle(snap.project.name, snap.file_path, snap.dirty);
+  updateWindowTitle(snap.project.name, snap.file_path, dirty());
   return true;
 }
 
@@ -428,6 +462,8 @@ const [unsavedPrompt, setUnsavedPrompt] = createSignal<
  */
 async function confirmDiscardChanges(): Promise<boolean> {
   if (!dirty()) return true;
+  const draft = dslDraft();
+  const generation = documentIdentity().generation;
   const answer = await new Promise<UnsavedAnswer>((resolve) => {
     // A second request while the prompt is open answers itself Cancel.
     if (unsavedPrompt()) {
@@ -436,7 +472,13 @@ async function confirmDiscardChanges(): Promise<boolean> {
     }
     setUnsavedPrompt(() => resolve);
   });
-  return answer !== "cancel";
+  if (generation !== documentIdentity().generation) return false;
+  if (answer === "discard") {
+    if (dslDraft() && draft !== dslDraft()) return false;
+    discardOnLoad = dslDraft();
+    return true;
+  }
+  return answer === "save" && !dirty();
 }
 
 /** One of the prompt's answers; the dialog calls this. */
@@ -453,6 +495,8 @@ function answerUnsavedPrompt(answer: UnsavedAnswer) {
  * the write the operator asked for.
  */
 async function saveForUnsavedPrompt(): Promise<void> {
+  const prompt = unsavedPrompt();
+  if (!prompt) return;
   let saved = false;
   if (filePath()) {
     saved = await saveFile();
@@ -461,9 +505,9 @@ async function saveForUnsavedPrompt(): Promise<void> {
     const path = await save({
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
     });
-    if (typeof path === "string") saved = await saveFile(path);
+    if (typeof path === "string" && prompt === unsavedPrompt()) saved = await saveFile(path);
   }
-  if (saved) answerUnsavedPrompt("save");
+  if (saved && !dirty() && prompt === unsavedPrompt()) answerUnsavedPrompt("save");
 }
 
 async function initStartupProject() {
@@ -480,7 +524,7 @@ let projectLoadEpoch = 0;
 /** End the previous audible owner before a destructive project replacement. */
 async function prepareProjectReplacement(): Promise<number> {
   const loadEpoch = ++projectLoadEpoch;
-  beginDocumentLoad(loadEpoch);
+  beginDocumentLoad(loadEpoch, discardOnLoad);
   const stopped = endPlaybackForProjectReplacement();
   if (stopped) await stopped;
   if (loadEpoch === projectLoadEpoch) resetPosition();
@@ -489,7 +533,7 @@ async function prepareProjectReplacement(): Promise<number> {
 
 async function initProject() {
   const loadEpoch = projectLoadEpoch;
-  beginDocumentLoad(loadEpoch);
+  beginDocumentLoad(loadEpoch, dslDraft());
   setLoading(true);
   invalidatePluginPanelCache();
   try {
@@ -606,11 +650,17 @@ async function openFile(path: string) {
 }
 
 async function saveFile(path?: string): Promise<boolean> {
+  const generation = documentIdentity().generation;
   try {
+    if (dslDraft()) {
+      await applyDraft();
+      if (dslDraft() || generation !== documentIdentity().generation || documentLoadPending !== null) return false;
+    }
     // The save dialog can return a bare filename; always persist a reopenable .ocp.
     const target = path && !/\.ocp$/i.test(path) ? `${path}.ocp` : path;
     const epochAtStart = snapshotEpoch;
     const saved = await api.saveFile(target);
+    if (generation !== documentIdentity().generation || documentLoadPending !== null) return false;
     const savedPath = saved.path;
     const previousPath = filePath();
     if (saved.snapshot && snapshotEpoch === epochAtStart) applySnapshot(saved.snapshot);
@@ -628,7 +678,10 @@ async function saveFile(path?: string): Promise<boolean> {
     // The save retires this project's recovery copies.
     void recoveryStore.refresh();
     return true;
-  } catch (e) { setError(projectError(e)); return false; }
+  } catch (e) {
+    if (generation === documentIdentity().generation) setError(projectError(e));
+    return false;
+  }
 }
 
 /**
@@ -638,7 +691,12 @@ async function saveFile(path?: string): Promise<boolean> {
  */
 async function discardUnsaved(): Promise<boolean> {
   try {
-    applySnapshot(await api.discardUnsaved());
+    const draft = dslDraft();
+    const generation = documentIdentity().generation;
+    const snapshot = await api.discardUnsaved();
+    if (generation !== documentIdentity().generation || !applySnapshot(snapshot)) return false;
+    if (draft === dslDraft()) setDslDraft(null);
+    if (dslDraft()) return false;
     setError(null);
     log.info("project", "Unsaved changes discarded");
     return true;
@@ -651,6 +709,20 @@ async function discardUnsaved(): Promise<boolean> {
  * stays on disk; the restored project is dirty until the user saves.
  */
 async function restoreFromRecovery(path: string): Promise<boolean> {
+  const draft = dslDraft();
+  if (draft) {
+    // The recovery modal already owns focus. Keep its confirmation above it.
+    const generation = documentIdentity().generation;
+    try {
+      const { ask } = await import("@tauri-apps/plugin-dialog");
+      if (!await ask(i18n.t("dsl.reload"), { title: i18n.t("dialog.unsavedTitle"), kind: "warning" })
+          || draft !== dslDraft() || generation !== documentIdentity().generation) return false;
+    } catch (e) {
+      recoveryStore.setError(projectError(e));
+      return false;
+    }
+  }
+  discardOnLoad = draft;
   const loadEpoch = await prepareProjectReplacement();
   if (loadEpoch !== projectLoadEpoch) return false;
   recoveryStore.beginRestore();
@@ -687,13 +759,29 @@ async function movePlacement(placement: number, track: number, start: string, ex
   applyWithUndo(await api.movePlacement(placement, track, start, expected));
 }
 
+async function applyDraft() {
+  const draft = dslDraft();
+  if (!draft) return;
+  if (staleDraft() || documentLoadPending !== null) throw new Error(i18n.t("dsl.stale"));
+  if (applyingDraft) return applyingDraft;
+  applyingDraft = updateDsl(draft.source, draft.revision);
+  try {
+    await applyingDraft;
+    // A successful parse can normalize the text. Never clear a newer edit.
+    if (dslDraft() === draft) setDslDraft(null);
+  } finally {
+    applyingDraft = null;
+    if (!staleDraft() && dslDraft()?.source === dslSource()) setDslDraft(null);
+  }
+}
+
 async function updateDsl(source: string, expected = appliedRevision) {
+  const generation = documentIdentity().generation;
   try {
     const snap = authored() ? await api.updateClipSource(source, expected) : await api.updateDsl(source);
-    applySnapshot(snap);
-    refreshUndoState();
+    if (generation !== documentIdentity().generation || !applyWithUndo(snap)) throw new Error(i18n.t("dsl.stale"));
   } catch (e) {
-    setError(String(e));
+    if (generation === documentIdentity().generation) setError(String(e));
     throw e;
   }
 }
@@ -1753,6 +1841,10 @@ export const store = {
   authored,
   documentRevision,
   dslSource,
+  dslDraft,
+  staleDraft,
+  editDraft,
+  applyDraft,
   filePath,
   documentIdentity,
   parameterRequestOwner,

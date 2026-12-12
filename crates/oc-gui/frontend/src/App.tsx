@@ -292,6 +292,7 @@ export default function App() {
           const path = await save({ filters: [{ name: "OpenCompose", extensions: ["ocp"] }] });
           if (!path || !await store.saveFile(path as string)) return;
         }
+        if (store.dirty()) return;
       } else if (!await store.discardUnsaved()) return;
       await leave();
     } catch (error) {
