@@ -72,3 +72,13 @@ fn pitch_and_dynamics_use_the_dsl_domains() {
         );
     }
 }
+
+#[test]
+fn sidechain_and_indexed_effect_group_use_their_own_receivers() {
+    let source = "@bus hall\n  effects:\n    - duck | compression: ratio=2:1\n@bus stem | routes: [hall.fx(duck).sidechain1]";
+    let route = hover(source, "hall.fx");
+    assert!(route.contains(&hover(source, "duck |")));
+    assert!(route.ends_with("auxiliary input 1"));
+    let source = "@preset rack | source: builtin\n  effects:\n    out(2):\n      - duck | compression: ratio=2:1\n@clip a | automation: preset(rack).out(out2).fx(duck).ratio, length: 4q";
+    assert!(hover(source, "preset(rack)").ends_with(&hover(source, "duck |")));
+}

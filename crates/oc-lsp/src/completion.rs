@@ -152,12 +152,13 @@ fn suggest(items: &mut Items, c: &Cursor, source: &str, project: Option<&Project
         return;
     }
     if parent == "effects:" || parent.starts_with("out(") {
-        if !prefix.starts_with('-')
+        if parent == "effects:"
+            && !prefix.starts_with('-')
             && c.parents
                 .iter()
                 .any(|p| matches!(keyword(p), "@preset" | "@kit"))
         {
-            items.list("out(main): out(out2):");
+            items.list("out(main): out(2):");
         }
         if let Some((_, attrs)) = prefix.split_once(':') {
             let key = attrs.rsplit(',').next().unwrap_or("").trim();

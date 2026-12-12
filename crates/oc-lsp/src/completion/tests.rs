@@ -148,3 +148,15 @@ fn routes_and_addresses_follow_the_receiver() {
     );
     assert!(complete("// @").is_empty());
 }
+
+#[test]
+fn output_group_headers_use_numbers_and_addresses_use_output_selectors() {
+    let source = "@preset rack | source: builtin\n  effects:\n    ";
+    let groups = snapshot(source);
+    assert!(groups.contains(&"out(2):".into()));
+    assert!(!groups.contains(&"out(out2):".into()));
+    let source = format!(
+        "{source}out(2):\n      - duck | compression: ratio=2:1\n@clip a | automation: preset(rack).out(out2)."
+    );
+    assert_eq!(snapshot(&source), ["fx1", "fx(duck)"]);
+}

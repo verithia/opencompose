@@ -170,7 +170,14 @@ pub(super) fn suggest(
         } else if active && line == "effects:" {
             selected = port == "out(main)";
         } else if active && line.starts_with("out(") {
-            selected = line.trim_end_matches(':') == port;
+            // Effect groups use out(2), addresses use out(out2).
+            let selector = line
+                .strip_prefix("out(")
+                .and_then(|value| value.strip_suffix("):"));
+            selected = match selector.and_then(|n| n.parse::<u32>().ok()) {
+                Some(index) => format!("out(out{index})") == port,
+                None => line.trim_end_matches(':') == port,
+            };
         } else if active
             && selected
             && let Some(effect) = line.strip_prefix("- ")

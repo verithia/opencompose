@@ -69,24 +69,46 @@ fn describe(cursor: &Cursor, word: &str, project: Option<&Project>) -> Option<St
         if let Ok(target) = address::parse_address(word) {
             return address_info(p, &target);
         }
-        if let Ok(tap) = address::parse_tap_address(word) {
-            let address::ControlTapAddress::Clip {
-                clip,
-                instrument,
-                output,
-            } = tap;
+        if let Ok(address::RouteDestination::Sidechain {
+            owner,
+            effect,
+            input,
+        }) = address::parse_route_destination(word)
+        {
+            let (owner, chain) = match owner {
+                address::SidechainOwner::Bus(name) => {
+                    let bus = p.buses.iter().find(|bus| bus.name == name)?;
+                    (
+                        format!("Bus `{name}` (ID {})", bus.id.0),
+                        bus.effects.as_slice(),
+                    )
+                }
+                address::SidechainOwner::Clip {
+                    clip,
+                    instrument,
+                    output,
+                } => output_identity(p, &clip, &instrument, &output)?,
+            };
             return Some(format!(
-                "Control tap on {clip} / {instrument}, {}",
-                port_info(&output)
+                "{owner}, {}, auxiliary input {input}",
+                effect_info(chain, &effect)?
             ));
+        }
+        if let Ok(address::ControlTapAddress::Clip {
+            clip,
+            instrument,
+            output,
+        }) = address::parse_tap_address(word)
+        {
+            let (identity, _) = output_identity(p, &clip, &instrument, &output)?;
+            return Some(format!("Control tap on {identity}"));
         }
         if keyword(row) == "-"
             && symbol(row).is_some()
             && head(row).strip_prefix("- ") == Some(word)
+            && let Some(description) = entry(cursor, word, p)
         {
-            if let Some(description) = entry(cursor, word, p) {
-                return Some(description);
-            }
+            return Some(description);
         }
         if let Some(label) = name(word) {
             if let Some(bus) = p.buses.iter().find(|b| b.name == label) {
@@ -216,6 +238,42 @@ fn port_info(selector: &OutputSelector) -> String {
         OutputSelector::Main => unreachable!(),
     }
 }
+fn output_identity<'a>(
+    p: &'a Project,
+    clip: &str,
+    instrument: &str,
+    port: &OutputSelector,
+) -> Option<(String, &'a [Effect])> {
+    let definition = p.definitions().find(|d| d.name == clip)?;
+    let ClipContent::Instrument(content) = &definition.content else {
+        return None;
+    };
+    let entry = content
+        .instruments
+        .iter()
+        .find(|entry| entry.name == instrument)?;
+    let preset = p
+        .presets
+        .iter()
+        .find(|preset| preset.name == entry.preset)?;
+    let chain = preset
+        .effects
+        .iter()
+        .find(|fx| &fx.selector == port || fx.selector.is_main_port() && port.is_main_port())
+        .map_or(&[][..], |fx| fx.chain.as_slice());
+    Some((
+        format!(
+            "Clip `{clip}` (ID {}), instrument `{instrument}` (ID {}), preset `{}` (ID {}), {}",
+            definition.id.0,
+            entry.id.0,
+            preset.name,
+            preset.id.0,
+            port_info(port)
+        ),
+        chain,
+    ))
+}
+
 fn effect_info(chain: &[Effect], selector: &EffectSelector) -> Option<String> {
     let index = match selector {
         EffectSelector::Position(n) => n.checked_sub(1)?,
@@ -259,7 +317,12 @@ fn entry(c: &Cursor, word: &str, p: &Project) -> Option<String> {
                         if c.parent() == "effects:" {
                             fx.selector.is_main_port()
                         } else {
-                            fx.selector.canonical_text() == c.parent().trim_end_matches(':')
+                            match &fx.selector {
+                                OutputSelector::Output(n) => format!("out({n}):") == c.parent(),
+                                selector => {
+                                    selector.canonical_text() == c.parent().trim_end_matches(':')
+                                }
+                            }
                         }
                     })?
                     .chain
