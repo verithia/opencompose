@@ -44,6 +44,5 @@ For melodic samples hear the actual root, chord motion and recording space.
 Prefer another candidate when heavy repair would erase its useful character.
 Choose one and state the role it fills, its audible compromise and its credit.
 
-Stop searching once a candidate works in the phrase. Retain the source and
-chosen edits; use fit-loops-with-pitch-and-time or assemble-a-sampled-drum-kit
-for placement. Search breadth and download count are not production quality.
+Once a candidate works, keep its source and edits. For placement, read
+fit-loops-with-pitch-and-time or assemble-a-sampled-drum-kit.
