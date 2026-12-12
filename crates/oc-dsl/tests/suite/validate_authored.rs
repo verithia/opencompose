@@ -978,3 +978,43 @@ fn elapsed_points_are_ordered_before_and_after_placement() {
         assert!(d.project.validate().is_empty());
     }
 }
+
+#[test]
+fn indexed_synth_paths_bind_in_patches_and_automation() {
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {mod.1.source: 2, mod.1.destination: 10, mod.1.amount: 0.3}
+@clip a
+  - x | preset: p
+    A4 w
+@clip env | automation: clip(a).x.mod.1.amount
+  @0 0.3
+  @1 0.4
+@track t
+  clip: a [0 - 4]
+  clip: env [0 - 2]"#;
+    let doc = parse_document(source).unwrap();
+    assert!(validate(&doc).is_empty());
+    let text = serialize(&doc.project);
+    assert_eq!(parse(&text).unwrap(), doc.project);
+    let score = doc.project.lower().unwrap();
+    for key in ["mod.1.source", "mod.1.destination", "mod.1.amount"] {
+        assert!(score.presets[0].params.iter().any(|(k, _)| k == key));
+    }
+    let lane = score.tracks[0].automation_lane(0).unwrap();
+    assert_eq!(
+        oc_dsl::automation::decode_plugin_automation_param(&lane.param).as_deref(),
+        Some("mod.1.amount")
+    );
+    for address in [
+        "clip(a).1.mod.1.amount",
+        "clip(a).x.out(1).mix.vol",
+        "preset(p).1",
+        "preset(p).mod.0.amount",
+        "preset(p).other.1.name",
+    ] {
+        assert!(
+            oc_dsl::address::parse_address(address).is_err(),
+            "{address}"
+        );
+    }
+}

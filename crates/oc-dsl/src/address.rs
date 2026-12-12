@@ -1675,9 +1675,18 @@ fn parse_segments(cursor: &mut Cursor<'_>) -> Result<Vec<Segment>, AddressParseE
             });
             continue;
         }
-        let word = cursor.parse_word().map_err(|_| {
-            AddressParseError::new(AddressParseErrorKind::ExpectedSegment, start, "")
-        })?;
+        // A schema family may have an interior numeric index. Keep root and
+        // instrument names on the word grammar and verify the whole key below.
+        let word = if !segments.is_empty() && cursor.peek().is_some_and(|c| c.is_ascii_digit()) {
+            while cursor.peek().is_some_and(|c| c.is_ascii_digit()) {
+                cursor.bump();
+            }
+            cursor.text[start..cursor.pos].to_owned()
+        } else {
+            cursor.parse_word().map_err(|_| {
+                AddressParseError::new(AddressParseErrorKind::ExpectedSegment, start, "")
+            })?
+        };
         segments.push(Segment {
             start,
             kind: SegmentKind::Name(word),
@@ -1742,6 +1751,17 @@ fn parse_parameter(
                 ));
             }
         }
+    }
+    if let Some(i) = parts
+        .iter()
+        .position(|part| part.starts_with(|c: char| c.is_ascii_digit()))
+        && oc_device_schema::synth::find_family(&parts.join(".")).is_none()
+    {
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::ExpectedSegment,
+            segments[i].start,
+            "expected an indexed schema parameter",
+        ));
     }
     let path = match context {
         ParameterContext::Instrument => SchemaPath::new(parts),
