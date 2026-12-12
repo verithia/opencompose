@@ -6,19 +6,9 @@
 //! cargo run -p oc-dsl --example check_doc_snippets -- docs/manual/dsl.md ...
 //! ```
 //!
-//! A block is checked as a complete document first. If that fails, it is tried
-//! again in each context a fragment can legitimately appear in: project
-//! properties, a track body, a preset body, a pattern body (`events:`) and a
-//! pattern body of drum hits (`hits:`). A block that parses in none of them is
-//! reported with the file, the line and the first error, and the exit code is 1.
-//!
-//! A fence whose info string contains `ignore` is skipped, for a block that
-//! illustrates a shape rather than a document. Fences that do not name `ocp` are
-//! not checked at all.
-//!
-//! The same check runs over the escaped snippets in the product's
-//! `dsl-examples.json`, so a syntax drift shows up even when the GUI test that
-//! normally parses them is not part of the run.
+//! Markdown uses the authored clip grammar, including fragments in their
+//! enclosing blocks. The product catalog supplies score fragments and explicit
+//! wrappers as a separate input. Neither input retries a different grammar.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -35,40 +25,36 @@ const CONTEXTS: &[Context] = &[
         prefix: "",
     },
     Context {
-        name: "top-level blocks",
+        name: "project body",
         prefix: "@project \"Snippet\"\n",
     },
     Context {
-        name: "pattern body",
-        prefix: "@project \"Snippet\"\n@pattern snippet | instrument: synth/lead\n  events:\n",
+        name: "instrument events",
+        prefix: "@clip snippet\n  - keys | preset: sound\n",
     },
     Context {
-        name: "drum pattern body",
-        prefix: "@project \"Snippet\"\n@pattern snippet | instrument: drums/acoustic_kit\n  hits:\n",
+        name: "clip body",
+        prefix: "@clip snippet\n",
     },
     Context {
         name: "track body",
-        prefix: "@project \"Snippet\"\n@track snippet | instrument: synth/lead\n",
+        prefix: "@track snippet\n",
     },
     Context {
         name: "preset body",
-        prefix: "@project \"Snippet\"\n@preset snippet\n",
+        prefix: "@preset sound | source: builtin\n",
     },
     Context {
         name: "bus body",
-        prefix: "@project \"Snippet\"\n@bus snippet\n",
+        prefix: "@bus snippet\n",
     },
     Context {
         name: "master body",
-        prefix: "@project \"Snippet\"\n@master\n",
+        prefix: "@master\n",
     },
     Context {
-        name: "phrase body",
-        prefix: "@project \"Snippet\"\n@track snippet | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 9:1]\n",
-    },
-    Context {
-        name: "project properties",
-        prefix: "@project \"Snippet\"\n",
+        name: "effects",
+        prefix: "@bus snippet\n  effects:\n",
     },
 ];
 
@@ -115,7 +101,7 @@ fn main() -> ExitCode {
         eprintln!("{failure}");
     }
     eprintln!(
-        "check_doc_snippets: {} snippet(s) do not parse",
+        "check_doc_snippets: {} input file(s) have errors",
         failures.len()
     );
     ExitCode::FAILURE
@@ -226,14 +212,44 @@ fn check_fragment(block: &str) -> Result<(), String> {
     let mut first_error = None;
     for context in CONTEXTS {
         let document = format!("{}{block}", context.prefix);
-        match oc_dsl::parse(&document) {
+        match oc_dsl::authored::parse(&document) {
             Ok(_) => return Ok(()),
             Err(error) => {
                 if first_error.is_none() {
-                    first_error = Some(format!("as a {}: {error}", context.name));
+                    first_error = Some(format!("as a {}: {error:?}", context.name));
                 }
             }
         }
     }
     Err(first_error.unwrap_or_else(|| "no context accepted the block".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authored_fragments_keep_their_owning_context() {
+        for block in [
+            "@track Keys\n  clip: answer [1:1 - 2:1]",
+            "  tempo: 120\n    @9:1 108",
+            "  - left | preset: piano\n    [C3 G3] h mf",
+            "    @1/3q C4 12th mp",
+            "  clip: answer [1:1 - 2:1], x2",
+            "    - room | reverb: mix=20%",
+        ] {
+            check_fragment(block).unwrap_or_else(|error| panic!("{block}: {error}"));
+        }
+    }
+
+    #[test]
+    fn score_only_syntax_cannot_pass_in_any_document_context() {
+        for block in [
+            "@track Keys | instrument: piano/acoustic_grand",
+            "@audio_clip take [1:1 - 2:1] | track: Keys\n  file: \"voice.wav\"",
+            "@bus room\n  automation: gain.factor {1:1=1, 2:1=0}",
+        ] {
+            assert!(check_fragment(block).is_err(), "{block}");
+        }
+    }
 }
