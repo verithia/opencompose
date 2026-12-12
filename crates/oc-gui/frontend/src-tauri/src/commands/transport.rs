@@ -315,8 +315,10 @@ pub(super) fn preview_track_inner(
             return Err(format!("Track {} out of range", track_index));
         }
     }
+    state.lock_inner().require_playback()?;
     let prepared = prepare_clap_playback(state)?;
     let mut inner = state.lock_inner();
+    inner.require_playback()?;
     if !prepared.matches(&inner) {
         return Err("The project changed during native preview preparation; retry".into());
     }

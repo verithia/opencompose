@@ -24,6 +24,8 @@ pub fn project_root(inner: &crate::state::AppStateInner) -> Option<PathBuf> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Project document and its UI state.
 pub struct ProjectSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored: Option<crate::state::clip_document::ClipDocument>,
     pub project: ast::Project,
     pub dsl_source: String,
     pub file_path: Option<String>,
@@ -55,6 +57,7 @@ pub(crate) fn require_parameter_admission(
     inner: &crate::state::AppStateInner,
     expected: &crate::state::ParameterTargetStamp,
 ) -> Result<(), String> {
+    inner.require_score()?;
     inner.refuse_in_preview()?;
     inner
         .undo
@@ -76,7 +79,11 @@ where
 
 pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
     ProjectSnapshot {
-        track_count: inner.project.tracks.len(),
+        authored: inner.authored.clone(),
+        track_count: inner
+            .authored
+            .as_ref()
+            .map_or(inner.project.tracks.len(), |doc| doc.project.tracks.len()),
         duration_seconds: crate::project_extent::arrangement_seconds(&inner.project).unwrap_or(0.0),
         project: inner.project.clone(),
         dsl_source: inner.dsl_source.clone(),
@@ -231,6 +238,10 @@ fn resync(
     edit: crate::state::UndoEdit,
     options: ResyncOptions,
 ) -> Result<(), String> {
+    if let Err(error) = inner.require_score() {
+        inner.project = old_project;
+        return Err(error);
+    }
     // An open edit preview holds two documents. A mutation would land on the
     // side on screen and make the comparison meaningless, so every document
     // edit is refused here, in the command layer, not only in the panel. The

@@ -616,7 +616,7 @@ impl UndoStack {
 
     /// Replace the window with the journal's entries around `applied`. The
     /// window must already be synced; a read failure changes nothing.
-    fn reload_window(&mut self, applied: usize) -> Result<(), HistoryError> {
+    pub(super) fn reload_window(&mut self, applied: usize) -> Result<(), HistoryError> {
         let journal = self.journal.as_ref().ok_or(HistoryError::NotJournaled)?;
         let len = journal.len();
         let applied = applied.min(len);
@@ -875,6 +875,47 @@ impl AppStateInner {
                 return;
             }
         };
+        if self.authored.is_some() {
+            if let Err(error) = self.undo.attach_journal(journal) {
+                log::warn!("[history] {error}");
+                self.undo.clear();
+                return;
+            }
+            match self.undo.clip_head() {
+                Ok(Some(head)) if head.source == self.dsl_source => {
+                    self.authored = Some(head.document);
+                    if let Some(doc) = &mut self.authored {
+                        doc.project.revision = self.revision;
+                    }
+                    self.project = head.score;
+                }
+                Ok(Some(head)) => {
+                    let edit =
+                        UndoEdit::new("external change", UndoScope::Project).by(Author::Outside);
+                    let entry = self.undo.clip_entry(
+                        (&head.document, &head.source),
+                        (self.authored.as_ref().unwrap(), &self.dsl_source),
+                        edit,
+                    );
+                    match entry {
+                        Ok(entry) => self.undo.push_clip_entry(entry),
+                        Err(reason) => {
+                            log::warn!("[history] {reason}");
+                            self.undo.clear();
+                            return;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    log::warn!("[history] {reason}");
+                    self.undo.clear();
+                    return;
+                }
+            }
+            self.sync_history();
+            return;
+        }
         let head = journal
             .head()
             .and_then(|head| crate::commands::installed_project(head).ok());

@@ -75,6 +75,7 @@ pub fn begin_inner(
     target_path: String,
     expected_dsl: String,
 ) -> Result<PreviewSnapshot, String> {
+    inner.require_score()?;
     if let Some(open) = inner.preview.as_ref() {
         // The same press twice shows the preview that is already open.
         if open.target_path == target_path

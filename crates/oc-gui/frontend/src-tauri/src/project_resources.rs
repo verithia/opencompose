@@ -107,8 +107,66 @@ pub fn save_with_assets(
     } else {
         None
     };
-    let collected = publish_collection(collection, &destination, new)?;
     let source = rewritten.as_ref().map_or(source, |(_, text)| text);
+    publish_text(collection, &destination, new, source)?;
+    Ok(rewritten)
+}
+
+/// A lowered score omits muted and unplaced clips. Collect their media too.
+pub(crate) fn save_clips(
+    project: &oc_dsl::authored::Project,
+    source: &str,
+    old: Option<&Path>,
+    new: &Path,
+) -> Result<(), String> {
+    use oc_dsl::authored::{ClipContent, PresetSource};
+    if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("Refusing to save through a project symlink".into());
+    }
+    let (destination, mut collection) = collection_roots(old, new)?;
+    if collection.root != destination {
+        for clip in project.definitions() {
+            if let ClipContent::Sample(sample) = &clip.content {
+                collection.add(Path::new(&sample.sample), &clip.name)?;
+            }
+        }
+        for preset in &project.presets {
+            match &preset.source {
+                PresetSource::Kit { layers, .. } => {
+                    for layer in layers {
+                        collection.add(Path::new(&layer.sample), &preset.name)?;
+                    }
+                }
+                PresetSource::Device {
+                    file: Some(file), ..
+                } => collection.add(Path::new(file), &preset.name)?,
+                _ => {}
+            }
+            if let Some(oc_dsl::ast::CreateFrom::File(path)) = &preset.create_from {
+                collection.add(Path::new(path), &preset.name)?;
+            }
+            if let Some(path) = &preset.state {
+                collection.add(Path::new(path), &preset.name)?;
+            }
+            for (key, value) in &preset.params {
+                if key.canonical_text() == "open_synth_state_file"
+                    && let oc_dsl::authored::Value::Text(path) = value
+                {
+                    collection.add_synth_document(Path::new(path), &preset.name)?;
+                }
+            }
+        }
+    }
+    publish_text(collection, &destination, new, source)
+}
+
+fn publish_text(
+    collection: Collection,
+    destination: &Path,
+    new: &Path,
+    source: &str,
+) -> Result<(), String> {
+    let collected = publish_collection(collection, destination, new)?;
     let parent = new
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -141,7 +199,7 @@ pub fn save_with_assets(
             rollback(&collected.created);
         }
     }
-    result.map(|()| rewritten)
+    result
 }
 
 fn relative(path: &Path) -> Result<(), String> {
@@ -503,6 +561,16 @@ fn prepare_collection(
     old: Option<&Path>,
     new: &Path,
 ) -> Result<(PathBuf, Collection), String> {
+    let (destination, mut collection) = collection_roots(old, new)?;
+    if collection.root != destination {
+        for declaration in media::declarations(project) {
+            collection.declare(&declaration)?;
+        }
+    }
+    Ok((destination, collection))
+}
+
+fn collection_roots(old: Option<&Path>, new: &Path) -> Result<(PathBuf, Collection), String> {
     let destination = new
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -515,13 +583,7 @@ fn prepare_collection(
         .unwrap_or(Path::new("."))
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    let mut collection = Collection::new(&source);
-    if source != destination {
-        for declaration in media::declarations(project) {
-            collection.declare(&declaration)?;
-        }
-    }
-    Ok((destination, collection))
+    Ok((destination, Collection::new(&source)))
 }
 
 fn publish_collection(

@@ -200,6 +200,9 @@ pub(crate) fn flush_exit(state: &AppState) {
 /// transaction reaches the file. A write this call could not make is added to
 /// the tool result, so the model knows the file was not written.
 pub fn after_tool(state: &AppState, tool: &str, result: &mut serde_json::Value) {
+    if result.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        return;
+    }
     let history = crate::tool_registry::is_mutation_tool(tool) || tool == "transaction_commit";
     let publishes = match tool {
         "undo" | "redo" | "transaction_begin" | "transaction_rollback" => false,

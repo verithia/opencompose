@@ -389,10 +389,40 @@ pub fn write_copy(
 
 /// Every recovery copy of `project_path`, newest first. A missing directory is
 /// an empty list, not an error.
+#[cfg(test)]
 pub fn list_copies(
     root: &Path,
     project_path: Option<&Path>,
     session: &str,
+) -> Result<Vec<RecoveryEntry>, String> {
+    copies_for(root, project_path, session, false)
+}
+
+fn recovery_title(source: &str, clips: bool) -> Result<Option<String>, String> {
+    if clips {
+        return crate::state::clip_document::Candidate::parse(source.into())
+            .map(|candidate| candidate.document.project.name)
+            .map_err(|e| e.message);
+    }
+    oc_dsl::parse(source)
+        .map(|p| p.name)
+        .map_err(|e| e.to_string())
+}
+
+fn recovery_source(path: &Path) -> Result<String, String> {
+    let limit = oc_dsl::source_map::SourceLimits::default()
+        .document
+        .max_encoded_bytes;
+    String::from_utf8(oc_audio::bounded_file::read_regular_state_file(
+        path, limit,
+    )?)
+    .map_err(|e| e.to_string())
+}
+fn copies_for(
+    root: &Path,
+    project_path: Option<&Path>,
+    session: &str,
+    clips: bool,
 ) -> Result<Vec<RecoveryEntry>, String> {
     let keys = candidate_keys(project_path, session);
     if let Some(path) = project_path {
@@ -427,12 +457,15 @@ pub fn list_copies(
             }
             let path = entry.path();
             let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            let source = std::fs::read_to_string(&path).ok();
-            let parsed = source.as_deref().and_then(|text| oc_dsl::parse(text).ok());
+            let source = recovery_source(&path).ok();
+            let parsed = source
+                .as_deref()
+                .and_then(|text| recovery_title(text, clips).ok());
             let newer_than_disk = stamp.is_none_or(|stamp| saved_at_ms > stamp);
             let project_name = parsed
                 .as_ref()
-                .and_then(|project| project.name.clone())
+                .cloned()
+                .flatten()
                 .unwrap_or_else(|| name.to_string_lossy().into_owned());
             let restore_disabled_reason = if source.is_none() || parsed.is_none() {
                 Some(UNREADABLE.to_string())
@@ -458,7 +491,7 @@ pub fn list_copies(
 
 /// The content the last durable write replaced, as a recovery entry. `None`
 /// when the project has no path or keeps no previous version.
-pub fn backup_entry(project_path: Option<&Path>) -> Option<RecoveryEntry> {
+fn backup_entry(project_path: Option<&Path>, clips: bool) -> Option<RecoveryEntry> {
     let project_path = project_path?;
     let path = crate::project_persist::backup_path(project_path);
     let meta = std::fs::metadata(&path).ok()?;
@@ -471,11 +504,14 @@ pub fn backup_entry(project_path: Option<&Path>) -> Option<RecoveryEntry> {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or_default();
-    let source = std::fs::read_to_string(&path).ok();
-    let parsed = source.as_deref().and_then(|text| oc_dsl::parse(text).ok());
+    let source = recovery_source(&path).ok();
+    let parsed = source
+        .as_deref()
+        .and_then(|text| recovery_title(text, clips).ok());
     let project_name = parsed
         .as_ref()
-        .and_then(|project| project.name.clone())
+        .cloned()
+        .flatten()
         .or_else(|| {
             project_path
                 .file_stem()
@@ -486,7 +522,7 @@ pub fn backup_entry(project_path: Option<&Path>) -> Option<RecoveryEntry> {
         // A backup that cannot be read is still listed: ignoring it would hide
         // the only copy of the previous version.
         None => Some(format!("{BACKUP_UNREADABLE}: the file could not be read.")),
-        Some(text) => oc_dsl::parse(&text)
+        Some(text) => recovery_title(&text, clips)
             .err()
             .map(|error| format!("{BACKUP_UNREADABLE}: {error}")),
     };
@@ -502,13 +538,22 @@ pub fn backup_entry(project_path: Option<&Path>) -> Option<RecoveryEntry> {
 }
 
 /// Every copy of `project_path` plus its previous version, newest first.
+#[cfg(test)]
 pub fn list_entries(
     root: &Path,
     project_path: Option<&Path>,
     session: &str,
 ) -> Result<Vec<RecoveryEntry>, String> {
-    let mut entries = list_copies(root, project_path, session)?;
-    entries.extend(backup_entry(project_path));
+    entries_for(root, project_path, session, false)
+}
+fn entries_for(
+    root: &Path,
+    project_path: Option<&Path>,
+    session: &str,
+    clips: bool,
+) -> Result<Vec<RecoveryEntry>, String> {
+    let mut entries = copies_for(root, project_path, session, clips)?;
+    entries.extend(backup_entry(project_path, clips));
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.saved_at_ms));
     Ok(entries)
 }
@@ -725,7 +770,7 @@ fn restore_request(
 /// runs without the document lock, so a restore does not stall the editor,
 /// the meters or the transport. The caller re-checks the revision before it
 /// replaces the document.
-fn load_restore(request: &RestoreRequest) -> Result<oc_dsl::ast::Project, String> {
+fn restore_source(request: &RestoreRequest) -> Result<String, String> {
     let name = request
         .path
         .file_name()
@@ -750,15 +795,18 @@ fn load_restore(request: &RestoreRequest) -> Result<oc_dsl::ast::Project, String
             log::error!("autosave: {reason}");
             reason
         })?;
-        let source = std::fs::read_to_string(&request.path)
-            .map_err(|error| format!("Could not restore {name}: {error}. The file is kept."))?;
-        return oc_dsl::parse(&source)
-            .map_err(|error| format!("Could not restore {name}: {error}. The file is kept."));
     }
-    let source = std::fs::read_to_string(&request.path)
-        .map_err(|error| format!("Could not restore {name}: {error}. The backup is kept."))?;
-    oc_dsl::parse(&source)
+    recovery_source(&request.path)
         .map_err(|error| format!("Could not restore {name}: {error}. The backup is kept."))
+}
+
+fn load_restore(request: &RestoreRequest) -> Result<oc_dsl::ast::Project, String> {
+    oc_dsl::parse(&restore_source(request)?).map_err(|error| {
+        format!(
+            "Could not restore {}: {error}. The backup is kept.",
+            request.path.display()
+        )
+    })
 }
 
 /// Delete one copy; the caller confirms with the user first.
@@ -935,7 +983,12 @@ pub fn spawn(app: tauri::AppHandle) {
 #[tauri::command]
 pub fn list_recoveries(state: State<'_, AppState>) -> Result<Vec<RecoveryEntry>, String> {
     let inner = state.lock_inner();
-    list_entries(&app_root(), inner.file_path.as_deref(), &inner.session_id)
+    entries_for(
+        &app_root(),
+        inner.file_path.as_deref(),
+        &inner.session_id,
+        inner.authored.is_some(),
+    )
 }
 
 #[tauri::command]
@@ -959,10 +1012,31 @@ pub async fn restore_recovery(
     state: State<'_, AppState>,
 ) -> Result<crate::commands::ProjectSnapshot, String> {
     let load_epoch = crate::commands::begin_project_load(&state);
-    let request = {
+    let (request, clips) = {
         let inner = state.lock_inner();
-        restore_request(&inner, &app_root(), Path::new(&path))?
+        (
+            restore_request(&inner, &app_root(), Path::new(&path))?,
+            inner.authored.is_some(),
+        )
     };
+    if clips {
+        let revision = request.revision;
+        let next = crate::commands::shared::run_blocking(move || {
+            crate::state::clip_document::Candidate::parse(restore_source(&request)?)
+                .map_err(|e| e.message)
+        })
+        .await?;
+        let mut inner = state.lock_inner();
+        inner.commit_clip(
+            next,
+            crate::state::UndoEdit::new("Restore clip document", crate::state::UndoScope::Project),
+            revision,
+            None,
+        )?;
+        let mut snapshot = crate::commands::snapshot(&inner);
+        snapshot.restored_from = Some(path);
+        return Ok(snapshot);
+    }
     // The safety copy and the parse run on the blocking pool without the
     // document lock; only the capture above and the check below take it.
     let (project, request) = crate::commands::shared::run_blocking(move || {

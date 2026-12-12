@@ -311,6 +311,7 @@ fn fork_offline_plugin_instances_with_cancel(
     state: &AppState,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<OfflinePluginSnapshot, String> {
+    state.lock_inner().require_playback()?;
     let native_job = state.native_jobs.register(cancel)?;
     let warnings = ensure_clap_instances_ready(state);
     if !warnings.is_empty() {
@@ -318,6 +319,7 @@ fn fork_offline_plugin_instances_with_cancel(
     }
     let (mut snapshot, plans) = {
         let inner = state.lock_inner();
+        inner.require_playback()?;
         let warnings = collect_plugin_render_warnings(&inner.project);
         if !warnings.is_empty() {
             return Err(warnings.join("; "));

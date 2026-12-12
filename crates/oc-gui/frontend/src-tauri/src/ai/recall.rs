@@ -257,6 +257,7 @@ fn recall_with(
             // dirty flag.
             before = Some((
                 inner.project.clone(),
+                inner.authored.clone(),
                 inner.dsl_source.clone(),
                 inner.dirty,
                 inner.undo.take_copy(),
@@ -274,14 +275,15 @@ fn recall_with(
                 .history_at
                 .as_ref()
                 .is_some_and(|position| position.at.is_none())
-            && !recall_root_matches(store, session_id, &point.message, &inner.project)?
+            && !recall_root_matches(store, session_id, &point.message, &inner)?
         {
             return Err(CutFailure::PositionCleared);
         }
         cut(store, &point)
     })();
     if let Err(error) = cut_result {
-        if let Some((project, source, dirty, history)) = before {
+        if let Some((project, authored, source, dirty, history)) = before {
+            inner.authored = authored;
             inner.project = project;
             inner.undo.put_back(history);
             inner.resync_after_history();
@@ -332,11 +334,15 @@ fn recall_root_matches(
     store: &Store,
     session_id: &str,
     message: &Value,
-    project: &oc_dsl::ast::Project,
+    inner: &crate::state::AppStateInner,
 ) -> Result<bool, String> {
     let Some(sha) = message["dsl_sha"].as_str() else {
         return Ok(false);
     };
+    if inner.authored.is_some() {
+        return Ok(store.dsl_version(session_id, sha)? == inner.dsl_source);
+    }
+    let project = &inner.project;
     let expected = crate::commands::installed_project(&store.dsl_version(session_id, sha)?)?;
     let actual = crate::commands::installed_project(&oc_dsl::serialize(project))?;
     Ok(expected == actual)
