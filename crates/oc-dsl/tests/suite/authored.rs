@@ -599,3 +599,30 @@ fn unqualified_main_and_named_fx_keep_their_ids() {
     );
     assert_eq!(p.presets[0].effects[0].selector, OutputSelector::Main);
 }
+
+#[test]
+fn quoted_address_parts_and_output_names_stay_quoted() {
+    let (mut p, _) = cycle(
+        r#"@clip "rack//1"
+  - "k, l" | preset: p, routes: ["b//c"]
+    tap
+  - "k, l"."port//2"
+@clip lane | automation: clip("rack//1")."k, l".out("port//2").mix.vol
+  @1 40%
+"#,
+    );
+    p.rename_clip(p.clips[0].id, "x//y").unwrap();
+    cycle(&serialize(&p));
+    let (p, _) = cycle(
+        r##"@clip "rack\"1"
+  - i | preset: p
+    kick
+@clip lane | automation: clip("rack\"1").i."a\\b\"c"#4
+  @1 50%
+"##,
+    );
+    let ClipContent::Automation(a) = &p.clips[1].content else {
+        panic!()
+    };
+    assert_eq!(a.target.clip_name(), Some("rack\"1"));
+}

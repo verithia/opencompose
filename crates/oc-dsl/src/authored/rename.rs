@@ -113,7 +113,7 @@ impl Project {
     }
 
     fn next_revision(&self, name: &str) -> Result<u64, RenameError> {
-        if name.is_empty() || name.chars().any(char::is_control) || name.contains('"') {
+        if name.is_empty() || name.chars().any(char::is_control) {
             return Err(RenameError::InvalidName);
         }
         self.revision.checked_add(1).ok_or(RenameError::Revision)

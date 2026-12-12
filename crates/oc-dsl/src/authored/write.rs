@@ -185,13 +185,7 @@ impl Props {
     }
 }
 
-fn name(s: &str) -> String {
-    if crate::address::format_address_name(s) == s && !s.contains("//") {
-        s.into()
-    } else {
-        quote(s)
-    }
-}
+use crate::address::format_address_name as name;
 fn quote(s: &str) -> String {
     serde_json::to_string(s).expect("string")
 }

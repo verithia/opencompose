@@ -1385,11 +1385,10 @@ impl<'a> Cursor<'a> {
             AddressParseErrorKind::ExpectedName,
             "to open a quoted name",
         )?;
-        let inner_start = self.pos;
+        let mut value = String::new();
         loop {
             match self.peek() {
                 Some('"') => {
-                    let value = self.text[inner_start..self.pos].to_string();
                     self.pos += 1;
                     return Ok(value);
                 }
@@ -1400,8 +1399,13 @@ impl<'a> Cursor<'a> {
                         "",
                     ));
                 }
-                Some(_) => {
+                Some(ch) => {
                     self.bump();
+                    if ch == '\\' && matches!(self.peek(), Some('"' | '\\')) {
+                        value.push(self.bump().expect("peeked escape"));
+                    } else {
+                        value.push(ch)
+                    }
                 }
             }
         }
@@ -2428,10 +2432,11 @@ pub fn parse_tap_address(input: &str) -> Result<ControlTapAddress, AddressParseE
 /// Format a name with quoting only when the address grammar needs it.
 pub fn format_address_name(name: &str) -> String {
     let mut chars = name.chars();
-    let bare = chars
-        .next()
-        .map(|c| c.is_ascii_alphabetic() || c == '_' || c == '/')
-        .unwrap_or(false)
+    let bare = !name.contains("//")
+        && chars
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_' || c == '/')
+            .unwrap_or(false)
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-'));
@@ -2443,20 +2448,10 @@ pub fn format_address_name(name: &str) -> String {
 }
 
 fn format_output_port_name(name: &str) -> String {
-    let bare = !name.is_empty()
-        && name != "main"
-        && !is_fx_like_port_name(name)
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '/')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-'));
-    if bare {
-        name.to_string()
-    } else {
+    if name == "main" || is_fx_like_port_name(name) {
         format!("\"{}\"", quote_label(name))
+    } else {
+        format_address_name(name)
     }
 }
 
@@ -2467,7 +2462,7 @@ fn is_fx_like_port_name(name: &str) -> bool {
 }
 
 fn quote_label(label: &str) -> String {
-    label.replace('"', "'")
+    label.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// One declared output port used to resolve selector aliases.
