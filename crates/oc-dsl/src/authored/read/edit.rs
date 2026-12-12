@@ -142,7 +142,7 @@ impl<'s> EditSession<'s> {
         }
         let after = text.len().checked_sub(old.len() - last)?;
         let fragment = text.get(first..after)?;
-        if last < old.len() && !fragment.ends_with('\n') {
+        if last < old.len() && !fragment.ends_with(['\n', '\r']) {
             return None;
         }
 

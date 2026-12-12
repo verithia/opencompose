@@ -146,10 +146,41 @@ mod tests {
         let err = parse_with_limits(text, limits).unwrap_err();
         assert_eq!(err.kind, DiagnosticKind::Limit);
         assert_eq!(err.span.text(text), Some("🎵"));
+        for cap in 2..text.len() {
+            limits.document.max_encoded_bytes = cap;
+            assert_eq!(parse_bytes(text.as_bytes(), limits).unwrap_err(), err);
+            assert_eq!(parse_bytes("//🎵🎼".as_bytes(), limits).unwrap_err(), err);
+        }
         limits.document.max_encoded_bytes = text.len();
         assert!(parse_with_limits(text, limits).is_ok());
         limits.document.max_decoded_bytes = 2;
         assert_eq!(parse_with_limits(text, limits).unwrap_err(), err);
+        assert_eq!(parse_bytes(text.as_bytes(), limits).unwrap_err(), err);
+    }
+
+    #[test]
+    fn sparse_index_limits_identify_the_scalar_or_whole_line_break() {
+        let mut limits = SourceLimits {
+            max_index_entries: 1,
+            ..Default::default()
+        };
+        for suffix in ["🎵", "\r", "\n", "\r\n"] {
+            let text = format!("//{}{suffix}", "x".repeat(61));
+            let err = parse_with_limits(&text, limits).unwrap_err();
+            assert_eq!(err.kind, DiagnosticKind::Limit);
+            assert_eq!(err.span.text(&text), Some(suffix));
+            assert_eq!(parse_bytes(text.as_bytes(), limits).unwrap_err(), err);
+        }
+        limits.max_index_entries = 2;
+        let text = format!("//{}\r\n@track t", "x".repeat(61));
+        assert_eq!(
+            parse_with_limits(&text, limits)
+                .unwrap()
+                .project
+                .tracks
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -250,3 +250,31 @@ fn meter_equivalent_in_four_four_can_change_elapsed_pass_lengths() {
     );
     same_as_reopen(changed.document(), &text);
 }
+
+#[test]
+fn changing_line_breaks_never_extends_an_inline_comment() {
+    let old = "@project // 🎵\r\n@track take\r\n  clip: c [0 - 1]";
+    let short = old.replacen("\r\n", "\r", 1);
+    let prior = EditSession::open(old, Default::default()).unwrap();
+    let at = old.find('\r').unwrap();
+    let changed = prior
+        .reparse(&short, range(prior.document(), at, at + 2))
+        .unwrap();
+    assert!(changed.reparsed_block().is_some());
+    same_as_reopen(changed.document(), &short);
+    assert_eq!(changed.document().project.tracks.len(), 1);
+    assert_eq!(
+        changed.document().source.comments[0].text(&short),
+        Some("// 🎵")
+    );
+    let back = changed
+        .reparse(old, range(changed.document(), at, at + 1))
+        .unwrap();
+    assert!(back.reparsed_block().is_some());
+    same_as_reopen(back.document(), old);
+    same_as_reopen(prior.document(), old);
+    let bad = "// 🎵\r@track bad\r  clip: c [0 - 1], loop: invalid";
+    let err = parse_document(bad).unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::Loop);
+    assert_eq!(err.span.text(bad), Some("invalid"));
+}

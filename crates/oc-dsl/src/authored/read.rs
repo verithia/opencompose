@@ -26,8 +26,18 @@ use values::*;
 /// Check the wire size before UTF-8 decoding. A malformed byte sequence
 /// points to the end of the valid prefix, including on truncated input.
 pub fn parse_bytes(bytes: &[u8], limits: SourceLimits) -> Result<Document<'_>, Diagnostic> {
-    if bytes.len() > limits.max_source_bytes() {
-        return Err(Issue("", D::Limit).locate("", &[]));
+    let cap = limits.max_source_bytes();
+    if bytes.len() > cap {
+        // A scalar that starts exactly at the cap needs at most four
+        // bytes of lookahead. Never validate the unbounded suffix.
+        let peek = &bytes[..bytes.len().min(cap.saturating_add(4))];
+        let prefix = std::str::from_utf8(peek).unwrap_or_else(|e| {
+            std::str::from_utf8(&peek[..e.valid_up_to()]).expect("valid UTF-8 prefix")
+        });
+        let token = limits
+            .excess_scalar(prefix)
+            .unwrap_or(&prefix[prefix.len()..]);
+        return Err(Issue(token, D::Limit).locate(prefix, &[]));
     }
     let text = std::str::from_utf8(bytes).map_err(|err| {
         let prefix = std::str::from_utf8(&bytes[..err.valid_up_to()]).expect("valid UTF-8 prefix");

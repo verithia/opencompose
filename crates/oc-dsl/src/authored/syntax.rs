@@ -167,16 +167,15 @@ pub(super) fn reject(token: &str) -> Issue<'_> {
 }
 
 pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_>> {
-    let bytes = limits.max_source_bytes();
-    if source.len() > bytes {
-        let excess =
-            &source[source.floor_char_boundary(bytes)..source.ceil_char_boundary(bytes + 1)];
+    if let Some(excess) = limits.excess_scalar(source) {
         return Err(Issue(excess, D::Limit));
     }
     let entries = limits.max_map_entries.min(limits.max_parse_nodes);
     let mut comments = vec![];
     let mut lines = vec![];
-    for raw in source.lines() {
+    // CRLF contributes one empty fragment. Blank fragments have no
+    // entries, and the source index owns logical line numbering.
+    for raw in source.split(['\r', '\n']) {
         if raw.len() > super::MAX_LINE_BYTES {
             let limit = super::MAX_LINE_BYTES;
             return Err(Issue(
@@ -238,7 +237,7 @@ pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_
             comments.push(span(source, &raw[end..]));
         }
     }
-    let map = SourceMap::new(source, limits).map_err(|_| Issue(&source[..0], D::Limit))?;
+    let map = SourceMap::new_located(source, limits).map_err(|err| Issue(err.token, D::Limit))?;
     let mut input = lines.as_slice();
     let blocks = level(source, &mut input, 0, limits.max_parse_depth.min(64))?;
     Ok(SourceTree {
