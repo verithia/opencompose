@@ -54,6 +54,9 @@ mod block_form_bus_master;
 #[path = "suite/block_form_distinctions.rs"]
 mod block_form_distinctions;
 
+#[path = "suite/corpus.rs"]
+mod corpus;
+
 #[path = "suite/authored.rs"]
 mod authored;
 
