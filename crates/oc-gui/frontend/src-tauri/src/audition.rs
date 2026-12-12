@@ -1284,10 +1284,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
-        let path = std::env::var("OCP_AUDITION_PROJECT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp/audition-bench.ocp"));
-        let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let path = PathBuf::from(
+            std::env::var_os("OCP_AUDITION_PROJECT")
+                .expect("set OCP_AUDITION_PROJECT to the project path"),
+        );
+        let project = crate::probe_project::read(&path).unwrap();
         let plugin_presets: Vec<String> = project
             .presets
             .iter()
@@ -1748,7 +1749,11 @@ mod tests {
         };
         let name = std::env::var("OCP_PRESET_STAGE_NAME").expect("OCP_PRESET_STAGE_NAME");
         let path = std::path::PathBuf::from(path);
-        let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let project = crate::probe_project::read(&path).unwrap();
+        assert!(
+            project.presets.iter().any(|p| p.name == name),
+            "OCP_PRESET_STAGE_NAME must name a playback instance, such as clip.harmony.pad"
+        );
         let root = path.parent().map(std::path::Path::to_path_buf);
         let variants: Vec<(&str, Vec<(&str, ParamValue)>)> = vec![
             ("as authored", vec![]),
@@ -1860,7 +1865,7 @@ mod tests {
             return;
         };
         let path = std::path::PathBuf::from(path);
-        let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let project = crate::probe_project::read(&path).unwrap();
         let root = path.parent().map(std::path::Path::to_path_buf);
         let rate = 48_000;
         for preset in &project.presets {

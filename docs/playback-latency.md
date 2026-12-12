@@ -585,10 +585,10 @@ builtin `test_tone`, simulated output).
 
 ### Measured
 
-In-process harness `audition::tests::review_preset_audition_latency` on
-`/tmp/audition-bench.ocp` (10 × a VST3 instrument, `builtin.test_tone`,
-`builtin.open_synth`) at the default 44.1 kHz, with simulated output so no
-device is opened. A monitor thread samples `lock_inner` every 100 µs and
+The in-process harness `audition::tests::review_preset_audition_latency`
+requires an explicit `OCP_AUDITION_PROJECT` path. The measurements used
+ten instances of a VST3 instrument, `builtin.test_tone` and
+`builtin.open_synth` at the default 44.1 kHz with simulated output. A monitor thread samples `lock_inner` every 100 µs and
 records the longest continuous hold.
 
 | Measurement | Measured |
