@@ -704,7 +704,7 @@ mod syntax;
 pub use read::{EditSession, parse, parse_bytes, parse_document, parse_with_limits};
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
-pub use write::{serialize, serialize_checked};
+pub use write::{serialize, serialize_and_reopen, serialize_checked};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -35,17 +35,21 @@ fn route(r: &Route) -> String {
     }
 }
 
-pub(super) fn controls(lengths: &LengthSpellings, out: &mut String, controls: &ControlDefinitions) {
+pub(super) fn controls(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    controls: &ControlDefinitions,
+) -> fmt::Result {
     for source in &controls.sources {
         let mut f = Props::default();
         f.add("from", source.from.canonical_text());
         f.opt("attack", source.attack.map(|v| lengths.seconds(v)));
         f.opt("release", source.release.map(|v| lengths.seconds(v)));
-        write!(out, "\n@control_source {}", name(&source.name)).unwrap();
-        f.finish_header(out);
+        write!(out, "\n@control_source {}", name(&source.name))?;
+        f.finish_header(out)?;
     }
     for link in &controls.links {
-        write!(out, "\n@control_link {}", name(&link.name)).unwrap();
+        write!(out, "\n@control_link {}", name(&link.name))?;
         let mut f = Props::default();
         f.add(
             "from",
@@ -57,7 +61,7 @@ pub(super) fn controls(lengths: &LengthSpellings, out: &mut String, controls: &C
                 } => format!("cc({controller}, {})", channel.get()),
             },
         );
-        f.finish_header(out);
+        f.finish_header(out)?;
         for target in &link.targets {
             let mut f = Props::default();
             f.add("target", target.target.canonical_text());
@@ -66,12 +70,13 @@ pub(super) fn controls(lengths: &LengthSpellings, out: &mut String, controls: &C
             f.opt("smoothing", target.smoothing.map(|v| lengths.seconds(v)));
             let fields = f.join();
             if fields.len() + "  -> ".len() <= MAX_LINE_BYTES {
-                writeln!(out, "  -> {fields}").unwrap();
+                writeln!(out, "  -> {fields}")?;
             } else {
-                writeln!(out, "  -> {}", f.0.join("\n    ")).unwrap();
+                writeln!(out, "  -> {}", f.0.join("\n    "))?;
             }
         }
     }
+    Ok(())
 }
 
 fn parameters(
@@ -86,13 +91,23 @@ fn parameters(
         .join(", ")
 }
 
-pub(super) fn inserts(lengths: &LengthSpellings, out: &mut String, effects: &[Effect]) {
+pub(super) fn inserts(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    effects: &[Effect],
+) -> fmt::Result {
     if !effects.is_empty() {
-        out.push_str("  effects:\n");
-        chain(lengths, out, "    ", effects);
+        out.write_str("  effects:\n")?;
+        chain(lengths, out, "    ", effects)?;
     }
+    Ok(())
 }
-fn chain(lengths: &LengthSpellings, out: &mut String, indent: &str, effects: &[Effect]) {
+fn chain(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    indent: &str,
+    effects: &[Effect],
+) -> fmt::Result {
     for effect in effects {
         let label = effect
             .label
@@ -103,15 +118,20 @@ fn chain(lengths: &LengthSpellings, out: &mut String, indent: &str, effects: &[E
             EffectType::Plugin(id) => format!("plugin({})", quote(id)),
             other => other.token(),
         };
-        write!(out, "{indent}- {label}{device}:").unwrap();
+        write!(out, "{indent}- {label}{device}:")?;
         if !effect.attributes.is_empty() {
-            write!(out, " {}", parameters(lengths, &effect.attributes, "=")).unwrap()
+            write!(out, " {}", parameters(lengths, &effect.attributes, "="))?;
         }
-        out.push('\n');
+        out.write_char('\n')?;
     }
+    Ok(())
 }
 
-pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefinition) {
+pub(super) fn preset(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    p: &PresetDefinition,
+) -> fmt::Result {
     let mut f = Props::default();
     match &p.source {
         PresetSource::Device {
@@ -127,8 +147,8 @@ pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefi
             f.opt("file", file.as_deref().map(quote));
             f.opt("root_note", root_note.as_ref().map(Pitch::to_text));
             f.opt("bend_range", p.bend_range);
-            write!(out, "\n@preset {}", name(&p.name)).unwrap();
-            f.finish_header(out);
+            write!(out, "\n@preset {}", name(&p.name))?;
+            f.finish_header(out)?;
         }
         PresetSource::Kit {
             max_voices,
@@ -137,8 +157,8 @@ pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefi
         } => {
             f.opt("max_voices", *max_voices);
             f.opt("bend_range", p.bend_range);
-            write!(out, "\n@kit {}", name(&p.name)).unwrap();
-            f.finish_header(out);
+            write!(out, "\n@kit {}", name(&p.name))?;
+            f.finish_header(out)?;
             for pad in pads {
                 let mut f = Props::default();
                 f.add("note", pad.note.to_text());
@@ -146,16 +166,16 @@ pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefi
                 f.opt("decay", pad.decay.map(|v| lengths.seconds(v)));
                 f.opt("one_shot", pad.one_shot);
                 f.opt("choke", pad.choke);
-                write!(out, "  pad {}", name(&pad.name)).unwrap();
-                f.finish_header(out);
+                write!(out, "  pad {}", name(&pad.name))?;
+                f.finish_header(out)?;
             }
             for layer in layers {
                 let mut f = Props::default();
                 f.add("low", layer.low);
                 f.add("high", layer.high);
                 f.add("sample", quote(&layer.sample));
-                write!(out, "  layer {}", name(&layer.pad)).unwrap();
-                f.finish_header(out);
+                write!(out, "  layer {}", name(&layer.pad))?;
+                f.finish_header(out)?;
             }
         }
     }
@@ -164,32 +184,32 @@ pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefi
             CreateFrom::Native(n) => ("native", n),
             CreateFrom::File(n) => ("file", n),
         };
-        writeln!(out, "  create_from: {kind}({})", quote(id)).unwrap();
+        writeln!(out, "  create_from: {kind}({})", quote(id))?;
     }
     if let Some(path) = &p.state {
-        writeln!(out, "  state: {}", quote(path)).unwrap()
+        writeln!(out, "  state: {}", quote(path))?;
     }
     if !p.params.is_empty() {
         writeln!(
             out,
             "  params: {{{}}}",
             parameters(lengths, &p.params, ": ")
-        )
-        .unwrap()
+        )?;
     }
     if !p.effects.is_empty() {
-        out.push_str("  effects:\n");
+        out.write_str("  effects:\n")?;
         for fx in &p.effects {
             if fx.selector == OutputSelector::Main && p.effects.len() == 1 {
-                chain(lengths, out, "    ", &fx.chain);
+                chain(lengths, out, "    ", &fx.chain)?;
             } else {
                 let selector = match fx.selector {
                     OutputSelector::Output(n) => n.to_string(),
                     _ => fx.selector.canonical_selector(),
                 };
-                writeln!(out, "    out({selector}):").unwrap();
-                chain(lengths, out, "      ", &fx.chain);
+                writeln!(out, "    out({selector}):")?;
+                chain(lengths, out, "      ", &fx.chain)?;
             }
         }
     }
+    Ok(())
 }
