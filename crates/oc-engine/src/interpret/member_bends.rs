@@ -14,7 +14,7 @@ pub(super) struct MemberNote {
     channel: u8,
     start: u64,
     end: u64,
-    off_index: usize,
+    voice_indices: (usize, usize),
     static_bend: BendInterval,
     explicit: bool,
     starts_with_wheel: bool,
@@ -65,7 +65,7 @@ impl MemberBends {
         channel: u8,
         start: u64,
         end: u64,
-        off_index: usize,
+        voice_indices: (usize, usize),
     ) -> Option<&mut MemberNote> {
         // An explicit note may use a number inside a zone. Its ownership
         // cannot be recovered from the channel number after lowering.
@@ -74,7 +74,7 @@ impl MemberBends {
             channel,
             start,
             end,
-            off_index,
+            voice_indices,
             static_bend: BendInterval::from_cents(note.pitch_bend.unwrap_or(0.0)),
             explicit,
             starts_with_wheel: note.pitch_bend.is_some()
@@ -103,6 +103,7 @@ impl MemberBends {
         for note in &mut self.notes {
             ownership.apply_pedal(note);
         }
+        ownership.check_master_entries(&self.notes, &self.lane, events)?;
         self.notes.sort_by_key(|n| (n.channel, n.start));
         let mut notes = self.notes.into_iter().peekable();
         while let Some(mut note) = notes.next() {
@@ -236,7 +237,7 @@ type EventOrder = (u64, usize);
 #[derive(Default)]
 struct Ownership {
     pedals: [Vec<(EventOrder, bool)>; 16],
-    master_starts: [Vec<u64>; 16],
+    master_starts: [Vec<EventOrder>; 16],
     zones: Option<MpeConfig>,
 }
 
@@ -278,7 +279,7 @@ impl Ownership {
                 MidiMessage::NoteOn { channel, .. }
                     if channel == WIRE_CHANNEL_MIN || channel == WIRE_CHANNEL_MAX =>
                 {
-                    result.master_starts[channel as usize].push(event.time_samples);
+                    result.master_starts[channel as usize].push((event.time_samples, index));
                 }
                 _ => {}
             }
@@ -295,7 +296,7 @@ impl Ownership {
 
     fn apply_pedal(&self, note: &mut MemberNote) {
         let controls = &self.pedals[note.channel as usize];
-        let next = controls.partition_point(|p| p.0 < (note.end, note.off_index));
+        let next = controls.partition_point(|p| p.0 < (note.end, note.voice_indices.1));
         if next > 0 && controls[next - 1].1 {
             let lift = controls.get(next).map_or(u64::MAX, |point| point.0.0);
             // A finite vibrato ends as authored. The static note bend remains
@@ -307,14 +308,89 @@ impl Ownership {
         }
     }
 
+    /// OpenSynth may allocate a master note to a key-up member, even
+    /// under sustain. When the zone is full it may steal a held member.
+    /// Reject ambiguous overlap without predicting a voice-stealing choice.
+    fn check_master_entries(
+        &self,
+        notes: &[MemberNote],
+        lane: &[(u64, BendInterval)],
+        events: &[MidiEvent],
+    ) -> Result<(), String> {
+        if self.zones.is_none() || self.master_starts.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        let center = BendInterval::from_cents(0.0);
+        let nonzero: Vec<_> = lane
+            .iter()
+            .filter_map(|&(time, value)| (value != center).then_some(time))
+            .collect();
+        let mut boundaries = Vec::with_capacity(notes.len() * 2);
+        for note in notes {
+            let (on, off) = note.voice_indices;
+            let key_up = (events[off].time_samples, off);
+            let entry = lane.partition_point(|&(time, _)| time < note.start);
+            let next = nonzero.partition_point(|&time| time < note.start);
+            let bent = !note.explicit
+                && (lane[..entry]
+                    .last()
+                    .is_some_and(|&(_, value)| value != center)
+                    || nonzero.get(next).is_some_and(|&time| time < note.end)
+                    || note.offsets.iter().any(|&(_, v)| v != center));
+            if bent
+                && key_up.0 < note.end
+                && let Some(master) = self.master(note.channel)
+            {
+                let starts = &self.master_starts[master as usize];
+                let next = starts.partition_point(|&onset| onset < key_up);
+                if starts.get(next).is_some_and(|&(time, _)| time < note.end) {
+                    return Err("MPE master note may reuse a sustained bent member. Release the pedal first or select an independent channel.".into());
+                }
+            }
+            boundaries.push(((note.start, on), note.channel, true, bent));
+            boundaries.push((key_up, note.channel, false, bent));
+        }
+        boundaries.sort_unstable_by_key(|edge| edge.0);
+        let mut down = [0usize; 16];
+        let mut expressive = [0usize; 16];
+        for (_, channel, pressed, bent) in boundaries {
+            let index = channel as usize;
+            if !pressed {
+                down[index] -= 1;
+                expressive[index] -= usize::from(bent);
+                continue;
+            }
+            down[index] += 1;
+            expressive[index] += usize::from(bent);
+            let master = self.master(channel).unwrap_or(channel);
+            let requested = down[master as usize];
+            if requested == 0 {
+                continue;
+            }
+            // At most sixteen channel checks per onset, independent of polyphony.
+            let mut free = 0;
+            let mut independent = false;
+            for member in WIRE_CHANNEL_MIN..=WIRE_CHANNEL_MAX {
+                if self.master(member) == Some(master) {
+                    free += usize::from(down[member as usize] == 0);
+                    independent |= expressive[member as usize] > 0;
+                }
+            }
+            if independent && requested > free {
+                return Err("MPE zone has too few free members for a master note and independent pitch bends.".into());
+            }
+        }
+        Ok(())
+    }
+
     fn master_reuse(&self, note: &MemberNote, next: Option<&MemberNote>) -> bool {
         let Some(master) = self.master(note.channel) else {
             return false;
         };
         let starts = &self.master_starts[master as usize];
-        let index = starts.partition_point(|&time| time < note.end);
+        let index = starts.partition_point(|&(time, _)| time < note.end);
         starts
             .get(index)
-            .is_some_and(|&time| next.is_none_or(|n| time < n.start))
+            .is_some_and(|&(time, _)| next.is_none_or(|n| time < n.start))
     }
 }

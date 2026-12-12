@@ -567,7 +567,10 @@ A note with an explicit `ch=` and a raw MIDI command keep their own
 destinations. OpenSynth can reuse an idle member for a note sent to the
 zone master. That note starts without the previous member's instrument bend.
 Playback refuses a combined interval outside the receiver's range or
-overlapping notes that need independent wheels on one member.
+overlapping notes that need independent wheels on one member. OpenSynth
+may reuse a pedal-held member or steal one in a full zone. If a master note
+would risk changing an independent bend, release the pedal or free a member
+before playing it. Playback refuses the overlap.
 
 On a built-in synth track, validation refuses a name outside that vocabulary and
 lists the names that work. On other instruments, a name the profile does not

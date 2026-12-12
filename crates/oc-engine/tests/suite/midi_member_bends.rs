@@ -411,3 +411,52 @@ fn pedal_time_and_destination_come_from_emitted_controls() {
         );
     }
 }
+
+#[test]
+fn master_entry_cannot_reuse_a_sustained_bent_member() {
+    let held = "@0 A4 q\n    @1 G3 h ch=1\n    @0 pedal down\n    @3 pedal up";
+    assert!(play(&member_project("lower: 2-16", held, "1:1=6st")).is_err());
+    // There is no independent pitch state to lose when everything stays at center.
+    assert!(play(&member_project("lower: 2-16", held, "1:1=0ct")).is_ok());
+}
+
+#[test]
+fn master_entry_refuses_exhaustion_with_independent_bends() {
+    for (zone, notes) in [
+        ("lower: 2-2", "@0 A4 h\n    @1 G3 h ch=1"),
+        ("lower: 2-3", "@0 A4 h\n    @0 E5 h\n    @1 G3 h ch=1"),
+        ("upper: 15-15", "@0 A4 h\n    @1 G3 h ch=16"),
+    ] {
+        assert!(play(&member_project(zone, notes, "1:1=6st")).is_err());
+    }
+}
+
+#[test]
+fn master_entry_after_pedal_up_or_with_free_members_stays_direct() {
+    for (zone, notes) in [
+        (
+            "lower: 2-2",
+            "@0 A4 q\n    @2 G3 h ch=1\n    @0 pedal down\n    @1.5 pedal up",
+        ),
+        ("lower: 2-3", "@0 A4 h\n    @1 G3 h ch=1"),
+        ("lower: 2-2", "@0 A4 q\n    @1 G3 h ch=1"),
+    ] {
+        let project = member_project(zone, notes, "1:1=6st");
+        let events = play(&project).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e.event,
+            Interpreted::NoteOn {
+                note: 55,
+                channel: 0,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e.event,
+            Interpreted::NoteOff {
+                note: 55,
+                channel: 0
+            }
+        )));
+    }
+}

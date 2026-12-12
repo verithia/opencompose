@@ -180,7 +180,7 @@ pub(super) fn emit_note_expression_events(
             channel,
             onset_sample,
             note_off_sample,
-            voice_indices.1,
+            voice_indices,
         )
     });
     if note_event.pitch_bend.is_none()
