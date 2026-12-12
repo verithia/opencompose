@@ -174,9 +174,15 @@ pub(super) fn emit_note_expression_events(
         }
     }
 
-    let mut member = member_bends
-        .as_mut()
-        .and_then(|bends| bends.note(note_event, channel, onset_sample, note_off_sample));
+    let mut member = member_bends.as_mut().and_then(|bends| {
+        bends.note(
+            note_event,
+            channel,
+            onset_sample,
+            note_off_sample,
+            voice_indices.1,
+        )
+    });
     if note_event.pitch_bend.is_none()
         && note_event.expression.is_none()
         && note_event.vibrato.is_none()

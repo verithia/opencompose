@@ -3,6 +3,7 @@
 
 use super::*;
 use oc_dsl::controller::BendInterval;
+use oc_dsl::midi::{WIRE_CHANNEL_MAX, WIRE_CHANNEL_MIN, wire_to_channel};
 
 pub(super) struct MemberBends {
     lane: Vec<(u64, BendInterval)>,
@@ -13,6 +14,8 @@ pub(super) struct MemberNote {
     channel: u8,
     start: u64,
     end: u64,
+    off_index: usize,
+    static_bend: BendInterval,
     explicit: bool,
     starts_with_wheel: bool,
     offsets: Vec<(u64, BendInterval)>,
@@ -62,6 +65,7 @@ impl MemberBends {
         channel: u8,
         start: u64,
         end: u64,
+        off_index: usize,
     ) -> Option<&mut MemberNote> {
         // An explicit note may use a number inside a zone. Its ownership
         // cannot be recovered from the channel number after lowering.
@@ -70,6 +74,8 @@ impl MemberBends {
             channel,
             start,
             end,
+            off_index,
+            static_bend: BendInterval::from_cents(note.pitch_bend.unwrap_or(0.0)),
             explicit,
             starts_with_wheel: note.pitch_bend.is_some()
                 || note
@@ -89,8 +95,14 @@ impl MemberBends {
         mut self,
         track_index: usize,
         range: f64,
+        zones: Option<MpeConfig>,
+        track_start: usize,
         events: &mut Vec<MidiEvent>,
     ) -> Result<(), String> {
+        let ownership = Ownership::from_events(zones, track_start, events);
+        for note in &mut self.notes {
+            ownership.apply_pedal(note);
+        }
         self.notes.sort_by_key(|n| (n.channel, n.start));
         let mut notes = self.notes.into_iter().peekable();
         while let Some(mut note) = notes.next() {
@@ -114,7 +126,8 @@ impl MemberBends {
             }
             if !note.explicit {
                 let next = notes.peek().filter(|next| next.channel == note.channel);
-                note.emit(&self.lane, next, track_index, range, events)?;
+                let master_reuse = ownership.master_reuse(&note, next);
+                note.emit(&self.lane, next, master_reuse, track_index, range, events)?;
             }
         }
         Ok(())
@@ -132,6 +145,7 @@ impl MemberNote {
         &self,
         lane: &[(u64, BendInterval)],
         next: Option<&Self>,
+        master_reuse: bool,
         track_index: usize,
         range: f64,
         events: &mut Vec<MidiEvent>,
@@ -198,10 +212,11 @@ impl MemberNote {
         }
         // Release removes this note's contribution, never a different
         // member's. Do not leak a held interval into a later explicit note.
-        if let Some(next) = next
-            && next.explicit
-        {
-            if !(next.start == self.end && next.starts_with_wheel)
+        if self.end == u64::MAX {
+            return Ok(());
+        }
+        if master_reuse || next.is_some_and(|n| n.explicit) {
+            if !next.is_some_and(|n| n.start == self.end && n.starts_with_wheel)
                 && (held != center || offset != center)
             {
                 write(self.end, center, center)?;
@@ -210,5 +225,96 @@ impl MemberNote {
             write(self.end, held, center)?;
         }
         Ok(())
+    }
+}
+
+type EventOrder = (u64, usize);
+
+/// Only emitted controls affect key-up. A source may apply master CC64 to
+/// its members and reuse an idle member for an explicitly addressed master
+/// note. Neither operation changes the authored MIDI destinations.
+#[derive(Default)]
+struct Ownership {
+    pedals: [Vec<(EventOrder, bool)>; 16],
+    master_starts: [Vec<u64>; 16],
+    zones: Option<MpeConfig>,
+}
+
+impl Ownership {
+    fn master(&self, member: u8) -> Option<u8> {
+        let zones = self.zones?;
+        let public = wire_to_channel(member)?;
+        let contains = |range: MpeMemberRange| {
+            (range.first.min(range.last)..=range.first.max(range.last)).contains(&public)
+        };
+        if zones.lower.is_some_and(contains) {
+            Some(WIRE_CHANNEL_MIN)
+        } else if zones.upper.is_some_and(contains) {
+            Some(WIRE_CHANNEL_MAX)
+        } else {
+            None
+        }
+    }
+
+    fn from_events(zones: Option<MpeConfig>, start: usize, events: &[MidiEvent]) -> Self {
+        let mut result = Self {
+            zones,
+            ..Default::default()
+        };
+        for (index, event) in events.iter().enumerate().skip(start) {
+            match event.event {
+                MidiMessage::ControlChange {
+                    channel,
+                    controller: 64,
+                    value,
+                } => {
+                    for member in WIRE_CHANNEL_MIN..=WIRE_CHANNEL_MAX {
+                        if member == channel || result.master(member) == Some(channel) {
+                            result.pedals[member as usize]
+                                .push(((event.time_samples, index), value >= 64));
+                        }
+                    }
+                }
+                MidiMessage::NoteOn { channel, .. }
+                    if channel == WIRE_CHANNEL_MIN || channel == WIRE_CHANNEL_MAX =>
+                {
+                    result.master_starts[channel as usize].push(event.time_samples);
+                }
+                _ => {}
+            }
+        }
+        for points in &mut result.pedals {
+            points.sort_unstable_by_key(|p| p.0);
+            points.dedup_by_key(|p| p.1);
+        }
+        for starts in &mut result.master_starts {
+            starts.sort_unstable();
+        }
+        result
+    }
+
+    fn apply_pedal(&self, note: &mut MemberNote) {
+        let controls = &self.pedals[note.channel as usize];
+        let next = controls.partition_point(|p| p.0 < (note.end, note.off_index));
+        if next > 0 && controls[next - 1].1 {
+            let lift = controls.get(next).map_or(u64::MAX, |point| point.0.0);
+            // A finite vibrato ends as authored. The static note bend remains
+            // part of the held pitch until the pedal actually releases it.
+            if lift > note.end && note.offsets.last().is_some_and(|p| p.1 != note.static_bend) {
+                note.offsets.push((note.end, note.static_bend));
+            }
+            note.end = lift;
+        }
+    }
+
+    fn master_reuse(&self, note: &MemberNote, next: Option<&MemberNote>) -> bool {
+        let Some(master) = self.master(note.channel) else {
+            return false;
+        };
+        let starts = &self.master_starts[master as usize];
+        let index = starts.partition_point(|&time| time < note.end);
+        starts
+            .get(index)
+            .is_some_and(|&time| next.is_none_or(|n| time < n.start))
     }
 }

@@ -3,11 +3,11 @@
 //! Zones live in the project document so offline render and streaming playback
 //! resolve the same channel layout. Live input settings are applied separately.
 
-use oc_dsl::ast::{ParamValue, Project, Track};
+use oc_dsl::ast::{MpeConfig, MpeMemberRange, ParamValue, Project, Track};
 
 /// The receiver's wheel sensitivity can differ from the authored interval
 /// limit. OpenSynth uses one sensitivity for the entire patch, zones or not.
-pub(crate) fn playback_range(project: &Project, track: &Track) -> f64 {
+pub(crate) fn playback_receiver(project: &Project, track: &Track) -> (f64, Option<MpeConfig>) {
     let preset = track
         .preset
         .as_deref()
@@ -16,7 +16,7 @@ pub(crate) fn playback_range(project: &Project, track: &Track) -> f64 {
         p.source.as_deref() == Some("soundfont")
             || p.plugin.as_deref() == Some(oc_synth::sampler::PLUGIN_ID)
     }) {
-        return oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES;
+        return (oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES, None);
     }
     // An engine override can follow the project zones in the parameter
     // list. Let OpenSynth apply the same ordered MPE settings as the patch,
@@ -34,16 +34,29 @@ pub(crate) fn playback_range(project: &Project, track: &Track) -> f64 {
         params.retain(|(key, _)| mpe_param(key));
         let mut patch = oc_synth::synth::SynthPatch::default();
         patch.apply_params(Some(&params));
-        return patch
-            .mpe
-            .map_or(oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES, |config| {
+        let zones = patch.mpe.map(|config| MpeConfig {
+            lower: config.lower.map(|r| MpeMemberRange {
+                first: r.first,
+                last: r.last,
+            }),
+            upper: config.upper.map(|r| MpeMemberRange {
+                first: r.first,
+                last: r.last,
+            }),
+            bend_range: config.bend_range,
+        });
+        return (
+            zones.map_or(oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES, |config| {
                 config.bend_range_semitones()
-            });
+            }),
+            zones,
+        );
     }
-    project.properties.mpe.map_or_else(
+    let range = project.properties.mpe.map_or_else(
         || oc_dsl::preset::resolved_bend_range_semitones(preset.as_ref()),
         |config| config.bend_range_semitones(),
-    )
+    );
+    (range, project.properties.mpe)
 }
 
 /// Patch params shared by every OpenSynth instance built from a project.

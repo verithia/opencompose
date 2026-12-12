@@ -193,7 +193,9 @@ fn try_interpret_with_setup(
         if track.performance.is_some() {
             return Err("performance timeline playback is not yet qualified; refusing silent or doubled rendering".into());
         }
-        settings.pitch_bend_range = crate::mpe::playback_range(project, track);
+        let (range, receiver_zones) = crate::mpe::playback_receiver(project, track);
+        settings.pitch_bend_range = range;
+        let track_start = events.len();
         let settings = &settings;
         let public_channel = channel_plan[&track_idx];
         let channel = public_to_wire_channel(public_channel)?;
@@ -382,9 +384,6 @@ fn try_interpret_with_setup(
             recalibrate_legacy: normalization.recalibrate_legacy,
         };
         let routed_bends = member_bends.is_some();
-        if let Some(bends) = member_bends {
-            bends.emit(track_idx, settings.pitch_bend_range, &mut events)?;
-        }
         interpret_automation(
             track,
             AutomationContext {
@@ -398,6 +397,20 @@ fn try_interpret_with_setup(
             },
             &mut events,
         )?;
+        if let Some(bends) = member_bends {
+            let zones = if synth_lanes.builtin {
+                receiver_zones
+            } else {
+                None
+            };
+            bends.emit(
+                track_idx,
+                settings.pitch_bend_range,
+                zones,
+                track_start,
+                &mut events,
+            )?;
+        }
     }
 
     // Sort all events by time

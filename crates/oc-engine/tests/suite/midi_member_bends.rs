@@ -173,8 +173,7 @@ fn explicit_reuse_of_a_released_member_cannot_inherit_its_wheel() {
 }
 
 #[cfg(feature = "plugin-host")]
-#[test]
-fn rendered_duet_tracks_held_interval_motion_and_release_independently() {
+fn assert_intervals(dry: Project, bent: Project, checks: &[(usize, &[(f64, f64)])]) {
     use rustfft::{FftPlanner, num_complex::Complex};
     fn render(project: Project) -> Vec<f32> {
         oc_engine::render_cache::RenderCache::new()
@@ -187,15 +186,10 @@ fn rendered_duet_tracks_held_interval_motion_and_release_independently() {
             .unwrap()
     }
 
-    // Three separated fundamentals let us measure both MPE notes and the
-    // direct G3 in the same audio. Window away from each attack and release.
-    let zone = "lower: 2-16, bend_range: 48";
-    let dry = render(member_project(
-        zone,
-        "@0 A4 w\n    @1 E5 h\n    @0 G3 w ch=7",
-        "1:1=0ct",
-    ));
-    let bent = render(duet(zone));
+    // Compare each fundamental against the unbent voice in a matching
+    // window away from attacks and releases.
+    let dry = render(dry);
+    let bent = render(bent);
     let size = 65_536;
     let fft = FftPlanner::new().plan_fft_forward(size);
     let spectrum = |audio: &[f32], beat: usize| {
@@ -218,11 +212,10 @@ fn rendered_duet_tracks_held_interval_motion_and_release_independently() {
         let [a, b, c] = [best - 1, best, best + 1].map(|i| bins[i].ln());
         (best as f64 + (a - c) / (2.0 * (a - 2.0 * b + c))) * 48_000.0 / size as f64
     };
-    for beat in 0..4 {
+    for &(beat, notes) in checks {
         let reference = spectrum(&dry, beat);
         let sounding = spectrum(&bent, beat);
-        let lane = if beat < 2 { 600.0 } else { 300.0 };
-        let check = |nominal, expected: f64| {
+        for &(nominal, expected) in notes {
             let center = peak(&reference, nominal);
             let hz = peak(&sounding, center * 2.0_f64.powf(expected / 1200.0));
             let cents = 1200.0 * (hz / center).log2();
@@ -230,12 +223,100 @@ fn rendered_duet_tracks_held_interval_motion_and_release_independently() {
                 (cents - expected).abs() < 1.0,
                 "beat {beat} {nominal}Hz measured {cents}ct, expected {expected}ct"
             );
-        };
-        check(440.0, lane);
-        check(196.0, 0.0);
-        if beat == 1 || beat == 2 {
-            check(659.25, lane + 50.0);
         }
+    }
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn rendered_duet_tracks_held_interval_motion_and_release_independently() {
+    let zone = "lower: 2-16, bend_range: 48";
+    let dry = member_project(zone, "@0 A4 w\n    @1 E5 h\n    @0 G3 w ch=7", "1:1=0ct");
+    assert_intervals(
+        dry,
+        duet(zone),
+        &[
+            (0, &[(440.0, 600.0), (196.0, 0.0)]),
+            (1, &[(440.0, 600.0), (196.0, 0.0), (659.25, 650.0)]),
+            (2, &[(440.0, 300.0), (196.0, 0.0), (659.25, 350.0)]),
+            (3, &[(440.0, 300.0), (196.0, 0.0)]),
+        ],
+    );
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn rendered_explicit_zone_master_cannot_inherit_an_idle_members_wheel() {
+    for (zone, master) in [("lower: 2-16", 1), ("upper: 15-10", 16)] {
+        let notes = format!("@0 A4 q\n    @0 E5 w\n    @1 G3 h ch={master}");
+        let dry = member_project(zone, &notes, "1:1=0ct");
+        let bent = member_project(zone, &notes, "1:1=6st, 1:3=3st");
+        let events = play(&bent).unwrap();
+        assert!(events.iter().any(
+            |e| matches!(e.event,Interpreted::NoteOn{channel,note:55,..} if channel+1==master)
+        ));
+        assert!(
+            events.iter().any(
+                |e| matches!(e.event,Interpreted::NoteOff{channel,note:55} if channel+1==master)
+            )
+        );
+        assert_intervals(
+            dry,
+            bent,
+            &[
+                (0, &[(440.0, 600.0), (659.25, 600.0)]),
+                (1, &[(196.0, 0.0), (659.25, 600.0)]),
+                (2, &[(196.0, 0.0), (659.25, 300.0)]),
+            ],
+        );
+    }
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn rendered_sustained_member_keeps_note_bend_and_tracks_lane_until_pedal_up() {
+    for pedal in [
+        "    @0 pedal down\n    @3 pedal up",
+        "  automation: sustain {1:1=100%, 1:4=0%}",
+    ] {
+        let project = |expression: &str, lane: &str| {
+            member_project(
+                "lower: 2-16",
+                &format!("@0 A4 q{expression}\n    @0 E5 w\n{pedal}"),
+                lane,
+            )
+        };
+        let dry = project("", "1:1=0ct");
+        let bent = project(" bend=50ct", "1:1=6st, 1:3=-3st, 1:4=1st");
+        let events = play(&bent).unwrap();
+        let pedal: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e.event {
+                Interpreted::ControlChange {
+                    channel,
+                    controller: 64,
+                    value,
+                } => Some((e.time_samples, channel, value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pedal, [(0, 0, 127), (72_000, 0, 0)]);
+        let wheels = wheel_points(&bent);
+        assert_intervals(
+            dry,
+            bent,
+            &[
+                (0, &[(440.0, 650.0), (659.25, 600.0)]),
+                (1, &[(440.0, 650.0), (659.25, 600.0)]),
+                (2, &[(440.0, -250.0), (659.25, -300.0)]),
+                (3, &[(659.25, 100.0)]),
+            ],
+        );
+        assert!(
+            !wheels
+                .iter()
+                .any(|&(time, ch, _)| ch == 1 && (time == 24_000 || time > 72_000))
+        );
     }
 }
 
@@ -277,5 +358,56 @@ fn pattern_repeats_use_profile_members_and_the_actual_trimmed_gate() {
     for ((time, channel, wheel), (sample, amount)) in wheels.into_iter().zip(expected) {
         assert_eq!((time, channel), (sample, 2));
         assert_pitch(wheel, 12.0, amount);
+    }
+}
+
+#[test]
+fn pedal_holds_static_interval_past_the_finite_vibrato() {
+    let project = member_project(
+        "lower: 2-8",
+        "@0 A4 q bend=50ct vibrato={rate:5Hz,depth:20ct,delay:0s}\n    @0 pedal down\n    @3 pedal up",
+        "1:1=6st, 1:3=-3st, 1:4=2st",
+    );
+    let wheels = wheel_points(&project);
+    assert!(wheels.iter().any(|&(time, _, _)| time < 24_000));
+    let tail: Vec<_> = wheels
+        .into_iter()
+        .filter(|&(time, _, _)| time >= 24_000)
+        .collect();
+    assert_eq!(tail.len(), 3);
+    for ((time, member, value), (sample, amount)) in
+        tail.into_iter()
+            .zip([(24_000, 6.5), (48_000, -2.5), (72_000, -3.0)])
+    {
+        assert_eq!((time, member), (sample, 1));
+        assert_pitch(value, 48.0, amount);
+    }
+}
+
+#[test]
+fn pedal_time_and_destination_come_from_emitted_controls() {
+    for (channel, down, expected) in [
+        (2, "1:1", vec![1]),
+        (1, "1:1", vec![1, 2]),
+        // A pedal-down emitted after the release on the same frame cannot
+        // pick up a voice that has already left the key.
+        (1, "1:2", vec![]),
+    ] {
+        let plain = member_project(
+            "lower: 2-8",
+            &format!("@0 A4 q\n    @0 E5 q\n  automation: sustain {{{down}=100%}}"),
+            "1:1=6st, 1:3=3st",
+        );
+        let mut project = plain;
+        project.tracks[0].channel = Some(channel);
+        let wheels = wheel_points(&project);
+        assert!(wheels.iter().all(|&(time, _, _)| time <= 48_000));
+        assert_eq!(
+            wheels
+                .iter()
+                .filter_map(|&(time, ch, _)| (time == 48_000).then_some(ch))
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 }
