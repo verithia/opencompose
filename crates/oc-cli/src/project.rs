@@ -1,6 +1,6 @@
 //! Separate editable source from read-only playback snapshots. A lowered
 //! score never crosses the document publication boundary.
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use oc_audio::bounded_file::{read_regular_state_file, read_state_bytes};
 use oc_dsl::{
     ast,
@@ -312,7 +312,7 @@ pub fn randomize(
         .params
         .iter()
         .all(|(key, v)| !key.is_hosted() && matches!(v, Value::Number(_)));
-    let base = if numeric {
+    let mut base = if numeric {
         target
             .params
             .iter()
@@ -333,26 +333,42 @@ pub fn randomize(
             .map(|(key, _)| key)
             .context("A patch using units needs an active instrument for conversion")?;
         let projected = document.lower()?;
-        let settings = projected
+        projected
             .presets
             .into_iter()
             .find(|p| &p.name == key)
             .context("Missing projected patch")?
-            .params;
-        if !settings
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .eq(target.params.iter().map(|(k, _)| k.canonical_text()))
-        {
-            bail!("Randomization requires built-in parameter names");
-        }
-        settings
+            .params
     };
-    let original: std::collections::HashMap<_, _> = base
+    // Projection may bind aliases and indexed keys. Match by receiver, not by
+    // display spelling. Preserve the authored parameter identity on edits.
+    let receiver =
+        |name: &str| authored::synth_receiver_key(name).unwrap_or_else(|| name.to_owned());
+    let rules: std::collections::HashMap<_, _> = oc_synth::synth::random::CONSTRAINTS
         .iter()
-        .zip(&target.params)
-        .map(|((key, value), pair)| (key.as_str(), (value, pair)))
+        .map(|rule| (receiver(rule.param), rule.param))
         .collect();
+    let mut original = std::collections::HashMap::new();
+    ensure!(
+        base.len() == target.params.len(),
+        "Missing projected patch parameters"
+    );
+    for ((key, _), (name, _)) in base.iter_mut().zip(&target.params) {
+        let resolved = receiver(key);
+        ensure!(
+            resolved == receiver(&name.canonical_text()),
+            "Unexpected projected patch parameter {key}"
+        );
+        if let Some(constraint) = rules.get(&resolved) {
+            *key = (*constraint).to_owned();
+        }
+    }
+    for ((key, value), pair) in base.iter().zip(&target.params) {
+        ensure!(
+            original.insert(key.as_str(), (value, pair)).is_none(),
+            "Duplicate patch parameter {key}"
+        );
+    }
     let slug = super::filename_slug(&target.name);
     let variation = |i: u32| -> Result<String> {
         let mut variant = document.clone();
@@ -361,10 +377,14 @@ pub fn randomize(
         variant.presets[index].params = params
             .into_iter()
             .map(|(key, value)| {
-                if let Some((before, pair)) = original.get(key.as_str())
-                    && **before == value
-                {
-                    return Ok((*pair).clone());
+                if let Some(&(before, pair)) = original.get(key.as_str()) {
+                    if *before == value {
+                        return Ok(pair.clone());
+                    }
+                    let ast::ParamValue::Number(n) = value else {
+                        bail!("Expected a numeric patch setting");
+                    };
+                    return Ok((pair.0.clone(), Value::Number(n)));
                 }
                 let ast::ParamValue::Number(n) = value else {
                     bail!("Expected a numeric patch setting");

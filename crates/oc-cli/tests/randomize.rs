@@ -200,3 +200,48 @@ fn randomize_protects_source_aliases_and_preflights_every_destination() {
     assert_eq!(std::fs::read_to_string(input).unwrap(), source);
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3);
 }
+
+#[test]
+fn randomization_binds_aliases_but_retains_authored_key_spelling() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("alias.ocp");
+    let variants_path = temp.path().join("variations");
+    for cutoff in ["800Hz", "800"] {
+        let text=PROJECT.replace("filter.cutoff: 800",&format!("cutoff: {cutoff}, osc.a.unison: 14, unison.detune: 12, stereo_width: 0.95, osc.b.unison: 13"));
+        std::fs::write(&source, &text).unwrap();
+        let result = run(&[
+            "randomize",
+            path(&source),
+            "--count",
+            "4",
+            "--output",
+            path(&variants_path),
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        for file in variants(&variants_path) {
+            let output = std::fs::read_to_string(&file).unwrap();
+            let reopened = oc_dsl::authored::parse(&output).unwrap();
+            assert!(output.contains("osc.a.unison: 8"), "{output}");
+            assert!(output.contains("unison.detune: 12"), "{output}");
+            assert!(output.contains("stereo_width: 0.9"), "{output}");
+            assert!(output.contains("osc.b.unison: 13"), "{output}");
+            assert!(
+                output.contains("cutoff: ") && !output.contains("filter.cutoff:"),
+                "{output}"
+            );
+            let mut identities = std::collections::HashSet::new();
+            for (name, _) in &reopened.presets[0].params {
+                assert!(
+                    identities.insert(
+                        oc_dsl::authored::synth_receiver_key(&name.canonical_text()).unwrap()
+                    ),
+                    "{output}"
+                );
+            }
+        }
+    }
+}
