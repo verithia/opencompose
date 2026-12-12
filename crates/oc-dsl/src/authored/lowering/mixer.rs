@@ -296,6 +296,7 @@ pub(super) fn project(
     input: &Project,
     plan: &mut Schedule,
     output: &mut score::Project,
+    samples: &BTreeMap<String, &OutputMix>,
 ) -> Result<BTreeMap<String, usize>> {
     let mut mixer = Mixer::default();
     let mut nodes = Vec::new();
@@ -313,7 +314,9 @@ pub(super) fn project(
     let default_mix = OutputMix::default();
     for track in &mut output.tracks {
         let key = &track.name;
-        let instance = &plan.instances[key];
+        let Some(instance) = plan.instances.get(key) else {
+            continue;
+        };
         let ClipContent::Instrument(c) = &instance.clip.content else {
             unreachable!()
         };
@@ -374,7 +377,12 @@ pub(super) fn project(
         if track.mix.output.is_some() {
             continue;
         }
-        let Some(mix) = &plan.instances[&track.name].instrument.main_mix else {
+        let Some(mix) = plan
+            .instances
+            .get(&track.name)
+            .and_then(|i| i.instrument.main_mix.as_ref())
+            .or_else(|| samples.get(&track.name).copied())
+        else {
             continue;
         };
         let silent = matches!(mix.gain, Some(Level::Silence | Level::Percent(0.0)));

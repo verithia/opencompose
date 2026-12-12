@@ -36,6 +36,9 @@ impl Project {
             return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
         }
         for occurrence in &plan.occurrences {
+            if matches!(occurrence.clip.content, ClipContent::Sample(_)) {
+                continue;
+            }
             let p = occurrence.placement;
             let f = &p.fades;
             if f.fade_in.is_some()
@@ -46,12 +49,6 @@ impl Project {
             {
                 return Err(gap(&occurrence.clip.name, PlaybackGap::PlacementProcessing));
             }
-            match &occurrence.clip.content {
-                ClipContent::Sample(_) => {
-                    return Err(gap(&occurrence.clip.name, PlaybackGap::ClipSource));
-                }
-                ClipContent::Automation(_) | ClipContent::Instrument(_) => {}
-            }
         }
         for (key, instance) in &plan.instances {
             output
@@ -59,7 +56,8 @@ impl Project {
                 .push(preset(key, instance.preset, &mut plan.budget)?);
             output.tracks.push(track(key, instance, &mut plan.budget)?);
         }
-        let chains = mixer::project(self, &mut plan, &mut output)?;
+        let samples = media::samples(&plan, &mut output)?;
+        let chains = mixer::project(self, &mut plan, &mut output, &samples)?;
         lanes::project(self, &mut plan, &mut output, &chains)?;
         crate::validate(&output).map_err(LowerError::Score)?;
         Ok(output)
@@ -108,7 +106,7 @@ fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score:
         root_note,
     } = &p.source
     else {
-        return Err(gap(key, PlaybackGap::ClipSource));
+        return media::kit(key, p, budget);
     };
     Ok(score::PresetDef {
         name: key.into(),
@@ -147,13 +145,31 @@ fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::T
         controllers: vec![],
         channel: None,
     };
+    let mut pad_notes = BTreeMap::new();
+    if let PresetSource::Kit { pads, .. } = &instance.preset.source {
+        for pad in pads {
+            pad_notes.insert(pad.name.as_str(), pad.note);
+        }
+    }
     for scheduled in &instance.events {
-        let EventKind::Notes {
-            pitches,
-            performance,
-        } = &scheduled.event.kind
-        else {
-            return Err(gap(key, PlaybackGap::ClipSource));
+        let (pitches, performance) = match &scheduled.event.kind {
+            EventKind::Notes {
+                pitches,
+                performance,
+            } => (std::borrow::Cow::Borrowed(pitches.as_slice()), performance),
+            EventKind::Hits { pads, performance } => {
+                let notes = pads
+                    .iter()
+                    .map(|pad| {
+                        pad_notes
+                            .get(pad.as_str())
+                            .copied()
+                            .ok_or_else(|| gap(pad, PlaybackGap::ClipSource))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (std::borrow::Cow::Owned(notes), performance)
+            }
+            _ => return Err(gap(key, PlaybackGap::ClipSource)),
         };
         budget.charge(pitches.len())?;
         let duration = scheduled
@@ -177,7 +193,7 @@ fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::T
                 _ => Err(unsupported()),
             })
             .transpose()?;
-        for pitch in pitches {
+        for pitch in pitches.iter() {
             let pitch = if let Some(t) = entry.transpose {
                 if t.cents.unwrap_or_default() != 0.0 || t.semitones.fract() != 0.0 {
                     return Err(unsupported());
@@ -229,27 +245,36 @@ fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::T
             });
         }
     }
-    Ok(score::Track {
+    let mut track = source_track(key);
+    if matches!(instance.preset.source, PresetSource::Kit { .. }) {
+        track.instrument = score::InstrumentPath::new("drums", "kit")
+    }
+    track.phrases.push(phrase);
+    track.channel = Some(
+        entry
+            .midi_channel
+            .map_or(crate::midi::DEFAULT_CHANNEL, MidiChannel::get),
+    );
+    Ok(track)
+}
+pub(super) fn source_track(key: &str) -> score::Track {
+    score::Track {
         name: key.into(),
         instrument: score::InstrumentPath::new("synth", "lead"),
         preset: Some(key.into()),
         engine: None,
         mix: Default::default(),
         effects: vec![],
-        phrases: vec![phrase],
+        phrases: vec![],
         patterns: vec![],
         inline_patterns: vec![],
         clips: Default::default(),
         gain_automation: vec![],
         engine_params: None,
         performance: None,
-        channel: Some(
-            entry
-                .midi_channel
-                .map_or(crate::midi::DEFAULT_CHANNEL, MidiChannel::get),
-        ),
+        channel: Some(crate::midi::DEFAULT_CHANNEL),
         output_port: None,
         output_pair: None,
         input_routes: vec![],
-    })
+    }
 }

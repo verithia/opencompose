@@ -24,13 +24,13 @@ impl Project {
         ProjectProperties {
             tempo: c.tempo.unwrap_or(defaults.tempo),
             time_signature: c.time_signature.unwrap_or(defaults.time_signature),
-            key: c.key.clone(),
+            key: c.key,
             swing: c.swing,
             swing_subdivision: c.swing_subdivision.unwrap_or_default(),
             tempo_map: c.tempo_map.clone(),
             time_sig_map: c.time_sig_map.clone(),
             key_map: c.key_map.clone(),
-            export: self.export.clone(),
+            export: self.export,
             automation_normalization: Some(crate::ast::WIDE_AUTOMATION_NORMALIZATION),
             ..defaults
         }

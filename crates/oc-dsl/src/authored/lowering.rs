@@ -254,3 +254,5 @@ mod score_adapter;
 mod mixer;
 
 mod lanes;
+
+mod media;

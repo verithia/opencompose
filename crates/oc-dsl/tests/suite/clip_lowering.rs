@@ -256,3 +256,48 @@ fn gain_and_extended_hold_project_to_the_receiver_and_stop_at_takeover() {
     assert_eq!(clips[0].time_range.end.exact().unwrap().musical, q(3));
     assert_eq!(clips[0].points[1].value.as_f64(), Some(0.25));
 }
+#[test]
+fn pad_maps_use_the_preset_and_reject_missing_hits() {
+    let score = |hit: &str| {
+        parse(&format!("@kit k\n  pad tap | note: A3\n  layer tap | low: 1, high: 120, sample: \"a.wav\"\n@clip a\n  - x | preset: k\n    {hit} q\n@track row\n  clip: a [0 - 1]")).unwrap().lower()
+    };
+    let out = score("tap").unwrap();
+    assert_eq!(out.tracks[0].channel, Some(1));
+    assert_eq!(out.tracks[0].phrases[0].events[0].pitch.to_midi(), 57);
+    assert!(matches!(
+        score("snare"),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::ClipSource,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn repeated_audio_uses_the_integrated_media_offset_and_only_outer_fades() {
+    let doc=parse("@project\n  tempo: 120\n    @2 60\n@clip a | sample: \"media.wav\", gain: -1dB\n@track row\n  clip: a [2 - 4], x2, offset: q, trim: -2dB, fade_in: q, fade_out: q").unwrap();
+    let score = doc.lower().unwrap();
+    let clips = score.audio_clips();
+    assert_eq!(clips.len(), 2);
+    assert_eq!(
+        (clips[0].offset_seconds, clips[1].offset_seconds),
+        (0.5, 1.0)
+    );
+    assert_eq!(
+        (clips[0].fade_in_seconds, clips[1].fade_out_seconds),
+        (1.0, 1.0)
+    );
+    assert_eq!(
+        (clips[0].fade_out_seconds, clips[1].fade_in_seconds),
+        (0.0, 0.0)
+    );
+    assert_eq!(clips[1].gain_db, -3.0);
+    let transformed = parse("@track row\n  @clip a [0 - 2] | sample: \"a.wav\", speed: 2").unwrap();
+    assert!(matches!(
+        transformed.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::ClipSource,
+            ..
+        })
+    ));
+}
