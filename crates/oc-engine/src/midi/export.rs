@@ -330,6 +330,13 @@ fn track_program(track: &Track) -> Option<u8> {
 // Notes
 // ============================================================================
 
+#[derive(Clone, Copy)]
+struct NoteMessage {
+    key: u8,
+    velocity: u8,
+    channel: u8,
+}
+
 struct NoteOut {
     tick: u64,
     duration: u64,
@@ -451,17 +458,18 @@ fn collect_music(
                             project.properties.swing_subdivision,
                         ),
                     segment.duration_quarters,
-                    segment
-                        .pitch
-                        .checked_to_midi()
-                        .ok_or_else(|| MidiError::InvalidExport {
-                            message: format!(
-                                "pitch {} is outside MIDI 0..127",
-                                segment.pitch.to_text()
-                            ),
+                    NoteMessage {
+                        key: segment.pitch.checked_to_midi().ok_or_else(|| {
+                            MidiError::InvalidExport {
+                                message: format!(
+                                    "pitch {} is outside MIDI 0..127",
+                                    segment.pitch.to_text()
+                                ),
+                            }
                         })?,
-                    velocity,
-                    note_channel,
+                        velocity,
+                        channel: note_channel,
+                    },
                     None,
                 )?;
             }
@@ -509,8 +517,7 @@ fn collect_music(
             track_channel,
             clock,
             ppq,
-            project_swing,
-            project.properties.swing_subdivision,
+            &project.properties,
             &mut music.notes,
             losses,
         )?;
@@ -567,8 +574,7 @@ fn collect_drum_pattern(
     track_channel: u8,
     clock: &ProjectClock,
     ppq: u16,
-    swing: Option<f64>,
-    subdivision: oc_dsl::ast::SwingSubdivision,
+    properties: &ProjectProperties,
     notes: &mut Vec<NoteOut>,
     losses: &mut LossBook,
 ) -> Result<(), MidiError> {
@@ -593,8 +599,9 @@ fn collect_drum_pattern(
         let repeat_offset = quarter_at(clock, &BarBeat::new(bar, 1, 0))? - first_start;
         for hit in &pattern.hits {
             let written = start + repeat_offset + hit.written_quarters();
-            let beat =
-                written + swing_offset_quarters(written, swing, subdivision) + hit_offset(hit);
+            let beat = written
+                + swing_offset_quarters(written, properties.swing, properties.swing_subdivision)
+                + hit_offset(hit);
             let beat = if beat < 0.0 { 0.0 } else { beat };
             let key = hit_value(hit, "midi_note")
                 .map(|value| value as u8)
@@ -609,7 +616,18 @@ fn collect_drum_pattern(
                 .unwrap_or(0.125);
             let hit_channel =
                 resolve_export_channel(hit.channel.unwrap_or(track_channel), "drum hit")?;
-            push_note(notes, ppq, beat, duration, key, velocity, hit_channel, None)?;
+            push_note(
+                notes,
+                ppq,
+                beat,
+                duration,
+                NoteMessage {
+                    key,
+                    velocity,
+                    channel: hit_channel,
+                },
+                None,
+            )?;
             if hit.articulation.is_some() {
                 losses.add(LossKind::Articulation, 1, "drum articulations");
             }
@@ -643,16 +661,13 @@ impl ClipWindow {
 
 /// Push every rendered start of one content beat, returning how many were
 /// written. Zero means the placement hides the event before its first play.
-#[allow(clippy::too_many_arguments)]
 fn push_occurrences(
     window: &ClipWindow,
     content_beat: f64,
     ppq: u16,
     delay: f64,
     duration: f64,
-    key: u8,
-    velocity: u8,
-    channel: u8,
+    note: NoteMessage,
     notes: &mut Vec<NoteOut>,
 ) -> Result<usize, MidiError> {
     // A looped placement may not render more repeats than a whole song holds.
@@ -675,9 +690,7 @@ fn push_occurrences(
             ppq,
             beat,
             window.duration(beat, duration),
-            key,
-            velocity,
-            channel,
+            note,
             Some(window),
         )? {
             emitted += 1;
@@ -738,9 +751,11 @@ fn collect_pattern_def(
                 ppq,
                 0.0,
                 segment.duration_quarters,
-                midi_key,
-                velocity,
-                note_channel,
+                NoteMessage {
+                    key: midi_key,
+                    velocity,
+                    channel: note_channel,
+                },
                 &mut music.notes,
             )?;
         }
@@ -776,9 +791,11 @@ fn collect_pattern_def(
             ppq,
             delay,
             duration,
-            key,
-            velocity,
-            hit_channel,
+            NoteMessage {
+                key,
+                velocity,
+                channel: hit_channel,
+            },
             &mut music.notes,
         )?;
         if emitted == 0 {
@@ -868,9 +885,7 @@ fn push_note(
     ppq: u16,
     start_quarter: f64,
     duration_quarter: f64,
-    key: u8,
-    velocity: u8,
-    channel: u8,
+    note: NoteMessage,
     window: Option<&ClipWindow>,
 ) -> Result<bool, MidiError> {
     if !start_quarter.is_finite() || start_quarter < 0.0 || !duration_quarter.is_finite() {
@@ -897,9 +912,9 @@ fn push_note(
     notes.push(NoteOut {
         tick,
         duration,
-        key: key.min(127),
-        velocity: velocity.clamp(1, 127),
-        channel,
+        key: note.key.min(127),
+        velocity: note.velocity.clamp(1, 127),
+        channel: note.channel,
         widened,
     });
     Ok(true)

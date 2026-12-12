@@ -1501,12 +1501,10 @@ fn make_units(
                 .iter()
                 .filter(|mapping| mapping.source_track == track.source_track)
             {
-                if let Some(channel) = mapping.channel {
-                    if let Some(channel) = oc_dsl::midi::channel_to_wire(channel)
-                        && channels.contains(&channel)
-                    {
-                        split.insert(channel);
-                    }
+                if let Some(channel) = mapping.channel.and_then(oc_dsl::midi::channel_to_wire)
+                    && channels.contains(&channel)
+                {
+                    split.insert(channel);
                 }
             }
             if channels.len() > 1 && channels.contains(&oc_dsl::midi::DRUM_WIRE_CHANNEL) {
