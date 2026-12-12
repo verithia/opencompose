@@ -159,14 +159,21 @@ impl Project {
                     ClipContent::Sample(_) => 1,
                 };
                 let mut max_passes = plan.budget.work / work;
-                let sample_bytes = if let ClipContent::Sample(s) = &clip.content {
-                    s.sample.len()
-                        + 2 * instance_key(&clip.name, "sample").len()
-                        + p.take_group.as_ref().map_or(0, String::len)
-                } else {
-                    0
+                let pass_bytes = match &clip.content {
+                    ClipContent::Sample(s) => {
+                        s.sample.len()
+                            + 2 * instance_key(&clip.name, "sample").len()
+                            + p.take_group.as_ref().map_or(0, String::len)
+                    }
+                    ClipContent::Automation(c) if c.lfo.is_none() => {
+                        // The score validator compares every pair of lanes for
+                        // one target. Reject large repetitions before expansion.
+                        max_passes = max_passes.min((plan.budget.work * 2).isqrt() + 1);
+                        c.target.canonical_text().len()
+                    }
+                    _ => 0,
                 };
-                if let Some(limit) = plan.budget.payload.checked_div(sample_bytes) {
+                if let Some(limit) = plan.budget.payload.checked_div(pass_bytes) {
                     max_passes = max_passes.min(limit);
                 }
                 if total > period.checked_mul(Rational::from_i128(max_passes as i128))? {
@@ -176,7 +183,7 @@ impl Project {
                 let mut index = 0;
                 while at < end {
                     plan.budget.charge(1)?;
-                    plan.budget.payload(sample_bytes)?;
+                    plan.budget.payload(pass_bytes)?;
                     let stop = at.checked_add(period)?.min(end);
                     let occurrence = Occurrence {
                         clip,

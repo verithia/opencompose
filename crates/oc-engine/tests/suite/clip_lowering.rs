@@ -294,6 +294,49 @@ fn legato_extension_alone_cannot_cross_a_pass_boundary() {
 }
 
 #[test]
+fn stepped_patch_slip_chases_previous_value_only_up_to_the_next_anchor() {
+    for (offset, end, expected) in [
+        ("q", 4, vec![(48000, 1.), (72000, 2.)]),
+        ("q", 3, vec![(48000, 1.)]),
+        ("2q", 4, vec![(48000, 2.)]),
+        ("3q", 3, vec![(48000, 2.)]),
+    ] {
+        let score = lower(&format!(
+            "@clip a\n  - x | preset: p\n    A4 w\n@clip lane | automation: clip(a).x.filter.model\n  @0 1 curve=stairs\n  @2 2\n@track t\n  clip: a [0 - {end}]\n  clip: lane [2 - {end}], offset: {offset}"
+        ));
+        let msg = try_interpret(
+            &score,
+            &InterpretSettings {
+                sample_rate: 48000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let got = msg
+            .into_iter()
+            .filter_map(|e| match e.event {
+                MidiMessage::PluginParam { name, value } if name == "filter.model" => {
+                    Some((e.time_samples, value))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(got.len(), expected.len(), "{got:?}");
+        for ((sample, value), (at, model)) in got.into_iter().zip(expected) {
+            assert_eq!(sample, at);
+            let context = oc_engine::automation::patch_normalization(&score, &score.tracks[0]);
+            let expected = oc_engine::automation::patch_point_value(
+                context,
+                "filter.model",
+                &oc_dsl::ast::ParamValue::Number(model),
+            )
+            .unwrap();
+            assert_eq!(value, expected);
+        }
+    }
+}
+
+#[test]
 fn adjacent_occurrences_reuse_one_key_after_a_real_release() {
     let score = lower(
         "@clip a\n  - x | preset: p\n    A4 h\n@track t\n  clip: a [0 - 2]\n  clip: a [2 - 4]",
@@ -316,6 +359,22 @@ fn adjacent_occurrences_reuse_one_key_after_a_real_release() {
         })
         .collect::<Vec<_>>();
     assert_eq!(seam, [false, true]);
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn inactive_detector_has_no_audible_key_even_with_a_same_named_bus() {
+    let score = lower(
+        "  effects:\n    - duck | compression: ratio=4:1\n@bus \"clip.idle.x\"\n  effects:\n    - duck | compression: ratio=4:1\n@clip idle\n  - x | preset: p\n    C4 q\n@clip src\n  - key | preset: p, routes: [clip(idle).x.out(main).fx(duck).sidechain1]\n    A4 q\n@track t\n  clip: src [0 - 1]",
+    );
+    let bus = score
+        .buses
+        .iter()
+        .find(|b| b.name == "clip.idle.x")
+        .unwrap();
+    assert!(bus.effects[0].sidechain_source.is_none());
+    let audio = render(&score);
+    assert_eq!(energy(&audio, 0) + energy(&audio, 1), 0.);
 }
 
 #[cfg(feature = "plugin-host")]

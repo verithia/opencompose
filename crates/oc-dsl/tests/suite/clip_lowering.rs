@@ -448,3 +448,82 @@ fn held_wheel_uses_combined_member_range_and_respects_direct_notes() {
         .lower_with_mpe(Some(zone))
         .unwrap();
 }
+
+#[test]
+fn gain_binding_distinguishes_instrument_bus_and_insert_stages() {
+    for fx in ["", "  effects:\n    - gain: factor=0.5\n"] {
+        let doc=parse(&format!("@bus \"clip.a.x\"\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n{fx}@clip a\n  - x | preset: p\n    C4 q\n@clip env | automation: clip(a).x.mix.vol\n  @0 25%\n  @1 25%\n@track t\n  clip: a [0 - 1]\n  clip: env [0 - 1]")).unwrap();
+        let score = doc.lower().unwrap();
+        let bus = score.buses.iter().find(|b| b.name == "clip.a.x").unwrap();
+        assert!(bus.gain_automation.is_empty());
+        assert_eq!(
+            score.tracks[0].gain_automation.len(),
+            usize::from(fx.is_empty())
+        );
+        assert_eq!(
+            score
+                .buses
+                .iter()
+                .map(|b| b.gain_automation.len())
+                .sum::<usize>(),
+            usize::from(!fx.is_empty())
+        );
+    }
+}
+
+#[test]
+fn repeated_effect_lanes_stop_before_score_validation() {
+    let doc = bus_lane("", "[0 - 1], x100000");
+    assert!(matches!(doc.schedule(), Err(LowerError::Limit)));
+    let doc = bus_lane("", "[0 - 1], x400\n  clip: a [400 - 401], x400");
+    assert!(matches!(doc.lower(), Err(LowerError::Limit)));
+}
+
+#[test]
+fn dormant_receivers_still_require_a_valid_slot_and_scope() {
+    for (target, scope) in [
+        ("clip(absent).x.out(main).fx1.sidechain1", ""),
+        ("clip(a).wrong.out(main).fx1.sidechain1", ""),
+        ("clip(a).x.out(out2).fx1.sidechain1", ""),
+        ("clip(a).x.out(main).fx2.sidechain1", ""),
+        ("clip(a).x.out(main).fx1.sidechain2", ""),
+        (
+            "clip(a).x.out(main).fx1.sidechain1",
+            ": {scope: placement(one)}",
+        ),
+    ] {
+        let doc=parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - compression: ratio=4:1\n@clip a\n  - x | preset: p\n    C4 q\n@bus b | routes: [{target}{scope}]\n@track t\n  clip: a [0 - 1], name: one, mute")).unwrap();
+        assert!(
+            matches!(doc.lower(), Err(LowerError::NotYetPlayable { .. })),
+            "{target}{scope}"
+        );
+    }
+}
+
+#[test]
+fn db_fader_anchors_interpolate_as_linear_amplitude() {
+    let score=parse("@project\n  tempo: 120\n@bus b\n@clip a | automation: bus(b).vol\n  @0 -12dB\n  @2 0dB\n@track t\n  clip: a [0 - 2]").unwrap().lower().unwrap();
+    let clock = oc_dsl::timing::ProjectClock::new(&score.properties).unwrap();
+    let curve = oc_dsl::gain_automation::compile_segments(
+        &score.buses[0].gain_automation[0],
+        &clock,
+        48000,
+    )
+    .unwrap();
+    let expected = (10f64.powf(-12. / 20.) + 1.) * 0.5;
+    assert!((curve.envelope_value(24000.).unwrap() - expected).abs() < 1e-6);
+}
+
+#[test]
+fn same_named_inserts_bind_their_own_detector_and_automation() {
+    let score=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - duck | compression: ratio=4:1\n@bus \"clip.a.x\"\n  effects:\n    - duck | compression: ratio=4:1\n@bus key | routes: [clip(a).x.out(main).fx(duck).sidechain1]\n@clip a\n  - x | preset: p\n    C4 q\n@clip env | automation: clip(a).x.out(main).fx(duck).threshold\n  @0 -20dB\n  @1 -10dB\n@track t\n  clip: a [0 - 1]\n  clip: env [0 - 1]").unwrap().lower().unwrap();
+    let bus = score.buses.iter().find(|b| b.name == "clip.a.x").unwrap();
+    assert!(bus.automation.is_empty() && bus.effects[0].sidechain_source.is_none());
+    let insert = score
+        .buses
+        .iter()
+        .find(|b| Some(&b.name) == score.tracks[0].mix.output.as_ref())
+        .unwrap();
+    assert_eq!(insert.automation.len(), 1);
+    assert!(insert.effects[0].sidechain_source.is_some());
+}

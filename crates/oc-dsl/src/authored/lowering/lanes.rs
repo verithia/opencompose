@@ -1,5 +1,6 @@
 //! Resolve addresses before grouping curves. A held tail ends at the next
 //! writer, even when that writer later releases to the base value.
+use super::mixer::NodeOwner;
 use super::*;
 use crate::{
     address::{EffectSelector, MixControl},
@@ -52,9 +53,9 @@ impl Targets<'_> {
                 parameter,
             })
         };
-        let effect = |key: Option<&str>, selector: &EffectSelector| {
+        let effect = |key: Option<NodeOwner>, selector: &EffectSelector| {
             let (owner, chain) = if let Some(key) = key {
-                let i = *self.nodes.inserts.get(key).ok_or_else(bad)?;
+                let i = *self.nodes.inserts.get(&key).ok_or_else(bad)?;
                 (Owner::Bus(i), &output.buses[i].effects)
             } else {
                 (
@@ -81,14 +82,17 @@ impl Targets<'_> {
         Ok(match a {
             Address::BusEffect {
                 bus, effect: fx, ..
-            } => vec![effect(Some(bus), fx)?],
+            } => vec![effect(Some(NodeOwner::Bus(bus.clone())), fx)?],
             Address::MasterEffect { effect: fx, .. } => vec![effect(None, fx)?],
             Address::ClipOutputEffect {
                 clip,
                 instrument,
                 effect: fx,
                 ..
-            } => vec![effect(Some(&instance_key(clip, instrument)), fx)?],
+            } => vec![effect(
+                Some(NodeOwner::Instrument(instance_key(clip, instrument))),
+                fx,
+            )?],
             Address::ClipParameter {
                 clip,
                 instrument: name,
@@ -108,17 +112,23 @@ impl Targets<'_> {
                 .get(preset.as_str())
                 .ok_or_else(bad)?
                 .iter()
-                .map(|&i| effect(Some(&output.tracks[i].name), fx))
+                .map(|&i| {
+                    effect(
+                        Some(NodeOwner::Instrument(output.tracks[i].name.clone())),
+                        fx,
+                    )
+                })
                 .collect::<Result<_>>()?,
             Address::BusMix {
                 bus,
                 control: MixControl::Vol,
             } => {
-                if self.nodes.silent.contains(bus) {
+                let key = NodeOwner::Bus(bus.clone());
+                if self.nodes.silent.contains(&key) {
                     return Err(gap(a.canonical_text(), PlaybackGap::ClipMix));
                 }
                 vec![gain(Owner::Bus(
-                    *self.nodes.faders.get(bus).ok_or_else(bad)?,
+                    *self.nodes.faders.get(&key).ok_or_else(bad)?,
                 ))]
             }
             Address::MasterMix { .. } if output.master.is_some() => vec![gain(Owner::Master)],
@@ -129,13 +139,14 @@ impl Targets<'_> {
                 ..
             } => {
                 let i = track(clip, name)?;
-                if self.nodes.silent.contains(&output.tracks[i].name) {
+                let key = NodeOwner::Instrument(output.tracks[i].name.clone());
+                if self.nodes.silent.contains(&key) {
                     return Err(gap(a.canonical_text(), PlaybackGap::ClipMix));
                 }
                 vec![gain(
                     self.nodes
                         .faders
-                        .get(&output.tracks[i].name)
+                        .get(&key)
                         .copied()
                         .map_or(Owner::Track(i), Owner::Bus),
                 )]
@@ -158,7 +169,12 @@ fn range(start: Rational, end: Rational) -> TimeRange {
     }
 }
 
-fn prepare(clock: &Clock, c: &AutomationClip, pass: &Occurrence) -> Result<AutomationLane> {
+fn prepare(
+    clock: &Clock,
+    c: &AutomationClip,
+    pass: &Occurrence,
+    discrete: bool,
+) -> Result<AutomationLane> {
     let bad = || gap(c.target.canonical_text(), PlaybackGap::AutomationWindow);
     let w = pass.window;
     let mut cursor = w.origin;
@@ -169,13 +185,13 @@ fn prepare(clock: &Clock, c: &AutomationClip, pass: &Occurrence) -> Result<Autom
             None => cursor,
         };
         cursor = super::super::resolve::advance(c.step, q, q)?;
-        if q.is_negative() || p.bezier.is_some() {
+        if (q.is_negative() && !discrete) || p.bezier.is_some() {
             return Err(bad());
         }
         points.push((
             q,
             score::AutomationPoint {
-                position: Position::from_quarters(q),
+                position: Position::from_quarters(if discrete { q.max(w.start) } else { q }),
                 value: score_adapter::value(&p.value)?,
                 curve: p.curve.unwrap_or_default(),
                 tension: p.tension,
@@ -186,6 +202,19 @@ fn prepare(clock: &Clock, c: &AutomationClip, pass: &Occurrence) -> Result<Autom
     points.sort_by_key(|p| p.0);
     if points.is_empty() {
         return Err(bad());
+    }
+    if discrete {
+        // Discrete patch receivers use the earliest in-window message at
+        // entry. Carry the last earlier anchor to the head unless an exact
+        // write is already there. The right boundary belongs to the next pass.
+        let head = points.partition_point(|(at, _)| *at < w.start);
+        let exact = points.get(head).is_some_and(|(at, _)| *at == w.start);
+        let keep = if exact { head } else { head.saturating_sub(1) };
+        points.drain(..keep);
+        points.retain(|(at, _)| *at < w.end);
+        if points.is_empty() || points[0].0 > w.start {
+            return Err(bad());
+        }
     }
     if c.hold && points.last().is_some_and(|(q, _)| *q > w.end) {
         return Err(bad());
@@ -287,16 +316,47 @@ pub(super) fn project(
             let (_, _, total) = clock.span(pass.placement)?;
             w.end = w.start.checked_add(total)?;
         }
+        if let Some(receivers) = c
+            .target
+            .preset_name()
+            .and_then(|n| targets.inherited.get(n))
+        {
+            let bytes = c
+                .target
+                .canonical_text()
+                .len()
+                .checked_mul(receivers.len())
+                .ok_or(LowerError::Limit)?;
+            plan.budget.payload(bytes)?;
+        }
         let receivers = targets.resolve(&c.target, output)?;
         for binding in receivers {
             plan.budget.charge(c.points.len() + 1)?;
-            plan.budget.payload(binding.parameter.len())?;
+            let owner_len = match binding.owner {
+                Owner::Track(i) => output.tracks[i].name.len(),
+                Owner::Bus(i) => output.buses[i].name.len(),
+                Owner::Master => 0,
+            };
+            plan.budget
+                .payload((owner_len + binding.parameter.len()) * 2)?;
+            // A projected write can add a base reset. For n previous
+            // writes the new pair checks cost at most 2*(2*n)+1.
+            let prior = groups.get(&binding).map_or(0, Vec::len);
+            if !is_pitch_bend_lane(&binding.parameter) {
+                plan.budget.charge(4 * prior + 1)?;
+            }
             for p in &c.points {
                 if let Value::Text(text) | Value::Symbol(text) = &p.value {
                     plan.budget.payload(text.len())?;
                 }
             }
-            let mut lane = prepare(&clock, c, pass)?;
+            use oc_device_schema::synth::{SynthValueKind, find_param};
+            let discrete = crate::automation::decode_plugin_automation_param(&binding.parameter)
+                .and_then(|name| find_param(&name))
+                .is_some_and(|param| {
+                    matches!(param.kind, SynthValueKind::Enum | SynthValueKind::Bool)
+                });
+            let mut lane = prepare(&clock, c, pass, discrete)?;
             lane.param.clone_from(&binding.parameter);
             groups.entry(binding).or_default().push(Write {
                 window: w,
@@ -505,6 +565,8 @@ fn gain(output: &mut score::Project, owner: Owner, lane: AutomationLane) -> Resu
             (m.volume_db, &mut m.gain_automation)
         }
     };
+    // The score gain envelope interpolates linear amplitude multipliers.
+    // Convert each absolute dB or percent anchor before interpolation.
     let mut points = lane.points;
     for p in &mut points {
         let level = match p.value {

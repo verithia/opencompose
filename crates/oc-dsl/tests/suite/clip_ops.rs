@@ -501,3 +501,41 @@ fn identical_revisions_do_not_transfer_gestures_between_editors() {
     assert_eq!(source.selection(), other.selection());
     assert_eq!((source.undo_len(), source.redo_len()), (0, 0));
 }
+
+#[test]
+fn unique_preserves_detector_membership_even_when_the_original_falls_idle() {
+    for (suffix, active) in [
+        ("", 1),
+        ("\n  clip: song [1 - 2]", 2),
+        ("\n  clip: song [1 - 2], mute", 1),
+    ] {
+        let mut e = editor(&format!(
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1]\n@clip song\n  - x | preset: p\n    C4 q\n@track t\n  clip: song [0 - 1]{suffix}"
+        ));
+        let before = serialize(e.project());
+        e.project().lower().unwrap();
+        let id = first(&e).id;
+        apply(
+            &mut e,
+            vec![Edit::MakeClipUnique {
+                id,
+                name: "unique".into(),
+            }],
+        );
+        let score = e.project().lower().unwrap();
+        assert_eq!(score.tracks.len(), active);
+        assert_eq!(
+            score
+                .buses
+                .iter()
+                .flat_map(|b| &b.effects)
+                .filter(|fx| fx.sidechain_source.is_some())
+                .count(),
+            score.tracks.len()
+        );
+        assert_eq!(e.project().clips.len(), 2);
+        e.undo().unwrap();
+        assert_eq!(serialize(e.project()), before);
+        e.project().lower().unwrap();
+    }
+}
