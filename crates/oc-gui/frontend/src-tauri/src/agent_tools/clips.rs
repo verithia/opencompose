@@ -1,0 +1,367 @@
+//! Clip workspace tools delegate complete proposals and placement gestures
+//! to the same staged publication as the desktop editor.
+use crate::{
+    state::{
+        AppStateInner, UndoEdit, UndoScope,
+        clip_document::{Candidate, Issue},
+    },
+    tool_registry::{
+        ToolId,
+        arguments::{ProjectRevision, RevisionGuard, ToolArguments, typed_arguments},
+    },
+};
+use oc_dsl::{
+    authored::{
+        self,
+        ops::{Edit, Editor, Scope},
+    },
+    position::{PositionContext, parse_position},
+};
+use serde_json::{Value, json};
+
+mod targets;
+pub(crate) use targets::replacement;
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+
+pub enum Action {
+    Move,
+    MakeUnique,
+}
+
+fn action_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    <Action as schemars::JsonSchema>::json_schema(generator)
+}
+
+typed_arguments! {
+    pub struct ClipOperation => ClipOperation {
+        #[schemars(schema_with="action_schema")]
+        pub action:Action,
+        /// Current placement ID from project_get.
+        pub placement_id:u64,
+        /// Destination track ID for move.
+        pub track_id:Option<u64>,
+        /// Project position for move, such as 3:1.
+        pub start:Option<String>,
+        /// New clip name for make_unique.
+        pub name:Option<String>,
+        pub expected_revision:ProjectRevision,
+    }
+}
+
+fn edit() -> UndoEdit {
+    UndoEdit::new("Clip document edit", UndoScope::Project)
+}
+
+impl ClipOperation {
+    pub(crate) fn stage(&self, inner: &AppStateInner) -> Result<Candidate, Issue> {
+        let project = &inner
+            .authored
+            .as_ref()
+            .ok_or_else(|| Issue::refusal("clip.workspace", "Open a clip project first."))?
+            .project;
+        let id = authored::PlacementId(self.placement_id);
+        let op = match (&self.action, self.track_id, &self.start, &self.name) {
+            (Action::Move, Some(track), Some(start), None) => Edit::Move {
+                id,
+                to: authored::TrackId(track),
+                start: parse_position(
+                    start,
+                    PositionContext::Project,
+                    Some(&inner.project.properties),
+                )
+                .map_err(|error| Issue::refusal("clip.position", error.to_string()))?,
+                scope: Scope::Single,
+            },
+            (Action::MakeUnique, None, None, Some(name)) => Edit::MakeClipUnique {
+                id,
+                name: name.clone(),
+            },
+            _ => {
+                return Err(Issue::refusal(
+                    "clip.arguments",
+                    "Supply track_id and start for move or name for make_unique.",
+                ));
+            }
+        };
+        let fail = |error: authored::ops::EditError| match error {
+            authored::ops::EditError::Validation(f) => Issue::from(*f),
+            authored::ops::EditError::Source(d) => Issue::from(*d),
+            other => Issue::refusal("clip.operation", other.to_string()),
+        };
+        let editor = Editor::new(project.clone(), 1).map_err(fail)?;
+        let mut gesture = editor.begin();
+        gesture.push(op).map_err(fail)?;
+        Candidate::from_project(editor.preview(&gesture).map_err(fail)?)
+    }
+}
+
+pub(crate) fn extract(inner: &AppStateInner, path: &str) -> Result<Value, Issue> {
+    let doc = inner
+        .authored
+        .as_ref()
+        .ok_or_else(|| Issue::refusal("clip.workspace", "Open a clip project first."))?;
+    let region = targets::locate(&doc.project, &inner.dsl_source, path)?;
+    Ok(
+        json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"path":path,"owner":region.owner,"dsl_text":inner.dsl_source[region.bytes],"playback_gap":doc.playback_gap}),
+    )
+}
+
+pub(crate) fn offers(name: &str) -> bool {
+    name == "read_toolcall" || ToolId::parse(name).is_some_and(allowed)
+}
+
+pub(crate) fn allowed(id: ToolId) -> bool {
+    use ToolId::*;
+    matches!(
+        id,
+        ProjectGet
+            | ProjectNew
+            | ProjectOpen
+            | ProjectSave
+            | ProjectDsl
+            | ProjectValidate
+            | ProjectExtract
+            | ProjectEdit
+            | ProjectDiff
+            | ProjectContext
+            | ProjectSearch
+            | ClipOperation
+            | Undo
+            | Redo
+            | UndoState
+            | UndoHistory
+            | TransactionBegin
+            | TransactionCommit
+            | TransactionRollback
+            | ListSkills
+            | ReadSkill
+            | AskUser
+            | PlanUpdate
+            | EditSubtree
+            | DevicesCatalog
+            | DevicePresetsList
+            | SampleSearch
+            | SamplePull
+            | ContentLibraries
+            | SoundfontsList
+            | PluginSearch
+            | AudioAnalyze
+            | AudioCompare
+            | RenderRange
+            | RenderOffline
+            | RenderStems
+            | AuditionRange
+            | TransportPlay
+            | TransportPause
+            | TransportStop
+            | TransportSeek
+            | TransportState
+            | MeterSnapshot
+            | SystemCapabilities
+            | SessionsList
+            | SessionsNew
+            | SessionsLoad
+            | SessionsRename
+            | SessionsDelete
+            | SessionsCompact
+    )
+}
+
+pub(crate) fn dispatch(
+    inner: &mut AppStateInner,
+    id: ToolId,
+    args: &Value,
+    caller: &str,
+) -> Option<Value> {
+    inner.authored.as_ref()?;
+    if !allowed(id) {
+        return Some(
+            json!({"ok":false,"code":"clip.unsupported","error":"This tool is unavailable for clip projects. Use project_extract and project_validate.","tool":id.name(),"skill":"dsl-subtree-paths"}),
+        );
+    }
+    if !matches!(
+        id,
+        ToolId::ProjectGet
+            | ToolId::ProjectDsl
+            | ToolId::ProjectValidate
+            | ToolId::ProjectExtract
+            | ToolId::ProjectEdit
+            | ToolId::ProjectContext
+            | ToolId::ProjectSearch
+            | ToolId::ClipOperation
+            | ToolId::Undo
+            | ToolId::Redo
+    ) {
+        return None;
+    }
+    let expected = RevisionGuard::decode(id, args)
+        .ok()
+        .and_then(|g| g.expected());
+    let value=execute(inner,id,args,caller,expected).unwrap_or_else(|error|json!({
+        "ok":false,"valid":false,"code":error.code,"error":error.message,"diagnostic":error,"skill":"dsl-subtree-paths",
+        "expected_revision":expected,"actual_revision":inner.revision,"path":args["path"],"placement_id":args["placement_id"]
+    }));
+    Some(value)
+}
+
+fn execute(
+    inner: &mut AppStateInner,
+    id: ToolId,
+    args: &Value,
+    caller: &str,
+    expected: Option<u64>,
+) -> Result<Value, Issue> {
+    use super::{project_mutation::EditArgs, project_query as query, search::SearchArgs};
+    let invalid = |error: crate::tool_registry::arguments::ArgumentError| {
+        Issue::refusal("clip.arguments", error.to_string())
+    };
+    let denied = |message: String| Issue::refusal("clip.refused", message);
+    let doc = inner.authored.as_ref().unwrap();
+    let project = &doc.project;
+    if id.metadata().mutation {
+        if expected.is_none() {
+            return Err(Issue::refusal(
+                "clip.revision_required",
+                "Pass expected_revision from project_get.",
+            ));
+        }
+        if expected != Some(inner.revision) {
+            return Err(Issue::refusal(
+                "clip.stale",
+                "Read the current document and retry.",
+            ));
+        }
+        if inner
+            .transaction
+            .as_ref()
+            .is_some_and(|batch| batch.owner != caller)
+        {
+            return Err(Issue::refusal(
+                "clip.batch_owner",
+                "Another editor owns the transaction.",
+            ));
+        }
+    }
+    let next = match id {
+        ToolId::ProjectGet => {
+            return Ok(
+                json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"workspace":"clips","authored":doc,"targets":targets::targets(project),"dirty":inner.dirty,"track_count":project.tracks.len()}),
+            );
+        }
+        ToolId::ProjectDsl => {
+            return Ok(
+                json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"dsl":inner.dsl_source}),
+            );
+        }
+        ToolId::ProjectExtract => {
+            return extract(
+                inner,
+                &query::ExtractArgs::decode(args).map_err(invalid)?.path,
+            );
+        }
+        ToolId::ProjectContext => {
+            return extract(
+                inner,
+                &query::ContextArgs::decode(args).map_err(invalid)?.path,
+            );
+        }
+        ToolId::ProjectSearch => {
+            let args = SearchArgs::decode(args).map_err(invalid)?;
+            if args.query.is_empty()
+                || args.query.chars().count() > oc_dsl::search::MAX_QUERY_CHARS
+                || args.kinds.is_some()
+            {
+                return Err(Issue::refusal(
+                    "clip.search",
+                    "Use a short query without score kind filters.",
+                ));
+            }
+            let key = args.query.to_lowercase();
+            let hits: Vec<_> = targets::targets(project)
+                .into_iter()
+                .filter(|hit| hit.name.to_lowercase().contains(&key) || hit.path.contains(&key))
+                .take(
+                    args.limit
+                        .map_or(oc_dsl::search::DEFAULT_LIMIT, |n| n as usize)
+                        .clamp(1, oc_dsl::search::MAX_LIMIT),
+                )
+                .collect();
+            return Ok(
+                json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"results":hits,"count":hits.len()}),
+            );
+        }
+        ToolId::ProjectValidate => {
+            let args = query::ValidateArgs::decode(args).map_err(invalid)?;
+            let next = replacement(project, &inner.dsl_source, &args.path, &args.dsl)?;
+            return Ok(
+                json!({"ok":true,"valid":true,"content_epoch":inner.content_epoch,"revision":inner.revision,"warnings":next.warnings,"playback_gap":next.document.playback_gap}),
+            );
+        }
+        ToolId::ProjectEdit => {
+            let args = EditArgs::decode(args).map_err(invalid)?;
+            if args.expected_dsl.as_deref() != Some(&inner.dsl_source) {
+                return Err(Issue::refusal(
+                    "clip.source_changed",
+                    "Supply the exact current project_dsl text as expected_dsl.",
+                ));
+            }
+            replacement(project, &inner.dsl_source, &args.path, &args.dsl)?
+        }
+        ToolId::ClipOperation => ClipOperation::decode(args).map_err(invalid)?.stage(inner)?,
+        ToolId::Undo | ToolId::Redo => {
+            if id == ToolId::Undo {
+                inner.undo_step()
+            } else {
+                inner.redo_step()
+            }
+            .map_err(denied)?;
+            return Ok(result(inner));
+        }
+        _ => unreachable!(),
+    };
+    let warnings = next.warnings.clone();
+    inner
+        .commit_clip(next, edit(), expected.unwrap(), Some(caller))
+        .map_err(denied)?;
+    let mut result = result(inner);
+    result["warnings"] = json!(warnings);
+    if id == ToolId::ClipOperation {
+        result["placement_id"] = args["placement_id"].clone();
+    }
+    Ok(result)
+}
+
+fn result(inner: &AppStateInner) -> Value {
+    let doc = inner.authored.as_ref().unwrap();
+    json!({"ok":true,"content_epoch":inner.content_epoch,"revision":inner.revision,"provisional":inner.transaction.is_some(),"track_count":doc.project.tracks.len(),"playback_gap":doc.playback_gap,
+    "targets":targets::targets(&doc.project)})
+}
+
+pub(crate) fn apply_proposal(
+    inner: &mut AppStateInner,
+    path: &str,
+    dsl: &str,
+    expected: &crate::ai::agent_loop::Document,
+    owner: &str,
+) -> Result<(crate::commands::ProjectSnapshot, Vec<String>), String> {
+    let doc = inner.authored.as_ref().ok_or("Expected a clip project")?;
+    if expected.revision != inner.revision
+        || expected.dsl != inner.dsl_source
+        || expected.epoch != Some(inner.content_epoch)
+        || !inner
+            .transaction
+            .as_ref()
+            .is_some_and(|tx| Some(tx.id) == expected.transaction_id && tx.owner == owner)
+    {
+        return Err("The project changed during approval.".into());
+    }
+    let next = replacement(&doc.project, &inner.dsl_source, path, dsl).map_err(|e| e.message)?;
+    let mut warnings: Vec<_> = next.warnings.iter().map(|w| w.message.clone()).collect();
+    if let Some(gap) = &next.document.playback_gap {
+        warnings.push(gap.message.clone());
+    }
+    inner.commit_clip(next, edit(), expected.revision, Some(owner))?;
+    Ok((crate::commands::snapshot(inner), warnings))
+}

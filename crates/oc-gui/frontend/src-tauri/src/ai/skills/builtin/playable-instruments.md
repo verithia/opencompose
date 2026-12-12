@@ -3,32 +3,33 @@ id: playable-instruments
 title: Playable instruments
 when: Choosing or checking a playable preset, articulation or sampled kit, or diagnosing a silent track or a missing SoundFont.
 category: render
-version: 7
-tools: [tracks_list, presets_list, project_extract, render_compat_report, render_range, audio_analyze, audition_range]
+version: 8
+tools: [project_get, project_extract, project_validate, edit_subtree, devices_catalog, render_compat_report, render_range, audio_analyze, audition_range, read_skill]
 ---
 Inspect actual source, preset and parameters to identify the sound. Native OpenSynth, SoundFont and supported hosted instruments have different capabilities.
 A default is a playable starting point, not a timbral match. Read diagnose-a-sound for corrections, translate-a-production-technique for control mapping, or design-and-verify-supersaw for saw leads.
-## A bare track already sounds
-When a project is opened, rendered or edited, a track with no preset gets a
-built-in default for its family; the project carries the `@preset oc_default_*`
-block and the track's `preset:` line, so `project_dsl` shows what was chosen:
-    piano, keys        oc_default_keys      decaying felted keyboard
-    bass               oc_default_bass      mono low upright
-    organ, strings, pad, vocal, woodwinds
-                       oc_default_strings   slow sustained ensemble
-    lead, synth, fx    oc_default_lead      sustained pulse lead
-    guitar, percussion oc_default_guitar    short wooden pluck
-    brass              oc_default_brass     mid-forward swell
-    drums, kit, drumkit
-                       oc_default_drums     @kit route, synthesised voices
+## Trace a playable part
+Use `project_get` for IDs and inspect the placement, clip, instrument and preset with `project_extract`.
+A bare track is a row. For a sounding test, place notes inside an instrument that references a preset.
 
-An explicit `preset:` is never replaced.
-## Choosing another sound
-Declare both `source: builtin` and `plugin: "builtin.open_synth"` for OpenSynth, including with presets_add. Then set its params; an empty builtin preset without a plugin does not identify this synth. `builtin.test_tone` provides a known test signal.
+```ocp
+@project
+  tempo: 108
+@preset dusk | source: builtin, plugin: "builtin.open_synth"
+  params: {synth_version: 2, filter.cutoff: 1200Hz}
+@clip answer
+  - keys | preset: dusk, vol: -6dB
+    C4 h mf
+    @2 C4 8th mf
+    @3 C4 8th mf
+@track "Keys"
+  clip: answer [1:1 - 2:1]
+```
 
-## Verify an inherited patch after reuse
-Use `presets_list({name: "Child"})` to read the authored child and its `effective_preset`. The child overrides parameter keys and appends its inserts after the parent's. Use `project_extract({path: "preset:Child"})` before editing authored DSL.
-For a library reuse check, use the two-project exercise in `prepare-project-media`. Read the effective asset paths before choosing which file to stage.
+Read `devices_catalog` with `instrument: "builtin.open_synth"` and one parameter prefix per query.
+Inspect every instrument using the preset. For a variation, copy the settings into a new named preset and reassign only the intended part.
+For a single occurrence first isolate its clip as described in `dsl-subtree-paths`. Preserve asset paths and insert order.
+For a library reuse check, read `prepare-project-media`.
 For a level check, render a held C4 followed by short C4 repeats at fixed velocity. Use `audio_analyze({path, level_window: {start, duration}})` at matching file offsets for the attack and held body. Hear the release too.
 The editor's dry keys can play at the authored gain while calibration is pending. Judge the arrangement using its rendered track, including the preset inserts.
 
@@ -38,10 +39,10 @@ The editor's dry keys can play at the authored gain while calibration is pending
 - In a sampled `@kit`, use separate velocity windows for soft and hard recordings. Put alternate takes in the same window to rotate repeated hits. Test the soft and hard attacks and then repeat one velocity to isolate the rotation. Group open and closed hat pads with the same nonzero `choke` if the closed hat should cut the open one.
 
 ## A SoundFont needs its file
-`source: soundfont` plays from `preset.file:`. `project_validate` and
-`project_edit` refuse a missing file before it reaches a render:
-    preset 'grand': file 'media/grand.sf2' not found (project directory '/song')
-Resolve the path against the project directory. For `Track 'x' needs a SoundFont`, assign a preset with an existing `file:` or choose a playable built-in preset.
+For `source: soundfont`, verify the program and available bank. Resolve any explicit `file:` against the project folder.
+For a missing `preset '…'` check its exact name. If a render needs a SoundFont, select an available file or choose an appropriate built-in preset.
 
 ## Check the result
-`tracks_list` shows the preset and instrument. Check mute, solo and whether the window contains events. Use `render_compat_report` for hosted features, `audition_range` to check the sound, or `render_range` with `stems: true` and `audio_analyze` to diagnose silence.
+Validate the proposed DSL before applying it. Check `authored.playback_gap` and hosted features separately.
+Check mute, placement range and events. For silence inspect the output and every downstream route.
+When playable, use `audition_range` for sound and `render_range` with `stems: true` plus `audio_analyze` for levels.

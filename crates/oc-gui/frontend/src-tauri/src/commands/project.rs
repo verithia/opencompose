@@ -333,17 +333,36 @@ pub(crate) fn install_clip_project(
 }
 
 #[tauri::command]
-pub fn update_clip_source(
+pub async fn update_clip_source(
     source: String,
     expected_revision: u64,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<ProjectSnapshot, String> {
+    let next = run_blocking(move || {
+        crate::state::clip_document::Candidate::parse(source).map_err(|e| e.message)
+    })
+    .await?;
     let mut inner = state.lock_inner();
-    let next = crate::state::clip_document::Candidate::parse(source).map_err(|e| e.message)?;
     inner.commit_clip(
         next,
         UndoEdit::new("Clip source", UndoScope::Project),
         expected_revision,
+        None,
+    )?;
+    Ok(snapshot(&inner))
+}
+
+#[tauri::command]
+pub fn clip_operation(
+    request: crate::agent_tools::clips::ClipOperation,
+    state: State<AppState>,
+) -> Result<ProjectSnapshot, String> {
+    let mut inner = state.lock_inner();
+    let next = request.stage(&inner).map_err(|error| error.message)?;
+    inner.commit_clip(
+        next,
+        UndoEdit::new("Placement edit", UndoScope::Project),
+        request.expected_revision.0,
         None,
     )?;
     Ok(snapshot(&inner))

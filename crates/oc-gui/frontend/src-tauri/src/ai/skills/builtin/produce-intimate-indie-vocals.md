@@ -3,7 +3,7 @@ id: produce-intimate-indie-vocals
 title: Produce an intimate indie vocal arrangement
 when: Shaping an indie or singer-songwriter recording around a close vocal and acoustic backing without losing its performance character.
 category: production
-version: 2
+version: 3
 tools: [tracks_list, project_extract, edit_subtree, project_validate, devices_catalog, tracks_mix, render_range, audio_compare, audition_range]
 ---
 Choose the take that tells the story across a whole line. Keep a dry copy and
@@ -31,9 +31,9 @@ breath and room tone between phrases. Add space on a separate return so the
 dry performance can be compared and adjusted independently.
 For a programmed voice, check its available phrase expression and source envelope: identical note velocities can carry different held-vowel contours.
 Keep note timing fixed while comparing a declining sustain, a flatter sustain and the transition into the next syllable.
-For recorded audio, use a local gain envelope to shape the same role without replacing the performance.
-Keep a clip gain envelope's end anchor for the intended release; check track automation's exclusive end separately.
-Hear source processing, track inserts and the shared return separately before adding more space or compression.
+For recorded audio, try placement trim or automate a dedicated bus to shape the role.
+Keep the intended release audible. Sample gain envelopes can block playback.
+Hear source processing, inserts and the shared return separately before adding more space or compression.
 
 Render the quiet verse, chorus entrance and phrase ending before and after the selected change.
 Use audio_compare with listen: true and listening_only: true on corresponding short passages, then audition each full phrase.

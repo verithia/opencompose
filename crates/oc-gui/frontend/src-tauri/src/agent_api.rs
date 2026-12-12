@@ -1272,10 +1272,11 @@ pub fn transaction_begin(
 
 pub fn transaction_commit(state: &AppState, owner: &str) -> Result<Value, String> {
     guard_batch_owner(state, owner)?;
-    let (label, revision) = state.commit_transaction()?;
+    let ((label, revision), publish) = state.commit_owned_transaction(Some(owner))?;
     let inner = state.lock_inner();
     Ok(json!({
         "committed": true,
+        "publish":publish,
         "label": label,
         "revision": revision,
         "dirty": inner.dirty,
@@ -1285,7 +1286,7 @@ pub fn transaction_commit(state: &AppState, owner: &str) -> Result<Value, String
 
 pub fn transaction_rollback(state: &AppState, owner: &str) -> Result<Value, String> {
     guard_batch_owner(state, owner)?;
-    let (label, revision) = state.rollback_transaction()?;
+    let (label, revision) = state.rollback_owned_transaction(Some(owner))?;
     let inner = state.lock_inner();
     Ok(json!({
         "rolled_back": true,
@@ -1610,7 +1611,18 @@ fn guard_mutation(state: &AppState, tool: &str, args: &Value, caller: &str) -> R
     }
     let revision = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
         .map_err(|error| error.to_string())?;
-    state.lock_inner().check_revision(revision.expected())
+    let inner = state.lock_inner();
+    if inner.authored.is_some()
+        && matches!(
+            id,
+            ToolId::ProjectEdit | ToolId::ClipOperation | ToolId::Undo | ToolId::Redo
+        )
+    {
+        // The clip adapter checks the revision while committing and returns
+        // the expected, actual and targeted identities in its refusal.
+        return Ok(());
+    }
+    inner.check_revision(revision.expected())
 }
 
 /// The read-only skill tools answer from the loader alone. `/call`, `/mcp` and
@@ -2888,6 +2900,25 @@ fn conversation_audio_source(
     Ok((path, false))
 }
 
+fn open_clip(
+    app: &AppHandle,
+    id: ToolId,
+    args: &Value,
+    path: String,
+    create: bool,
+) -> Result<Value, ToolError> {
+    let expected = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
+        .map_err(|e| e.to_string())?
+        .expected()
+        .ok_or("Clip projects require expected_revision")?;
+    to_value(block_on(commands::clip_project(
+        path,
+        create,
+        expected,
+        app.clone(),
+    ))?)
+}
+
 fn dispatch_tool(
     app: &AppHandle,
     tool: &str,
@@ -2897,7 +2928,13 @@ fn dispatch_tool(
     reply_projection: ReplyProjection,
 ) -> Result<Value, ToolError> {
     let id = ToolId::parse(tool).ok_or_else(|| format!("unknown tool '{tool}'"))?;
+    if let Some(result) =
+        crate::agent_tools::clips::dispatch(&mut state(app).lock_inner(), id, args, caller)
+    {
+        return Ok(result);
+    }
     match id {
+        ToolId::ClipOperation => Err("Open a clip project first.".into()),
         ToolId::ListSkills | ToolId::ReadSkill => dispatch_skill(id, args)
             .ok_or_else(|| format!("No reference handler for '{}'", id.name()))?
             .map_err(ToolError::from),
@@ -3112,6 +3149,12 @@ fn dispatch_tool(
             let request = crate::agent_tools::project_mutation::ProjectNewArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             crate::agent_tools::project_mutation::validate_new_project_path(&request.path)?;
+            if request.clips == Some(true) {
+                if request.template.is_some() {
+                    return Err("Clip projects require an empty starting document.".into());
+                }
+                return open_clip(app, id, args, request.path, true);
+            }
             to_value(
                 block_on(commands::new_project_at(
                     request.path,
@@ -3125,6 +3168,9 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::project_mutation::ProjectOpenArgs::decode(args)
                 .map_err(|error| error.to_string())?;
+            if request.clips == Some(true) {
+                return open_clip(app, id, args, request.path, false);
+            }
             to_value(
                 block_on(commands::open_file(request.path, app.clone()))
                     .map_err(ToolError::from)?,
@@ -5437,7 +5483,7 @@ providers:
         keys.sort_unstable();
         assert_eq!(keys, ["body", "id", "title", "tools", "version"]);
         assert!(read["body"].as_str().unwrap().contains("subtree"));
-        assert_eq!(read["tools"][0], "project_extract");
+        assert_eq!(read["tools"][0], "project_get");
         assert!(
             dispatch_skill(ToolId::ReadSkill, &json!({}))
                 .unwrap()
@@ -6041,6 +6087,7 @@ providers:
             "buses_mix",
             "buses_remove",
             "buses_routes",
+            "clip_operation",
             "content_libraries",
             "content_library_register",
             "content_library_remove",

@@ -3,7 +3,7 @@ id: align-and-stretch-audio
 title: Align imported audio and stems
 when: Imported stems drift, long recordings have mixed sample rates, or a clip needs time stretch or transposition.
 category: editing
-version: 9
+version: 10
 tools: [audio_clip_set_placement, import_aligned_stems, audio_clips_list, audio_clip_transients, audio_clip_set_playback, audio_clip_edit_range, project_get, project_extract, project_set_tempo, tempo_map_set, edit_subtree, project_validate, audition_range]
 ---
 Find the file origin and tempo. For synchronized stems, keep their lengths
@@ -17,21 +17,19 @@ Use the prints if MIDI omits tracker timing.
 Use audio_clip_transients in early, middle and late source windows of up to
 30 seconds. Check the same event across stems by ear. Measure source seconds
 including leading silence. Sample rates do not change the unit. A constant
-error suggests placement or trim. Use audio_clip_set_placement with signed
-nudge_ms to move whole clips without trimming attacks. Growing error suggests rate/tempo
-mismatch. Variable drift may need a tempo map or separately aligned regions.
+error suggests placement or trim. Move both range endpoints by the same elapsed term
+to shift the whole sound. Growing error suggests a rate mismatch.
+Variable drift may need a tempo map or separately aligned regions.
 
-Read audio_clips_list for the clip index and revision. Call
-audio_clip_set_playback with that index, expected_revision and a playback
-object containing the changed fields. Pitch and formant are in semitones.
-Set stretch_to to stretch and resize together. Warp markers replace the
-full list with increasing source_seconds and target_seconds pairs. Both
-times precede clip offset. Disable tempo_follow to warp. Explicit stretch
-sets the tail ratio. An empty marker list clears the anchors.
-
-Use percussive mode for attacks and musical mode for sustained sounds.
-Explicit stretch is output length divided by input length. Explicit tempo_follow
-fits the whole file to the range and clears trim/loop; do not also supply stretch.
+Read `project_get` and `project_extract`. Edit the placement for its timeline range,
+`offset:` and fades. Adjust `stretch:` or `pitch: -2st` on the shared sample definition.
+For one variation isolate a placement first. Read dsl-subtree-paths for the steps.
+The raw `source_range:` selects original media before processing. An `offset:`
+skips processed time within the placement. A placement trim changes level.
+Warp anchors, source ranges and tempo following can be written but block playback.
+Inspect `authored.playback_gap` before requesting a render. For an audible test use
+a supported ratio and placement, or a retained print of the required processing.
+Stretch is output length divided by input length.
 For an equal-length phrase, source BPM / target BPM gives 130 / 150 ≈ 0.867.
 
 Offset is in output time after stretch. Compare bypassed and processed
@@ -41,5 +39,4 @@ stems with a shared origin. Otherwise map matching events to the same project
 positions. Check measured offsets within detector resolution, then listen at
 the start, end and joins for flams and stereo changes. Report measurements
 and listening separately. If disk space is tight, use shorter musical
-regions and audition the seams. Trimming or splitting a tempo-follow clip
-freezes its current ratio.
+regions and audition the seams. Preserve the untouched source for later edits.

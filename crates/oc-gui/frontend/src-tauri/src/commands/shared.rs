@@ -24,6 +24,10 @@ pub fn project_root(inner: &crate::state::AppStateInner) -> Option<PathBuf> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Project document and its UI state.
 pub struct ProjectSnapshot {
+    #[serde(default)]
+    pub content_epoch: u64,
+    #[serde(default)]
+    pub transaction_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored: Option<crate::state::clip_document::ClipDocument>,
     pub project: ast::Project,
@@ -79,6 +83,8 @@ where
 
 pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
     ProjectSnapshot {
+        content_epoch: inner.content_epoch,
+        transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
         authored: inner.authored.clone(),
         track_count: inner
             .authored

@@ -3,7 +3,7 @@ id: arrange-brass-sections
 title: Arrange and balance sampled brass
 when: Voice a trumpet, horn, trombone or tuba section, program brass swells or accents, or blend orchestral and pop horns.
 category: orchestration
-version: 1
+version: 2
 tools: [tracks_list, presets_list, project_extract, edit_subtree, project_validate, tracks_mix, render_compat_report, audition_range]
 ---
 ## Give each layer a job
@@ -24,7 +24,7 @@ tools: [tracks_list, presets_list, project_extract, edit_subtree, project_valida
   rendered attack against the rhythm section before nudging individual parts.
 - Verify any documented patch controller with a held note and a rendered ramp. Dynamics may
   crossfade timbre while expression changes level. If control events are unsupported, choose a
-  recorded swell or shape track gain while keeping expectations about timbre modest.
+  recorded swell or shape the instrument output level and check the timbre separately.
 - Keep trumpet peaks and low-brass accents for important moments. Write rests or stagger entries in
   long passages so the section has space.
 

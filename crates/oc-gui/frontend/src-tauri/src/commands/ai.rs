@@ -58,6 +58,30 @@ pub fn validate_edit_in_project(
     new_dsl: String,
     target_path: String,
 ) -> oc_dsl::ai::ValidationResult {
+    if let Some(doc) = &inner.authored {
+        return match crate::agent_tools::clips::replacement(
+            &doc.project,
+            &inner.dsl_source,
+            &target_path,
+            &new_dsl,
+        ) {
+            Ok(candidate) => oc_dsl::ai::ValidationResult {
+                valid: true,
+                errors: vec![],
+                parsed_dsl: Some(candidate.source),
+                warnings: candidate.warnings.into_iter().map(|w| w.message).collect(),
+            },
+            Err(error) => oc_dsl::ai::ValidationResult {
+                valid: false,
+                errors: vec![format!(
+                    "{} at {:?}: {} {}",
+                    error.code, error.span, error.message, error.hint
+                )],
+                parsed_dsl: None,
+                warnings: vec![],
+            },
+        };
+    }
     let edit = oc_dsl::ai::AiEdit {
         new_dsl,
         target_path,
@@ -109,6 +133,13 @@ pub fn introduced_by_change(
     before: &str,
     after: &str,
 ) -> Result<Vec<String>, String> {
+    if inner.authored.is_some() {
+        return Ok(crate::state::clip_document::Candidate::parse(after.into())
+            .err()
+            .map(|e| e.message)
+            .into_iter()
+            .collect());
+    }
     let base = oc_dsl::parse(before).map_err(|error| error.to_string())?;
     let candidate = match oc_dsl::parse(after) {
         Ok(candidate) => candidate,
@@ -142,6 +173,7 @@ pub fn apply_edit_to_project(
 ) -> Result<ProjectSnapshot, String> {
     // Applying straight from a proposal would land on whichever preview side is
     // on screen; the preview must be accepted or declined first.
+    inner.require_score()?;
     inner.refuse_in_preview()?;
     if inner.dsl_source != expected_dsl {
         return Err(

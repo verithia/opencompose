@@ -3,7 +3,7 @@ id: stack-vocal-harmonies
 title: Arrange vocal stacks and harmonies
 when: Building pop, indie, R&B or gospel-influenced backing parts around a lead, including doubles, held vowels and responses.
 category: production
-version: 3
+version: 4
 tools: [tracks_list, project_extract, edit_subtree, project_validate, tracks_mix, audition_range, read_skill]
 ---
 Name each backing role: unison texture, chord voice, held vowel, response or ad-lib. Place one useful entry before
@@ -33,11 +33,11 @@ pass. If the first consonant blurs, shorten or lower that tail before lifting th
 the handoff loses support, preserve part of the vowel decay and thin a competing accompaniment attack.
 
 ## Sketch a derived harmony
-An @vocal_harmony block derives one voice per source clip. Use a monophonic lead and confirm the active key. Its
-interval counts diatonic steps in the active scale; missing scale produces a warning and semitone fallback. The voice
-follows the scale and detected melody; check it against actual chord changes, altered harmony and passing tones, not key
-alone. Use a separate recorded or programmed line where the sketch lands awkwardly. The block's level and pan blend that
-voice on the lead track; inspect the actual generated behavior before describing an independent backing track.
+Use a `harmony:` sub-block on the sample definition to store a derived voice.
+Check the active key, interval and how many placements use that sample.
+Harmony processing prevents arrangement playback. For an audible test use an independent recorded or
+programmed line against the lead. Check actual chords, altered harmony and passing tones.
+Keep a processed copy distinguishable from an independent performance.
 
 Audition lead and backs over their entry, full phrase and final cutoff. Check loud/quiet vowels, intelligibility and
 balance in mono and stereo. Repeat the handoff to check that its expression and release still fit. Reduce density,

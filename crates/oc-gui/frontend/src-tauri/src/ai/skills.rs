@@ -889,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn transcribe_a_part_teaches_the_payload_and_the_comma_form() {
+    fn transcribe_a_part_teaches_the_payload_and_timed_chords() {
         let skill = read("transcribe-a-part").expect("the new skill reads");
         assert_eq!(
             skill.tools,
@@ -898,7 +898,10 @@ mod tests {
                 "analyze_notes",
                 "render_range",
                 "edit_subtree",
-                "separate_stems"
+                "separate_stems",
+                "project_validate",
+                "project_get",
+                "project_extract"
             ]
         );
         for name in &skill.tools {
@@ -921,7 +924,7 @@ mod tests {
             "bar",
             "suggested_duration",
             "quantize: true",
-            "@0.0 G4 q mf, G5 q mf",
+            "@0 [G4 G5] q mf",
             "single-voice",
             "separate_stems",
         ] {
@@ -931,7 +934,7 @@ mod tests {
             skill.body.contains("do not invent a token"),
             "the body has to forbid inventing the duration token"
         );
-        assert_eq!(skill.version, 7);
+        assert_eq!(skill.version, 8);
         assert!(
             skill.body.contains("after one full reading"),
             "the body lost the write-early rule"
@@ -964,26 +967,19 @@ mod tests {
     #[test]
     fn the_automation_skill_teaches_the_lane_line() {
         let skill = read("write-mix-automation").expect("the bundled skill reads");
-        assert_eq!(skill.version, 5);
-        for anchor in [
-            "automation: volume",
-            "{4:1=-6dB, 4:4=0dB}",
-            "bar:beat=value",
-            "The braces are part of",
-        ] {
-            assert!(skill.body.contains(anchor), "the body lost {anchor:?}");
-        }
-        let lines = skill.body.lines().count();
-        assert!(
-            (20..=40).contains(&lines),
-            "write-mix-automation has {lines} body lines; the pack keeps 20-40"
-        );
+        assert_eq!(skill.version, 6);
+        let candidate = authored_example(&skill.body);
+        assert!(candidate.document.playback_gap.is_none());
+        assert!(matches!(
+            candidate.document.project.clips[1].content,
+            oc_dsl::authored::ClipContent::Automation(_)
+        ));
+    }
 
-        // The example is a lane the parser accepts, not prose shaped like one.
-        let project = "@ocp \"0.4.0\"\n\n@project \"lane\"\n  tempo: 120\n  \
-                       time_signature: 4/4\n\n@track keys | instrument: synth/keys\n  \
-                       automation: volume [3:1 - 5:1] {4:1=-6dB, 4:4=0dB}\n";
-        oc_dsl::parse(project).expect("the skill's lane example parses");
+    pub(super) fn authored_example(body: &str) -> crate::state::clip_document::Candidate {
+        let source = fenced_example(body);
+        crate::state::clip_document::Candidate::parse(source.into())
+            .unwrap_or_else(|error| panic!("invalid exercise {error:?}\n{source}"))
     }
 
     #[test]
@@ -1085,19 +1081,9 @@ mod tests {
     fn the_effects_and_devices_example_parses_and_validates() {
         let (_, body) = split(bundled_body("effects-and-devices").as_bytes()).unwrap();
         let body = std::str::from_utf8(body).unwrap();
-        let example = fenced_example(body);
-        // The manual's own block, inside the smallest project it is meant for.
-        let source = format!("@project\n  tempo: 120\n  time_signature: 4/4\n\n{example}\n");
-        let project = match oc_dsl::parse(&source) {
-            Ok(project) => project,
-            Err(error) => panic!("the manual's example does not parse: {error}\n{source}"),
-        };
-        if let Err(errors) = oc_dsl::validate(&project) {
-            panic!("the manual's example does not validate: {errors:?}\n{source}");
-        }
-        // Two tracks, one cut each: the low-pass (high cut) and the high-pass.
+        let project = authored_example(body).document.project;
         let effects: Vec<_> = project
-            .tracks
+            .buses
             .iter()
             .map(|track| (track.name.as_str(), track.effects.as_slice()))
             .collect();
@@ -1114,14 +1100,17 @@ mod tests {
                 .unwrap_or_else(|| panic!("{track} is missing"));
             assert_eq!(chain.len(), 1, "{track} carries {} effects", chain.len());
             assert_eq!(
-                chain[0].effect_type,
+                chain[0].device,
                 oc_dsl::ast::EffectType::DynamicEq,
                 "{track} does not use the device the manual names"
             );
             assert!(
-                chain[0].params.iter().any(|(name, _)| name == control),
+                chain[0]
+                    .attributes
+                    .iter()
+                    .any(|(name, _)| name.canonical_text() == control),
                 "{track} lost its {control} control: {:?}",
-                chain[0].params
+                chain[0].attributes
             );
         }
     }
@@ -1178,15 +1167,13 @@ mod tests {
         );
         // The syntax the manual teaches stays in it.
         for anchor in [
-            "@<beats>",
-            "canonical",
+            "@1.5",
             "clip:",
-            "@pattern",
-            "rest <duration>",
-            "bar line",
-            "[1:1 - 5:1]",
-            "pedal down",
-            "pedal up",
+            "@clip",
+            "rest q",
+            "[1:1 - 2:1]",
+            "cc64 127",
+            "cc64 0",
         ] {
             assert!(body.contains(anchor), "writing-notes lost {anchor:?}");
         }

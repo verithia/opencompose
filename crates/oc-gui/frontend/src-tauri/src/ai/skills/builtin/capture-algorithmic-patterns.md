@@ -3,7 +3,7 @@ id: capture-algorithmic-patterns
 title: Capture algorithmic patterns in the DAW
 when: A source session, external sequencer, or live-coded performance needs editable notes, isolated prints, or a repeatable arrangement with unequal pattern lengths.
 category: workflow
-version: 3
+version: 4
 tools: [project_get, import_aligned_stems, project_extract, sections_list, edit_subtree, project_validate, render_range, audio_analyze, audition_range, midi_import_handoff]
 ---
 Capture editable MIDI for note timing and isolated audio for synthesis and effects. Preserve the original,
@@ -31,11 +31,11 @@ evidence of consistent phase for that restart procedure.
 ## Compare a six-beat cycle with a bar reset
 
 For an original exercise, set a straight 4/4 grid at 120 BPM. Keep the kick on every quarter note for six bars.
-On a separate tom track, place a named low tom `@pattern` with `bars: 1.5` in its header and hits at `1:2`,
-`4:2`, and `6:2`. These are quarter-note offsets 0.5, 3.5, and 5.5 from the pattern start. Place it once at each
+In a clip with `length: 6q`, give the drum instrument three short low tom notes at `@0.5`,
+`@3.5` and `@5.5`. Use the name of a pad that exists in its kit. Place the clip once at each
 range: `[1:1 - 2:3]`, `[2:3 - 4:1]`, `[4:1 - 5:3]` and `[5:3 - 7:1]`.
 
-For the reset version, make a one-bar pattern with hits at `1:2` and `4:2` and place it once per bar. Both
+For the reset version place a four-quarter clip with hits at `@0.5` and `@3.5` once per bar. Both
 versions have twelve tom hits and use the same sounds, gains, and clock. Use explicit clip placements to
 preserve the final half beat of space in each six-beat cycle.
 

@@ -339,6 +339,8 @@ impl Host for Fake {
     async fn refresh(&self) -> Document {
         let world = self.world();
         Document {
+            epoch: None,
+            transaction_id: None,
             dsl: world.dsl.clone(),
             revision: world.revision,
             track_count: 1,
@@ -354,9 +356,14 @@ impl Host for Fake {
         }
     }
 
-    async fn apply_edit(&self, _path: &str, dsl: &str, expected: &str) -> Result<Edited, String> {
+    async fn apply_edit(
+        &self,
+        _path: &str,
+        dsl: &str,
+        expected: &Document,
+    ) -> Result<Edited, String> {
         let mut world = self.world();
-        if world.dsl != expected {
+        if world.dsl != expected.dsl || world.revision != expected.revision {
             return Err("changed".into());
         }
         if world.batch.is_none() {
@@ -365,13 +372,15 @@ impl Host for Fake {
         world.revision += 1;
         world.dsl = dsl.to_owned();
         // A fixture document that parses is described like the app's.
-        let changes = match (oc_dsl::parse(expected), oc_dsl::parse(dsl)) {
+        let changes = match (oc_dsl::parse(&expected.dsl), oc_dsl::parse(dsl)) {
             (Ok(before), Ok(after)) => crate::agent_api::describe_edit(&before, &after),
             _ => None,
         };
         let warnings = world.warning_once.take().into_iter().collect();
         Ok(Edited {
             document: Document {
+                epoch: None,
+                transaction_id: None,
                 dsl: world.dsl.clone(),
                 revision: world.revision,
                 track_count: 1,
@@ -1185,7 +1194,7 @@ fn a_reply_after_cancel_is_saved_and_none_of_its_calls_run() {
             &self,
             path: &str,
             dsl: &str,
-            expected: &str,
+            expected: &Document,
         ) -> Result<Edited, String> {
             self.0.apply_edit(path, dsl, expected).await
         }

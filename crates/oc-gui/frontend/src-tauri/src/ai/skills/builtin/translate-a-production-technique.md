@@ -3,7 +3,7 @@ id: translate-a-production-technique
 title: Translate production advice into OpenCompose controls
 when: Applying a tutorial, familiar plugin recipe or parameter value to OpenCompose synths, samplers or effects.
 category: workflow
-version: 1
+version: 2
 tools: [read_skill, devices_catalog, project_extract, presets_list, edit_subtree, project_validate, render_range, audition_range, audio_compare]
 ---
 Translate the audible operation before copying a setting. A tutorial can
@@ -11,7 +11,7 @@ teach an opening filter, a gated tail or keyed ducking without sharing our
 parameter names, scaling, signal order or defaults. Preserve its intent.
 
 ## Establish the actual control
-Extract the owning preset and insert chain, including inherited settings.
+Extract the owning preset and insert chain, including settings shared by several instruments.
 Use devices_catalog for its exact device ID and parameter metadata. Inspect
 the relevant prefix rather than loading an unrelated complete catalog.
 Check option status and notes: noOp does not process audio; partial needs its stated limits.

@@ -3,45 +3,46 @@ id: writing-notes
 title: Writing notes and phrases
 when: Adding or editing notes, chords, rests, dynamics, or drum hits, shaping a groove, arranging phrases, checking an interrupted MIDI take, or fixing a note-line parse error.
 category: editing
-version: 7
-tools: [project_extract, edit_subtree, project_validate, tracks_list, audition_range]
+version: 8
+tools: [project_get, project_extract, edit_subtree, project_validate, clip_operation, audition_range, read_skill]
 ---
-`Parse error`, `Syntax error at line`, `trailing comma`, `comma list`, `chord`,
-`rest is not a chord member`, and `Unknown pattern reference` are common note-edit failures.
-
-    @phrase intro [1:1 - 5:1]
-      G4 q mf
-      @3 C4 q mf, E4 q mf, G4 q mf
-      rest q
-      |
-      C2 h f articulation=accent
-
-Pitch is a letter with optional accidentals and an octave (`F#4`). Durations include `w h q 8th 16th 32nd 64th`, dots and tuplets (`q.t`). A `rest <duration>` advances time and a bare `|` is a bar line that consumes none.
-MIDI keys span `C-1` (0) through `G9` (127). Preserve the `-1` octave when importing or editing low keys. Higher written notes such as `A9` remain valid notation, but cannot be exported as MIDI keys; move them into range before MIDI export. Pitches below `C-1` are refused in projects.
-`@<beats>` (`@1.5`) sets the line's start in quarter notes from the phrase start. Without it the cursor advances by the longest note on the line. Place a positioned note after a gap to leave silence. Rests take no `@`.
-`[C4 E4 G4] q mf` shares a duration, dynamic and modifiers. The canonical comma list lets members carry separate values. Use `v=` for explicit velocity, which overrides the written dynamic.
-`@2.0 pedal down` and `@4.0 pedal up` sustain intervening note-offs. `@2.0 cresc` or `@2.0 dim` ramps gain toward the next dynamic or phrase end. `gliss=G4` names a target and `gliss=120ms` controls arrival. Use `gliss=run` or `gliss=run_diatonic` where a continuous slide is unavailable.
-Phrase ranges are one-indexed with an exclusive end. `[1:1 - 5:1]` covers bars 1–4. A track's `clip:` places a named `@pattern`. Put a `@phrase` directly in its track.
-
+Read `dsl-subtree-paths` to distinguish a shared clip from one placement.
+For a Parse error or Syntax error at line, inspect the first marked token. For a trailing comma, comma list, “rest is not a chord member” or Unknown pattern reference in a score, confirm the workspace before editing.
+A track places the music. Each instrument inside the clip has its own cursor.
+```ocp
+@project
+  tempo: 112
+@preset piano | source: soundfont, program: 0
+@clip intro | length: 4q
+  - keys | preset: piano
+    G4 q mf
+    rest q
+    @2 [C4 E4 G4] q v=90
+    @3 C3 q f articulation=accent
+@track "Keys"
+  clip: intro [1:1 - 2:1], x4
+```
+MIDI pitches span `C-1` through `G9`. Durations include `w h q 8th 16th 32nd 64th`, dotted `q.` and triplet `q3:2`.
+In follow mode `rest q` advances a quarter. A fixed `step: 8th` advances an eighth even for a long note.
+`@1.5` places an onset 1.5 quarters from clip start. One bar repeats four times above, ending at 5:1.
+A bracket chord shares duration and velocity. Use separate lines at the same position for different values.
 ## Shape the part
 - Draw the phrase's velocity contour first. In a fast repeated string figure, try quieter notes between accents, then listen at the softest dynamic to make sure they still speak. Move only the onsets that need space, using decimal `@` positions within the phrase. Check for notes pushed past clip boundaries.
 - Under a lead, start with wider spacing in the lower register. Carry useful common tones across chord changes and move the remaining voices a small distance when their ranges allow it. Audition with the lead for space.
 - Build related sections from one recognisable motif. Place a simpler version earlier, leave a deliberate gap before the main entrance, and keep the core rhythm when changing the later repeat. Compare the bars on both sides of the entrance.
 
 ## Program a groove
-In a named drum `@pattern`, put hits under `hits:`. Write the pad name and `beat:subdivision`, where beat starts at 1 and the sixteenth subdivision is 0–3. An inline drum pattern in a track writes the hits directly and can use `xN` to repeat its bar.
+Use pad names declared on the instrument's `@kit`. Enter hits under the instrument with the same timing as notes.
 
-    kick  1:0 f  v=106
-    snare 1:3 p  v=25
-    snare 2:0 f  v=100
+    @0 kick 16th v=106
+    @0.75 snare 16th v=25
+    @1 snare 16th v=100
 
 Set the kick and backbeat first. Put a few softer hits in gaps and leave room around doubled kicks. The velocities above are starting points. Move them to suit the kit and listen for a quiet pickup into the backbeat.
-Use project or per-pattern `swing:` to move eighth-note offbeats. Add `swing_subdivision: 16th` to the project to move every second sixteenth instead, which is how hats at `1:3` get a groove; triplets stay where written. When nudging pitched-note triggers for a groove, move deliberately coincident attacks together if separating them makes an unwanted flam.
-Validate the changed block and use `audition_range` on the same short window before and after. Listen with the bass or lead once the solo part works.
-
+For a late offbeat try `@0.55` instead of `@0.5`. Keep coincident hits together unless a flam is intended.
+Non-neutral swing and controller events can prevent playback. Write explicit timing for a playable pass.
 ## Check an interrupted MIDI take
-
-Use `project_extract` at `pattern:<name>` and `audition_range` on the affected track across the last captured notes and their release.
-Live MIDI recording folds sustain into saved note lengths; check note ends and separately authored `pedal up` marks.
-Use an authorized reference or confirmed release point for the smallest duration/pedal edit with `edit_subtree`; keep unverified notes as captured and report where the take stopped.
-Validate with `project_validate` and audition the same window after applying it.
+Use `project_get` and `project_extract` to inspect the last notes and sustain. Controller lines use `cc64 127` and `cc64 0`.
+Confirm release points against an authorized reference. Preserve uncertain notes and report where capture stopped.
+Validate with `project_validate` before `edit_subtree`. Check playback readiness.
+Compare the same `audition_range` before and after, including the release and the lead or bass.

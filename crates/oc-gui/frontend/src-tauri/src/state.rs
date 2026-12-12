@@ -1210,11 +1210,23 @@ impl AppState {
 
     /// Close a batch, publishing it; the pre-transaction render is now stale.
     pub fn commit_transaction(&self) -> Result<(String, u64), String> {
+        self.commit_owned_transaction(None)
+            .map(|(receipt, _)| receipt)
+    }
+    pub(crate) fn commit_owned_transaction(
+        &self,
+        owner: Option<&str>,
+    ) -> Result<((String, u64), bool), String> {
         let committed = {
             let mut inner = self.lock_inner();
+            let batch = inner.transaction.as_ref().ok_or("no active transaction")?;
+            if owner.is_some_and(|owner| owner != batch.owner) {
+                return Err("The transaction owner changed".into());
+            }
+            let publish = inner.authored.is_none() || batch.changed;
             let committed = inner.commit_transaction()?;
             inner.sync_history();
-            committed
+            (committed, publish)
         };
         *self.lock_range_cache_hold() = None;
         Ok(committed)
@@ -1222,7 +1234,24 @@ impl AppState {
 
     /// Restore the pre-transaction project and its render.
     pub fn rollback_transaction(&self) -> Result<(String, u64), String> {
-        let rolled_back = self.lock_inner().rollback_transaction()?;
+        self.rollback_owned_transaction(None)
+    }
+    pub(crate) fn rollback_owned_transaction(
+        &self,
+        owner: Option<&str>,
+    ) -> Result<(String, u64), String> {
+        let rolled_back = {
+            let mut inner = self.lock_inner();
+            if let Some(owner) = owner
+                && inner
+                    .transaction
+                    .as_ref()
+                    .is_none_or(|batch| batch.owner != owner)
+            {
+                return Err("The transaction owner changed".into());
+            }
+            inner.rollback_transaction()?
+        };
         let held = self.lock_range_cache_hold().take();
         *self.lock_range_cache() = held;
         Ok(rolled_back)

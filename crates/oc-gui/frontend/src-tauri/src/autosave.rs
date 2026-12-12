@@ -744,6 +744,10 @@ fn restore_request(
     root: &Path,
     path: &Path,
 ) -> Result<RestoreRequest, String> {
+    // A backup restore writes a safety copy before parsing. Neither side of a
+    // preview nor a provisional batch belongs in the recovery store.
+    inner.refuse_in_preview()?;
+    inner.refuse_in_transaction()?;
     let project_path = inner.file_path.clone();
     let previous = project_path
         .as_deref()
@@ -890,7 +894,8 @@ pub fn tick(
     now: Instant,
     saved_at_ms: u64,
 ) -> Result<Option<PathBuf>, String> {
-    if !inner.dirty || inner.transaction.is_some() {
+    // The timer releases the lock between its due check and this write.
+    if !inner.dirty || inner.transaction.is_some() || inner.previewing() {
         return Ok(None);
     }
     let Some(started) = inner.autosave_at else {
@@ -1002,9 +1007,39 @@ pub fn discard_recovery(path: String, state: State<'_, AppState>) -> Result<(), 
     )
 }
 
-/// Load one copy through the normal project-load path, so undo, previews and
-/// caches behave exactly as they do for an opened file. The copy is kept, and
-/// the restored project is dirty: only a save retires the backup.
+/// A newer accepted load supersedes this recovery even before it publishes
+/// a new revision. Keep the gate through installation, in the same order as
+/// project replacement. Save As can also change the path without an edit.
+fn commit_clip_recovery(
+    state: &AppState,
+    load_epoch: u64,
+    request: &RestoreRequest,
+    next: crate::state::clip_document::Candidate,
+) -> Result<crate::commands::ProjectSnapshot, String> {
+    let current = state
+        .project_load_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *current != load_epoch {
+        return Err("Project load superseded by a newer request".into());
+    }
+    let mut inner = state.lock_inner();
+    if inner.file_path != request.project_path {
+        return Err(WRONG_PROJECT.into());
+    }
+    inner.commit_clip(
+        next,
+        crate::state::UndoEdit::new("Restore clip document", crate::state::UndoScope::Project),
+        request.revision,
+        None,
+    )?;
+    let mut snapshot = crate::commands::snapshot(&inner);
+    snapshot.restored_from = Some(request.path.display().to_string());
+    Ok(snapshot)
+}
+
+/// Restore a clip document as one undoable edit. Score projects use the
+/// replacement path. Only a save retires the recovery copy.
 #[tauri::command]
 pub async fn restore_recovery(
     path: String,
@@ -1020,22 +1055,13 @@ pub async fn restore_recovery(
         )
     };
     if clips {
-        let revision = request.revision;
-        let next = crate::commands::shared::run_blocking(move || {
-            crate::state::clip_document::Candidate::parse(restore_source(&request)?)
-                .map_err(|e| e.message)
+        let (request, next) = crate::commands::shared::run_blocking(move || {
+            let next = crate::state::clip_document::Candidate::parse(restore_source(&request)?)
+                .map_err(|e| e.message)?;
+            Ok((request, next))
         })
         .await?;
-        let mut inner = state.lock_inner();
-        inner.commit_clip(
-            next,
-            crate::state::UndoEdit::new("Restore clip document", crate::state::UndoScope::Project),
-            revision,
-            None,
-        )?;
-        let mut snapshot = crate::commands::snapshot(&inner);
-        snapshot.restored_from = Some(path);
-        return Ok(snapshot);
+        return commit_clip_recovery(&state, load_epoch, &request, next);
     }
     // The safety copy and the parse run on the blocking pool without the
     // document lock; only the capture above and the check below take it.
@@ -1142,6 +1168,114 @@ mod tests {
             inner.autosave_digest = digest(&request.dsl_source);
         }
         Ok((project, path.display().to_string()))
+    }
+
+    #[test]
+    fn clip_recovery_checks_load_order_path_and_revision_before_one_undoable_edit() {
+        use crate::state::clip_document::Candidate;
+
+        let fixture = Fixture::new();
+        let state = AppState::new();
+        let path = fixture.0.join("song.ocp");
+        let source = "@project \"Song\"\n@clip take | sample: \"take.wav\"\n";
+        let recovered = source.replace("take.wav", "another.wav");
+        std::fs::write(&path, source).unwrap();
+        let request = {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                path.clone(),
+                Candidate::parse(source.into()).unwrap(),
+                false,
+            )
+            .unwrap();
+            let entry = write_copy(
+                &fixture.0,
+                Some(&path),
+                None,
+                &inner.session_id,
+                &recovered,
+                above_file(&path),
+            )
+            .unwrap();
+            restore_request(&inner, &fixture.0, Path::new(&entry.path)).unwrap()
+        };
+        let load = || Candidate::parse(restore_source(&request).unwrap()).unwrap();
+        let first = crate::commands::begin_project_load(&state);
+        let next = load();
+        let current = crate::commands::begin_project_load(&state);
+        assert!(commit_clip_recovery(&state, first, &request, next).is_err());
+
+        // Save As repoints the project without advancing the document revision.
+        state.lock_inner().file_path = Some(fixture.0.join("elsewhere.ocp"));
+        assert!(commit_clip_recovery(&state, current, &request, load()).is_err());
+        {
+            let mut inner = state.lock_inner();
+            inner.file_path = Some(path.clone());
+            assert_eq!(inner.revision, request.revision);
+            assert_eq!(inner.dsl_source, source);
+            assert!(!inner.dirty);
+            assert_eq!(inner.undo.total_levels(), 0);
+        }
+        let result = commit_clip_recovery(&state, current, &request, load()).unwrap();
+        assert_eq!(result.dsl_source, recovered);
+        assert!(result.dirty);
+        assert_eq!(result.restored_from.as_deref(), request.path.to_str());
+        let mut inner = state.lock_inner();
+        assert_eq!(inner.undo.applied_level(), 1);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, source);
+        drop(inner);
+
+        // Undo restores the original bytes under a distinct revision.
+        assert!(commit_clip_recovery(&state, current, &request, load()).is_err());
+        let mut inner = state.lock_inner();
+        assert_eq!(inner.undo.applied_level(), 0);
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, recovered);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+    }
+
+    #[test]
+    fn due_tick_and_backup_restore_exclude_preview_and_batch_content() {
+        let fixture = Fixture::new();
+        let (path, project, source) = fixture.project("preview");
+        let backup = crate::project_persist::backup_path(&path);
+        let mut inner = inner_for(&project, &source, &path);
+        let start = Instant::now();
+        inner.autosave_at = Some(start);
+        let check = |inner: &mut crate::state::AppStateInner| {
+            assert!(restore_request(inner, &fixture.0, &backup).is_err());
+            assert!(
+                tick(inner, &fixture.0, start + INTERVAL, 1)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(inner.autosave_at, Some(start));
+            assert!(
+                list_copies(&fixture.0, Some(&path), &inner.session_id)
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+        inner.preview = Some(crate::preview::PreviewSession {
+            base_project: project.clone(),
+            base_dsl: source.clone(),
+            proposal_project: project,
+            proposal_dsl: source,
+            subtree_dsl: String::new(),
+            side: crate::preview::PreviewSide::Proposal,
+            target_path: "project".into(),
+            highlight: crate::preview::PreviewHighlight::default(),
+            base_dirty: true,
+        });
+        check(&mut inner);
+        inner.preview = None;
+        inner
+            .begin_transaction("Edit".into(), "agent".into())
+            .unwrap();
+        check(&mut inner);
     }
 
     #[test]

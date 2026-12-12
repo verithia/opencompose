@@ -818,8 +818,19 @@ pub fn ai_catalog() -> ai::catalog::Catalog {
 /// Tool catalog advertised to the built-in panel: enabled DAW tools plus the
 /// panel-local tool whose handler lives in the frontend.
 #[tauri::command]
-pub fn ai_tools(toolsets: Option<Vec<String>>) -> Value {
-    Value::Array(crate::tool_registry::panel_tools_for(toolsets.as_deref()))
+pub fn ai_tools(
+    state: tauri::State<'_, crate::state::AppState>,
+    toolsets: Option<Vec<String>>,
+) -> Value {
+    let mut tools = crate::tool_registry::panel_tools_for(toolsets.as_deref());
+    if state.lock_inner().authored.is_some() {
+        tools.retain(|tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(crate::agent_tools::clips::offers)
+        });
+    }
+    Value::Array(tools)
 }
 
 /// The switchboard: bundled sets plus the user file's valid additions.
@@ -892,6 +903,7 @@ async fn force_refresh(p: &AiProviderEntry) -> Result<Credential, AiError> {
 }
 
 pub(crate) struct TurnRequest<'a> {
+    pub(crate) clips: bool,
     pub(crate) messages: Value,
     pub(crate) use_tools: bool,
     pub(crate) toolsets: Option<&'a [String]>,
@@ -959,6 +971,7 @@ where
     Fut: Future<Output = Result<Credential, AiError>>,
 {
     let TurnRequest {
+        clips,
         mut messages,
         use_tools,
         toolsets,
@@ -977,6 +990,11 @@ where
     ai::limits::gate_input(&p, &messages).map_err(AiError::from)?;
     let (mut request, notices) =
         ai::request_from_wire(&p, messages, use_tools, toolsets).map_err(AiError::from)?;
+    if clips {
+        request
+            .tools
+            .retain(|tool| crate::agent_tools::clips::offers(&tool.name));
+    }
     if use_tools && pager {
         request
             .tools
@@ -1161,6 +1179,7 @@ pub async fn ai_name_session(
     let outcome = send(
         p,
         TurnRequest {
+            clips: false,
             messages,
             use_tools: false,
             toolsets: None,
@@ -1362,6 +1381,7 @@ pub async fn ai_chat(
         send(
             p,
             TurnRequest {
+                clips: false,
                 messages: outbound,
                 use_tools,
                 toolsets: toolsets.as_deref(),
@@ -2122,6 +2142,7 @@ mod tests {
         let result = send_http_with_thinking(
             provider,
             TurnRequest {
+                clips: false,
                 messages: json!([{"role":"user","content":"compose"}]),
                 use_tools: false,
                 toolsets: None,
@@ -2173,6 +2194,7 @@ mod tests {
             send_http_with_thinking(
                 provider,
                 TurnRequest {
+                    clips: false,
                     messages: json!([{"role":"user","content":"go"}]),
                     use_tools: true,
                     toolsets: None,
@@ -2308,6 +2330,7 @@ mod tests {
         let result = send_http(
             provider,
             TurnRequest {
+                clips: false,
                 messages,
                 use_tools: false,
                 toolsets: None,
@@ -2552,6 +2575,7 @@ mod tests {
         let result = send_http(
             entry,
             TurnRequest {
+                clips: false,
                 messages: json!([{"role":"user","content":"hello"}]),
                 use_tools: false,
                 toolsets: None,
@@ -2659,6 +2683,7 @@ mod tests {
             let result = send_http(
                 fixture_provider(url),
                 TurnRequest {
+                    clips: false,
                     messages: json!([{"role":"user","content":"hello"}]),
                     use_tools: true,
                     toolsets: None,
@@ -2716,6 +2741,7 @@ mod tests {
         let result = send_http(
             oauth_provider(url),
             TurnRequest {
+                clips: false,
                 messages: json!([{"role":"user","content":"hello"}]),
                 use_tools: false,
                 toolsets: None,
@@ -2769,6 +2795,7 @@ mod tests {
         let error = send_http(
             oauth_provider(url),
             TurnRequest {
+                clips: false,
                 messages: json!([{"role":"user","content":"hello"}]),
                 use_tools: false,
                 toolsets: None,
@@ -2803,6 +2830,7 @@ mod tests {
         let error = send_http(
             fixture_provider(url),
             TurnRequest {
+                clips: false,
                 messages: json!([{"role":"user","content":"hello"}]),
                 use_tools: false,
                 toolsets: None,
@@ -2875,6 +2903,7 @@ mod tests {
         let error = send_http(
             provider,
             TurnRequest {
+                clips: false,
                 messages,
                 use_tools: false,
                 toolsets: None,
@@ -2938,6 +2967,7 @@ mod tests {
         let error = send_http(
             provider,
             TurnRequest {
+                clips: false,
                 messages,
                 use_tools: false,
                 toolsets: None,

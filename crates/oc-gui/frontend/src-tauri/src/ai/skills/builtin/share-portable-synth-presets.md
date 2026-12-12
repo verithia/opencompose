@@ -3,11 +3,11 @@ id: share-portable-synth-presets
 title: Share and reuse portable synth presets
 when: Deliver an OpenSynth sound with its samples and inserts, or reuse a received .ocppatch bundle in another project.
 category: sound-design
-version: 1
+version: 2
 tools: [project_get, presets_list, preset_bundle_export, preset_bundle_import, render_range, audio_compare, audition_range]
 ---
 Inspect the named preset with presets_list. Confirm the intended sound and complete
-insert chain, including inherited values. A bundle captures OpenSynth and its samples;
+insert chain, including output ownership. A bundle captures OpenSynth and its samples,
 it does not distribute a hosted plugin, its installer or a whole arrangement.
 Remove external insert sidechains before sharing, or print the sound instead.
 A track or bus used as a compressor key is not a portable part of a synth preset.

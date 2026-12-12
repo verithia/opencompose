@@ -41,6 +41,7 @@ macro_rules! tool_ids {
 
 tool_ids! {
     SystemCapabilities => ("system_capabilities", "system", Panel::Excluded("host details are not a musical action"), false, Automatic, Backend),
+    ClipOperation => ("clip_operation", "project", Panel::Enabled, true, Automatic, Backend),
     ProjectGet => ("project_get", "project", Panel::Enabled, false, Automatic, Backend),
     AudioClipsList => ("audio_clips_list", "project", Panel::Enabled, false, Automatic, Backend),
     AudioClipTransients => ("audio_clip_transients", "project", Panel::Enabled, false, Automatic, Backend),

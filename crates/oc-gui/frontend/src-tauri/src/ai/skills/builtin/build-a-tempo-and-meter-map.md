@@ -3,7 +3,7 @@ id: build-a-tempo-and-meter-map
 title: Build a tempo and meter map
 when: Imported audio drifts against the grid, a project changes meter, or musical bars must follow supplied time anchors.
 category: editing
-version: 2
+version: 3
 tools: [project_get, project_extract, project_set_tempo, tempo_map_set, time_signature_set, audio_clips_list, audio_clip_set_playback, edit_subtree, project_validate, render_range, audio_analyze, audition_range]
 ---
 Choose whether the grid follows the recording or media follows the grid. Save
@@ -18,9 +18,9 @@ phrase returns and a confirmed bar count. A pickup does not establish bar one.
 Use shorter transients windows and audition uncertain anchors before editing.
 
 When the grid follows a take, preserve its source offset and sample-rate playback.
-Inspect audio_clips_list and disable tempo_follow with audio_clip_set_playback
-and expected_revision. In a disposable dry control, use stretch: 1, stretch_mode:
-off and no warp markers. Do not clear an existing artistic edit without agreement.
+Inspect the sample and its placements. For a dry timing control use a copy
+without tempo following, source crop or warp anchors. Set `stretch: 1`.
+Do not clear an existing artistic edit without agreement.
 Keep enough clip range to retain the source end after the tempo changes.
 
 ## Fit two measured segments

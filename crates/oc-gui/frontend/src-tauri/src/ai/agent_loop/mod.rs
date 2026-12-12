@@ -115,6 +115,8 @@ impl Cancel {
 /// The document as the loop needs it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Document {
+    pub epoch: Option<u64>,
+    pub transaction_id: Option<u64>,
     pub dsl: String,
     pub revision: u64,
     pub track_count: usize,
@@ -397,6 +399,9 @@ pub struct TurnSpec {
 /// the store is the same domain operation the panel and `/call` use.
 pub trait Host: Sync {
     /// A running turn may accept user messages without interrupting its work.
+    fn checkpoint_steering(&self) -> bool {
+        false
+    }
     fn steering(&self) -> Option<&steering::Steering> {
         None
     }
@@ -464,7 +469,7 @@ pub trait Host: Sync {
         &self,
         path: &str,
         dsl: &str,
-        expected: &str,
+        expected: &Document,
     ) -> impl Future<Output = Result<Edited, String>> + Send;
     /// A subtree's DSL, or an empty string when it is not there yet.
     fn subtree(&self, path: &str) -> impl Future<Output = String> + Send;
@@ -508,7 +513,7 @@ struct Turn<'a, H: Host> {
     spec: TurnSpec,
     cancel: Cancel,
     wire: Vec<Value>,
-    expected: String,
+    expected: Document,
     batch: bool,
     planned: usize,
     done: usize,
@@ -555,7 +560,7 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
             object.insert("message_meta".into(), message_meta(kind));
         }
     }
-    let expected = host.refresh().await.dsl;
+    let expected = host.refresh().await;
     let system_len = wire
         .iter()
         .take_while(|message| message["role"] == "system")
@@ -752,6 +757,16 @@ impl<H: Host> Turn<'_, H> {
         if pending.is_empty() {
             return Ok(false);
         }
+        // A steering row is a rewind anchor. Its document must already
+        // have a real journal position when the session records the row.
+        if self.batch && self.host.checkpoint_steering() {
+            let result = self.host.commit_batch().await;
+            if !matches!(&result,Err(e) if e.failure==CommitFailure::Commit) {
+                self.batch = false;
+            }
+            result.map_err(|e| Ending::Failed(AiError::new("session_save", e.message)))?;
+            self.expected = self.host.refresh().await;
+        }
         let messages: Vec<Value> = pending.iter().map(|row| row.message.clone()).collect();
         let result = self
             .host
@@ -899,6 +914,10 @@ impl<H: Host> Turn<'_, H> {
             .await
             .map_err(|error| crate::ai::skill_hints::refusal(&error))?;
         self.batch = true;
+        if self.expected.epoch.is_some() {
+            let live = self.host.refresh().await;
+            self.expected.transaction_id = live.transaction_id;
+        }
         Ok(())
     }
 
@@ -1025,6 +1044,7 @@ impl<H: Host> Turn<'_, H> {
                 if paired && self.spec.audio.is_none() {
                     value["listening"] = json!({ "status": "unsupported" });
                 }
+                ran.failed = value.get("ok").and_then(Value::as_bool) == Some(false);
                 ran.result = value;
                 ran.changes = changes;
             }
@@ -1203,7 +1223,7 @@ impl<H: Host> Turn<'_, H> {
                 false,
             ));
         };
-        if self.host.refresh().await.dsl != self.expected {
+        if self.host.refresh().await != self.expected {
             return Ok((
                 json!({ "error": "Project changed during request; retry on the current project." }),
                 None,
@@ -1265,10 +1285,11 @@ impl<H: Host> Turn<'_, H> {
                 changes,
                 warnings,
             }) => {
-                self.expected = document.dsl.clone();
+                self.expected = document.clone();
                 let mut result = json!({
                     "status": "applied", "applied": true, "path": path,
                     "revision": document.revision, "track_count": document.track_count,
+                    "content_epoch":document.epoch,"provisional":document.transaction_id.is_some(),
                 });
                 if !warnings.is_empty() {
                     result["warnings"] = json!(warnings);
@@ -1307,7 +1328,7 @@ impl<H: Host> Turn<'_, H> {
                 "error": format!("the edit did not validate and could not be undone: {error}"),
             }));
         }
-        self.expected = self.host.refresh().await.dsl;
+        self.expected = self.host.refresh().await;
         Some(json!({
             "undone": true,
             "error": format!("the edit did not validate and was undone: {}", errors.join("; ")),
@@ -1346,8 +1367,13 @@ impl<H: Host> Turn<'_, H> {
             rows,
         } = ran;
         let transaction = TRANSACTION_TOOLS.contains(&name);
-        if result["revision"].is_u64() {
-            self.expected = self.host.refresh().await.dsl;
+        if let Some(revision) = result["revision"].as_u64() {
+            let live = self.host.refresh().await;
+            if revision == live.revision
+                && (live.epoch.is_none() || result["content_epoch"].as_u64() == live.epoch)
+            {
+                self.expected = live;
+            }
         }
         self.done += 1;
         let edited = mutates && !failed && !transaction && !declined;

@@ -3,12 +3,13 @@ id: fix-a-render-error
 title: Fix a render error
 when: A render or audition fails; read the message before changing anything.
 category: render
-version: 1
-tools: [render_range, render_compat_report, tracks_list, project_extract]
+version: 2
+tools: [render_range, render_compat_report, project_get, project_extract, project_validate, edit_subtree, read_skill]
 ---
-Read the whole message first. The substring that names the cause decides the
-fix, and it is usually one field rather than a rewrite. A syntax error is not a
-render error: `Parse error` / `Syntax error at line` means read `writing-notes`.
+Inspect the error code, original location and suggested skill. Preserve the failing source for comparison.
+Use `project_get` to inspect `authored.playback_gap`. A valid edit can still leave playback unavailable.
+For a syntax failure correct the smallest affected block and run `project_validate` before submitting it.
+For a playback gap preserve the valid source and report the unsupported feature. Offer a playable variation.
 
 ## `output directory `
 
@@ -19,15 +20,13 @@ parent such as `/tmp` or the project's `renders/`, and keep the path absolute.
 
 ## `cannot be used as an effect`
 
-    <name>: an instrument plugin (0 audio inputs, 1 stereo output) cannot be
-    used as an effect; put it on an instrument track, or wrap it in a bus
-
-An instrument was put in an `effects:` chain. Remove it there; put it on its own
-track with `presets_add` + `tracks_preset`, or route the effect through a bus.
+An instrument plugin belongs on a preset referenced by a clip instrument.
+Keep audio processors on preset, bus or master insert chains. Inspect the input ports
+before using an unfamiliar device. Check where the processed signal goes next.
 
 ## `needs a SoundFont`
 
-Read `playable-instruments`: it quotes the exact message and the preset fix.
+Read `playable-instruments` and check the actual file and program on this system.
 
 ## `refused: ` / `unknown tool '`
 
@@ -38,7 +37,7 @@ is always excluded: use `render_range`.
 
 ## `stale revision` / `Project changed`
 
-The project moved while you were thinking. `project_get` for the new
-`revision`, reapply the edit with `expected_revision`, and do not resend the
-stale call unchanged. The refused edit changed nothing; the edits before it in
-the same batch are still there.
+Refresh `project_get` and inspect the changed source. Recheck IDs and placement scope.
+Use the fresh revision on a guarded edit only after reconciling the change.
+Review earlier changes in the batch separately. Respect a declined proposal.
+Verify the resulting source and render status before reporting recovery.

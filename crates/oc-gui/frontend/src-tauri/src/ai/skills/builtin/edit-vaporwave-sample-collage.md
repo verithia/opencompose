@@ -3,7 +3,7 @@ id: edit-vaporwave-sample-collage
 title: Edit a vaporwave sample collage
 when: A vaporwave, eccojams, future funk or signalwave piece needs a stable sampled loop with intentional pitch and space.
 category: production
-version: 4
+version: 5
 tools: [project_extract, project_set_tempo, edit_subtree, project_validate, devices_catalog, render_range, audition_range, audio_clips_list, audio_clip_set_playback, audio_analyze, audio_compare]
 ---
 Keep an untouched authorized source. Mark its phrase, bass movement and
@@ -16,18 +16,17 @@ source tempo. Varispeed changes pitch with speed; pitch-holding stretch keeps
 pitch while changing duration and can smear attacks. Neither is universally
 better for a collage. Compare the actual phrase at the intended final rate.
 
-Read audio_clips_list before editing and retain its clip index and revision.
-When supplying stretch_to, omit stretch. Choose the actual mode and inspect
-pitch, tempo_follow, formant, preserve_formants, bypass_processing and existing
-warp_markers together; an old transform can hide the new decision.
-A formant shift changes vowel/body character independently where supported;
+Extract both the sample definition and its placement. Check `stretch:`, `pitch:`,
+formants, offset and fades before changing the sound. Warp and speed settings can
+prevent playback. Use a verified print for a true varispeed comparison.
+A formant shift changes vowel/body character independently where supported, and
 slowing a mix does not imply independent control of every voice in that mix.
 
 If the mode or timing path is uncertain, use a short known calibration clip:
 at 120 BPM in 4/4, a one-second 440 Hz source with attacks at 0 and 0.5 s spans
-1:1 to 1:3 at unity. Doubling it with stretch_to: {bar: 2, beat: 1, subdivision: 0}
-gives roughly 220 Hz in varispeed and 440 Hz in musical mode; the second attack
-moves near 1 second in both. Use short fades, zero offset, no loop and no other
+1:1 to 1:3 at unity. Use `stretch: 2` with placement `[1:1 - 2:1]`.
+Expect roughly 440 Hz with preserved pitch or 220 Hz with `pitch: -12st`.
+The second attack should move near 1 second. Use short fades, zero offset and no other
 processing. Check actual frames, spectrum resolution and onset shape.
 This is a conditional diagnostic, not a prerequisite for every creative edit.
 

@@ -3,7 +3,7 @@ id: unmask-kick-and-bass
 title: Unmask kick and bass
 when: A kick disappears under an 808 or bass, or sidechain pumping weakens the low-end groove.
 category: mixing
-version: 3
+version: 4
 tools: [devices_catalog, tracks_list, effects_add, effects_set_param, edit_subtree, render_range, audio_analyze, audition_clip_source, audition_range, read_skill, project_validate, project_extract]
 ---
 Choose a phrase with kick and bass together, separately and across different bass pitches. Hear which cue is missing:
@@ -20,9 +20,9 @@ lie on the song's equal-tempered scale.
 Query devices_catalog for actual detector ports, controls and units. Audio-key compression follows the source envelope;
 a tempo curve keeps running without kicks, and a note-triggered shape follows its note events. Choose deliberately, then
 check rests, syncopations and section changes. Keep the detector non-summing if it should not add dry kick to the bass
-path. Use edit_subtree to set an effect's audio sidechain source. The native audio key is pre-fader and pre-mute, after
-source inserts; a muted key can still drive it. A CONTROL follower has different mute behavior. Keep key level and depth
-fixed first; source or insert changes affect the detector even when its fader is inaudible. If ducking lasts too long,
+path. With edit_subtree, send the kick output to `routes: [master, bass.fx(duck).sidechain1]` for a compressor labelled
+`duck` on bus `bass`. Preserve other intended destinations. Check key activity across mutes and fader moves.
+Keep depth fixed while testing the detector. If ducking lasts too long,
 compare a shorter dedicated audio key before repeatedly shortening release. For a dynamic EQ, check the band's key
 switch and range direction separately. Detector bandwidth, processed frequency band and stereo Mid/Side are different
 choices; detector EQ changes what triggers compression but does not make a broadband gain change band-selective. Use

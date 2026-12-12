@@ -10,7 +10,51 @@
     "name": "system_capabilities"
   },
   {
-    "description": "Return the full project snapshot (AST, DSL, path, dirty flag, track count).",
+    "description": "In a clip workspace, move a placement or make its clip unique. Use expected_revision and placement_id from project_get. Move takes track_id and start, make_unique takes name. Refresh target IDs after editing.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "move",
+            "make_unique"
+          ],
+          "type": "string"
+        },
+        "expected_revision": {
+          "description": "Project revision guard; the call fails if the project moved to another revision",
+          "type": "integer"
+        },
+        "name": {
+          "description": "New clip name for make_unique.",
+          "type": "string"
+        },
+        "placement_id": {
+          "description": "Current placement ID from project_get.",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "start": {
+          "description": "Project position for move, such as 3:1.",
+          "type": "string"
+        },
+        "track_id": {
+          "description": "Destination track ID for move.",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action",
+        "placement_id",
+        "expected_revision"
+      ],
+      "type": "object"
+    },
+    "name": "clip_operation"
+  },
+  {
+    "description": "Inspect revision, owners and track count. Clip projects expose authored.project, typed targets and authored.playback_gap. Read exact source with project_dsl.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {},
@@ -362,6 +406,10 @@
       "additionalProperties": false,
       "description": "Create a new empty project at an absolute .ocp path.",
       "properties": {
+        "clips": {
+          "description": "Choose a strict clip document with true. Omitted selects the score workspace.",
+          "type": "boolean"
+        },
         "expected_revision": {
           "description": "Project revision guard; the call fails if the project moved to another revision",
           "type": "integer"
@@ -389,6 +437,10 @@
       "additionalProperties": false,
       "description": "Open an .ocp project from disk.",
       "properties": {
+        "clips": {
+          "description": "Choose the strict clip reader with true. Omitted selects the score workspace.",
+          "type": "boolean"
+        },
         "expected_revision": {
           "description": "Project revision guard; the call fails if the project moved to another revision",
           "type": "integer"
@@ -1139,7 +1191,7 @@
           "type": "string"
         },
         "path": {
-          "description": "DSL subtree path: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
+          "description": "Clip workspace: project or clip:<id>, track:<id>, placement:<id>, instrument:<id>, preset:<id>, bus:<id>, effect:<id> from project_get. Score workspace: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
           "type": "string"
         }
       },
@@ -1173,7 +1225,7 @@
     "name": "project_generate_context"
   },
   {
-    "description": "Validate a DSL replacement without applying it, including that every preset `file:` it names exists. Path grammar is described by `read_skill dsl-subtree-paths`.",
+    "description": "Validate a DSL replacement without applying it. In a clip project, inspect playback_gap separately from validity and verify media by rendering. Path grammar is described by `read_skill dsl-subtree-paths`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Validate a DSL replacement without applying it, including that every preset `file:` it names exists. Path grammar is described by `read_skill dsl-subtree-paths`.",
@@ -1183,7 +1235,7 @@
           "type": "string"
         },
         "path": {
-          "description": "DSL subtree path: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
+          "description": "Clip workspace: project or clip:<id>, track:<id>, placement:<id>, instrument:<id>, preset:<id>, bus:<id>, effect:<id> from project_get. Score workspace: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
           "type": "string"
         }
       },
@@ -1206,7 +1258,7 @@
           "type": "string"
         },
         "expected_dsl": {
-          "description": "Optional optimistic-concurrency guard; defaults to current DSL",
+          "description": "Full project_dsl text. Required with expected_revision for clip documents.",
           "type": "string"
         },
         "expected_revision": {
@@ -1214,7 +1266,7 @@
           "type": "integer"
         },
         "path": {
-          "description": "DSL subtree path: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
+          "description": "Clip workspace: project or clip:<id>, track:<id>, placement:<id>, instrument:<id>, preset:<id>, bus:<id>, effect:<id> from project_get. Score workspace: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
           "type": "string"
         }
       },
@@ -1233,7 +1285,7 @@
       "description": "Extract a DSL subtree without changing the project; path grammar is described by `read_skill dsl-subtree-paths`.",
       "properties": {
         "path": {
-          "description": "DSL subtree path: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
+          "description": "Clip workspace: project or clip:<id>, track:<id>, placement:<id>, instrument:<id>, preset:<id>, bus:<id>, effect:<id> from project_get. Score workspace: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
           "type": "string"
         }
       },
@@ -2773,6 +2825,10 @@
       "additionalProperties": false,
       "description": "Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Optional track subset (a slice with the other tracks muted) and WAV stems. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (Preferences → Audio) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. To hear the window, use `audition_range`.",
       "properties": {
+        "bus": {
+          "description": "Render one bus's processed return instead of the master mix. The whole graph keeps running, so a track feeding a sidechain key still ducks the return. Do not combine with tracks",
+          "type": "string"
+        },
         "end": {
           "description": "Range end in seconds; at most 600 s after start",
           "type": "number"
@@ -2785,10 +2841,6 @@
         "float_wav": {
           "description": "Save 32-bit float WAV without changing project settings. Use a .wav path",
           "type": "boolean"
-        },
-        "bus": {
-          "description": "Render one bus's processed return instead of the master mix. The whole graph keeps running, so a track feeding a sidechain key still ducks the return. Do not combine with tracks",
-          "type": "string"
         },
         "path": {
           "description": "Output master WAV path",

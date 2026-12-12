@@ -3,7 +3,7 @@ id: prepare-loopable-score-stems
 title: Prepare loopable score stems
 when: An interactive cue needs synchronized layers, a seamless repeat, or a transition stinger that plays over the loop.
 category: workflow
-version: 4
+version: 5
 tools: [import_aligned_stems, edit_subtree, project_extract, project_validate, render_range, audition_range, audio_analyze, render_compat_report]
 ---
 ## Define the loop and the intro
@@ -36,8 +36,8 @@ the delayed layer should retain their intended silence if that layer has a dry r
 paths and check each stem's reported `frames` and `sample_rate`, including the delayed layer. Keep the printed
 mix separate from the additive layers.
 
-In a clean receiving project, use aligned-stem import for stereo balance at unity, or set `pan_law=balance`
-on each receiving track through `edit_subtree`. Place three copies at 0, 8 and 16 seconds, then render
+In a clean receiving project, use aligned-stem import and verify the stereo balance at unity.
+Place three copies at 0, 8 and 16 seconds, then render
 [15.75, 16.25) to inspect the second seam. For a seam that should sustain, use `audio_analyze` with separate 40 ms
 `level_window` reads at file seconds 0.21 and 0.25. Compare those readings with the same window of the
 uninterrupted cue. For an intentional downbeat attack, use `transients` and check for one onset at the expected
