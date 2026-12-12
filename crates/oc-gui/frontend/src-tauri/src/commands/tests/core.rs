@@ -679,7 +679,7 @@ fn measure_preset_plugin_load_latency() {
     let path = std::env::var("OCP_PRESET_PROJECT")
         .map(PathBuf::from)
         .expect("set OCP_PRESET_PROJECT to a project with vst3 presets");
-    let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let project = crate::probe_project::read(&path).unwrap();
     let names: Vec<String> = project
         .presets
         .iter()

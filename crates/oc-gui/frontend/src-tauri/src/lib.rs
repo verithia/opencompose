@@ -47,6 +47,8 @@ mod preview;
 mod preview_focus;
 mod private_fs;
 pub mod probe;
+#[cfg(test)]
+mod probe_project;
 mod process_lock;
 mod project_data;
 mod project_extent;

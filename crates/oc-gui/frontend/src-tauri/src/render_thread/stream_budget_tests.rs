@@ -129,7 +129,7 @@ fn review_stream_chunk_budget() {
         oc_host::vst2_bridge::BridgeScope::enter(oc_host::vst2_bridge::BridgeMode::Streaming);
 
     let parse_started = Instant::now();
-    let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let project = crate::probe_project::read(&path).unwrap();
     let parse = parse_started.elapsed();
     let mut state = RenderState::new(rate);
     state.meter_hub = Some(Arc::new(MeterHub::new()));

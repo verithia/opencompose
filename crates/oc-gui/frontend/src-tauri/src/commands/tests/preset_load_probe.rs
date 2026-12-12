@@ -119,7 +119,7 @@ fn probe_preset_click_latency() {
     let state: &'static AppState = Box::leak(Box::new(state_with_project("@project", dir.path())));
     {
         let mut inner = state.lock_inner();
-        let project = oc_dsl::authored::parse(&source).unwrap().lower().unwrap();
+        let project = crate::probe_project::parse(&source).unwrap();
         inner.project = with_hosted_presets(project);
         inner.dsl_source = oc_dsl::serialize(&inner.project);
     }
