@@ -148,7 +148,21 @@ measure):
 cargo test --workspace --features perf-tests --profile perf
 ```
 
-The DSL check parses 1,024 and 4,096 notes in both phrases and named patterns,
+Measure the 20-track clip project and the generated sessions in the same
+process. Run the cases serially so the comparison uses the same machine load.
+
+```sh
+cargo test -p oc-dsl --features perf-tests --lib -- authored::perf --nocapture --test-threads=1
+```
+
+The harness reports warm medians of seven runs for parsing with source maps,
+schedule resolution, session checks, semantic validation, formatting and
+checked readback. The generated cases also compare local reparsing against
+a fresh parse after edits near the beginning and end of a session. The
+ordinary example tests check diagnostics and source ranges after breaking
+and restoring a preset reference in every shipped project.
+
+The separate internal score check parses 1,024 and 4,096 notes in both phrases and named patterns,
 including source-map construction. Four times the notes must take at most ten
 times the median parse time on the same machine. This catches repeated scans
 from the document start for each note location without imposing a CPU-speed
