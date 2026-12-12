@@ -301,3 +301,48 @@ fn repeated_audio_uses_the_integrated_media_offset_and_only_outer_fades() {
         })
     ));
 }
+#[test]
+fn a_pitch_ramp_cannot_become_a_held_wheel_event() {
+    let text = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip tone\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(tone).x.pitch_bend\n  @0 1st\n  @1 2st\n@track t\n  clip: tone [0 - 4]\n  clip: a [1 - 2]";
+    assert!(matches!(
+        parse(text).unwrap().lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::PitchRamp,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn unresolved_symbols_cannot_become_bound_by_renaming_or_copying() {
+    use oc_dsl::authored::ops::*;
+    let p=parse("@preset p | source: builtin\n@clip a\n  - x | preset: p\n    C4 q\n  - y | preset: other\n    D4 q\n@track row\n  clip: a [0 - 1]\n  clip: absent [2 - 3]").unwrap();
+    let ClipContent::Instrument(c) = &p.clips[0].content else {
+        panic!()
+    };
+    let edits = [
+        Edit::MakeClipUnique {
+            id: p.tracks[0].placements[0].id,
+            name: "absent".into(),
+        },
+        Edit::MakePresetUnique {
+            id: c.instruments[0].id,
+            name: "other".into(),
+        },
+        Edit::Rename {
+            target: Target::Definition(Definition::Preset(p.presets[0].id)),
+            name: "other".into(),
+        },
+    ];
+    let mut editor = Editor::new(p.clone(), 3).unwrap();
+    for edit in edits {
+        let mut g = editor.begin();
+        g.push(edit).unwrap();
+        assert_eq!(
+            editor.commit(g),
+            Err(EditError::Rename(RenameError::Duplicate))
+        );
+        assert_eq!(editor.project(), &p);
+        assert_eq!(editor.undo_len(), 0);
+    }
+}

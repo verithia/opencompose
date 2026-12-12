@@ -103,16 +103,12 @@ impl Targets<'_> {
                 .collect::<Result<_>>()?,
             Address::PresetOutputEffect {
                 preset, effect: fx, ..
-            } => output
-                .tracks
+            } => self
+                .inherited
+                .get(preset.as_str())
+                .ok_or_else(bad)?
                 .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    self.inherited
-                        .get(preset.as_str())
-                        .is_some_and(|ids| ids.contains(i))
-                })
-                .map(|(_, t)| effect(Some(&t.name), fx))
+                .map(|&i| effect(Some(&output.tracks[i].name), fx))
                 .collect::<Result<_>>()?,
             Address::BusMix {
                 bus,
@@ -432,6 +428,16 @@ fn effect_lane(
 
 fn pitch(bends: &mut Vec<score::AutomationPoint>, write: Write, next: Rational) -> Result<()> {
     let w = write.window;
+    // Wheel messages in this adapter hold until the next write. Include
+    // the right endpoint when deciding whether the segment needs a ramp.
+    if write
+        .lane
+        .points
+        .windows(2)
+        .any(|pair| pair[0].value != pair[1].value && pair[0].curve != Curve::Stairs)
+    {
+        return Err(gap(&write.lane.param, PlaybackGap::PitchRamp));
+    }
     let start = bends.len();
     let first = write
         .lane

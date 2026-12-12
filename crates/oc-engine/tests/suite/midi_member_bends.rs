@@ -553,7 +553,7 @@ fn clip_mpe_restores_held_interval_on_member_entry_and_keeps_direct_notes() {
     @1 E5 h {bend}
     @1 G3 h ch=7
 @clip pitch | automation: clip(duet).voice.pitch_bend, hold
-  @0 {interval}st
+  @0 {interval}st curve=stairs
   @2 {}st
 @track controls
   clip: pitch [0 - 2]

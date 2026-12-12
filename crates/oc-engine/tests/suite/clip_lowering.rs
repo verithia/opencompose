@@ -228,3 +228,25 @@ fn cross_row_bus_effect_holds_until_the_next_lane_then_restores_base() {
         assert!((measured - factor).abs() < 0.0001, "{beat}: {measured}");
     }
 }
+#[test]
+fn pitch_lanes_enter_at_their_placement_and_release_once_after_takeover() {
+    let score = lower(
+        "@clip a\n  - voice | preset: p\n    A4 w\n@clip up | automation: clip(a).voice.pitch_bend\n  @0 1st curve=stairs\n  @1 2st\n@clip down | automation: clip(a).voice.pitch_bend\n  @0 -1st\n  @1 -1st\n@track row\n  clip: a [0 - 4]\n  clip: up [1 - 2]\n  clip: down [2 - 3]",
+    );
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wheels = events
+        .into_iter()
+        .filter_map(|e| match e.event {
+            MidiMessage::PitchBend { channel, value } => Some((e.time_samples, channel, value)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(wheels, [(24000, 0, 4096), (48000, 0, -4096), (72000, 0, 0)]);
+}
