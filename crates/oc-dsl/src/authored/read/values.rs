@@ -181,7 +181,10 @@ impl Reader {
     pub(super) fn step<'a>(&mut self, f: &mut Fields<'a>) -> Read<'a, StepMode> {
         match f.take("step")? {
             None | Some("follow") => Ok(StepMode::Follow),
-            Some(s) => Ok(StepMode::Fixed(self.musical(s)?)),
+            Some(s) => self
+                .musical(s)
+                .map(StepMode::Fixed)
+                .map_err(|_| Issue(s, D::Step)),
         }
     }
 }

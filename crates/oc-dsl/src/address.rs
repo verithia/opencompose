@@ -1209,7 +1209,7 @@ impl std::fmt::Display for AddressErrorKind {
 }
 
 /// Kinds of address parse failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum AddressParseErrorKind {
     EmptyAddress,
     UnknownRoot,
@@ -2521,7 +2521,7 @@ pub fn resolve_output_selector(
 }
 
 /// Why an output selector did not resolve to one declared port.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum OutputSelectorError {
     UnknownPort {
         number: u32,

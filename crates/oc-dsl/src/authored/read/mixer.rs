@@ -133,7 +133,7 @@ impl Reader {
             }
         };
         let preset = PresetDefinition {
-            id: PresetId(self.id()),
+            id: PresetId(self.id(line)),
             name: n,
             source,
             create_from: f.get("create_from", create_from)?,
@@ -250,7 +250,7 @@ impl Reader {
                 .strip_prefix(':')
                 .ok_or_else(|| expected(effect, "effect: attributes"))?;
             result.push(Effect {
-                id: EffectId(self.id()),
+                id: EffectId(self.id(row)),
                 label,
                 device,
                 attributes: attributes(&mut self.lengths, attrs.trim(), '=')?,
@@ -277,7 +277,7 @@ impl Reader {
         let mut f = Fields::new(props)?;
         let effects = self.mix_properties(line, &mut f)?;
         let bus = Bus {
-            id: BusId(self.id()),
+            id: BusId(self.id(line)),
             name,
             muted: f.flag("mute")?,
             mix: mix(&mut f)?,

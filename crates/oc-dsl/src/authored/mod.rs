@@ -702,7 +702,7 @@ pub use resolve::*;
 mod read;
 mod syntax;
 pub use read::{parse, parse_document, parse_with_limits};
-pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree};
+pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
 pub use write::serialize;
 
@@ -738,3 +738,6 @@ mod window;
 pub use window::WindowError;
 pub mod lowering;
 pub mod ops;
+pub mod validation;
+/// Combined source warning and semantic diagnostic budget per document.
+pub const MAX_DIAGNOSTICS: usize = 4096;

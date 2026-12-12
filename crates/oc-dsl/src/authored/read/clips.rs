@@ -19,7 +19,7 @@ impl Reader {
             }
         }
         let row = TrackRow {
-            id: TrackId(self.id()),
+            id: TrackId(self.id(line)),
             name,
             color: f.get("color", quoted)?,
             muted: f.flag("mute")?,
@@ -40,20 +40,20 @@ impl Reader {
             rest.trim()
         } else {
             head.split_once(char::is_whitespace)
-                .ok_or_else(|| expected(head, "an inline clip range"))?
+                .ok_or_else(|| Issue(head, D::MissingRange))?
                 .1
                 .trim()
         };
         let parts = split(rest, ',');
         let [symbol, range] = split(parts[0], ' ')
             .try_into()
-            .map_err(|_| expected(parts[0], "a clip name and pass range"))?;
+            .map_err(|_| Issue(parts[0], D::MissingRange))?;
         let pass = self.range(range)?;
         let mut f = Fields::default();
         for part in &parts[1..] {
             f.add(part)?
         }
-        let id = PlacementId(self.id());
+        let id = PlacementId(self.id(line));
         let label = f.get("name", name)?;
         if let Some(n) = &label
             && self.placements.insert(n.clone(), id).is_some()
@@ -168,6 +168,7 @@ impl Reader {
             f.finish()?;
             let instruments = self.instruments(step, rows)?;
             return self.definition(
+                line,
                 symbol,
                 n,
                 authored_length,
@@ -176,11 +177,12 @@ impl Reader {
             );
         };
         f.finish()?;
-        self.definition(symbol, n, authored_length, color, content)
+        self.definition(line, symbol, n, authored_length, color, content)
     }
 
     fn definition<'s>(
         &mut self,
+        line: &Line,
         symbol: &'s str,
         name: String,
         authored_length: Option<Rational>,
@@ -188,7 +190,7 @@ impl Reader {
         content: ClipContent,
     ) -> Read<'s, ClipDefinition> {
         let clip = ClipDefinition {
-            id: ClipId(self.id()),
+            id: ClipId(self.id(line)),
             name,
             color,
             authored_length,
@@ -242,7 +244,7 @@ impl Reader {
             match split(head, '.').as_slice() {
                 [n] => {
                     let n = name(n)?;
-                    let id = InstrumentId(self.id());
+                    let id = InstrumentId(self.id(row));
                     if names.insert(n.clone(), id).is_some() {
                         return Err(duplicate(head));
                     }
@@ -279,7 +281,7 @@ impl Reader {
                     }
                     f.finish()?;
                     outputs.push(ExplicitOutputConfiguration {
-                        id: OutputConfigurationId(self.id()),
+                        id: OutputConfigurationId(self.id(row)),
                         instrument,
                         selector,
                         mix,

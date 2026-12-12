@@ -65,3 +65,6 @@ mod clip_lowering;
 
 #[path = "suite/clip_ops.rs"]
 mod clip_ops;
+
+#[path = "suite/validate_authored.rs"]
+mod validate_authored;
