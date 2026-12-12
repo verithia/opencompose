@@ -4489,43 +4489,42 @@ fn parse_bend_event(pair: Pair) -> Result<ControllerKind, ParseError> {
                 value: PitchBendValue::Raw { value: raw as i16 },
             })
         }
-        _ => {
-            let text = value.as_str();
-            let number = text.strip_suffix("st").ok_or_else(|| ParseError::Syntax {
-                line,
-                col,
-                message: "bend uses semitones with the `st` unit; write e.g. `bend -2st` or `bend raw=-2048`".into(),
-            })?;
-            let semitones = number.parse::<f64>().map_err(|_| ParseError::Syntax {
-                line,
-                col,
-                message: format!(
-                    "bend semitone value `{text}` is not a number; write e.g. `bend -2st`"
-                ),
-            })?;
-            if !semitones.is_finite() {
-                return Err(ParseError::Syntax {
-                    line,
-                    col,
-                    message: format!("bend semitone value `{text}` must be finite"),
-                });
-            }
-            if semitones.abs() > oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES {
-                return Err(ParseError::Syntax {
-                    line,
-                    col,
-                    message: format!(
-                        "bend value `{text}` is outside the supported range -{}st..={}st",
-                        oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES,
-                        oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES
-                    ),
-                });
-            }
-            Ok(ControllerKind::PitchBend {
-                value: PitchBendValue::Semitones { semitones },
-            })
-        }
+        _ => Ok(ControllerKind::PitchBend {
+            value: PitchBendValue::Semitones {
+                semitones: parse_bend_amount(&value)?.semitones(),
+            },
+        }),
     }
+}
+
+fn parse_bend_amount(value: &Pair<'_>) -> Result<crate::controller::BendInterval, ParseError> {
+    use crate::controller::BendInterval;
+    let (line, col) = value.line_col();
+    let text = value.as_str().trim_end();
+    let invalid = || ParseError::InvalidBendAmount {
+        line,
+        col,
+        value: text.into(),
+    };
+    OcpParser::parse(Rule::bend_interval, text).map_err(|_| invalid())?;
+    let interval = if let Some(number) = text.strip_suffix("st") {
+        BendInterval::from_semitones(number.parse().map_err(|_| invalid())?)
+    } else {
+        let number = text.strip_suffix("ct").ok_or_else(invalid)?;
+        BendInterval::from_cents(number.parse().map_err(|_| invalid())?)
+    };
+    if interval.semitones().abs() > oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES {
+        return Err(ParseError::Syntax {
+            line,
+            col,
+            message: format!(
+                "bend value `{text}` is outside the supported range -{}st..={}st",
+                oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES,
+                oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES
+            ),
+        });
+    }
+    Ok(interval)
 }
 
 fn parse_pressure_event(pair: Pair) -> Result<ControllerKind, ParseError> {
@@ -5741,11 +5740,12 @@ fn parse_automation(pair: Pair, env: &ParseEnv) -> Result<AutomationLane, ParseE
                 value_mapping = Some(mapping);
             }
             Rule::automation_points => {
+                let pitch_bend = crate::automation::is_pitch_bend_lane(&param);
                 for point in inner
                     .into_inner()
                     .filter(|point| point.as_rule() == Rule::automation_point)
                 {
-                    points.push(parse_automation_point(point, env)?);
+                    points.push(parse_automation_point(point, env, pitch_bend)?);
                 }
             }
             _ => {}
@@ -6067,13 +6067,30 @@ fn parse_control_link_target(pair: Pair) -> Result<ControlLinkTarget, ParseError
 // Bus, Master, Section
 // ============================================================================
 
-fn parse_automation_point(pair: Pair, env: &ParseEnv) -> Result<AutomationPoint, ParseError> {
+fn parse_automation_point(
+    pair: Pair,
+    env: &ParseEnv,
+    pitch_bend: bool,
+) -> Result<AutomationPoint, ParseError> {
     let mut parts = pair.into_inner();
     let position_pair = parts.next().unwrap();
     let position = parse_position_expr_pair(&position_pair, PositionContext::Project, Some(env))?;
+    let token = parts.next().unwrap();
+    let value = if pitch_bend {
+        parse_bend_amount(&token)?.point()
+    } else if token.as_rule() == Rule::automation_semitones {
+        let (line, col) = token.line_col();
+        return Err(ParseError::Syntax {
+            line,
+            col,
+            message: "st requires a pitch-bend lane".into(),
+        });
+    } else {
+        parse_param_value(token)
+    };
     let mut point = AutomationPoint {
         position,
-        value: parse_param_value(parts.next().unwrap()),
+        value,
         curve: Curve::Linear,
         tension: None,
         curvature: None,
@@ -6187,7 +6204,7 @@ fn parse_gain_automation(pair: Pair, env: &ParseEnv) -> Result<GainAutomation, P
                     .into_inner()
                     .filter(|point| point.as_rule() == Rule::automation_point)
                 {
-                    points.push(parse_automation_point(point, env)?);
+                    points.push(parse_automation_point(point, env, false)?);
                 }
             }
             _ => {}

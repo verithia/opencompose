@@ -17,6 +17,8 @@ use oc_device_schema::midi::{
 pub enum ControlValueError {
     /// Percentage is non-finite or outside 0%..=100%.
     PercentOutsideRange,
+    /// A channel pitch lane carries musical intervals exclusively.
+    MissingPitchUnit,
     /// Bend amount is not finite.
     NonFiniteBend,
     /// Bend range is outside the supported positive semitone domain.
@@ -31,6 +33,7 @@ impl std::fmt::Display for ControlValueError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PercentOutsideRange => formatter.write_str("percentage is outside 0%..=100%"),
+            Self::MissingPitchUnit => formatter.write_str("write a pitch interval with st or ct"),
             Self::NonFiniteBend => formatter.write_str("bend semitones must be finite"),
             Self::BendRangeOutsideRange => write!(
                 formatter,
@@ -44,6 +47,48 @@ impl std::fmt::Display for ControlValueError {
 }
 
 impl std::error::Error for ControlValueError {}
+
+/// Musical pitch displacement, independent of a receiver's wheel sensitivity.
+/// The automation AST stores this as an explicit cent value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BendInterval(f64);
+
+impl BendInterval {
+    pub fn from_cents(cents: f64) -> Self {
+        Self(cents)
+    }
+
+    pub fn from_semitones(semitones: f64) -> Self {
+        Self(semitones * 100.0)
+    }
+
+    pub fn from_wire(wheel: i16, range: f64) -> Self {
+        Self::from_semitones(raw_bend_to_semitones(wheel, range))
+    }
+
+    pub fn from_point(value: &crate::ast::ParamValue) -> Result<Self, ControlValueError> {
+        match value {
+            crate::ast::ParamValue::Cents(cents) => Ok(Self::from_cents(*cents)),
+            _ => Err(ControlValueError::MissingPitchUnit),
+        }
+    }
+
+    pub fn point(self) -> crate::ast::ParamValue {
+        crate::ast::ParamValue::Cents(self.0)
+    }
+
+    pub fn semitones(self) -> f64 {
+        self.0 / 100.0
+    }
+
+    pub fn validate(self, range: f64) -> Result<(), ControlValueError> {
+        check_bend_range(self.semitones(), range)
+    }
+
+    pub fn to_wire(self, range: f64) -> Result<i16, ControlValueError> {
+        semitones_to_raw_bend(self.semitones(), range)
+    }
+}
 
 /// Convert a controller percentage to its 7-bit value, rounding once.
 ///
@@ -63,6 +108,13 @@ pub fn percent_to_7bit(percent: f64) -> Result<u8, ControlValueError> {
 ///
 /// Mirrors the MIDI wire convention: positive full scale saturates at 8191.
 pub fn semitones_to_raw_bend(semitones: f64, range: f64) -> Result<i16, ControlValueError> {
+    check_bend_range(semitones, range)?;
+    Ok(oc_device_schema::midi::semitones_to_pitch_bend(
+        semitones, range,
+    ))
+}
+
+fn check_bend_range(semitones: f64, range: f64) -> Result<(), ControlValueError> {
     if !semitones.is_finite() {
         return Err(ControlValueError::NonFiniteBend);
     }
@@ -72,9 +124,7 @@ pub fn semitones_to_raw_bend(semitones: f64, range: f64) -> Result<i16, ControlV
     if semitones.abs() > range + 1e-9 {
         return Err(ControlValueError::BendOutsideRange);
     }
-    Ok(oc_device_schema::midi::semitones_to_pitch_bend(
-        semitones, range,
-    ))
+    Ok(())
 }
 
 /// Convert a raw signed 14-bit bend to semitones for `range`.

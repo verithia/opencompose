@@ -14,6 +14,15 @@ pub enum ParseError {
         message: String,
     },
 
+    #[error(
+        "Invalid pitch bend '{value}' at line {line}, column {col}. Write an amount with st or ct, including zero (e.g. -2st, 50ct or 0ct)."
+    )]
+    InvalidBendAmount {
+        line: usize,
+        col: usize,
+        value: String,
+    },
+
     #[error("Unexpected token: expected {expected}, found '{found}'")]
     UnexpectedToken {
         expected: String,
@@ -302,6 +311,14 @@ pub enum ValidationError {
 
     #[error("Effect parameter '{param}' has invalid value for effect type '{effect}'")]
     InvalidEffectParam { effect: String, param: String },
+
+    #[error("Invalid bend in {owner}, point {point} (range ±{range}st). {reason}")]
+    InvalidBendPoint {
+        owner: String,
+        point: usize,
+        range: f64,
+        reason: crate::controller::ControlValueError,
+    },
 
     #[error("Invalid automation lane '{lane}' in {owner}: {reason}")]
     InvalidAutomationLane {

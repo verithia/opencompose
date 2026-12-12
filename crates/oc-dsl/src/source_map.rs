@@ -90,6 +90,10 @@ pub enum SourcePart {
         kind: ReferenceKind,
         occurrence: usize,
     },
+    PitchBendPoint {
+        lane: usize,
+        point: usize,
+    },
     Controller {
         container: EventContainer,
         index: usize,

@@ -115,8 +115,13 @@ pub fn resolve_preset(definitions: &[PresetDef], name: &str) -> Result<PresetDef
 ///
 /// This is the single resolution point shared by validation and MIDI export.
 pub fn bend_range_semitones(definitions: &[PresetDef], preset_name: Option<&str>) -> f64 {
-    preset_name
-        .and_then(|name| resolve_preset(definitions, name).ok())
+    let preset = preset_name.and_then(|name| resolve_preset(definitions, name).ok());
+    resolved_bend_range_semitones(preset.as_ref())
+}
+
+/// Read a prepared preset without repeating inheritance resolution.
+pub fn resolved_bend_range_semitones(preset: Option<&PresetDef>) -> f64 {
+    preset
         .and_then(|preset| preset.bend_range)
         .filter(|range| {
             range.is_finite()

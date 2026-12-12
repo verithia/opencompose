@@ -1154,7 +1154,10 @@ automation_point = {
 }
 
 // An attribute keyword is never the point value, so `1:2=curve` can name one.
-automation_point_value = _{ !(("curve" | "tension" | "curvature") ~ "=") ~ param_value }
+automation_point_value = _{ !(("curve" | "tension" | "curvature") ~ "=") ~ (automation_semitones | param_value) }
+// Only pitch-bend lanes admit semitones. Keep generic parameters independent.
+automation_semitones = @{ signed_number ~ "st" ~ unit_end }
+bend_interval = @{ signed_number ~ ("st" | "ct") ~ EOI }
 
 // === Bus ===
 

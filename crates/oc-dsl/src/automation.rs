@@ -31,6 +31,11 @@ impl AutomationLane {
     }
 }
 
+/// Channel pitch-bend controls share a unit domain across all adapters.
+pub fn is_pitch_bend_lane(param: &str) -> bool {
+    !param.contains('.') && matches!(normalize_param_name(param).as_str(), "pitchbend" | "bend")
+}
+
 /// Lane name → MIDI controller the interpreter sends for an expression control.
 pub fn expression_param_to_cc(param: &str) -> Option<u8> {
     match normalize_param_name(param).as_str() {

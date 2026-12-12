@@ -2184,6 +2184,30 @@ fn validate_track(
             });
         }
     }
+    for (lane, automation) in track.automation().enumerate() {
+        if !crate::automation::is_pitch_bend_lane(&automation.param) {
+            continue;
+        }
+        for (point, anchor) in automation.points.iter().enumerate() {
+            if let Err(reason) = crate::controller::BendInterval::from_point(&anchor.value)
+                .and_then(|interval| interval.validate(source_controls.bend_range))
+            {
+                emissions.push(
+                    errors,
+                    ValidationError::InvalidBendPoint {
+                        owner: track.name.clone(),
+                        point,
+                        range: source_controls.bend_range,
+                        reason,
+                    },
+                    SourceSubject {
+                        owner,
+                        part: SourcePart::PitchBendPoint { lane, point },
+                    },
+                );
+            }
+        }
+    }
     validate_automation_lanes(
         track.automation(),
         &track.effects,
@@ -3228,7 +3252,7 @@ fn synth_controls(project: &Project, track: &Track) -> Option<SynthControls> {
 /// Why a control lane on a built-in synth track cannot sound.
 fn synth_lane_reason(lane: &AutomationLane, synth: &SynthControls) -> Option<String> {
     let normalized = crate::automation::normalize_param_name(&lane.param);
-    if matches!(normalized.as_str(), "pitchbend" | "bend") {
+    if crate::automation::is_pitch_bend_lane(&lane.param) {
         return None;
     }
     if crate::automation::decode_plugin_automation_param(&lane.param).is_some() {
@@ -7216,8 +7240,9 @@ mod tests {
             "pitch_bend",
             "pluginparam_66696c7465722e6375746f6666",
         ] {
+            let unit = if lane == "pitch_bend" { "st" } else { "" };
             let project = crate::parse(&format!(
-                "@project\n  tempo: 120\n@track lead | instrument: synth/lead_square\n  automation: {lane} {{1:1=0.2, 3:1=0.8}}\n"
+                "@project\n  tempo: 120\n@track lead | instrument: synth/lead_square\n  automation: {lane} {{1:1=0.2{unit}, 3:1=0.8{unit}}}\n"
             ))
             .unwrap();
             assert!(

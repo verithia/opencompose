@@ -630,11 +630,6 @@ fn malformed_controller_lines_are_located_and_never_panic() {
             "poly pressure note `200` is outside MIDI 0..=127",
         ),
         (
-            "bend 3",
-            10,
-            "bend uses semitones with the `st` unit; write e.g. `bend -2st` or `bend raw=-2048`",
-        ),
-        (
             "bend 200st",
             10,
             "bend value `200st` is outside the supported range -96st..=96st",
@@ -934,4 +929,107 @@ fn controller_end_checks_are_located_for_phrases_patterns_and_pattern_defs() {
             .unwrap_or_else(|| panic!("pattern-def end diagnostic missing for {source}"));
         assert!(diagnostic.locate(&document).is_some(), "{source}");
     }
+}
+
+#[test]
+fn musical_bend_units_share_one_interval_and_round_trip() {
+    for (value, cents) in [
+        ("1st", 100.0),
+        ("+0.5st", 50.0),
+        ("50ct", 50.0),
+        ("-25ct", -25.0),
+        ("-2st", -200.0),
+        ("0st", 0.0),
+        ("0ct", 0.0),
+    ] {
+        let source = phrase_source(&format!(
+            "@0 bend {value}\n    @1 bend raw=4096\n  automation: volume {{1:1=1}}\n  automation: pitch_bend {{1:1={value}}}"
+        ));
+        let (project, text) = round_trip(&source);
+        validate(&project).unwrap();
+        let lane = project.tracks[0].automation_lane(1).unwrap();
+        assert_eq!(lane.points[0].value, oc_dsl::ast::ParamValue::Cents(cents));
+        assert_eq!(
+            controllers(&project)[0].kind,
+            ControllerKind::PitchBend {
+                value: PitchBendValue::Semitones {
+                    semitones: cents / 100.0
+                },
+            }
+        );
+        assert_eq!(
+            controllers(&project)[1].kind,
+            ControllerKind::PitchBend {
+                value: PitchBendValue::Raw { value: 4096 },
+            }
+        );
+        assert!(text.contains(&format!("1:1={cents}ct")), "{text}");
+    }
+    assert!(parse(&phrase_source("C4 q\n  automation: volume {1:1=1st}")).is_err());
+}
+
+#[test]
+fn bend_amounts_require_an_attached_unit_even_at_zero() {
+    for token in ["1 ct", "音分"] {
+        assert!(parse(&phrase_source(&format!("bend {token}"))).is_err());
+        assert!(
+            parse(&phrase_source(&format!(
+                "C4 q\n  automation: pitch_bend {{1:1={token}}}"
+            )))
+            .is_err()
+        );
+    }
+    for token in ["1", "0", "-0.5", "3", "50%", "invalid"] {
+        for (source, expected) in [
+            (phrase_source(&format!("bend {token}")), (5, 10)),
+            (
+                phrase_source(&format!("C4 q\n  automation: pitch_bend {{1:1={token}}}")),
+                (6, 31),
+            ),
+            (
+                phrase_source(&format!("C4 q\n  automation: bend {{1:1={token}}}")),
+                (6, 25),
+            ),
+        ] {
+            let error = parse(&source).unwrap_err();
+            assert!(
+                matches!(error, ParseError::InvalidBendAmount {line, col, ..} if (line,col)==expected),
+                "{source} {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bend_points_validate_typed_units_and_resolved_preset_bounds_at_the_value() {
+    let source = "@project\n@preset root | source: builtin, plugin: \"builtin.open_synth\", bend_range: 2.5\n@preset child | extends: root\n@track t | preset: child, instrument: synth/lead\n  automation: volume {1:1=1}\n  automation: pitch_bend {1:1=-2.5st, 1:2=251ct}\n";
+    let document = parse_document(source, Default::default()).unwrap();
+    let errors = document.validation_diagnostics();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(matches!(
+        errors[0].error,
+        ValidationError::InvalidBendPoint {
+            point: 1,
+            range: 2.5,
+            reason: ControlValueError::BendOutsideRange,
+            ..
+        }
+    ));
+    assert_eq!(
+        errors[0].locate(&document),
+        Some((
+            6,
+            source.lines().last().unwrap().find("251ct").unwrap() as u32 + 1
+        ))
+    );
+    let mut project = parse(&source).unwrap();
+    project.tracks[0].automation_lane_mut(1).unwrap().points[1].value =
+        oc_dsl::ast::ParamValue::Number(0.0);
+    assert!(matches!(
+        validate(&project).unwrap_err().as_slice(),
+        [ValidationError::InvalidBendPoint {
+            reason: ControlValueError::MissingPitchUnit,
+            ..
+        }]
+    ));
 }

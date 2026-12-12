@@ -284,6 +284,7 @@ impl<'a> Recorder<'a> {
         let mut phrases = 0;
         let mut patterns = 0;
         let mut inline_patterns = 0;
+        let mut lane = 0;
         for child in block.clone().into_inner() {
             let content = if child.as_rule() == Rule::track_content {
                 child
@@ -294,6 +295,25 @@ impl<'a> Recorder<'a> {
                 continue;
             };
             match inner.as_rule() {
+                Rule::automation_line => {
+                    let mut parts = inner.into_inner();
+                    if parts.next().is_some_and(|target| {
+                        crate::automation::is_pitch_bend_lane(target.as_str())
+                    }) && let Some(points) =
+                        parts.find(|part| part.as_rule() == Rule::automation_points)
+                    {
+                        for (point, anchor) in points.into_inner().enumerate() {
+                            if let Some(value) = anchor.into_inner().nth(1) {
+                                self.insert(
+                                    owner,
+                                    SourcePart::PitchBendPoint { lane, point },
+                                    &value,
+                                );
+                            }
+                        }
+                    }
+                    lane += 1;
+                }
                 Rule::phrase_block => {
                     self.record_phrase_like(owner, EventContainer::Phrase, phrases, &inner);
                     phrases += 1;
