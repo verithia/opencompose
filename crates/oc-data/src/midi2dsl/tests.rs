@@ -648,3 +648,46 @@ fn unconfigured_channels_reopen_the_complete_default_patch_with_indexed_controls
         oc_dsl::authored::PresetSource::Device { program: None, .. }
     ));
 }
+
+#[test]
+fn nested_midi_inputs_keep_distinct_pairs_and_refuse_colliding_extensions() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "oc-nested-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let input = root.join("input");
+    let output = root.join("pairs");
+    for (dir, note) in [("a", 60), ("b", 64)] {
+        fs::create_dir_all(input.join(dir)).unwrap();
+        let bytes = fixture(
+            480,
+            Format::SingleTrack,
+            vec![vec![(0, on(0, note, 96)), (480, off(0, note))]],
+        );
+        fs::write(input.join(dir).join("song.mid"), bytes).unwrap();
+    }
+    let run =
+        || crate::pipeline::process_directory(&input, &output, &root.join("unused.sf2"), 48000);
+    let results = run();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.success), "{results:?}");
+    for (kind, ext) in [("ocp", "ocp"), ("wav", "wav")] {
+        let path = |dir: &str| output.join(kind).join(dir).join(format!("song.{ext}"));
+        assert!(fs::read(path("a")).unwrap() != fs::read(path("b")).unwrap());
+    }
+    fs::write(input.join("a/song.midi"), b"invalid").unwrap();
+    let previous = fs::read(output.join("ocp/a/song.ocp")).unwrap();
+    let results = run();
+    assert_eq!(
+        results.iter().filter(|r| r.success).count(),
+        1,
+        "{results:?}"
+    );
+    assert_eq!(fs::read(output.join("ocp/a/song.ocp")).unwrap(), previous);
+    fs::remove_dir_all(root).unwrap();
+}

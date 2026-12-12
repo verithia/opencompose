@@ -6,6 +6,7 @@ use oc_dsl::authored;
 use oc_engine::render;
 
 use crate::midi2dsl;
+mod pair;
 
 /// Result of processing a single MIDI file
 #[derive(Debug, serde::Serialize)]
@@ -39,20 +40,64 @@ pub fn process_directory(
     // Create output directories
     let ocp_dir = output_dir.join("ocp");
     let wav_dir = output_dir.join("wav");
-    let _ = std::fs::create_dir_all(&ocp_dir);
-    let _ = std::fs::create_dir_all(&wav_dir);
 
     let mut results = Vec::new();
     let total = midi_files.len();
 
+    // Preserve relative input directories in each output tree. Refuse
+    // colliding extensions or case variants before rendering either one.
+    let mut counts = std::collections::HashMap::new();
+    let destination = |path: &Path| {
+        path.strip_prefix(midi_dir)
+            .expect("enumerated input")
+            .with_extension("ocp")
+    };
+    let key = |file: &Path| file.to_string_lossy().to_lowercase();
+    for file in &midi_files {
+        *counts.entry(key(&destination(file))).or_insert(0usize) += 1;
+    }
     for (i, midi_path) in midi_files.iter().enumerate() {
         let stem = midi_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
 
-        let ocp_path = ocp_dir.join(format!("{}.ocp", stem));
-        let wav_path = wav_dir.join(format!("{}.wav", stem));
+        let relative = destination(midi_path);
+        let ocp_path = ocp_dir.join(&relative);
+        let wav_path = wav_dir.join(relative.with_extension("wav"));
+        let prepare = || {
+            if counts[&key(&relative)] != 1 {
+                return Err("Duplicate MIDI destination".to_string());
+            }
+            std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+            for target in [&ocp_path, &wav_path] {
+                let mut dir = output_dir.to_owned();
+                let child = target.strip_prefix(output_dir).expect("constructed output");
+                for component in child.parent().expect("output folder").iter() {
+                    dir.push(component);
+                    match std::fs::create_dir(&dir) {
+                        Ok(()) => {}
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::AlreadyExists
+                                && dir.symlink_metadata().is_ok_and(|m| m.is_dir()) => {}
+                        Err(e) => return Err(format!("Output folder {}: {e}", dir.display())),
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = prepare() {
+            results.push(ProcessResult {
+                midi_path: midi_path.display().to_string(),
+                ocp_path: ocp_path.display().to_string(),
+                wav_path: wav_path.display().to_string(),
+                success: false,
+                error: Some(error),
+                tracks: 0,
+                import_summary: None,
+            });
+            continue;
+        }
 
         print!("[{}/{}] {} ... ", i + 1, total, stem);
 
@@ -131,68 +176,28 @@ pub fn process_single(
     // The text and training audio describe the same reopened document.
     let ocp_text = authored::serialize(&document);
 
-    // Do not publish the project until audio conversion has succeeded.
-    // A sibling, create-new file preserves the old document on refusal.
-    if let Err(error) = render_pair(
-        &project,
-        &ocp_text,
+    if let Err(error) = pair::publish(
+        midi_path,
+        soundfont_path,
         ocp_path,
         wav_path,
-        soundfont_path,
-        sample_rate,
+        |project_path, audio_path| {
+            std::fs::write(project_path, ocp_text.as_bytes())
+                .map_err(|e| format!("Write .ocp: {e}"))?;
+            render::render_to_wav(
+                &project,
+                soundfont_path,
+                audio_path,
+                oc_engine::encode::EncodeSpec::for_project(&project, sample_rate),
+            )
+            .map_err(|e| format!("Render: {e}"))?;
+            Ok(())
+        },
     ) {
         result.error = Some(error);
         return result;
     }
     result.success = true;
-    result
-}
-
-fn render_pair(
-    project: &oc_dsl::ast::Project,
-    text: &str,
-    ocp_path: &Path,
-    wav_path: &Path,
-    soundfont_path: &Path,
-    sample_rate: u32,
-) -> Result<(), String> {
-    use std::{
-        fs,
-        io::Write,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    if ocp_path == wav_path
-        || ocp_path
-            .symlink_metadata()
-            .is_ok_and(|m| !m.is_file() || m.permissions().readonly())
-    {
-        return Err("Expected a distinct writable project file".into());
-    }
-    let stage = ocp_path.with_file_name(format!(
-        ".ocp-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut output = fs::File::create_new(&stage).map_err(|e| format!("Stage .ocp: {e}"))?;
-    let result = (|| {
-        output
-            .write_all(text.as_bytes())
-            .and_then(|()| output.sync_all())
-            .map_err(|e| format!("Write .ocp: {e}"))?;
-        drop(output);
-        render::render_to_wav(
-            project,
-            soundfont_path,
-            wav_path,
-            oc_engine::encode::EncodeSpec::for_project(project, sample_rate),
-        )
-        .map_err(|e| format!("Render: {e}"))?;
-        fs::rename(&stage, ocp_path).map_err(|e| format!("Publish .ocp: {e}"))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(stage);
-    }
     result
 }
 
@@ -202,6 +207,9 @@ fn find_midi_files(dir: &Path) -> Vec<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            if path.is_symlink() {
+                continue;
+            }
             if path.is_dir() {
                 files.extend(find_midi_files(&path));
             } else if let Some(ext) = path.extension() {
