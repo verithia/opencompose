@@ -508,6 +508,8 @@ struct Context<'a> {
     presets: HashMap<&'a str, &'a PresetDefinition>,
     clips: HashMap<&'a str, &'a ClipDefinition>,
     entries: HashMap<Key<'a>, &'a InstrumentDefinition>,
+    pad_notes: HashMap<PresetId, HashMap<&'a str, &'a Pitch>>,
+    placements: HashMap<&'a str, &'a Placement>,
     buses: HashMap<&'a str, &'a Bus>,
     ports: HashMap<PresetId, Vec<OutputPortDeclaration>>,
     active: HashSet<ClipId>,
@@ -539,6 +541,8 @@ fn run(project: &Project, caps: &Capabilities, document: Option<&Document>) -> V
         active: HashSet::new(),
         local: HashSet::new(),
         entries: HashMap::new(),
+        pad_notes: HashMap::new(),
+        placements: HashMap::new(),
         mixes: HashMap::new(),
     };
     let result = context

@@ -229,14 +229,7 @@ impl<'a> Context<'a> {
             })
         };
         let scoped = if let Some(RouteScope::Placement(n)) = &route.scope {
-            Some(
-                self.project
-                    .tracks
-                    .iter()
-                    .flat_map(|t| &t.placements)
-                    .find(|p| p.name.as_ref() == Some(n))
-                    .ok_or_else(bad)?,
-            )
+            Some(*self.placements.get(n.as_str()).ok_or_else(bad)?)
         } else {
             None
         };

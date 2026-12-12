@@ -1021,3 +1021,30 @@ fn indexed_synth_paths_bind_in_patches_and_automation() {
 
 #[path = "validate_synth.rs"]
 mod synth;
+
+#[test]
+fn duplicate_pads_preserve_the_first_mapping_per_kit() {
+    let text = "@kit drums\n  pad kick | note: C4\n  pad kick | note: G9\n@kit other\n  pad kick | note: G9\n@clip beat\n  - d | preset: drums, transpose: 1st\n    kick q";
+    one(
+        text,
+        "authored.duplicate_name",
+        "drums",
+        "pad kick | note: G9",
+    );
+}
+
+#[test]
+fn route_scope_resolves_the_named_placement_and_its_clip() {
+    let prefix = "@preset p | source: builtin\n  effects:\n    - compression: ratio=2:1\n@clip c\n  - i | preset: p\n    C4 q\n@clip d | sample: \"sample.wav\"\n@track t\n  clip: d [0 - 1], name: wrong\n  clip: c [1 - 2], name: right\n";
+    for scope in ["wrong", "missing", "right"] {
+        let route = format!("clip(c).i.out(main).fx1.sidechain1: {{scope: placement({scope})}}");
+        let text = format!("{prefix}@bus b | routes: [{route}]");
+        if scope == "right" {
+            let doc = parse_document(&text).unwrap();
+            assert!(validate(&doc).is_empty());
+            assert!(doc.project.validate().is_empty());
+        } else {
+            one(&text, "authored.unknown_route", "b", &route);
+        }
+    }
+}

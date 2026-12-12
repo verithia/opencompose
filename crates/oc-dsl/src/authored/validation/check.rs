@@ -117,6 +117,9 @@ impl<'a> Context<'a> {
         let clock = Clock::new(&self.project.properties()).ok();
         for t in &self.project.tracks {
             for p in &t.placements {
+                if let Some(name) = &p.name {
+                    self.placements.entry(name).or_insert(p);
+                }
                 let site = r.site(p.id.0, &t.name);
                 let id = match &p.content {
                     PlacedContent::Inline(c) => c.id,
@@ -221,18 +224,26 @@ impl<'a> Context<'a> {
         };
         match &p.source {
             PresetSource::Kit { pads, layers, .. } => {
-                let mut names = HashSet::new();
+                let mut notes = HashMap::new();
                 let mut ports = vec![main];
                 let lines = r.line(p.id.0).map_or(&[][..], |l| l.children.as_slice());
                 let mut rows = lines.iter().filter(|l| l.text.starts_with("pad "));
                 for pad in pads {
-                    duplicate(
-                        &mut names,
-                        site.at(rows.next().map(|l| l.span)),
-                        &pad.name,
-                        "pad",
-                        r,
-                    )?;
+                    let at = site.at(rows.next().map(|l| l.span));
+                    match notes.entry(pad.name.as_str()) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(&pad.note);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {
+                            r.issue(
+                                at,
+                                F::DuplicateName {
+                                    namespace: "pad",
+                                    name: pad.name.clone(),
+                                },
+                            )?;
+                        }
+                    }
                     ports.push(OutputPortDeclaration {
                         number: ports.len() as u32 + 1,
                         name: Some(pad.name.clone()),
@@ -241,10 +252,11 @@ impl<'a> Context<'a> {
                 let mut rows = lines.iter().filter(|l| l.text.starts_with("layer "));
                 for layer in layers {
                     let span = rows.next().map(|l| l.span);
-                    if !names.contains(layer.pad.as_str()) {
+                    if !notes.contains_key(layer.pad.as_str()) {
                         r.issue(site.at(span), unknown_pad(p, pads, &layer.pad))?;
                     }
                 }
+                self.pad_notes.insert(p.id, notes);
                 self.ports.insert(p.id, ports);
             }
             PresetSource::Device {
@@ -399,7 +411,7 @@ impl<'a> Context<'a> {
                 )?;
                 continue;
             };
-            events(d, p, site, r)?;
+            events(d, p, self.pad_notes.get(&p.id), site, r)?;
             let aux = outputs.remove(&d.id).unwrap_or_default();
             if (d.main_mix.is_some() || aux.is_empty())
                 && let Some(port) = self.selected(p, &OutputSelector::Main, site, r)?
@@ -441,7 +453,13 @@ fn unknown_pad(p: &PresetDefinition, pads: &[Pad], pad: &str) -> FindingKind {
     }
 }
 
-fn events(d: &InstrumentDefinition, p: &PresetDefinition, site: Site, r: &mut Report) -> Check {
+fn events(
+    d: &InstrumentDefinition,
+    p: &PresetDefinition,
+    notes: Option<&HashMap<&str, &Pitch>>,
+    site: Site,
+    r: &mut Report,
+) -> Check {
     let pads = match &p.source {
         PresetSource::Kit { pads, .. } => pads.as_slice(),
         _ => &[],
@@ -469,8 +487,8 @@ fn events(d: &InstrumentDefinition, p: &PresetDefinition, site: Site, r: &mut Re
             EventKind::Hits { pads: targets, .. } => {
                 hits = Some(at);
                 for pad in targets {
-                    if let Some(mapped) = pads.iter().find(|v| v.name == *pad) {
-                        bad |= outside(&mapped.note);
+                    if let Some(note) = notes.and_then(|map| map.get(pad.as_str())) {
+                        bad |= outside(note);
                     } else {
                         r.issue(at, unknown_pad(p, pads, pad))?;
                     }
