@@ -2899,8 +2899,8 @@ pub enum ControlLinkCcArgument {
 impl ControlLinkCcArgument {
     pub fn range(self) -> std::ops::RangeInclusive<u8> {
         match self {
-            Self::Controller => 0..=127,
-            Self::Channel => 1..=16,
+            Self::Controller => crate::midi::SEVEN_BIT_MIN..=crate::midi::SEVEN_BIT_MAX,
+            Self::Channel => crate::midi::CHANNEL_MIN..=crate::midi::CHANNEL_MAX,
         }
     }
 }
@@ -2915,7 +2915,7 @@ impl std::fmt::Display for ControlLinkCcArgument {
 }
 
 pub(crate) fn default_midi_channel() -> u8 {
-    1
+    crate::midi::DEFAULT_CHANNEL
 }
 
 impl ControlLinkSource {
