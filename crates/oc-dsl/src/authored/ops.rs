@@ -427,7 +427,7 @@ fn inline_copy_allowance_counts_the_whole_gesture() {
 #[cfg(test)]
 #[test]
 fn scoped_detector_renames_share_the_gesture_copy_allowance() {
-    let p=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip song\n  - x | preset: p\n    A4 q\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]\n@bus c | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]\n@track t\n  clip: song [0 - 1], name: a").unwrap();
+    let p=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - compression: ratio=2:1\n@clip song\n  - x | preset: p\n    A4 q\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]\n@bus c | routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}]\n@track t\n  clip: song [0 - 1], name: a").unwrap();
     let clip_bytes = serde_json::to_vec(&p.clips[0]).unwrap().len();
     let name = "copy";
     let bytes = serde_json::to_vec(name).unwrap().len();
