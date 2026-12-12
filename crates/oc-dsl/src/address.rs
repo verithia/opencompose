@@ -1801,7 +1801,7 @@ pub(crate) fn port_selector(input: &str) -> Result<OutputSelector, AddressParseE
     let wrapped = format!("out({input})");
     let mut cursor = Cursor::new(&wrapped);
     let result = cursor.parse_output_selector()?;
-    check_trailing(&mut cursor)?;
+    check_trailing(&cursor)?;
     Ok(result)
 }
 
@@ -1810,7 +1810,7 @@ pub(crate) fn parameter_identity(input: &str) -> Result<ParameterIdentity, Addre
     let suffix = format!(".{input}");
     let mut cursor = Cursor::new(&suffix);
     let segments = parse_segments(&mut cursor)?;
-    check_trailing(&mut cursor)?;
+    check_trailing(&cursor)?;
     parse_parameter(&segments, 0, ParameterContext::AfterSelector)
 }
 

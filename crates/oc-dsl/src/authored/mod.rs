@@ -629,3 +629,5 @@ pub enum LinkSource {
         channel: MidiChannel,
     },
 }
+mod rename;
+pub use rename::RenameError;

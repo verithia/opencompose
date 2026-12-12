@@ -518,3 +518,52 @@ fn sparse_port_table_never_fabricates_a_port() {
         ));
     }
 }
+
+#[test]
+fn rename_by_identity_updates_references_and_rejects_atomically() {
+    let (mut p, _) = cycle(
+        r#"@clip motif
+  - i | preset: p
+    C4
+@clip fader | automation: clip(motif).i.mix.vol
+  @1 -2dB
+@track t
+  clip: motif [1:1 - 2:1], name: first
+  @clip inline [2:1 - 3:1], name: second | sample: "t.wav"
+    tune: | reference: motif
+@group g | members: [first, second]
+@bus b | routes: [clip(motif).i.out(main).fx1.sidechain1: {scope: placement(first)}]
+@control_source src | from: clip(motif).i.out(main)
+@control_link link | from: src
+  -> target: clip(motif).i.mix.pan, formula: linear
+"#,
+    );
+    let clip = p.clips[0].id;
+    let id = p.tracks[0].placements[0].id;
+    let before = p.clone();
+    assert_eq!(p.rename_clip(clip, "inline"), Err(RenameError::Duplicate));
+    assert_eq!(
+        p.rename_placement(id, "second"),
+        Err(RenameError::Duplicate)
+    );
+    assert_eq!(
+        p.rename_placement(PlacementId(999), "stale"),
+        Err(RenameError::Missing)
+    );
+    assert_eq!(p, before);
+    p.rename_clip(clip, "refrain, one").unwrap();
+    p.rename_placement(id, "first, 🌃").unwrap();
+    assert_eq!(p.revision, 2);
+    assert_eq!(p.clips[0].id, clip);
+    assert_eq!(p.placement_groups[0], before.placement_groups[0]);
+    assert_eq!(p.placement_groups[0].members[0], id);
+    let text = serialize(&p);
+    assert!(!text.contains("motif"));
+    assert!(text.contains("placement(\"first, 🌃\")"));
+    let (fresh, _) = cycle(&text);
+    assert_eq!(fresh.placement_groups, p.placement_groups);
+    assert_eq!(fresh.controls, p.controls);
+    assert_eq!(fresh.tracks, p.tracks);
+    let json = serde_json::to_string(&p).unwrap();
+    assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), p);
+}
