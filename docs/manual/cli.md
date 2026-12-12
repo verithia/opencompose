@@ -136,7 +136,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--reruns N` | Render in N isolated plugin instances and compare the outputs. |
 | `--require-identical` | Fail unless every rerun is byte-identical. |
 | `--pre-roll S` | Silent wall-clock warm-up per plugin instance (0 to 600 s, default 4). |
-| `--stems DIR` | Also write one pre-master file per track and bus, plus `stems.json`. |
+| `--stems DIR` | Write pre-master files for playback channels and buses, plus `stems.json`. |
 | `--stem-bus NAME` | With `--stems`, keep only the named bus stems; repeat it for several buses. The whole graph still runs. |
 | `--no-track-stems` | With `--stems`, leave out the track stems. |
 | `--stem-pre-master` | With `--stems`, also write the signal before the master effects and fader. |
@@ -147,6 +147,11 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--dither`, `--no-dither` | Turn WAV dither on, or off even when the project enables it. |
 | `--resample-quality STEP` | Resampling quality step, 0 (fastest) to 7 (best). |
 | `--report` | Print peak, true peak, RMS, crest and integrated loudness of the rendered file. |
+
+One playlist row can feed several playback channels. Instrument inserts can
+also generate extra bus stems. Use `mix_sum_member` in `stems.json` to choose
+which files to sum and avoid doubling a source and its processed signal.
+Review latency compensation warnings on stderr even when export succeeds.
 
 `--stems` performs a single export pass. You cannot combine it with
 `--reruns`, `--require-identical`, `--per-track-mix` or `--output-gain-db`.

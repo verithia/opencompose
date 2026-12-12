@@ -111,7 +111,9 @@ scripts/docs.sh serve    # the book on http://127.0.0.1:3000
    separate file to compare modulation depth.
 5. Export stems. `ocp render examples/opensynth_showcase.ocp -o /tmp/mix.wav
    --stems /tmp/stems` writes channel and bus signals before master processing,
-   plus a `stems.json` manifest.
+   plus a `stems.json` manifest. For this example, expect three instrument
+   stems and two additional buses for insert processing. Check stderr for
+   latency compensation warnings before combining files.
 
 Next, read [The .ocp file](dsl.md). If you prefer to start in the app, read
 [The window](gui.md).

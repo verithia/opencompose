@@ -79,6 +79,6 @@ scripts/docs.sh serve    # 在 http://127.0.0.1:3000 上提供手册
 2. 渲染。上面的 `ocp render` 会把包含主输出处理的混音离线写成 48 kHz WAV。
 3. 复制示例，在文本编辑器中找出引用 `glass_pad` 的乐器，再查看预设中第一个调制槽的来源和目标。
 4. 改一个数字。调低副本中 `mod.1.amount` 的值，运行 `ocp check` 后把副本渲染到另一文件，比较调制深度。
-5. 导出分轨。`ocp render examples/opensynth_showcase.ocp -o /tmp/mix.wav --stems /tmp/stems` 会写出主输出处理前的通道和总线信号，以及 `stems.json` 清单。
+5. 导出分轨。`ocp render examples/opensynth_showcase.ocp -o /tmp/mix.wav --stems /tmp/stems` 会写出主输出处理前的通道和总线信号，以及 `stems.json` 清单。此例包含三个乐器分轨和两条由插入效果生成的总线分轨。合并文件前请检查 stderr 中的延迟补偿警告。
 
 接下来请读 [.ocp 文件](dsl.md)。如果想先在应用里上手，请读 [主窗口](gui.md)。

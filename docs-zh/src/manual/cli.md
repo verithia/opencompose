@@ -107,7 +107,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--reruns N` | 在 N 个相互隔离的插件实例中渲染并比较输出。 |
 | `--require-identical` | 只要有一次重复渲染的字节不同就失败。 |
 | `--pre-roll S` | 每个插件实例按真实时间静默预热的时长（0 到 600 秒，默认 4）。 |
-| `--stems DIR` | 额外为每条轨道和每条总线写出一个母带前文件，并写出 `stems.json`。 |
+| `--stems DIR` | 为播放通道和总线写出主输出处理前的文件，并写出 `stems.json`。 |
 | `--stem-bus NAME` | 配合 `--stems`，只保留指定总线的分轨；可重复以指定多条总线。整个音频图仍然运行。 |
 | `--no-track-stems` | 配合 `--stems`，不写出轨道分轨。 |
 | `--stem-pre-master` | 配合 `--stems`，另外写出主输出效果器和推子之前的信号。 |
@@ -118,6 +118,8 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--dither`、`--no-dither` | 打开 WAV 抖动；或在工程启用抖动时仍将其关闭。 |
 | `--resample-quality STEP` | 重采样质量档位，0（最快）到 7（最好）。 |
 | `--report` | 输出渲染文件的峰值、真峰值、RMS、峰值因数和综合响度。 |
+
+一个放置行可能对应多个播放通道，乐器的插入效果也可能生成额外的总线分轨。请根据 `stems.json` 的 `mix_sum_member` 选择用来还原混音的分轨，避免把原信号和处理后的信号重复相加。即使导出成功，也请查看 stderr 中的延迟补偿警告。
 
 `--stems` 只做一次导出，不能与 `--reruns`、`--require-identical`、`--per-track-mix` 或 `--output-gain-db` 同时使用。
 
