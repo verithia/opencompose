@@ -930,3 +930,51 @@ fn hosted_values_use_normalized_numbers_or_physical_units() {
         }
     }
 }
+
+#[test]
+fn zero_elapsed_points_require_extent() {
+    for at in ["0s", "0ms", "1s-1000ms", "0q+0s"] {
+        let s = format!("@clip lane | automation: master.vol\n  @{at} 10%");
+        syntax(&s, "authored.missing_extent", "lane");
+        let explicit = s.replace("lane |", "lane | length: 1q,");
+        let mut d = parse_document(&explicit).unwrap();
+        assert!(validate(&d).is_empty());
+        d.project.clips[0].authored_length = None;
+        assert!(matches!(
+            d.project.validate()[0].kind,
+            FindingKind::MissingExtent
+        ));
+    }
+}
+
+#[test]
+fn elapsed_points_are_ordered_before_and_after_placement() {
+    for (first, next) in [
+        ("2s", "1s"),
+        ("1s", "1000ms"),
+        ("2q+1s", "2q+0.5s"),
+        ("3q+1s", "2q+1s"),
+    ] {
+        for placement in ["", "\n@track row\n  clip: lane [0 - 4]"] {
+            let bad = format!("@{next} 20%");
+            let s =
+                format!("@clip lane | automation: master.vol\n  @{first} 10%\n  {bad}{placement}");
+            one(&s, "authored.local_position", "lane", &bad);
+        }
+    }
+    let s = "@clip lane | automation: master.vol\n  @1s 10%\n  @1.5q 20%";
+    assert!(validate(&parse_document(s).unwrap()).is_empty());
+    let placed =
+        |tempo| format!("@project | tempo: {tempo}\n{s}\n@track row\n  clip: lane [0 - 4]");
+    one(&placed(120), "authored.local_position", "lane", "@1.5q 20%");
+    assert!(validate(&parse_document(&placed(60)).unwrap()).is_empty());
+    for s in [
+        "@clip lane | automation: master.vol\n  @0s 10%\n  @1ms 20%",
+        "@clip lane | automation: master.vol, step: q\n  @0.5s 10%\n  20%\n  @3s 30%",
+        "@clip lane | automation: master.vol, length: q\n  @0s 10%",
+    ] {
+        let d = parse_document(s).unwrap();
+        assert!(validate(&d).is_empty());
+        assert!(d.project.validate().is_empty());
+    }
+}

@@ -249,6 +249,8 @@ pub enum FindingKind {
     MixedEvents,
     #[error("transpose exceeds the MIDI pitch range")]
     Transpose,
+    #[error("the clip has no positive extent")]
+    MissingExtent,
     #[error("explicit clip length ends before retained content")]
     ShortLength,
     #[error("invalid placement or placement outside the song")]
@@ -371,6 +373,11 @@ impl Finding {
                 "authored.transpose",
                 Performance,
                 "Keep the transposed pitches within C-1 to G9.",
+            ),
+            MissingExtent => (
+                "authored.missing_extent",
+                Timing,
+                "Give the clip a positive length.",
             ),
             ShortLength => (
                 "authored.short_length",

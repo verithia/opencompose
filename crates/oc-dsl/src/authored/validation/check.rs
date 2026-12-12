@@ -57,6 +57,11 @@ impl<'a> Context<'a> {
             if !matches!(clip.content, ClipContent::Sample(_)) {
                 match clip.content_extent() {
                     Ok(Extent::Musical(q))
+                        if !q.is_positive() && clip.authored_length.is_none() =>
+                    {
+                        r.issue(site, F::MissingExtent)?
+                    }
+                    Ok(Extent::Musical(q))
                         if clip.authored_length.is_some_and(|length| length < q) =>
                     {
                         r.issue(site.at(r.field(id, "length")), F::ShortLength)?
@@ -77,28 +82,9 @@ impl<'a> Context<'a> {
                     {
                         self.local.insert((clip, instrument));
                     }
-                    if dependent.contains_key(&clip.id) {
-                        continue;
-                    }
-                    let mut previous = None;
-                    let mut cursor = Rational::zero();
-                    for point in &a.points {
-                        let q = match &point.position {
-                            Some(pos) => match pos.exact() {
-                                Some(exact) if !exact.has_time => exact.musical,
-                                _ => break,
-                            },
-                            None => cursor,
-                        };
-                        if previous.is_some_and(|p| p >= q) || q.is_negative() {
-                            r.issue(r.site(point.id.0, &clip.name), F::LocalPosition)?;
-                        }
-                        previous = Some(q);
-                        let Ok(next) = resolve::advance(a.step, q, q) else {
-                            r.issue(r.site(point.id.0, &clip.name), F::LocalPosition)?;
-                            break;
-                        };
-                        cursor = next;
+                    if let Some(point) = timing::unordered_point(a) {
+                        dependent.remove(&clip.id);
+                        r.issue(r.site(point.0, &clip.name), F::LocalPosition)?;
                     }
                 }
                 ClipContent::Sample(s) => {

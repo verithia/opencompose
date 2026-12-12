@@ -87,7 +87,7 @@ fn local_start(position: Option<&Position>, cursor: Rational) -> Option<Rational
         None => Some(cursor),
         Some(pos) => pos
             .exact()
-            .filter(|e| !e.has_time && !e.anchored)
+            .filter(|e| e.time.is_zero() && !e.anchored)
             .map(|e| e.musical),
     }
 }
