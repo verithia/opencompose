@@ -297,3 +297,247 @@ fn lfo_speed_phase_and_restart_policies() {
         }
     }
 }
+
+/// A valid authoring feature must survive editing even if it would be
+/// misleading for playback to ignore it.
+fn playback_gap(source: &str, expected: oc_dsl::error::PlaybackGap) {
+    use oc_dsl::authored::{lowering::LowerError, validation::Severity};
+    let project = parse(source).unwrap();
+    let diagnostics = project.validate();
+    assert!(
+        diagnostics.iter().all(|f| f.severity() != Severity::Error),
+        "{source}: {diagnostics:?}"
+    );
+    let error = project.lower().unwrap_err();
+    assert!(
+        matches!(&error, LowerError::NotYetPlayable { form, .. } if *form == expected),
+        "{source}: {error:?}"
+    );
+}
+
+#[test]
+fn per_note_dynamics_and_vibrato_have_distinct_limits() {
+    // Keep the original attacks and contour endpoints together. They can
+    // differ, so rewriting the attack cannot stand in for a dynamics ramp.
+    for note in [
+        // demo_ballad.ocp
+        "E4 2q mf expression={dynamics: mp->mf}",
+        "A3 2q p expression={dynamics: p->pp}",
+        "F4 3q mf expression={dynamics: mf->mp}",
+        "C4 2q p expression={dynamics: mp->p}",
+        "A2 4q pp expression={dynamics: pp->ppp}",
+        "C3 4q p expression={dynamics: mp->p}",
+        "E4 4q pp expression={dynamics: pp->p}",
+        // demo_electronic.ocp
+        "C5 3/2q ff expression={dynamics: ff->mf}",
+        "Ab4 4q f expression={dynamics: mf->f}",
+        "Bb3 4q mf expression={dynamics: mp->mf}",
+        "Ab3 4q mp expression={dynamics: mf->mp}",
+        // demo_full_featured.ocp
+        "Db4 4q mp expression={dynamics: mp->mf}",
+        "Eb4 4q mf expression={dynamics: f->mf}",
+        "Db4 4q mp expression={dynamics: mf->mp}",
+        "Eb4 4q f expression={dynamics: mf->f}",
+        "F4 4q mf expression={dynamics: f->mf}",
+        "Eb5 1q f articulation=legato expression={dynamics: mp->f}",
+        "Eb5 3q f expression={dynamics: f->mf}",
+        "F5 4q ff expression={dynamics: f->ff}",
+        "Bb4 2q mf expression={dynamics: f->mf}",
+        "Db5 3q f articulation=sustained expression={dynamics: mf->f}",
+        "Gb4 2q mf expression={dynamics: mf->mp}",
+        "Eb4 4q mp expression={dynamics: mp->pp}",
+        "F4 2q mf expression={dynamics: mp->mf}",
+        "Eb4 4q mp expression={dynamics: mf->mp}",
+        "Db4 3q p expression={dynamics: mp->p}",
+        // demo_orchestral.ocp
+        "G5 1q p expression={dynamics: pp->p}",
+        "F#5 3q mp articulation=legato expression={dynamics: p->mp}",
+        "G5 1q mf expression={dynamics: mp->mf}",
+        "E5 3q mf expression={dynamics: f->mf}",
+        "A5 3q ff articulation=sustained expression={dynamics: ff->f}",
+        "C#4 3q p expression={dynamics: pp->p}",
+        "C#4 3q mf expression={dynamics: mp->mf}",
+        "D3 3q p expression={dynamics: pp->p}",
+        "A3 3q mf expression={dynamics: mf->f}",
+        "E6 3q mf expression={dynamics: f->mf}",
+        "G4 3q mp expression={dynamics: mf->mp}",
+        "D4 3q f expression={dynamics: ff->f}",
+        // demo_presets.ocp
+        "G3 4q p expression={dynamics: pp->p}",
+    ] {
+        let line = format!("@clip melody\n  - piano | preset: keys\n    {note}");
+        block(&line, &line);
+        playback_gap(
+            &format!(
+                "@preset keys | source: soundfont, program: 0\n{line}\n@track Piano\n  clip: melody [0 - 4]"
+            ),
+            oc_dsl::error::PlaybackGap::ClipExpression,
+        );
+    }
+    let vibrato = "@clip melody\n  - piano | preset: keys\n    A4 q. f vibrato={rate: 4.5Hz, depth: 15ct, delay: 0.2s}";
+    assert_eq!(
+        parse(vibrato).unwrap_err().kind,
+        oc_dsl::authored::DiagnosticKind::Unknown("vibrato".into())
+    );
+}
+
+fn unsupported_lane(device: &str, parameter: &str, points: &str) {
+    let lane = format!("@clip movement | automation: clip(part).voice.{parameter}\n{points}");
+    block(&lane, &lane);
+    let source = format!(
+        "@preset keys | source: {device}\n@clip part\n  - voice | preset: keys, vol: 0dB\n    E4 4q mf\n{lane}\n@track Keys\n  clip: part [0 - 128]\n  clip: movement [0 - 128]"
+    );
+    playback_gap(&source, oc_dsl::error::PlaybackGap::TypedAutomationLane);
+}
+
+#[test]
+fn soundfont_timbre_and_filter_curves_keep_their_written_times() {
+    unsupported_lane(
+        "soundfont, program: 89",
+        "brightness",
+        "  @0 20%\n  @12 50%\n  @28 30%\n  @44 60%\n  @60 40%",
+    );
+    unsupported_lane(
+        "soundfont, program: 81",
+        "filter_cutoff",
+        "  @16 30%\n  @20 60%\n  @24 80%\n  @28 50%\n  @64 40%\n  @76 90%\n  @92 60%",
+    );
+}
+
+#[test]
+fn brightness_and_pan_preserve_their_independent_clocks() {
+    const SYNTH: &str = "builtin, plugin: \"builtin.open_synth\"";
+    // Neon Drive's pad uses CC74. A filter cutoff lane would change the patch.
+    unsupported_lane(
+        "soundfont, program: 89",
+        "brightness",
+        "  @0 30%\n  @4 40%\n  @8 70%\n  @12 45%",
+    );
+    // Reference session in track order. Retain each curve separately from the
+    // fixed pan in the runnable score, including the early final pan point.
+    let programs = [0, 4, 24, 32, 40, 48, 61, 73];
+    for (index, (part, brightness, pan)) in [
+        (
+            "synth_pad",
+            [35, 48, 62, 40, 55, 72, 46, 60],
+            [-0.12, 0.18, -0.2, 0.1, -0.05],
+        ),
+        (
+            "synth_lead",
+            [45, 62, 78, 50, 68, 84, 55, 74],
+            [0.14, -0.16, 0.22, -0.1, 0.08],
+        ),
+        (
+            "synth_bass",
+            [28, 42, 55, 32, 48, 60, 36, 52],
+            [0.0, -0.04, 0.04, 0.0, -0.02],
+        ),
+        (
+            "synth_pluck",
+            [40, 58, 70, 45, 64, 76, 50, 66],
+            [-0.28, 0.1, -0.32, 0.06, -0.18],
+        ),
+        (
+            "synth_keys",
+            [38, 52, 66, 44, 58, 70, 48, 62],
+            [0.26, -0.08, 0.3, -0.04, 0.16],
+        ),
+        (
+            "synth_arp",
+            [50, 66, 82, 56, 72, 88, 60, 78],
+            [-0.18, 0.12, -0.24, 0.08, -0.1],
+        ),
+        (
+            "synth_brass",
+            [42, 60, 74, 48, 66, 80, 52, 70],
+            [0.2, -0.12, 0.24, -0.08, 0.12],
+        ),
+        (
+            "synth_texture",
+            [30, 46, 60, 36, 52, 68, 42, 58],
+            [0.32, -0.2, 0.36, -0.14, 0.22],
+        ),
+        (
+            "piano",
+            [40, 56, 70, 46, 62, 76, 50, 66],
+            [0.08, -0.1, 0.12, -0.06, 0.04],
+        ),
+        (
+            "electric_piano",
+            [36, 52, 68, 42, 58, 74, 46, 62],
+            [-0.22, 0.14, -0.26, 0.1, -0.12],
+        ),
+        (
+            "nylon_guitar",
+            [34, 50, 64, 40, 56, 70, 44, 60],
+            [0.3, -0.16, 0.34, -0.1, 0.2],
+        ),
+        (
+            "acoustic_bass",
+            [26, 40, 54, 30, 46, 58, 34, 50],
+            [-0.04, 0.06, -0.08, 0.02, -0.02],
+        ),
+        (
+            "violin",
+            [38, 54, 68, 44, 60, 74, 48, 64],
+            [0.18, -0.14, 0.22, -0.08, 0.1],
+        ),
+        (
+            "strings",
+            [32, 48, 62, 38, 54, 68, 42, 58],
+            [-0.3, 0.12, -0.34, 0.06, -0.18],
+        ),
+        (
+            "brass",
+            [44, 60, 74, 50, 66, 80, 54, 70],
+            [0.24, -0.1, 0.28, -0.06, 0.14],
+        ),
+        (
+            "flute",
+            [40, 56, 70, 46, 62, 76, 50, 66],
+            [-0.26, 0.1, -0.3, 0.04, -0.14],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let device = if part.starts_with("synth_") {
+            SYNTH.to_owned()
+        } else {
+            format!("soundfont, program: {}", programs[index - 8])
+        };
+        let cc74 = brightness
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| format!("  @{} {v}%", i * 16))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let balance = [0, 32, 64, 96, 112]
+            .into_iter()
+            .zip(pan)
+            .map(|(i, v)| format!("  @{i} {v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        unsupported_lane(&device, "brightness", &cc74);
+        unsupported_lane(&device, "mix.pan", &balance);
+    }
+}
+
+#[test]
+fn hosted_controls_require_a_playable_parameter_binding() {
+    // This test device owns the synthetic ID. It does not describe an installed plugin.
+    unsupported_lane(
+        "clap, plugin: \"test.device\"",
+        "\"Cutoff\"#41",
+        "  @0 30%\n  @4 65%\n  @8 45%\n  @12 80%",
+    );
+    let preset =
+        "@preset keys | source: clap, plugin: \"test.device\"\n  params: {\"Cutoff\"#41: 0.42}";
+    block(preset, preset);
+    playback_gap(
+        &format!(
+            "{preset}\n@track Keys\n  @clip part [0 - 4]\n    - voice | preset: keys\n      E4 q mf"
+        ),
+        oc_dsl::error::PlaybackGap::ParameterValue,
+    );
+}
