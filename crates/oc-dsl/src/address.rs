@@ -722,7 +722,7 @@ fn mix_canonical(control: &MixControl) -> MixCanonical {
     }
 }
 
-fn output_canonical(selector: &OutputSelector) -> CanonicalOutput {
+pub(crate) fn output_canonical(selector: &OutputSelector) -> CanonicalOutput {
     match selector {
         OutputSelector::Main => CanonicalOutput::Port(1),
         OutputSelector::Output(index) => CanonicalOutput::Port(*index),

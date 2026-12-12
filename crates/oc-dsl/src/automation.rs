@@ -260,17 +260,20 @@ fn target_names(effects: &[Effect]) -> String {
 /// Check that a built-in effect exposes `param`; plugin parameters are the
 /// plugin's own contract and are accepted here.
 pub fn validate_device_param(effect: &Effect, param: &str) -> Result<(), String> {
-    if effect.effect_type.parameter_changes_latency(param) {
+    validate_effect_parameter(&effect.effect_type, param)
+}
+
+pub(crate) fn validate_effect_parameter(
+    effect: &crate::ast::EffectType,
+    param: &str,
+) -> Result<(), String> {
+    if effect.parameter_changes_latency(param) {
         return Err("FIR oversampling changes latency. Set it on the effect so the mixer can prepare compensation.".into());
     }
     if oc_device_schema::effect_slot::SlotControl::from_id(param).is_some() {
         return Ok(());
     }
-    let Some(device) = effect
-        .effect_type
-        .device_id()
-        .and_then(oc_device_schema::find_device)
-    else {
+    let Some(device) = effect.device_id().and_then(oc_device_schema::find_device) else {
         return Ok(());
     };
     if device.params.iter().any(|schema| schema.id == param) {

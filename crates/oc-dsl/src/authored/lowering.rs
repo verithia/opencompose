@@ -248,16 +248,7 @@ impl<'a> Instance<'a> {
                 Some(pos) => clock.local(w.origin, pos)?,
                 None => cursor,
             };
-            let length = match &event.kind {
-                EventKind::Controller(_) => None,
-                EventKind::Rest { duration } => Some(*duration),
-                EventKind::Notes { performance, .. } | EventKind::Hits { performance, .. } => {
-                    Some(performance.duration)
-                }
-            };
-            let end = length
-                .map(|q| start.checked_add(q.unwrap_or(Rational::from_i128(1))))
-                .transpose()?;
+            let end = event.duration().map(|q| start.checked_add(q)).transpose()?;
             cursor = super::resolve::advance(step, start, end.unwrap_or(start))?;
             if matches!(event.kind, EventKind::Rest { .. })
                 || start >= w.end

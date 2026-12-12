@@ -40,7 +40,7 @@ impl Reader {
             rest.trim()
         } else {
             head.split_once(char::is_whitespace)
-                .ok_or_else(|| Issue(head, D::MissingRange))?
+                .ok_or(Issue(head, D::MissingRange))?
                 .1
                 .trim()
         };
