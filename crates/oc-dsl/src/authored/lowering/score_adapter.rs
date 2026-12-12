@@ -1,0 +1,315 @@
+//! A single score track and preset per logical instrument keep source
+//! allocation, patch lookup and cache identity aligned.
+use super::*;
+use crate::{ast::ParamValue, controller::BendInterval};
+
+impl Project {
+    /// Build an ephemeral playback score. Never serialize this projection
+    /// back into the authored document.
+    pub fn lower(&self) -> Result<score::Project> {
+        self.lower_with_mpe(None)
+    }
+    /// Supply a prepared receiver zone when the host allocates MPE notes.
+    pub fn lower_with_mpe(&self, mpe: Option<score::MpeConfig>) -> Result<score::Project> {
+        let mut plan = self.schedule()?;
+        let mut output = score::Project {
+            name: self.name.clone(),
+            ocp_version: self.version.clone(),
+            properties: self.properties(),
+            presets: vec![],
+            tracks: vec![],
+            patterns: vec![],
+            buses: vec![],
+            master: None,
+            sections: vec![],
+            markers: vec![],
+            groups: vec![],
+        };
+        output.properties.mpe = mpe;
+        if !plan.instances.is_empty() && self.clock.swing.is_some_and(|s| s != 50.0) {
+            return Err(gap("swing", PlaybackGap::PlacementProcessing));
+        }
+        if let Some(s) = self.controls.sources.first() {
+            return Err(gap(&s.name, PlaybackGap::ClipControlTap));
+        }
+        if let Some(l) = self.controls.links.first() {
+            return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
+        }
+        for occurrence in &plan.occurrences {
+            if matches!(occurrence.clip.content, ClipContent::Sample(_)) {
+                continue;
+            }
+            let p = occurrence.placement;
+            let f = &p.fades;
+            if f.fade_in.is_some()
+                || f.fade_out.is_some()
+                || f.crossfade.is_some()
+                || p.trim.is_some()
+                || p.stereo_offset.is_some()
+            {
+                return Err(gap(&occurrence.clip.name, PlaybackGap::PlacementProcessing));
+            }
+        }
+        for (key, instance) in &plan.instances {
+            output
+                .presets
+                .push(preset(key, instance.preset, &mut plan.budget)?);
+            output.tracks.push(track(key, instance, &mut plan.budget)?);
+        }
+        let samples = media::samples(&plan, &mut output)?;
+        let nodes = mixer::project(self, &mut plan, &mut output, &samples)?;
+        lanes::project(self, &mut plan, &mut output, &nodes)?;
+        for (i, instance) in plan.instances.values().enumerate() {
+            ownership::check(&output.tracks[i], &output.presets[i], instance, mpe)?;
+        }
+        crate::validate(&output).map_err(LowerError::Score)?;
+        Ok(output)
+    }
+}
+
+pub(super) fn value(v: &Value) -> Result<ParamValue> {
+    Ok(match v {
+        Value::Number(n) => ParamValue::Number(*n),
+        Value::Level(Level::Db(n)) | Value::TruePeak(n) => ParamValue::Db(*n),
+        Value::Level(Level::Percent(n)) => ParamValue::Percentage(*n),
+        Value::Hertz(n) => ParamValue::Frequency(*n),
+        Value::Kilohertz(n) => ParamValue::Frequency(*n * 1000.0),
+        Value::Seconds(t) => ParamValue::Time(t.to_f64()),
+        Value::Semitones(n) => BendInterval::from_semitones(*n).point(),
+        Value::Cents(n) => BendInterval::from_cents(*n).point(),
+        Value::Bool(b) => ParamValue::Bool(*b),
+        Value::Symbol(s) | Value::Text(s) => ParamValue::String(s.clone()),
+        Value::Ratio(a, b) if *b > 0.0 => ParamValue::Number(a / b),
+        _ => return Err(gap("parameter", PlaybackGap::ParameterValue)),
+    })
+}
+
+pub(super) fn params(
+    values: &[(ParameterIdentity, Value)],
+    budget: &mut Budget,
+) -> Result<Vec<(String, ParamValue)>> {
+    device_params(values, budget, None)
+}
+
+fn device_params(
+    values: &[(ParameterIdentity, Value)],
+    budget: &mut Budget,
+    plugin: Option<&str>,
+) -> Result<Vec<(String, ParamValue)>> {
+    budget.charge(values.len())?;
+    values
+        .iter()
+        .map(|(k, v)| {
+            if k.is_hosted() {
+                return Err(gap(k.canonical_text(), PlaybackGap::ParameterValue));
+            }
+            let key = k.canonical_text();
+            budget.payload(key.len())?;
+            if let Value::Text(text) | Value::Symbol(text) = v {
+                budget.payload(text.len())?;
+            }
+            // Preserve textual patch metadata and bare loader settings.
+            let param = if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
+                && !matches!(v, Value::Text(_) | Value::Symbol(_))
+                && (oc_device_schema::synth::numeric_domain(&key).is_some()
+                    || !matches!(v, Value::Number(_) | Value::Bool(_)))
+            {
+                ParamValue::Number(patch::PatchControl::new(&key)?.native(v)?)
+            } else {
+                value(v)?
+            };
+            Ok((key, param))
+        })
+        .collect()
+}
+
+fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score::PresetDef> {
+    // Preset, track, reference and phrase each retain the instance key.
+    budget.payload(key.len() * 4)?;
+    if let Some(state) = &p.state {
+        budget.payload(state.len())?;
+    }
+    if let Some(CreateFrom::Native(s) | CreateFrom::File(s)) = &p.create_from {
+        budget.payload(s.len())?;
+    }
+    let PresetSource::Device {
+        kind,
+        plugin,
+        program,
+        file,
+        root_note,
+    } = &p.source
+    else {
+        return media::kit(key, p, budget);
+    };
+    budget
+        .payload(plugin.as_ref().map_or(0, String::len) + file.as_ref().map_or(0, String::len))?;
+    let parameters = device_params(&p.params, budget, plugin.as_deref())?;
+    Ok(score::PresetDef {
+        name: key.into(),
+        source: Some(kind.token().into()),
+        plugin: plugin.clone(),
+        program: *program,
+        patch: None,
+        file: file.clone(),
+        root_note: *root_note,
+        params: parameters,
+        effects: vec![],
+        extends: None,
+        create_from: p.create_from.clone(),
+        state: p.state.clone(),
+        bend_range: p.bend_range,
+    })
+}
+
+fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::Track> {
+    let entry = instance.instrument;
+    if entry
+        .events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::Controller(_)))
+    {
+        // Projecting only in-window events would also lose chased state.
+        return Err(gap(key, PlaybackGap::ControllerEvent));
+    }
+    let mut phrase = score::Phrase {
+        name: key.into(),
+        playlist_lane: None,
+        time_range: None,
+        events: vec![],
+        pedals: vec![],
+        hairpins: vec![],
+        controllers: vec![],
+        channel: None,
+    };
+    let mut pad_notes = BTreeMap::new();
+    if let PresetSource::Kit { pads, .. } = &instance.preset.source {
+        for pad in pads {
+            pad_notes.insert(pad.name.as_str(), pad.note);
+        }
+    }
+    for scheduled in &instance.events {
+        let (pitches, performance) = match &scheduled.event.kind {
+            EventKind::Notes {
+                pitches,
+                performance,
+            } => (std::borrow::Cow::Borrowed(pitches.as_slice()), performance),
+            EventKind::Hits { pads, performance } => {
+                let notes = pads
+                    .iter()
+                    .map(|pad| {
+                        pad_notes
+                            .get(pad.as_str())
+                            .copied()
+                            .ok_or_else(|| gap(pad, PlaybackGap::ClipSource))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (std::borrow::Cow::Owned(notes), performance)
+            }
+            _ => return Err(gap(key, PlaybackGap::ClipSource)),
+        };
+        budget.charge(pitches.len())?;
+        let duration = scheduled
+            .end
+            .ok_or(LowerError::InvalidProject)?
+            .checked_sub(scheduled.start)?;
+        let available = scheduled.window_end.checked_sub(scheduled.start)?.to_f64();
+        let unsupported = || gap(key, PlaybackGap::ClipExpression);
+        if !performance.expression.is_empty() {
+            return Err(unsupported());
+        }
+        let articulation = performance
+            .articulation
+            .as_deref()
+            .map(|s| score::Articulation::from_token(s).ok_or_else(unsupported))
+            .transpose()?;
+        let pitch_bend = performance
+            .bend
+            .as_ref()
+            .map(|bend| match value(bend)? {
+                ParamValue::Cents(n) => Ok(n),
+                _ => Err(unsupported()),
+            })
+            .transpose()?;
+        for pitch in pitches.iter() {
+            let pitch = if let Some(t) = entry.transpose {
+                if t.cents.unwrap_or_default() != 0.0 || t.semitones.fract() != 0.0 {
+                    return Err(unsupported());
+                }
+                let note =
+                    f64::from(pitch.checked_to_midi().ok_or_else(unsupported)?) + t.semitones;
+                if !(0.0..=f64::from(crate::midi::SEVEN_BIT_MAX)).contains(&note) {
+                    return Err(unsupported());
+                }
+                Pitch::from_midi(note as u8).ok_or_else(unsupported)?
+            } else {
+                *pitch
+            };
+            phrase.events.push(score::NoteEvent {
+                start_beat: scheduled.start.to_f64(),
+                explicit_position: true,
+                position: None,
+                pitch,
+                duration: score::Duration {
+                    base: score::BaseDuration::Quarter,
+                    dots: 0,
+                    triplet: false,
+                    tuplet: None,
+                    ties: vec![],
+                    exact: Some(Box::new(crate::units::LengthValue::new(duration, None))),
+                },
+                dynamics: performance.dynamics,
+                velocity: performance.velocity,
+                channel: scheduled.event.channel.map(MidiChannel::get),
+                articulation,
+                vibrato: None,
+                expression: None,
+                pitch_bend,
+                muted: false,
+                grace: false,
+                text: None,
+                // A legato gate can extend beyond its written duration. At
+                // re-entry the previous occurrence must release first.
+                modifiers: if articulation == Some(score::Articulation::Legato)
+                    && duration.to_f64() * score::Articulation::LEGATO_GATE_RATIO > available
+                {
+                    vec![("gate_quarters".into(), ParamValue::Number(available))]
+                } else {
+                    vec![]
+                },
+            });
+        }
+    }
+    let mut track = source_track(key);
+    if matches!(instance.preset.source, PresetSource::Kit { .. }) {
+        track.instrument = score::InstrumentPath::new("drums", "kit")
+    }
+    track.phrases.push(phrase);
+    track.channel = Some(
+        entry
+            .midi_channel
+            .map_or(crate::midi::DEFAULT_CHANNEL, MidiChannel::get),
+    );
+    Ok(track)
+}
+pub(super) fn source_track(key: &str) -> score::Track {
+    score::Track {
+        name: key.into(),
+        instrument: score::InstrumentPath::new("synth", "lead"),
+        preset: Some(key.into()),
+        engine: None,
+        mix: Default::default(),
+        effects: vec![],
+        phrases: vec![],
+        patterns: vec![],
+        inline_patterns: vec![],
+        clips: Default::default(),
+        gain_automation: vec![],
+        engine_params: None,
+        performance: None,
+        channel: Some(crate::midi::DEFAULT_CHANNEL),
+        output_port: None,
+        output_pair: None,
+        input_routes: vec![],
+    }
+}

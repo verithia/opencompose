@@ -448,7 +448,7 @@ impl ProjectClock {
         self.bar_beat_at_quarter(m.quarter + ticks / f64::from(m.signature.denominator))
     }
 
-    fn seconds_at_musical_quarter(&self, quarter: f64) -> Result<f64, String> {
+    pub(crate) fn seconds_at_musical_quarter(&self, quarter: f64) -> Result<f64, String> {
         if quarter >= 0.0 {
             return self.seconds_at_quarter(quarter);
         }
@@ -458,6 +458,19 @@ impl ProjectClock {
             return Err("seconds must be finite".into());
         }
         Ok(seconds)
+    }
+
+    /// A slipped clip can have a virtual origin before the project.
+    pub(crate) fn musical_quarter_at_seconds(&self, seconds: f64) -> Result<f64, String> {
+        if seconds >= 0.0 {
+            return self.quarter_at_seconds(seconds);
+        }
+        let first = &self.tempos[0];
+        let quarter = first.quarter + (seconds - first.seconds) * first.bpm / 60.0;
+        quarter
+            .is_finite()
+            .then_some(quarter)
+            .ok_or_else(|| "invalid clip origin".into())
     }
 
     /// Seconds at a quarter-note position.

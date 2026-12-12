@@ -719,3 +719,22 @@ mod rename;
 pub use rename::RenameError;
 
 mod session;
+
+impl DeviceKind {
+    fn token(self) -> &'static str {
+        match self {
+            DeviceKind::Builtin => "builtin",
+            DeviceKind::Sample => "sample",
+            DeviceKind::Soundfont => "soundfont",
+            DeviceKind::Vst3 => "vst3",
+            DeviceKind::Vst2 => "vst2",
+            DeviceKind::Clap => "clap",
+            DeviceKind::Au => "au",
+            DeviceKind::Lv2 => "lv2",
+        }
+    }
+}
+mod window;
+pub use window::WindowError;
+pub mod lowering;
+pub mod ops;

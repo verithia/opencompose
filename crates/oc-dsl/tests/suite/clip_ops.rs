@@ -1,0 +1,552 @@
+use oc_dsl::{
+    authored::{ops::*, *},
+    position::Position,
+    units::Rational,
+};
+
+const SHARED: &str = "@preset p | source: builtin\n@clip song\n  - x | preset: p\n    @2 A4 w\n@track row\n  clip: song [0 - 8], name: a, fade_in: q, fade_out: h\n  clip: song [8 - 10], name: b\n@track other\n";
+fn editor(s: &str) -> Editor {
+    Editor::new(parse(s).unwrap(), 16).unwrap()
+}
+fn first(e: &Editor) -> &Placement {
+    &e.project().tracks[0].placements[0]
+}
+fn q(n: i128) -> Rational {
+    Rational::from_i128(n)
+}
+fn at(n: i128) -> Position {
+    Position::from_quarters(q(n))
+}
+fn gesture(e: &Editor, edits: Vec<Edit>) -> Gesture {
+    let mut g = e.begin();
+    for edit in edits {
+        g.push(edit).unwrap()
+    }
+    g
+}
+fn apply(e: &mut Editor, edits: Vec<Edit>) {
+    let g = gesture(e, edits);
+    let prior = e.project().revision;
+    assert_eq!(e.commit(g), Ok(prior + 1));
+    let text = serialize(e.project());
+    assert_eq!(serialize(&parse(&text).unwrap()), text);
+}
+fn reject(e: &mut Editor, g: Gesture) -> EditError {
+    let capture = |e: &Editor| {
+        (
+            serialize(e.project()),
+            e.project().clone(),
+            e.selection().clone(),
+            e.undo_len(),
+            e.redo_len(),
+        )
+    };
+    let before = capture(e);
+    let error = e.commit(g).unwrap_err();
+    assert_eq!(before, capture(e));
+    error
+}
+
+#[test]
+fn one_commit_for_the_final_gesture_with_exact_undo_redo_and_stale_protection() {
+    let mut e = editor(SHARED);
+    let id = first(&e).id;
+    let to = e.project().tracks[1].id;
+    let original = e.project().clone();
+    e.select(id, Scope::Single).unwrap();
+    let mut g = e.begin();
+    g.push(Edit::Trim {
+        id,
+        start: at(2),
+        scope: Scope::Single,
+    })
+    .unwrap();
+    assert_eq!(
+        e.preview(&g).unwrap().tracks[0].placements[0].offset,
+        Some(ClipOffset::Quarters(q(2)))
+    );
+    g.cancel();
+    assert_eq!(e.project(), &original);
+    let stale = e.begin();
+    apply(
+        &mut e,
+        vec![
+            Edit::Trim {
+                id,
+                start: at(2),
+                scope: Scope::Single,
+            },
+            Edit::Repeat {
+                id,
+                total: Repeat::Count(2),
+            },
+            Edit::Resize {
+                id,
+                end: at(6),
+                scope: Scope::Single,
+            },
+            Edit::Move {
+                id,
+                start: at(4),
+                to,
+                scope: Scope::Single,
+            },
+        ],
+    );
+    assert_eq!(e.undo_len(), 1);
+    let placement = &e.project().tracks[1].placements[0];
+    assert_eq!(
+        placement.pass,
+        ProjectRange {
+            start: at(4),
+            end: at(8)
+        }
+    );
+    assert_eq!(placement.loop_length, Some(PlaybackLength::Quarters(q(12))));
+    assert_eq!(placement.offset, Some(ClipOffset::Quarters(q(2))));
+    assert_eq!(e.project().clips, original.clips);
+    assert_eq!(e.undo().unwrap(), 2);
+    assert_eq!(e.project().tracks, original.tracks);
+    assert!(matches!(
+        reject(&mut e, stale),
+        EditError::Conflict {
+            expected: 0,
+            actual: 2
+        }
+    ));
+    let bad = gesture(
+        &e,
+        vec![
+            Edit::Slip {
+                id,
+                offset: Some(ClipOffset::Quarters(q(3))),
+            },
+            Edit::Repeat {
+                id,
+                total: Repeat::Count(0),
+            },
+        ],
+    );
+    assert!(matches!(reject(&mut e, bad), EditError::Invalid));
+    assert_eq!(e.redo().unwrap(), 3);
+    apply(
+        &mut e,
+        vec![
+            Edit::Repeat {
+                id,
+                total: Repeat::Count(2),
+            },
+            Edit::Slip {
+                id,
+                offset: Some(ClipOffset::Quarters(q(1))),
+            },
+        ],
+    );
+    let updated = &e.project().tracks[1].placements[0];
+    assert_eq!(updated.loop_length, Some(PlaybackLength::Quarters(q(8))));
+    assert_eq!(updated.pass.start, at(4));
+    assert_eq!(updated.offset, Some(ClipOffset::Quarters(q(1))));
+}
+
+#[test]
+fn split_partitions_the_note_and_keeps_only_outer_fades() {
+    let mut e = editor(SHARED);
+    let id = first(&e).id;
+    let notes = e.project().clips.clone();
+    apply(
+        &mut e,
+        vec![Edit::Split {
+            id,
+            at: at(4),
+            right_name: Some("suffix".into()),
+        }],
+    );
+    let parts = &e.project().tracks[0].placements;
+    assert_eq!(parts[0].id, id);
+    assert_ne!(parts[1].id, id);
+    assert_eq!(parts[0].content, parts[1].content);
+    assert_eq!(e.project().clips, notes);
+    assert!(parts[0].fades.fade_in.is_some() && parts[0].fades.fade_out.is_none());
+    assert!(parts[1].fades.fade_out.is_some() && parts[1].fades.fade_in.is_none());
+    let plan = e.project().schedule().unwrap();
+    let events = &plan.instances["clip.song.x"].events;
+    assert_eq!(
+        events
+            .iter()
+            .map(|n| (n.start, n.end.unwrap()))
+            .collect::<Vec<_>>(),
+        [(q(2), q(4)), (q(4), q(6))]
+    );
+    assert_ne!(events[0].placement, events[1].placement)
+}
+
+#[test]
+fn split_repeat_at_a_wrap_or_refuse_an_unrepresentable_suffix() {
+    let mut e = editor("@track t\n  @clip a [0 - 4], loop: 9q\n    - x | preset: p\n      C4 q");
+    let id = first(&e).id;
+    let edit = |n| Edit::Split {
+        id,
+        at: at(n),
+        right_name: None,
+    };
+    let g = gesture(&e, vec![edit(3)]);
+    assert_eq!(reject(&mut e, g), EditError::LoopWindow);
+    apply(&mut e, vec![edit(4)]);
+    let list = &e.project().tracks[0].placements;
+    assert_eq!(list[1].offset, None);
+    assert_eq!(list[1].loop_length, Some(PlaybackLength::Quarters(q(5))));
+    assert_eq!(list[0].content, list[1].content);
+    assert_eq!(e.project().clips.len(), 1);
+}
+
+#[test]
+fn seconds_trim_integrates_the_tempo_map() {
+    let mut e = editor(
+        "@project\n  tempo: 120\n    @2 60\n@track t\n  @clip a [0 - 8], offset: 1s | sample: \"v.wav\"",
+    );
+    let id = first(&e).id;
+    apply(
+        &mut e,
+        vec![Edit::Trim {
+            id,
+            start: at(4),
+            scope: Scope::Single,
+        }],
+    );
+    let Some(ClipOffset::Seconds(t)) = first(&e).offset else {
+        panic!()
+    };
+    assert_eq!(t.to_f64(), 4.0);
+}
+
+#[test]
+fn inline_roundtrip_and_unique_sample_keep_media_and_placement() {
+    let mut e = editor(
+        "@track t\n  @clip audio [2 - 8], name: a, offset: 1s, x2, fade_in: q, mute | sample: \"vox.wav\"",
+    );
+    let before = first(&e).clone();
+    let id = before.id;
+    apply(&mut e, vec![Edit::Share(id)]);
+    apply(&mut e, vec![Edit::Inline(id)]);
+    assert_eq!(first(&e), &before);
+    apply(
+        &mut e,
+        vec![
+            Edit::Share(id),
+            Edit::MakeClipUnique {
+                id,
+                name: "別".into(),
+            },
+        ],
+    );
+    assert_eq!(e.project().clips[0].content, e.project().clips[1].content);
+    let mut expected = before;
+    expected.content = first(&e).content.clone();
+    assert_eq!(first(&e), &expected)
+}
+
+#[test]
+fn group_deltas_are_atomic_and_duplicates_get_a_new_group() {
+    let mut e = editor(&format!(
+        "{SHARED}@group g | members: [a,b], link: [move,duplicate,range]"
+    ));
+    let id = first(&e).id;
+    e.select(id, Scope::Linked).unwrap();
+    assert_eq!(e.selection().len(), 2);
+    let linked = |n| Edit::Resize {
+        id,
+        end: at(n),
+        scope: Scope::Linked,
+    };
+    let g = gesture(&e, vec![linked(6)]);
+    assert!(matches!(
+        reject(&mut e, g),
+        EditError::Window(WindowError::Range)
+    ));
+    let to = e.project().tracks[0].id;
+    apply(
+        &mut e,
+        vec![
+            linked(9),
+            Edit::Move {
+                id,
+                to,
+                start: at(1),
+                scope: Scope::Linked,
+            },
+        ],
+    );
+    assert_eq!(
+        e.project().tracks[0].placements[1].pass,
+        ProjectRange {
+            start: at(9),
+            end: at(12)
+        }
+    );
+    apply(
+        &mut e,
+        vec![Edit::Duplicate {
+            id,
+            scope: Scope::Linked,
+            delta: q(12),
+        }],
+    );
+    let groups = &e.project().placement_groups;
+    assert_eq!(groups.len(), 2);
+    assert_ne!(groups[0].id, groups[1].id);
+    assert!(
+        groups[1]
+            .members
+            .iter()
+            .all(|m| e.selection().contains(m) && !groups[0].members.contains(m))
+    );
+}
+
+#[test]
+fn rename_and_delete_resolve_definitions_by_identity() {
+    let mut e = editor(&format!("{SHARED}@preset spare | source: builtin"));
+    let cid = e.project().clips[0].id;
+    let pid = e.project().presets[0].id;
+    let spare = e.project().presets[1].id;
+    let id = first(&e).id;
+    e.select(id, Scope::Single).unwrap();
+    let g = gesture(
+        &e,
+        vec![
+            Edit::Delete(Definition::Preset(spare)),
+            Edit::Delete(Definition::Clip(cid)),
+        ],
+    );
+    assert_eq!(
+        reject(&mut e, g),
+        EditError::Dependency(Box::new(Dependency::Placement(id)))
+    );
+    apply(
+        &mut e,
+        vec![
+            Edit::Rename {
+                target: Target::Definition(Definition::Clip(cid)),
+                name: "melody".into(),
+            },
+            Edit::Rename {
+                target: Target::Definition(Definition::Preset(pid)),
+                name: "bright".into(),
+            },
+            Edit::Delete(Definition::Preset(spare)),
+        ],
+    );
+    assert_eq!(e.project().presets.len(), 1);
+    assert!(e.selection().contains(&id));
+    assert_eq!(
+        e.project().schedule().unwrap().instances["clip.melody.x"]
+            .preset
+            .name,
+        "bright"
+    )
+}
+
+#[test]
+fn clones_remap_owned_ids_control_targets_and_sidechain_scopes() {
+    let mut e = editor(&format!(
+        "{SHARED}@control_link ctl | from: cc(1, 1)\n  -> target: clip(song).x.mix.pan, formula: linear\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1]\n@bus c | routes: [clip(song).x.out(main).fx1.sidechain1: {{scope: placement(a)}}]"
+    ));
+    let id = first(&e).id;
+    let original = e.project().clone();
+    apply(
+        &mut e,
+        vec![Edit::MakeClipUnique {
+            id,
+            name: "copy".into(),
+        }],
+    );
+    let p = e.project();
+    assert_eq!(p.controls.links[0].targets.len(), 2);
+    let routes = |b: usize| match &p.buses[b].mix.routes {
+        AuthoredRoutes::Explicit(r) => r,
+        _ => panic!(),
+    };
+    assert_eq!(routes(0).len(), 2);
+    assert_eq!(routes(1).len(), 1);
+    assert_eq!(routes(0)[1].destination, routes(1)[0].destination);
+    let (ClipContent::Instrument(a), ClipContent::Instrument(b)) =
+        (&p.clips[0].content, &p.clips[1].content)
+    else {
+        panic!()
+    };
+    assert_ne!(a.instruments[0].events[0].id, b.instruments[0].events[0].id);
+    let instrument = b.instruments[0].id;
+    apply(
+        &mut e,
+        vec![Edit::MakePresetUnique {
+            id: instrument,
+            name: "sound".into(),
+        }],
+    );
+    let plan = e.project().schedule().unwrap();
+    assert_eq!(plan.instances["clip.copy.x"].preset.name, "sound");
+    assert_eq!(plan.instances["clip.song.x"].preset.name, "p");
+    e.undo().unwrap();
+    e.undo().unwrap();
+    assert_eq!(e.project().tracks, original.tracks);
+    assert_eq!(e.project().controls, original.controls);
+    assert_eq!(e.project().buses, original.buses);
+}
+
+#[test]
+fn single_target_automation_blocks_lossy_copies_with_exact_identity() {
+    for target in ["clip(song).x.filter.cutoff", "preset(p).filter.cutoff"] {
+        let mut e = editor(&format!(
+            "{SHARED}@clip lane | automation: {target}\n  @1 45%"
+        ));
+        let placement = first(&e).id;
+        let ClipContent::Instrument(c) = &e.project().clips[0].content else {
+            panic!()
+        };
+        let id = c.instruments[0].id;
+        let op = if target.starts_with("clip") {
+            Edit::MakeClipUnique {
+                id: placement,
+                name: "v".into(),
+            }
+        } else {
+            Edit::MakePresetUnique {
+                id,
+                name: "v".into(),
+            }
+        };
+        let expected = Dependency::Automation(e.project().clips[1].id);
+        let g = gesture(&e, vec![op]);
+        assert_eq!(reject(&mut e, g), EditError::Dependency(Box::new(expected)));
+    }
+}
+#[test]
+fn meter_specific_resize_changes_the_resolved_end() {
+    let mut e = editor(
+        "@project\n  time_signature: 3/4\n@track r\n  @clip a [1:1 - 2:1] | sample: \"v.wav\"",
+    );
+    let id = first(&e).id;
+    apply(
+        &mut e,
+        vec![Edit::Resize {
+            id,
+            end: at(4),
+            scope: Scope::Single,
+        }],
+    );
+    assert_eq!(first(&e).pass.end.exact().unwrap().musical, q(4));
+}
+
+#[test]
+fn elapsed_offsets_at_non_integral_tempos_survive_reopen_and_reverse_trim() {
+    let mut e = editor(
+        "@project\n  tempo: 137\n@track t\n  @clip a [0 - 4], offset: 0.25s | sample: \"v.wav\"",
+    );
+    let id = first(&e).id;
+    for n in [1, 0] {
+        apply(
+            &mut e,
+            vec![Edit::Trim {
+                id,
+                start: at(n),
+                scope: Scope::Single,
+            }],
+        );
+        let reopened = parse(&serialize(e.project())).unwrap();
+        let Some(ClipOffset::Seconds(t)) = reopened.tracks[0].placements[0].offset else {
+            panic!()
+        };
+        assert!((t.to_f64() - (0.25 + n as f64 * 60.0 / 137.0)).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn splitting_a_scoped_receiver_cannot_drop_a_named_send() {
+    let mut e = editor(&format!(
+        "{SHARED}@bus b | routes: [clip(song).x.out(main).fx1.sidechain1: {{scope: placement(a), name: duck}}]"
+    ));
+    let id = first(&e).id;
+    let g = gesture(
+        &e,
+        vec![Edit::Split {
+            id,
+            at: at(4),
+            right_name: None,
+        }],
+    );
+    let EditError::Dependency(dep) = reject(&mut e, g) else {
+        panic!()
+    };
+    assert!(matches!(*dep,Dependency::Sidechain{name:Some(ref n),..} if n=="duck"));
+}
+
+#[test]
+fn identical_revisions_do_not_transfer_gestures_between_editors() {
+    let mut source = editor(SHARED);
+    let mut other = editor(&SHARED.replace("A4", "G4"));
+    let id = first(&source).id;
+    source.select(id, Scope::Single).unwrap();
+    other.select(id, Scope::Single).unwrap();
+    let g = gesture(
+        &source,
+        vec![Edit::Resize {
+            id,
+            end: at(4),
+            scope: Scope::Single,
+        }],
+    );
+    let before = source.project().clone();
+    assert_eq!(other.preview(&g), Err(EditError::ForeignEditor));
+    assert_eq!(reject(&mut other, g), EditError::ForeignEditor);
+    assert_eq!(source.project(), &before);
+    assert_eq!(source.selection(), other.selection());
+    assert_eq!((source.undo_len(), source.redo_len()), (0, 0));
+}
+
+#[test]
+fn unique_preserves_detector_membership_even_when_the_original_falls_idle() {
+    for (suffix, active) in [
+        ("", 1),
+        ("\n  clip: song [1 - 2]", 2),
+        ("\n  clip: song [1 - 2], mute", 1),
+    ] {
+        let mut e = editor(&format!(
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1]\n@clip song\n  - x | preset: p\n    C4 q\n@track t\n  clip: song [0 - 1]{suffix}"
+        ));
+        let before = serialize(e.project());
+        e.project().lower().unwrap();
+        let id = first(&e).id;
+        apply(
+            &mut e,
+            vec![Edit::MakeClipUnique {
+                id,
+                name: "unique".into(),
+            }],
+        );
+        let score = e.project().lower().unwrap();
+        assert_eq!(score.tracks.len(), active);
+        assert_eq!(
+            score
+                .buses
+                .iter()
+                .flat_map(|b| &b.effects)
+                .filter(|fx| fx.sidechain_source.is_some())
+                .count(),
+            score.tracks.len()
+        );
+        assert_eq!(e.project().clips.len(), 2);
+        apply(
+            &mut e,
+            vec![Edit::MakeClipUnique {
+                id,
+                name: "again".into(),
+            }],
+        );
+        assert_eq!(e.project().clips.len(), 3);
+        assert_eq!(e.project().lower().unwrap().tracks.len(), active);
+        e.undo().unwrap();
+        e.project().lower().unwrap();
+        e.undo().unwrap();
+        assert_eq!(serialize(e.project()), before);
+        e.project().lower().unwrap();
+    }
+}

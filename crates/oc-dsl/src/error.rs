@@ -395,6 +395,24 @@ pub enum RouteMapErrorKind {
 /// Audio form kept in text/formatting but not honored by the current engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaybackGap {
+    OverlappingKey,
+    WheelOwnership,
+    BendRange,
+    PitchRamp,
+    AutomationWindow,
+    ClipMix,
+    ParameterValue,
+    LfoSettings,
+    LfoPhase,
+    LfoRandom,
+    LfoRetrigger,
+    LfoClock,
+    LfoHold,
+    LfoOffset,
+    PlacementProcessing,
+    ClipSource,
+    ClipExpression,
+    ControllerEvent,
     SidechainSend,
     SendPreFxTap,
     SendRouteLayout,
@@ -417,6 +435,26 @@ pub enum PlaybackGap {
 impl std::fmt::Display for PlaybackGap {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
+            Self::ControllerEvent => "ordered instrument controller event",
+            Self::ClipExpression => "instrument expression",
+            Self::ClipSource => "clip source",
+            Self::PlacementProcessing => "placement processing",
+            Self::LfoSettings => "automation LFO settings",
+            Self::LfoPhase => "automation LFO phase",
+            Self::LfoRandom => "automation LFO random policy",
+            Self::LfoRetrigger => "automation LFO retrigger",
+            Self::LfoClock => "automation LFO clock",
+            Self::LfoHold => "held automation LFO",
+            Self::LfoOffset => "automation LFO offset",
+            Self::ParameterValue => "parameter value",
+            Self::ClipMix => "clip output mix",
+            Self::OverlappingKey => {
+                "independent releases for overlapping notes on the same MIDI key"
+            }
+            Self::WheelOwnership => "independent pitch wheels on the same MIDI channel",
+            Self::BendRange => "pitch interval outside the receiver range",
+            Self::PitchRamp => "continuous instrument pitch ramp",
+            Self::AutomationWindow => "automation window",
             Self::SidechainSend => "sidechain send route",
             Self::SendPreFxTap => "send tap `pre_fx`",
             Self::SendRouteLayout => "send layout conversion",

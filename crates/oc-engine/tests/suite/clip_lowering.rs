@@ -1,0 +1,576 @@
+//! Exercise the same lowering and source planning used for offline playback.
+use oc_dsl::{ast::Project, authored};
+use oc_engine::interpret::{InterpretSettings, MidiMessage, try_interpret};
+
+const SOURCE: &str = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.005s, filter.cutoff: 6000Hz, output.loudness_trim_db: 0}
+"#;
+
+fn lower(body: &str) -> Project {
+    authored::parse(&format!("{SOURCE}{body}"))
+        .unwrap()
+        .lower()
+        .unwrap()
+}
+
+#[test]
+fn nonadjacent_uses_share_one_source_across_rows_without_sharing_another_clip() {
+    let score = lower(
+        "@clip a\n  - voice | preset: p\n    C4 q\n@clip b\n  - voice | preset: p\n    G4 q\n@track one\n  clip: a [0 - 1]\n  clip: b [1 - 2]\n@track two\n  clip: a [2 - 3]",
+    );
+    let plan = oc_engine::source_lanes::plan(&score).unwrap();
+    assert_eq!(plan.targets, [0, 1]);
+    let tracks = &plan.tracks().tracks;
+    assert_eq!(tracks.len(), 2);
+    for (i, (key, starts)) in [
+        ("clip.a.voice", vec![0.0, 2.0]),
+        ("clip.b.voice", vec![1.0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = &tracks[i];
+        assert_eq!(t.name, key);
+        assert_eq!(t.preset.as_deref(), Some(key));
+        assert_eq!(score.presets[i].name, key);
+        assert_eq!(
+            t.phrases[0]
+                .events
+                .iter()
+                .map(|n| n.start_beat)
+                .collect::<Vec<_>>(),
+            starts
+        );
+    }
+}
+
+#[test]
+fn moving_between_rows_keeps_note_ownership_and_channel_setup() {
+    let mut doc=authored::parse(&format!("{SOURCE}@clip a\n  - x | preset: p\n    C4 q\n    D4 q ch=2\n    E4 q\n@track one\n  clip: a [0 - 3], x2\n@track two")).unwrap();
+    let events = |p: &authored::Project| {
+        try_interpret(&p.lower().unwrap(), &InterpretSettings::default()).unwrap()
+    };
+    let first = events(&doc);
+    let p = doc.tracks[0].placements.remove(0);
+    doc.tracks[1].placements.push(p);
+    assert_eq!(events(&doc), first);
+    let mut notes = Vec::new();
+    for e in first {
+        match e.event {
+            MidiMessage::ProgramChange { channel, .. }
+            | MidiMessage::ControlChange {
+                channel,
+                controller: 7 | 10,
+                ..
+            } => assert_eq!(channel, 0),
+            MidiMessage::NoteOn { channel, note, .. } => notes.push((true, channel, note)),
+            MidiMessage::NoteOff { channel, note } => notes.push((false, channel, note)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        notes,
+        [
+            (true, 0, 60),
+            (false, 0, 60),
+            (true, 1, 62),
+            (false, 1, 62),
+            (true, 0, 64),
+            (false, 0, 64)
+        ]
+        .repeat(2)
+    );
+}
+
+#[cfg(feature = "plugin-host")]
+fn render(project: &Project) -> Vec<f32> {
+    oc_engine::render_cache::RenderCache::new()
+        .render_full(
+            project,
+            std::path::Path::new("unused.sf2"),
+            48000,
+            &mut Default::default(),
+        )
+        .unwrap()
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn slipped_partial_loop_matches_score_audio_bit_for_bit() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    @2 A4 w\n@track row\n  clip: a [0 - 4], offset: 4q, loop: 5q",
+    );
+    let reference=oc_dsl::parse(&format!("@project\n{SOURCE}@track voice | preset: p, instrument: synth/lead, ch: 1\n  @phrase notes [1:1 - 2:2]\n    @0 A4 h\n    @4 A4 q\n")).unwrap();
+    let actual = render(&score);
+    let expected = render(&reference);
+    assert!(actual.iter().any(|x| x.abs() > 0.01));
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(
+        actual
+            .iter()
+            .zip(expected)
+            .position(|(a, b)| a.to_bits() != b.to_bits()),
+        None
+    );
+}
+#[cfg(feature = "plugin-host")]
+fn energy(pcm: &[f32], channel: usize) -> f64 {
+    pcm.iter()
+        .skip(channel)
+        .step_by(2)
+        .map(|v| f64::from(*v).powi(2))
+        .sum::<f64>()
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn source_and_bus_routes_tap_the_right_processing_stage() {
+    for source_fx in [false, true] {
+        let probe = |tap: &str| {
+            let route = format!("vol: -6dB, routes: [master: {{tap: {tap}, level: 50%, pan: 1}}]");
+            let effects = "  effects:\n    - gain: factor=0.25";
+            let (preset, mix, bus) = if source_fx {
+                (effects, route, String::new())
+            } else {
+                (
+                    "",
+                    "routes: [sum]".to_owned(),
+                    format!("@bus sum | {route}\n{effects}\n"),
+                )
+            };
+            let pcm = render(&lower(&format!(
+                "{preset}\n{bus}@clip a\n  - voice | preset: p, {mix}\n    A4 q\n@track row\n  clip: a [0 - 1]"
+            )));
+            assert_eq!(energy(&pcm, 0), 0.0);
+            energy(&pcm, 1)
+        };
+        let dry = render(&lower(
+            "@clip a\n  - voice | preset: p\n    A4 q\n@track row\n  clip: a [0 - 1]",
+        ));
+        let reference = energy(&dry, 1);
+        assert!(reference > 0.001);
+        for (tap, gain) in [
+            ("pre_fx", 0.5),
+            ("pre", 0.125),
+            ("post", 0.125 * 10.0f64.powf(-6.0 / 20.0)),
+        ] {
+            let ratio = (probe(tap) / reference).sqrt();
+            assert!((ratio - gain).abs() < 0.00001, "{source_fx} {tap} {ratio}");
+        }
+    }
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn external_key_controls_only_the_detector() {
+    let run = |note: &str, level: &str| {
+        let score = lower(&format!(
+            "@bus sum\n  effects:\n    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%\n@clip a\n  - key | preset: p, routes: [bus(sum).fx(duck).sidechain1: {level}]\n    D3 q\n  - program | preset: p, routes: [sum]\n    {note} q\n@track row\n  clip: a [0 - 1]"
+        ));
+        energy(&render(&score), 0)
+    };
+    assert_eq!(run("rest", "100%"), 0.0);
+    let dry = run("A4", "0%");
+    let ducked = run("A4", "100%");
+    assert!(
+        dry > 0.001 && ducked > 0.0 && ducked < dry * 0.5,
+        "{dry} {ducked}"
+    );
+}
+#[test]
+fn crossing_legato_releases_before_reentry_without_shortening_interior_legato() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    C4 q articulation=legato\n    D4 h articulation=legato\n@track row\n  clip: a [0 - 2], x2",
+    );
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let keys = events
+        .into_iter()
+        .filter_map(|e| match e.event {
+            MidiMessage::NoteOn { note, .. } => Some((e.time_samples, note, true)),
+            MidiMessage::NoteOff { note, .. } => Some((e.time_samples, note, false)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        [
+            (0, 60, true),
+            (24000, 62, true),
+            (25200, 60, false),
+            (48000, 62, false),
+            (48000, 60, true),
+            (72000, 62, true),
+            (73200, 60, false),
+            (96000, 62, false)
+        ]
+    );
+}
+#[cfg(feature = "plugin-host")]
+#[test]
+fn cross_row_bus_effect_holds_until_the_next_lane_then_restores_base() {
+    let dry = render(&lower(
+        "@clip tone\n  - voice | preset: p\n    A4 w\n@track row\n  clip: tone [0 - 4]",
+    ));
+    let actual = render(&lower(
+        "@bus mix\n  effects:\n    - shape | gain: factor=1\n@clip tone\n  - voice | preset: p, routes: [mix]\n    A4 w\n@clip a | automation: bus(mix).fx(shape).factor, hold\n  @0 0.5\n  @1 0.5\n@clip b | automation: bus(mix).fx1.factor\n  @0 0.25\n  @1 0.25\n@track controls\n  clip: b [2 - 3]\n  clip: a [0 - 1]\n@track row\n  clip: tone [0 - 4]",
+    ));
+    for (beat, factor) in [0.5, 0.5, 0.25, 1.0].into_iter().enumerate() {
+        let start = beat * 48000 + 1000;
+        let r = start..start + 24000;
+        let measured = (energy(&actual[r.clone()], 0) / energy(&dry[r], 0)).sqrt();
+        assert!((measured - factor).abs() < 0.0001, "{beat}: {measured}");
+    }
+}
+#[test]
+fn pitch_lanes_enter_at_their_placement_and_release_once_after_takeover() {
+    let score = lower(
+        "@clip a\n  - voice | preset: p\n    A4 w\n@clip up | automation: clip(a).voice.pitch_bend\n  @0 1st curve=stairs\n  @1 2st\n@clip down | automation: clip(a).voice.pitch_bend\n  @0 -1st\n  @1 -1st\n@track row\n  clip: a [0 - 4]\n  clip: up [1 - 2]\n  clip: down [2 - 3]",
+    );
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wheels = events
+        .into_iter()
+        .filter_map(|e| match e.event {
+            MidiMessage::PitchBend { channel, value } => Some((e.time_samples, channel, value)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(wheels, [(24000, 0, 4096), (48000, 0, -4096), (72000, 0, 0)]);
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn a_pre_fader_branch_bypasses_automated_gain() {
+    let dry = render(&lower(
+        "@clip tone\n  - voice | preset: p\n    A4 q\n@track row\n  clip: tone [0 - 1]",
+    ));
+    let actual = render(&lower(
+        "@bus mix | routes: [master: {tap: pre, pan: -1}, out: {tap: post, pan: 1}]\n@bus out\n@clip tone\n  - voice | preset: p, routes: [mix]\n    A4 q\n@clip a | automation: bus(mix).vol\n  @0 25%\n  @1 25%\n@track controls\n  clip: a [0 - 1]\n@track row\n  clip: tone [0 - 1]",
+    ));
+    for (channel, factor) in [1.0, 0.25].into_iter().enumerate() {
+        let r = 1000..24000;
+        let measured = (energy(&actual[r.clone()], channel) / energy(&dry[r], channel)).sqrt();
+        assert!((measured - factor).abs() < 0.0001, "{channel}: {measured}");
+    }
+}
+
+#[test]
+fn legato_extension_alone_cannot_cross_a_pass_boundary() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    C4 q articulation=legato\n@track row\n  clip: a [0 - 1.03125q], x2",
+    );
+    let notes = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .filter_map(|e| match e.event {
+        MidiMessage::NoteOn { .. } => Some((e.time_samples, true)),
+        MidiMessage::NoteOff { .. } => Some((e.time_samples, false)),
+        _ => None,
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(
+        notes,
+        [(0, true), (24750, false), (24750, true), (49500, false)]
+    );
+}
+
+#[test]
+fn stepped_patch_slip_chases_previous_value_only_up_to_the_next_anchor() {
+    for (offset, end, expected) in [
+        ("q", 4, vec![(48000, 1.), (72000, 2.)]),
+        ("q", 3, vec![(48000, 1.)]),
+        ("2q", 4, vec![(48000, 2.)]),
+        ("3q", 3, vec![(48000, 2.)]),
+    ] {
+        let score = lower(&format!(
+            "@clip a\n  - x | preset: p\n    A4 w\n@clip lane | automation: clip(a).x.filter.model\n  @0 1 curve=stairs\n  @2 2\n@track t\n  clip: a [0 - {end}]\n  clip: lane [2 - {end}], offset: {offset}"
+        ));
+        let msg = try_interpret(
+            &score,
+            &InterpretSettings {
+                sample_rate: 48000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let got = msg
+            .into_iter()
+            .filter_map(|e| match e.event {
+                MidiMessage::PluginParam { name, value } if name == "filter.model" => {
+                    Some((e.time_samples, value))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(got.len(), expected.len(), "{got:?}");
+        for ((sample, value), (at, model)) in got.into_iter().zip(expected) {
+            assert_eq!(sample, at);
+            assert!((value - model / 11.).abs() < 1e-10, "{value}");
+        }
+    }
+}
+
+#[test]
+fn adjacent_occurrences_reuse_one_key_after_a_real_release() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    A4 h\n@track t\n  clip: a [0 - 2]\n  clip: a [2 - 4]",
+    );
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let seam = events
+        .into_iter()
+        .filter(|e| e.time_samples == 48000)
+        .filter_map(|e| match e.event {
+            MidiMessage::NoteOn { .. } => Some(true),
+            MidiMessage::NoteOff { .. } => Some(false),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(seam, [false, true]);
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn inactive_detector_has_no_audible_key_even_with_a_same_named_bus() {
+    let score = lower(
+        "  effects:\n    - duck | compression: ratio=4:1\n@bus \"clip.idle.x\"\n  effects:\n    - duck | compression: ratio=4:1\n@clip idle\n  - x | preset: p\n    C4 q\n@clip other\n  - x | preset: p\n    D4 q\n@bus keys | routes: [clip(idle).x.out(main).fx(duck).sidechain1, clip(other).x.out(main).fx(duck).sidechain1]\n@clip src\n  - key | preset: p, routes: [keys]\n    A4 q\n@track t\n  clip: src [0 - 1]",
+    );
+    let bus = score
+        .buses
+        .iter()
+        .find(|b| b.name == "clip.idle.x")
+        .unwrap();
+    assert!(bus.effects[0].sidechain_source.is_none());
+    let audio = render(&score);
+    assert_eq!(energy(&audio, 0) + energy(&audio, 1), 0.);
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn separate_channels_keep_overlapping_unisons_alive_after_the_first_release() {
+    let score = lower(
+        "@clip a\n  - x | preset: p\n    @0 A4 h ch=2\n    @1 A4 h ch=3\n@track t\n  clip: a [0 - 3]",
+    );
+    assert_eq!(score.tracks.len(), 1);
+    let pcm = render(&score);
+    let early = energy(&pcm[24000..36000], 0);
+    let late = energy(&pcm[120000..132000], 0);
+    assert!(early > 0.01 && late > early * 0.1, "{early} {late}");
+}
+
+#[test]
+fn native_patch_values_percentages_and_resets_reach_the_receiver() {
+    let doc = authored::parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {filter.model: 1, amp.attack: 0.125, filter.env.amount: 25%}
+@clip a
+  - x | preset: p
+    A4 w
+@clip model | automation: clip(a).x.filter.model
+  @0 1 curve=stairs
+  @1 2 curve=stairs
+  @2 100%
+@clip time | automation: clip(a).x.amp.attack
+  @0 0.5 curve=stairs
+  @1 50% curve=stairs
+  @2 1
+@track t
+  clip: a [0 - 4]
+  clip: model [0 - 3]
+  clip: time [0 - 3]
+"#,
+    )
+    .unwrap();
+    let before = authored::serialize(&doc);
+    let score = doc.lower().unwrap();
+    assert_eq!(authored::serialize(&doc), before);
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let value_at = |key: &str, beat: u64| {
+        events
+            .iter()
+            .find_map(|e| match &e.event {
+                MidiMessage::PluginParam { name, value }
+                    if name == key && e.time_samples == beat * 24000 =>
+                {
+                    Some(*value)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    for (i, expected) in [1. / 11., 2. / 11., 1., 1. / 11.].into_iter().enumerate() {
+        let value = value_at("filter.model", i as u64);
+        assert!((expected - value).abs() < 1e-10, "{i} {value}");
+    }
+    // Attack has a 0..10 second native range and a cubic DSP law.
+    for (i, seconds) in [0.5f64, 5., 1., 0.125].into_iter().enumerate() {
+        let value = value_at("amp.attack", i as u64);
+        assert!((seconds / 10. - value.powi(3)).abs() < 1e-10, "{i} {value}");
+    }
+    assert!(
+        score.presets[0]
+            .params
+            .iter()
+            .any(|(k, v)| k == "filter.env.amount" && v.as_f64() == Some(-4.))
+    );
+}
+
+#[test]
+fn a_held_enum_writes_its_terminal_value_unless_another_lane_takes_over() {
+    for (next, model) in [("", 2.), ("\n  clip: next [2 - 4]", 3.)] {
+        let score = lower(&format!(
+            "@clip a\n  - x | preset: p\n    A4 w\n@clip held | automation: clip(a).x.filter.model, hold\n  @0 1 curve=stairs\n  @2 2\n@clip next | automation: clip(a).x.filter.model\n  @0 3\n  @1 3\n@track t\n  clip: a [0 - 4]\n  clip: held [0 - 2]{next}"
+        ));
+        let events = try_interpret(
+            &score,
+            &InterpretSettings {
+                sample_rate: 48000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let writes = events
+            .into_iter()
+            .filter_map(|e| match e.event {
+                MidiMessage::PluginParam { name, value }
+                    if name == "filter.model" && e.time_samples <= 48000 =>
+                {
+                    Some((e.time_samples, value))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!((writes[0].0, writes[1].0), (0, 48000));
+        assert!((writes[0].1 - 1. / 11.).abs() < 1e-10);
+        assert!((writes[1].1 - model / 11.).abs() < 1e-10);
+    }
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn opensynth_remaps_the_zone_master_before_releasing_keys() {
+    use oc_dsl::{
+        ast::{MpeConfig, MpeMemberRange},
+        authored::lowering::LowerError,
+        error::PlaybackGap,
+    };
+    let doc=authored::parse(&format!("{SOURCE}@clip a\n  - x | preset: p\n    @0 A4 h ch=1\n    @1 A4 h ch=2\n@track t\n  clip: a [0 - 3]")).unwrap();
+    let zone = MpeConfig {
+        lower: Some(MpeMemberRange { first: 2, last: 2 }),
+        ..Default::default()
+    };
+    // Bypass the adapter to demonstrate what this receiver does to a
+    // member's still-held note at the first master release.
+    let mut raw = doc.lower().unwrap();
+    let late = |score: &Project| energy(&render(score)[120000..132000], 0);
+    let dry = late(&raw);
+    raw.properties.mpe = Some(zone);
+    let reassigned = late(&raw);
+    assert!(dry > 0.01 && reassigned < dry * 0.01, "{dry} {reassigned}");
+    assert!(
+        matches!(
+            doc.lower_with_mpe(Some(zone)),
+            Err(LowerError::NotYetPlayable {
+                form: PlaybackGap::OverlappingKey,
+                ..
+            })
+        ),
+        "{dry} {reassigned}"
+    );
+}
+
+#[test]
+fn pitch_parameter_units_survive_static_patch_automation_and_reset() {
+    let doc = authored::parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.b.semitones: 0.1st, osc.a.detune: 0.1st}
+@clip a
+  - x | preset: p
+    A4 w
+@clip pitch | automation: clip(a).x.osc.b.semitones
+  @0 0.3st curve=stairs
+  @1 20ct
+@clip detune | automation: clip(a).x.osc.a.detune
+  @0 0.3st curve=stairs
+  @1 20ct
+@track t
+  clip: a [0 - 4]
+  clip: pitch [0 - 2]
+  clip: detune [0 - 2]
+"#,
+    )
+    .unwrap();
+    let before = authored::serialize(&doc);
+    let score = doc.lower().unwrap();
+    assert_eq!(authored::serialize(&doc), before);
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (key, min, span, base) in [
+        ("osc.b.semitones", -24., 48., 0.1),
+        ("osc.a.detune", 0., 100., 10.),
+    ] {
+        let preset = &score.presets[0].params;
+        assert!(
+            preset
+                .iter()
+                .any(|(name, v)| name == key && v.as_f64() == Some(base)),
+            "{preset:?}"
+        );
+        for (beat, scale) in [3., 2., 1.].into_iter().enumerate() {
+            let value = events
+                .iter()
+                .find_map(|e| match &e.event {
+                    MidiMessage::PluginParam { name, value }
+                        if name == key && e.time_samples == beat as u64 * 24000 =>
+                    {
+                        Some(*value)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                (min + value * span - base * scale).abs() < 1e-10,
+                "{key} {beat} {value}"
+            );
+        }
+    }
+}

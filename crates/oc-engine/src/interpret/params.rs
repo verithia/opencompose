@@ -77,7 +77,7 @@ pub(super) fn note_duration_for_articulation(note_event: &NoteEvent) -> f64 {
             base * 0.5
         }
         Some(Articulation::Tenuto | Articulation::Sustained) => base * 0.95,
-        Some(Articulation::Legato) => base * 1.05,
+        Some(Articulation::Legato) => base * Articulation::LEGATO_GATE_RATIO,
         _ => base,
     }
 }

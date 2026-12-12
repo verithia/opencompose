@@ -1,0 +1,600 @@
+use oc_dsl::{
+    ast::{ControllerKind, PitchBendValue},
+    authored::{lowering::*, *},
+    error::PlaybackGap,
+    units::Rational,
+};
+
+fn fixture(events: &str, placements: &str) -> Project {
+    parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    {events}\n@track row\n  clip: a {placements}")).unwrap()
+}
+fn q(i: i128) -> Rational {
+    Rational::from_i128(i)
+}
+
+#[test]
+fn windows_intersect_crossing_notes_and_shorten_only_the_final_pass() {
+    let doc = fixture(
+        "@0 D4 q\n    @2 C4 w\n    @8 G4 h",
+        "[2 - 6], offset: 4q, loop: 9q",
+    );
+    let plan = doc.schedule().unwrap();
+    let events = &plan.instances["clip.a.x"].events;
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.pass, e.start, e.end.unwrap()))
+            .collect::<Vec<_>>(),
+        [(0, q(2), q(4)), (1, q(6), q(8)), (2, q(10), q(11))]
+    );
+    assert_eq!(doc.clips[0].extent().unwrap(), Extent::Musical(q(10)));
+    for (total, n) in [(1, 1), (4, 1), (8, 2)] {
+        let doc = fixture("C4 w", &format!("[0 - 4], loop: {total}q"));
+        let plan = doc.schedule().unwrap();
+        let events = &plan.instances["clip.a.x"].events;
+        assert_eq!(events.len(), n);
+        assert_eq!(events.last().unwrap().end, Some(q(total)));
+    }
+}
+
+#[test]
+fn ambiguous_symbols_and_percent_escapes_cannot_merge_instances() {
+    let keys = [
+        instance_key("a.b", "c"),
+        instance_key("a", "b.c"),
+        instance_key("a%2Eb", "c"),
+    ];
+    assert_eq!(keys, ["clip.a%2Eb.c", "clip.a.b%2Ec", "clip.a%252Eb.c"]);
+}
+
+#[test]
+fn equal_time_order_channels_and_bend_domains_survive_preparation() {
+    let doc = fixture(
+        "@0 C4 q\n    @0 cc66 127\n    @0 E4 h ch=16\n    @0 cc0 4\n    @0 cc32 7\n    @0 bend 50ct\n    @0 bend raw=-2048 ch=8",
+        "[0 - 4]",
+    );
+    let plan = doc.schedule().unwrap();
+    let e = &plan.instances["clip.a.x"].events;
+    assert_eq!(
+        e.iter().map(|s| s.channel).collect::<Vec<_>>(),
+        [1, 1, 16, 1, 1, 1, 8]
+    );
+    let ClipContent::Instrument(c) = &doc.clips[0].content else {
+        panic!()
+    };
+    for (scheduled, event) in e.iter().zip(&c.instruments[0].events) {
+        assert_eq!(scheduled.event, event)
+    }
+    assert!(matches!(
+        e[5].event.kind,
+        EventKind::Controller(ControllerKind::PitchBend {
+            value: PitchBendValue::Semitones { semitones: 0.5 }
+        })
+    ));
+    assert!(matches!(
+        e[6].event.kind,
+        EventKind::Controller(ControllerKind::PitchBend {
+            value: PitchBendValue::Raw { value: -2048 }
+        })
+    ));
+    assert!(matches!(
+        doc.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::ControllerEvent,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn expansion_bounds_reject_short_huge_repeats() {
+    let doc = fixture("C4 q", "[0 - 1], loop: 1000000q");
+    assert!(matches!(doc.schedule(), Err(LowerError::Limit)));
+    let media = "a".repeat(4096);
+    let doc = parse(&format!(
+        "@clip s | sample: \"{media}.wav\"\n@track t\n  clip: s [0 - 1], loop: 70000q"
+    ))
+    .unwrap();
+    assert!(matches!(doc.schedule(), Err(LowerError::Limit)));
+}
+
+#[test]
+fn a_virtual_origin_can_precede_the_project() {
+    let doc = fixture("@1 D4 h", "[0 - 2], offset: 1s");
+    let plan = doc.schedule().unwrap();
+    let e = &plan.instances["clip.a.x"].events[0];
+    assert_eq!((e.start, e.end), (q(0), Some(q(1))));
+}
+#[test]
+fn omitted_pedal_history_cannot_turn_into_a_plain_note() {
+    for pedal in [64, 66] {
+        let mut doc = fixture(
+            &format!("@0 cc{pedal} 127\n    @1 A4 w"),
+            "[0 - 2], offset: 2q",
+        );
+        assert_eq!(
+            doc.schedule().unwrap().instances["clip.a.x"].events.len(),
+            1
+        );
+        assert!(matches!(
+            doc.lower(),
+            Err(LowerError::NotYetPlayable {
+                form: PlaybackGap::ControllerEvent,
+                ..
+            })
+        ));
+        doc.tracks[0].muted = true;
+        assert!(doc.lower().unwrap().tracks.is_empty());
+        doc.tracks.clear();
+        assert!(doc.lower().unwrap().tracks.is_empty());
+    }
+}
+#[test]
+fn hosted_extra_outputs_keep_their_source_and_exclude_implicit_main() {
+    let doc=parse("@preset p | source: clap, plugin: \"instrument\"\n@bus room\n@clip a\n  - x | preset: p\n    C4 q\n  - x.out2 | routes: [room]\n  - x.out3 | routes: [master]\n@track row\n  clip: a [0 - 1]").unwrap();
+    let score = doc.lower().unwrap();
+    let t = &score.tracks[0];
+    let sources = t
+        .mix
+        .sends
+        .iter()
+        .map(|s| s.source.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|s| (s.owner.as_str(), s.output))
+            .collect::<Vec<_>>(),
+        [("clip.a.x", 2), ("clip.a.x", 3)]
+    );
+    assert!(
+        score
+            .buses
+            .iter()
+            .any(|b| Some(&b.name) == t.mix.output.as_ref() && b.mute)
+    );
+}
+
+#[test]
+fn unknown_routes_invalid_detectors_and_swing_never_fall_through() {
+    let doc = fixture("A4 q", "[0 - 1]");
+    for route in [
+        "missing",
+        "bus(room).fx1.sidechain1",
+        "bus(room).fx1.sidechain2",
+    ] {
+        let text = serialize(&doc).replace("preset: p", &format!("preset: p, routes: [{route}]"));
+        let doc = parse(&format!(
+            "{text}\n@bus room\n  effects:\n    - gain: factor=1"
+        ))
+        .unwrap();
+        assert!(matches!(
+            doc.lower(),
+            Err(LowerError::UnknownBus(_)
+                | LowerError::NotYetPlayable {
+                    form: PlaybackGap::SidechainSend,
+                    ..
+                })
+        ));
+    }
+    let mut swung = doc;
+    swung.clock.swing = Some(66.0);
+    assert!(matches!(
+        swung.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::PlacementProcessing,
+            ..
+        })
+    ));
+}
+#[test]
+fn local_automation_is_an_authored_switch_including_muted_bindings() {
+    let doc=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    C4 q\n  - y | preset: p\n    E4 q\n@clip shared | automation: preset(p).filter.cutoff, hold\n  @0 200Hz\n  @1 300Hz\n@clip local | automation: clip(a).x.amp.sustain, hold\n  @1 50%\n@track row\n  clip: a [0 - 4]\n  clip: shared [0 - 1]\n  clip: local [2 - 3], mute").unwrap();
+    let score = doc.lower().unwrap();
+    assert_eq!(score.tracks[0].automation_count(), 0);
+    let lane = score.tracks[1].automation_lane(0).unwrap();
+    assert_eq!(
+        oc_dsl::automation::decode_plugin_automation_param(&lane.param).as_deref(),
+        Some("filter.cutoff")
+    );
+    assert_eq!(
+        lane.time_range
+            .as_ref()
+            .unwrap()
+            .end
+            .exact()
+            .unwrap()
+            .musical,
+        q(4)
+    );
+}
+
+fn bus_lane(options: &str, ranges: &str) -> Project {
+    parse(&format!("@bus b\n  effects:\n    - amp | gain: factor=1\n@clip a | automation: bus(b).fx(amp).factor{options}\n  @0 0.2\n  @1 0.7\n@track row\n  clip: a {ranges}")).unwrap()
+}
+
+#[test]
+fn overlap_reports_both_writers_and_lfo_settings_never_disappear() {
+    let doc = bus_lane("", "[0 - 3]\n  clip: a [1 - 2]");
+    let p = &doc.tracks[0].placements;
+    assert!(
+        matches!(doc.lower(),Err(LowerError::Overlap{first,second,..}) if first==p[0].id&&second==p[1].id)
+    );
+    for (option, expected) in [
+        ("phase: 90deg", PlaybackGap::LfoPhase),
+        ("clock: free", PlaybackGap::LfoClock),
+        ("retrigger: note", PlaybackGap::LfoRetrigger),
+        ("random: occurrence, seed: 42", PlaybackGap::LfoRandom),
+    ] {
+        let doc = bus_lane(&format!(", mode: lfo, rate: 2Hz, {option}"), "[0 - 1]");
+        assert!(matches!(
+            doc.lower(),
+            Err(LowerError::NotYetPlayable { form, .. }) if form == expected
+        ));
+    }
+    let doc = bus_lane(", mode: lfo, period: h", "[0 - 4], x3");
+    let score = doc.lower().unwrap();
+    assert_eq!(score.buses[0].automation.len(), 1);
+    let lane = &score.buses[0].automation[0];
+    assert_eq!(lane.lfo.speed.cycle_quarters(), Some(2.0));
+    assert_eq!(
+        lane.time_range
+            .as_ref()
+            .unwrap()
+            .end
+            .exact()
+            .unwrap()
+            .musical,
+        q(12)
+    );
+}
+
+#[test]
+fn gain_and_extended_hold_project_to_the_receiver_and_stop_at_takeover() {
+    let doc=parse("@bus b\n@clip a | automation: bus(b).vol, hold\n  @0 50%\n  @1 25%\n@track row\n  clip: a [0 - 1]\n  clip: a [3 - 4]").unwrap();
+    let score = doc.lower().unwrap();
+    assert!(score.tracks.is_empty());
+    let clips = &score.buses[0].gain_automation;
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0].time_range.end.exact().unwrap().musical, q(3));
+    assert_eq!(clips[0].points[1].value.as_f64(), Some(0.25));
+}
+#[test]
+fn pad_maps_use_the_preset_and_reject_missing_hits() {
+    let score = |hit: &str| {
+        parse(&format!("@kit k\n  pad tap | note: A3\n  layer tap | low: 1, high: 120, sample: \"a.wav\"\n@clip a\n  - x | preset: k\n    {hit} q\n@track row\n  clip: a [0 - 1]")).unwrap().lower()
+    };
+    let out = score("tap").unwrap();
+    assert_eq!(out.tracks[0].channel, Some(1));
+    assert_eq!(out.tracks[0].phrases[0].events[0].pitch.to_midi(), 57);
+    assert!(matches!(
+        score("snare"),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::ClipSource,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn repeated_audio_uses_the_integrated_media_offset_and_only_outer_fades() {
+    let doc=parse("@project\n  tempo: 120\n    @2 60\n@clip a | sample: \"media.wav\", gain: -1dB\n@track row\n  clip: a [2 - 4], x2, offset: q, trim: -2dB, fade_in: q, fade_out: q").unwrap();
+    let score = doc.lower().unwrap();
+    let clips = score.audio_clips();
+    assert_eq!(clips.len(), 2);
+    assert_eq!(
+        (clips[0].offset_seconds, clips[1].offset_seconds),
+        (0.5, 1.0)
+    );
+    assert_eq!(
+        (clips[0].fade_in_seconds, clips[1].fade_out_seconds),
+        (1.0, 1.0)
+    );
+    assert_eq!(
+        (clips[0].fade_out_seconds, clips[1].fade_in_seconds),
+        (0.0, 0.0)
+    );
+    assert_eq!(clips[1].gain_db, -3.0);
+    let transformed = parse("@track row\n  @clip a [0 - 2] | sample: \"a.wav\", speed: 2").unwrap();
+    assert!(matches!(
+        transformed.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::ClipSource,
+            ..
+        })
+    ));
+}
+#[test]
+fn a_pitch_ramp_cannot_become_a_held_wheel_event() {
+    let text = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip tone\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(tone).x.pitch_bend\n  @0 1st\n  @1 2st\n@track t\n  clip: tone [0 - 4]\n  clip: a [1 - 2]";
+    assert!(matches!(
+        parse(text).unwrap().lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::PitchRamp,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn unresolved_symbols_cannot_become_bound_by_renaming_or_copying() {
+    use oc_dsl::authored::ops::*;
+    let p=parse("@preset p | source: builtin\n@clip a\n  - x | preset: p\n    C4 q\n  - y | preset: other\n    D4 q\n@track row\n  clip: a [0 - 1]\n  clip: absent [2 - 3]").unwrap();
+    let ClipContent::Instrument(c) = &p.clips[0].content else {
+        panic!()
+    };
+    let edits = [
+        Edit::MakeClipUnique {
+            id: p.tracks[0].placements[0].id,
+            name: "absent".into(),
+        },
+        Edit::MakePresetUnique {
+            id: c.instruments[0].id,
+            name: "other".into(),
+        },
+        Edit::Rename {
+            target: Target::Definition(Definition::Preset(p.presets[0].id)),
+            name: "other".into(),
+        },
+    ];
+    let mut editor = Editor::new(p.clone(), 3).unwrap();
+    for edit in edits {
+        let mut g = editor.begin();
+        g.push(edit).unwrap();
+        assert_eq!(
+            editor.commit(g),
+            Err(EditError::Rename(RenameError::Duplicate))
+        );
+        assert_eq!(editor.project(), &p);
+        assert_eq!(editor.undo_len(), 0);
+    }
+}
+
+#[test]
+fn one_instance_requires_distinct_release_destinations_for_overlapping_keys() {
+    let doc = fixture("A4 h", "[0 - 2]\n  clip: a [1 - 3]");
+    assert_eq!(doc.schedule().unwrap().instances.len(), 1);
+    assert!(matches!(
+        doc.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::OverlappingKey,
+            ..
+        })
+    ));
+    let channels = fixture("@0 A4 h ch=1\n    @1 A4 h ch=3", "[0 - 3]");
+    assert_eq!(channels.lower().unwrap().tracks.len(), 1);
+    let mpe = oc_dsl::ast::MpeConfig {
+        lower: Some(oc_dsl::ast::MpeMemberRange { first: 2, last: 3 }),
+        ..Default::default()
+    };
+    assert_eq!(doc.lower_with_mpe(Some(mpe)).unwrap().tracks.len(), 1);
+}
+
+#[test]
+fn wheel_range_and_ownership_are_checked_before_publication() {
+    for (events, expected) in [
+        ("A4 q bend=6st", PlaybackGap::BendRange),
+        ("A4 q bend=-250ct ch=3", PlaybackGap::BendRange),
+        ("@0 A4 h bend=1st\n    @1 C4 h", PlaybackGap::WheelOwnership),
+        (
+            "@0 D4 h\n    @1 E4 q bend=1st ch=1",
+            PlaybackGap::WheelOwnership,
+        ),
+    ] {
+        let doc = fixture(events, "[0 - 3]");
+        assert!(
+            matches!(doc.lower(), Err(LowerError::NotYetPlayable { form,.. }) if form==expected),
+            "{events}"
+        );
+    }
+    fixture("@0 A4 h bend=1st\n    @1 C4 h ch=2", "[0 - 3]")
+        .lower()
+        .unwrap();
+}
+
+#[test]
+fn held_wheel_uses_combined_member_range_and_respects_direct_notes() {
+    let doc = |events: &str| {
+        parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    {events}\n@clip lane | automation: clip(a).x.pitch_bend, hold\n  @0 1st curve=stairs\n  @2 2st\n@track t\n  clip: a [0 - 4]\n  clip: lane [0 - 2]")).unwrap()
+    };
+    let zone = oc_dsl::ast::MpeConfig {
+        lower: Some(oc_dsl::ast::MpeMemberRange { first: 2, last: 3 }),
+        upper: None,
+        bend_range: Some(2.),
+    };
+    assert!(matches!(
+        doc("@1 A4 h bend=50ct").lower_with_mpe(Some(zone)),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::BendRange,
+            ..
+        })
+    ));
+    assert!(matches!(
+        doc("@2 A4 q bend=25ct").lower_with_mpe(Some(zone)),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::BendRange,
+            ..
+        })
+    ));
+    assert!(matches!(
+        doc("@1 A4 h bend=50ct").lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::WheelOwnership,
+            ..
+        })
+    ));
+    for events in ["@1 A4 h bend=50ct ch=1", "@0 C4 w\n    @1 D4 q ch=2"] {
+        assert!(matches!(
+            doc(events).lower_with_mpe(Some(zone)),
+            Err(LowerError::NotYetPlayable {
+                form: PlaybackGap::WheelOwnership,
+                ..
+            })
+        ));
+    }
+    let one = oc_dsl::ast::MpeConfig {
+        lower: Some(oc_dsl::ast::MpeMemberRange { first: 2, last: 2 }),
+        ..zone
+    };
+    assert!(matches!(
+        doc("@0 C4 h bend=25ct\n    @1 D4 q").lower_with_mpe(Some(one)),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::WheelOwnership,
+            ..
+        })
+    ));
+    doc("@1 A4 h bend=1st ch=7").lower().unwrap();
+    doc("@1 A4 h bend=1st ch=7")
+        .lower_with_mpe(Some(zone))
+        .unwrap();
+}
+
+#[test]
+fn gain_binding_distinguishes_instrument_bus_and_insert_stages() {
+    for fx in ["", "  effects:\n    - gain: factor=0.5\n"] {
+        let doc=parse(&format!("@bus \"clip.a.x\"\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n{fx}@clip a\n  - x | preset: p\n    C4 q\n@clip env | automation: clip(a).x.mix.vol\n  @0 25%\n  @1 25%\n@track t\n  clip: a [0 - 1]\n  clip: env [0 - 1]")).unwrap();
+        let score = doc.lower().unwrap();
+        let bus = score.buses.iter().find(|b| b.name == "clip.a.x").unwrap();
+        assert!(bus.gain_automation.is_empty());
+        assert_eq!(
+            score.tracks[0].gain_automation.len(),
+            usize::from(fx.is_empty())
+        );
+        assert_eq!(
+            score
+                .buses
+                .iter()
+                .map(|b| b.gain_automation.len())
+                .sum::<usize>(),
+            usize::from(!fx.is_empty())
+        );
+    }
+}
+
+#[test]
+fn repeated_effect_lanes_stop_before_score_validation() {
+    let doc = bus_lane("", "[0 - 1], x100000");
+    assert!(matches!(doc.schedule(), Err(LowerError::Limit)));
+    let doc = bus_lane("", "[0 - 1], x400\n  clip: a [400 - 401], x400");
+    assert!(matches!(doc.lower(), Err(LowerError::Limit)));
+}
+
+#[test]
+fn dormant_receivers_still_require_a_valid_slot_and_scope() {
+    for (target, scope) in [
+        ("clip(absent).x.out(main).fx1.sidechain1", ""),
+        ("clip(a).wrong.out(main).fx1.sidechain1", ""),
+        ("clip(a).x.out(out2).fx1.sidechain1", ""),
+        ("clip(a).x.out(main).fx2.sidechain1", ""),
+        ("clip(a).x.out(main).fx1.sidechain2", ""),
+        (
+            "clip(a).x.out(main).fx1.sidechain1",
+            ": {scope: placement(one)}",
+        ),
+    ] {
+        let doc=parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - compression: ratio=4:1\n@clip a\n  - x | preset: p\n    C4 q\n@bus b | routes: [{target}{scope}]\n@track t\n  clip: a [0 - 1], name: one, mute")).unwrap();
+        assert!(
+            matches!(doc.lower(), Err(LowerError::NotYetPlayable { .. })),
+            "{target}{scope}"
+        );
+    }
+}
+
+#[test]
+fn db_fader_anchors_interpolate_as_linear_amplitude() {
+    let score=parse("@project\n  tempo: 120\n@bus b\n@clip a | automation: bus(b).vol\n  @0 -12dB\n  @2 0dB\n@track t\n  clip: a [0 - 2]").unwrap().lower().unwrap();
+    let clock = oc_dsl::timing::ProjectClock::new(&score.properties).unwrap();
+    let curve = oc_dsl::gain_automation::compile_segments(
+        &score.buses[0].gain_automation[0],
+        &clock,
+        48000,
+    )
+    .unwrap();
+    let expected = (10f64.powf(-12. / 20.) + 1.) * 0.5;
+    assert!((curve.envelope_value(24000.).unwrap() - expected).abs() < 1e-6);
+}
+
+#[test]
+fn same_named_inserts_bind_their_own_detector_and_automation() {
+    let score=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - duck | compression: ratio=4:1\n@bus \"clip.a.x\"\n  effects:\n    - duck | compression: ratio=4:1\n@bus key | routes: [clip(a).x.out(main).fx(duck).sidechain1]\n@clip a\n  - x | preset: p\n    C4 q\n@clip env | automation: clip(a).x.out(main).fx(duck).threshold\n  @0 -20dB\n  @1 -10dB\n@track t\n  clip: a [0 - 1]\n  clip: env [0 - 1]").unwrap().lower().unwrap();
+    let bus = score.buses.iter().find(|b| b.name == "clip.a.x").unwrap();
+    assert!(bus.automation.is_empty() && bus.effects[0].sidechain_source.is_none());
+    let insert = score
+        .buses
+        .iter()
+        .find(|b| Some(&b.name) == score.tracks[0].mix.output.as_ref())
+        .unwrap();
+    assert_eq!(insert.automation.len(), 1);
+    assert!(insert.effects[0].sidechain_source.is_some());
+}
+
+#[test]
+fn master_notes_must_not_compete_with_their_zone_members() {
+    use oc_dsl::ast::{MpeConfig, MpeMemberRange};
+    for (master, member, lower) in [(1, 2, true), (16, 15, false)] {
+        let range = MpeMemberRange {
+            first: member,
+            last: member,
+        };
+        let zone = MpeConfig {
+            lower: lower.then_some(range),
+            upper: (!lower).then_some(range),
+            bend_range: None,
+        };
+        for (other, reason) in [
+            ("A4 h", PlaybackGap::OverlappingKey),
+            ("C4 h bend=1st", PlaybackGap::WheelOwnership),
+        ] {
+            for (a, b) in [(0, 1), (1, 0)] {
+                let doc = fixture(
+                    &format!("@{a} A4 h ch={master}\n    @{b} {other} ch={member}"),
+                    "[0 - 3]",
+                );
+                doc.lower().unwrap();
+                assert!(
+                    matches!(doc.lower_with_mpe(Some(zone)),Err(LowerError::NotYetPlayable{form,..}) if form==reason)
+                );
+            }
+        }
+        fixture(
+            &format!("@0 A4 q ch={master}\n    @1 A4 h ch={member}"),
+            "[0 - 3]",
+        )
+        .lower_with_mpe(Some(zone))
+        .unwrap();
+        fixture(
+            &format!("@0 A4 h ch={master}\n    @1 C4 h ch={member}"),
+            "[0 - 3]",
+        )
+        .lower_with_mpe(Some(zone))
+        .unwrap();
+    }
+}
+
+#[test]
+fn patch_dimensions_and_unreachable_automation_values_fail_before_render() {
+    for (name, base, point) in [
+        ("amp.attack", "1Hz", "1s"),
+        ("amp.attack", "1s", "1Hz"),
+        ("lfo.rate", "1Hz", "0.005Hz"),
+        ("lfo.rate", "0.005Hz", "1Hz"),
+    ] {
+        let doc=parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {{{name}: {base}}}\n@clip a\n  - x | preset: p\n    A4 w\n@clip env | automation: clip(a).x.{name}\n  @0 {point}\n  @1 {point}\n@track t\n  clip: a [0 - 4]\n  clip: env [0 - 2]")).unwrap();
+        assert!(
+            matches!(
+                doc.lower(),
+                Err(LowerError::NotYetPlayable {
+                    form: PlaybackGap::ParameterValue,
+                    ..
+                })
+            ),
+            "{name} {base} {point}"
+        );
+    }
+    // The static patch can express sub-floor rates without a normalized write.
+    let doc=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {lfo.rate: 0.005Hz}\n@clip a\n  - x | preset: p\n    A4 q\n@track t\n  clip: a [0 - 1]").unwrap();
+    assert_eq!(
+        doc.lower().unwrap().presets[0].params[0].1.as_f64(),
+        Some(0.005)
+    );
+}

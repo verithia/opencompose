@@ -80,7 +80,11 @@ fn local_start(position: Option<&Position>, cursor: Rational) -> Option<Rational
             .map(|e| e.musical),
     }
 }
-fn advance(step: StepMode, start: Rational, end: Rational) -> Result<Rational, UnitError> {
+pub(super) fn advance(
+    step: StepMode,
+    start: Rational,
+    end: Rational,
+) -> Result<Rational, UnitError> {
     match step {
         StepMode::Follow => Ok(end),
         StepMode::Fixed(length) => start.checked_add(length),
