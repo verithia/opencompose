@@ -781,12 +781,14 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
         if (cmd === "add_effect") {
           const target = effectTarget(args.target);
           const effectType = args.effectType?.startsWith("plugin:") ? { Plugin: args.effectType.slice(7) } : args.effectType === "compressor" ? "Compression" : args.effectType === "stereo_width" ? "StereoWidth" : args.effectType ? args.effectType[0].toUpperCase() + args.effectType.slice(1) : "Reverb";
-          target?.effects.push({ effect_type: effectType, params: [["mix", { Percentage: 35 }]], automation: [] });
+          if (!target) throw new Error("Unknown effect target");
+          target.effects.push({ effect_type: effectType, params: [["mix", { Percentage: 35 }]], automation: [] });
           return markDirty();
         }
         if (cmd === "remove_effect") {
           const target = effectTarget(args.target);
-          target?.effects.splice(args.effectIndex, 1);
+          if (!target?.effects[args.effectIndex]) throw new Error("Unknown effect");
+          target.effects.splice(args.effectIndex, 1);
           return markDirty();
         }
         if (cmd === "device_presets") return { presets: [], warnings: [], replaced: false };
@@ -794,21 +796,27 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
           if (args.expectedStamp !== snapshot.parameter_target_stamp) throw new Error("Stale parameter target");
           const token = crypto.randomUUID();
           parameterGestures.add(token);
+          entry.result = token;
           return token;
         }
-        if (cmd === "end_owned_undo_gesture") return parameterGestures.delete(args.token);
+        if (cmd === "end_owned_undo_gesture") {
+          entry.result = parameterGestures.delete(args.token);
+          return entry.result;
+        }
         if (cmd === "set_effect_param" || cmd === "set_effect_param_owned") {
           if (cmd === "set_effect_param_owned" && !parameterGestures.has(args.token)) throw new Error("Missing gesture");
           const target = effectTarget(args.target);
           const effect = target?.effects[args.effectIndex];
-          if (effect) {
-            const existing = effect.params.find(([name]) => name === args.paramName);
-            const value = Number(args.paramValue.replace(/[^0-9.-]/g, ""));
-            const paramValue = Number.isFinite(value) ? { Number: value } : { String: args.paramValue };
-            if (existing) existing[1] = paramValue;
-            else effect.params.push([args.paramName, paramValue]);
-          }
-          return markDirty();
+          if (!effect) throw new Error("Unknown effect");
+          const existing = effect.params.find(([name]) => name === args.paramName);
+          const value = Number(args.paramValue.replace(/[^0-9.-]/g, ""));
+          const paramValue = !Number.isFinite(value) ? { String: args.paramValue }
+            : args.paramValue.endsWith("%") ? { Percentage: value } : { Number: value };
+          if (existing) existing[1] = paramValue;
+          else effect.params.push([args.paramName, paramValue]);
+          const result = markDirty();
+          entry.written = clone(effect.params.find(([name]) => name === args.paramName)[1]);
+          return result;
         }
         if (cmd === "remove_pattern_note") {
           const pattern = snapshot.project.patterns.find((pattern) => pattern.name === args.patternName);

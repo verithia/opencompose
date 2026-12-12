@@ -70,7 +70,7 @@ try {
 
   await page.evaluate(() => {
     window.__OCP_LONG_TASKS__ = [];
-    window.__OCP_CLICK_MS__ = null;
+    window.__OCP_CLICK__ = null;
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         window.__OCP_LONG_TASKS__.push({ start: entry.startTime, duration: entry.duration });
@@ -86,23 +86,46 @@ try {
     if (!box) throw new Error(`preset ${name} has no box`);
 
     await page.evaluate(() => {
-      window.__OCP_CLICK_MS__ = null;
+      window.__OCP_CLICK__ = null;
       document.querySelector(".preset-list-items").addEventListener("click", () => {
         const start = performance.now();
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          window.__OCP_CLICK_MS__ = performance.now() - start;
-        }));
+        // Capture what can paint in this frame. A later locator wait can
+        // otherwise accept a delayed selection against an earlier timestamp.
+        const visibleNames = (selector) => [...document.querySelectorAll(selector)]
+          .filter((el) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
+          .map((el) => el.innerText);
+        const selection = () => ({
+          rows: visibleNames(".preset-list-item.selected .preset-list-item-name"),
+          details: visibleNames(".preset-detail-name"),
+        });
+        requestAnimationFrame(() => {
+          const first = selection();
+          requestAnimationFrame(() => {
+            window.__OCP_CLICK__ = { first, second: selection(), clickMs: performance.now() - start };
+          });
+        });
       }, { capture: true, once: true });
     });
 
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-    await page.waitForFunction(() => window.__OCP_CLICK_MS__ !== null);
-    const clickMs = await page.evaluate(() => window.__OCP_CLICK_MS__);
+    await page.waitForFunction(() => window.__OCP_CLICK__ !== null);
+    const { first, second, clickMs } = await page.evaluate(() => window.__OCP_CLICK__);
+    const expected = { rows: [name], details: [name] };
+    expect(first).toEqual(expected);
+    expect(second).toEqual(expected);
     await expect(page.locator(".preset-detail-name")).toHaveText(name);
     measurements.push({ name, clickMs });
     // A selection superseded before painting can cancel its queued load.
     await expect.poll(async () => (await lastInvoke(page, "load_plugin_for_preset"))?.args.presetName).toBe(name);
   }
+
+  // The pane opens on a spinner, then the parameter table replaces it.
+  await page.waitForSelector(".preset-params-loading", { timeout: 10_000 });
+  await page.waitForSelector(".plugin-params-grouped", { timeout: 10_000 });
+  await expect(page.getByLabel("Reload parameters")).toBeVisible();
+
+  await expect(page.locator(".preset-list-item.selected .preset-list-item-name")).toHaveText(PRESETS.at(-1));
+  await expect(page.locator(".preset-detail-name")).toHaveText(PRESETS.at(-1));
 
   const longTasks = await page.evaluate(() => window.__OCP_LONG_TASKS__);
   const invokes = await invokeCommands(page);
@@ -117,11 +140,6 @@ try {
   console.log(`worst_click_to_paint=${worstClick.toFixed(1)} ms budget=${CLICK_BUDGET_MS} ms`);
   console.log(`long_tasks=${longTasks.length} worst=${worstLongTask.toFixed(1)} ms budget=${LONG_TASK_BUDGET_MS} ms`);
   console.log(`load_plugin_for_preset calls=${loadCalls}`);
-
-  // The pane opens on a spinner, then the parameter table replaces it.
-  await page.waitForSelector(".preset-params-loading", { timeout: 10_000 });
-  await page.waitForSelector(".plugin-params-grouped", { timeout: 10_000 });
-  await expect(page.getByLabel("Reload parameters")).toBeVisible();
 
   await assertNoUnexpectedInvokes(page);
   if (pageErrors.length) throw new Error(`Browser errors: ${pageErrors.join("; ")}`);

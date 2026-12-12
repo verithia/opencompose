@@ -77,6 +77,14 @@ async function checkFirstRun(fresh) {
   const skip = dialog.getByRole("button", { name: "Skip setup" });
   await expect(skip).toBeFocused();
   await expect(dialog.getByRole("button", { name: "Scan again" })).toBeVisible();
+  await expect.poll(() => lastInvoke(fresh, "local_content_scan")).toMatchObject({ args: { rescan: false } });
+  const scan = dialog.locator(".onboarding-scan");
+  for (const kind of ["plugins", "instruments", "samples"]) {
+    const total = scan.locator(`[data-kind="${kind}"] .onboarding-local-count`);
+    await expect(total).toBeVisible();
+    await expect(total).toHaveText("0");
+  }
+  await expect(scan.getByRole("alert")).toHaveCount(0);
   await fresh.keyboard.press("Shift+Tab");
   await expect(dialog.getByRole("button", { name: "Continue" })).toBeFocused();
   await fresh.keyboard.press("Enter");
@@ -498,10 +506,26 @@ try {
     await expect(mixKnob).toHaveCount(0);
     await reverbSlot.click();
     await expect(mixKnob).toBeVisible();
+    const maximum = await mixKnob.getAttribute("aria-valuemax");
+    expect(maximum).not.toBeNull();
+    await expect(mixKnob).not.toHaveAttribute("aria-valuenow", maximum);
+    const before = (await invokeCommands(page)).length;
     await mixKnob.focus();
     await page.keyboard.press("End");
-    await expectInvoke("end_owned_undo_gesture");
-    await expect.poll(async () => (await lastInvoke(page, "set_effect_param_owned"))?.args.paramName).toBe("mix");
+    const gesture = () => page.evaluate((start) => window.__OCP_INVOKES__.slice(start).filter(({ cmd }) =>
+      ["begin_parameter_gesture", "set_effect_param_owned", "end_owned_undo_gesture"].includes(cmd)), before);
+    await expect.poll(gesture).toHaveLength(3);
+    const [begin, write, end] = await gesture();
+    expect(begin).toMatchObject({
+      cmd: "begin_parameter_gesture", args: { scope: "preset" }, result: expect.stringMatching(/\S/),
+    });
+    expect(write).toMatchObject({
+      cmd: "set_effect_param_owned",
+      args: { target: "track:0", effectIndex: 0, paramName: "mix", paramValue: `${maximum}%`, token: begin.result },
+      written: { Percentage: Number(maximum) },
+    });
+    expect(end).toMatchObject({ cmd: "end_owned_undo_gesture", args: { token: begin.result }, result: true });
+    await expect(mixKnob).toHaveAttribute("aria-valuenow", maximum);
     await page.locator(".effect-slot-remove").first().click();
     await expectInvoke("remove_effect");
     await expect(reverbSlot).toHaveCount(0);
