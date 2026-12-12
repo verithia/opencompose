@@ -108,7 +108,7 @@ pub struct SourceSubject {
     pub part: SourcePart,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 /// Half-open byte range in the parsed source.
 pub struct ByteSpan {
     start: usize,

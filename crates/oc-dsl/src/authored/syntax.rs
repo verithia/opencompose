@@ -9,6 +9,8 @@ pub struct Document<'a> {
     /// Non-fatal precision and denominator hints in source order.
     pub warnings: Vec<crate::ParseWarning>,
     pub source: SourceTree<'a>,
+    /// Indexed by parser-assigned identity, independent of declaration order.
+    pub lines: Vec<ByteSpan>,
 }
 
 #[derive(Debug)]
@@ -26,14 +28,15 @@ pub struct Line<'a> {
     pub children: Vec<Line<'a>>,
 }
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 #[error("{kind} at {span:?}")]
 pub struct Diagnostic {
     pub kind: DiagnosticKind,
+    pub subject: Box<SyntaxSubject>,
     pub span: ByteSpan,
 }
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 pub enum DiagnosticKind {
     #[error("use {replacement} instead of {spelling}")]
     Removed {
@@ -60,6 +63,18 @@ pub enum DiagnosticKind {
     Address(crate::address::AddressParseErrorKind),
     #[error("invalid public MIDI channel")]
     Channel,
+    #[error("expected a clip name and pass range")]
+    MissingRange,
+    #[error("range end must follow its start")]
+    Range,
+    #[error("invalid musical step")]
+    Step,
+    #[error("expected exactly one positive LFO rate or musical period")]
+    LfoSpeed,
+    #[error("expected phase in degrees or cycles")]
+    LfoPhase,
+    #[error("expected a random policy with an explicit seed")]
+    LfoRandom,
     #[error("invalid controller event")]
     Controller,
     #[error("invalid CC {0}")]
@@ -79,9 +94,16 @@ pub(super) type Read<'a, T> = Result<T, Issue<'a>>;
 #[derive(Debug)]
 pub(super) struct Issue<'a>(pub &'a str, pub D);
 impl Issue<'_> {
-    pub fn locate(self, src: &str) -> Diagnostic {
+    pub fn locate(self, src: &str, blocks: &[Line<'_>]) -> Diagnostic {
+        let span = span(src, self.0);
+        let mut subject = SyntaxSubject {
+            supplied: self.0.to_owned(),
+            ..Default::default()
+        };
+        subject.locate(blocks, span);
         Diagnostic {
-            span: span(src, self.0),
+            subject: Box::new(subject),
+            span,
             kind: self.1,
         }
     }
@@ -93,7 +115,7 @@ pub(super) fn duplicate(at: &str) -> Issue<'_> {
     Issue(at, D::Duplicate(at.into()))
 }
 
-fn span(source: &str, token: &str) -> ByteSpan {
+pub(super) fn span(source: &str, token: &str) -> ByteSpan {
     let start = (token.as_ptr() as usize).saturating_sub(source.as_ptr() as usize);
     ByteSpan::checked(source, start, start.saturating_add(token.len()))
         .expect("token is a source slice")
@@ -426,5 +448,39 @@ impl SourceTree<'_> {
             start: self.map.position(self.text, span.start())?,
             end: self.map.position(self.text, span.end())?,
         })
+    }
+}
+
+/// Lexical owners are available even if the invalid field prevents the
+/// containing definition from receiving a project identity.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SyntaxSubject {
+    pub supplied: String,
+    pub clip: Option<String>,
+    pub entry: Option<String>,
+    pub owner: Option<String>,
+}
+
+impl SyntaxSubject {
+    fn locate(&mut self, blocks: &[Line], at: ByteSpan) {
+        let i = blocks.partition_point(|line| line.span.start() <= at.start());
+        let Some(line) = i.checked_sub(1).and_then(|i| blocks.get(i)) else {
+            return;
+        };
+        let parts = split(line.text, ' ');
+        if let [keyword, token, ..] = parts.as_slice() {
+            match *keyword {
+                "@clip" | "@pattern" | "@phrase" => self.clip = name(token).ok(),
+                "-" => self.entry = name(split(token, '.')[0]).ok(),
+                "clip:" => self.clip = name(token).ok(),
+                key if key.starts_with('@')
+                    && !key[1..].starts_with(|c: char| c.is_ascii_digit()) =>
+                {
+                    self.owner = name(token).ok()
+                }
+                _ => {}
+            }
+        }
+        self.locate(&line.children, at);
     }
 }

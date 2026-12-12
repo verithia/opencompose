@@ -5076,21 +5076,22 @@ pub(crate) fn accepts_sidechain_input(effect: &Effect, input: u32) -> bool {
     validate_sidechain_input(effect, input).is_ok()
 }
 
+pub(crate) fn sidechain_inputs(effect: &EffectType) -> Option<usize> {
+    let device = effect.device_id().and_then(oc_device_schema::find_device)?;
+    Some(
+        device
+            .ports
+            .iter()
+            .filter(|port| port.kind == oc_device_schema::PortKind::Audio && !port.sums)
+            .count(),
+    )
+}
+
 fn validate_sidechain_input(effect: &Effect, input: u32) -> Result<(), RouteTargetIssue> {
-    let Some(device) = effect
-        .effect_type
-        .device_id()
-        .and_then(oc_device_schema::find_device)
-    else {
-        // Hosted effect auxiliary ports are queried by the host at preparation
-        // time; oc-dsl has no static port schema for them.
+    let Some(aux_count) = sidechain_inputs(&effect.effect_type) else {
+        // Hosted effects require a loaded port inventory.
         return Ok(());
     };
-    let aux_count = device
-        .ports
-        .iter()
-        .filter(|port| port.kind == oc_device_schema::PortKind::Audio && !port.sums)
-        .count();
     if input as usize > aux_count {
         let name = effect.effect_type.lane_name();
         if aux_count == 0 {

@@ -36,11 +36,11 @@ impl Targets<'_> {
             _ => Err(bad()),
         };
         let instrument = |index: usize| {
-            let name = parameter()?;
+            let mut name = parameter()?;
             let parameter = if is_pitch_bend_lane(&name) {
                 "pitch_bend".to_owned()
             } else {
-                if !oc_device_schema::synth::is_known_param(&name)
+                if !synth_control::bind(&mut name)
                     || output.presets[index].plugin.as_deref()
                         != Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
                 {

@@ -778,3 +778,34 @@ C4 q mf
         "a muted lane still emitted a control change"
     );
 }
+
+#[test]
+fn lowered_open_synth_zone_uses_public_members_and_wire_notes() {
+    for (first, last, low, high) in [
+        ("mpe_first_channel", "mpe_last_channel", 3, 4),
+        ("mpe.lower_first", "mpe.lower_last", 15, 16),
+    ] {
+        let source = format!(
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {{mpe.enabled: true, {first}: {low}, {last}: {high}}}\n@clip c\n  - x | preset: p\n    C4 q\n    D4 q\n    E4 q\n@track t\n  clip: c [0 - 4]"
+        );
+        let authored = oc_dsl::authored::parse(&source).unwrap();
+        assert!(authored.validate().is_empty());
+        let project = authored.lower().unwrap();
+        assert!(project.properties.mpe.is_none());
+        let track = &project.tracks[0];
+        let profile = InstrumentProfile::from_track(&project.presets, track, 48_000, None);
+        let expected = [low, high, low].map(|n| public_to_wire_channel(n).unwrap());
+        for (i, wire) in expected.into_iter().enumerate() {
+            assert_eq!(profile.mpe_channel_for_note(i), Some(wire));
+        }
+        let events = try_interpret(&project, &InterpretSettings::default()).unwrap();
+        let channels: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e.event {
+                MidiMessage::NoteOn { channel, .. } => Some(channel),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(channels, expected);
+    }
+}

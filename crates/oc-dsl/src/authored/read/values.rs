@@ -16,7 +16,7 @@ pub(super) fn positive(s: &str) -> Read<'_, f64> {
 }
 pub(super) fn pan(s: &str) -> Read<'_, f64> {
     let n = number(s)?;
-    if (-1.0..=1.0).contains(&n) {
+    if valid_pan(n) {
         Ok(n)
     } else {
         Err(expected(s, "pan in -1..1"))
@@ -181,7 +181,10 @@ impl Reader {
     pub(super) fn step<'a>(&mut self, f: &mut Fields<'a>) -> Read<'a, StepMode> {
         match f.take("step")? {
             None | Some("follow") => Ok(StepMode::Follow),
-            Some(s) => Ok(StepMode::Fixed(self.musical(s)?)),
+            Some(s) => self
+                .musical(s)
+                .map(StepMode::Fixed)
+                .map_err(|_| Issue(s, D::Step)),
         }
     }
 }
@@ -248,7 +251,7 @@ pub(super) fn attributes<'s>(
             .try_into()
             .map_err(|_| expected(item, "a parameter assignment"))?;
         let key = address::parameter_identity(k).map_err(|e| Issue(k, D::Address(e.kind)))?;
-        if !names.insert(key.clone()) {
+        if !names.insert(key.canonical_parameter()) {
             return Err(duplicate(k));
         }
         let val = if sep == '='

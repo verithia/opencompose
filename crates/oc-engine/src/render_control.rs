@@ -155,14 +155,21 @@ impl InstrumentProfile {
         sample_rate: u32,
         resource_root: Option<&Path>,
     ) -> Self {
-        let mut params = track
+        let preset = track
             .preset
             .as_deref()
-            .and_then(|name| presets.iter().find(|preset| preset.name == name))
+            .and_then(|name| presets.iter().find(|preset| preset.name == name));
+        let mut params = preset
             .map(|preset| preset.params.clone())
             .unwrap_or_default();
         if let Some(overrides) = &track.engine_params {
             params.extend(overrides.iter().cloned());
+        }
+        if preset.is_some_and(|p| {
+            p.source.as_deref() == Some("builtin")
+                && p.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
+        }) {
+            profile_keys::adapt_synth_members(&mut params);
         }
         let mut profile = Self::from_preset_params_at(&params, sample_rate, resource_root);
         profile.set_output_port(

@@ -1,0 +1,389 @@
+use super::*;
+use crate::address::{
+    CanonicalEffect, CanonicalOwner, CanonicalParameter, CanonicalPoint, CanonicalTarget,
+    EffectSelector, MixCanonical, MixControl,
+};
+use crate::automation;
+use FindingKind as F;
+use synth_control::SynthControl;
+use values::ValueRule;
+
+pub(super) fn effect<'a>(
+    chain: &'a [Effect],
+    selector: &EffectSelector,
+) -> Option<(usize, &'a Effect)> {
+    let i = match selector {
+        EffectSelector::Position(n) => n.checked_sub(1)?,
+        EffectSelector::Label(s) => chain.iter().position(|e| e.label.as_ref() == Some(s))?,
+    };
+    Some((i, chain.get(i)?))
+}
+
+fn has_send(mix: Option<&OutputMix>, control: &MixControl) -> bool {
+    let MixControl::To { destination } = control else {
+        return true;
+    };
+    let Some(AuthoredRoutes::Explicit(routes)) = mix.map(|m| &m.routes) else {
+        return destination == "master";
+    };
+    routes
+        .iter()
+        .filter(|r| match &r.destination {
+            RouteDestination::Master => destination == "master",
+            RouteDestination::Bus(b) => b == destination,
+            _ => false,
+        })
+        .count()
+        == 1
+}
+
+/// Account for owned strings without relying on a source span. In particular,
+/// a typed edit can expand one long parameter key into many receiver keys.
+fn payload(target: &CanonicalTarget) -> usize {
+    let param = |p: &CanonicalParameter| match p {
+        CanonicalParameter::Schema(s) | CanonicalParameter::Legacy(s) => s.len(),
+        CanonicalParameter::Hosted(_) | CanonicalParameter::Controller(_) => 0,
+    };
+    let port = match &target.output {
+        CanonicalOutput::Port(_) => 0,
+        CanonicalOutput::Named(s) => s.len(),
+    };
+    let point = match &target.point {
+        CanonicalPoint::EffectParameter { effect, parameter } => {
+            let label = match effect {
+                CanonicalEffect::Label(label) => label.len(),
+                CanonicalEffect::Resolved(_) | CanonicalEffect::Position(_) => 0,
+            };
+            label + param(parameter)
+        }
+        CanonicalPoint::InstrumentParameter { parameter } => param(parameter),
+        CanonicalPoint::Mix(MixCanonical::To(s))
+        | CanonicalPoint::LegacyControlLane { parameter: s } => s.len(),
+        CanonicalPoint::Mix(MixCanonical::Pan | MixCanonical::Vol)
+        | CanonicalPoint::MasterMix(_) => 0,
+    };
+    port + point
+}
+
+impl<'a> Context<'a> {
+    pub(super) fn instrument_preset(&self, clip: &str, name: &str) -> Option<&'a PresetDefinition> {
+        let d = self.entries.get(&(clip, name))?;
+        self.presets.get(d.preset.as_str()).copied()
+    }
+    pub(super) fn chain(
+        &self,
+        preset: &'a PresetDefinition,
+        port: &CanonicalOutput,
+    ) -> Option<&'a [Effect]> {
+        preset
+            .effects
+            .iter()
+            .find(|group| self.output(preset.id, &group.selector).as_ref().ok() == Some(port))
+            .map(|g| g.chain.as_slice())
+    }
+    pub(super) fn target(
+        &self,
+        a: &Address,
+    ) -> Result<(CanonicalTarget, Option<ValueRule>), Box<F>> {
+        let bad = || Box::new(F::UnknownTarget { target: a.clone() });
+        let preset = match a {
+            Address::PresetOutputEffect { preset, .. }
+            | Address::PresetParameter { preset, .. } => {
+                Some(*self.presets.get(preset.as_str()).ok_or_else(bad)?)
+            }
+            Address::ClipParameter {
+                clip, instrument, ..
+            }
+            | Address::ClipOutputEffect {
+                clip, instrument, ..
+            }
+            | Address::ClipMix {
+                clip,
+                instrument: Some(instrument),
+                ..
+            } => Some(self.instrument_preset(clip, instrument).ok_or_else(bad)?),
+            _ => None,
+        };
+        let mut target = a
+            .canonical_target_with_ports(preset.and_then(|p| self.ports(p.id)))
+            .map_err(|_| bad())?;
+        let mut rule = ValueRule::target(a);
+        let mut device = preset.map(|p| Device::Preset(p.id));
+        if let Some(selector) = a.effect_selector() {
+            let chain = match a {
+                Address::BusEffect { bus, .. } => {
+                    self.buses.get(bus.as_str()).map(|b| b.effects.as_slice())
+                }
+                Address::MasterEffect { .. } => {
+                    self.project.master.as_ref().map(|m| m.effects.as_slice())
+                }
+                _ => preset.and_then(|p| self.chain(p, &target.output)),
+            };
+            let (index, fx) = chain.and_then(|c| effect(c, selector)).ok_or_else(bad)?;
+            device = Some(Device::Effect(fx.id));
+            if let CanonicalPoint::EffectParameter { effect, parameter } = &mut target.point {
+                *effect = CanonicalEffect::Resolved(index);
+                match parameter {
+                    CanonicalParameter::Schema(key) => {
+                        automation::validate_effect_parameter(&fx.device, key).map_err(|_| bad())?
+                    }
+                    CanonicalParameter::Hosted(_)
+                        if !matches!(fx.device, EffectType::Plugin(_)) =>
+                    {
+                        return Err(bad());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let (Some(d), Some(param)) = (device, a.parameter_identity())
+            && let Some(issue) = self.missing_id(d, param)
+        {
+            return Err(Box::new(issue));
+        }
+        match a {
+            Address::ClipMix {
+                clip,
+                instrument,
+                control,
+                ..
+            } => {
+                let mix = if let Some(name) = instrument {
+                    let d = self.entries.get(&(clip, name)).ok_or_else(bad)?;
+                    *self
+                        .mixes
+                        .get(&(d.id, target.output.clone()))
+                        .ok_or_else(bad)?
+                } else {
+                    let ClipContent::Sample(s) =
+                        &self.clips.get(clip.as_str()).ok_or_else(bad)?.content
+                    else {
+                        return Err(bad());
+                    };
+                    Some(&s.mix)
+                };
+                if !has_send(mix, control) {
+                    return Err(bad());
+                }
+            }
+            Address::BusMix { bus, control } => {
+                let bus = self.buses.get(bus.as_str()).ok_or_else(bad)?;
+                if !has_send(Some(&bus.mix), control) {
+                    return Err(bad());
+                }
+            }
+            Address::ClipParameter { .. } | Address::PresetParameter { .. } => {
+                if let CanonicalPoint::InstrumentParameter { parameter } = &mut target.point
+                    && let CanonicalParameter::Schema(key) = parameter
+                {
+                    // The instrument adapter recognizes pitch bend on every
+                    // source. Other aliases depend on the receiving device.
+                    if automation::is_pitch_bend_lane(key) {
+                        *key = "pitch_bend".into();
+                    } else if preset.is_some_and(|p| p.source.is_open_synth()) {
+                        if synth_control::bind(key) {
+                            rule = SynthControl::new(key).map(ValueRule::Synth);
+                        } else if let Some(cc) = automation::automation_param_to_cc(key) {
+                            *parameter = CanonicalParameter::Controller(cc);
+                        } else {
+                            return Err(bad());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok((target, rule))
+    }
+
+    /// Whole-preset ownership is authored, including muted local lanes. The
+    /// mixer domain does not participate in the inheritance switch.
+    pub(super) fn receivers(
+        &self,
+        target: CanonicalTarget,
+        site: Site,
+        r: &mut Report,
+    ) -> Check<Vec<CanonicalTarget>> {
+        let CanonicalOwner::Preset(name) = &target.owner else {
+            if let CanonicalOwner::Clip { clip, .. } = &target.owner
+                && !self
+                    .clips
+                    .get(clip.as_str())
+                    .is_some_and(|c| self.active.contains(&c.id))
+            {
+                return Ok(vec![]);
+            }
+            return Ok(vec![target]);
+        };
+        let mut out = vec![];
+        r.charge(self.entries.len(), site)?;
+        let bytes = payload(&target);
+        for (&key @ (clip, instrument), entry) in &self.entries {
+            if entry.preset == *name
+                && !self.local.contains(&key)
+                && self.active.contains(&self.clips[clip].id)
+            {
+                if matches!(target.point, CanonicalPoint::EffectParameter { .. }) {
+                    if let CanonicalOutput::Named(s) = &target.output {
+                        r.reserve(s.len(), site)?;
+                    }
+                    if !self.mixes.contains_key(&(entry.id, target.output.clone())) {
+                        continue;
+                    }
+                }
+                r.expand::<CanonicalTarget>(1, site)?;
+                r.reserve(clip.len() + instrument.len() + bytes, site)?;
+                out.push(CanonicalTarget {
+                    owner: CanonicalOwner::Clip {
+                        clip: clip.into(),
+                        instrument: Some(instrument.into()),
+                    },
+                    output: target.output.clone(),
+                    point: target.point.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn automation(&self, r: &mut Report) -> Check {
+        let mut targets = HashMap::new();
+        let mut ids = HashMap::new();
+        let mut streams = Vec::new();
+        for clip in self.project.definitions() {
+            let ClipContent::Automation(a) = &clip.content else {
+                continue;
+            };
+            let site = r
+                .site(clip.id.0, &clip.name)
+                .at(r.field(clip.id.0, "automation"));
+            let (target, rule) = match self.target(&a.target) {
+                Ok(target) => target,
+                Err(error) => {
+                    r.issue(site, *error)?;
+                    continue;
+                }
+            };
+            if let Some(rule) = rule {
+                for point in &a.points {
+                    if !rule.accepts(&point.value) {
+                        let at = r.site(point.id.0, &clip.name).at(r.point_value(point.id));
+                        r.issue(
+                            at,
+                            F::InvalidValue {
+                                domain: rule.domain(),
+                                subject: ValueSubject::Automation {
+                                    target: a.target.clone(),
+                                    point: point.id,
+                                },
+                            },
+                        )?;
+                    }
+                }
+            }
+            let receivers = self.receivers(target, site, r)?;
+            if receivers.is_empty() && a.target.preset_name().is_some() {
+                r.issue(
+                    site,
+                    F::PresetUnused {
+                        target: a.target.clone(),
+                    },
+                )?;
+            }
+            let mut groups = vec![];
+            for receiver in receivers {
+                let i = *ids.entry(receiver).or_insert_with(|| {
+                    streams.push(Vec::new());
+                    streams.len() - 1
+                });
+                groups.push(i);
+            }
+            targets.insert(clip.id, (clip, a, groups));
+        }
+        for row in &self.project.tracks {
+            for p in &row.placements {
+                let Some(&(start, end)) = self.windows.get(&p.id) else {
+                    continue;
+                };
+                let id = match &p.content {
+                    PlacedContent::Shared(c) => c.id,
+                    PlacedContent::Inline(c) => Some(c.id),
+                };
+                let Some(&(clip, lane, ref groups)) = id.and_then(|id| targets.get(&id)) else {
+                    continue;
+                };
+                r.expand::<Write>(groups.len(), r.site(p.id.0, &clip.name))?;
+                for &g in groups {
+                    streams[g].push(Write {
+                        start,
+                        end,
+                        clip,
+                        lane,
+                        row,
+                        p,
+                    });
+                }
+            }
+        }
+        // Several instruments can inherit the same pair of automation clips.
+        // Report one conflict with the two authored owners.
+        let mut reported = HashSet::new();
+        for mut writes in streams {
+            writes.sort_by_key(|w| w.start);
+            let mut prior: Option<Write> = None;
+            for w in writes {
+                if let Some(previous) = prior {
+                    let overlap = previous.end > w.start;
+                    if (overlap || previous.lane.hold) && reported.insert((previous.p.id, w.p.id)) {
+                        let first = previous.writer();
+                        let second = w.writer();
+                        let target = w.lane.target.clone();
+                        let kind = if overlap {
+                            F::AutomationOverlap {
+                                target,
+                                first,
+                                second,
+                            }
+                        } else {
+                            F::HoldSuperseded {
+                                target,
+                                first,
+                                second,
+                            }
+                        };
+                        r.related(
+                            r.site(w.p.id.0, &w.clip.name),
+                            kind,
+                            r.line(previous.p.id.0).map(|l| l.span),
+                        )?;
+                    }
+                    if previous.end > w.end {
+                        continue;
+                    }
+                }
+                prior = Some(w);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Write<'a> {
+    start: Rational,
+    end: Rational,
+    clip: &'a ClipDefinition,
+    lane: &'a AutomationClip,
+    row: &'a TrackRow,
+    p: &'a Placement,
+}
+impl Write<'_> {
+    fn writer(&self) -> Writer {
+        Writer {
+            clip: self.clip.name.clone(),
+            placement: self.p.id,
+            name: self.p.name.clone(),
+            track: self.row.name.clone(),
+        }
+    }
+}

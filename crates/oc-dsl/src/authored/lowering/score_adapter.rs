@@ -103,7 +103,10 @@ fn device_params(
             if k.is_hosted() {
                 return Err(gap(k.canonical_text(), PlaybackGap::ParameterValue));
             }
-            let key = k.canonical_text();
+            let mut key = k.canonical_text();
+            if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID) {
+                synth_control::bind(&mut key);
+            }
             budget.payload(key.len())?;
             if let Value::Text(text) | Value::Symbol(text) = v {
                 budget.payload(text.len())?;

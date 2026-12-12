@@ -18,6 +18,9 @@ impl ClipDefinition {
         if let Some(length) = self.authored_length {
             return Ok(Extent::Musical(length));
         }
+        self.content_extent()
+    }
+    pub(super) fn content_extent(&self) -> Result<Extent, UnitError> {
         let mut latest = Rational::zero();
         match &self.content {
             ClipContent::Sample(sample) => {
@@ -41,16 +44,11 @@ impl ClipDefinition {
                         let Some(start) = local_start(event.position.as_ref(), cursor) else {
                             return Ok(Extent::PlacementDependent);
                         };
-                        let duration = match &event.kind {
-                            EventKind::Notes { performance, .. }
-                            | EventKind::Hits { performance, .. } => performance.duration,
-                            EventKind::Rest { duration } => *duration,
-                            EventKind::Controller(_) => {
-                                cursor = advance(clip.step, start, start)?;
-                                continue;
-                            }
+                        let Some(duration) = event.duration() else {
+                            cursor = advance(clip.step, start, start)?;
+                            continue;
                         };
-                        let end = start.checked_add(duration.unwrap_or(Rational::from_i128(1)))?;
+                        let end = start.checked_add(duration)?;
                         latest = latest.max(end);
                         cursor = advance(clip.step, start, end)?;
                     }
@@ -71,12 +69,25 @@ impl ClipDefinition {
     }
 }
 
+impl InstrumentEvent {
+    pub(super) fn duration(&self) -> Option<Rational> {
+        let q = match &self.kind {
+            EventKind::Notes { performance, .. } | EventKind::Hits { performance, .. } => {
+                performance.duration
+            }
+            EventKind::Rest { duration } => *duration,
+            EventKind::Controller(_) => return None,
+        };
+        Some(q.unwrap_or(Rational::from_i128(1)))
+    }
+}
+
 fn local_start(position: Option<&Position>, cursor: Rational) -> Option<Rational> {
     match position {
         None => Some(cursor),
         Some(pos) => pos
             .exact()
-            .filter(|e| !e.has_time && !e.anchored)
+            .filter(|e| e.time.is_zero() && !e.anchored)
             .map(|e| e.musical),
     }
 }
@@ -156,7 +167,8 @@ impl InstrumentClip {
             selected.insert(
                 0,
                 SelectedOutput {
-                    port: 1,
+                    port: resolve_output_selector(&OutputSelector::Main, ports)
+                        .map_err(OutputError::Selector)?,
                     mix: declaration.main_mix.as_ref(),
                 },
             );

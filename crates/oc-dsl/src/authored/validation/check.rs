@@ -1,0 +1,498 @@
+use super::*;
+use crate::{
+    address::{CanonicalParameter, output_canonical, resolve_output_selector},
+    midi,
+};
+use FindingKind as F;
+use window::Clock;
+
+fn duplicate<'a>(
+    seen: &mut HashSet<&'a str>,
+    site: Site,
+    name: &'a str,
+    namespace: &'static str,
+    r: &mut Report,
+) -> Check {
+    if !seen.insert(name) {
+        r.issue(
+            site,
+            F::DuplicateName {
+                namespace,
+                name: name.to_owned(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn later(a: ExactDecimal, b: ExactDecimal) -> bool {
+    a.checked_sub(b)
+        .is_ok_and(|v| !v.is_negative() && !v.is_zero())
+}
+
+impl<'a> Context<'a> {
+    pub(super) fn check(&mut self, r: &mut Report) -> Check {
+        let mut seen = HashSet::new();
+        for bus in &self.project.buses {
+            let site = r.site(bus.id.0, &bus.name);
+            duplicate(&mut seen, site, &bus.name, "bus", r)?;
+            self.effect_ids(&bus.effects, &bus.name, r)?;
+        }
+        if let Some(master) = &self.project.master {
+            self.effect_ids(&master.effects, "master", r)?;
+        }
+        seen.clear();
+        for preset in &self.project.presets {
+            let site = r.site(preset.id.0, &preset.name);
+            duplicate(&mut seen, site, &preset.name, "preset", r)?;
+            self.preset(preset, site, r)?;
+        }
+        seen.clear();
+        let mut dependent = HashMap::new();
+        let mut warned = HashSet::new();
+        for clip in self.project.definitions() {
+            let id = clip.id.0;
+            let site = r.site(id, &clip.name);
+            duplicate(&mut seen, site, &clip.name, "clip", r)?;
+            if !matches!(clip.content, ClipContent::Sample(_)) {
+                match clip.content_extent() {
+                    Ok(Extent::Musical(q))
+                        if !q.is_positive() && clip.authored_length.is_none() =>
+                    {
+                        r.issue(site, F::MissingExtent)?
+                    }
+                    Ok(Extent::Musical(q))
+                        if clip.authored_length.is_some_and(|length| length < q) =>
+                    {
+                        r.issue(site.at(r.field(id, "length")), F::ShortLength)?
+                    }
+                    Ok(Extent::PlacementDependent) => {
+                        dependent.insert(clip.id, clip);
+                    }
+                    Err(_) => r.issue(site, F::LocalPosition)?,
+                    _ => {}
+                }
+            }
+            match &clip.content {
+                ClipContent::Instrument(c) => self.instrument(clip, c, r)?,
+                ClipContent::Automation(a) => {
+                    if let Address::ClipParameter {
+                        clip, instrument, ..
+                    } = &a.target
+                    {
+                        self.local.insert((clip, instrument));
+                    }
+                    if let Some(point) = timing::unordered_point(a) {
+                        dependent.remove(&clip.id);
+                        r.issue(r.site(point.0, &clip.name), F::LocalPosition)?;
+                    }
+                }
+                ClipContent::Sample(s) => {
+                    for (field, bad) in [
+                        (
+                            "gain_envelope:",
+                            s.gain_envelope
+                                .windows(2)
+                                .position(|p| !later(p[1].at, p[0].at)),
+                        ),
+                        (
+                            "warp:",
+                            s.warp.windows(2).position(|p| {
+                                !later(p[1].source, p[0].source)
+                                    || !later(p[1].destination, p[0].destination)
+                            }),
+                        ),
+                    ] {
+                        if let Some(i) = bad {
+                            let line = r
+                                .line(id)
+                                .and_then(|l| l.children.iter().find(|child| child.text == field))
+                                .and_then(|l| l.children.get(i + 1));
+                            r.issue(site.at(line.map(|l| l.span)), F::LocalPosition)?;
+                        }
+                    }
+                }
+            }
+        }
+        let clock = Clock::new(&self.project.properties()).ok();
+        for t in &self.project.tracks {
+            for p in &t.placements {
+                let site = r.site(p.id.0, &t.name);
+                let id = match &p.content {
+                    PlacedContent::Inline(c) => c.id,
+                    PlacedContent::Shared(s) => {
+                        let Some(id) = s.id.filter(|id| {
+                            self.clips.get(s.name.as_str()).is_some_and(|c| c.id == *id)
+                        }) else {
+                            r.issue(
+                                site,
+                                F::MissingClip {
+                                    clip: s.name.clone(),
+                                },
+                            )?;
+                            continue;
+                        };
+                        id
+                    }
+                };
+                let window = clock.as_ref().and_then(|c| c.span(p).ok()).and_then(
+                    |(start, period, total)| {
+                        let end = start.checked_add(total).ok()?;
+                        let extent = start.checked_add(period).ok()?.max(end);
+                        if self.caps.song_end.is_some_and(|limit| extent > limit) {
+                            return None;
+                        }
+                        Some((start, end))
+                    },
+                );
+                let Some(window) = window else {
+                    r.issue(
+                        site,
+                        F::PlacementRange {
+                            placement: p.id,
+                            song_end: self.caps.song_end,
+                        },
+                    )?;
+                    continue;
+                };
+                if let (Some(clock), Some(clip)) = (&clock, dependent.get(&id)) {
+                    timing::check_passes(
+                        clock,
+                        self.project.clock.tempo_map.is_empty(),
+                        clip,
+                        p,
+                        site,
+                        r,
+                        &mut warned,
+                    )?;
+                }
+                if !p.muted && !t.muted {
+                    self.windows.insert(p.id, window);
+                    self.active.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn ports(&self, preset: PresetId) -> Option<&[OutputPortDeclaration]> {
+        self.caps
+            .outputs
+            .get(&preset)
+            .or_else(|| self.ports.get(&preset))
+            .map(Vec::as_slice)
+    }
+    pub(super) fn output(
+        &self,
+        preset: PresetId,
+        s: &OutputSelector,
+    ) -> Result<CanonicalOutput, OutputSelectorError> {
+        match self.ports(preset) {
+            Some(ports) => resolve_output_selector(s, ports).map(CanonicalOutput::Port),
+            None => Ok(output_canonical(s)),
+        }
+    }
+    fn selected(
+        &self,
+        p: &PresetDefinition,
+        selector: &OutputSelector,
+        site: Site,
+        r: &mut Report,
+    ) -> Check<Option<CanonicalOutput>> {
+        match self.output(p.id, selector) {
+            Ok(port) => Ok(Some(port)),
+            Err(cause) => {
+                r.issue(
+                    site,
+                    F::InvalidOutput {
+                        preset: p.name.clone(),
+                        selector: selector.clone(),
+                        cause,
+                    },
+                )?;
+                Ok(None)
+            }
+        }
+    }
+    fn preset(&mut self, p: &'a PresetDefinition, site: Site, r: &mut Report) -> Check {
+        let main = OutputPortDeclaration {
+            number: 1,
+            name: None,
+        };
+        match &p.source {
+            PresetSource::Kit { pads, layers, .. } => {
+                let mut names = HashSet::new();
+                let mut ports = vec![main];
+                let lines = r.line(p.id.0).map_or(&[][..], |l| l.children.as_slice());
+                let mut rows = lines.iter().filter(|l| l.text.starts_with("pad "));
+                for pad in pads {
+                    duplicate(
+                        &mut names,
+                        site.at(rows.next().map(|l| l.span)),
+                        &pad.name,
+                        "pad",
+                        r,
+                    )?;
+                    ports.push(OutputPortDeclaration {
+                        number: ports.len() as u32 + 1,
+                        name: Some(pad.name.clone()),
+                    });
+                }
+                let mut rows = lines.iter().filter(|l| l.text.starts_with("layer "));
+                for layer in layers {
+                    let span = rows.next().map(|l| l.span);
+                    if !names.contains(layer.pad.as_str()) {
+                        r.issue(site.at(span), unknown_pad(p, pads, &layer.pad))?;
+                    }
+                }
+                self.ports.insert(p.id, ports);
+            }
+            PresetSource::Device {
+                kind: DeviceKind::Builtin | DeviceKind::Sample | DeviceKind::Soundfont,
+                ..
+            } => {
+                self.ports.insert(p.id, vec![main]);
+            }
+            _ => {}
+        }
+        self.assignments(
+            Device::Preset(p.id),
+            p.source.is_open_synth(),
+            &p.params,
+            site.at(r.field(p.id.0, "params")),
+            r,
+        )?;
+        let mut seen = HashMap::new();
+        let mut selectors = r.effect_selectors(p.id);
+        for group in &p.effects {
+            self.effect_ids(&group.chain, &p.name, r)?;
+            let at = selectors.next();
+            let Some(output) = self.selected(p, &group.selector, site.at(at), r)? else {
+                continue;
+            };
+            if let CanonicalOutput::Port(port) = output
+                && let Some((first, span)) = seen.insert(port, (group.selector.clone(), at))
+            {
+                r.related(
+                    site.at(at),
+                    F::DuplicateOutput {
+                        preset: p.name.clone(),
+                        port,
+                        first,
+                        second: group.selector.clone(),
+                    },
+                    span,
+                )?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn missing_id(
+        &self,
+        device: Device,
+        parameter: &ParameterIdentity,
+    ) -> Option<FindingKind> {
+        if let ParameterIdentity::Hosted { label, id } = parameter
+            && self
+                .caps
+                .hosted_parameters
+                .get(&device)
+                .is_some_and(|known| !known.contains(id))
+        {
+            return Some(F::MissingParameter {
+                device,
+                id: *id,
+                label: label.clone(),
+            });
+        }
+        None
+    }
+    fn assignments(
+        &self,
+        device: Device,
+        open_synth: bool,
+        params: &[(ParameterIdentity, Value)],
+        site: Site,
+        r: &mut Report,
+    ) -> Check {
+        let mut seen = HashSet::new();
+        let mut spans = None;
+        for (i, (parameter, value)) in params.iter().enumerate() {
+            let mut identity = parameter.canonical_parameter();
+            let domain = match &mut identity {
+                CanonicalParameter::Schema(key) if open_synth => {
+                    synth_control::bind(key);
+                    synth_control::SynthControl::new(key)
+                        .filter(|control| !control.accepts_assignment(value))
+                        .map(|_| ValueDomain::Synth)
+                }
+                CanonicalParameter::Hosted(_) if !values::ValueRule::Hosted.accepts(value) => {
+                    Some(ValueDomain::Hosted)
+                }
+                _ => None,
+            };
+            let issue = if !seen.insert(identity) {
+                F::DuplicateParameter {
+                    device,
+                    parameter: parameter.clone(),
+                }
+            } else if let Some(issue) = self.missing_id(device, parameter) {
+                issue
+            } else if let Some(domain) = domain {
+                F::InvalidValue {
+                    domain,
+                    subject: ValueSubject::Assignment {
+                        device,
+                        parameter: parameter.clone(),
+                    },
+                }
+            } else {
+                continue;
+            };
+            let at = spans
+                .get_or_insert_with(|| r.assignments(device).unwrap_or_default())
+                .get(i)
+                .map(|&(key, value)| match issue {
+                    F::InvalidValue { .. } => value,
+                    _ => key,
+                });
+            r.issue(site.at(at), issue)?;
+        }
+        Ok(())
+    }
+    fn effect_ids(&self, effects: &[Effect], owner: &str, r: &mut Report) -> Check {
+        for effect in effects {
+            self.assignments(
+                Device::Effect(effect.id),
+                false,
+                &effect.attributes,
+                r.site(effect.id.0, owner),
+                r,
+            )?;
+        }
+        Ok(())
+    }
+    fn instrument(
+        &mut self,
+        c: &'a ClipDefinition,
+        content: &'a InstrumentClip,
+        r: &mut Report,
+    ) -> Check {
+        let mut outputs: HashMap<_, Vec<_>> = HashMap::new();
+        for o in &content.outputs {
+            outputs.entry(o.instrument).or_default().push(o);
+        }
+        let mut seen = HashSet::new();
+        for d in &content.instruments {
+            let site = Site {
+                entry: Some(&d.name),
+                ..r.site(d.id.0, &c.name)
+            };
+            duplicate(&mut seen, site, &d.name, "instrument", r)?;
+            self.entries.insert((&c.name, &d.name), d);
+            let Some(&p) = self.presets.get(d.preset.as_str()) else {
+                r.issue(
+                    site.at(r.field(d.id.0, "preset")),
+                    F::MissingPreset {
+                        preset: d.preset.clone(),
+                    },
+                )?;
+                continue;
+            };
+            events(d, p, site, r)?;
+            let aux = outputs.remove(&d.id).unwrap_or_default();
+            if (d.main_mix.is_some() || aux.is_empty())
+                && let Some(port) = self.selected(p, &OutputSelector::Main, site, r)?
+            {
+                self.mixes.insert((d.id, port), d.main_mix.as_ref());
+            }
+            let mut used = HashMap::from([(1, (OutputSelector::Main, site.span))]);
+            for o in aux {
+                let at = site.at(r.line(o.id.0).map(|l| l.span));
+                let Some(output) = self.selected(p, &o.selector, at, r)? else {
+                    continue;
+                };
+                if let CanonicalOutput::Port(port) = output
+                    && let Some((first, span)) = used.insert(port, (o.selector.clone(), at.span))
+                {
+                    r.related(
+                        at,
+                        F::DuplicateOutput {
+                            preset: p.name.clone(),
+                            port,
+                            first,
+                            second: o.selector.clone(),
+                        },
+                        span,
+                    )?;
+                }
+                self.mixes.insert((d.id, output), Some(&o.mix));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unknown_pad(p: &PresetDefinition, pads: &[Pad], pad: &str) -> FindingKind {
+    F::UnknownPad {
+        preset: p.name.clone(),
+        pad: pad.into(),
+        available: pads.iter().map(|v| v.name.clone()).collect(),
+    }
+}
+
+fn events(d: &InstrumentDefinition, p: &PresetDefinition, site: Site, r: &mut Report) -> Check {
+    let pads = match &p.source {
+        PresetSource::Kit { pads, .. } => pads.as_slice(),
+        _ => &[],
+    };
+    let mut note = None;
+    let mut hits = None;
+    let mut mixed = false;
+    let delta = d
+        .transpose
+        .map_or(0., |v| v.semitones + v.cents.unwrap_or_default() / 100.);
+    let max = f64::from(midi::SEVEN_BIT_MAX);
+    let mut bad = !(-max..=max).contains(&delta);
+    let outside = |pitch: &Pitch| {
+        pitch
+            .checked_to_midi()
+            .is_none_or(|n| !(0.0..=max).contains(&(f64::from(n) + delta)))
+    };
+    for event in &d.events {
+        let at = site.at(r.line(event.id.0).map(|l| l.span));
+        match &event.kind {
+            EventKind::Notes { pitches, .. } => {
+                note = Some(at);
+                bad |= pitches.iter().any(outside);
+            }
+            EventKind::Hits { pads: targets, .. } => {
+                hits = Some(at);
+                for pad in targets {
+                    if let Some(mapped) = pads.iter().find(|v| v.name == *pad) {
+                        bad |= outside(&mapped.note);
+                    } else {
+                        r.issue(at, unknown_pad(p, pads, pad))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !mixed && let (Some(n), Some(h)) = (note, hits) {
+            r.related(
+                at,
+                F::MixedEvents,
+                if matches!(event.kind, EventKind::Notes { .. }) {
+                    h.span
+                } else {
+                    n.span
+                },
+            )?;
+            mixed = true;
+        }
+    }
+    if bad {
+        r.issue(site.at(r.field(d.id.0, "transpose")), F::Transpose)?;
+    }
+    Ok(())
+}

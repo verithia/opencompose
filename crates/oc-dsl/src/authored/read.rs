@@ -27,17 +27,20 @@ pub fn parse_document(source: &str) -> Result<Document<'_>, Diagnostic> {
     parse_with_limits(source, SourceLimits::default())
 }
 pub fn parse_with_limits(text: &str, limits: SourceLimits) -> Result<Document<'_>, Diagnostic> {
-    let source = scan(text, limits).map_err(|e| e.locate(text))?;
+    let source = scan(text, limits).map_err(|e| e.locate(text, &[]))?;
     let mut reader = Reader {
         base: text.as_ptr() as usize,
         ..Reader::default()
     };
-    let project = reader.project(&source.blocks).map_err(|e| e.locate(text))?;
+    let project = reader
+        .project(&source.blocks)
+        .map_err(|e| e.locate(text, &source.blocks))?;
     let warnings = warning::finish_strict_warnings(text, reader.warnings);
     Ok(Document {
         project,
         source,
         warnings,
+        lines: reader.lines,
     })
 }
 
@@ -48,16 +51,16 @@ struct Reader {
     lengths: LengthSpellings,
     base: usize,
     warnings: Vec<WarningHit>,
-    next_id: u64,
+    lines: Vec<crate::source_map::ByteSpan>,
     clips: HashMap<String, ClipId>,
     placements: HashMap<String, PlacementId>,
     clip_names: HashSet<String>,
 }
 
 impl Reader {
-    fn id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+    fn id(&mut self, line: &Line) -> u64 {
+        self.lines.push(line.span);
+        self.lines.len() as u64
     }
 
     fn project<'s>(&mut self, blocks: &[Line<'s>]) -> Read<'s, Project> {
@@ -178,7 +181,7 @@ impl Reader {
             }
             fields.finish()?;
             p.placement_groups.push(PlacementGroup {
-                id: GroupId(self.id()),
+                id: GroupId(self.id(line)),
                 name: n,
                 members,
                 linked_operations,
@@ -300,7 +303,7 @@ impl Reader {
         })?;
         let range = ProjectRange { start, end };
         if !self.pass_length(&range, s)?.is_positive() {
-            return Err(expected(s, "a positive range"));
+            return Err(Issue(s, D::Range));
         }
         Ok(range)
     }

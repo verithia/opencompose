@@ -702,7 +702,7 @@ pub use resolve::*;
 mod read;
 mod syntax;
 pub use read::{parse, parse_document, parse_with_limits};
-pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree};
+pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
 pub use write::serialize;
 
@@ -734,7 +734,24 @@ impl DeviceKind {
         }
     }
 }
+mod synth_control;
 mod window;
 pub use window::WindowError;
 pub mod lowering;
 pub mod ops;
+pub mod validation;
+/// Combined source warning and semantic diagnostic budget per document.
+pub const MAX_DIAGNOSTICS: usize = 4096;
+pub use validation::validate;
+
+/// Resolve a declared OpenSynth key for receiver comparisons. Aliases and
+/// equivalent family indices share a key. Keep the original spelling in
+/// authored data. Unknown keys and other devices need their own resolution.
+pub fn synth_receiver_key(key: &str) -> Option<String> {
+    let mut key = key.to_owned();
+    synth_control::bind(&mut key).then_some(key)
+}
+
+fn valid_pan(value: f64) -> bool {
+    (-1.0..=1.0).contains(&value)
+}

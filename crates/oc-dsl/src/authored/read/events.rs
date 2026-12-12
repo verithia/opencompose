@@ -110,7 +110,7 @@ impl Reader {
             }
         };
         Ok(InstrumentEvent {
-            id: EventId(self.id()),
+            id: EventId(self.id(row)),
             position,
             channel,
             kind,
@@ -156,7 +156,7 @@ impl Reader {
                 None => None,
             };
             points.push(AutomationPoint {
-                id: PointId(self.id()),
+                id: PointId(self.id(row)),
                 position,
                 value,
                 curve,
@@ -187,30 +187,29 @@ impl Reader {
     }
     fn lfo<'s>(&mut self, mode: &'s str, f: &mut Fields<'s>) -> Read<'s, Lfo> {
         let speed = match (f.take("rate")?, f.take("period")?) {
-            (Some(rate), None) => LfoSpeed::Hertz(positive(
+            (Some(rate), None) => LfoSpeed::Hertz(
                 rate.strip_suffix("Hz")
-                    .ok_or_else(|| expected(rate, "a positive rate in Hz"))?,
-            )?),
-            (None, Some(period)) => LfoSpeed::Period(self.musical(period)?),
-            (_, period) => {
-                return Err(expected(
-                    period.unwrap_or(mode),
-                    "exactly one rate or musical period",
-                ));
-            }
+                    .and_then(|hz| positive(hz).ok())
+                    .ok_or(Issue(rate, D::LfoSpeed))?,
+            ),
+            (None, Some(period)) => LfoSpeed::Period(
+                self.musical(period)
+                    .map_err(|_| Issue(period, D::LfoSpeed))?,
+            ),
+            (_, period) => return Err(Issue(period.unwrap_or(mode), D::LfoSpeed)),
         };
         let random = match (f.take("random")?, f.take("seed")?) {
             (None, None) => None,
             (Some(policy), Some(token)) => {
-                let seed = integer(token)?;
+                let seed = integer(token).map_err(|_| Issue(token, D::LfoRandom))?;
                 Some(match policy {
                     "fixed" => LfoRandom::Fixed { seed },
                     "occurrence" => LfoRandom::Occurrence { seed },
-                    _ => return Err(expected(policy, "fixed or occurrence")),
+                    _ => return Err(Issue(policy, D::LfoRandom)),
                 })
             }
             (Some(s), None) | (None, Some(s)) => {
-                return Err(expected(s, "a random policy with an explicit seed"));
+                return Err(Issue(s, D::LfoRandom));
             }
         };
         Ok(Lfo {
@@ -233,7 +232,7 @@ impl Reader {
 }
 
 fn phase(s: &str) -> Read<'_, ExactDecimal> {
-    let bad = || expected(s, "a finite phase in cycles or deg");
+    let bad = || Issue(s, D::LfoPhase);
     let (number, factor) = if let Some(n) = s.strip_suffix("cycles") {
         (n, 360)
     } else {

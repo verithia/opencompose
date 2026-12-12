@@ -182,7 +182,9 @@ fn split_partitions_the_note_and_keeps_only_outer_fades() {
 
 #[test]
 fn split_repeat_at_a_wrap_or_refuse_an_unrepresentable_suffix() {
-    let mut e = editor("@track t\n  @clip a [0 - 4], loop: 9q\n    - x | preset: p\n      C4 q");
+    let mut e = editor(
+        "@preset p | source: builtin\n@track t\n  @clip a [0 - 4], loop: 9q\n    - x | preset: p\n      C4 q",
+    );
     let id = first(&e).id;
     let edit = |n| Edit::Split {
         id,
@@ -348,7 +350,11 @@ fn rename_and_delete_resolve_definitions_by_identity() {
 #[test]
 fn clones_remap_owned_ids_control_targets_and_sidechain_scopes() {
     let mut e = editor(&format!(
-        "{SHARED}@control_link ctl | from: cc(1, 1)\n  -> target: clip(song).x.mix.pan, formula: linear\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1]\n@bus c | routes: [clip(song).x.out(main).fx1.sidechain1: {{scope: placement(a)}}]"
+        "{}@control_link ctl | from: cc(1, 1)\n  -> target: clip(song).x.mix.pan, formula: linear\n@bus b | routes: [clip(song).x.out(main).fx1.sidechain1]\n@bus c | routes: [clip(song).x.out(main).fx1.sidechain1: {{scope: placement(a)}}]",
+        SHARED.replace(
+            "source: builtin",
+            "source: builtin\n  effects:\n    - compression: ratio=2:1"
+        )
     ));
     let id = first(&e).id;
     let original = e.project().clone();
@@ -549,4 +555,118 @@ fn unique_preserves_detector_membership_even_when_the_original_falls_idle() {
         assert_eq!(serialize(e.project()), before);
         e.project().lower().unwrap();
     }
+}
+
+#[test]
+fn validate_final_writers_before_preview_or_publication() {
+    use oc_dsl::authored::validation::FindingKind;
+    let mut e = editor(
+        "@bus mix\n@clip fader | automation: bus(mix).vol\n  @1 80%\n@track row\n  clip: fader [0 - 1], name: left\n  clip: fader [1 - 2], name: right",
+    );
+    let row = &e.project().tracks[0];
+    let to = row.id;
+    let (left, right) = (row.placements[0].id, row.placements[1].id);
+    let move_to = |id, start| Edit::Move {
+        id,
+        to,
+        start: at(start),
+        scope: Scope::Single,
+    };
+    // Populate both stacks while keeping the two windows adjacent.
+    apply(
+        &mut e,
+        vec![Edit::Rename {
+            target: Target::Placement(left),
+            name: "first".into(),
+        }],
+    );
+    apply(&mut e, vec![move_to(right, 2)]);
+    e.undo().unwrap();
+    e.select(right, Scope::Single).unwrap();
+    assert_eq!((e.undo_len(), e.redo_len()), (1, 1));
+    let before = (
+        e.project().clone(),
+        e.selection().clone(),
+        serialize(e.project()),
+    );
+    let g = gesture(&e, vec![move_to(right, 0)]);
+    let error = e.preview(&g).unwrap_err();
+    assert_eq!(error, reject(&mut e, g));
+    let EditError::Validation(f) = error else {
+        panic!()
+    };
+    let FindingKind::AutomationOverlap { first, second, .. } = f.kind else {
+        panic!()
+    };
+    assert_eq!(first.placement, left);
+    assert_eq!(first.name.as_deref(), Some("first"));
+    assert_eq!(second.placement, right);
+    assert_eq!(second.name.as_deref(), Some("right"));
+    assert_eq!(
+        (
+            e.project().clone(),
+            e.selection().clone(),
+            serialize(e.project())
+        ),
+        before
+    );
+    assert_eq!((e.undo_len(), e.redo_len()), (1, 1));
+    e.redo().unwrap();
+    assert_eq!(e.project().tracks[0].placements[1].pass.start, at(2));
+    e.undo().unwrap();
+    e.undo().unwrap();
+    assert_eq!(first_name(&e), Some("left"));
+    e.redo().unwrap();
+    assert_eq!(first_name(&e), Some("first"));
+    let g = gesture(&e, vec![move_to(right, 0), move_to(left, 1)]);
+    let preview = e.preview(&g).unwrap();
+    e.commit(g).unwrap();
+    assert_eq!(e.project().tracks, preview.tracks);
+    assert_eq!((e.undo_len(), e.redo_len()), (2, 0));
+    fn first_name(e: &Editor) -> Option<&str> {
+        e.project().tracks[0].placements[0].name.as_deref()
+    }
+}
+
+#[test]
+fn validate_controller_edits_without_requiring_playback() {
+    let mut e = editor(
+        "@preset p | source: builtin\n@track row\n  @clip c [0 - 1] | length: 1q\n    - x | preset: p\n      @0 cc64 127",
+    );
+    let id = first(&e).id;
+    apply(
+        &mut e,
+        vec![Edit::Resize {
+            id,
+            end: at(3),
+            scope: Scope::Single,
+        }],
+    );
+}
+
+#[test]
+fn validate_song_bound_for_compound_edits() {
+    let p = parse(SHARED).unwrap();
+    let caps = validation::Capabilities {
+        song_end: Some(q(10)),
+        ..Default::default()
+    };
+    let mut e = Editor::with_capabilities(p, 3, caps).unwrap();
+    let g = gesture(
+        &e,
+        vec![
+            Edit::Rename {
+                target: Target::Placement(first(&e).id),
+                name: "new".into(),
+            },
+            Edit::Resize {
+                id: e.project().tracks[0].placements[1].id,
+                end: at(11),
+                scope: Scope::Single,
+            },
+        ],
+    );
+    assert!(
+        matches!(reject(&mut e,g),EditError::Validation(f) if matches!(f.kind,validation::FindingKind::PlacementRange{..}))
+    );
 }

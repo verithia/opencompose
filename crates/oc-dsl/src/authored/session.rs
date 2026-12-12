@@ -49,7 +49,7 @@ fn check_parameters(parameters: &[(ParameterIdentity, Value)], lengths: &LengthS
     let mut names = HashSet::new();
     for (key, value) in parameters {
         check_parameter(key)?;
-        if !names.insert(key) {
+        if !names.insert(key.canonical_parameter()) {
             return Err("duplicate parameter identity");
         }
         lengths.value(value)?;
@@ -327,7 +327,7 @@ impl Project {
 }
 
 fn mix(m: &OutputMix) -> Check {
-    let invalid = |v: f64| !(-1.0..=1.0).contains(&v);
+    let invalid = |v: f64| !valid_pan(v);
     if m.pan.is_some_and(invalid) {
         return Err("invalid pan");
     }

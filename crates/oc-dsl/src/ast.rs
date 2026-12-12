@@ -2893,7 +2893,7 @@ pub enum ControlLinkSource {
 }
 
 /// Positional arguments of a control link's `cc(controller, channel)` source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ControlLinkCcArgument {
     Controller,
     Channel,

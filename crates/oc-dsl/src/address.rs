@@ -577,6 +577,7 @@ impl Address {
             } => {
                 let output = match output {
                     Some(output) => resolve_output(output)?,
+                    None if instrument.is_some() => resolve_output(&OutputSelector::Main)?,
                     None => CanonicalOutput::Port(1),
                 };
                 Ok(CanonicalTarget {
@@ -722,7 +723,7 @@ fn mix_canonical(control: &MixControl) -> MixCanonical {
     }
 }
 
-fn output_canonical(selector: &OutputSelector) -> CanonicalOutput {
+pub(crate) fn output_canonical(selector: &OutputSelector) -> CanonicalOutput {
     match selector {
         OutputSelector::Main => CanonicalOutput::Port(1),
         OutputSelector::Output(index) => CanonicalOutput::Port(*index),
@@ -807,11 +808,12 @@ pub enum CanonicalEffect {
     Label(String),
 }
 
-/// Parameter identity: schema path, hosted id or legacy key.
+/// Parameter identity after resolving the receiving device.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CanonicalParameter {
     Schema(String),
     Hosted(u32),
+    Controller(u8),
     Legacy(String),
 }
 
@@ -1209,7 +1211,7 @@ impl std::fmt::Display for AddressErrorKind {
 }
 
 /// Kinds of address parse failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum AddressParseErrorKind {
     EmptyAddress,
     UnknownRoot,
@@ -1673,9 +1675,18 @@ fn parse_segments(cursor: &mut Cursor<'_>) -> Result<Vec<Segment>, AddressParseE
             });
             continue;
         }
-        let word = cursor.parse_word().map_err(|_| {
-            AddressParseError::new(AddressParseErrorKind::ExpectedSegment, start, "")
-        })?;
+        // A schema family may have an interior numeric index. Keep root and
+        // instrument names on the word grammar and verify the whole key below.
+        let word = if !segments.is_empty() && cursor.peek().is_some_and(|c| c.is_ascii_digit()) {
+            while cursor.peek().is_some_and(|c| c.is_ascii_digit()) {
+                cursor.bump();
+            }
+            cursor.text[start..cursor.pos].to_owned()
+        } else {
+            cursor.parse_word().map_err(|_| {
+                AddressParseError::new(AddressParseErrorKind::ExpectedSegment, start, "")
+            })?
+        };
         segments.push(Segment {
             start,
             kind: SegmentKind::Name(word),
@@ -1740,6 +1751,17 @@ fn parse_parameter(
                 ));
             }
         }
+    }
+    if let Some(i) = parts
+        .iter()
+        .position(|part| part.starts_with(|c: char| c.is_ascii_digit()))
+        && oc_device_schema::synth::find_family(&parts.join(".")).is_none()
+    {
+        return Err(AddressParseError::new(
+            AddressParseErrorKind::ExpectedSegment,
+            segments[i].start,
+            "expected an indexed schema parameter",
+        ));
     }
     let path = match context {
         ParameterContext::Instrument => SchemaPath::new(parts),
@@ -2481,24 +2503,24 @@ pub struct OutputPortDeclaration {
     pub name: Option<String>,
 }
 
-/// Resolve `main`, `outN` or a unique display name to one port number.
+/// Resolve `main`, `outN` or a unique display name against a complete port
+/// inventory. Main is port 1 only when that port exists.
 pub fn resolve_output_selector(
     selector: &OutputSelector,
     ports: &[OutputPortDeclaration],
 ) -> Result<u32, OutputSelectorError> {
-    match selector {
-        OutputSelector::Main => Ok(1),
-        OutputSelector::Output(number) => {
-            if *number == 0 || (*number != 1 && !ports.iter().any(|p| p.number == *number)) {
+    match output_canonical(selector) {
+        CanonicalOutput::Port(number) => {
+            if number == 0 || !ports.iter().any(|p| p.number == number) {
                 Err(OutputSelectorError::UnknownPort {
-                    number: *number,
+                    number,
                     available: ports.iter().map(|port| port.number).collect(),
                 })
             } else {
-                Ok(*number)
+                Ok(number)
             }
         }
-        OutputSelector::Port(name) => {
+        CanonicalOutput::Named(name) => {
             let mut matches: Vec<u32> = ports
                 .iter()
                 .filter(|port| port.number != 0 && port.name.as_deref() == Some(name.as_str()))
@@ -2508,11 +2530,11 @@ pub fn resolve_output_selector(
             match matches.as_slice() {
                 [number] => Ok(*number),
                 [] => Err(OutputSelectorError::UnknownName {
-                    name: name.clone(),
+                    name,
                     available: ports.iter().filter_map(|port| port.name.clone()).collect(),
                 }),
                 numbers => Err(OutputSelectorError::DuplicateName {
-                    name: name.clone(),
+                    name,
                     ports: numbers.to_vec(),
                 }),
             }
@@ -2521,7 +2543,7 @@ pub fn resolve_output_selector(
 }
 
 /// Why an output selector did not resolve to one declared port.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum OutputSelectorError {
     UnknownPort {
         number: u32,
