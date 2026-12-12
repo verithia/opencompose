@@ -446,3 +446,36 @@ fn native_patch_values_percentages_and_resets_reach_the_receiver() {
             .any(|(k, v)| k == "filter.env.amount" && v.as_f64() == Some(-4.))
     );
 }
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn opensynth_remaps_the_zone_master_before_releasing_keys() {
+    use oc_dsl::{
+        ast::{MpeConfig, MpeMemberRange},
+        authored::lowering::LowerError,
+        error::PlaybackGap,
+    };
+    let doc=authored::parse(&format!("{SOURCE}@clip a\n  - x | preset: p\n    @0 A4 h ch=1\n    @1 A4 h ch=2\n@track t\n  clip: a [0 - 3]")).unwrap();
+    let zone = MpeConfig {
+        lower: Some(MpeMemberRange { first: 2, last: 2 }),
+        ..Default::default()
+    };
+    // Bypass the adapter to demonstrate what this receiver does to a
+    // member's still-held note at the first master release.
+    let mut raw = doc.lower().unwrap();
+    let late = |score: &Project| energy(&render(score)[120000..132000], 0);
+    let dry = late(&raw);
+    raw.properties.mpe = Some(zone);
+    let reassigned = late(&raw);
+    assert!(dry > 0.01 && reassigned < dry * 0.01, "{dry} {reassigned}");
+    assert!(
+        matches!(
+            doc.lower_with_mpe(Some(zone)),
+            Err(LowerError::NotYetPlayable {
+                form: PlaybackGap::OverlappingKey,
+                ..
+            })
+        ),
+        "{dry} {reassigned}"
+    );
+}

@@ -527,3 +527,46 @@ fn same_named_inserts_bind_their_own_detector_and_automation() {
     assert_eq!(insert.automation.len(), 1);
     assert!(insert.effects[0].sidechain_source.is_some());
 }
+
+#[test]
+fn master_notes_must_not_compete_with_their_zone_members() {
+    use oc_dsl::ast::{MpeConfig, MpeMemberRange};
+    for (master, member, lower) in [(1, 2, true), (16, 15, false)] {
+        let range = MpeMemberRange {
+            first: member,
+            last: member,
+        };
+        let zone = MpeConfig {
+            lower: lower.then_some(range),
+            upper: (!lower).then_some(range),
+            bend_range: None,
+        };
+        for (other, reason) in [
+            ("A4 h", PlaybackGap::OverlappingKey),
+            ("C4 h bend=1st", PlaybackGap::WheelOwnership),
+        ] {
+            for (a, b) in [(0, 1), (1, 0)] {
+                let doc = fixture(
+                    &format!("@{a} A4 h ch={master}\n    @{b} {other} ch={member}"),
+                    "[0 - 3]",
+                );
+                doc.lower().unwrap();
+                assert!(
+                    matches!(doc.lower_with_mpe(Some(zone)),Err(LowerError::NotYetPlayable{form,..}) if form==reason)
+                );
+            }
+        }
+        fixture(
+            &format!("@0 A4 q ch={master}\n    @1 A4 h ch={member}"),
+            "[0 - 3]",
+        )
+        .lower_with_mpe(Some(zone))
+        .unwrap();
+        fixture(
+            &format!("@0 A4 h ch={master}\n    @1 C4 h ch={member}"),
+            "[0 - 3]",
+        )
+        .lower_with_mpe(Some(zone))
+        .unwrap();
+    }
+}

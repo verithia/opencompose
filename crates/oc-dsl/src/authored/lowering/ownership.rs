@@ -11,6 +11,20 @@ struct Channel {
     automatic: bool,
 }
 
+// The synth allocates a master note to a member chosen from live voices.
+// Either ordering may collide with a direct or automatic member note.
+fn may_share_member(zones: score::MpeConfig, a: u8, b: u8) -> bool {
+    let is_member = |master, member| {
+        let range = match master {
+            midi::CHANNEL_MIN => zones.lower,
+            midi::CHANNEL_MAX => zones.upper,
+            _ => None,
+        };
+        range.is_some_and(|r| (r.first.min(r.last)..=r.first.max(r.last)).contains(&member))
+    };
+    is_member(a, b) || is_member(b, a)
+}
+
 fn release(e: &ScheduledEvent, note: &score::NoteEvent) -> Result<Rational> {
     let end = e.end.ok_or(LowerError::InvalidProject)?;
     if note.articulation != Some(score::Articulation::Legato) || end == e.window_end {
@@ -76,6 +90,9 @@ pub(super) fn check(
             wheel.push((at, interval.semitones()));
         }
     }
+    let zones = mpe.filter(|z| {
+        z.enabled() && preset.plugin.as_deref() == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
+    });
     let mut channels = BTreeMap::<u8, Channel>::new();
     let default = track.channel.ok_or(LowerError::InvalidProject)?;
     // Phrase expansion uses a single ordinal for each chord member and
@@ -100,19 +117,32 @@ pub(super) fn check(
             .ok_or_else(|| fail(PlaybackGap::ClipExpression))?;
         let start = span.start;
         let end = release(span, note)?;
-        let active = channels.entry(channel).or_default();
-        if active.keys.insert(key, end).is_some_and(|off| off > start) {
-            return Err(fail(PlaybackGap::OverlappingKey));
-        }
-        if let Some(off) = active.sounding
-            && off > start
-        {
-            if active.bent
-                || note.pitch_bend.is_some()
-                || (lane.is_some() && active.automatic != automatic)
+        let compatible = |active: &Channel| {
+            if active.keys.get(&key).is_some_and(|&off| off > start) {
+                return Err(fail(PlaybackGap::OverlappingKey));
+            }
+            if active.sounding.is_some_and(|off| off > start)
+                && (active.bent
+                    || note.pitch_bend.is_some()
+                    || (lane.is_some() && active.automatic != automatic))
             {
                 return Err(fail(PlaybackGap::WheelOwnership));
             }
+            Ok(())
+        };
+        if let Some(zones) = zones {
+            for (&other, active) in &channels {
+                if may_share_member(zones, channel, other) {
+                    compatible(active)?;
+                }
+            }
+        }
+        let active = channels.entry(channel).or_default();
+        compatible(active)?;
+        active.keys.insert(key, end);
+        if let Some(off) = active.sounding
+            && off > start
+        {
             active.sounding = Some(off.max(end));
         } else {
             active.sounding = Some(end);
