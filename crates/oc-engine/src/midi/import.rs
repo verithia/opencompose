@@ -1650,13 +1650,14 @@ fn build_unit(
             value: pressure.value,
         });
     }
-    let program = channel
-        .and_then(|channel| track.programs.get(&channel).copied())
-        .or_else(|| {
-            channels
-                .iter()
-                .find_map(|channel| track.programs.get(channel).copied())
-        });
+    // A split unit never inherits setup from another channel, even when
+    // it has no program change of its own.
+    let program = match channel {
+        Some(channel) => track.programs.get(&channel).copied(),
+        None => channels
+            .iter()
+            .find_map(|channel| track.programs.get(channel).copied()),
+    };
     let mut ranges = channels.iter().filter(|&&ch| wanted(ch)).map(|ch| {
         track
             .bend_ranges
@@ -2495,6 +2496,41 @@ mod tests {
         let mut bytes = Vec::new();
         smf.write_std(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn split_units_only_use_their_own_program() {
+        let source = synthetic_smf(3);
+        let mut smf = Smf::parse(&source).unwrap();
+        // Only wire channel 0 has an explicit program zero. Move the
+        // second and third pairs to unconfigured melodic and drum parts.
+        for (events, wire) in smf.tracks[1][4..8].chunks_exact_mut(2).zip([1, 9]) {
+            for event in events {
+                let TrackEventKind::Midi { channel: ch, .. } = &mut event.kind else {
+                    panic!("expected a note")
+                };
+                *ch = channel(wire);
+            }
+        }
+        let mut bytes = vec![];
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_smf_dataset(&bytes, None).unwrap();
+        let programs = imported
+            .summary
+            .tracks
+            .iter()
+            .filter(|unit| !unit.dropped)
+            .map(|unit| (unit.channel, unit.program))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            programs,
+            [(Some(1), Some(0)), (Some(2), None), (Some(10), None)]
+        );
+        assert!(
+            imported.project.tracks[1..]
+                .iter()
+                .all(|track| track.engine_params.is_none())
+        );
     }
 
     fn base_project() -> Project {
