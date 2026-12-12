@@ -111,6 +111,12 @@ fn describe(cursor: &Cursor, word: &str, project: Option<&Project>) -> Option<St
             return Some(description);
         }
         if let Some(label) = name(word) {
+            let start = word.as_ptr() as usize - cursor.line.as_ptr() as usize;
+            let field = cursor.line[..start].trim_end();
+            if field.ends_with("preset:") || field.ends_with("@preset") {
+                let preset = p.presets.iter().find(|r| r.name == label)?;
+                return Some(format!("Preset `{word}` (ID {})", preset.id.0));
+            }
             if let Some(bus) = p.buses.iter().find(|b| b.name == label) {
                 return Some(format!(
                     "Bus `{word}` (ID {}) with {} effects",

@@ -160,3 +160,17 @@ fn output_group_headers_use_numbers_and_addresses_use_output_selectors() {
     );
     assert_eq!(snapshot(&source), ["fx1", "fx(duck)"]);
 }
+
+#[test]
+fn output_selectors_do_not_own_notes_and_tuplets_keep_event_context() {
+    let keys = "@clip a\n  - kit | preset: p\n    ";
+    assert_eq!(
+        snapshot(&format!("{keys}C4 q3:2 ")),
+        snapshot(&format!("{keys}C4 q "))
+    );
+    assert!(
+        !snapshot("@clip a\n  - kit.out2 | pan: 0.1\n    ")
+            .iter()
+            .any(|s| s == "rest" || s == "@0" || s == "cc64")
+    );
+}

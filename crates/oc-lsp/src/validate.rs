@@ -31,6 +31,7 @@ pub(crate) fn diagnostics(document: &Document) -> Vec<DiagnosticInfo> {
                 .collect();
             DiagnosticInfo {
                 code: f.code(),
+                details: serde_json::json!({"kind":f.kind,"owner":f.owner,"entry":f.entry}),
                 message: f.to_string(),
                 hint: f.hint().into(),
                 category: f.category(),

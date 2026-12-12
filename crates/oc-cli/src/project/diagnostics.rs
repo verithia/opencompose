@@ -72,6 +72,7 @@ fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result
         diagnostics.push(json!({
             "code":error.code(), "category":category(error.category()), "severity":severity(error.severity()),
             "message":error.kind.to_string(), "hint":error.hint(),
+            "kind":error.kind, "subject":error.subject,
             "start":error.span.start(), "end":error.span.end()
         }));
     })?;

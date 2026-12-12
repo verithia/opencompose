@@ -42,6 +42,7 @@ struct DiagnosticInfo {
     category: oc_dsl::authored::validation::Category,
     hint: String,
     related: Vec<Range>,
+    details: serde_json::Value,
     replacement: Option<&'static str>,
     severity: DiagnosticSeverity,
     location: diagnostics::LocationStatus,
@@ -71,6 +72,10 @@ fn protocol_diagnostic(info: &DiagnosticInfo, uri: Option<&Url>) -> Diagnostic {
             })
             .collect()
     });
+    let mut data = info.details.clone();
+    data["source_location"] = serde_json::json!(info.location);
+    data["category"] = category(info.category).into();
+    data["hint"] = info.hint.clone().into();
     Diagnostic {
         range: info.range,
         severity: Some(info.severity),
@@ -84,9 +89,7 @@ fn protocol_diagnostic(info: &DiagnosticInfo, uri: Option<&Url>) -> Diagnostic {
         related_information,
         // LSP requires a range even when a check has no source subject. Keep
         // that transport anchor distinct from an actual document constraint.
-        data: Some(
-            serde_json::json!({ "source_location": info.location, "category":category(info.category), "hint":info.hint }),
-        ),
+        data: Some(data),
         ..Default::default()
     }
 }

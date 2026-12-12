@@ -85,6 +85,7 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                                 }
                                 ParseWarningKind::BareDecimal => "authored.bare_decimal",
                             },
+                            details: serde_json::json!({}),
                             category: authored::validation::Category::Timing,
                             related: vec![],
                             hint: warning.hint.clone(),
@@ -132,7 +133,14 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                 DiagnosticKind::Removed {
                     spelling,
                     replacement: "mute",
-                } if spelling == "muted" && error.span.text(source) == Some("muted") => {
+                } if spelling == "muted"
+                    && error.span.text(source) == Some("muted")
+                    && source[error.span.end()..]
+                        .trim_start_matches([' ', '\t'])
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| matches!(ch, ',' | '\r' | '\n' | '#')) =>
+                {
                     Some("mute")
                 }
                 _ => None,
@@ -143,6 +151,7 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                     range,
                     location,
                     code: error.code(),
+                    details: serde_json::json!({"kind":error.kind,"subject":error.subject}),
                     category: error.category(),
                     related: vec![],
                     hint: error.hint().into(),

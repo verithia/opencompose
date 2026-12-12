@@ -82,3 +82,13 @@ fn sidechain_and_indexed_effect_group_use_their_own_receivers() {
     let source = "@preset rack | source: builtin\n  effects:\n    out(2):\n      - duck | compression: ratio=2:1\n@clip a | automation: preset(rack).out(out2).fx(duck).ratio, length: 4q";
     assert!(hover(source, "preset(rack)").ends_with(&hover(source, "duck |")));
 }
+
+#[test]
+fn preset_field_resolves_to_the_named_preset_even_when_a_bus_shares_its_name() {
+    let source = "@bus keys\n@preset keys | source: soundfont\n@clip figure\n  - entry | preset: keys\n    C4 q";
+    let project = oc_dsl::authored::parse(source).unwrap();
+    assert_eq!(
+        hover(source, "keys"),
+        format!("Preset `keys` (ID {})", project.presets[0].id.0)
+    );
+}

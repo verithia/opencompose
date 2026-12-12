@@ -243,6 +243,9 @@ fn fixes_require_an_exact_rewrite_and_matching_diagnostic() {
     let uri = Url::parse("file:///test.ocp").unwrap();
     for (source, count) in [
         ("@track \"🎶\" | muted", 1),
+        ("@track row | muted: false", 0),
+        ("@track row | muted : true", 0),
+        ("@track row\n  muted: false", 0),
         ("@track \"🎶\" | instrument: piano", 0),
     ] {
         let (project, errors) = diagnostics::parse_and_diagnose(source);
@@ -281,7 +284,11 @@ fn semantic_diagnostics_publish_related_utf16_ranges_and_catalogue_hints() {
     for f in findings {
         let info = diagnostics.iter().find(|d| d.code == f.code()).unwrap();
         let published = protocol_diagnostic(info, Some(&uri));
-        assert_eq!(published.data.unwrap()["hint"], f.hint());
+        let data = published.data.unwrap();
+        assert_eq!(data["hint"], f.hint());
+        assert_eq!(data["owner"], f.owner);
+        assert_eq!(data["entry"], serde_json::json!(f.entry));
+        assert_eq!(data["kind"], serde_json::json!(f.kind));
         assert!(published.message.contains(f.hint()));
         let expected = |span: oc_dsl::source_map::ByteSpan| {
             Range::new(
@@ -299,4 +306,16 @@ fn semantic_diagnostics_publish_related_utf16_ranges_and_catalogue_hints() {
             assert_eq!(published.severity, Some(DiagnosticSeverity::WARNING));
         }
     }
+}
+
+#[test]
+fn syntax_diagnostic_retains_the_entry_and_supplied_channel() {
+    let source = "@clip line\n  - keys | preset: p, ch: 17\n    C4 q\n";
+    let error = oc_dsl::authored::parse(source).unwrap_err();
+    let (_, errors) = diagnostics::parse_and_diagnose(source);
+    let data = protocol_diagnostic(&errors[0], None).data.unwrap();
+    assert_eq!(data["kind"], serde_json::json!(error.kind));
+    assert_eq!(data["subject"], serde_json::json!(error.subject));
+    assert_eq!(data["subject"]["entry"], "keys");
+    assert_eq!(data["subject"]["supplied"], "17");
 }

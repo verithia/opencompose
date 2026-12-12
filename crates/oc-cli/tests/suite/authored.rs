@@ -302,3 +302,18 @@ fn malformed_bytes_and_read_failures_have_structured_reports() {
         }
     }
 }
+
+#[test]
+fn syntax_diagnostic_retains_the_entry_and_supplied_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "@clip line\n  - keys | preset: p, ch: 17\n    C4 q\n";
+    let error = authored::parse(source).unwrap_err();
+    fs::write(dir.path().join("channel.ocp"), source).unwrap();
+    let output = run(dir.path(), &["check", "channel.ocp", "--json"], false);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let diagnostic = &result["diagnostics"][0];
+    assert_eq!(diagnostic["kind"], serde_json::json!(error.kind));
+    assert_eq!(diagnostic["subject"], serde_json::json!(error.subject));
+    assert_eq!(diagnostic["subject"]["entry"], "keys");
+    assert_eq!(diagnostic["subject"]["supplied"], "17");
+}

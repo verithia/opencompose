@@ -198,9 +198,19 @@ fn suggest(items: &mut Items, c: &Cursor, source: &str, project: Option<&Project
         }
         return;
     }
-    if parent.starts_with("- ") && !prefix.contains(':') {
-        event(items, prefix, project, parent);
-        return;
+    if parent.starts_with("- ") {
+        let property = prefix
+            .split_whitespace()
+            .next()
+            .is_some_and(|key| key.ends_with(':'));
+        if !property {
+            // A colon inside a tuplet belongs to its duration. Separate
+            // output configurations have no performance events.
+            if split(head(parent), '.').nth(1).is_none() {
+                event(items, prefix, project, parent);
+            }
+            return;
+        }
     }
     let placement = props.is_none() && (header == "clip:" || is_clip(first) && first.contains(']'));
     let owner = if placement {
