@@ -20,6 +20,8 @@
 # Reference
 
 - [The .ocp file](manual/dsl.md)
+- [Units and positions](manual/units.md)
+- [Syntax and migration](manual/syntax.md)
 - [Ornaments](ornaments.md)
 - [Command line](manual/cli.md)
 - [The window](manual/gui.md)
@@ -47,6 +49,8 @@
   - [oc-synth](components/oc-synth.md)
   - [oc-host](components/oc-host.md)
   - [oc-engine](components/oc-engine.md)
+    - [Sample rendering](components/sample-rendering.md)
+    - [Vocal correction](components/vocal-correction.md)
   - [oc-cli](components/oc-cli.md)
   - [oc-sample](components/oc-sample.md)
   - [oc-market](components/oc-market.md)

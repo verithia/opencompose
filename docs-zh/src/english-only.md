@@ -25,6 +25,8 @@
 - [oc-synth](../components/oc-synth.html)
 - [oc-host](../components/oc-host.html)
 - [oc-engine](../components/oc-engine.html)
+- [Sample rendering](../components/sample-rendering.html)
+- [Vocal correction](../components/vocal-correction.html)
 - [oc-cli](../components/oc-cli.html)
 - [oc-sample](../components/oc-sample.html)
 - [oc-market](../components/oc-market.html)
@@ -57,7 +59,6 @@
 
 - [The vocal chain](../vocal-chain.html)
 - [Vocal analysis](../vocal-analysis.html)
-- [Vocal tuning](../vocal-tune.html)
 - [Leveller and optical compressor](../vocal-comp.html)
 - [Iron stage and passive EQ](../vocal-tone.html)
 - [Doubler, exciter and ducked send](../vocal-fx.html)
@@ -88,9 +89,7 @@
 
 ## 工程、编排与编辑
 
-- [Audio clips](../audio-clip.html)
 - [Time-stretch](../audio-clip-stretch.html)
-- [Multi-output routing](../multi-output-routing.html)
 - [MPE](../mpe.html)
 - [Comping](../comping.html)
 - [DSL compatibility](../dsl-compat.html)

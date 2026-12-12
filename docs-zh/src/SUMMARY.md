@@ -18,6 +18,8 @@
 # 参考
 
 - [.ocp 文件](manual/dsl.md)
+- [单位与位置](manual/units.md)
+- [语法与迁移](manual/syntax.md)
 - [装饰音](ornaments.md)
 - [命令行](manual/cli.md)
 - [主窗口](manual/gui.md)
@@ -37,15 +39,18 @@
 
 - [采样器](sampler.md)
 - [鼓组](drum-kit.md)
+- [人声修音](vocal-tune.md)
 
 ## 工程、编排与编辑
 
 - [编排](arrangement.md)
+- [音频片段](audio-clip.md)
 - [自动保存与恢复](autosave.md)
 - [导出格式](export-format.md)
 - [速度、拍号与摇摆](timing.md)
 - [自动化](automation.md)
 - [混音器路由](mixer-routing.md)
+- [多输出路由](multi-output-routing.md)
 - [MIDI 导入与导出](midi-import-export.md)
 - [实时 MIDI](midi-live.md)
 - [音频设备](audio-devices.md)

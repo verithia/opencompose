@@ -1,7 +1,7 @@
 # OpenCompose manual
 
 OpenCompose is a digital audio workstation that stores a song as a text file.
-A `.ocp` document lists the tracks, patterns, notes, mixer settings and effects
+A `.ocp` document lists the tracks, clips, notes, mixer settings and effects
 as readable lines. You can edit that file by hand, have a model generate it,
 render it with the command line or play it in the desktop app.
 
@@ -36,9 +36,8 @@ other tools can depend on them.
 
 1. [Getting started](getting-started.md): build the CLI and the GUI, open the
    sample project, and try five first steps.
-2. [The .ocp file](dsl.md): the language. Song, sections, patterns, clips,
-   notes, hits, automation, presets, tracks, buses, master, effects and audio
-   clips.
+2. [The .ocp file](dsl.md): clips, instruments, placements and routes. See also
+   [Units and positions](units.md) and [Syntax and migration](syntax.md).
 3. [Command line](cli.md): every `ocp` subcommand with an example.
 4. [The window](gui.md): transport, timeline, piano roll, mixer, device rack,
    patch editor, plugin browser, DSL editor, AI panel, diagnostics and
@@ -58,8 +57,7 @@ other tools can depend on them.
 
 - Paths are relative to the repository root.
 - **Mod** means Cmd on macOS and Ctrl on Windows and Linux.
-- Track, bus and preset names are case-sensitive. The name is the routing
-  identity.
+- Clip, bus and preset names are case-sensitive. Routes refer to outputs and buses.
 - Bar and beat positions start at 1. The end of a range is exclusive.
 - The chapters describe the product as it behaves now. Design rationale,
   measurements and open questions are in the design documents listed in

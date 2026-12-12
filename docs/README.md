@@ -1,7 +1,7 @@
 # OpenCompose documentation
 
 OpenCompose is a digital audio workstation that stores a song as a text file.
-An `.ocp` document lists the tracks, patterns, notes, mixer settings and effects
+An `.ocp` document lists the tracks, clips, notes, mixer settings and effects
 as readable lines. You can edit that file by hand, have a model generate it,
 render it with the command line or play it in the desktop app.
 
@@ -87,7 +87,7 @@ be written where, and every synthesis and device document assumes it.
 |---|---|
 | [`vocal-chain.md`](vocal-chain.md) | The vocal chain order and its rationale; the latency ledger. Start here. |
 | [`vocal-analysis.md`](vocal-analysis.md) | The offline monophonic pitch analyzer: frame and note contract, cache key, measured accuracy and CPU. |
-| [`vocal-tune.md`](vocal-tune.md) | The `@vocal_tune` note model: stored decisions, target resolution, the amount=0 pass-through and `ocp vocal apply`. |
+| [`vocal-tune.md`](vocal-tune.md) | Sample tune targets, timing changes and harmony voices. |
 | [`vocal-comp.md`](vocal-comp.md) | The leveler (including `ocp level`) and the optical compressor. |
 | [`vocal-tone.md`](vocal-tone.md) | The iron stage and the passive EQ. |
 | [`vocal-fx.md`](vocal-fx.md) | The doubler, the air exciter and the ducked send. |
@@ -110,7 +110,7 @@ be written where, and every synthesis and device document assumes it.
 
 | Doc | What it answers |
 |---|---|
-| [`arrangement.md`](arrangement.md) | Sections, repeats, and how the render length is decided. |
+| [`arrangement.md`](arrangement.md) | Placement ranges, loop lengths and linked edits. |
 | [`autosave.md`](autosave.md) | Recovery copies: where they live, when they are written, retention, restore and discard. |
 | [`export-format.md`](export-format.md) | Sample formats (`i16`/`i24`/`f32`), dither, determinism, and which setting wins. |
 | [`audio-clip.md`](audio-clip.md) | Audio clips: import, peaks, trim, split, streaming. |
@@ -120,7 +120,7 @@ be written where, and every synthesis and device document assumes it.
 | [`midi-import-export.md`](midi-import-export.md) | MIDI in and out, including the cancellable import. |
 | [`midi-live.md`](midi-live.md) | Live MIDI devices and routing. |
 | [`mpe.md`](mpe.md) | Per-note expression. |
-| [`automation.md`](automation.md) | The three automation lane forms, their curves and smoothing, and how they reach an effect parameter. |
+| [`automation.md`](automation.md) | Automation clips, targets, curves, LFOs and control links. |
 | [`comping.md`](comping.md) | Offline take alignment and `ocp clip align`: onsets, offset, stretch, polarity and the comp crossfade. |
 | [`dsl-compat.md`](dsl-compat.md) | Retired effect shorthand the parser still accepts, and the warning it prints. |
 | [`playback-latency.md`](playback-latency.md) | How a space press, seek or preview reaches its first block, and what each start path costs. |

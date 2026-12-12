@@ -1,127 +1,53 @@
-# Drum Kit
+# Drum kit
 
-`builtin.drumkit` is a drum sampler with one pad per MIDI note. It uses the
-same sample decoder as `builtin.sampler` and adds a pad grid, velocity layers,
-deterministic round-robin, choke groups, per-pad envelopes, reverse playback,
-voice stealing, and a synthesised fallback voice for pads without samples.
+Choose `@kit` when a sound needs named pads. Each pad maps one name to a note. Each layer maps a velocity window to a sample file. Give the kit a unique preset name and reference that name from an instrument.
 
 ```ocp
-@kit basic
-  max_voices: 32
-  pad kick        | note: C2, gain: -2dB, decay: 0.35s, one_shot: true, choke: 1
-  pad snare       | note: D2, decay: 0.2s
-  pad hat_closed  | note: F#2, gain: -3dB, choke: 2
-  pad hat_open    | note: A#2, gain: -4dB, choke: 2, release: 0.08s
-  layer kick  | low: 1,  high: 127, sample: "samples/kick.wav"
-  layer snare | low: 1,  high: 63,  sample: "samples/snare_soft_a.wav"
-  layer snare | low: 1,  high: 63,  sample: "samples/snare_soft_b.wav"
-  layer snare | low: 64, high: 127, sample: "samples/snare_hard.wav"
+@kit basic | max_voices: 32
+  pad kick | note: C2, gain: -2dB, decay: 0.35s, one_shot: true
+  pad snare | note: D2
+  pad closed | note: F#2, gain: -3dB, choke: 2
+  pad open_hat | note: A#2, gain: -4dB, choke: 2
+  layer kick | low: 1, high: 127, sample: "samples/kick.wav"
+  layer snare | low: 1, high: 63, sample: "samples/soft-a.wav"
+  layer snare | low: 1, high: 63, sample: "samples/soft-b.wav"
+  layer snare | low: 64, high: 127, sample: "samples/hard.wav"
 
-@track drums | instrument: drumkit, preset: basic
-  @pattern beat [1:1 - 2:1]
-    kick 1:0 ff
-    snare 2:0 mf
+@clip beat | step: 8th
+  - drums | preset: basic, ch: 10
+    [kick closed] 8th f
+    open_hat 8th mp
+    [snare closed] 8th v=96
+    snare 8th v=42
+    @2 kick q f
+    @3 snare q v=45
+@track "Drums"
+  clip: beat [1:1 - 2:1], x4
 ```
 
-`instrument: drumkit` is short for the full form `instrument: drums/drumkit`.
-An `@kit` block becomes a preset with `source: builtin` and
-`plugin: "builtin.drumkit"`, whose `params` hold the pads and layers as
-`pad.<name>.*` and `layer.<name>.<index>.*` entries. Every render path (offline,
-per track, streaming, JSON export) reads kits the same way. `ocp fmt` writes a
-kit back as an `@kit` block.
+The first hit plays two pads together. The open hat begins half a quarter later. A closed hat cuts it on beat two. The final two hits use explicit local positions. The range repeats the whole bar, including the gap after a short hit.
 
-## Pads
+## Pad settings
 
-| Field | Range | Default | Meaning |
-|---|---|---|---|
-| `note` | MIDI number or note name | 36 plus the pad's position in the block | The MIDI note that triggers the pad. |
-| `gain` | dB | `0` | Pad level, linear, with no normalisation. |
-| `pan` | −1 to 1 | `0` | Balance: centre leaves both sides at full level, and a pan turns down the other side. |
-| `tune` | whole semitones | `0` | Transposition. |
-| `cents` | cents | `0` | Fine transposition. |
-| `decay` | seconds | `0` | Fade to −60 dB over this time. `0` keeps the sample's own envelope. |
-| `release` | seconds | `0.005` | Release after note-off, in gate mode. |
-| `reverse` | `true` or `false` | `false` | Play the sample backwards. The sample is reversed once, when it is decoded. |
-| `one_shot` | `true` or `false` | `true` | Ignore note-off. `false` is gate mode. |
-| `choke` | 0 to 127 | `0` | Choke group. `0` means no group. |
-| `voice` | `kick`, `snare`, `hat_closed`, `hat_open`, `tom`, `clap`, `rim` | from the pad name, then the note | The synthesised voice the pad plays when it has no playable layer. See [Synthesised drum voices](drum-synthesis.md). |
-
-A pad with no playable layer plays its synthesised voice, so a kit written with
-pads alone is already audible. The voice comes from `voice`, then from the pad
-name, then from the General MIDI drum note. Write `voice` when the pad name is
-not a voice name, for example `pad snare_top | note: D2, voice: snare`. An
-unknown `voice` is reported and ignored. A pad that has no playable layer and
-no voice stays silent and is reported once.
-
-Each pad has a list of layers:
-
-| Layer field | Range | Default | Meaning |
-|---|---|---|---|
-| `low`, `high` | MIDI velocity | `1`, `127` | The velocity window. |
-| `sample` | path | required | A WAV or FLAC file, resolved against the project folder. |
-| `gain` | dB | `0` | Layer trim. |
-
-All samples are decoded when the kit is built. A missing or unreadable file
-produces one warning per path, and its layer stays silent; the project still
-loads and renders. `DrumKit::warnings()` returns the same list.
-
-A pattern hit names a pad, for example `kick` or `snare`. When the kit has no
-pad of that name, the hit uses the General MIDI note for the name (a name that
-is not a General MIDI drum uses note 38). The render reports this once per
-track and hit name, with the number of hits, and says whether a pad holds that
-note or the hit is silent. See [Render warnings](render-warnings.md).
+| Property | How to use it |
+|---|---|
+| `note:` | Give each pad a MIDI note number or pitch such as `C2` |
+| `gain:` | Set the pad level before the instrument fader |
+| `decay:` | Set the time to decay by 60dB. Zero retains the sample envelope |
+| `one_shot:` | Use `true` to play through release or `false` for a gated note |
+| `choke:` | Use the same nonzero group for mutually exclusive pads |
 
 ## Velocity layers and round-robin
 
-The choice of layer is deterministic and does not depend on time:
+Place samples relative to the project folder. Use inclusive ranges from 1 to 127. In the example, velocities up to 63 alternate between two soft files. Higher velocities select the hard file. Matching layers rotate in declaration order using a per-pad trigger count. If a velocity falls in a gap, the nearest playable window wins. A tie selects the first declared window and leaves the count unchanged.
 
-1. Take the pad's playable layers whose `low` to `high` window contains the
-   velocity.
-2. Each pad keeps a trigger counter. The chosen layer is
-   `matching[counter % matching.len()]`, and the counter goes up by one.
-3. If no window contains the velocity, use the playable layer with the nearest
-   window. On a tie, the first declared layer wins. The counter does not move.
+## Choke groups and polyphony
 
-As a result:
+A hit in a nonzero choke group fades the group's sounding voices over 4ms. When a kit reaches its voice limit, the quietest voice fades over 8ms. The oldest wins a tie. The sampler keeps fading voices separate from newly triggered voices. Keep simultaneous hits within the kit's voice budget to avoid cutting tails.
 
-- Windows that do not overlap are velocity layers: soft hits play the soft
-  sample and hard hits the hard one.
-- Several layers with the same window form a round-robin set: repeated hits at
-  that velocity cycle through them in the order they are declared.
-- The order depends only on the order of the hits. Two renders of the same
-  pattern play the same sequence; no clock, random source or note timing is
-  involved.
-- Only playable layers count, so one missing file does not silence a pad that
-  still has other samples.
+A pad name in an event must exist in the kit. Selecting an output by the same name is a separate operation. See [Multi-output instruments](multi-output-routing.md) for playback restrictions.
 
-The level is `velocity / 127` times the pad gain and the layer gain. Layers are
-not level-matched: two samples recorded at different levels keep their
-difference.
-
-## Choke groups
-
-- Each voice remembers the `choke` group of the pad that started it.
-- A note-on on a pad whose `choke` is not `0` fades out every active voice in
-  the same group over 4 ms (`CHOKE_FADE_SECONDS`) before the new voice starts.
-  A closed hi-hat cuts an open one, and a second hit on a pad in a group cuts
-  the first.
-- Groups are shared by the whole kit; pad names do not matter.
-- A choked voice moves to a fade slot and ramps down linearly to zero, so the
-  cut does not click. Voice stealing uses the same slots.
-- A pad with `choke: 0` never chokes another pad and is never choked.
-
-## Polyphony and voice stealing
-
-- A kit has at most 64 voices (`MAX_VOICES`). `max_voices` sets the number per
-  kit; the default is 32.
-- 32 more fade slots hold voices that are being choked or stolen. New notes
-  never use them.
-- When every voice is busy, the quietest one (envelope level × gain) is
-  stolen, and on a tie the oldest one. It fades out over 8 ms
-  (`STEAL_FADE_SECONDS`) in a fade slot, and the new note takes its place.
-- When every fade slot is busy too, the quietest fading voice is dropped. Only
-  then can a fading voice be cut short, and it takes more than 32 chokes or
-  steals at once.
+The renderer defaults to 32 voices with a maximum of 64. The following measurements describe the sampler engine. The score editor can expose more controls than the kit syntax. For fixed tuning or reversal, prepare the sample before adding it to the kit.
 
 ## Envelope and level laws
 
@@ -154,8 +80,6 @@ not branch on it.
 - The tail reported to the renderer is the longest sample plus the pad's
   release, or the synthesised voice's tail for a pad without samples, at most
   30 seconds.
-- `ocp fmt` keeps `@kit` blocks, and `ocp export --format json` includes the
-  preset with its `pad.*` and `layer.*` params.
 
 ## The Drum Kit panel
 
@@ -179,33 +103,3 @@ The header shows the kit's name, its number of pads and its voice count.
 
 Every sample drop and inspector edit uses the same preset command as the rest
 of the app, so you can undo it.
-
-## Not supported
-
-- Time-stretching or following the tempo. Pads play at their recorded speed,
-  transposed by `tune` and `cents`.
-- Layers in more than one dimension, such as several microphones
-  (round-robin is the single trigger counter).
-- Filters, EQ, compression or insert effects per pad; use the track's effect
-  chain.
-- Streaming samples from disk or decoding in the background; a kit must fit in
-  memory.
-- Changing pad parameters with MIDI CC or aftertouch, and a separate output per
-  pad.
-- Importing kit formats from other software.
-- Trimming waveforms or setting loop points in the panel, and any sample
-  history beyond the project's undo.
-
-## Verification
-
-```sh
-cargo test -p oc-synth drumkit
-cargo test -p oc-engine drumkit
-cd crates/oc-gui/frontend && npx vitest run src/__tests__/drumkit-utils.test.ts \
-  src/__tests__/components/DrumKitPanel.test.tsx
-```
-
-The tests cover choke timing, one-shot and gate modes, velocity layers,
-deterministic round-robin, voice stealing, missing samples, reverse playback,
-the decay law, the synthesised fallback voices, DSL round-trip and JSON export,
-and a full render with hits on the expected frames.

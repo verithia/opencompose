@@ -1,133 +1,69 @@
 # Mixer routing
 
-Sends, bus returns and per-track overrides work the same way in the DSL, in
-the offline and streaming audio graph, and in the mixer. A `.ocp` v0.2
-document that does not use the keys on this page keeps its old meaning.
-
-The signal flow for one track and one bus:
-
-```
-instrument → preset FX → track insert FX → PDC → polarity
-   ├─ pre send  (tap) ─► send pan ─► send level ─► bus input
-   └─ fader + pan
-         ├─ post send (tap) ─► send pan ─► send level ─► bus input
-         └─ main route ─► master / output bus
-
-bus input ─► bus FX (+ gain automation) ─► return fader ─► mute/solo
-   └─► routes (buses) / master
-```
-
-## Device inputs: audio key and control
-
-A device can declare more than one input. The device catalog
-(`devices_catalog`) lists each device's `ports`. A port carries either `audio`
-or `control`. A port with `sums: false` never reaches the output sum, so it is
-silent by construction.
-
-`compression` declares three inputs:
-
-- `in`, the chain audio, which sums;
-- `key`, an audio detector input, which does not sum;
-- `control`, one normalized `0..1` value per frame, which does not sum.
-
-A `route:` line on a track connects one of them:
+Start with a piano and a reverb return. Keep the dry signal on master, and send a quarter of the signal amplitude to the room. Turn down the room to change the wet balance for every instrument that feeds it.
 
 ```ocp
-@track bass | instrument: synth/bass
+@preset piano | source: soundfont, program: 0
+@track "Keys"
+  @clip chords [1:1 - 2:1]
+    - keys | preset: piano, vol: -3dB, routes: [master, room: 25%]
+      [C4 E4 G4] w mp
+@bus room | vol: -6dB, routes: [master]
   effects:
-    - compression: threshold=-24dB, ratio=4:1
-  route: control kick_env -> compression
+    - reverb: decay=2s, mix=100%
+@master | vol: -1dB
 ```
 
-`route: kick -> compression` uses the default `audio` kind and feeds the key
-input. A device takes one detector input, so on a given effect you choose one
-kind or the other.
+## Follow the signal
 
-A bus chain can take its detector from a track. The whole return then ducks
-under that track's level, and the key is not copied into the bus:
+An instrument sends its output through the preset's insert chain and then through the output level and pan controls. A sample has its own output. A bus sums incoming audio, runs its inserts and applies the return fader before sending audio downstream. Each output or bus has its own route list. Moving a placement to another track leaves those connections intact.
+
+- Omit `routes:` to use the default path to master.
+- Use `routes: [room]` to hear only the return. Include `master` explicitly for a parallel dry path.
+- Use `routes: []` to disconnect the output. Turning a fader back up cannot reconnect an empty list.
+
+## Route controls
 
 ```ocp
-@bus low
-  routes: [master]
+@bus keys | routes: [master, room: {level: -6dB, tap: pre_fx, pan: 0.2}]
+@bus room | routes: [master]
+```
+
+| Key | Meaning | Default |
+|---|---|---|
+| `level:` | Gain in dB or linear percent. `room: 25%` is a short form | 0dB |
+| `tap:` | `post` follows the fader. `pre` takes the signal after inserts but before the fader. `pre_fx` takes it before inserts | `post` |
+| `pan:` | Balance from −1 to 1 on this route | Centre |
+| `layout:` | A declared layout map | Source layout |
+| `scope:` | `all` or `placement(name)` for a sidechain on a clip's output insert | `all` |
+| `name:` | Distinguish parallel paths to the same destination | None |
+
+A pre-insert tap still includes upstream processing. Two full-level paths to the same destination can add 6dB for identical signals. Name parallel routes and leave headroom. Avoid cycles, including a path that returns through another bus. Use `mute` to silence a bus in the project. Solo is a preview control.
+
+## Sidechains
+
+The kick below goes to master and to the detector of the bass compressor. The detector receives the kick without adding it to the bass audio. The label `duck` keeps the route attached to that compressor when you insert another effect ahead of it.
+
+```ocp
+@preset low | source: soundfont, program: 33
+@preset kit | source: soundfont, program: 0
+@track "Rhythm"
+  @clip groove [1:1 - 2:1]
+    - kick | preset: kit, ch: 10, routes: [master, bass.fx(duck).sidechain1]
+      @0 C2 8th f
+      @2 C2 8th f
+    - bass | preset: low, routes: [bass]
+      C2 w mf
+@bus bass
   effects:
-    - compression: threshold=-35dB, ratio=8:1, attack=1ms, release=40ms
-  route: kick -> compression
+    - duck | compression: threshold=-24dB, ratio=4:1
 ```
 
-In a measurement with a 65 Hz bass sent to `low` and 1 kHz key hits on `kick`,
-the bass return drops about 4 dB on each hit and comes back to unity between
-hits. Without the route, the same bus compresses itself to about −6 dB under
-the bass alone. The drop on each hit therefore comes from the key, and the bass
-does not trigger its own detector. The route is not band-selective: it
-attenuates the whole return.
-
-Bus and master chains accept the same line. A control route is an edge in the
-routing graph and is not stored on the effect. The graph draws it as a dashed
-line with a diamond end. Dropping it on a device without a control port is
-refused with a message, and the control row in the inspector disconnects it.
-
-Control is evaluated after the feeding track's chain and before the consuming
-chain, so it is sample-accurate. It does not create a cycle in the signal path,
-and one source can feed several consumers. A track cannot feed its own control
-input.
-
-## The send tap point
-
-A channel send taps the post-insert channel signal:
-
-```
-instrument → preset FX → track insert FX → PDC → polarity → ┬─ pre send ─► bus
-                                                            │
-                                              fader + pan ──┴─ main route ─► master / bus
-                                                            └─ post send ─► bus
-```
-
-The rules, in signal order:
-
-1. The tap comes after the track's preset effects, its insert chain and PDC.
-   Every send carries the channel inserts.
-2. Polarity inversion happens before the tap, so pre and post sends both carry
-   it.
-3. A `pre` send taps before the fader and pan. It carries only the send pan and
-   send level. The channel fader and pan do not reach it.
-4. A `post` send, the default, taps after the fader and pan. It follows both,
-   including fader automation, and so it also carries the pan law. The send's
-   own pan is an extra balance stage on top of the channel pan.
-5. The main route (master, or an exclusive `output` bus) always passes through
-   the fader and pan, whatever the sends do.
-6. A send never contains another channel's signal, the bus chain or the master
-   chain. Plugin auxiliary outputs are a separate tap:
-   `send(<owner>.outN -> bus)` is captured before the inserts and before the
-   fader. See [Multi-output instruments](multi-output-routing.md). Streaming
-   playback captures the same tap.
-
-The tap is summed into the target bus buffer once per block. PDC aligns the
-send path to the bus input, so a send that carries insert latency waits for the
-rest of the bus. [Latency compensation](#latency-compensation) describes the
-reference PDC uses.
-
-### Gain changes
-
-The channel fader and pan, the send level, the bus return and the master gain
-each move to a newly written value over 10 ms, at the point where they are
-applied. During streaming a block is 4096 frames (about 85 ms). A control that
-stepped once per block would click. The ramp turns the same edit into a short
-slope that lands exactly on the written value.
-
-A gain that does not move is applied as one constant. A project with no live
-edit therefore renders the same samples as a graph without the ramp stage. The
-mute and solo gate uses the same ramp. A channel that has finished fading out
-is skipped, so its silence is not ramped into the next block.
-
-The ramp is separate from automation. A gain clip keeps its own per-sample
-curve, and the manual ramp starts only on a manual change, so a moving lane is
-never smoothed twice.
+Playback requires a supported detector on the first sidechain input of a built-in effect on a bus or main instrument output. Custom layouts and restricted placement scopes can prevent playback. Check the [address grammar](manual/syntax.md#addresses) before adding an [auxiliary output](multi-output-routing.md).
 
 ## Send level and headroom
 
-The project stores a send as a linear gain `amount` in `0.0..=4.0`, so older
-documents keep their exact value. `1.0` is 0 dB and `4.0` is +12.02 dB. The
-mixer and the DSL show the level in dB:
+A linear gain of 1 means unity (0dB). At 25%, the send reaches the bus at about −12dB.
 
 ```
 level_db = 20 * log10(amount)
@@ -139,20 +75,8 @@ amount   = 10 ^ (level_db / 20)
   tap already contains the fader and pan; for a pre send it does not. The send
   level is never applied twice, and the channel pan law is never applied again
   behind the send pan.
-- A send runs in parallel with the channel's main route. Sending does not take
-  the channel out of the master.
 
-The engine mixes in `f32` and does not clip internally. The WAV writer clamps
-only at the final conversion. A send can reach +12 dB, but the bus return,
-after its own fader, has to stay at or below 0 dBFS. Use a send above unity to
-drive the bus effects harder (a saturator or a compressor input) and bring the
-level back down at the bus return fader. The validator and the GUI reject a
-send above +12 dB, so the worst case is +12 dB per send.
-
-On a track, `mix: | pan_law: balance` uses stereo balance even when the two
-channels hold identical samples. At center both channels stay at unity gain.
-Aligned stem import sets this for stereo WAVs. The default, `pan_law: auto`,
-detects the channel width of the post-insert audio.
+Keep the bus return below 0dBFS. To drive a saturator harder increase the incoming level, then reduce the return fader.
 
 ## Per-send pan
 
@@ -202,25 +126,7 @@ on the right, with the same total power as the center send. A stereo send at
 `−0.5` measures `(1.0, 0.5)`. The render tests check both laws sample by
 sample.
 
-## Bus strip: return fader, mute and solo
-
-A bus has the same three controls as a channel, applied at the bus return:
-
-| Control | Position in the chain | Range |
-| --- | --- | --- |
-| `vol` | after bus FX and gain automation, before mute/solo | −120…+24 dB, linear gain |
-| `mute` | after the return fader | boolean |
-| `solo` | part of the graph-wide solo rule | boolean |
-
-The bus buffer is always processed, so unmuting during playback does not
-restart the effect tail. The buffer is then multiplied by the return fader.
-
-Muting a bus ramps its return to silence over 10 ms and keeps sending the
-fading tail on to its routes. Once the ramp has finished, the buffer is zeroed
-before the stem capture and the bus is no longer passed to its routes.
-
-The return fader is not automation. `gain_automation` stays a chain stage, so
-automation runs before the return fader, as a channel insert does.
+The following sections describe the internal mixer graph. A track here means an engine channel. A single placement row can feed several such channels. Solo and latency overrides are mixer controls and cannot be written on a row.
 
 ### The solo rule
 
@@ -235,11 +141,9 @@ audible(track) = !track.mute
                      || (any_bus_solo && track routes into a kept source bus))
 ```
 
-The project header's `solo_mode` sets what a solo propagates to. The default is
-`both`, the full graph closure. The DSL and the serialized JSON omit the
-property when it has this default value.
+The preview defaults to both directions.
 
-| `solo_mode` | `keep` / source buses |
+| Solo scope | `keep` / source buses |
 | --- | --- |
 | `upstream` | the soloed buses and every bus that can reach them (their inputs); channels feeding those buses stay audible |
 | `both` | everything reachable in either direction over bus edges; every channel feeding a kept bus stays audible |
@@ -285,107 +189,6 @@ Measured values:
   feeding a reverb return, soloing `main` gives a `both` minus `upstream`
   difference of `0.988592` max sample delta and `0.206224` RMS delta (test
   `upstream_drops_the_return_that_both_keeps`).
-
-## Loop rule
-
-The routing graph is a DAG with three kinds of node:
-
-- tracks: sources, with no inbound routing edges;
-- buses: receive sends, and route to buses or master;
-- master: the sink.
-
-The edges are `track → bus` (send, auxiliary send or exclusive output),
-`bus → bus` (`routes`) and `bus → master`.
-
-A track send cannot close a cycle, because tracks have no inbound edges. An
-auxiliary send is the same kind of edge and follows the same rule. If a fault
-ever made an auxiliary source a track input, the bus cycle check would still
-catch it.
-
-A bus route can close a cycle: `A → B → A`. Such a route is rejected with an
-error in three places:
-
-1. The DSL validator reports `Bus routing cycle detected`.
-2. A bus-route edit in the GUI validates the candidate project and returns the
-   error without changing the project.
-3. The checked engine graph build returns `bus routing cycle: A -> B` before it
-   allocates any buffer.
-
-The renderer also orders buses with a bounded topological pass, so the
-unchecked legacy constructor cannot hang on a malformed graph. This is only a
-defensive fallback. Checked builds fail closed.
-
-## DSL
-
-```ocp
-@track keys | instrument: synth/lead_square, color: "#ff8800"
-  mix: | vol: -6dB, pan: 0.25, send(space: {level: -6dB, tap: pre}), send(delay: {level: 25%, pan: -0.4}), polarity: invert, display_name: "Keys Wide", solo_safe: true
-
-@bus space
-  vol: -3dB
-  routes: [master]
-@bus delay
-  routes: [master]
-```
-
-| Key | Values | Default |
-| --- | --- | --- |
-| `send(bus: <level>)` | percentage, linear number, or dB up to +12 dB | post-fader |
-| `send(bus: {level: <level>, tap: pre})` | `pre` or explicit `post` | `post` |
-| `send(bus: {level: <level>, pan: <x>})` | signed number, `-1.0`…`1.0` | `0` (unity) |
-| `send(<owner>.outN->bus: <level>)` | plugin auxiliary output, `N >= 2` | channel tap |
-| `polarity:` | `invert`, `normal`, `true`, `false` | `normal` |
-| `display_name:` | quoted string, 1-64 chars | track name |
-| `color:` | quoted CSS colour, 1-64 chars | strip palette |
-| `solo_safe:` | `true` / `false` | `false` |
-| bus header `vol:` | −120…+24 dB | `0` dB |
-| bus header `mute` | flag | absent |
-
-Every key is optional. A v0.2 file without them parses to the legacy state:
-post-fader sends, no send pan, unity bus return, no mute or solo, no polarity
-inversion and no overrides. `fmt` writes a key only when it differs from that
-default, so old files round-trip byte for byte.
-
-`display_name` only changes what the mixer shows. The track `name` stays the
-identity for routing and references: presets, sidechains and stems keep using
-it.
-
-JSON export (`ocp parse --json`, project snapshots) carries the same state:
-
-```json
-{
-  "mix": {
-    "sends": [{
-      "target": "space",
-      "amount": 0.5011872336272722,
-      "pre_fader": true,
-      "pan": -0.4
-    }],
-    "polarity_inverted": true,
-    "overrides": { "display_name": "Keys Wide", "color": "#ff8800", "solo_safe": true }
-  },
-  "buses": [{
-    "name": "space",
-    "routes": ["master"],
-    "effects": [],
-    "gain_automation": [],
-    "volume_db": -3.0,
-    "mute": false,
-    "solo": true
-  }]
-}
-```
-
-## GUI
-
-The mixer has two columns. On the left is the inspector for the selected node;
-on the right is the routing view. The routing view is a project-level toolbar
-above the bus graph, and the graph shows the topology: tracks, buses, master
-and the edges between them.
-
-Each level has its own place to edit. The toolbar creates buses, the inspector
-edits the selected node, and a connection card edits the selected edge.
-Selecting an edge does not change what the toolbar does.
 
 ### Routing toolbar, node actions and the connection card
 
@@ -450,34 +253,6 @@ gesture. dB fields commit on change, not on each keystroke. Toggles commit on
 click. A send, a route or an edge re-point is one command. A bus fader, mute or
 solo edit is one `update_bus_mix` command and one undo entry.
 
-A routing edit is saved like any other edit: the command rewrites the `.ocp`.
-Routing operations round-trip through save and load, and render the same audio
-as the equivalent routing written by hand in the DSL.
-
-## Out of scope
-
-- Bus inserts. A bus has `effects` and gain automation but no insert-chain
-  editor of its own. You edit its effects in the inspector, and bus effects are
-  one inline chain with no separate pre/post pair. There is no per-bus insert
-  rack.
-- Bus pan. Returns are summed in stereo and there is no bus balance control.
-  This keeps a second width law out of the solo and return path.
-- Bus-level sends. A bus cannot send into another bus at a send level. The only
-  bus edge is `routes`, which passes the whole return.
-- Renaming the routing identity from the mixer. `display_name` changes only the
-  label and leaves references untouched.
-- Send levels above +12 dB. The validator and the GUI enforce the ceiling; see
-  [Send level and headroom](#send-level-and-headroom).
-- Dragging audio cables. You edit an audio connection by selecting its edge and
-  choosing a target. The keyboard uses the same selection, so every operation
-  works without a pointer.
-- Auxiliary nodes. A plugin's extra output pairs are not project nodes. They
-  are send sources (`owner.outN`) drawn as **AUX** edges. Creating one needs the
-  instrument's pair count, so it lives in the source picker of the channel
-  detail and not in the node's routing section.
-- Renaming a bus. The bus name is its reference identity, and the toolbar's
-  create field is the only place you choose it.
-
 ## Latency compensation
 
 A route is delayed by the latency its destination already carries, minus the
@@ -506,7 +281,7 @@ and `AudioGraph::validate_latency_compensation()` passes it to a validator as a
 typed error. The destination's own reference absorbs the difference, so the
 master mix stays sample-aligned in either case.
 
-On each channel, `mix: | pdc: on | off | when_recording` selects the policy:
+Monitoring can use one of these compensation policies.
 
 | Policy | Behaviour |
 | --- | --- |
@@ -521,8 +296,7 @@ reference.
 
 ### Manual latency offset
 
-`mix: | latency: <samples>` declares extra output latency for a track, as a signed
-number of samples. It is added to the track's reported latency:
+The engine adds a signed sample offset to the reported latency.
 
 ```
 effective(track) = reported(track) + latency_offset
@@ -555,20 +329,3 @@ the route. `AudioGraph::latency_readout()` reports three parts per track:
 
 The GUI inspector shows this readout for the selected track through the
 `track_latency_readout` command.
-
-## Plugin history on rewind
-
-Some hosted effects carry audio from before a jump back into the new pass. Set
-`host_recreate_on_rewind=true` on such an insert; track, bus and master inserts
-accept it. When playback returns to an earlier position, the render worker
-loads a fresh instance with the saved state and parameters.
-
-```ocp
-@bus wet
-  routes: [master]
-  effects:
-    - plugin("vst2.vendor.effect"): state_file="wet.fxb", host_recreate_on_rewind=true
-```
-
-Playback waits until the new instance is ready before it sends audio. Normal
-playback and forward seeks keep the current instance.
