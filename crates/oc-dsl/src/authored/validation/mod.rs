@@ -169,3 +169,341 @@ impl Diagnostic {
         Rule::error(code, category, hint)
     }
 }
+
+use crate::{
+    address::{CanonicalOutput, OutputPortDeclaration, OutputSelectorError},
+    source_map::{ByteSpan, SourceLimits},
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+mod report;
+use report::{Check, Report, Site};
+mod check;
+mod routes;
+mod targets;
+mod timing;
+
+/// Optional facts from the caller's loaded resources. An absent entry means
+/// unknown capability. An explicitly empty inventory declares no matches.
+/// Offline validation never queries a host or infers song end from sections.
+#[derive(Debug, Default, Clone)]
+pub struct Capabilities {
+    pub song_end: Option<Rational>,
+    pub outputs: BTreeMap<PresetId, Vec<OutputPortDeclaration>>,
+    pub hosted_parameters: BTreeMap<Device, BTreeSet<u32>>,
+    pub sidechain_inputs: BTreeMap<EffectId, u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum Device {
+    Preset(PresetId),
+    Effect(EffectId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Writer {
+    pub clip: String,
+    pub placement: PlacementId,
+    pub name: Option<String>,
+    pub track: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum DependencyKind {
+    Main,
+    Sidechain,
+    Control,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Dependency {
+    pub from: String,
+    pub to: String,
+    pub kind: DependencyKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+pub enum FindingKind {
+    #[error("diagnostic or validation capacity exceeded")]
+    Limit,
+    #[error("duplicate {namespace} '{name}'")]
+    DuplicateName {
+        namespace: &'static str,
+        name: String,
+    },
+    #[error("unknown clip '{clip}'")]
+    MissingClip { clip: String },
+    #[error("unknown preset '{preset}'")]
+    MissingPreset { preset: String },
+    #[error("unknown pad '{pad}' in preset '{preset}'")]
+    UnknownPad {
+        preset: String,
+        pad: String,
+        available: Vec<String>,
+    },
+    #[error("pitched notes and pad hits share one instrument")]
+    MixedEvents,
+    #[error("transpose exceeds the MIDI pitch range")]
+    Transpose,
+    #[error("explicit clip length ends before retained content")]
+    ShortLength,
+    #[error("invalid placement or placement outside the song")]
+    PlacementRange {
+        placement: PlacementId,
+        song_end: Option<Rational>,
+    },
+    #[error("invalid local event or point position")]
+    LocalPosition,
+    #[error("invalid output on '{preset}': {cause}")]
+    InvalidOutput {
+        preset: String,
+        selector: OutputSelector,
+        cause: OutputSelectorError,
+    },
+    #[error("'{preset}' output {port} is selected by both {first:?} and {second:?}")]
+    DuplicateOutput {
+        preset: String,
+        port: u32,
+        first: OutputSelector,
+        second: OutputSelector,
+    },
+    #[error("unresolved control or automation target '{target}'")]
+    UnknownTarget { target: Address },
+    #[error("missing hosted parameter {id} on {device:?}")]
+    MissingParameter {
+        device: Device,
+        id: u32,
+        label: String,
+    },
+    #[error("no instrument inherits '{target}'")]
+    PresetUnused { target: Address },
+    #[error("overlapping writers {first:?} and {second:?} on '{target}'")]
+    AutomationOverlap {
+        target: Address,
+        first: Writer,
+        second: Writer,
+    },
+    #[error("held value from {first:?} yields to {second:?} on '{target}'")]
+    HoldSuperseded {
+        target: Address,
+        first: Writer,
+        second: Writer,
+    },
+    #[error("unresolved route '{destination}'")]
+    UnknownRoute { destination: RouteDestination },
+    #[error("duplicate send to '{destination}'")]
+    DuplicateRoute { destination: RouteDestination },
+    #[error("unavailable sidechain '{destination}'")]
+    SidechainInput {
+        destination: RouteDestination,
+        available: u32,
+    },
+    #[error("unknown control source or tap '{source_name}'")]
+    UnknownSource { source_name: String },
+    #[error("routing cycle: {cycle:?}")]
+    RoutingCycle { cycle: Vec<Dependency> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[error("{owner}: {kind}")]
+pub struct Finding {
+    pub kind: FindingKind,
+    pub owner: String,
+    pub entry: Option<String>,
+    pub span: Option<ByteSpan>,
+    pub related: Vec<ByteSpan>,
+}
+impl Finding {
+    metadata!();
+    pub fn hint(&self) -> &'static str {
+        self.rule().hint
+    }
+
+    fn rule(&self) -> Rule {
+        use Category::*;
+        use FindingKind::*;
+        let (code, category, hint) = match &self.kind {
+            Limit => (
+                "authored.limit",
+                Capacity,
+                "Reduce the number of diagnostics or graph dependencies.",
+            ),
+            DuplicateName { .. } => (
+                "authored.duplicate_name",
+                Reference,
+                "Choose a unique name in this namespace.",
+            ),
+            MissingClip { .. } => (
+                "authored.missing_clip",
+                Reference,
+                "Reference a shared clip defined in this project.",
+            ),
+            MissingPreset { .. } => (
+                "authored.missing_preset",
+                Reference,
+                "Declare a preset or kit with this name.",
+            ),
+            UnknownPad { .. } => (
+                "authored.unknown_pad",
+                Performance,
+                "Use a pad declared by this kit.",
+            ),
+            MixedEvents => (
+                "authored.mixed_events",
+                Performance,
+                "Use separate instruments for notes and hits.",
+            ),
+            Transpose => (
+                "authored.transpose",
+                Performance,
+                "Keep the transposed pitches within C-1 to G9.",
+            ),
+            ShortLength => (
+                "authored.short_length",
+                Timing,
+                "Increase length to include all retained content.",
+            ),
+            PlacementRange { .. } => (
+                "authored.placement_range",
+                Timing,
+                "Keep the positive pass and total loop inside the song.",
+            ),
+            LocalPosition => (
+                "authored.local_position",
+                Timing,
+                "Use nonnegative local positions and increasing point times.",
+            ),
+            InvalidOutput { .. } => (
+                "authored.invalid_output",
+                Output,
+                "Choose a declared port number or a unique port name.",
+            ),
+            DuplicateOutput { .. } => (
+                "authored.duplicate_output",
+                Output,
+                "Configure each resolved output once and put main on the instrument.",
+            ),
+            UnknownTarget { .. } => (
+                "authored.unknown_target",
+                Automation,
+                "Select one existing parameter, output or send.",
+            ),
+            MissingParameter { .. } => (
+                "authored.missing_parameter",
+                Automation,
+                "Select an available native parameter ID.",
+            ),
+            PresetUnused { .. } => (
+                "authored.preset_unused",
+                Automation,
+                "Place an instrument that inherits this preset automation.",
+            ),
+            AutomationOverlap { .. } => (
+                "authored.automation_overlap",
+                Automation,
+                "Separate or mute the overlapping writers.",
+            ),
+            HoldSuperseded { .. } => (
+                "authored.hold_superseded",
+                Automation,
+                "Remove hold if the saved value should return before the next writer.",
+            ),
+            UnknownRoute { .. } => (
+                "authored.unknown_route",
+                Routing,
+                "Choose a declared bus or a sidechain receiver in scope.",
+            ),
+            DuplicateRoute { .. } => (
+                "authored.duplicate_route",
+                Routing,
+                "Give parallel sends distinct names.",
+            ),
+            SidechainInput { .. } => (
+                "authored.sidechain_input",
+                Routing,
+                "Choose an auxiliary input supported by this effect.",
+            ),
+            UnknownSource { .. } => (
+                "authored.unknown_source",
+                Routing,
+                "Declare the source and select an instrument output.",
+            ),
+            RoutingCycle { .. } => (
+                "authored.routing_cycle",
+                Routing,
+                "Break one of the listed dependencies.",
+            ),
+        };
+        let mut rule = Rule::error(code, category, hint);
+        if matches!(
+            self.kind,
+            ShortLength | PresetUnused { .. } | HoldSuperseded { .. }
+        ) {
+            rule.severity = Severity::Warning;
+        }
+        rule
+    }
+}
+
+/// Validate a freshly parsed snapshot. Report `document.warnings` separately.
+pub fn validate(document: &Document<'_>) -> Vec<Finding> {
+    validate_with(document, &Capabilities::default())
+}
+
+pub fn validate_with(document: &Document<'_>, caps: &Capabilities) -> Vec<Finding> {
+    run(&document.project, caps, Some(document))
+}
+impl Project {
+    /// Edited and deserialized projects have identities but no source spans.
+    pub fn validate(&self) -> Vec<Finding> {
+        self.validate_with(&Capabilities::default())
+    }
+    pub fn validate_with(&self, caps: &Capabilities) -> Vec<Finding> {
+        run(self, caps, None)
+    }
+}
+
+type Key<'a> = (&'a str, &'a str);
+
+struct Context<'a> {
+    project: &'a Project,
+    caps: &'a Capabilities,
+    presets: HashMap<&'a str, &'a PresetDefinition>,
+    clips: HashMap<&'a str, &'a ClipDefinition>,
+    entries: HashMap<Key<'a>, &'a InstrumentDefinition>,
+    buses: HashMap<&'a str, &'a Bus>,
+    ports: HashMap<PresetId, Vec<OutputPortDeclaration>>,
+    active: HashSet<ClipId>,
+    windows: HashMap<PlacementId, (Rational, Rational)>,
+    local: HashSet<Key<'a>>,
+    mixes: HashMap<(InstrumentId, CanonicalOutput), Option<&'a OutputMix>>,
+}
+
+fn run(project: &Project, caps: &Capabilities, document: Option<&Document>) -> Vec<Finding> {
+    let mut report = Report::new(document);
+    let mut context = Context {
+        project,
+        caps,
+        presets: project
+            .presets
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect(),
+        clips: project
+            .definitions()
+            .map(|c| (c.name.as_str(), c))
+            .collect(),
+        buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
+        ports: HashMap::new(),
+        windows: HashMap::new(),
+        active: HashSet::new(),
+        local: HashSet::new(),
+        entries: HashMap::new(),
+        mixes: HashMap::new(),
+    };
+    let result = context
+        .check(&mut report)
+        .and_then(|()| context.automation(&mut report))
+        .and_then(|()| context.routes(&mut report));
+    report.finish(result)
+}

@@ -135,3 +135,473 @@ fn unique_names_and_entries() {
         syntax(source, "authored.duplicate", token);
     }
 }
+
+use oc_dsl::{
+    address::{Address, OutputPortDeclaration, OutputSelectorError},
+    units::Rational,
+};
+
+fn one(source: &str, code: &str, owner: &str, token: &str) -> Finding {
+    let doc = parse_document(source).unwrap();
+    let findings = validate(&doc);
+    let [f] = findings.as_slice() else {
+        panic!("{source} {findings:?}")
+    };
+    assert_eq!(f.owner, owner);
+    assert_eq!(f.code(), code);
+    let span = f.span.unwrap();
+    assert_eq!(span.text(source), Some(token));
+    doc.source.utf16_range(span).unwrap();
+    assert!(!f.hint().is_empty());
+    let severity = match code {
+        "authored.short_length" | "authored.preset_unused" | "authored.hold_superseded" => {
+            Severity::Warning
+        }
+        _ => Severity::Error,
+    };
+    assert_eq!(f.severity(), severity);
+    let [snapshot] = doc
+        .project
+        .validate()
+        .try_into()
+        .unwrap_or_else(|v: Vec<_>| panic!("{v:?}"));
+    assert_eq!(snapshot.span, None);
+    assert_eq!(snapshot.kind, f.kind);
+    f.clone()
+}
+
+#[test]
+fn duplicate_name() {
+    for (source, owner, token) in [
+        ("@bus fx\n@bus fx", "fx", "@bus fx"),
+        (
+            "@kit k\n  pad hat | note: D2\n  pad hat | note: G2",
+            "k",
+            "pad hat | note: G2",
+        ),
+    ] {
+        one(source, "authored.duplicate_name", owner, token);
+    }
+}
+
+#[test]
+fn missing_clip() {
+    one(
+        "@track t\n  clip: absent [0 - 4]",
+        "authored.missing_clip",
+        "t",
+        "clip: absent [0 - 4]",
+    );
+}
+
+#[test]
+fn missing_preset() {
+    let f = one(
+        "@clip \"🎹\"\n  - key\n    preset: nope\n    C4 q",
+        "authored.missing_preset",
+        "🎹",
+        "nope",
+    );
+    assert_eq!(f.entry.as_deref(), Some("key"));
+    assert!(matches!(f.kind,FindingKind::MissingPreset{preset} if preset=="nope"));
+}
+
+const KIT: &str = "@kit k\n  pad kick | note: C2\n  pad hat | note: G2\n@clip loop\n  - kit | preset: k\n    kick q";
+
+#[test]
+fn unknown_pad() {
+    let f = one(
+        &format!("{KIT}\n    snare q"),
+        "authored.unknown_pad",
+        "loop",
+        "snare q",
+    );
+    assert_eq!(f.entry.as_deref(), Some("kit"));
+    assert!(
+        matches!(f.kind,FindingKind::UnknownPad{preset,pad,available} if preset=="k"&&pad=="snare"&&available==["kick","hat"])
+    );
+}
+
+#[test]
+fn mixed_events() {
+    let s = format!("{KIT}\n    C4 q");
+    let f = one(&s, "authored.mixed_events", "loop", "C4 q");
+    assert_eq!(f.related[0].text(&s), Some("kick q"));
+}
+
+#[test]
+fn transpose() {
+    for shift in ["1st", "0st+1ct", "128st"] {
+        let s = format!(
+            "@preset p | source: builtin\n@clip c\n  - e | preset: p, transpose: {shift}\n    G9 q"
+        );
+        one(&s, "authored.transpose", "c", shift);
+    }
+}
+
+#[test]
+fn short_length() {
+    let s = "@preset p | source: builtin\n@clip c | length: 2q\n  - e | preset: p\n    @3 rest q\n    @0 C4";
+    one(s, "authored.short_length", "c", "2q");
+    let before = parse(s).unwrap();
+    assert_eq!(before, parse(&serialize(&before)).unwrap());
+    one(
+        "@clip ride | automation: master.vol, length: 2q\n  @4 10%",
+        "authored.short_length",
+        "ride",
+        "2q",
+    );
+}
+
+#[test]
+fn placement_range() {
+    let s = "@track t\n  @clip c [0 - 4], x2 | sample: \"vox.wav\"";
+    let d = parse_document(s).unwrap();
+    assert!(validate(&d).is_empty());
+    let caps = Capabilities {
+        song_end: Some(Rational::from_i128(7)),
+        ..Default::default()
+    };
+    let f = validate_with(&d, &caps).pop().unwrap();
+    assert_eq!(f.code(), "authored.placement_range");
+    assert_eq!(f.owner, "t");
+    assert_eq!(f.severity(), Severity::Error);
+    assert!(!f.hint().is_empty());
+    assert_eq!(
+        f.span.unwrap().text(s),
+        Some(s.lines().nth(1).unwrap().trim())
+    );
+}
+
+#[test]
+fn local_position() {
+    one(
+        "@clip ride | automation: master.vol\n  @2 80%\n  @1 30%",
+        "authored.local_position",
+        "ride",
+        "@1 30%",
+    );
+    one(
+        "@clip c | sample: \"a.wav\"\n  gain_envelope:\n    @1s 0dB\n    @0s -6dB",
+        "authored.local_position",
+        "c",
+        "@0s -6dB",
+    );
+}
+
+#[test]
+fn invalid_output() {
+    let f = one(
+        &format!("{KIT}\n  - kit.out4"),
+        "authored.invalid_output",
+        "loop",
+        "- kit.out4",
+    );
+    assert!(
+        matches!(f.kind,FindingKind::InvalidOutput{cause:OutputSelectorError::UnknownPort{number:4,available},..} if available==[1,2,3])
+    );
+    let doc =
+        parse_document("@preset p | source: vst3\n@clip c\n  - x | preset: p\n    C4\n  - x.room")
+            .unwrap();
+    assert!(validate(&doc).is_empty());
+    let mut caps = Capabilities::default();
+    caps.outputs.insert(
+        doc.project.presets[0].id,
+        (1..=3)
+            .map(|number| OutputPortDeclaration {
+                number,
+                name: (number > 1).then(|| "room".into()),
+            })
+            .collect(),
+    );
+    assert!(
+        matches!(&validate_with(&doc,&caps)[0].kind,FindingKind::InvalidOutput{cause:OutputSelectorError::DuplicateName{ports,..},..} if ports==&[2,3])
+    );
+}
+
+#[test]
+fn duplicate_output() {
+    let s = format!("{KIT}\n  - kit.kick\n  - kit.out2");
+    let f = one(&s, "authored.duplicate_output", "loop", "- kit.out2");
+    assert!(
+        matches!(f.kind,FindingKind::DuplicateOutput{first:OutputSelector::Port(ref n),second:OutputSelector::Output(2),port:2,..} if n=="kick")
+    );
+    assert_eq!(f.related[0].text(&s), Some("- kit.kick"));
+}
+
+#[test]
+fn unknown_target() {
+    for target in [
+        "bus(no).vol",
+        "clip(c).z.mix.vol",
+        "clip(c).x.mix.to(b)",
+        "master.fx1.mix",
+        "clip(c).x.not_a_knob",
+        "bus(b).fx1.nonsense",
+    ] {
+        let s = format!(
+            "@bus b\n  effects:\n    - gain: factor=1\n@preset p | source: builtin\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: {target}\n  @1 20%"
+        );
+        one(&s, "authored.unknown_target", "lane", target);
+    }
+}
+
+#[test]
+fn missing_parameter() {
+    let s = "@preset p | source: vst3\n  params: {\"Cutoff\"#27: 0.5}\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: clip(c).x.\"Cutoff\"#41\n  @1 20%";
+    let d = parse_document(s).unwrap();
+    assert!(validate(&d).is_empty());
+    let mut caps = Capabilities::default();
+    let device = Device::Preset(d.project.presets[0].id);
+    caps.hosted_parameters.insert(device, [27].into());
+    let f = validate_with(&d, &caps).pop().unwrap();
+    assert_eq!(f.code(), "authored.missing_parameter");
+    assert_eq!(f.owner, "lane");
+    assert_eq!(f.severity(), Severity::Error);
+    assert!(!f.hint().is_empty());
+    assert_eq!(f.span.unwrap().text(s), Some("clip(c).x.\"Cutoff\"#41"));
+    assert!(matches!(
+        f.kind,
+        FindingKind::MissingParameter { id: 41, .. }
+    ));
+    caps.hosted_parameters.insert(device, [41].into());
+    assert!(matches!(
+        validate_with(&d, &caps)[0].kind,
+        FindingKind::MissingParameter { id: 27, .. }
+    ));
+}
+
+#[test]
+fn preset_unused() {
+    let target = "preset(p).filter.cutoff";
+    let s = format!(
+        "@preset p | source: builtin\n@clip c\n  - x | preset: p\n    C4\n@clip lane | automation: {target}\n  @1 20%\n@clip local | automation: clip(c).x.amp.release\n  @1 30%\n@track r\n  clip: lane [0 - 1]\n  clip: c [0 - 1]\n  clip: local [0 - 1], mute"
+    );
+    one(&s, "authored.preset_unused", "lane", target);
+    assert!(validate(&parse_document(&s.replace("amp.release", "mix.vol")).unwrap()).is_empty());
+}
+
+#[test]
+fn automation_overlap() {
+    let s = "@bus b\n  effects:\n    - tone | compression: ratio=3:1\n@clip a | automation: bus(b).fx1.ratio\n  @1 40%\n@clip b | automation: bus(b).fx(tone).ratio\n  @1 30%\n@track row\n  clip: a [0 - 1], x2, name: first\n  clip: b [1 - 3], name: second";
+    let f = one(
+        s,
+        "authored.automation_overlap",
+        "b",
+        "clip: b [1 - 3], name: second",
+    );
+    assert_eq!(
+        f.related[0].text(s),
+        Some("clip: a [0 - 1], x2, name: first")
+    );
+    assert!(
+        matches!(f.kind,FindingKind::AutomationOverlap{first,second,target:Address::BusEffect{bus,..}} if first.name.as_deref()==Some("first")&&second.name.as_deref()==Some("second")&&first.placement!=second.placement&&bus=="b")
+    );
+    for clean in [s.replace(", x2", ""), format!("{s}, mute")] {
+        assert!(validate(&parse_document(&clean).unwrap()).is_empty());
+    }
+}
+
+#[test]
+fn hosted_id_and_elapsed_loop() {
+    let s = "@project\n  tempo: 120\n    @2 60\n@preset p | source: vst3\n@clip c\n  - x | preset: p\n    C4\n@clip a | automation: clip(c).x.\"a\"#4\n  @1 20%\n@clip b | automation: clip(c).x.\"b\"#4\n  @1 30%\n@track t\n  clip: c [0 - 4]\n  clip: a [0 - 1], loop: 2s\n  clip: b [3 - 4]";
+    assert!(validate(&parse_document(s).unwrap()).is_empty());
+    one(
+        &s.replace("2s", "2.1s"),
+        "authored.automation_overlap",
+        "b",
+        "clip: b [3 - 4]",
+    );
+}
+
+#[test]
+fn hold_superseded() {
+    let s = "@clip a | automation: master.vol, hold\n  @1 40%\n@clip b | automation: master.vol\n  @1 30%\n@track t\n  clip: a [0 - 1]\n  clip: b [2 - 3]\n  clip: b [4 - 5]";
+    one(s, "authored.hold_superseded", "b", "clip: b [2 - 3]");
+}
+
+#[test]
+fn unknown_route() {
+    one(
+        "@bus b | routes: [master, wrong: 20%]",
+        "authored.unknown_route",
+        "b",
+        "wrong: 20%",
+    );
+}
+
+#[test]
+fn duplicate_route() {
+    one(
+        "@bus a | routes: [b, bus(b)]\n@bus b",
+        "authored.duplicate_route",
+        "a",
+        "bus(b)",
+    );
+    assert!(
+        validate(&parse_document("@bus a | routes: [b, b: {name: parallel}]\n@bus b").unwrap())
+            .is_empty()
+    );
+}
+
+#[test]
+fn sidechain_input() {
+    let s = "@bus a | routes: [b.fx1.sidechain1]\n@bus b\n  effects:\n    - gain: factor=1";
+    let f = one(s, "authored.sidechain_input", "a", "b.fx1.sidechain1");
+    assert!(matches!(
+        f.kind,
+        FindingKind::SidechainInput { available: 0, .. }
+    ));
+}
+
+#[test]
+fn unknown_source() {
+    one(
+        "@control_link duck | from: missing\n  -> target: master.vol, formula: linear",
+        "authored.unknown_source",
+        "duck",
+        "missing",
+    );
+}
+
+#[test]
+fn routing_cycle() {
+    let s = "@bus a | routes: [b]\n  effects:\n    - compression: ratio=2:1\n@bus b | routes: [a.fx1.sidechain1]";
+    let f = one(s, "authored.routing_cycle", "b", "a.fx1.sidechain1");
+    assert!(
+        matches!(f.kind,FindingKind::RoutingCycle{cycle} if cycle.len()==2 && cycle[1].kind==DependencyKind::Sidechain && cycle[0].from==cycle[1].to)
+    );
+}
+
+#[test]
+fn control_feedback() {
+    let s = "@preset p | source: builtin\n  effects:\n    - compression: ratio=2:1\n@clip c\n  - x | preset: p, routes: [clip(d).y.out(main).fx1.sidechain1]\n    C4\n@clip d\n  - y | preset: p\n    D4\n@control_source env | from: clip(d).y.out(main)\n@control_link modulate | from: env\n  -> target: clip(c).x.mix.vol, formula: linear";
+    let f = one(s, "authored.routing_cycle", "modulate", "clip(c).x.mix.vol");
+    assert!(
+        matches!(f.kind,FindingKind::RoutingCycle{cycle} if cycle.len()==2 && cycle[1].kind==DependencyKind::Control)
+    );
+}
+
+#[test]
+fn diagnostic_budget() {
+    let mut s = "@track row\n".to_owned();
+    for i in 0..=MAX_DIAGNOSTICS {
+        s.push_str(&format!("  clip: missing{i} [0 - 1]\n"));
+    }
+    let v = validate(&parse_document(&s).unwrap());
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].code(), "authored.limit");
+    assert_eq!(v[0].severity(), Severity::Error);
+    assert!(v[0].span.is_some());
+}
+
+#[test]
+fn parser_catalogue_preserves_specific_tokens() {
+    for (s, code, token) in [
+        ("@track t | solo", "authored.removed", "solo"),
+        ("  @track t", "authored.indentation", "@track t"),
+        ("@track t]", "authored.delimiter", "]"),
+        ("@clip c | color: blue", "authored.expected", "blue"),
+        ("@not_a_block", "authored.unknown", "@not_a_block"),
+        (
+            "@group g | members: [ghost]",
+            "authored.unresolved",
+            "ghost",
+        ),
+        (
+            "@clip a | automation: nope.vol",
+            "authored.address",
+            "nope.vol",
+        ),
+        (
+            "@clip a\n  - x | preset: p\n    bend 7",
+            "authored.controller",
+            "7",
+        ),
+        (
+            "@control_link l | from: cc(12, 0)\n  -> target: master.vol, formula: linear",
+            "authored.cc_argument",
+            "0",
+        ),
+        ("@track t\n  clip: c [0 - 1], x0", "authored.loop", "x0"),
+        (
+            "@clip c\n  - x | preset: p\n  - x.main",
+            "authored.main_entry",
+            "main",
+        ),
+        (
+            "@clip c\n  - x | preset: p\n  - x.out2\n    C4 q",
+            "authored.output_entry",
+            "C4 q",
+        ),
+        ("@clip c", "authored.missing_extent", "c"),
+    ] {
+        let e = syntax(s, code, token);
+        assert!(serde_json::to_value(&e).is_ok());
+    }
+}
+
+#[test]
+fn valid_lfo_has_only_its_source_precision_warning() {
+    let s = "@clip a | automation: master.vol, mode: lfo, rate: 2Hz, phase: 0.25cycles, random: fixed, seed: 0\n  @1/129q 20%";
+    let d = parse_document(s).unwrap();
+    assert!(validate(&d).is_empty());
+    assert_eq!(d.warnings.len(), 1);
+    assert_eq!(d.warnings[0].span.text(s), Some("1/129q"));
+}
+
+#[test]
+fn port_and_effect_aliases_share_one_writer_scope() {
+    let s = format!(
+        "{KIT}\n  - kit.kick\n@clip a | automation: clip(loop).kit.out(kick).mix.vol\n  @1 30%\n@clip b | automation: clip(loop).kit.out(out2).mix.vol\n  @1 50%\n@track t\n  clip: loop [0 - 1]\n  clip: a [0 - 1]\n  clip: b [0 - 1]"
+    );
+    one(&s, "authored.automation_overlap", "b", "clip: b [0 - 1]");
+}
+
+#[test]
+fn muted_receiver_excludes_shared_writers() {
+    let s = "@preset p | source: builtin\n@clip c\n  - x | preset: p\n    C4 q\n@clip a | automation: preset(p).filter.cutoff\n  @1 20%\n@track t\n  clip: c [0 - 1], mute\n  clip: a [0 - 1]\n  clip: a [0 - 1]";
+    one(s, "authored.preset_unused", "a", "preset(p).filter.cutoff");
+    one(
+        &s.replace(", mute", ""),
+        "authored.automation_overlap",
+        "a",
+        "clip: a [0 - 1]",
+    );
+}
+
+#[test]
+fn mixed_time_positions_use_each_pass_clock() {
+    let s = "@project\n  tempo: 60\n    @2 120\n@preset p | source: builtin\n@clip c\n  - x | preset: p\n    @1q-750ms C4\n@track r\n  clip: c [0 - 2], x2";
+    one(s, "authored.local_position", "c", "@1q-750ms C4");
+    assert!(validate(&parse_document(&s.replace(", x2", "")).unwrap()).is_empty());
+    one(
+        &s.replace("@clip c", "@clip c | length: 2q")
+            .replace("1q-750ms", "750ms"),
+        "authored.short_length",
+        "c",
+        "2q",
+    );
+}
+
+#[test]
+fn native_effect_inputs_and_ids_come_from_loaded_capabilities() {
+    let s = "@bus a | routes: [b.fx1.sidechain2]\n@bus b\n  effects:\n    - plugin(\"hosted\"): \"Gain\"#7=0.5";
+    let doc = parse_document(s).unwrap();
+    assert!(validate(&doc).is_empty());
+    let id = doc.project.buses[1].effects[0].id;
+    let mut caps = Capabilities::default();
+    caps.sidechain_inputs.insert(id, 1);
+    caps.hosted_parameters
+        .insert(Device::Effect(id), [8].into());
+    let findings = validate_with(&doc, &caps);
+    assert_eq!(findings.len(), 2);
+    assert!(matches!(
+        findings[0].kind,
+        FindingKind::SidechainInput { available: 1, .. }
+    ));
+    assert!(matches!(
+        findings[1].kind,
+        FindingKind::MissingParameter { id: 7, .. }
+    ));
+}
