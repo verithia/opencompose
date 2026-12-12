@@ -8,8 +8,18 @@ use std::{
 mod clips;
 mod mixer;
 
+/// Format a session-checked project and verify that the generated document
+/// can be reopened. Failure spans refer to the generated text. Semantic
+/// validation remains the caller's responsibility.
+pub fn serialize_checked(project: &Project) -> Result<String, Diagnostic> {
+    let text = serialize(project);
+    parse(&text)?;
+    Ok(text)
+}
+
 /// Canonical text always comes from the authored values, including explicit
 /// empty routes and the placement's normalized total playback length.
+/// Use [`serialize_checked`] before publication when no other readback runs.
 pub fn serialize(p: &Project) -> String {
     let mut out = String::new();
     let lengths = &p.length_spellings;
@@ -26,12 +36,8 @@ pub fn serialize(p: &Project) -> String {
             SwingSubdivision::Sixteenth => "16th",
         }),
     );
-    let title = p
-        .name
-        .as_ref()
-        .map(|n| format!(" {}", quote(n)))
-        .unwrap_or_default();
-    writeln!(out, "@project{title}{}", f.header()).unwrap();
+    title(&mut out, "@project", p.name.as_deref());
+    f.finish_header(&mut out);
     if let Some(n) = clock.tempo {
         writeln!(out, "  tempo: {n}").unwrap()
     }
@@ -74,14 +80,14 @@ pub fn serialize(p: &Project) -> String {
     for section in &p.sections {
         let mut f = Props::default();
         f.opt("label", section.label.as_deref().map(quote));
-        writeln!(
+        write!(
             out,
-            "\n@section {} {}{}",
+            "\n@section {} {}",
             name(&section.name),
-            range(&section.pass),
-            f.header()
+            range(&section.pass)
         )
         .unwrap();
+        f.finish_header(&mut out);
     }
     for marker in &p.markers {
         writeln!(
@@ -102,7 +108,9 @@ pub fn serialize(p: &Project) -> String {
         let mut f = Props::default();
         f.opt("color", t.color.as_deref().map(quote));
         f.flag("mute", t.muted);
-        writeln!(out, "\n@track {}{}", quote(&t.name), f.header()).unwrap();
+        out.push('\n');
+        title(&mut out, "@track", Some(&t.name));
+        f.finish_header(&mut out);
         for placement in &t.placements {
             if let Some(n) = &placement.name {
                 names.insert(placement.id, name(n));
@@ -128,25 +136,26 @@ pub fn serialize(p: &Project) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        writeln!(
-            out,
-            "\n@group {} | members: [{members}], link: [{ops}]",
-            name(&group.name)
-        )
-        .unwrap();
+        write!(out, "\n@group {}", name(&group.name)).unwrap();
+        let mut f = Props::default();
+        f.add("members", format!("[{members}]"));
+        f.add("link", format!("[{ops}]"));
+        f.finish_header(&mut out);
     }
     for bus in &p.buses {
         let mut f = Props::default();
         mixer::mix(&mut f, &bus.mix);
         f.flag("mute", bus.muted);
-        writeln!(out, "\n@bus {}{}", name(&bus.name), f.header()).unwrap();
+        write!(out, "\n@bus {}", name(&bus.name)).unwrap();
+        f.finish_header(&mut out);
         mixer::inserts(lengths, &mut out, &bus.effects)
     }
     if let Some(master) = &p.master {
         let mut f = Props::default();
         f.opt("vol", master.gain.map(level));
         f.opt("loudness", master.loudness.map(|n| format!("{n}LUFS")));
-        writeln!(out, "\n@master{}", f.header()).unwrap();
+        out.push_str("\n@master");
+        f.finish_header(&mut out);
         mixer::inserts(lengths, &mut out, &master.effects)
     }
     out
@@ -171,13 +180,25 @@ impl Props {
     fn join(&self) -> String {
         self.0.join(", ")
     }
-    fn header(&self) -> String {
-        if self.0.is_empty() {
-            String::new()
-        } else {
-            format!(" | {}", self.join())
+    /// Keep ordinary headers compact. A legal set of child properties
+    /// can exceed the line budget when folded into the declaration.
+    fn finish_header(&self, out: &mut String) {
+        if !self.0.is_empty() {
+            let line = out.rsplit('\n').next().unwrap();
+            let fields = self.join();
+            if line.len() + 3 + fields.len() <= MAX_LINE_BYTES {
+                out.push_str(" | ");
+                out.push_str(&fields);
+            } else {
+                let indent = line.len() - line.trim_start().len() + 2;
+                for field in &self.0 {
+                    write!(out, "\n{:indent$}{field}", "").unwrap();
+                }
+            }
         }
+        out.push('\n');
     }
+
     fn attributes(&self) -> String {
         self.0
             .iter()
@@ -187,6 +208,19 @@ impl Props {
 }
 
 use crate::address::format_address_name as name;
+fn title(out: &mut String, keyword: &str, title: Option<&str>) {
+    out.push_str(keyword);
+    if let Some(title) = title {
+        out.push(' ');
+        let quoted = quote(title);
+        if keyword.len() + 1 + quoted.len() > MAX_LINE_BYTES {
+            out.push_str(&name(title));
+        } else {
+            out.push_str(&quoted);
+        }
+    }
+}
+
 fn quote(s: &str) -> String {
     serde_json::to_string(s).expect("string")
 }

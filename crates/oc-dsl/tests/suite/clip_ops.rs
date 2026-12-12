@@ -670,3 +670,30 @@ fn validate_song_bound_for_compound_edits() {
         matches!(reject(&mut e,g),EditError::Validation(f) if matches!(f.kind,validation::FindingKind::PlacementRange{..}))
     );
 }
+
+#[test]
+fn oversize_publication_preserves_selection_and_both_history_stacks() {
+    let mut e = editor(SHARED);
+    let id = first(&e).id;
+    let rename = |name| Edit::Rename {
+        target: Target::Placement(id),
+        name,
+    };
+    apply(&mut e, vec![rename("first".into())]);
+    apply(&mut e, vec![rename("second".into())]);
+    e.undo().unwrap();
+    e.select(id, Scope::Single).unwrap();
+    assert_eq!((e.undo_len(), e.redo_len()), (1, 1));
+    let name = "x".repeat(MAX_LINE_BYTES);
+    let mut candidate = e.project().clone();
+    candidate.rename_placement(id, &name).unwrap();
+    let expected = serialize_checked(&candidate).unwrap_err();
+    assert_eq!(expected.kind, DiagnosticKind::Limit);
+    assert_eq!(expected.span.text(&serialize(&candidate)), Some("x"));
+    let g = gesture(&e, vec![rename(name)]);
+    let err = e.preview(&g).unwrap_err();
+    assert_eq!(err, EditError::Source(Box::new(expected)));
+    assert_eq!(err, reject(&mut e, g));
+    e.redo().unwrap();
+    assert_eq!(first(&e).name.as_deref(), Some("second"));
+}

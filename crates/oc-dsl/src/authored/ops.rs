@@ -116,6 +116,9 @@ pub enum EditError {
     Invalid,
     #[error(transparent)]
     Validation(Box<validation::Finding>),
+    /// A source error located in the generated candidate text.
+    #[error(transparent)]
+    Source(Box<Diagnostic>),
     #[error("edit exceeds available identity, revision or document limits")]
     Limit,
     #[error("operation cannot preserve the selected loop window")]
@@ -260,7 +263,7 @@ impl Editor {
         }
         // The strict reader enforces text-only size and spelling constraints
         // before a newly generated name or position enters history.
-        parse(&serialize(p)).map_err(|_| EditError::Invalid)?;
+        serialize_checked(p).map_err(|e| EditError::Source(Box::new(e)))?;
         Ok(candidate)
     }
     pub fn preview(&self, g: &Gesture) -> Result<Project> {

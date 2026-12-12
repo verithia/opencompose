@@ -60,12 +60,12 @@ pub(super) fn clip(
     match &c.content {
         ClipContent::Instrument(i) => {
             step(lengths, &mut f, i.step);
-            writeln!(out, "{}", f.header()).unwrap();
+            f.finish_header(out);
             instruments(lengths, out, pad, i);
         }
         ClipContent::Sample(s) => {
             mixer::mix(&mut f, &s.mix);
-            writeln!(out, "{}", f.header()).unwrap();
+            f.finish_header(out);
             sample(lengths, out, pad, s);
         }
         ClipContent::Automation(a) => {
@@ -77,7 +77,7 @@ pub(super) fn clip(
             }
             f.opt("amount", a.amount.as_ref().map(|v| value(lengths, v)));
             f.flag("hold", a.hold);
-            writeln!(out, "{}", f.header()).unwrap();
+            f.finish_header(out);
             for point in &a.points {
                 let mut f = Props::default();
                 f.opt("curve", point.curve.map(|c| c.keyword()));
@@ -119,7 +119,8 @@ fn instruments(lengths: &LengthSpellings, out: &mut String, pad: &str, clip: &In
         if let Some(mix) = &instrument.main_mix {
             mixer::mix(&mut f, mix)
         }
-        writeln!(out, "{pad}- {}{}", name(&instrument.name), f.header()).unwrap();
+        write!(out, "{pad}- {}", name(&instrument.name)).unwrap();
+        f.finish_header(out);
         for event in &instrument.events {
             write!(out, "{pad}  {}", position(&event.position)).unwrap();
             match &event.kind {
@@ -169,14 +170,14 @@ fn instruments(lengths: &LengthSpellings, out: &mut String, pad: &str, clip: &In
         {
             let mut f = Props::default();
             mixer::mix(&mut f, &output.mix);
-            writeln!(
+            write!(
                 out,
-                "{pad}- {}.{}{}",
+                "{pad}- {}.{}",
                 names[&output.instrument],
-                output.selector.canonical_selector(),
-                f.header()
+                output.selector.canonical_selector()
             )
             .unwrap();
+            f.finish_header(out);
         }
     }
 }
@@ -277,7 +278,8 @@ fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip
         f.opt("window", t.window.map(|n| format!("{n}ct")));
         f.opt("max_move", t.max_move.map(|v| lengths.seconds(v)));
         settings(lengths, &mut f, &t.settings);
-        writeln!(out, "{pad}tune:{}", f.header()).unwrap();
+        write!(out, "{pad}tune:").unwrap();
+        f.finish_header(out);
         for note in &t.notes {
             let mut f = Props::default();
             settings(lengths, &mut f, &note.settings);
@@ -303,7 +305,8 @@ fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip
         f.add("interval", h.interval);
         f.opt("vol", h.vol.map(level));
         f.opt("pan", h.pan);
-        writeln!(out, "{pad}harmony:{}", f.header()).unwrap();
+        write!(out, "{pad}harmony:").unwrap();
+        f.finish_header(out);
     }
 }
 fn settings(lengths: &LengthSpellings, f: &mut Props, s: &TuneSettings) {

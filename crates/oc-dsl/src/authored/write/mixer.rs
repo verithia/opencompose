@@ -41,35 +41,35 @@ pub(super) fn controls(lengths: &LengthSpellings, out: &mut String, controls: &C
         f.add("from", source.from.canonical_text());
         f.opt("attack", source.attack.map(|v| lengths.seconds(v)));
         f.opt("release", source.release.map(|v| lengths.seconds(v)));
-        writeln!(
-            out,
-            "\n@control_source {}{}",
-            name(&source.name),
-            f.header()
-        )
-        .unwrap();
+        write!(out, "\n@control_source {}", name(&source.name)).unwrap();
+        f.finish_header(out);
     }
     for link in &controls.links {
-        writeln!(
-            out,
-            "\n@control_link {} | from: {}",
-            name(&link.name),
+        write!(out, "\n@control_link {}", name(&link.name)).unwrap();
+        let mut f = Props::default();
+        f.add(
+            "from",
             match &link.from {
                 LinkSource::Declared(n) => name(n),
                 LinkSource::MidiCc {
                     controller,
                     channel,
                 } => format!("cc({controller}, {})", channel.get()),
-            }
-        )
-        .unwrap();
+            },
+        );
+        f.finish_header(out);
         for target in &link.targets {
             let mut f = Props::default();
             f.add("target", target.target.canonical_text());
             f.add("formula", target.formula);
             f.opt("amount", target.amount.as_ref().map(|v| value(lengths, v)));
             f.opt("smoothing", target.smoothing.map(|v| lengths.seconds(v)));
-            writeln!(out, "  -> {}", f.join()).unwrap();
+            let fields = f.join();
+            if fields.len() + "  -> ".len() <= MAX_LINE_BYTES {
+                writeln!(out, "  -> {fields}").unwrap();
+            } else {
+                writeln!(out, "  -> {}", f.0.join("\n    ")).unwrap();
+            }
         }
     }
 }
@@ -127,7 +127,8 @@ pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefi
             f.opt("file", file.as_deref().map(quote));
             f.opt("root_note", root_note.as_ref().map(Pitch::to_text));
             f.opt("bend_range", p.bend_range);
-            writeln!(out, "\n@preset {}{}", name(&p.name), f.header()).unwrap();
+            write!(out, "\n@preset {}", name(&p.name)).unwrap();
+            f.finish_header(out);
         }
         PresetSource::Kit {
             max_voices,
@@ -136,7 +137,8 @@ pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefi
         } => {
             f.opt("max_voices", *max_voices);
             f.opt("bend_range", p.bend_range);
-            writeln!(out, "\n@kit {}{}", name(&p.name), f.header()).unwrap();
+            write!(out, "\n@kit {}", name(&p.name)).unwrap();
+            f.finish_header(out);
             for pad in pads {
                 let mut f = Props::default();
                 f.add("note", pad.note.to_text());
@@ -144,18 +146,16 @@ pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefi
                 f.opt("decay", pad.decay.map(|v| lengths.seconds(v)));
                 f.opt("one_shot", pad.one_shot);
                 f.opt("choke", pad.choke);
-                writeln!(out, "  pad {}{}", name(&pad.name), f.header()).unwrap();
+                write!(out, "  pad {}", name(&pad.name)).unwrap();
+                f.finish_header(out);
             }
             for layer in layers {
-                writeln!(
-                    out,
-                    "  layer {} | low: {}, high: {}, sample: {}",
-                    name(&layer.pad),
-                    layer.low,
-                    layer.high,
-                    quote(&layer.sample)
-                )
-                .unwrap();
+                let mut f = Props::default();
+                f.add("low", layer.low);
+                f.add("high", layer.high);
+                f.add("sample", quote(&layer.sample));
+                write!(out, "  layer {}", name(&layer.pad)).unwrap();
+                f.finish_header(out);
             }
         }
     }
