@@ -521,7 +521,7 @@ fn account_reader(account: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
 /// instruction from the operator, and it is the only way a headless session can
 /// avoid a dialog per launch.
 fn environment_key() -> Option<Secret> {
-    environment_key_from(std::env::var("OPENCOMPOSE_AI_KEY").ok().as_deref())
+    environment_key_from(credential_store::environment_value("OPENCOMPOSE_AI_KEY").as_deref())
 }
 
 fn environment_key_from(value: Option<&str>) -> Option<Secret> {
@@ -624,7 +624,7 @@ const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The catalog's own environment variable, used only when no key is stored.
 fn catalog_env_key(p: &AiProviderEntry) -> Option<Secret> {
     ai::catalog::env_key(p)
-        .and_then(|name| std::env::var(name).ok())
+        .and_then(credential_store::environment_value)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .map(Secret::new)

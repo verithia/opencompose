@@ -146,7 +146,7 @@ impl Keys {
 
 /// A saved key, from the environment first so a headless session works.
 fn saved_key(account: &str, env: &str) -> Option<String> {
-    if let Ok(key) = std::env::var(env) {
+    if let Some(key) = credential_store::environment_value(env) {
         let key = key.trim().to_string();
         if !key.is_empty() {
             return Some(key);
@@ -165,7 +165,7 @@ fn saved_key(account: &str, env: &str) -> Option<String> {
 /// Report the source of a configured key without returning its value.
 pub(crate) fn key_status(provider: &str) -> Result<&'static str, String> {
     let (account, env) = key_configuration(provider)?;
-    if std::env::var(env).is_ok_and(|key| !key.trim().is_empty()) {
+    if credential_store::environment_value(env).is_some_and(|key| !key.trim().is_empty()) {
         return Ok("environment");
     }
     let store = KeyringSecrets::new(KEY_SERVICE);

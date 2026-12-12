@@ -98,8 +98,7 @@ fn write_secret(account: &str, value: &str) -> Result<(), String> {
 }
 
 fn env_value(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
+    credential_store::environment_value(name)
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
@@ -483,6 +482,37 @@ pub async fn freesound_oauth_sign_out() -> Result<FreesoundStatus, String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn signing_out_removes_oauth_credentials_but_keeps_the_sample_key() {
+        use crate::samples;
+
+        samples::save_key("freesound", "fixture-search").unwrap();
+        write_secret(CLIENT_ID_ACCOUNT, "fixture-client").unwrap();
+        write_secret(CLIENT_SECRET_ACCOUNT, "fixture-secret").unwrap();
+        write_token_set(&TokenSet {
+            access_token: "fixture-access".into(),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: None,
+        })
+        .unwrap();
+        assert_eq!(access_token().as_deref(), Some("fixture-access"));
+        let connected = status();
+        assert!(connected.client_configured && connected.has_refresh_token);
+        assert!(
+            !serde_json::to_string(&connected)
+                .unwrap()
+                .contains("fixture-")
+        );
+
+        sign_out().unwrap();
+        for account in [TOKEN_ACCOUNT, CLIENT_ID_ACCOUNT, CLIENT_SECRET_ACCOUNT] {
+            assert!(read_secret(account).is_none());
+        }
+        assert_eq!(samples::key_status("freesound").unwrap(), "saved");
+        samples::remove_key("freesound").unwrap();
+        assert_eq!(samples::key_status("freesound").unwrap(), "missing");
+    }
 
     #[test]
     fn the_authorize_url_names_the_client_and_the_loopback_redirect() {
