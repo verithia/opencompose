@@ -292,9 +292,10 @@ duration, dynamics, velocity or articulation stay on separate lines.
 
 ### Controller events
 
-Controller lines share the event cursor, optional `@N` position, and per-event
-`ch=N` channel attribute. They are parsed, validated, and round-tripped; the
-engine does not play controller lines yet.
+Controller lines share the event cursor, optional `@N` position and per-event
+`ch=N` channel attribute. You can read, validate and save these events. Playback
+and MIDI export support the automation lanes described below. Scheduling
+controller lines in clips is still pending.
 
 ```ocp
 @project
@@ -311,14 +312,27 @@ engine does not play controller lines yet.
 | Form | Values |
 |---|---|
 | `cc<N> <value>` | controller 0–127; value 0–127 or `%` of 127 |
-| `bend <±st>` | semitones resolved against the preset `bend_range:` |
+| `bend 1st`, `bend -50ct` | semitones or cents within the preset `bend_range:` |
 | `bend raw=<int>` | signed 14-bit `-8192..=8191`; `0` is centre |
 | `pressure <value>` | channel pressure 0–127 or `%` |
 | `poly <note> <value>` | poly pressure for a pitch or MIDI note, 0–127 or `%` |
 | `ch=N` | per-event public channel 1–16 |
 
 `%` is a fraction of 127 rounded once (`50%` is 64). Controllers in a clip use
-the same grammar on pitched and drum tracks.
+the same grammar for pitched and drum instruments.
+
+Write a pitch unit even at zero, for example `bend 0ct`. The amounts `50ct`
+and `0.5st` both raise the pitch by half a semitone. Only `bend raw=4096`
+specifies the positive half of the wheel travel, whose interval depends on
+the receiver's sensitivity.
+
+In the clip model a track owns placements. Each instrument entry selects a
+preset and a default MIDI channel. A note's `ch=` selects the channel for
+both the attack and release. The next note inherits the default again.
+Selecting a channel leaves its program, volume (CC7) and pan (CC10) intact.
+You can configure them through explicit messages or the instrument's native
+state. The track and phrase examples here use the existing score adapter.
+Its channel allocation and preset inheritance apply only to that representation.
 
 ## Sustain pedal
 
@@ -534,7 +548,9 @@ allowed.
 The lane name selects a control the track's instrument understands. `volume`
 and `pan` always map to MIDI CC. The other General MIDI controls
 (`modulation`, `expression`, `sustain`, `resonance`, `brightness`, `pressure`)
-depend on the instrument's control profile. `pitch_bend` is in cents. On a
+depend on the instrument's control profile. Write every `pitch_bend` point
+with `ct` or `st`, including `0ct`. The formatter writes points in cents.
+On a
 built-in synth track, validation refuses a name outside that vocabulary and
 lists the names that work. On other instruments, a name the profile does not
 cover produces no events.
@@ -839,7 +855,8 @@ Pad fields are `note`, `gain`, `pan`, `tune`, `cents`, `decay`, `release`,
 `instrument:` is `category/name` (`piano/acoustic_grand`, `drums/acoustic_kit`,
 `synth/lead_square`, `audio/clip`, …). A bare name is a drum-kit instrument.
 
-`channel:` (1–16; canonical `ch:`) sets the MIDI channel for events derived from notes. This is a hard switch: old `channel:` values now name different channels with no migration, and `channel: 0` no longer parses. `port:`
+In this score form, `ch:` (alias `channel:`) selects the default MIDI channel
+for note events. Use 1–16. The parser rejects 0 and applies no migration. `port:`
 (0-based) selects one of a plugin's declared MIDI ports, and `pair:` (0-based
 within that port) selects the stereo output pair the track reads; see
 [multi-output routing](../multi-output-routing.md).

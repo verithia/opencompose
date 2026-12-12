@@ -202,7 +202,7 @@ Bb3 w mf expression={dynamics: mp->mf}
 
 ### 控制器事件 {#controller-events}
 
-控制器行与音符共用事件游标、可选的 `@N` 位置和逐事件 `ch=N` 通道属性。控制器行会被解析、校验并完成往返序列化；引擎暂不播放控制器行。
+控制器行与音符共用事件游标、可选的 `@N` 位置和逐事件 `ch=N` 通道属性。你可以读取、校验和保存这些事件。播放和 MIDI 导出支持下文的自动化曲线，暂不调度片段内的控制器行。
 
 ```ocp
 @project
@@ -219,13 +219,17 @@ Bb3 w mf expression={dynamics: mp->mf}
 | 形式 | 取值 |
 |---|---|
 | `cc<N> <value>` | 控制器号 0–127；值 0–127 或占 127 的百分比 `%` |
-| `bend <±st>` | 半音值，按预设 `bend_range:` 解析 |
+| `bend 1st`、`bend -50ct` | 半音或音分，受预设 `bend_range:` 限制 |
 | `bend raw=<int>` | 有符号 14 位 `-8192..=8191`；`0` 为中心 |
 | `pressure <value>` | 通道触后 0–127 或 `%` |
 | `poly <note> <value>` | 某个音高或 MIDI 音符的多音触后，0–127 或 `%` |
 | `ch=N` | 逐事件公共通道 1–16 |
 
-`%` 是 127 的比例，只舍入一次（`50%` 为 64）。旋律轨道和鼓轨道在片段中都使用同一套控制器语法。
+`%` 是 127 的比例，只舍入一次（`50%` 为 64）。旋律乐器和鼓在片段中都使用同一套控制器语法。
+
+弯音量为零时也要写单位，例如 `bend 0ct`。`50ct` 和 `0.5st` 都表示升高半个半音。`bend raw=4096` 则指定弯音轮向上推一半，实际音程取决于接收端的灵敏度。
+
+片段模型中的轨道负责放置片段。每个乐器条目选择预设和默认 MIDI 通道。音符的 `ch=` 同时决定起音和释音通道，下一音符仍沿用默认通道。选择通道会保留该通道的音色、音量（CC7）和声像（CC10），你可以通过显式消息或乐器原生状态配置这些设置。本节的轨道和乐句示例使用现有乐谱适配器，其通道分配和预设继承规则仅适用于这种表示方式。
 
 ## 延音踏板 {#sustain-pedal}
 
@@ -364,7 +368,7 @@ automation: filter.resonance [3:1 - 5:1] muted {3:1=20%, 5:1=60%}
 
 同一所有者、同一目标的两条通道不能同时写值。重叠的片段会被拒绝，片段与覆盖整条时间线的通道同时存在也会被拒绝。在边界处相接的片段可以共存，例如 `[1:1 - 3:1]` 和 `[3:1 - 5:1]`。
 
-通道名称选择轨道乐器能理解的控制。`volume` 和 `pan` 总是映射到 MIDI CC。其他 General MIDI 控制（`modulation`、`expression`、`sustain`、`resonance`、`brightness`、`pressure`）取决于乐器的控制配置。`pitch_bend` 以音分计。在内置合成器轨道上，校验会拒绝这套词汇之外的名称，并列出可用的名称。在其他乐器上，配置中没有的名称不产生任何事件。
+通道名称选择轨道乐器能理解的控制。`volume` 和 `pan` 总是映射到 MIDI CC。其他 General MIDI 控制（`modulation`、`expression`、`sustain`、`resonance`、`brightness`、`pressure`）取决于乐器的控制配置。每个 `pitch_bend` 点都必须带 `ct` 或 `st` 单位，包括 `0ct`。格式化时统一写成音分。在内置合成器轨道上，校验会拒绝这套词汇之外的名称，并列出可用的名称。在其他乐器上，配置中没有的名称不产生任何事件。
 
 内置合成器的音色补丁参数只能以 `pluginparam_<hex>` 形式作为控制通道，名称是参数名字节的十六进制：`pluginparam_66696c7465722e6375746f6666` 就是 `filter.cutoff`。在预设中声明 `control_cutoff_param: "filter.cutoff"`，即可为该参数提供可读的通道名 `cutoff`。
 
@@ -552,7 +556,7 @@ gain_automation: step ppq=480 [10:1 - 12:3] {10:1=0, 11:2=1}
 
 `instrument:` 写作 `category/name`（`piano/acoustic_grand`、`drums/acoustic_kit`、`synth/lead_square`、`audio/clip` 等）。裸名称表示鼓组乐器。
 
-`channel:`（1–16；规范拼写为 `ch:`）设置由音符生成的事件所用的 MIDI 通道。这是一次硬切换：旧的 `channel:` 值现在表示不同的通道，不做迁移，`channel: 0` 也不再解析。`port:`（从 0 开始）选择插件声明的某个 MIDI 端口，`pair:`（在该端口内从 0 开始）选择轨道读取的立体声输出对；见[多输出路由](../../multi-output-routing.html)（英文）。
+在这种乐谱写法中，`ch:`（别名 `channel:`）设置音符事件默认使用的 MIDI 通道，范围为 1–16。解析器拒绝 0，且不做迁移。`port:`（从 0 开始）选择插件声明的某个 MIDI 端口，`pair:`（在该端口内从 0 开始）选择轨道读取的立体声输出对；见[多输出路由](../../multi-output-routing.html)（英文）。
 
 轨道头不接受 `engine:`。引擎由乐器和预设决定，所以轨道头会以解析错误拒绝这个字段，不会存下一个无用的覆盖值。`engine_params: {key: value}` 向乐器传递每条轨道的覆盖设置，SoundFont 播放器从中读取 `dynamic_layers: off`（见[力度与渐强渐弱](#dynamics-and-hairpins)）。
 

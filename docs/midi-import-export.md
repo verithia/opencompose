@@ -31,6 +31,22 @@ program changes and every other event (SysEx, text, markers, SMPTE offsets in a
 musical project) appear in the import summary as ignored. Nothing is dropped
 without being listed.
 
+### Pitch sensitivity
+
+A half-wheel bend at ±12 semitones imports as `600ct`. The same wheel value
+at ±2 imports as `100ct`. The importer follows RPN 0 in message order for
+each channel of a source track. CC6 gives whole semitones and CC38 gives cents.
+A range change with the wheel away from centre also writes a pitch point.
+
+Choose **Split by channel** to preserve independent bends. One combined lane
+cannot reproduce two channel states. Import warns when combining multiple
+wheel streams. It stores the resulting intervals and uses a static range that
+covers them. A wider destination preset keeps its range when you append.
+If the destination pitch lane is muted, time-limited, mapped or outside envelope
+mode, import to a separate track. Appending to such a lane is refused.
+The built-in sampler and SoundFont player have a fixed ±2 range and refuse
+playback of wider pitch-bend automation.
+
 ### Track mapping
 
 The dialog proposes a mapping, and you can change any part of it:
@@ -97,7 +113,10 @@ the loss list described below.
   report counts them.
 - Automation as CC lanes for the controllers that have a CC equivalent
   (volume, pan, expression, mod, sustain, brightness, resonance). Pitch bend is
-  exported as pitch bend. Curves with no CC equivalent are dropped and listed.
+  exported as wheel messages. RPN 0 declares a non-default range to the next
+  whole cent, and the wheel uses that same sensitivity. Export preserves
+  intervals within wheel resolution. The original sequence of sensitivity
+  changes is lost. Curves with no CC equivalent are dropped and listed.
 - Tempo, meter and key changes at their ticks.
 
 ### Loss list
