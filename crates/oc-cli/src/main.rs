@@ -2388,11 +2388,17 @@ fn level_bake(
     soundfont: Option<PathBuf>,
 ) -> Result<()> {
     let document = project::read(input)?;
-    let index = document
+    let mut matches = document
         .tracks
         .iter()
-        .position(|t| t.name == track)
+        .enumerate()
+        .filter(|(_, t)| t.name == track);
+    let (index, _) = matches
+        .next()
         .ok_or_else(|| anyhow::anyhow!("track '{track}' not found"))?;
+    if matches.next().is_some() {
+        anyhow::bail!("Ambiguous playlist track '{track}'");
+    }
     if write || output.is_some() {
         anyhow::bail!("Cannot write a post-insert track gain lane into a playlist row");
     }
@@ -2492,6 +2498,10 @@ fn align_clips(
     }
     let root = input.parent();
     let reference_clip = &clips[reference_index];
+    samples::check_alignment_source(reference_clip, true)?;
+    for &index in &take_indices {
+        samples::check_alignment_source(&clips[index], false)?;
+    }
     let (reference_start, reference_length) =
         oc_engine::audio_clip::range_frames(&project, reference_clip, sample_rate)
             .map_err(|error| anyhow::anyhow!("reference '{}': {error}", reference_clip.name))?;
@@ -2562,6 +2572,15 @@ fn align_clips(
                 clip.name,
                 correction.offset_seconds * 1000.0
             );
+        }
+        // Corrections compare raw sources, so trim and stretch are
+        // absolute. Never compound an earlier take correction.
+        if (clip.offset_seconds != 0.0 || clip.stretch != 1.0)
+            && ((clip.offset_seconds - correction.offset_seconds).abs() * f64::from(sample_rate)
+                > 0.5
+                || (clip.stretch - correction.ratio).abs() > 1e-9)
+        {
+            anyhow::bail!("Take '{}' already has a different source window", clip.name);
         }
         plans.push((index, alignment, correction));
     }

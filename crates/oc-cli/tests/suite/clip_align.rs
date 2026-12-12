@@ -107,6 +107,21 @@ fn cli_align_writes_a_shift_and_the_render_matches_the_reference() {
         String::from_utf8_lossy(&aligned.stderr)
     );
     let text = std::fs::read_to_string(&project).unwrap();
+    let repeated = run(&[
+        "clip",
+        "align",
+        project.to_str().unwrap(),
+        "ref",
+        "take",
+        "--sample-rate",
+        "48000",
+    ]);
+    assert!(
+        repeated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), text);
     let parsed = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
     let take_clip = parsed
         .audio_clips()
@@ -333,4 +348,33 @@ fn align_does_not_write_an_offset_that_invalidates_a_pending_tune() {
         assert_eq!(std::fs::read_to_string(&project).unwrap(), text);
         assert!(validate().status.success());
     }
+}
+
+#[test]
+fn alignment_refuses_a_shifted_reference_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let times = (0..12)
+        .map(|i| 0.1 + f64::from(i) * 0.25)
+        .collect::<Vec<_>>();
+    for file in ["ref.wav", "take.wav"] {
+        write_wav(&temp.path().join(file), &click_train(&times, 3.2));
+    }
+    let path = temp.path().join("source.ocp");
+    let text = project_text().replace(
+        "clip: ref [1:1 - 5:1]",
+        "clip: ref [1:1 - 5:1], offset: 0.03s",
+    );
+    oc_dsl::authored::parse(&text).unwrap();
+    std::fs::write(&path, &text).unwrap();
+    let result = run(&[
+        "clip",
+        "align",
+        path.to_str().unwrap(),
+        "ref",
+        "take",
+        "--sample-rate",
+        "48000",
+    ]);
+    assert!(!result.status.success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 }

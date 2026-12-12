@@ -120,6 +120,25 @@ fn sample_mut<'a>(
     Ok((sample, &mut placement.offset))
 }
 
+/// Alignment analyzes raw media. A take's absolute trim and stretch can
+/// be verified against the computed correction. A reference must play at
+/// the source clock and polarity being measured.
+pub fn check_alignment_source(clip: &ast::AudioClip, reference: bool) -> Result<()> {
+    if (reference && (clip.offset_seconds != 0.0 || clip.stretch != 1.0 || clip.invert))
+        || clip.stereo_offset_seconds != 0.0
+        || clip.reverse
+        || clip.bypass_processing
+        || clip.tempo_follow
+        || clip.pitch != 0.0
+        || clip.formant != 0.0
+        || !clip.warp_markers.is_empty()
+        || clip.loop_seconds != 0.0
+    {
+        return Err(window_error(&clip.name));
+    }
+    Ok(())
+}
+
 pub fn update_alignment(
     project: &mut Project,
     before: &ast::AudioClip,

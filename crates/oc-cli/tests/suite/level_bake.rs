@@ -152,3 +152,19 @@ fn inspect_an_authored_main_insert_without_writing() {
     assert!(json["control_ticks"].as_u64().unwrap() > 0);
     assert_eq!(std::fs::read_to_string(path).unwrap(), source);
 }
+
+#[test]
+fn level_inspection_requires_a_unique_playlist_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = "@track vocal\n@track vocal\n";
+    let project = oc_dsl::authored::parse(source).unwrap();
+    assert_eq!(project.tracks.len(), 2);
+    std::fs::write(temp.path().join("song.ocp"), source).unwrap();
+    let result = run(&["level", "song.ocp", "--track", "vocal"], temp.path());
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("Ambiguous playlist track 'vocal'"),
+        "{error}"
+    );
+}
