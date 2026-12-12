@@ -411,21 +411,24 @@ fn events(d: &InstrumentDefinition, p: &PresetDefinition, site: Site, r: &mut Re
         .map_or(0., |v| v.semitones + v.cents.unwrap_or_default() / 100.);
     let max = f64::from(midi::SEVEN_BIT_MAX);
     let mut bad = !(-max..=max).contains(&delta);
+    let outside = |pitch: &Pitch| {
+        pitch
+            .checked_to_midi()
+            .is_none_or(|n| !(0.0..=max).contains(&(f64::from(n) + delta)))
+    };
     for event in &d.events {
         let at = site.at(r.line(event.id.0).map(|l| l.span));
         match &event.kind {
             EventKind::Notes { pitches, .. } => {
                 note = Some(at);
-                bad |= pitches.iter().any(|pitch| {
-                    pitch
-                        .checked_to_midi()
-                        .is_none_or(|n| !(0.0..=max).contains(&(f64::from(n) + delta)))
-                });
+                bad |= pitches.iter().any(outside);
             }
             EventKind::Hits { pads: targets, .. } => {
                 hits = Some(at);
                 for pad in targets {
-                    if !pads.iter().any(|v| v.name == *pad) {
+                    if let Some(mapped) = pads.iter().find(|v| v.name == *pad) {
+                        bad |= outside(&mapped.note);
+                    } else {
                         r.issue(at, unknown_pad(p, pads, pad))?;
                     }
                 }

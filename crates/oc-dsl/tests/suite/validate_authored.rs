@@ -771,3 +771,25 @@ fn preset_output_diagnostics_locate_selectors() {
     let f = validate_with(&doc, &caps).pop().unwrap();
     assert_eq!(f.span.unwrap().text(doc.source.text), Some("effects:"));
 }
+
+#[test]
+fn transposed_kit_hits_use_the_mapped_midi_pitch() {
+    for (pitch, delta, valid) in [
+        ("G9", "1st", false),
+        ("C-1", "-1st", false),
+        ("F#9", "1st", true),
+        ("C#-1", "-1st", true),
+    ] {
+        for hit in ["edge", "[middle edge]"] {
+            let s = format!(
+                "@kit drums\n  pad middle | note: C4\n  pad edge | note: {pitch}\n@clip beat\n  - k | preset: drums, transpose: {delta}\n    {hit} q"
+            );
+            if valid {
+                assert!(validate(&parse_document(&s).unwrap()).is_empty());
+            } else {
+                let f = one(&s, "authored.transpose", "beat", delta);
+                assert_eq!(f.entry.as_deref(), Some("k"));
+            }
+        }
+    }
+}
