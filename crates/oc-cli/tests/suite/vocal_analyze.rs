@@ -1,5 +1,5 @@
 //! `ocp vocal analyze` works headless on a project that references an
-//! `@audio_clip`, prints the frame/note contract and reuses its `.ocn` cache.
+//! a sample clip, prints the frame/note contract and reuses its `.ocn` cache.
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -28,10 +28,8 @@ fn two_note_take(seconds: f64) -> Vec<f32> {
 fn project_text() -> &'static str {
     r#"@project "Vocal analysis CLI"
   tempo: 120
-@audio_clip lead [1:1 - 2:1] | track: vocal
-  file: "take.wav"
-@track vocal | instrument: audio/clip
-  mix: | vol: 0dB
+@track vocal
+  @clip lead [1:1 - 2:1] | sample: "take.wav", vol: 0dB
 "#
 }
 

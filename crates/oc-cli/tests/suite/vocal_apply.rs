@@ -65,12 +65,12 @@ fn run_ok(dir: &Path, args: &[&str]) -> Output {
 
 fn project_text(block: &str, clip_file: &str) -> String {
     format!(
-        "@project \"Vocal apply\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"{clip_file}\"\n{block}@track vocal | instrument: audio/clip\n  mix: | vol: 0dB\n"
+        "@project \"Vocal apply\"\n  tempo: 120\n@clip lead | sample: \"{clip_file}\", vol: 0dB\n{block}@track vocal\n  clip: lead [1:1 - 2:1]\n"
     )
 }
 
 fn tune_block(amount: &str, notes: &str) -> String {
-    format!("@vocal_tune lead_tune | clip: lead\n  amount: {amount}\n{notes}")
+    format!("  tune: | amount: {amount}\n{notes}")
 }
 
 /// Run `vocal analyze --json` and return the detected note onsets.
@@ -153,8 +153,11 @@ fn apply_bakes_a_sample_exact_pass_through_and_rewrites_the_project() {
 
     // The rewritten project drops the decisions and reads the bake.
     let rewritten = std::fs::read_to_string(&out).unwrap();
-    assert!(!rewritten.contains("@vocal_tune"), "{rewritten}");
-    let project = oc_dsl::parse(&rewritten).unwrap();
+    assert!(!rewritten.contains("tune:"), "{rewritten}");
+    let project = oc_dsl::authored::parse(&rewritten)
+        .unwrap()
+        .lower()
+        .unwrap();
     oc_dsl::validate(&project).unwrap();
     assert_eq!(project.audio_clip(0).unwrap().file, baked_file);
     assert_eq!(project.audio_clip(0).unwrap().offset_seconds, 0.0);
@@ -162,8 +165,11 @@ fn apply_bakes_a_sample_exact_pass_through_and_rewrites_the_project() {
 
     // Every baked sample equals the analysed playback window, bit for bit.
     let decoded = oc_engine::audio_clip::decode(&baked_path).unwrap();
-    let source_project = oc_dsl::parse(&std::fs::read_to_string(&source).unwrap()).unwrap();
-    let clip = oc_engine::vocal_analysis::resolve_clip(&source_project, "lead").unwrap();
+    let source_project = oc_dsl::authored::parse(&std::fs::read_to_string(&base_path).unwrap())
+        .unwrap()
+        .lower()
+        .unwrap();
+    let clip = source_project.audio_clip(0).unwrap();
     let (_, window) =
         oc_engine::vocal_analysis::clip_stereo_playback(&source_project, clip, RATE, Some(&dir))
             .unwrap();
@@ -277,8 +283,11 @@ fn apply_then_render_matches_a_manually_shifted_reference() {
     // Manual reference, following the documented recipe: the analysed window,
     // the detected span of the matched note, the resolved cents and the block
     // retune as the glide.
-    let source_project = oc_dsl::parse(&std::fs::read_to_string(&source).unwrap()).unwrap();
-    let clip = oc_engine::vocal_analysis::resolve_clip(&source_project, "lead").unwrap();
+    let source_project = oc_dsl::authored::parse(&std::fs::read_to_string(&base_path).unwrap())
+        .unwrap()
+        .lower()
+        .unwrap();
+    let clip = source_project.audio_clip(0).unwrap();
     let (_, window) =
         oc_engine::vocal_analysis::clip_stereo_playback(&source_project, clip, RATE, Some(&dir))
             .unwrap();
@@ -538,7 +547,7 @@ fn dry_run_resolves_without_writing_and_in_place_replaces_the_project() {
         source.display().to_string()
     );
     let rewritten = std::fs::read_to_string(&source).unwrap();
-    assert!(!rewritten.contains("@vocal_tune"));
+    assert!(!rewritten.contains("tune:"));
     assert!(source.with_file_name("song.vocal").is_dir());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -562,7 +571,7 @@ fn apply_reports_missing_blocks_and_a_foreign_output_directory() {
     );
     assert!(!result.status.success());
     assert!(
-        String::from_utf8_lossy(&result.stderr).contains("has no @vocal_tune block"),
+        String::from_utf8_lossy(&result.stderr).contains("has no tune: block"),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
@@ -685,10 +694,7 @@ fn apply_snaps_a_scale_only_block_and_measures_within_five_cents() {
     let off_path = dir.join("off.ocp");
     std::fs::write(
         &off_path,
-        project_text(
-            "@vocal_tune lead_tune | clip: lead\n  snap: off\n  scale: C major\n",
-            "take.wav",
-        ),
+        project_text("  tune: | snap: off, scale: C major\n", "take.wav"),
     )
     .unwrap();
     let off_wav = dir.join("off.wav");
@@ -713,10 +719,7 @@ fn apply_snaps_a_scale_only_block_and_measures_within_five_cents() {
     let source = dir.join("song.ocp");
     std::fs::write(
         &source,
-        project_text(
-            "@vocal_tune lead_tune | clip: lead\n  scale: C major\n",
-            "take.wav",
-        ),
+        project_text("  tune: | scale: C major\n", "take.wav"),
     )
     .unwrap();
     let out = dir.join("out.ocp");
@@ -753,4 +756,99 @@ fn apply_snaps_a_scale_only_block_and_measures_within_five_cents() {
     assert!(cents.abs() <= 5.0, "{cents:+.3} cents");
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_shared_or_offset_window_cannot_be_baked_over_the_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("take.ocp");
+    let output = root.join("out.ocp");
+    for suffix in [
+        ", offset: 100ms",
+        "\n  clip: lead [2:1 - 3:1]",
+        ", stereo_offset: 1ms",
+    ] {
+        let text = project_text(&tune_block("0%", ""), "take.wav")
+            .replace("[1:1 - 2:1]", &format!("[1:1 - 2:1]{suffix}"));
+        oc_dsl::authored::parse(&text).unwrap();
+        std::fs::write(&source, &text).unwrap();
+        std::fs::write(&output, "existing project").unwrap();
+        let result = run(
+            root,
+            &["vocal", "apply", "take.ocp", "lead", "--output", "out.ocp"],
+        );
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("source window"), "{error}");
+        assert!(!root.join("out.vocal").exists());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "existing project"
+        );
+    }
+}
+
+#[test]
+fn vocal_cache_tracks_resolved_scale_and_project_key_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("take.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut file = hound::WavWriter::create(&path, spec).unwrap();
+    for frame in 0..RATE * 2 {
+        let value = if (5001..89000).contains(&frame) {
+            (10_000.0 * (std::f64::consts::TAU * 274.0 * f64::from(frame) / f64::from(RATE)).sin())
+                as i16
+        } else {
+            0
+        };
+        file.write_sample(value).unwrap();
+    }
+    file.finalize().unwrap();
+    let apply = |key: &str, out: &str| {
+        let source = project_text("  tune: | snap: scale\n", "take.wav")
+            .replace("tempo: 120", &format!("tempo: 120\n  key: {key}"));
+        std::fs::write(dir.join("source.ocp"), source).unwrap();
+        let result = run_ok(
+            dir,
+            &[
+                "vocal",
+                "apply",
+                "source.ocp",
+                "lead",
+                "--output",
+                out,
+                "--sample-rate",
+                "48000",
+                "--json",
+            ],
+        );
+        let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let cache = json["baked"]["cache"].as_str().unwrap().to_owned();
+        let audio = std::fs::read(json["baked"]["path"].as_str().unwrap()).unwrap();
+        (cache, audio)
+    };
+    let (status, c) = apply("C major", "result.ocp");
+    assert_eq!(status, "miss");
+    assert_eq!(
+        apply("C major", "result.ocp"),
+        ("hit".to_owned(), c.clone())
+    );
+    let (status, a) = apply("A major", "result.ocp");
+    assert_eq!(status, "miss");
+    assert!(a != c);
+    assert!(a == apply("A major", "fresh.ocp").1);
+    let (status, mapped) = apply("A major\n    @0.1q C major", "map.ocp");
+    assert_eq!(status, "miss");
+    assert!(mapped == c);
+    let (status, changed) = apply("A major\n    @0.1q A major", "map.ocp");
+    assert_eq!(status, "miss");
+    assert!(changed == a);
 }

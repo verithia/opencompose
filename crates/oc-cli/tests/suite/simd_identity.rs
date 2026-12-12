@@ -35,7 +35,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 fn render(dir: &Path, tag: &str, simd: Option<&str>) -> Vec<u8> {
     let project = dir.join("song.ocp");
-    std::fs::write(&project, PROJECT).unwrap();
+    std::fs::write(&project, crate::snapshot(PROJECT)).unwrap();
     let output = dir.join(format!("{tag}.wav"));
     let mut command = crate::ocp();
     command.args([

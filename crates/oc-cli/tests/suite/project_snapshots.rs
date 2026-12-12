@@ -18,9 +18,9 @@ fn project_snapshot_render_stems_and_bounce_preserve_text_audio_and_resource_roo
         writer.write_sample(0.25_f32).unwrap();
     }
     writer.finalize().unwrap();
-    let text = "@project \"Snapshot input\"\n  tempo: 120\n@audio_clip voice [1:1 - 1:2] | track: tape\n  file: \"voice.wav\"\n@track tape | instrument: audio/clip\n";
+    let text = "@project \"Snapshot input\"\n  tempo: 120\n@track tape\n  @clip voice [1:1 - 1:2] | sample: \"voice.wav\"\n";
     std::fs::write(root.join("source.ocp"), text).unwrap();
-    let project = oc_dsl::parse(text).unwrap();
+    let project = oc_dsl::authored::parse(text).unwrap().lower().unwrap();
     std::fs::write(
         root.join("snapshot.ocpc"),
         oc_dsl::diff::compressed::encode_project(&project).unwrap(),
@@ -46,7 +46,18 @@ fn project_snapshot_render_stems_and_bounce_preserve_text_audio_and_resource_roo
                 .arg("--output")
                 .arg(&output);
             if command == "bounce" {
-                child.args(["--track", "tape", "--from", "1:1", "--to", "1:2"]);
+                child.args([
+                    "--track",
+                    if label == "binary" {
+                        "clip.voice.sample"
+                    } else {
+                        "tape"
+                    },
+                    "--from",
+                    "1:1",
+                    "--to",
+                    "1:2",
+                ]);
             } else {
                 child.args(["--sample-rate", "48000", "--sample-format", "f32"]);
                 if command == "stems" {

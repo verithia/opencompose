@@ -463,3 +463,231 @@ fn file_facade_is_strict_while_explicit_summary_api_retains_repairs_and_bounds_r
             .contains("1 unreleased note-ons")
     );
 }
+
+#[test]
+fn authored_midi_keeps_exact_pitched_and_kit_note_data() {
+    use oc_dsl::{authored, units::Rational};
+    for (channel, key) in [(0, 60), (9, 38)] {
+        let data = fixture(
+            997,
+            Format::SingleTrack,
+            vec![vec![(487, on(channel, key, 91)), (720, off(channel, key))]],
+        );
+        let document = authored_import(&import(&data)).unwrap();
+        let text = authored::serialize(&document);
+        assert_eq!(authored::parse(&text).unwrap(), document);
+        let schedule = document.schedule().unwrap();
+        let instance = schedule.instances.values().next().unwrap();
+        let [event] = instance.events.as_slice() else {
+            panic!("expected one note")
+        };
+        assert_eq!(event.start, Rational::new(487, 997).unwrap());
+        assert_eq!(event.end, Some(Rational::new(720, 997).unwrap()));
+        let authored::EventKind::Notes {
+            pitches,
+            performance,
+        } = &event.event.kind
+        else {
+            panic!("expected note")
+        };
+        assert_eq!(performance.velocity, Some(91));
+        assert_eq!(pitches, &[oc_dsl::ast::Pitch::from_midi(key).unwrap()]);
+        document.lower().unwrap();
+    }
+}
+
+#[test]
+fn batch_reopens_exact_clip_text_and_refuses_unsupported_import_before_writing() {
+    use oc_dsl::authored;
+    let midi = MidiFile::new(&fixture(
+        480,
+        Format::SingleTrack,
+        vec![vec![(0, on(0, 60, 96)), (480, off(0, 60))]],
+    ));
+    let project = MidiFile(midi.0.with_extension("ocp"));
+    let audio = MidiFile(midi.0.with_extension("wav"));
+    let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../oc-engine/tests/fixtures/minimal-test.sf2");
+    let run = || crate::pipeline::process_single(&midi.0, &project.0, &audio.0, &font, 48000);
+    let accepted = run();
+    assert!(accepted.success, "{:?}", accepted.error);
+    let text = std::fs::read_to_string(&project.0).unwrap();
+    let document = authored::parse(&text).unwrap();
+    assert_eq!(authored::serialize(&document), text);
+    let wav = std::fs::read(&audio.0).unwrap();
+    assert!(wav.starts_with(b"RIFF"));
+    let pedal = |value: u8| TrackEventKind::Midi {
+        channel: 0.into(),
+        message: MidiMessage::Controller {
+            controller: 64.into(),
+            value: value.into(),
+        },
+    };
+    std::fs::write(
+        &midi.0,
+        fixture(
+            480,
+            Format::SingleTrack,
+            vec![vec![
+                (0, on(0, 60, 96)),
+                (60, pedal(127)),
+                (120, off(0, 60)),
+                (240, pedal(0)),
+                (240, pedal(127)),
+                (480, pedal(0)),
+            ]],
+        ),
+    )
+    .unwrap();
+    let refused = run();
+    assert!(!refused.success);
+    assert!(refused.error.unwrap().contains("multiple CC64"));
+    assert_eq!(std::fs::read_to_string(&project.0).unwrap(), text);
+    assert_eq!(std::fs::read(&audio.0).unwrap(), wav);
+    let change = TrackEventKind::Midi {
+        channel: 9.into(),
+        message: MidiMessage::ProgramChange { program: 2.into() },
+    };
+    std::fs::write(
+        &midi.0,
+        fixture(
+            480,
+            Format::SingleTrack,
+            vec![vec![(0, change), (0, on(9, 36, 96)), (480, off(9, 36))]],
+        ),
+    )
+    .unwrap();
+    let refused = run();
+    assert!(!refused.success);
+    assert_eq!(std::fs::read_to_string(&project.0).unwrap(), text);
+    assert_eq!(std::fs::read(&audio.0).unwrap(), wav);
+}
+
+#[test]
+fn shared_dataset_bridge_groups_source_tracks_without_merging_channels_or_pedal_gates() {
+    use oc_dsl::{authored::EventKind, units::Rational};
+    let pedal = |value: u8| TrackEventKind::Midi {
+        channel: 2.into(),
+        message: MidiMessage::Controller {
+            controller: 64.into(),
+            value: value.into(),
+        },
+    };
+    let source = fixture(
+        480,
+        Format::Parallel,
+        vec![
+            vec![
+                (0, on(2, 60, 96)),
+                (30, on(3, 61, 96)),
+                (60, on(9, 38, 95)),
+                (90, pedal(127)),
+                (120, off(9, 38)),
+                (330, off(2, 60)),
+                (360, off(3, 61)),
+                (390, pedal(0)),
+            ],
+            vec![(0, on(2, 64, 76)), (200, off(2, 64))],
+        ],
+    );
+    let imported = import(&source);
+    assert_eq!(imported.summary.sustain_expanded_notes, 0);
+    let project = authored_import(&imported).unwrap();
+    assert_eq!(project.tracks.len(), 2);
+    let plan = project.schedule().unwrap();
+    assert_eq!(plan.instances.len(), 4);
+    let mut gates = Vec::new();
+    let mut pedals = Vec::new();
+    for event in plan.instances.values().flat_map(|i| &i.events) {
+        let tick = |q: Rational| (q.to_f64() * 480.0).round() as u32;
+        match &event.event.kind {
+            EventKind::Notes { .. } => {
+                gates.push((event.channel, tick(event.start), tick(event.end.unwrap())))
+            }
+            EventKind::Controller(oc_dsl::ast::ControllerKind::ControlChange {
+                controller: 64,
+                value,
+            }) => pedals.push((event.channel, tick(event.start), *value)),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    gates.sort_unstable();
+    assert_eq!(
+        gates,
+        [(3, 0, 200), (3, 0, 330), (4, 30, 360), (10, 60, 120)]
+    );
+    assert_eq!(pedals, [(3, 90, 127), (3, 390, 0)]);
+}
+
+#[test]
+fn unconfigured_channels_reopen_the_complete_default_patch_with_indexed_controls() {
+    let imported = import(&fixture(
+        480,
+        Format::SingleTrack,
+        vec![vec![(0, on(2, 60, 96)), (480, off(2, 60))]],
+    ));
+    let document = authored_import(&imported).unwrap();
+    let source =
+        oc_dsl::instruments::default_preset_definition(&imported.project.tracks[0].instrument)
+            .unwrap();
+    let patch = &document.presets[0];
+    let settings = patch
+        .params
+        .iter()
+        .map(|(key, value)| {
+            let oc_dsl::authored::Value::Number(n) = value else {
+                panic!("Expected native setting")
+            };
+            (key.canonical_text(), ParamValue::Number(*n))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(settings, source.params);
+    assert!(settings.iter().any(|(key, _)| key.starts_with("mod.1.")));
+    assert!(matches!(
+        patch.source,
+        oc_dsl::authored::PresetSource::Device { program: None, .. }
+    ));
+}
+
+#[test]
+fn nested_midi_inputs_keep_distinct_pairs_and_refuse_colliding_extensions() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "oc-nested-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let input = root.join("input");
+    let output = root.join("pairs");
+    for (dir, note) in [("a", 60), ("b", 64)] {
+        fs::create_dir_all(input.join(dir)).unwrap();
+        let bytes = fixture(
+            480,
+            Format::SingleTrack,
+            vec![vec![(0, on(0, note, 96)), (480, off(0, note))]],
+        );
+        fs::write(input.join(dir).join("song.mid"), bytes).unwrap();
+    }
+    let run =
+        || crate::pipeline::process_directory(&input, &output, &root.join("unused.sf2"), 48000);
+    let results = run();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.success), "{results:?}");
+    for (kind, ext) in [("ocp", "ocp"), ("wav", "wav")] {
+        let path = |dir: &str| output.join(kind).join(dir).join(format!("song.{ext}"));
+        assert!(fs::read(path("a")).unwrap() != fs::read(path("b")).unwrap());
+    }
+    fs::write(input.join("a/song.midi"), b"invalid").unwrap();
+    let previous = fs::read(output.join("ocp/a/song.ocp")).unwrap();
+    let results = run();
+    assert_eq!(
+        results.iter().filter(|r| r.success).count(),
+        1,
+        "{results:?}"
+    );
+    assert_eq!(fs::read(output.join("ocp/a/song.ocp")).unwrap(), previous);
+    fs::remove_dir_all(root).unwrap();
+}

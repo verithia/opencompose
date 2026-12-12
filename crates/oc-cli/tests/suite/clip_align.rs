@@ -45,12 +45,12 @@ fn write_wav(path: &Path, samples: &[f32]) {
 fn project_text() -> &'static str {
     r#"@project "Comping CLI"
   tempo: 120
-@audio_clip ref [1:1 - 5:1] | track: ref
-  file: "ref.wav"
-@audio_clip take [1:1 - 5:1] | track: take
-  file: "take.wav"
-@track ref | instrument: audio/clip, mute
-@track take | instrument: audio/clip
+@clip ref | sample: "ref.wav"
+@clip take | sample: "take.wav"
+@track ref | mute
+  clip: ref [1:1 - 5:1]
+@track take
+  clip: take [1:1 - 5:1]
 "#
 }
 
@@ -107,11 +107,26 @@ fn cli_align_writes_a_shift_and_the_render_matches_the_reference() {
         String::from_utf8_lossy(&aligned.stderr)
     );
     let text = std::fs::read_to_string(&project).unwrap();
-    let parsed = oc_dsl::parse(&text).unwrap();
+    let repeated = run(&[
+        "clip",
+        "align",
+        project.to_str().unwrap(),
+        "ref",
+        "take",
+        "--sample-rate",
+        "48000",
+    ]);
+    assert!(
+        repeated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), text);
+    let parsed = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
     let take_clip = parsed
         .audio_clips()
         .into_iter()
-        .find(|clip| clip.name == "take")
+        .find(|clip| clip.track == "clip.take.sample")
         .unwrap();
     assert!((take_clip.offset_seconds - 0.030).abs() < 1e-6);
     assert_eq!(take_clip.stretch, 1.0);
@@ -233,8 +248,11 @@ fn cli_align_invert_flips_an_out_of_phase_take() {
     let stdout = String::from_utf8_lossy(&plain.stdout);
     assert!(stdout.contains("correlation -1.000"), "{stdout}");
     let plain_text = std::fs::read_to_string(&project).unwrap();
-    let plain_project = oc_dsl::parse(&plain_text).unwrap();
-    assert!(!plain_project.audio_clip(1).unwrap().invert);
+    let plain_project = oc_dsl::authored::parse(&plain_text)
+        .unwrap()
+        .lower()
+        .unwrap();
+    assert!(!plain_project.audio_clip(0).unwrap().invert);
 
     let plain_output = dir.join("plain.wav");
     let rendered = run(&[
@@ -269,8 +287,8 @@ fn cli_align_invert_flips_an_out_of_phase_take() {
         String::from_utf8_lossy(&aligned.stderr)
     );
     let text = std::fs::read_to_string(&project).unwrap();
-    let parsed = oc_dsl::parse(&text).unwrap();
-    assert!(parsed.audio_clip(1).unwrap().invert, "{text}");
+    let parsed = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
+    assert!(parsed.audio_clip(0).unwrap().invert, "{text}");
 
     let output = dir.join("inverted.wav");
     let rendered = run(&[
@@ -290,4 +308,116 @@ fn cli_align_invert_flips_an_out_of_phase_take() {
     assert!(flipped_correlation > 0.99, "{flipped_correlation}");
     eprintln!("cli polarity: raw {raw_correlation:.3}, flipped {flipped_correlation:.3}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn align_does_not_write_an_offset_that_invalidates_a_pending_tune() {
+    let dir = tempfile::tempdir().unwrap();
+    let times = reference_times();
+    let shifted = times.iter().map(|t| t + 0.030).collect::<Vec<_>>();
+    write_wav(&dir.path().join("ref.wav"), &click_train(&times, 3.2));
+    write_wav(&dir.path().join("take.wav"), &click_train(&shifted, 3.25));
+    let project = dir.path().join("project.ocp");
+    let text = project_text().replace(
+        "sample: \"take.wav\"",
+        "sample: \"take.wav\"\n  tune: | amount: 0%",
+    );
+    std::fs::write(&project, &text).unwrap();
+    let validate = || run(&["validate", project.to_str().unwrap()]);
+    let before = validate();
+    assert!(
+        before.status.success(),
+        "{}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+    for flag in [&[][..], &["--dry-run"]] {
+        let mut args = vec![
+            "clip",
+            "align",
+            project.to_str().unwrap(),
+            "ref",
+            "take",
+            "--sample-rate",
+            "48000",
+        ];
+        args.extend_from_slice(flag);
+        let result = run(&args);
+        let reason = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(reason.contains("source window"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), text);
+        assert!(validate().status.success());
+    }
+}
+
+#[test]
+fn alignment_refuses_a_shifted_reference_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let times = (0..12)
+        .map(|i| 0.1 + f64::from(i) * 0.25)
+        .collect::<Vec<_>>();
+    for file in ["ref.wav", "take.wav"] {
+        write_wav(&temp.path().join(file), &click_train(&times, 3.2));
+    }
+    let path = temp.path().join("source.ocp");
+    let text = project_text().replace(
+        "clip: ref [1:1 - 5:1]",
+        "clip: ref [1:1 - 5:1], offset: 0.03s",
+    );
+    oc_dsl::authored::parse(&text).unwrap();
+    std::fs::write(&path, &text).unwrap();
+    let result = run(&[
+        "clip",
+        "align",
+        path.to_str().unwrap(),
+        "ref",
+        "take",
+        "--sample-rate",
+        "48000",
+    ]);
+    assert!(!result.status.success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn realignment_replaces_the_last_correction_and_clears_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("song.ocp");
+    let times = reference_times();
+    write_wav(&dir.path().join("ref.wav"), &click_train(&times, 3.2));
+    std::fs::write(&project, project_text()).unwrap();
+    for (index, offset) in [0.03, 0.04, 0.0].into_iter().enumerate() {
+        let onsets = times.iter().map(|t| t + offset).collect::<Vec<_>>();
+        // Change the actual take and file size between analyses.
+        write_wav(
+            &dir.path().join("take.wav"),
+            &click_train(&onsets, 3.25 + index as f64 * 0.01),
+        );
+        let result = run(&[
+            "clip",
+            "align",
+            project.to_str().unwrap(),
+            "ref",
+            "take",
+            "--sample-rate",
+            "48000",
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let text = std::fs::read_to_string(&project).unwrap();
+        let score = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
+        let take = score
+            .audio_clips()
+            .into_iter()
+            .find(|clip| clip.track == "clip.take.sample")
+            .unwrap();
+        assert!((take.offset_seconds - offset).abs() < 1e-6, "{text}");
+        assert_eq!(take.stretch, 1.0);
+        if offset == 0.0 {
+            assert!(!text.contains("offset:"), "{text}");
+        }
+    }
 }

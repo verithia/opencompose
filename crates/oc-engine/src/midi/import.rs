@@ -262,6 +262,7 @@ pub fn import_smf_cancellable_with_limits(
         cancel,
         progress,
         ImportConfiguration {
+            authored: false,
             profile: ImportProfile::Application,
             limits: *limits,
         },
@@ -293,8 +294,49 @@ pub fn import_smf_dataset_with_limits(
         &AtomicBool::new(false),
         &mut |_, _| {},
         ImportConfiguration {
+            authored: false,
             profile: ImportProfile::Dataset,
             limits: *limits,
+        },
+    )
+}
+
+/// Notation policy for file-authoring clients. Both modes preserve
+/// channel ownership and physical note releases.
+pub enum AuthoringProfile {
+    Application { keep_empty: bool },
+    Dataset,
+}
+
+/// Reject source events that would lose timing or order in editable clips.
+/// Score import remains free to use its normal merge and repair policies.
+pub fn import_smf_authored(
+    data: &[u8],
+    name: Option<String>,
+    mode: AuthoringProfile,
+) -> Result<ImportResult, MidiError> {
+    // Editable clips share the exact source clock and explicit release
+    // policy. Independent type-2 sequences must stay separate.
+    let drop_empty = match mode {
+        AuthoringProfile::Application { keep_empty } => !keep_empty,
+        AuthoringProfile::Dataset => true,
+    };
+    import_with_profile(
+        data,
+        name,
+        &ImportOptions {
+            split_channels: true,
+            expand_sustain: false,
+            drop_empty,
+            ..Default::default()
+        },
+        None,
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+        ImportConfiguration {
+            profile: ImportProfile::Dataset,
+            limits: ImportLimits::default(),
+            authored: true,
         },
     )
 }
@@ -306,6 +348,7 @@ enum ImportProfile {
 }
 
 struct ImportConfiguration {
+    authored: bool,
     profile: ImportProfile,
     limits: ImportLimits,
 }
@@ -319,7 +362,11 @@ fn import_with_profile(
     progress: &mut dyn FnMut(ImportStage, f64),
     configuration: ImportConfiguration,
 ) -> Result<ImportResult, MidiError> {
-    let ImportConfiguration { profile, limits } = configuration;
+    let ImportConfiguration {
+        profile,
+        limits,
+        authored,
+    } = configuration;
     let mut progress = Progress::new(cancel, progress, limits);
     ImportLimits::enforce(
         ImportLimit::Bytes,
@@ -412,6 +459,7 @@ fn import_with_profile(
             &mut scanned_events,
             total_events,
             profile,
+            authored.then_some(&tick_map),
         )?;
         progress.check()?;
         if options.expand_sustain {
@@ -456,6 +504,9 @@ fn import_with_profile(
         &mut warnings,
         &progress,
     )?;
+    if authored {
+        transfer_setup_programs(&mut tracks)?;
+    }
     let units = make_units(&tracks, options, &mut tick_map, &mut progress)?;
     for unit in &units {
         if unit.mixed_bend_range || unit.combined_bends {
@@ -769,10 +820,14 @@ impl TickMap {
         }
     }
 
-    fn convert(&mut self, tick: u64) -> u64 {
+    fn quantized(&self, tick: u64) -> u64 {
         let source = u128::from(tick) * u128::from(self.target_ppq);
         let divisor = u128::from(self.source_ppq.max(1));
-        let internal = ((source + divisor / 2) / divisor) as u64;
+        ((source + divisor / 2) / divisor) as u64
+    }
+
+    fn convert(&mut self, tick: u64) -> u64 {
+        let internal = self.quantized(tick);
         let back = internal as f64 * f64::from(self.source_ppq) / f64::from(self.target_ppq);
         let error = (back - tick as f64).abs();
         if error > 1e-9 {
@@ -887,6 +942,118 @@ impl RawTrack {
     }
 }
 
+/// A format-1 conductor may carry another track's initial program. A
+/// static preset is faithful only when the destination is unambiguous.
+fn transfer_setup_programs(tracks: &mut [RawTrack]) -> Result<(), MidiError> {
+    let mut owners = BTreeMap::<u8, BTreeSet<usize>>::new();
+    for (i, track) in tracks.iter().enumerate() {
+        for note in &track.notes {
+            owners.entry(note.channel).or_default().insert(i);
+        }
+    }
+    let mut setup = Vec::new();
+    for (i, track) in tracks.iter().enumerate() {
+        for (&channel, &program) in &track.programs {
+            let targets = owners.get(&channel);
+            if targets.is_some_and(|t| t.contains(&i)) {
+                continue;
+            }
+            let Some(target) = targets.filter(|t| t.len() == 1).and_then(BTreeSet::first) else {
+                return Err(MidiError::InvalidMapping {
+                    source_track: i,
+                    message: format!(
+                        "Program {program} on MIDI channel {} needs exactly one receiving track",
+                        channel + 1
+                    ),
+                });
+            };
+            setup.push((i, *target, channel, program));
+        }
+    }
+    for (source, target, channel, program) in setup {
+        if tracks[target].programs.contains_key(&channel) {
+            return Err(MidiError::InvalidMapping {
+                source_track: source,
+                message: format!("Multiple setup programs on MIDI channel {}", channel + 1),
+            });
+        }
+        tracks[source].programs.remove(&channel);
+        tracks[target].programs.insert(channel, program);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ControlTarget {
+    Cc(u8),
+    Pressure,
+    Wheel,
+}
+
+/// Control lanes and the SMF writer expose one value per receiver/tick.
+/// Detect a collision before any source event can be overwritten.
+#[derive(Default)]
+struct AuthoringOrder {
+    controls: BTreeMap<(u8, ControlTarget), u64>,
+    sounding: BTreeSet<u8>,
+}
+impl AuthoringOrder {
+    fn observe(
+        &mut self,
+        map: &TickMap,
+        offset: usize,
+        tick: u64,
+        channel: u8,
+        message: &MidiMessage,
+    ) -> Result<(), MidiError> {
+        let invalid = |reason: String| MidiError::InvalidEvent {
+            offset,
+            message: format!("MIDI channel {} at tick {tick}: {reason}", channel + 1),
+        };
+        let target = match message {
+            MidiMessage::ProgramChange { .. } if tick != 0 || self.sounding.contains(&channel) => {
+                return Err(invalid(
+                    "a preset cannot move this program change to the beginning".into(),
+                ));
+            }
+            MidiMessage::NoteOn { vel, .. } if vel.as_int() != 0 => {
+                self.sounding.insert(channel);
+                return Ok(());
+            }
+            // The writer places key-up before sustain at a shared tick.
+            // Inverting that pair can release a note instead of holding it.
+            MidiMessage::NoteOff { .. } | MidiMessage::NoteOn { .. }
+                if self.controls.get(&(channel, ControlTarget::Cc(64)))
+                    == Some(&map.quantized(tick)) =>
+            {
+                return Err(invalid(
+                    "CC64 before key release at the same tick cannot be preserved".into(),
+                ));
+            }
+            MidiMessage::Controller { controller, .. }
+                if gm::cc_to_lane(controller.as_int()).is_some() =>
+            {
+                ControlTarget::Cc(controller.as_int())
+            }
+            MidiMessage::ChannelAftertouch { .. } => ControlTarget::Pressure,
+            MidiMessage::PitchBend { .. } => ControlTarget::Wheel,
+            _ => return Ok(()),
+        };
+        let position = map.quantized(tick);
+        if self.controls.insert((channel, target), position) == Some(position) {
+            let name = match target {
+                ControlTarget::Cc(cc) => format!("CC{cc}"),
+                ControlTarget::Pressure => "channel pressure".into(),
+                ControlTarget::Wheel => "pitch wheel".into(),
+            };
+            return Err(invalid(format!(
+                "multiple {name} events would collapse at output tick {position}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 // Pipeline context passed straight through from the caller.
 #[allow(clippy::too_many_arguments)]
 fn read_track(
@@ -900,7 +1067,9 @@ fn read_track(
     scanned: &mut usize,
     total: usize,
     profile: ImportProfile,
+    authored: Option<&TickMap>,
 ) -> Result<RawTrack, MidiError> {
+    let mut order = AuthoringOrder::default();
     let mut track = RawTrack {
         source_track,
         ..Default::default()
@@ -924,6 +1093,9 @@ fn read_track(
         match &event.kind {
             TrackEventKind::Midi { channel, message } => {
                 let channel = channel.as_int();
+                if let Some(map) = authored {
+                    order.observe(map, chunk_offset, tick, channel, message)?;
+                }
                 match message {
                     MidiMessage::NoteOn { key, vel } if vel.as_int() != 0 => {
                         let key = key.as_int();
@@ -1650,13 +1822,14 @@ fn build_unit(
             value: pressure.value,
         });
     }
-    let program = channel
-        .and_then(|channel| track.programs.get(&channel).copied())
-        .or_else(|| {
-            channels
-                .iter()
-                .find_map(|channel| track.programs.get(channel).copied())
-        });
+    // A split unit never inherits setup from another channel, even when
+    // it has no program change of its own.
+    let program = match channel {
+        Some(channel) => track.programs.get(&channel).copied(),
+        None => channels
+            .iter()
+            .find_map(|channel| track.programs.get(channel).copied()),
+    };
     let mut ranges = channels.iter().filter(|&&ch| wanted(ch)).map(|ch| {
         track
             .bend_ranges
@@ -2495,6 +2668,69 @@ mod tests {
         let mut bytes = Vec::new();
         smf.write_std(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn split_units_only_use_their_own_program() {
+        let source = synthetic_smf(3);
+        let mut smf = Smf::parse(&source).unwrap();
+        // Only wire channel 0 has an explicit program zero. Move the
+        // second and third pairs to unconfigured melodic and drum parts.
+        for (events, wire) in smf.tracks[1][4..8].chunks_exact_mut(2).zip([1, 9]) {
+            for event in events {
+                let TrackEventKind::Midi { channel: ch, .. } = &mut event.kind else {
+                    panic!("expected a note")
+                };
+                *ch = channel(wire);
+            }
+        }
+        let mut bytes = vec![];
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_smf_dataset(&bytes, None).unwrap();
+        let programs = imported
+            .summary
+            .tracks
+            .iter()
+            .filter(|unit| !unit.dropped)
+            .map(|unit| (unit.channel, unit.program))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            programs,
+            [(Some(1), Some(0)), (Some(2), None), (Some(10), None)]
+        );
+        assert!(
+            imported.project.tracks[1..]
+                .iter()
+                .all(|track| track.engine_params.is_none())
+        );
+    }
+
+    #[test]
+    fn authored_import_checks_event_order_without_changing_score_import() {
+        let original = synthetic_smf(1);
+        let mut smf = Smf::parse(&original).unwrap();
+        smf.tracks[1][1].delta = 180.into();
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        import_smf(&bytes, None, &ImportOptions::default(), None).unwrap();
+        for mode in [
+            AuthoringProfile::Application { keep_empty: false },
+            AuthoringProfile::Dataset,
+        ] {
+            let error = import_smf_authored(&bytes, None, mode).unwrap_err();
+            assert!(
+                matches!(error,MidiError::InvalidEvent{message,..} if message.contains("tick 180"))
+            );
+        }
+
+        // Multiple distinct source ticks can also resolve to one output tick.
+        let mut order = AuthoringOrder::default();
+        let ticks = TickMap::with_target(1920, 480);
+        let message = MidiMessage::ChannelAftertouch { vel: value(100) };
+        order.observe(&ticks, 0, 0, 0, &message).unwrap();
+        order.observe(&ticks, 0, 0, 1, &message).unwrap();
+        assert!(order.observe(&ticks, 0, 1, 0, &message).is_err());
+        order.observe(&ticks, 0, 4, 0, &message).unwrap();
     }
 
     fn base_project() -> Project {

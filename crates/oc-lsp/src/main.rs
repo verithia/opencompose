@@ -5,7 +5,8 @@ use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
-use oc_dsl::ast::*;
+use oc_dsl::authored::Project;
+mod context;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -18,8 +19,6 @@ mod position;
 #[cfg(test)]
 mod tests;
 mod validate;
-
-pub use validate::validate_project;
 
 struct Backend {
     client: Client,
@@ -38,20 +37,59 @@ struct DocumentState {
 #[derive(Clone)]
 struct DiagnosticInfo {
     range: Range,
+    code: &'static str,
     message: String,
+    category: oc_dsl::authored::validation::Category,
+    hint: String,
+    related: Vec<Range>,
+    details: serde_json::Value,
+    replacement: Option<&'static str>,
     severity: DiagnosticSeverity,
     location: diagnostics::LocationStatus,
 }
 
-fn protocol_diagnostic(info: &DiagnosticInfo) -> Diagnostic {
+fn category(value: oc_dsl::authored::validation::Category) -> &'static str {
+    use oc_dsl::authored::validation::Category::*;
+    match value {
+        Syntax => "syntax",
+        Timing => "timing",
+        Reference => "reference",
+        Performance => "performance",
+        Output => "output",
+        Automation => "automation",
+        Routing => "routing",
+        Capacity => "capacity",
+    }
+}
+
+fn protocol_diagnostic(info: &DiagnosticInfo, uri: Option<&Url>) -> Diagnostic {
+    let related_information = uri.filter(|_| !info.related.is_empty()).map(|uri| {
+        info.related
+            .iter()
+            .map(|&r| DiagnosticRelatedInformation {
+                location: Location::new(uri.clone(), r),
+                message: info.message.clone(),
+            })
+            .collect()
+    });
+    let mut data = info.details.clone();
+    data["source_location"] = serde_json::json!(info.location);
+    data["category"] = category(info.category).into();
+    data["hint"] = info.hint.clone().into();
     Diagnostic {
         range: info.range,
         severity: Some(info.severity),
+        code: Some(NumberOrString::String(info.code.into())),
         source: Some("opencompose".into()),
-        message: info.message.clone(),
+        message: if info.hint.is_empty() || info.message == info.hint {
+            info.message.clone()
+        } else {
+            format!("{}\n{}", info.message, info.hint)
+        },
+        related_information,
         // LSP requires a range even when a check has no source subject. Keep
         // that transport anchor distinct from an actual document constraint.
-        data: Some(serde_json::json!({ "source_location": info.location })),
+        data: Some(data),
         ..Default::default()
     }
 }
@@ -72,9 +110,19 @@ fn server_capabilities() -> ServerCapabilities {
         position_encoding: Some(PositionEncodingKind::UTF16),
         text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
         completion_provider: Some(CompletionOptions {
-            trigger_characters: Some(vec!["@".into(), ":".into(), "=".into(), " ".into()]),
+            trigger_characters: Some(vec![
+                "@".into(),
+                ":".into(),
+                "=".into(),
+                " ".into(),
+                ".".into(),
+                "(".into(),
+                ",".into(),
+                "[".into(),
+            ]),
             ..Default::default()
         }),
+        code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         ..Default::default()
     }
@@ -141,6 +189,15 @@ impl LanguageServer for Backend {
         } else {
             Ok(None)
         }
+    }
+
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let docs = lock_documents(&self.documents);
+        let uri = params.text_document.uri;
+        Ok(docs
+            .cache
+            .get(uri.as_str())
+            .map(|doc| diagnostics::fixes(&uri, doc, &params.context.diagnostics)))
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {

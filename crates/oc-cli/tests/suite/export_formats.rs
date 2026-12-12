@@ -9,13 +9,14 @@ const PROJECT: &str = r#"@project
   tempo: 120
   time_signature: 4/4
 
-@pattern riff | instrument: synth/lead_square
-  events:
+@preset lead | source: soundfont, program: 80
+@clip riff
+  - notes | preset: lead
     C4 q mf
     E4 q mf
     G4 h mf
 
-@track lead | instrument: synth/lead_square
+@track lead
   clip: riff [1:1 - 2:1]
 "#;
 

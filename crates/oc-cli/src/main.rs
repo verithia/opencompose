@@ -12,9 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod conformance;
 mod midi;
+mod midi_project;
 mod play;
 mod plugin_migration;
+mod project;
 mod sample;
+mod samples;
 
 use oc_cli::plugin_index;
 use oc_cli::plugin_install;
@@ -89,7 +92,7 @@ enum Commands {
         #[command(subcommand)]
         command: VocalCommand,
     },
-    /// Bake a track leveler's own gain decision into its gain automation
+    /// Inspect a leveler bake. Playlist rows cannot store post-insert track gain lanes
     Level {
         /// Project file
         #[arg(value_name = "PROJECT")]
@@ -99,11 +102,11 @@ enum Commands {
         #[arg(long, value_name = "TRACK")]
         track: String,
 
-        /// Replace the project file with the baked one
+        /// Unsupported for playlist rows (post-insert mixer gain)
         #[arg(short, long, conflicts_with = "output")]
         write: bool,
 
-        /// Write the baked project here instead of replacing the input
+        /// Unsupported for playlist rows (post-insert mixer gain)
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
 
@@ -124,7 +127,7 @@ enum Commands {
         #[arg(value_name = "JSON_FILE")]
         input: PathBuf,
     },
-    /// Parse an .ocp file and check for syntax errors
+    /// Parse a valid authored .ocp document and inspect its project state
     Parse {
         /// Input file path
         #[arg(value_name = "FILE")]
@@ -135,11 +138,21 @@ enum Commands {
         json: bool,
     },
 
-    /// Validate an .ocp file for semantic correctness
-    Validate {
-        /// Input file path
+    /// Check authored syntax and semantics. Exit 1 on errors, independent of playback support
+    Check {
         #[arg(value_name = "FILE")]
         input: PathBuf,
+        /// Report structured diagnostics as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check the document and preflight playback support, media and effects. Exit 1 on failure
+    Validate {
+        #[arg(value_name = "FILE")]
+        input: PathBuf,
+        /// Report structured diagnostics as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Format an .ocp file (normalize whitespace and ordering)
@@ -292,11 +305,11 @@ enum Commands {
         #[arg(long, value_name = "TRACK")]
         track: String,
 
-        /// First beat of the range, as `bar:beat[:subdivision]`
+        /// First beat of the range, as a project position such as `2:1+8th`
         #[arg(long, value_name = "BAR:BEAT")]
         from: String,
 
-        /// End of the range (exclusive), as `bar:beat[:subdivision]`
+        /// End of the range (exclusive), as a project position such as `2:1+8th`
         #[arg(long, value_name = "BAR:BEAT")]
         to: String,
 
@@ -771,31 +784,6 @@ enum MidiCommand {
     },
 }
 
-fn first_state_difference(a: &serde_json::Value, b: &serde_json::Value, path: &str) -> String {
-    match (a, b) {
-        (serde_json::Value::Object(x), serde_json::Value::Object(y)) => {
-            for (key, value) in x {
-                if y.get(key) != Some(value) {
-                    return first_state_difference(
-                        value,
-                        y.get(key).unwrap_or(&serde_json::Value::Null),
-                        &format!("{path}.{key}"),
-                    );
-                }
-            }
-        }
-        (serde_json::Value::Array(x), serde_json::Value::Array(y)) if x.len() == y.len() => {
-            for (index, (left, right)) in x.iter().zip(y).enumerate() {
-                if left != right {
-                    return first_state_difference(left, right, &format!("{path}[{index}]"));
-                }
-            }
-        }
-        _ => {}
-    }
-    format!("{path}: expected {a}, reopened {b}")
-}
-
 /// `OCP_SIMD` forces an element-wise backend for bit-identity checks and benchmarks.
 fn apply_simd_override() {
     let Ok(requested) = std::env::var("OCP_SIMD") else {
@@ -1111,70 +1099,10 @@ fn run() -> Result<()> {
                 }
             }
         },
-        Commands::CompileProject { input } => {
-            let raw: serde_json::Value = if input == std::path::Path::new("-") {
-                serde_json::from_reader(std::io::stdin().lock())?
-            } else {
-                serde_json::from_slice(&std::fs::read(input)?)?
-            };
-            let project: oc_dsl::ast::Project = serde_json::from_value(raw.clone())?;
-            if raw != serde_json::to_value(&project)? {
-                anyhow::bail!(
-                    "Expected complete canonical project state; unknown or omitted fields are not accepted"
-                );
-            }
-            oc_dsl::validate(&project).map_err(|e| anyhow::anyhow!("Invalid project: {:?}", e))?;
-            let text = oc_dsl::serialize(&project);
-            let reopened =
-                oc_dsl::parse(&text).map_err(|e| anyhow::anyhow!("Compiled parse: {}", e))?;
-            oc_dsl::validate(&reopened)
-                .map_err(|e| anyhow::anyhow!("Compiled validation: {:?}", e))?;
-            if serde_json::to_value(&project)? != serde_json::to_value(&reopened)? {
-                anyhow::bail!(
-                    "Project state is not exactly representable by the OCP serializer: {}",
-                    first_state_difference(
-                        &serde_json::to_value(&project)?,
-                        &serde_json::to_value(&reopened)?,
-                        "$"
-                    )
-                );
-            }
-            print!("{}", text);
-        }
-        Commands::Parse { input, json } => {
-            let source = std::fs::read_to_string(&input)?;
-            let project =
-                oc_dsl::parse(&source).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
-
-            if json {
-                let json_str = serde_json::to_string_pretty(&project)?;
-                println!("{}", json_str);
-            } else {
-                println!(
-                    "OK: \"{}\" — {} tracks, {} buses, {} sections",
-                    project.name.as_deref().unwrap_or("untitled"),
-                    project.tracks.len(),
-                    project.buses.len(),
-                    project.sections.len(),
-                );
-                for (i, track) in project.tracks.iter().enumerate() {
-                    println!(
-                        "  Track {}: {} [{}] — {} phrases, {} patterns, {} effects",
-                        i,
-                        track.name,
-                        track.instrument.as_path(),
-                        track.phrases.len(),
-                        track.patterns.len(),
-                        track.effects.len(),
-                    );
-                }
-            }
-        }
+        Commands::CompileProject { input } => project::compile(&input)?,
+        Commands::Parse { input, json } => project::parse(&input, json)?,
         Commands::ValidateBuiltinEffects { input, sample_rate } => {
-            let source = std::fs::read_to_string(&input)?;
-            let project = oc_dsl::parse(&source)?;
-            oc_dsl::validate(&project)
-                .map_err(|e| anyhow::anyhow!("Semantic validation failed: {e:?}"))?;
+            let project = project::read(&input)?.lower()?;
             print_legacy_effect_warnings(&project);
             let builtin_project = builtin_effect_project(&project)
                 .map_err(|e| anyhow::anyhow!("Preset resolution failed: {e}"))?;
@@ -1208,55 +1136,9 @@ fn run() -> Result<()> {
                 }
             }
         },
-        Commands::Validate { input } => {
-            let source = std::fs::read_to_string(&input)?;
-            match oc_dsl::parse(&source) {
-                Ok(project) => {
-                    oc_dsl::validate(&project)
-                        .map_err(|e| anyhow::anyhow!("Semantic validation failed: {:?}", e))?;
-                    let root = input
-                        .parent()
-                        .filter(|path| !path.as_os_str().is_empty())
-                        .unwrap_or_else(|| std::path::Path::new("."));
-                    let missing = oc_dsl::media::missing(&project, root);
-                    if !missing.is_empty() {
-                        anyhow::bail!("{}", missing.join("\n"));
-                    }
-                    oc_engine::audio_clip::validate(&project, input.parent())
-                        .map_err(|e| anyhow::anyhow!("Audio clip validation failed: {}", e))?;
-                    print_legacy_effect_warnings(&project);
-                    // The renderer's own factory: a value it cannot type is
-                    // refused here too, not only when the render starts.
-                    let refusals =
-                        oc_engine::graph::validate_effect_parameters(&project, 48_000, Some(root));
-                    if !refusals.is_empty() {
-                        anyhow::bail!("{}", refusals.join("\n"));
-                    }
-                    println!(
-                        "Valid: \"{}\" — {} tracks",
-                        project.name.as_deref().unwrap_or("untitled"),
-                        project.tracks.len(),
-                    );
-                }
-                Err(e) => {
-                    eprintln!("Invalid: {}", e);
-                    std::process::exit(1);
-                }
-            }
-        }
-        Commands::Format { input, write } => {
-            let source = std::fs::read_to_string(&input)?;
-            let project =
-                oc_dsl::parse(&source).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
-            let formatted = oc_dsl::serialize(&project);
-
-            if write {
-                std::fs::write(&input, &formatted)?;
-                println!("Formatted: {}", input.display());
-            } else {
-                print!("{}", formatted);
-            }
-        }
+        Commands::Check { input, json } => project::check(&input, json, false)?,
+        Commands::Validate { input, json } => project::check(&input, json, true)?,
+        Commands::Format { input, write } => project::format(&input, write)?,
         Commands::Export {
             input,
             format,
@@ -1276,23 +1158,7 @@ fn run() -> Result<()> {
                 fmt_name
             );
             match format {
-                ExportFormat::Json => {
-                    let source = std::fs::read_to_string(&input)?;
-                    let project = oc_dsl::parse(&source)
-                        .map_err(|error| anyhow::anyhow!("Parse error: {}", error))?;
-                    oc_dsl::validate(&project)
-                        .map_err(|errors| anyhow::anyhow!("Invalid project: {errors:?}"))?;
-                    // JSON is the render-ready state, so a hairpin arrives as the
-                    // gain clip it expands to; `parse --json` keeps the source AST.
-                    let expanded = oc_dsl::dynamics::expand(&project)
-                        .map_err(|error| anyhow::anyhow!("Expansion error: {}", error))?;
-                    let json = serde_json::to_string_pretty(&expanded)? + "\n";
-                    if let Some(path) = output {
-                        std::fs::write(path, json)?;
-                    } else {
-                        print!("{}", json);
-                    }
-                }
+                ExportFormat::Json => project::export(&input, output.as_deref())?,
                 ExportFormat::Midi => {
                     let out = output
                         .ok_or_else(|| anyhow::anyhow!("MIDI export requires --output <FILE>"))?;
@@ -1396,7 +1262,7 @@ fn run() -> Result<()> {
             }
 
             // Parse
-            let mut project = oc_engine::project_file::load(&input)?.project;
+            let (mut project, _) = project::render(&input)?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -1734,7 +1600,7 @@ fn run() -> Result<()> {
             soundfont,
             sample_rate,
         } => {
-            let mut project = oc_engine::project_file::load(&input)?.project;
+            let (mut project, document) = project::render(&input)?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -1746,24 +1612,31 @@ fn run() -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("Semantic validation failed: {:?}", e))?;
             print_legacy_effect_warnings(&project);
             let sample_rate = effective_sample_rate(sample_rate, &project);
-            let clock = oc_dsl::timing::ProjectClock::new(&project.properties)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let from_beat = bar_beat_quarters(&clock, &from)?;
-            let to_beat = bar_beat_quarters(&clock, &to)?;
+            let from_beat = bar_beat_quarters(&project.properties, &from)?;
+            let to_beat = bar_beat_quarters(&project.properties, &to)?;
             if to_beat <= from_beat {
                 anyhow::bail!("bounce range end must be after its start");
             }
-            let index = project
-                .tracks
-                .iter()
-                .position(|candidate| candidate.name == track)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "no track named '{track}' in {}; the project has {} track(s)",
-                        input.display(),
-                        project.tracks.len()
-                    )
-                })?;
+            let index = if let Some(document) = document {
+                let mut rows = document
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.name == track);
+                let (index, _) = rows
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("no track named '{track}'"))?;
+                if rows.next().is_some() {
+                    anyhow::bail!("Ambiguous track name '{track}'");
+                }
+                project::track_index(&document, &project, index)?
+            } else {
+                project
+                    .tracks
+                    .iter()
+                    .position(|candidate| candidate.name == track)
+                    .ok_or_else(|| anyhow::anyhow!("no track named '{track}'"))?
+            };
             if let Some(parent) = output.parent()
                 && !parent.as_os_str().is_empty()
                 && !parent.is_dir()
@@ -1824,58 +1697,14 @@ fn run() -> Result<()> {
             if count == 0 {
                 anyhow::bail!("--count must be at least 1");
             }
-            let source = std::fs::read_to_string(&input)?;
-            let project =
-                oc_dsl::parse(&source).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
-            oc_dsl::validate(&project)
-                .map_err(|e| anyhow::anyhow!("Semantic validation failed: {:?}", e))?;
-            let resolved = oc_dsl::preset::resolve(&project).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let target = match preset.as_deref() {
-                Some(name) => resolved
-                    .presets
-                    .iter()
-                    .find(|candidate| candidate.name == name),
-                None => resolved.presets.iter().find(|candidate| {
-                    candidate.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
-                }),
-            }
-            .ok_or_else(|| {
-                anyhow::anyhow!("{} has no OpenSynth preset to randomise", input.display())
-            })?;
-            if target.plugin.as_deref() != Some(oc_synth::synth::PLUGIN_ID) {
-                anyhow::bail!("preset '{}' is not an OpenSynth patch", target.name);
-            }
-            std::fs::create_dir_all(&output)?;
-            let slug = filename_slug(&target.name);
-            let params = target.params.clone();
-            for index in 0..count {
-                let mut variant = resolved.clone();
-                let slot = variant
-                    .presets
-                    .iter_mut()
-                    .find(|candidate| candidate.name == target.name)
-                    .expect("target preset is in the resolved project");
-                slot.params = oc_synth::synth::random::randomize_params(
-                    &params,
-                    seed.wrapping_add(u64::from(index)),
-                );
-                let path = output.join(format!("{slug}-{index:03}.ocp"));
-                std::fs::write(&path, oc_dsl::serialize(&variant))?;
-                println!("{}", path.display());
-            }
-            println!(
-                "Wrote {count} variation(s) of '{}' to {}",
-                target.name,
-                output.display()
-            );
+            project::randomize(&input, preset.as_deref(), count, seed, &output)?;
         }
         Commands::Midi2ocp { input, output } => {
-            let project = oc_data::midi2dsl::midi_to_project(&input)
-                .map_err(|e| anyhow::anyhow!("MIDI conversion: {}", e))?;
-            let ocp_text = oc_dsl::serialize(&project);
+            let project =
+                project::dataset(&input).map_err(|e| anyhow::anyhow!("MIDI conversion: {}", e))?;
 
             if let Some(out_path) = output {
-                std::fs::write(&out_path, &ocp_text)?;
+                project::write(&out_path, &project)?;
                 println!(
                     "Converted: {} → {} ({} tracks)",
                     input.display(),
@@ -1883,7 +1712,7 @@ fn run() -> Result<()> {
                     project.tracks.len()
                 );
             } else {
-                print!("{}", ocp_text);
+                print!("{}", project::canonical(&project)?);
             }
         }
         Commands::Midi { command } => match command {
@@ -1902,38 +1731,44 @@ fn run() -> Result<()> {
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .map(str::to_string);
-                let options = oc_engine::midi::ImportOptions {
-                    split_channels,
-                    drop_empty: !keep_empty,
-                    ..Default::default()
-                };
-                let result = oc_engine::midi::import_smf(&data, name, &options, None)?;
-                oc_dsl::validate(&result.project)
-                    .map_err(|errors| anyhow::anyhow!("Imported project is invalid: {errors:?}"))?;
-                std::fs::write(&out, oc_dsl::serialize(&result.project))?;
+                let result = oc_engine::midi::import_smf_authored(
+                    &data,
+                    name,
+                    oc_engine::midi::AuthoringProfile::Application { keep_empty },
+                )?;
+                let (document, summary) =
+                    oc_data::midi2dsl::authored_import_with_channels(&result, split_channels)
+                        .map_err(anyhow::Error::msg)?;
+                project::write(&out, &document)?;
                 if json_summary {
-                    println!("{}", serde_json::to_string_pretty(&result.summary)?);
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
                 } else {
                     println!(
                         "Imported {} track(s) from {} ({} notes, {} tempo change(s), {} CC lane(s)) → {}",
-                        result.project.tracks.len(),
+                        document.tracks.len(),
                         input.display(),
-                        result
-                            .summary
+                        summary
                             .tracks
                             .iter()
                             .map(|track| track.note_count)
                             .sum::<usize>(),
-                        result.summary.tempo_changes,
-                        result
-                            .summary
+                        summary.tempo_changes,
+                        summary
                             .tracks
                             .iter()
                             .map(|track| track.lanes.len())
                             .sum::<usize>(),
                         out.display(),
                     );
-                    for warning in &result.summary.warnings {
+                    for track in &summary.tracks {
+                        for event in &track.ignored {
+                            eprintln!(
+                                "warning: {} omitted {} {} event(s)",
+                                track.name, event.count, event.kind
+                            );
+                        }
+                    }
+                    for warning in &summary.warnings {
                         eprintln!("warning: {warning}");
                     }
                 }
@@ -1966,8 +1801,12 @@ fn run() -> Result<()> {
             // Write manifest
             let manifest_path = output.join("manifest.json");
             let json = serde_json::to_string_pretty(&results)?;
-            std::fs::write(&manifest_path, json)?;
+            project::publish(&manifest_path, json.as_bytes())?;
             println!("Manifest written to {}", manifest_path.display());
+            let failed = results.iter().filter(|r| !r.success).count();
+            if failed > 0 {
+                anyhow::bail!("{failed} training pair(s) failed conversion");
+            }
         }
         Commands::GenerateMidi {
             output,
@@ -1996,11 +1835,7 @@ fn run() -> Result<()> {
             soundfont,
             sample_rate,
         } => {
-            let source = std::fs::read_to_string(&input)?;
-            let project =
-                oc_dsl::parse(&source).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
-            oc_dsl::validate(&project)
-                .map_err(|e| anyhow::anyhow!("Semantic validation failed: {:?}", e))?;
+            let project = project::read(&input)?.lower()?;
             play::run(
                 &project,
                 input.parent(),
@@ -2180,9 +2015,7 @@ fn vocal_analyze(
     output: Option<PathBuf>,
     sample_rate: u32,
 ) -> Result<()> {
-    let source = std::fs::read_to_string(input)?;
-    let project =
-        oc_dsl::parse(&source).map_err(|error| anyhow::anyhow!("Parse error: {error}"))?;
+    let project = samples::measurement(&project::read(input)?)?;
     let clip =
         oc_engine::vocal_analysis::resolve_clip(&project, selector).map_err(anyhow::Error::msg)?;
     let params = oc_dsp::vocal_analysis::DetectorParams::default();
@@ -2305,11 +2138,6 @@ fn vocal_apply(
     if !in_place && !dry_run && output.is_none() {
         anyhow::bail!("choose --output <FILE>, --in-place or --dry-run");
     }
-    let source = std::fs::read_to_string(input)?;
-    let project =
-        oc_dsl::parse(&source).map_err(|error| anyhow::anyhow!("Parse error: {error}"))?;
-    oc_dsl::validate(&project)
-        .map_err(|errors| anyhow::anyhow!("Validation failed: {errors:?}"))?;
     let target = if dry_run {
         None
     } else if in_place {
@@ -2317,9 +2145,7 @@ fn vocal_apply(
     } else {
         output.clone()
     };
-    let applied =
-        oc_engine::vocal_tune::apply(&project, input, selector, sample_rate, target.as_deref())
-            .map_err(anyhow::Error::msg)?;
+    let applied = samples::apply(input, selector, sample_rate, target.as_deref())?;
     if json {
         let rate = f64::from(applied.resolved.sample_rate);
         let timing_for = |note: &oc_engine::vocal_tune::ResolvedNote| {
@@ -2561,37 +2387,38 @@ fn level_bake(
     sample_rate: u32,
     soundfont: Option<PathBuf>,
 ) -> Result<()> {
-    let source = std::fs::read_to_string(input)?;
-    let mut project =
-        oc_dsl::parse(&source).map_err(|error| anyhow::anyhow!("Parse error: {error}"))?;
-    oc_dsl::validate(&project)
-        .map_err(|errors| anyhow::anyhow!("Validation failed: {errors:?}"))?;
+    let document = project::read(input)?;
+    let mut matches = document
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.name == track);
+    let (index, _) = matches
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("track '{track}' not found"))?;
+    if matches.next().is_some() {
+        anyhow::bail!("Ambiguous playlist track '{track}'");
+    }
+    if write || output.is_some() {
+        anyhow::bail!("Cannot write a post-insert track gain lane into a playlist row");
+    }
+    let mut project = document.lower()?;
+    let key = project::level_source(&document, &mut project, index)?;
     let mut plugins = load_project_clap_instances(&project, sample_rate)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let soundfont = soundfont.unwrap_or_default();
     let bake = oc_engine::leveler_bake::bake(
         &mut project,
-        track,
+        &key,
         sample_rate,
         input.parent(),
         &soundfont,
         &mut plugins,
     )
     .map_err(anyhow::Error::msg)?;
-    // The lane reaches a file only after the whole document still validates.
-    oc_dsl::validate(&project)
-        .map_err(|errors| anyhow::anyhow!("Baked project is invalid: {errors:?}"))?;
-    let target = if write {
-        Some(input.to_path_buf())
-    } else {
-        output.clone()
-    };
-    if let Some(path) = &target {
-        std::fs::write(path, oc_dsl::serialize(&project))?;
-    }
     if json {
         let report = serde_json::json!({
-            "track": bake.track,
+            "track": track,
             "sample_rate": bake.sample_rate,
             "control_period_ms": bake.control_period_seconds * 1000.0,
             "control_ticks": bake.control_ticks,
@@ -2602,14 +2429,14 @@ fn level_bake(
             "min_gain_db": bake.min_gain_db,
             "max_gain_db": bake.max_gain_db,
             "params": bake.params,
-            "project_out": target.as_ref().map(|path| path.display().to_string()),
+            "project_out": null,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
     println!(
-        "track '{}': baked the leveler into gain automation at {} Hz",
-        bake.track, bake.sample_rate
+        "track '{}': leveler preview at {} Hz",
+        track, bake.sample_rate
     );
     let params: Vec<String> = bake
         .params
@@ -2628,10 +2455,7 @@ fn level_bake(
         "  gain {:+.2}..{:+.2} dB over {:.3}..{:.3} s",
         bake.min_gain_db, bake.max_gain_db, bake.start_seconds, bake.end_seconds
     );
-    match &target {
-        Some(path) => println!("wrote: {}", path.display()),
-        None => println!("dry run: no project written (pass --write or --output)"),
-    }
+    println!("Dry run complete");
     Ok(())
 }
 
@@ -2647,11 +2471,8 @@ fn align_clips(
     if takes.is_empty() {
         anyhow::bail!("at least one take is required");
     }
-    let source = std::fs::read_to_string(input)?;
-    let mut project =
-        oc_dsl::parse(&source).map_err(|error| anyhow::anyhow!("Parse error: {error}"))?;
-    oc_dsl::validate(&project)
-        .map_err(|errors| anyhow::anyhow!("Validation failed: {errors:?}"))?;
+    let mut document = project::read(input)?;
+    let mut project = samples::measurement(&document)?;
     let clips = project
         .audio_clips()
         .into_iter()
@@ -2677,6 +2498,10 @@ fn align_clips(
     }
     let root = input.parent();
     let reference_clip = &clips[reference_index];
+    samples::check_alignment_source(reference_clip, true)?;
+    for &index in &take_indices {
+        samples::check_alignment_source(&clips[index], false)?;
+    }
     let (reference_start, reference_length) =
         oc_engine::audio_clip::range_frames(&project, reference_clip, sample_rate)
             .map_err(|error| anyhow::anyhow!("reference '{}': {error}", reference_clip.name))?;
@@ -2753,12 +2578,17 @@ fn align_clips(
 
     for (index, alignment, correction) in &plans {
         let clip = project.audio_clip_mut(*index).unwrap();
+        // The comparison uses raw media. A fresh identity correction must
+        // clear any earlier trim or stretch even when write_into is a no-op.
+        clip.offset_seconds = 0.0;
+        clip.stretch = 1.0;
         oc_engine::align::write_into(clip, correction)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let was_inverted = clip.invert;
         if invert {
             clip.invert = alignment.is_inverted();
         }
+        samples::update_alignment(&mut document, &clips[*index], clip, sample_rate)?;
         let polarity_changed = clip.invert != was_inverted;
         println!(
             "  take '{}': {} of {} onsets matched, tempo {:.4}, stretch {:.4}, head trim {:.1} ms, residual {:.1} ms",
@@ -2785,7 +2615,11 @@ fn align_clips(
             println!("    cleared invert");
         }
         if correction.is_identity() && !polarity_changed {
-            println!("    already aligned; clip left untouched");
+            if clips[*index].offset_seconds != 0.0 || clips[*index].stretch != 1.0 {
+                println!("    source aligned; cleared previous timing correction");
+            } else {
+                println!("    already aligned; clip left untouched");
+            }
         }
         if !alignment.within_usable_tempo() {
             eprintln!(
@@ -2797,7 +2631,9 @@ fn align_clips(
         }
     }
 
-    let formatted = oc_dsl::serialize(&project);
+    // Measurement intentionally removes pending tunes. Check the edited
+    // playback document with its real source windows before publication.
+    project::validate_playback(&document, output.as_deref().unwrap_or(input))?;
     if dry_run {
         println!(
             "Dry run: {} take(s) aligned; {} unchanged",
@@ -2807,7 +2643,7 @@ fn align_clips(
         return Ok(());
     }
     let target = output.unwrap_or_else(|| input.to_path_buf());
-    std::fs::write(&target, formatted)?;
+    project::write(&target, &document)?;
     println!("Aligned {} take(s) in {}", plans.len(), target.display());
     Ok(())
 }
@@ -2824,15 +2660,12 @@ fn export_midi_file(
     tracks: Option<&str>,
     json_report: bool,
 ) -> Result<()> {
-    let source = std::fs::read_to_string(input)?;
-    let project =
-        oc_dsl::parse(&source).map_err(|error| anyhow::anyhow!("Parse error: {error}"))?;
-    oc_dsl::validate(&project)
-        .map_err(|errors| anyhow::anyhow!("Validation failed: {errors:?}"))?;
-    let scope = match tracks {
-        Some(value) => parse_track_scope(value)?,
-        None => oc_engine::midi::ExportScope::Project,
-    };
+    let document = project::read(input)?;
+    let scope = tracks
+        .map(parse_track_scope)
+        .transpose()?
+        .unwrap_or(oc_engine::midi::ExportScope::Project);
+    let (project, scope) = midi_project::for_export(&document, ppq, scope)?;
     let options = oc_engine::midi::ExportOptions {
         format,
         ppq,
@@ -2840,7 +2673,7 @@ fn export_midi_file(
         channels: Vec::new(),
     };
     let result = oc_engine::midi::export_smf(&project, &options)?;
-    std::fs::write(out, &result.bytes)?;
+    project::publish(out, &result.bytes)?;
     if json_report {
         println!("{}", serde_json::to_string_pretty(&result.report)?);
     } else {
@@ -2890,7 +2723,9 @@ fn parse_track_scope(value: &str) -> Result<oc_engine::midi::ExportScope> {
     }
     Ok(oc_engine::midi::ExportScope::Tracks {
         start,
-        end: end + 1,
+        end: end
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Track range overflow"))?,
     })
 }
 
@@ -3038,41 +2873,15 @@ fn parse_sample_rate(value: &str) -> Result<u32, String> {
     Ok(rate)
 }
 
-/// Position a `bar:beat:subdivision` flag names, in quarter notes.
-fn bar_beat_quarters(clock: &oc_dsl::timing::ProjectClock, text: &str) -> Result<f64> {
-    let position = parse_bar_beat(text)?;
-    clock
-        .quarter_notes_at(&position)
-        .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-/// `bar:beat:subdivision` as the DSL writes it; beat defaults to 1 and
-/// subdivision to 0, so `9` and `9:1` both mean the first beat of bar 9.
-fn parse_bar_beat(text: &str) -> Result<oc_dsl::ast::BarBeat> {
-    let parts: Vec<&str> = text.trim().split(':').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        anyhow::bail!("position '{text}' must be bar, bar:beat or bar:beat:subdivision, e.g. 9:1");
-    }
-    let mut numbers = [1_u32, 1_u32, 0_u32];
-    for (index, part) in parts.iter().enumerate() {
-        numbers[index] = part.trim().parse::<u32>().map_err(|_| {
-            anyhow::anyhow!(
-                "position '{text}' has a non-numeric part '{part}'; use bar:beat:subdivision, e.g. 9:1"
-            )
-        })?;
-    }
-    if numbers[0] == 0 || numbers[1] == 0 {
-        anyhow::bail!("position '{text}' uses 0; bars and beats are 1-based");
-    }
-    if numbers[2] >= 4 {
-        anyhow::bail!(
-            "position '{text}' has subdivision {}; a beat holds subdivisions 0-3",
-            numbers[2]
-        );
-    }
-    Ok(oc_dsl::ast::BarBeat::new(
-        numbers[0], numbers[1], numbers[2],
-    ))
+fn bar_beat_quarters(properties: &oc_dsl::ast::ProjectProperties, text: &str) -> Result<f64> {
+    let position = oc_dsl::position::parse_position(
+        text,
+        oc_dsl::position::PositionContext::Project,
+        Some(properties),
+    )?;
+    oc_dsl::timing::ProjectClock::new(properties)
+        .and_then(|clock| clock.quarter_notes_at(&position))
+        .map_err(anyhow::Error::msg)
 }
 
 /// Rate one render runs at: the flag, else the project's export rate, else the
@@ -3386,9 +3195,9 @@ fn convert_batch_job(job: &BatchJob) -> Result<(), BatchFailure> {
     if job.target.exists() {
         return Err(BatchFailure::Skipped);
     }
-    let project = oc_data::midi2dsl::midi_to_project(&job.source)
+    let project = project::dataset(&job.source)
         .map_err(|error| BatchFailure::Failed(format!("{}: {error}", job.source.display())))?;
-    let text = oc_dsl::serialize(&project);
+    let text = oc_dsl::authored::serialize(&project);
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3508,6 +3317,10 @@ const BATCH_PROBLEM_LIMIT: usize = 8;
 
 #[cfg(test)]
 mod tests {
+    fn playback_project(source: &str) -> anyhow::Result<oc_dsl::ast::Project> {
+        Ok(oc_dsl::authored::parse(source)?.lower()?)
+    }
+
     use clap::Parser;
     use std::path::{Path, PathBuf};
 
@@ -3756,13 +3569,13 @@ mod tests {
     }
 
     #[test]
-    fn bounce_positions_parse_bar_beat_subdivision() {
-        let clock =
-            oc_dsl::timing::ProjectClock::new(&oc_dsl::ast::ProjectProperties::default()).unwrap();
-        assert_eq!(super::bar_beat_quarters(&clock, "9").unwrap(), 32.0);
+    fn bounce_positions_follow_project_notation() {
+        let clock = oc_dsl::ast::ProjectProperties::default();
+        assert_eq!(super::bar_beat_quarters(&clock, "9").unwrap(), 9.0);
         assert_eq!(super::bar_beat_quarters(&clock, "9:1").unwrap(), 32.0);
         assert_eq!(super::bar_beat_quarters(&clock, "9:2").unwrap(), 33.0);
-        assert_eq!(super::bar_beat_quarters(&clock, "9:1:2").unwrap(), 32.5);
+        assert_eq!(super::bar_beat_quarters(&clock, "9:1+8th").unwrap(), 32.5);
+        assert!(super::bar_beat_quarters(&clock, "9:1:2").is_err());
         assert!(super::bar_beat_quarters(&clock, "0:1").is_err());
         assert!(super::bar_beat_quarters(&clock, "9:1:4").is_err());
         assert!(super::bar_beat_quarters(&clock, "9:x").is_err());
@@ -3835,7 +3648,7 @@ mod tests {
     #[test]
     fn export_options_rank_flags_above_the_project_and_refuse_float_dither() {
         let project =
-            oc_dsl::parse("@project\n  tempo: 120\n  export: {format: i24, dither: true}\n")
+            playback_project("@project\n  tempo: 120\n  export: {format: i24, dither: true}\n")
                 .unwrap();
         let project_options = super::resolve_encode_spec(
             &project,
@@ -3863,7 +3676,7 @@ mod tests {
         assert!(!flags.wav.dither);
 
         let defaults = super::resolve_encode_spec(
-            &oc_dsl::parse("@project\n  tempo: 120\n").unwrap(),
+            &playback_project("@project\n  tempo: 120\n").unwrap(),
             oc_dsl::ast::ExportContainer::Wav,
             44_100,
             super::EncodeFlags::default(),
@@ -3953,7 +3766,7 @@ mod tests {
     #[test]
     fn a_flac_spec_takes_the_flag_depth_and_level_and_refuses_wav_only_options() {
         use oc_dsl::ast::ExportContainer;
-        let project = oc_dsl::parse(
+        let project = playback_project(
             "@project\n  tempo: 120\n  export: {container: flac, flac: {depth: i16, level: 3}}\n",
         )
         .unwrap();
@@ -4000,7 +3813,7 @@ mod tests {
     #[test]
     fn an_mp3_spec_takes_the_bitrate_or_the_vbr_quality() {
         use oc_dsl::ast::ExportContainer;
-        let project = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
+        let project = playback_project("@project\n  tempo: 120\n").unwrap();
         let defaults = super::resolve_encode_spec(
             &project,
             ExportContainer::Mp3,
@@ -4039,7 +3852,7 @@ mod tests {
         assert_eq!(super::describe_mp3_rate(&vbr), "VBR quality 2");
 
         // The project block fills in what the flags leave out.
-        let declared = oc_dsl::parse(
+        let declared = playback_project(
             "@project\n  tempo: 120\n  export: {container: mp3, mp3: {bitrate: 160}}\n",
         )
         .unwrap();
@@ -4056,7 +3869,7 @@ mod tests {
     #[test]
     fn mp3_only_flags_are_refused_for_another_format() {
         use oc_dsl::ast::ExportContainer;
-        let project = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
+        let project = playback_project("@project\n  tempo: 120\n").unwrap();
         for container in [ExportContainer::Wav, ExportContainer::Flac] {
             let error = super::resolve_encode_spec(
                 &project,
@@ -4118,7 +3931,7 @@ mod tests {
     #[test]
     fn an_mp3_spec_refuses_an_unsupported_rate_and_names_the_allowed_set() {
         use oc_dsl::ast::ExportContainer;
-        let project = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
+        let project = playback_project("@project\n  tempo: 120\n").unwrap();
         let error = super::resolve_encode_spec(
             &project,
             ExportContainer::Mp3,
@@ -4160,7 +3973,7 @@ mod tests {
     #[test]
     fn mp3_refuses_the_wav_only_options_with_a_one_line_reason() {
         use oc_dsl::ast::ExportContainer;
-        let project = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
+        let project = playback_project("@project\n  tempo: 120\n").unwrap();
         let cases = [
             (
                 super::EncodeFlags {
@@ -4224,12 +4037,12 @@ mod tests {
 
     #[test]
     fn a_project_declared_export_rate_applies_unless_the_flag_names_one() {
-        let plain = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
+        let plain = playback_project("@project\n  tempo: 120\n").unwrap();
         assert_eq!(super::effective_sample_rate(None, &plain), 44_100);
         assert_eq!(super::effective_sample_rate(Some(96_000), &plain), 96_000);
 
         let declared =
-            oc_dsl::parse("@project\n  export: {container: wav, sample_rate: 48000}\n").unwrap();
+            playback_project("@project\n  export: {container: wav, sample_rate: 48000}\n").unwrap();
         assert_eq!(super::effective_sample_rate(None, &declared), 48_000);
         assert_eq!(
             super::effective_sample_rate(Some(88_200), &declared),

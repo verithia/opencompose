@@ -18,7 +18,7 @@ fn run(args: &[&str]) -> std::process::Output {
 /// The reported shape: a builtin preset declared alongside a track whose
 /// instrument names a SoundFont instrument, and a `source: soundfont` preset
 /// whose file is not on disk.
-const BROKEN_KIT: &str = r#"@ocp "0.4.0"
+const BROKEN_KIT: &str = r#"@ocp "0.1.0"
 
 @project "Broken Kit"
   tempo: 110
@@ -33,21 +33,22 @@ const BROKEN_KIT: &str = r#"@ocp "0.4.0"
   source: builtin
   plugin: "builtin.open_synth"
 
-@pattern groove | instrument: drums/acoustic_kit, preset: kit
-  hits:
-    kick  1:0 ff
-    snare 2:0 f
+@clip groove
+  - drums | preset: kit, ch: 10
+    C2 q ff
+    D2 q f
 
-@track drums | instrument: drums/acoustic_kit, preset: kit
+@track drums
   clip: groove [1:1 - 3:1]
 
-@track lead | instrument: synth/lead_square, preset: lead
-  @phrase hook [1:1 - 3:1]
-    C4 q mf
-    E4 q mf
+@track lead
+  @clip hook [1:1 - 3:1]
+    - melody | preset: lead
+      C4 q mf
+      E4 q mf
 "#;
 
-const BUILTIN_WITH_PATTERN: &str = r#"@ocp "0.4.0"
+const BUILTIN_WITH_PATTERN: &str = r#"@ocp "0.1.0"
 
 @project "Builtin Pattern"
   tempo: 100
@@ -58,12 +59,12 @@ const BUILTIN_WITH_PATTERN: &str = r#"@ocp "0.4.0"
   plugin: "builtin.open_synth"
   params: {osc.a.waveform: 1, osc.a.level: 0.5, filter.cutoff: 2200Hz}
 
-@pattern chords | preset: pad, instrument: synth/pad
-  events:
-    @0 A3 w mp, C4 w mp, E4 w mp
-    @4 F3 w mp, A3 w mp, C4 w mp
+@clip chords
+  - keys | preset: pad
+    @0 [A3 C4 E4] w mp
+    @4 [F3 A3 C4] w mp
 
-@track pads | instrument: synth/pad, preset: pad
+@track pads
   clip: chords [1:1 - 3:1]
 "#;
 
@@ -91,7 +92,7 @@ fn a_missing_declared_bank_exits_one_and_names_track_preset_and_file() {
     assert!(!output.exists(), "a refused render must not write a WAV");
     let stderr = String::from_utf8_lossy(&rendered.stderr);
     assert!(
-        stderr.contains("Error: Render error: Track 'drums' needs a SoundFont"),
+        stderr.contains("Track 'drums', preset 'kit'"),
         "stderr did not name the track: {stderr}"
     );
     assert!(stderr.contains("preset 'kit'"), "{stderr}");
@@ -125,7 +126,10 @@ fn a_builtin_project_renders_byte_identically_to_the_engine_entry_point() {
 
     // The app's offline render calls this entry point; the app has no
     // SoundFont configured, so the fallback path is empty.
-    let project = oc_dsl::parse(BUILTIN_WITH_PATTERN).unwrap();
+    let project = oc_dsl::authored::parse(BUILTIN_WITH_PATTERN)
+        .unwrap()
+        .lower()
+        .unwrap();
     let (audio, _cache) = oc_engine::render::render_full_for_export(
         &project,
         Path::new(""),

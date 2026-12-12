@@ -1,6 +1,6 @@
 //! Convert the protocol's UTF-16 columns before indexing UTF-8 source.
 
-use tower_lsp::lsp_types::{Position, Range};
+use tower_lsp::lsp_types::Position;
 
 /// Return a zero-based line without its line ending.
 pub fn line_at(source: &str, line: u32) -> Option<&str> {
@@ -25,23 +25,15 @@ pub fn byte_column(line: &str, character: u32) -> Option<usize> {
     Some(line.len())
 }
 
-/// Parser columns count Unicode scalar values and are one-based.
-pub fn parser_range(source: &str, line: usize, column: usize) -> Range {
-    let line_index = line.saturating_sub(1).min(u32::MAX as usize) as u32;
-    let Some(text) = line_at(source, line_index) else {
-        return Range::default();
-    };
-    let scalar = column.saturating_sub(1);
-    let start = text
-        .chars()
-        .take(scalar)
-        .map(char::len_utf16)
-        .sum::<usize>();
-    let width = text.chars().nth(scalar).map_or(0, char::len_utf16);
-    Range::new(
-        Position::new(line_index, start as u32),
-        Position::new(line_index, (start + width) as u32),
-    )
+/// Parser failures carry a byte span even when no source tree was built.
+pub fn location(source: &str, offset: usize) -> Option<Position> {
+    let prefix = source.get(..offset)?;
+    let line = prefix.bytes().filter(|b| *b == b'\n').count();
+    let tail = prefix.rsplit('\n').next()?;
+    Some(Position::new(
+        line as u32,
+        tail.trim_end_matches('\r').encode_utf16().count() as u32,
+    ))
 }
 
 #[cfg(test)]
@@ -58,10 +50,7 @@ mod tests {
         assert_eq!(line_at("中\r\n", 0), Some("中"));
         assert_eq!(line_at("中\r\n", 1), Some(""));
         assert_eq!(line_at("中\r\n", u32::MAX), None);
-        assert_eq!(
-            parser_range(line, 1, 3),
-            Range::new(Position::new(0, 3), Position::new(0, 4))
-        );
-        assert_eq!(parser_range("", 1, 1), Range::default());
+        assert_eq!(location(line, "中😀".len()), Some(Position::new(0, 3)));
+        assert_eq!(location(line, 1), None);
     }
 }

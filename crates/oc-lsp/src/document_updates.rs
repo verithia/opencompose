@@ -144,7 +144,11 @@ impl Backend {
             errors,
             warnings,
         } = diagnostics::analyze_with_limits(source, limits);
-        let mut protocol: Vec<Diagnostic> = errors.iter().map(protocol_diagnostic).collect();
+        let uri = Url::parse(&lease.uri).ok();
+        let mut protocol: Vec<Diagnostic> = errors
+            .iter()
+            .map(|info| protocol_diagnostic(info, uri.as_ref()))
+            .collect();
         if lease.is_change {
             let mut previous: std::collections::HashMap<diagnostics::WarningSignature, usize> =
                 std::collections::HashMap::new();
@@ -158,7 +162,7 @@ impl Backend {
                     *count -= 1;
                     continue;
                 }
-                protocol.push(protocol_diagnostic(&warning.info));
+                protocol.push(protocol_diagnostic(&warning.info, uri.as_ref()));
             }
         }
         let new_signatures = warnings

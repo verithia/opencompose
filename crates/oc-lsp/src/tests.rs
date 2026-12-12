@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn poisoned_document_read_recovers_for_the_next_completion() {
-    let source = "instrument: ";
+    let source = "@preset p | source: ";
     let documents: Mutex<HashMap<String, DocumentState>> = Mutex::new(HashMap::from([(
         "file:///test.ocp".into(),
         DocumentState {
@@ -28,11 +28,7 @@ fn poisoned_document_read_recovers_for_the_next_completion() {
             &document.project,
             Position::new(0, source.encode_utf16().count() as u32),
         );
-        assert!(
-            items
-                .iter()
-                .any(|item| item.label == "piano/acoustic_grand")
-        );
+        assert!(items.iter().any(|item| item.label == "soundfont"));
     }
     assert!(!documents.is_poisoned());
     assert_eq!(lock_documents(&documents).len(), 1);
@@ -52,22 +48,18 @@ fn advertises_utf16_and_push_diagnostics_only() {
 
 #[test]
 fn unicode_completion_does_not_poison_the_document_lock() {
-    let source = "中😀 instrument: ";
+    let source = "@preset \"中😀\" | source: ";
     let document = Mutex::new(source);
     {
         let source = document.lock().unwrap();
         let end = source.encode_utf16().count() as u32;
         let items = completion::complete(&source, &None, Position::new(0, end));
-        assert!(
-            items
-                .iter()
-                .any(|item| item.label == "piano/acoustic_grand")
-        );
+        assert!(items.iter().any(|item| item.label == "soundfont"));
         for character in 0..=end + 1 {
             completion::complete(&source, &None, Position::new(0, character));
             hover::hover_info(&source, &None, Position::new(0, character));
         }
-        assert!(completion::complete(&source, &None, Position::new(0, 2)).is_empty());
+        assert!(completion::complete(&source, &None, Position::new(0, 11)).is_empty());
         assert!(completion::complete(&source, &None, Position::new(u32::MAX, 0)).is_empty());
         assert!(hover::hover_info(&source, &None, Position::new(u32::MAX, 0)).is_none());
     }
@@ -76,7 +68,7 @@ fn unicode_completion_does_not_poison_the_document_lock() {
 
 #[test]
 fn unicode_hover_resolves_the_token_after_multibyte_text() {
-    let source = "// 中😀 tempo";
+    let source = "@project \"中😀\" | tempo: 120";
     let character = source[..source.find("tempo").unwrap()]
         .encode_utf16()
         .count() as u32;
@@ -91,154 +83,19 @@ fn unicode_hover_resolves_the_token_after_multibyte_text() {
 
 #[test]
 fn syntax_diagnostic_columns_are_utf16_and_stay_within_the_line() {
-    let source = "@project \"中😀\" !\n";
+    let source = "@project \"中😀\" ]\n";
     let (project, diagnostics) = diagnostics::parse_and_diagnose(source);
     assert!(project.is_none());
     assert_eq!(diagnostics.len(), 1);
-    let start = source[..source.find('!').unwrap()].encode_utf16().count() as u32;
+    let start = source[..source.find(']').unwrap()].encode_utf16().count() as u32;
     assert_eq!(
         diagnostics[0].range,
         Range::new(Position::new(0, start), Position::new(0, start + 1))
     );
 }
 
-fn assert_owner_parity(source: &str, valid: bool) {
-    let project = oc_dsl::parse(source).unwrap();
-    let expected: Vec<_> = oc_dsl::validate(&project)
-        .err()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|error| error.to_string())
-        .collect();
-    let report = validate_project(&project);
-    assert_eq!(report.valid, valid, "{expected:?}");
-    assert_eq!(
-        report
-            .errors
-            .iter()
-            .map(|error| error.message.clone())
-            .collect::<Vec<_>>(),
-        expected
-    );
-    let (parsed, diagnostics) = diagnostics::parse_and_diagnose(source);
-    assert!(parsed.is_some());
-    assert_eq!(diagnostics.len(), expected.len());
-    let owner =
-        oc_dsl::parse_document(source, oc_dsl::source_map::SourceLimits::default()).unwrap();
-    let located = owner.validation_diagnostics();
-    for ((diagnostic, message), owning) in diagnostics.iter().zip(expected).zip(located) {
-        assert!(diagnostic.message.ends_with(&message));
-        assert_eq!(diagnostic.severity, DiagnosticSeverity::ERROR);
-        match owning.subject.resolve(&owner) {
-            oc_dsl::diagnostics::DiagnosticLocation::Span(span) => {
-                let range = owner.utf16_range(span).unwrap();
-                assert_eq!(
-                    diagnostic.range,
-                    Range::new(
-                        Position::new(range.start.line, range.start.character),
-                        Position::new(range.end.line, range.end.character)
-                    )
-                );
-                assert_eq!(diagnostic.location, diagnostics::LocationStatus::Located);
-            }
-            oc_dsl::diagnostics::DiagnosticLocation::UnknownSubject => {
-                assert_eq!(diagnostic.range, Range::default());
-                assert_eq!(
-                    diagnostic.location,
-                    diagnostics::LocationStatus::UnknownSubject
-                );
-            }
-            other => panic!("unexpected owner location: {other:?}"),
-        }
-    }
-}
-
 #[test]
-fn diagnostics_share_the_owners_chord_partial_bar_and_meter_semantics() {
-    for (signature, range, notes) in [
-        ("4/4", "1:2 - 1:4", "[C4 E4 G4] h"),
-        ("6/8", "1:1 - 2:1", "[C4 E4 G4] h\n    D4 q"),
-        ("4/4", "1:1 - 2:1", "C4 q"),
-    ] {
-        let source = format!(
-            "@project\n  time_signature: {signature}\n@track keys | instrument: piano/acoustic_grand\n  @phrase p [{range}]\n    {notes}\n"
-        );
-        assert_owner_parity(&source, true);
-    }
-    assert_owner_parity(
-        "@project\n  time_signature: 6/8\n@track keys | instrument: piano/acoustic_grand\n  @phrase p [1:2 - 1:4]\n    C4 h\n",
-        false,
-    );
-}
-
-#[test]
-fn diagnostics_include_owner_checks_beyond_the_old_reference_subset() {
-    assert_owner_parity("@project\n  tempo: 0\n", false);
-    assert_owner_parity("@project\n@track keys | preset: missing\n", false);
-}
-
-#[test]
-fn semantic_lsp_ranges_use_offending_unicode_occurrences_for_all_separators() {
-    use diagnostics::LocationStatus;
-    for separator in ["\n", "\r", "\r\n"] {
-        let source = [
-            "@project",
-            "@track \"😀中\" | preset: absent",
-            "@track \"😀中\" | preset: absent",
-        ]
-        .join(separator);
-        let (project, errors) = diagnostics::parse_and_diagnose(&source);
-        assert!(project.is_some());
-        assert_eq!(errors.len(), 3);
-        assert_eq!(
-            errors
-                .iter()
-                .map(|error| error.location)
-                .collect::<Vec<_>>(),
-            vec![LocationStatus::Located; 3]
-        );
-        assert_eq!(
-            errors.iter().map(|error| error.range).collect::<Vec<_>>(),
-            vec![
-                Range::new(Position::new(2, 7), Position::new(2, 12)),
-                Range::new(Position::new(1, 23), Position::new(1, 29)),
-                Range::new(Position::new(2, 23), Position::new(2, 29)),
-            ]
-        );
-        let published = protocol_diagnostic(&errors[0]);
-        assert_eq!(
-            published.data,
-            Some(serde_json::json!({"source_location": "located"}))
-        );
-    }
-}
-
-#[test]
-fn lsp_keeps_legacy_unknown_subjects_explicit_and_preserves_parent_diagnostics() {
-    use diagnostics::LocationStatus;
-    let source = "@project\n  tempo: 0\n@preset p\n  extends: absent\n";
-    let (_, errors) = diagnostics::parse_and_diagnose(source);
-    assert_eq!(
-        errors.last().unwrap().range,
-        Range::new(Position::new(3, 11), Position::new(3, 17))
-    );
-    assert_eq!(errors.last().unwrap().location, LocationStatus::Located);
-    assert!(
-        errors[..errors.len() - 2]
-            .iter()
-            .all(|error| error.location == LocationStatus::UnknownSubject)
-    );
-    assert_eq!(errors[errors.len() - 2].location, LocationStatus::Located);
-    assert_eq!(errors[errors.len() - 2].range, errors.last().unwrap().range);
-    assert_eq!(
-        protocol_diagnostic(&errors[0]).data,
-        Some(serde_json::json!({"source_location": "unknown_subject"}))
-    );
-    assert_owner_parity(source, false);
-}
-
-#[test]
-fn lsp_admission_failure_is_a_document_constraint_and_publishes_no_ast() {
+fn lsp_admission_failure_keeps_a_nonempty_span_and_publishes_no_ast() {
     let limits = oc_dsl::source_map::SourceLimits {
         max_map_entries: 0,
         ..Default::default()
@@ -246,11 +103,26 @@ fn lsp_admission_failure_is_a_document_constraint_and_publishes_no_ast() {
     let (project, errors) = diagnostics::parse_with_limits("@project\n", limits);
     assert!(project.is_none());
     assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].location, diagnostics::LocationStatus::Document);
+    assert_eq!(errors[0].location, diagnostics::LocationStatus::Located);
+    let expected = oc_dsl::authored::parse_with_limits("@project\n", limits)
+        .err()
+        .unwrap();
     assert_eq!(
-        protocol_diagnostic(&errors[0]).data,
-        Some(serde_json::json!({"source_location": "document"}))
+        errors[0].range.start,
+        position::location("@project\n", expected.span.start()).unwrap()
     );
+    assert_eq!(
+        errors[0].range.end,
+        position::location("@project\n", expected.span.end()).unwrap()
+    );
+    let published = protocol_diagnostic(&errors[0], None);
+    assert_eq!(
+        published.code,
+        Some(NumberOrString::String("authored.limit".into()))
+    );
+    let data = published.data.unwrap();
+    assert_eq!(data["source_location"], "located");
+    assert_eq!(data["category"], "capacity");
 }
 
 #[tokio::test]
@@ -315,7 +187,7 @@ async fn document_update_retains_bounded_syntax_failure_text_without_a_stale_ast
     backend
         .update_document_with_limits(uri, "@project\n", limits)
         .await;
-    let malformed = "@project !\n";
+    let malformed = "@project ]\n";
     backend
         .update_document_with_limits(uri, malformed, limits)
         .await;
@@ -331,138 +203,119 @@ async fn document_update_retains_bounded_syntax_failure_text_without_a_stale_ast
 }
 
 #[test]
-fn root_reference_lsp_locations_use_actual_pattern_and_effective_control_tokens() {
-    use diagnostics::LocationStatus;
-    let lines = [
-        "@project",
-        "@pattern \"p😀\" | preset: absent, instrument: synth/lead",
-        "  events:",
-        "    @0 C4 q",
-        "@control_source \"env😀\" | from: track(absent), attack: 5ms, release: 100ms",
-    ];
-    for separator in ["\n", "\r", "\r\n"] {
-        let source = lines.join(separator);
-        let (project, errors) = diagnostics::parse_and_diagnose(&source);
-        assert!(project.is_some());
-        assert_eq!(errors.len(), 2);
-        for (error, line) in errors.iter().zip([4usize, 1usize]) {
-            let column = lines[line][..lines[line].rfind("absent").unwrap()]
-                .encode_utf16()
-                .count() as u32;
+fn authored_errors_and_warnings_match_the_reader() {
+    for sep in ["\n", "\r\n"] {
+        for lines in [
+            ["@project", "@track \"😀\" | instrument: synth"],
+            ["@project", "@control_link \"😀\" | from: cc(74, 256)"],
+            ["@project", "@preset p | source: builtin, extends: \"😀\""],
+            ["@clip c", "  - i | preset: p\n    @0 bend 1"],
+        ] {
+            let source = lines.join(sep);
+            let error = oc_dsl::authored::parse(&source).unwrap_err();
+            let (project, errors) = diagnostics::parse_and_diagnose(&source);
+            assert!(project.is_none());
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].severity, DiagnosticSeverity::ERROR);
             assert_eq!(
-                error.range,
-                Range::new(
-                    Position::new(line as u32, column),
-                    Position::new(line as u32, column + 6)
-                )
+                errors[0].range.start,
+                position::location(&source, error.span.start()).unwrap()
             );
-            assert_eq!(error.location, LocationStatus::Located);
             assert_eq!(
-                protocol_diagnostic(error).data,
-                Some(serde_json::json!({"source_location":"located"}))
+                errors[0].range.end,
+                position::location(&source, error.span.end()).unwrap()
             );
         }
-        assert_owner_parity(&source, false);
     }
-}
-
-#[test]
-fn cc_link_error_highlights_the_invalid_decimal_after_a_unicode_name() {
-    for args in ["256, 2", "74, 256"] {
-        let header = format!("@control_link \"🎹\" | from: cc({args})");
-        let source = format!(
-            "@project\r\n{header}\r\n  -> track: lead, param: filter.cutoff, formula: inverse\r\n"
-        );
-        let (project, errors) = diagnostics::parse_and_diagnose(&source);
-        assert!(project.is_none());
-        assert_eq!(errors.len(), 1);
-        let start = header[..header.find("256").unwrap()].encode_utf16().count() as u32;
-        assert_eq!(errors[0].location, diagnostics::LocationStatus::Located);
-        assert_eq!(
-            errors[0].range,
-            Range::new(Position::new(1, start), Position::new(1, start + 3))
-        );
-    }
-}
-
-#[test]
-fn root_reference_audio_missing_track_retains_parser_owned_syntax_location() {
-    let source = "@project\n@audio_clip a [1:1 - 2:1] | track: absent\n  file: \"a.wav\"\n";
-    assert!(matches!(
-        oc_dsl::parse(source),
-        Err(oc_dsl::error::ParseError::Syntax {
-            line: 2,
-            col: 1,
-            ..
-        })
-    ));
+    let source =
+        "@clip c\n  - i | preset: p\n    @0.005q C4 q\n@preset p | source: soundfont, program: 0\n";
     let (project, errors) = diagnostics::parse_and_diagnose(source);
-    assert!(project.is_none());
+    assert!(project.is_some());
     assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].severity, DiagnosticSeverity::WARNING);
     assert_eq!(
         errors[0].range,
-        Range::new(Position::new(1, 0), Position::new(1, 1))
+        Range::new(Position::new(2, 5), Position::new(2, 11))
     );
-    assert_eq!(errors[0].location, diagnostics::LocationStatus::Located);
+}
+#[test]
+fn fixes_require_an_exact_rewrite_and_matching_diagnostic() {
+    let uri = Url::parse("file:///test.ocp").unwrap();
+    for (source, count) in [
+        ("@track \"🎶\" | muted", 1),
+        ("@track row | muted: false", 0),
+        ("@track row | muted : true", 0),
+        ("@track row\n  muted: false", 0),
+        ("@track \"🎶\" | instrument: piano", 0),
+    ] {
+        let (project, errors) = diagnostics::parse_and_diagnose(source);
+        let doc = DocumentState {
+            source: source.into(),
+            project,
+            errors,
+        };
+        let mut d = protocol_diagnostic(&doc.errors[0], Some(&uri));
+        let fixes = diagnostics::fixes(&uri, &doc, &[d.clone()]);
+        assert_eq!(fixes.len(), count);
+        if let Some(CodeActionOrCommand::CodeAction(action)) = fixes.first() {
+            let edit = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+            assert_eq!(edit.new_text, "mute");
+            assert_eq!(edit.range, d.range);
+        }
+        d.code = None;
+        assert!(diagnostics::fixes(&uri, &doc, &[d]).is_empty());
+    }
 }
 
 #[test]
-fn preset_resolution_lsp_cycle_closure_and_dangling_edges_have_exact_utf16_ranges() {
-    use diagnostics::LocationStatus;
-    let cases: &[(&[&str], usize)] = &[
-        (
-            &[
-                "@project",
-                "@preset start",
-                "  extends: \"a😀\"",
-                "@preset \"a😀\"",
-                "  extends: \"b😀\"",
-                "@preset \"b😀\"",
-                "  extends: \"a😀\"",
-            ],
-            6,
-        ),
-        (
-            &[
-                "@project",
-                "@preset start",
-                "  extends: \"p😀\"",
-                "@preset \"p😀\"",
-                "  extends: \"absent😀\"",
-            ],
-            4,
-        ),
-    ];
-    for separator in ["\n", "\r", "\r\n"] {
-        for &(lines, line) in cases {
-            let source = lines.join(separator);
-            let (_, errors) = diagnostics::parse_and_diagnose(&source);
-            let token = lines[line].strip_prefix("  extends: ").unwrap();
-            assert_eq!(errors[0].location, LocationStatus::Located);
-            assert_eq!(
-                errors[0].range,
-                Range::new(
-                    Position::new(line as u32, 11),
-                    Position::new(line as u32, 11 + token.encode_utf16().count() as u32)
-                )
-            );
-            assert_eq!(
-                protocol_diagnostic(&errors[0]).data,
-                Some(serde_json::json!({"source_location":"located"}))
-            );
-            assert_owner_parity(&source, false);
+fn semantic_diagnostics_publish_related_utf16_ranges_and_catalogue_hints() {
+    let uri = Url::parse("file:///writer.ocp").unwrap();
+    let source = "@preset unused | source: soundfont\r\n@clip fade | automation: master.vol\r\n  @1 45%\r\n@track \"🎼\"\r\n  clip: fade [0 - 1], x2, name: \"🎹\"\r\n  clip: fade [1 - 3], name: \"🎸\"\r\n";
+    let document = oc_dsl::authored::parse_document(source).unwrap();
+    let findings = oc_dsl::authored::validate(&document);
+    let (project, diagnostics) = diagnostics::parse_and_diagnose(source);
+    assert!(project.is_some());
+    assert_eq!(findings.len(), 1);
+    assert_eq!(diagnostics.len(), findings.len());
+    let warning = "@clip a | automation: master.vol, hold\n  @1 40%\n@clip b | automation: master.vol\n  @1 30%\n@track t\n  clip: a [0 - 1]\n  clip: b [2 - 3]\n";
+    let (_, warnings) = diagnostics::parse_and_diagnose(warning);
+    assert_eq!(warnings[0].code, "authored.hold_superseded");
+    assert_eq!(warnings[0].severity, DiagnosticSeverity::WARNING);
+    for f in findings {
+        let info = diagnostics.iter().find(|d| d.code == f.code()).unwrap();
+        let published = protocol_diagnostic(info, Some(&uri));
+        let data = published.data.unwrap();
+        assert_eq!(data["hint"], f.hint());
+        assert_eq!(data["owner"], f.owner);
+        assert_eq!(data["entry"], serde_json::json!(f.entry));
+        assert_eq!(data["kind"], serde_json::json!(f.kind));
+        assert!(published.message.contains(f.hint()));
+        let expected = |span: oc_dsl::source_map::ByteSpan| {
+            Range::new(
+                position::location(source, span.start()).unwrap(),
+                position::location(source, span.end()).unwrap(),
+            )
+        };
+        assert_eq!(published.range, expected(f.span.unwrap()));
+        if f.code() == "authored.automation_overlap" {
+            assert_eq!(published.severity, Some(DiagnosticSeverity::ERROR));
+            let related = published.related_information.unwrap();
+            assert_eq!(related[0].location.uri, uri);
+            assert_eq!(related[0].location.range, expected(f.related[0]));
+        } else {
+            assert_eq!(published.severity, Some(DiagnosticSeverity::WARNING));
         }
     }
 }
 
 #[test]
-fn bare_bend_diagnostic_locates_the_amount() {
-    let source = "@project\n@track t | instrument: synth/lead\n  automation: pitch_bend {1:1=0}\n";
-    let (project, diagnostics) = diagnostics::parse_and_diagnose(source);
-    assert!(project.is_none());
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(
-        diagnostics[0].range,
-        Range::new(Position::new(2, 30), Position::new(2, 31))
-    );
+fn syntax_diagnostic_retains_the_entry_and_supplied_channel() {
+    let source = "@clip line\n  - keys | preset: p, ch: 17\n    C4 q\n";
+    let error = oc_dsl::authored::parse(source).unwrap_err();
+    let (_, errors) = diagnostics::parse_and_diagnose(source);
+    let data = protocol_diagnostic(&errors[0], None).data.unwrap();
+    assert_eq!(data["kind"], serde_json::json!(error.kind));
+    assert_eq!(data["subject"], serde_json::json!(error.subject));
+    assert_eq!(data["subject"]["entry"], "keys");
+    assert_eq!(data["subject"]["supplied"], "17");
 }

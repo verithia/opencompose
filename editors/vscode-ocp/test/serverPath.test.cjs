@@ -47,12 +47,14 @@ test("Windows build discovery uses the executable suffix", (t) => {
   assert.equal(resolveServerPath(undefined, extension, "win32"), file);
 });
 test("directive highlighting follows the owning grammar", () => {
-  const grammar = fs.readFileSync(path.resolve(__dirname, "../../../crates/oc-dsl/src/grammar.pest"), "utf8");
+  const grammar = ["write.rs", "write/clips.rs", "write/mixer.rs"]
+    .map((file) => fs.readFileSync(path.resolve(__dirname, "../../../crates/oc-dsl/src/authored", file), "utf8"))
+    .join("\n");
   const syntax = JSON.parse(fs.readFileSync(path.join(__dirname, "../syntaxes/ocp.tmLanguage.json"), "utf8"));
   const keyword = new RegExp(`^(?:${syntax.repository.keywords.match})$`);
-  const directives = new Set(Array.from(grammar.matchAll(/"(@[a-z_]+)"/g), ([, token]) => token));
+  const directives = new Set(Array.from(grammar.matchAll(/(@[a-z_]+)/g), ([, token]) => token));
   for (const directive of directives) assert.match(directive, keyword, directive);
-  assert.ok(directives.size >= 18);
+  assert.ok(directives.size >= 13);
   assert.doesNotMatch("@123", keyword);
   assert.doesNotMatch("@project_suffix", keyword);
 });
