@@ -12,6 +12,8 @@ use DiagnosticKind as D;
 use std::collections::{HashMap, HashSet};
 
 mod clips;
+mod snapshot;
+pub(super) use snapshot::check_local;
 mod events;
 mod mixer;
 mod samples;

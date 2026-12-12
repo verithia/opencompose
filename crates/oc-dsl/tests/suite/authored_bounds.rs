@@ -3,6 +3,7 @@ use oc_dsl::{
     authored::*,
     position::{PositionContext, parse_event_duration, parse_position},
 };
+use serde_json::json;
 
 fn cycle(text: &str) -> Project {
     let p = parse(text).unwrap_or_else(|e| panic!("{e} {text}"));
@@ -147,4 +148,101 @@ fn wide_length_edits_are_authoritative() {
     assert!(text.contains("length: 2q") && text.contains("C4 2q"));
     assert!(!text.contains("1001"));
     assert_eq!(cycle(&text), p);
+}
+#[test]
+fn stale_or_injected_position_spelling_is_refused() {
+    let p = cycle(
+        "@project\n  tempo: 60\n    @2q 80\n  time_signature: 4/4\n    @3:1 5/8\n  key: F minor\n    @4q G major\n@marker a @2q\n@section s [0q - 5q]\n@clip s\n  - i | preset: p\n    @1 C4 q\n    @1 cc66 127\n@clip l | automation: master.vol\n  @1 -2dB\n@track t\n  clip: s [0q - 2q]",
+    );
+    for path in [
+        "/clips/0/content/Instrument/instruments/0/events/0/position",
+        "/clips/0/content/Instrument/instruments/0/events/1/position",
+        "/clips/1/content/Automation/points/0/position",
+        "/clock/tempo_map/0/position",
+        "/clock/key_map/0/position",
+        "/clock/time_sig_map/0/position",
+        "/sections/0/pass/start",
+        "/markers/0/position",
+        "/tracks/0/placements/0/pass/end",
+    ] {
+        for bad in ["6", "1 C4\n    @2", "0q //", "1:1"] {
+            let mut v = serde_json::to_value(&p).unwrap();
+            v.pointer_mut(path).unwrap()["authored"] = json!(bad);
+            assert!(
+                serde_json::from_value::<Project>(v).is_err(),
+                "{path} {bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn impossible_main_mix_and_malformed_events_are_refused() {
+    let p = cycle(
+        "@clip c\n  - i | preset: p\n    C4 q v=101\n    cc66 127\n  - i.out2\n  - j | preset: z, vol: 0dB\n    kick q",
+    );
+    for (path, bad) in [
+        (
+            "/instruments/0/main_mix",
+            json!({"gain":null,"pan":null,"routes":"Omitted"}),
+        ),
+        ("/instruments/1/name", json!("i")),
+        ("/instruments/0/name", json!("")),
+        ("/instruments/0/events/0/kind/Notes/pitches", json!([])),
+        (
+            "/instruments/0/events/0/kind/Notes/performance/velocity",
+            json!(0),
+        ),
+        (
+            "/instruments/0/events/0/kind/Notes/performance/duration/num",
+            json!(-1),
+        ),
+        ("/instruments/0/events/1/kind/Controller/value", json!(128)),
+        ("/outputs/0/selector", json!({"Port":""})),
+        ("/outputs/0/mix/pan", json!(1.1)),
+    ] {
+        let mut v = serde_json::to_value(&p).unwrap();
+        *v.pointer_mut(&format!("/clips/0/content/Instrument{path}"))
+            .unwrap() = bad;
+        assert!(serde_json::from_value::<Project>(v).is_err(), "{path}");
+    }
+}
+
+#[test]
+fn wide_snapshot_needs_a_bounded_expression_for_each_domain() {
+    for text in [
+        "@clip c | length: 1/1000q+1/1001q",
+        "@clip c\n  - i | preset: p\n    C4 600000q~600000q",
+        "@clip c | sample: \"a.wav\"\n  source_range: [0s - 600000s+600000s]",
+        "@clip c | length: q\n@track t\n  clip: c [0 - 1], offset: 600000s+600000s",
+    ] {
+        let mut p = cycle(text);
+        p.rename_clip(p.clips[0].id, "new name").unwrap();
+        let loaded: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(loaded, p);
+        cycle(&serialize(&loaded));
+        let mut wire = serde_json::to_value(&p).unwrap();
+        wire.as_object_mut().unwrap().remove("length_spellings");
+        assert!(serde_json::from_value::<Project>(wire).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn generated_positions_reopen_in_their_original_domains() {
+    let mut p = cycle(
+        "@project\n  time_signature: 3/4\n@marker m @2\n@clip c\n  - i | preset: p\n    @1 C4 q",
+    );
+    let pos = oc_dsl::position::Position::from_quarters(oc_dsl::units::Rational::from_i128(7));
+    p.markers[0].position = pos.clone();
+    let ClipContent::Instrument(i) = &mut p.clips[0].content else {
+        unreachable!()
+    };
+    i.instruments[0].events[0].position = Some(pos);
+    let loaded: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    let reopened = cycle(&serialize(&loaded));
+    assert!(!reopened.markers[0].position.is_anchored());
+    assert_eq!(reopened, p);
+    let mut wire = serde_json::to_value(&p).unwrap();
+    wire["markers"][0]["position"]["bar"] = json!(0);
+    assert!(serde_json::from_value::<Project>(wire).is_err());
 }

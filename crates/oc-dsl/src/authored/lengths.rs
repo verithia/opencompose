@@ -68,7 +68,20 @@ impl LengthSpellings {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    pub(super) fn wide(q: Rational) -> bool {
+    pub(super) fn supports_musical(&self, q: Rational) -> bool {
+        !Self::wide(q) || self.0.contains_key(&(Domain::Musical, q))
+    }
+    pub(super) fn supports_event(&self, q: Rational) -> bool {
+        !Self::wide(q) || self.0.contains_key(&(Domain::Event, q))
+    }
+    pub(super) fn supports_seconds(&self, t: ExactDecimal) -> bool {
+        let Ok(q) = t.to_rational().and_then(|q| q.abs()) else {
+            return false;
+        };
+        (q <= Rational::from_i128(MAX_COEFFICIENT) && q.denominator() <= MAX_PARSE_DENOMINATOR)
+            || self.0.contains_key(&(Domain::Elapsed, q))
+    }
+    fn wide(q: Rational) -> bool {
         q.numerator() > MAX_COEFFICIENT || q.denominator() > MAX_PARSE_DENOMINATOR
     }
     fn remember(&mut self, domain: Domain, q: Rational, token: &str) {

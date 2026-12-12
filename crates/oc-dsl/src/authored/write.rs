@@ -190,8 +190,12 @@ use crate::address::format_address_name as name;
 fn quote(s: &str) -> String {
     serde_json::to_string(s).expect("string")
 }
-fn project_time(p: &Position) -> String {
-    p.canonical_project_text(None)
+pub(super) fn project_time(p: &Position) -> String {
+    if p.is_anchored() {
+        p.canonical_project_text(None)
+    } else {
+        p.canonical_clip_text()
+    }
 }
 fn range(pass: &ProjectRange) -> String {
     format!(
