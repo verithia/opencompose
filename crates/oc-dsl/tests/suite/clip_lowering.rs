@@ -570,3 +570,31 @@ fn master_notes_must_not_compete_with_their_zone_members() {
         .unwrap();
     }
 }
+
+#[test]
+fn patch_dimensions_and_unreachable_automation_values_fail_before_render() {
+    for (name, base, point) in [
+        ("amp.attack", "1Hz", "1s"),
+        ("amp.attack", "1s", "1Hz"),
+        ("lfo.rate", "1Hz", "0.005Hz"),
+        ("lfo.rate", "0.005Hz", "1Hz"),
+    ] {
+        let doc=parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {{{name}: {base}}}\n@clip a\n  - x | preset: p\n    A4 w\n@clip env | automation: clip(a).x.{name}\n  @0 {point}\n  @1 {point}\n@track t\n  clip: a [0 - 4]\n  clip: env [0 - 2]")).unwrap();
+        assert!(
+            matches!(
+                doc.lower(),
+                Err(LowerError::NotYetPlayable {
+                    form: PlaybackGap::ParameterValue,
+                    ..
+                })
+            ),
+            "{name} {base} {point}"
+        );
+    }
+    // The static patch can express sub-floor rates without a normalized write.
+    let doc=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  params: {lfo.rate: 0.005Hz}\n@clip a\n  - x | preset: p\n    A4 q\n@track t\n  clip: a [0 - 1]").unwrap();
+    assert_eq!(
+        doc.lower().unwrap().presets[0].params[0].1.as_f64(),
+        Some(0.005)
+    );
+}

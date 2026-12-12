@@ -88,6 +88,14 @@ pub(super) fn params(
     values: &[(ParameterIdentity, Value)],
     budget: &mut Budget,
 ) -> Result<Vec<(String, ParamValue)>> {
+    device_params(values, budget, None)
+}
+
+fn device_params(
+    values: &[(ParameterIdentity, Value)],
+    budget: &mut Budget,
+    plugin: Option<&str>,
+) -> Result<Vec<(String, ParamValue)>> {
     budget.charge(values.len())?;
     values
         .iter()
@@ -100,7 +108,17 @@ pub(super) fn params(
             if let Value::Text(text) | Value::Symbol(text) = v {
                 budget.payload(text.len())?;
             }
-            Ok((key, value(v)?))
+            // Preserve textual patch metadata and bare loader settings.
+            let param = if plugin == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
+                && !matches!(v, Value::Text(_) | Value::Symbol(_))
+                && (oc_device_schema::synth::numeric_domain(&key).is_some()
+                    || !matches!(v, Value::Number(_) | Value::Bool(_)))
+            {
+                ParamValue::Number(patch::PatchControl::new(&key)?.native(v)?)
+            } else {
+                value(v)?
+            };
+            Ok((key, param))
         })
         .collect()
 }
@@ -126,15 +144,7 @@ fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score:
     };
     budget
         .payload(plugin.as_ref().map_or(0, String::len) + file.as_ref().map_or(0, String::len))?;
-    let mut parameters = params(&p.params, budget)?;
-    if plugin.as_deref() == Some(oc_device_schema::synth::SYNTH_PLUGIN_ID) {
-        for (name, value) in &mut parameters {
-            if let ParamValue::Percentage(amount) = value {
-                *value =
-                    ParamValue::Number(patch::PatchControl::new(name)?.native_percent(*amount)?);
-            }
-        }
-    }
+    let parameters = device_params(&p.params, budget, plugin.as_deref())?;
     Ok(score::PresetDef {
         name: key.into(),
         source: Some(kind.token().into()),

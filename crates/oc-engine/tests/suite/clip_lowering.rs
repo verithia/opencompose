@@ -447,6 +447,38 @@ fn native_patch_values_percentages_and_resets_reach_the_receiver() {
     );
 }
 
+#[test]
+fn a_held_enum_writes_its_terminal_value_unless_another_lane_takes_over() {
+    for (next, model) in [("", 2.), ("\n  clip: next [2 - 4]", 3.)] {
+        let score = lower(&format!(
+            "@clip a\n  - x | preset: p\n    A4 w\n@clip held | automation: clip(a).x.filter.model, hold\n  @0 1 curve=stairs\n  @2 2\n@clip next | automation: clip(a).x.filter.model\n  @0 3\n  @1 3\n@track t\n  clip: a [0 - 4]\n  clip: held [0 - 2]{next}"
+        ));
+        let events = try_interpret(
+            &score,
+            &InterpretSettings {
+                sample_rate: 48000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let writes = events
+            .into_iter()
+            .filter_map(|e| match e.event {
+                MidiMessage::PluginParam { name, value }
+                    if name == "filter.model" && e.time_samples <= 48000 =>
+                {
+                    Some((e.time_samples, value))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!((writes[0].0, writes[1].0), (0, 48000));
+        assert!((writes[0].1 - 1. / 11.).abs() < 1e-10);
+        assert!((writes[1].1 - model / 11.).abs() < 1e-10);
+    }
+}
+
 #[cfg(feature = "plugin-host")]
 #[test]
 fn opensynth_remaps_the_zone_master_before_releasing_keys() {
@@ -478,4 +510,67 @@ fn opensynth_remaps_the_zone_master_before_releasing_keys() {
         ),
         "{dry} {reassigned}"
     );
+}
+
+#[test]
+fn pitch_parameter_units_survive_static_patch_automation_and_reset() {
+    let doc = authored::parse(
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {osc.b.semitones: 0.1st, osc.a.detune: 0.1st}
+@clip a
+  - x | preset: p
+    A4 w
+@clip pitch | automation: clip(a).x.osc.b.semitones
+  @0 0.3st curve=stairs
+  @1 20ct
+@clip detune | automation: clip(a).x.osc.a.detune
+  @0 0.3st curve=stairs
+  @1 20ct
+@track t
+  clip: a [0 - 4]
+  clip: pitch [0 - 2]
+  clip: detune [0 - 2]
+"#,
+    )
+    .unwrap();
+    let before = authored::serialize(&doc);
+    let score = doc.lower().unwrap();
+    assert_eq!(authored::serialize(&doc), before);
+    let events = try_interpret(
+        &score,
+        &InterpretSettings {
+            sample_rate: 48000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (key, min, span, base) in [
+        ("osc.b.semitones", -24., 48., 0.1),
+        ("osc.a.detune", 0., 100., 10.),
+    ] {
+        let preset = &score.presets[0].params;
+        assert!(
+            preset
+                .iter()
+                .any(|(name, v)| name == key && v.as_f64() == Some(base)),
+            "{preset:?}"
+        );
+        for (beat, scale) in [3., 2., 1.].into_iter().enumerate() {
+            let value = events
+                .iter()
+                .find_map(|e| match &e.event {
+                    MidiMessage::PluginParam { name, value }
+                        if name == key && e.time_samples == beat as u64 * 24000 =>
+                    {
+                        Some(*value)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                (min + value * span - base * scale).abs() < 1e-10,
+                "{key} {beat} {value}"
+            );
+        }
+    }
 }

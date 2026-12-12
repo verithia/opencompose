@@ -173,8 +173,9 @@ fn prepare(
     clock: &Clock,
     c: &AutomationClip,
     pass: &Occurrence,
-    discrete: bool,
+    patch: Option<&patch::PatchControl<'_>>,
 ) -> Result<AutomationLane> {
+    let discrete = patch.is_some_and(patch::PatchControl::discrete);
     let bad = || gap(c.target.canonical_text(), PlaybackGap::AutomationWindow);
     let w = pass.window;
     let mut cursor = w.origin;
@@ -192,7 +193,10 @@ fn prepare(
             q,
             score::AutomationPoint {
                 position: Position::from_quarters(if discrete { q.max(w.start) } else { q }),
-                value: score_adapter::value(&p.value)?,
+                value: match patch {
+                    Some(control) => control.point(control.native(&p.value)?)?,
+                    None => score_adapter::value(&p.value)?,
+                },
                 curve: p.curve.unwrap_or_default(),
                 tension: p.tension,
                 curvature: p.curvature,
@@ -206,12 +210,13 @@ fn prepare(
     if discrete {
         // Discrete patch receivers use the earliest in-window message at
         // entry. Carry the last earlier anchor to the head unless an exact
-        // write is already there. The right boundary belongs to the next pass.
+        // write is already there. A held terminal is audible only if
+        // the final half-open range extends past the written end.
         let head = points.partition_point(|(at, _)| *at < w.start);
         let exact = points.get(head).is_some_and(|(at, _)| *at == w.start);
         let keep = if exact { head } else { head.saturating_sub(1) };
         points.drain(..keep);
-        points.retain(|(at, _)| *at < w.end);
+        points.retain(|(at, _)| *at < w.end || (c.hold && *at == w.end));
         if points.is_empty() || points[0].0 > w.start {
             return Err(bad());
         }
@@ -352,12 +357,7 @@ pub(super) fn project(
             }
             let name = crate::automation::decode_plugin_automation_param(&binding.parameter);
             let patch = name.as_deref().map(patch::PatchControl::new).transpose()?;
-            let mut lane = prepare(&clock, c, pass, patch.as_ref().is_some_and(|p| p.discrete))?;
-            if let Some(patch) = patch {
-                for point in &mut lane.points {
-                    point.value = patch.point(&point.value)?;
-                }
-            }
+            let mut lane = prepare(&clock, c, pass, patch.as_ref())?;
             lane.param.clone_from(&binding.parameter);
             groups.entry(binding).or_default().push(Write {
                 window: w,
@@ -418,8 +418,12 @@ pub(super) fn project(
                                 .ok_or_else(|| gap(&name, PlaybackGap::AutomationWindow))?;
                             let mut reset = w.lane.clone();
                             reset.time_range = Some(range(end, stop));
+                            let native = base
+                                .1
+                                .as_f64()
+                                .ok_or_else(|| gap(&name, PlaybackGap::ParameterValue))?;
                             reset.points =
-                                vec![point(end, patch::PatchControl::new(&name)?.point(&base.1)?)];
+                                vec![point(end, patch::PatchControl::new(&name)?.point(native)?)];
                             output.tracks[i].push_automation(w.lane);
                             output.tracks[i].push_automation(reset);
                         } else {
