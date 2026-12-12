@@ -15,12 +15,19 @@ project routes keeps the main pair only in streaming, with one warning per send
     C4 q
 ```
 
-`channel:` is 1-based (`1..=16`); the canonical spelling is `ch:`. This is a
-hard switch with no migration: old `channel:` values now name different
-channels, and `channel: 0` no longer parses. A phrase overrides its track. When
-neither is present the legacy default is kept in the public domain: track index
-plus one clamped to 16, or channel 10 for `drums/*` tracks. The protocol
-boundary converts once to the wire's 0..=15 channel.
+Use channels 1 through 16. The formatter writes `ch:` for `channel:`. If
+you open a score with zero-based channels, add one to each old number.
+Channel 0 is invalid. The MIDI adapter converts to wire channels 0–15 once.
+
+An event's `ch=` overrides its phrase channel. The phrase channel overrides
+the track assignment. A note keeps its channel through note-off. An explicit
+MIDI export assignment takes precedence over the track's `ch:` setting.
+
+Without a track assignment, drum tracks use channel 10. Melodic tracks start
+at their project position in the repeating sequence 1–9, 11–16. If that
+channel is already assigned or explicitly used in the selection, the
+allocator tries the next free melodic channel in the sequence. Once all 15
+are occupied, it shares the starting channel.
 
 ### Auxiliary outputs
 
