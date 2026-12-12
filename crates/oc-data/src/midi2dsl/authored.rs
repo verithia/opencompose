@@ -112,6 +112,7 @@ pub fn authored_import_with_channels(
         // With no program change, use the owner's default instrument,
         // leaving the receiver's MIDI program unconfigured.
         let preset = format!("sound_{}", index + 1);
+        let mut params = vec![];
         project.presets.push(PresetDefinition {
             id: PresetId(id()),
             name: preset.clone(),
@@ -130,13 +131,24 @@ pub fn authored_import_with_channels(
                     root_note: None,
                 }
             } else {
+                let default = oc_dsl::instruments::default_preset_definition(&track.instrument)
+                    .ok_or("No default source for an unconfigured MIDI instrument")?;
+                for (key, v) in default.params {
+                    let ParamValue::Number(n) = v else {
+                        return Err(format!("Unsupported default instrument setting {key}"));
+                    };
+                    let path = oc_dsl::address::SchemaPath::new(
+                        key.split('.').map(String::from).collect(),
+                    )
+                    .map_err(|_| format!("Unsupported default instrument key {key}"))?;
+                    params.push((
+                        oc_dsl::address::ParameterIdentity::SchemaPath(path),
+                        Value::Number(n),
+                    ));
+                }
                 PresetSource::Device {
                     kind: DeviceKind::Builtin,
-                    plugin: Some(
-                        oc_dsl::instruments::default_patch_plugin(&track.instrument)
-                            .ok_or("No default source for an unconfigured MIDI instrument")?
-                            .into(),
-                    ),
+                    plugin: default.plugin,
                     program: None,
                     file: None,
                     root_note: None,
@@ -145,7 +157,7 @@ pub fn authored_import_with_channels(
             bend_range,
             create_from: None,
             state: None,
-            params: vec![],
+            params,
             effects: vec![],
         });
         tracks.push(Part {
@@ -225,6 +237,13 @@ pub fn authored_import_with_channels(
     let reopened = parse(&text).map_err(|e| e.to_string())?;
     if project != reopened || serialize(&reopened) != text {
         return Err("MIDI import cannot round-trip in clip notation".into());
+    }
+    if let Some(error) = reopened
+        .validate()
+        .into_iter()
+        .find(|f| f.severity() == validation::Severity::Error)
+    {
+        return Err(format!("{}: {error}. {}", error.code(), error.hint()));
     }
     reopened.schedule().map_err(|e| e.to_string())?;
     Ok((reopened, summary))

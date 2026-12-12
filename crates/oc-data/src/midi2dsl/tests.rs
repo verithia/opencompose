@@ -618,3 +618,33 @@ fn shared_dataset_bridge_groups_source_tracks_without_merging_channels_or_pedal_
     );
     assert_eq!(pedals, [(3, 90, 127), (3, 390, 0)]);
 }
+
+#[test]
+fn unconfigured_channels_reopen_the_complete_default_patch_with_indexed_controls() {
+    let imported = import(&fixture(
+        480,
+        Format::SingleTrack,
+        vec![vec![(0, on(2, 60, 96)), (480, off(2, 60))]],
+    ));
+    let document = authored_import(&imported).unwrap();
+    let source =
+        oc_dsl::instruments::default_preset_definition(&imported.project.tracks[0].instrument)
+            .unwrap();
+    let patch = &document.presets[0];
+    let settings = patch
+        .params
+        .iter()
+        .map(|(key, value)| {
+            let oc_dsl::authored::Value::Number(n) = value else {
+                panic!("Expected native setting")
+            };
+            (key.canonical_text(), ParamValue::Number(*n))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(settings, source.params);
+    assert!(settings.iter().any(|(key, _)| key.starts_with("mod.1.")));
+    assert!(matches!(
+        patch.source,
+        oc_dsl::authored::PresetSource::Device { program: None, .. }
+    ));
+}
