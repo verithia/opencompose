@@ -283,6 +283,10 @@ mod tests {
             let at = std::str::from_utf8(&bytes).unwrap_err().valid_up_to();
             let err = parse_bytes(&bytes, SourceLimits::default()).unwrap_err();
             assert_eq!(err.kind, DiagnosticKind::InvalidUtf8);
+            assert_eq!(err.code(), "authored.invalid_utf8");
+            assert_eq!(err.category(), validation::Category::Syntax);
+            assert_eq!(err.severity(), validation::Severity::Error);
+            assert!(err.hint().contains("UTF-8"));
             assert_eq!((err.span.start(), err.span.end()), (at, at));
         }
         let text = "@project \"🎵\"";

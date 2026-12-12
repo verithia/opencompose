@@ -69,7 +69,9 @@ impl EditSession<'_> {
         changed: Document<'_>,
     ) -> Option<Document<'a>> {
         let entry = &self.index[i];
-        let project = entry.owner.replace(&self.document.project, changed.project)?;
+        let project = entry
+            .owner
+            .replace(&self.document.project, changed.project)?;
         let fragment = changed.source;
         let old = &self.document.source;
         let delta = text.len() as isize - old.text.len() as isize;
@@ -114,7 +116,11 @@ impl EditSession<'_> {
         let mut lines = self.document.lines.clone();
         for (id, line) in lines.iter_mut().enumerate() {
             if (entry.before..entry.after).contains(&id) {
-                *line = shifted(text, changed.lines[id - entry.before], span.start() as isize);
+                *line = shifted(
+                    text,
+                    changed.lines[id - entry.before],
+                    span.start() as isize,
+                );
             } else if line.start() >= span.end() {
                 *line = shifted(text, *line, delta);
             }

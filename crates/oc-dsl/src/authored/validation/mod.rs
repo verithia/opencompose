@@ -68,6 +68,16 @@ impl Diagnostic {
         let (code, category, hint) = match &self.kind {
             D::Removed { replacement, .. } => ("authored.removed", Syntax, *replacement),
             D::Limit => ("authored.limit", Capacity, "Reduce source size or nesting."),
+            D::InvalidUtf8 => (
+                "authored.invalid_utf8",
+                Syntax,
+                "Save the document as valid UTF-8.",
+            ),
+            D::InvalidUtf16 => (
+                "authored.invalid_utf16",
+                Syntax,
+                "Use an ordered UTF-16 range on character boundaries in the previous document.",
+            ),
             D::Indentation => (
                 "authored.indentation",
                 Syntax,

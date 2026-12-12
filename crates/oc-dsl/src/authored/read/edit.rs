@@ -103,7 +103,9 @@ impl<'s> EditSession<'s> {
         replaced: Utf16Range,
     ) -> Result<EditSession<'a>, Diagnostic> {
         let source = &self.document.source;
-        let invalid = |byte| Issue(&source.text[byte..byte], D::InvalidUtf16).locate(source.text, &source.blocks);
+        let invalid = |byte| {
+            Issue(&source.text[byte..byte], D::InvalidUtf16).locate(source.text, &source.blocks)
+        };
         let byte = |point| source.map.byte_at(source.text, point).map_err(invalid);
         let start = byte(replaced.start)?;
         let end = byte(replaced.end)?;

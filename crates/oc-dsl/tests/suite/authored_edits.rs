@@ -18,6 +18,8 @@ fn same_as_reopen(doc: &Document<'_>, text: &str) {
         serde_json::to_vec(&doc.project).unwrap(),
         serde_json::to_vec(&full.project).unwrap()
     );
+    assert_eq!(doc.lines, full.lines);
+    assert_eq!(validate(doc), validate(&full));
     assert_eq!(doc.warnings, full.warnings);
     assert_eq!(doc.source.comments, full.source.comments);
     fn lines(a: &[Line<'_>], b: &[Line<'_>]) {
@@ -34,6 +36,7 @@ fn same_as_reopen(doc: &Document<'_>, text: &str) {
         .blocks
         .iter()
         .map(|line| line.span)
+        .chain(full.lines.iter().copied())
         .chain(full.source.comments.iter().copied())
         .chain(full.warnings.iter().map(|w| w.span))
     {
@@ -100,6 +103,50 @@ fn changed_length_keeps_ids_comments_warnings_and_later_edits_current() {
 }
 
 #[test]
+fn semantic_findings_follow_edited_and_shifted_owners() {
+    let original =
+        "@track row\r\n  clip: lost [0 - 4]\r\n@clip c\r\n  - key | preset: absent\r\n    C4 q";
+    let longer = original.replace("lost", "missing_clip");
+    let edited = longer.replace("absent", "missing_preset");
+    let initial = EditSession::open(original, Default::default()).unwrap();
+    let at = original.find("lost").unwrap();
+    let first = initial
+        .reparse(&longer, range(initial.document(), at, at + 4))
+        .unwrap();
+    let at = longer.find("absent").unwrap();
+    let next = first
+        .reparse(&edited, range(first.document(), at, at + 6))
+        .unwrap();
+    assert!(first.reparsed_block().is_some());
+    assert!(next.reparsed_block().is_some());
+    let broken = edited.replace("C4 q", "C4 0q");
+    let at = edited.find("C4 q").unwrap();
+    let error = next
+        .reparse(&broken, range(next.document(), at, at + 4))
+        .unwrap_err();
+    assert_eq!(error, parse_document(&broken).unwrap_err());
+    assert_eq!(error.subject.clip.as_deref(), Some("c"));
+    assert_eq!(error.subject.entry.as_deref(), Some("key"));
+    assert_eq!(error.span.text(&broken), Some("0q"));
+    for (snapshot, text, clip, preset) in [
+        (initial, original, "lost", "absent"),
+        (first, &longer, "missing_clip", "absent"),
+        (next, &edited, "missing_clip", "missing_preset"),
+    ] {
+        same_as_reopen(snapshot.document(), text);
+        let findings = validate(snapshot.document());
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].code(), "authored.missing_clip");
+        assert_eq!(
+            findings[0].span.unwrap().text(text).unwrap(),
+            format!("clip: {clip} [0 - 4]")
+        );
+        assert_eq!(findings[1].code(), "authored.missing_preset");
+        assert_eq!(findings[1].span.unwrap().text(text), Some(preset));
+    }
+}
+
+#[test]
 fn structural_and_clock_changes_rebind_the_document_atomically() {
     let session = EditSession::open(MIXED, SourceLimits::default()).unwrap();
     for (old, new) in [
@@ -149,6 +196,10 @@ fn utf16_rejects_split_surrogates_reversed_or_outside_offsets() {
             .reparse(MIXED, Utf16Range { start, end })
             .unwrap_err();
         assert_eq!(err.kind, DiagnosticKind::InvalidUtf16);
+        assert_eq!(err.code(), "authored.invalid_utf16");
+        assert_eq!(err.category(), validation::Category::Syntax);
+        assert_eq!(err.severity(), validation::Severity::Error);
+        assert!(err.hint().contains("UTF-16"));
         assert_eq!(err.span, ByteSpan::checked(MIXED, byte, byte).unwrap());
     }
 }
@@ -331,6 +382,59 @@ fn canonical_fractions_reopen_after_editing_a_large_tuplet_score() {
         assert!(snapshot.document().warnings.is_empty());
         stable_within_budget(snapshot.document(), total);
     }
+}
+
+#[test]
+fn canonical_hints_leave_room_for_a_located_semantic_warning() {
+    let mut text =
+        String::from("@preset p | source: builtin\n@clip c | length: 2q\n  - lead | preset: p\n");
+    text.push_str(&"    C4 q129:1\n".repeat(MAX_DIAGNOSTICS + 1));
+    let doc = parse_document(&text).unwrap();
+    assert!(doc.warnings.is_empty());
+    let saved = serialize(&doc.project);
+    let reopened = parse_document(&saved).unwrap();
+    assert_eq!(serialize(&reopened.project), saved);
+    assert_eq!(reopened.warnings.len(), MAX_AUTHORING_WARNINGS);
+    let summary = reopened.warnings.last().unwrap();
+    assert_eq!(
+        summary.kind,
+        oc_dsl::ParseWarningKind::Omitted {
+            count: MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS + 2
+        }
+    );
+    assert_eq!(summary.span.text(&saved), Some("1/129q"));
+    for source in [&doc, &reopened] {
+        let findings = validate(source);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code(), "authored.short_length");
+        assert_eq!(findings[0].severity(), validation::Severity::Warning);
+        assert_eq!(
+            findings[0].span.unwrap().text(source.source.text),
+            Some("2q")
+        );
+    }
+}
+
+#[test]
+fn semantic_overflow_after_summarized_hints_locates_the_first_excess() {
+    use std::fmt::Write;
+    let mut text = String::from("@preset p | source: builtin\n@clip c\n  - lead | preset: p\n");
+    text.push_str(&"    C4 1/129q\n".repeat(MAX_AUTHORING_WARNINGS + 1));
+    text.push_str("@track row\n");
+    for i in 0..MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS {
+        writeln!(text, "  clip: missing{i} [0 - 1]").unwrap();
+    }
+    let doc = parse_document(&text).unwrap();
+    let findings = validate(&doc);
+    assert_eq!(findings.len() + doc.warnings.len(), MAX_DIAGNOSTICS);
+    assert!(findings.iter().all(|f| f.code() == "authored.missing_clip"));
+    let extra = "clip: excess [0 - 1]";
+    let changed = format!("{text}  {extra}");
+    let full = parse_document(&changed).unwrap();
+    let findings = validate(&full);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].code(), "authored.limit");
+    assert_eq!(findings[0].span.unwrap().text(&changed), Some(extra));
 }
 
 #[test]
