@@ -134,7 +134,7 @@ fn authored_intervals_use_each_receiver_range_with_and_without_mpe() {
     for mpe in ["", "  mpe: {lower: 2-16, bend_range: 48}\n"] {
         for range in [2.0, 12.0, 2.5, 2.501] {
             let project = parsed_project(&format!(
-                "@project\n{mpe}@preset p | source: builtin, plugin: \"builtin.open_synth\", bend_range: {range}\n@track t | instrument: synth/lead, preset: p, ch: 2\n  @phrase p [1:1 - 2:1]\n    C4 q\n  automation: pitch_bend {{1:1=50ct, 1:2=0.5st, 1:3=-1.25st, 1:4=0ct}}\n"
+                "@project\n{mpe}@preset p | source: builtin, plugin: \"builtin.open_synth\", bend_range: {range}\n@track t | instrument: synth/lead, preset: p, ch: 2\n  @phrase p [1:1 - 2:1]\n    C4 w\n  automation: pitch_bend {{1:1=50ct, 1:2=0.5st, 1:3=-1.25st, 1:4=0ct}}\n"
             ));
             assert_receivers(&project, 1, range, &[0.5, 0.5, -1.25, 0.0]);
         }
@@ -1019,7 +1019,7 @@ fn export_detects_cross_track_wheel_sharing_on_note_and_phrase_overrides() {
 }
 
 #[test]
-fn default_channel_mpe_append_keeps_track_wheels_and_member_notes_distinct() {
+fn default_channel_mpe_append_routes_both_phrases_to_the_sounding_member() {
     let base = parsed_project(
         "@project\n  mpe: {lower: 2-16, bend_range: 48}\n@preset p | source: builtin, plugin: \"builtin.open_synth\", bend_range: 12\n@track t | instrument: synth/lead, preset: p\n  @phrase intro [1:1 - 1:2]\n    C4 q\n  automation: pitch_bend {1:1=-8st}\n",
     );
@@ -1040,11 +1040,12 @@ fn default_channel_mpe_append_keeps_track_wheels_and_member_notes_distinct() {
     }
     assert_eq!(notes, [(1, 60), (1, 62)]);
     assert_eq!(notes, releases);
-    // Track wheels still target the track channel. These values alone do
-    // not establish an audible interval on an automatically chosen member.
     assert_eq!(wheels.len(), 3);
     for ((channel, value), expected) in wheels.into_iter().zip([-8.0, 1.5, -1.5]) {
-        assert_eq!(channel, 0);
+        assert_eq!(channel, notes[0].0);
         assert_pitch(value, 48.0, expected);
     }
 }
+
+#[path = "midi_member_bends.rs"]
+mod member;

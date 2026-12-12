@@ -80,6 +80,7 @@ pub(super) fn interpret_phrase(
     subdivision: oc_dsl::ast::SwingSubdivision,
     hairpin_cc11: bool,
     section_flags: &[super::section::SectionFlag],
+    member_bends: &mut Option<MemberBends>,
     events: &mut Vec<MidiEvent>,
 ) -> Result<(), String> {
     let notes = super::gliss::expand(&phrase.events, context)?;
@@ -278,6 +279,7 @@ pub(super) fn interpret_phrase(
             emit_note_expression_events(
                 note_event,
                 (curve_on_index, curve_off_index),
+                member_bends,
                 identified,
                 note_channel,
                 note,
@@ -594,6 +596,7 @@ pub(super) fn interpret_pattern_def(
     swing: Option<f64>,
     subdivision: oc_dsl::ast::SwingSubdivision,
     section_flags: &[super::section::SectionFlag],
+    member_bends: &mut Option<MemberBends>,
     events: &mut Vec<MidiEvent>,
 ) -> Result<(), String> {
     // A looped placement may not render more repeats than a whole song holds.
@@ -798,6 +801,7 @@ pub(super) fn interpret_pattern_def(
                 emit_note_expression_events(
                     effective,
                     (curve_on_index, curve_off_index),
+                    member_bends,
                     identified,
                     note_channel,
                     note,

@@ -370,6 +370,8 @@ automation: filter.resonance [3:1 - 5:1] muted {3:1=20%, 5:1=60%}
 
 通道名称选择轨道乐器能理解的控制。`volume` 和 `pan` 总是映射到 MIDI CC。其他 General MIDI 控制（`modulation`、`expression`、`sustain`、`resonance`、`brightness`、`pressure`）取决于乐器的控制配置。每个 `pitch_bend` 点都必须带 `ct` 或 `st` 单位，包括 `0ct`。格式化时统一写成音分。预设范围限制所写的音程。播放时，OpenSynth 按音色实际生效的灵敏度换算弯音轮值。工程启用 MPE 时，轨道 `engine_params` 中的 `mpe.bend_range` 优先于工程范围。
 
+乐器的弯音曲线跟随自动分配 MPE 成员通道的音符。新音符从曲线当前保持的音程开始。移动曲线会改变每个正在发声的成员，同时保留各音符自身的弯音和颤音。例如，曲线为 `6st` 时，普通音符升高 600 音分，带有 `bend=50ct` 的音符升高 650 音分。释放其中一个音符不会改变另一个音符的弯音。显式指定 `ch=` 的音符和原始 MIDI 指令保留各自的目标通道。若音程之和超出接收端范围，或同一成员通道上重叠的音符需要独立的弯音轮，系统会拒绝播放。
+
 在内置合成器轨道上，校验会拒绝这套词汇之外的名称，并列出可用的名称。在其他乐器上，配置中没有的名称不产生任何事件。
 
 内置合成器的音色补丁参数只能以 `pluginparam_<hex>` 形式作为控制通道，名称是参数名字节的十六进制：`pluginparam_66696c7465722e6375746f6666` 就是 `filter.cutoff`。在预设中声明 `control_cutoff_param: "filter.cutoff"`，即可为该参数提供可读的通道名 `cutoff`。

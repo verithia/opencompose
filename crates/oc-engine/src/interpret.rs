@@ -12,6 +12,7 @@ mod articulation;
 mod automation;
 mod gliss;
 mod mapping;
+mod member_bends;
 mod params;
 mod pattern;
 mod section;
@@ -23,6 +24,7 @@ use self::articulation::*;
 use self::automation::*;
 use self::gliss::*;
 use self::mapping::*;
+use self::member_bends::MemberBends;
 use self::params::*;
 use self::pattern::*;
 
@@ -267,6 +269,8 @@ fn try_interpret_with_setup(
             });
         }
 
+        let mut member_bends = MemberBends::prepare(track, &clock, settings, &profile)?;
+
         // Process phrases
         let hairpin_cc11 = oc_dsl::dynamics::track_uses_expression_cc11(project, track);
         for phrase in &track.phrases {
@@ -290,6 +294,7 @@ fn try_interpret_with_setup(
                 project.properties.swing_subdivision,
                 hairpin_cc11,
                 &section_flags,
+                &mut member_bends,
                 &mut events,
             )?;
         }
@@ -334,6 +339,7 @@ fn try_interpret_with_setup(
                     pat_def.swing.or(project_swing),
                     project.properties.swing_subdivision,
                     &section_flags,
+                    &mut member_bends,
                     &mut events,
                 )?;
             }
@@ -360,6 +366,7 @@ fn try_interpret_with_setup(
                 inline.swing.or(project_swing),
                 project.properties.swing_subdivision,
                 &section_flags,
+                &mut member_bends,
                 &mut events,
             )?;
         }
@@ -374,6 +381,10 @@ fn try_interpret_with_setup(
             builtin: normalization.builtin,
             recalibrate_legacy: normalization.recalibrate_legacy,
         };
+        let routed_bends = member_bends.is_some();
+        if let Some(bends) = member_bends {
+            bends.emit(track_idx, settings.pitch_bend_range, &mut events)?;
+        }
         interpret_automation(
             track,
             AutomationContext {
@@ -383,6 +394,7 @@ fn try_interpret_with_setup(
                 settings,
                 profile: &profile,
                 synth_lanes,
+                routed_bends,
             },
             &mut events,
         )?;

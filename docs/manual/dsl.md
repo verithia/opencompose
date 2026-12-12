@@ -555,6 +555,15 @@ the patch's effective sensitivity to encode the wheel. With project MPE
 enabled, a track's `engine_params` setting for `mpe.bend_range` takes
 precedence over the project range.
 
+An instrument's pitch lane follows its automatically assigned MPE notes.
+A new note starts with the held interval. Moving the lane changes every
+active member while retaining each note's own bend and vibrato. For example,
+a `6st` lane raises a plain note by 600 cents and a note with `bend=50ct`
+by 650 cents. Releasing one leaves the other unchanged. A note with an
+explicit `ch=` and a raw MIDI command keep their own destinations.
+Playback refuses a combined interval outside the receiver's range or
+overlapping notes that need independent wheels on one member.
+
 On a built-in synth track, validation refuses a name outside that vocabulary and
 lists the names that work. On other instruments, a name the profile does not
 cover produces no events.

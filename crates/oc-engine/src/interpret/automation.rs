@@ -42,7 +42,7 @@ fn lane_span_in<T: PartialOrd>(
     Ok(Some((start, end)))
 }
 
-fn lane_points<'a>(
+pub(super) fn lane_points<'a>(
     lane: &'a AutomationLane,
     clock: &oc_dsl::timing::ProjectClock,
     sample_rate: u32,
@@ -101,6 +101,7 @@ pub(super) struct AutomationContext<'a> {
     pub settings: &'a InterpretSettings,
     pub profile: &'a InstrumentProfile,
     pub synth_lanes: SynthLanes,
+    pub routed_bends: bool,
 }
 
 pub(super) fn interpret_automation(
@@ -115,6 +116,7 @@ pub(super) fn interpret_automation(
         settings,
         profile,
         synth_lanes,
+        routed_bends,
     } = context;
     let normalization = crate::automation::PatchNormalization {
         builtin: synth_lanes.builtin,
@@ -211,7 +213,7 @@ pub(super) fn interpret_automation(
                         track_index,
                     });
                 }
-            } else if oc_dsl::automation::is_pitch_bend_lane(&lane.param) {
+            } else if !routed_bends && oc_dsl::automation::is_pitch_bend_lane(&lane.param) {
                 let value = oc_dsl::controller::BendInterval::from_point(&point.value)
                     .and_then(|interval| interval.to_wire(settings.pitch_bend_range))
                     .map_err(|reason| {
