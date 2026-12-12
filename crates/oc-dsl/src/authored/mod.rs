@@ -1,0 +1,615 @@
+//! Authored clip documents. This API accepts only the clip grammar.
+//! The score adapter in the crate root remains a separate entry point.
+//! A source tree owns syntax provenance. Canonical output reads the typed
+//! project, so source text cannot override edits.
+
+use crate::{
+    address::{
+        Address, ControlTapAddress, ParameterIdentity, RouteDestination, RouteScope, RouteTap,
+    },
+    ast::{
+        ControllerKind, CreateFrom, Curve, Dynamics, EffectType, ExportSettings, KeyPoint,
+        KeySignature, LaneMode, LinkFormula, Pitch, SwingSubdivision, TempoPoint, TimeSigPoint,
+        TimeSignature, VocalSnapPolicy, VocalTarget, VocalVibratoMode,
+    },
+    position::Position,
+    units::{ExactDecimal, Rational},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub use crate::address::OutputSelector;
+
+macro_rules! identities {
+    ($($name:ident),+) => {$(
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+        pub struct $name(pub u64);
+    )+}
+}
+
+identities!(
+    TrackId,
+    ClipId,
+    PlacementId,
+    GroupId,
+    InstrumentId,
+    OutputConfigurationId,
+    PresetId,
+    BusId,
+    EffectId,
+    PointId,
+    EventId
+);
+
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    pub revision: u64,
+    pub version: Option<String>,
+    pub name: Option<String>,
+    pub clock: ProjectClockSpec,
+    pub export: Option<ExportSettings>,
+    pub sections: Vec<Section>,
+    pub markers: Vec<Marker>,
+    pub clips: Vec<ClipDefinition>,
+    pub tracks: Vec<TrackRow>,
+    pub placement_groups: Vec<PlacementGroup>,
+    pub presets: Vec<PresetDefinition>,
+    pub buses: Vec<Bus>,
+    pub master: Option<Master>,
+    pub controls: ControlDefinitions,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectClockSpec {
+    pub tempo: Option<f64>,
+    pub time_signature: Option<TimeSignature>,
+    pub key: Option<KeySignature>,
+    pub swing: Option<f64>,
+    pub swing_subdivision: Option<SwingSubdivision>,
+    pub tempo_map: Vec<TempoPoint>,
+    pub time_sig_map: Vec<TimeSigPoint>,
+    pub key_map: Vec<KeyPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Section {
+    pub name: String,
+    pub pass: ProjectRange,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Marker {
+    pub name: String,
+    pub position: Position,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRange {
+    pub start: Position,
+    pub end: Position,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackRow {
+    pub id: TrackId,
+    pub name: String,
+    pub color: Option<String>,
+    pub muted: bool,
+    pub placements: Vec<Placement>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    pub id: PlacementId,
+    pub name: Option<String>,
+    pub content: PlacedContent,
+    pub pass: ProjectRange,
+    pub offset: Option<ClipOffset>,
+    pub loop_length: Option<PlaybackLength>,
+    pub fades: BoundaryFades,
+    pub trim: Option<Level>,
+    pub take_group: Option<String>,
+    pub take: Option<u32>,
+    pub stereo_offset: Option<ExactDecimal>,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum PlacedContent {
+    Shared(ClipReference),
+    Inline(Box<ClipDefinition>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipReference {
+    pub name: String,
+    /// An unresolved symbol stays editable until project validation.
+    pub id: Option<ClipId>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ClipOffset {
+    Quarters(Rational),
+    Seconds(ExactDecimal),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum PlaybackLength {
+    Quarters(Rational),
+    Seconds(ExactDecimal),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundaryFades {
+    pub fade_in: Option<ClipOffset>,
+    pub fade_out: Option<ClipOffset>,
+    pub fade_in_curve: Option<Bezier>,
+    pub fade_out_curve: Option<Bezier>,
+    pub crossfade: Option<ClipOffset>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bezier(pub [f64; 4]);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementGroup {
+    pub id: GroupId,
+    pub name: String,
+    pub members: Vec<PlacementId>,
+    pub linked_operations: BTreeSet<GroupOperation>,
+}
+
+#[derive(Copy, Eq, PartialOrd, Ord, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum GroupOperation {
+    Selection,
+    Move,
+    Duplicate,
+    Range,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipDefinition {
+    pub id: ClipId,
+    pub name: String,
+    pub color: Option<String>,
+    pub authored_length: Option<Rational>,
+    pub content: ClipContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ClipContent {
+    Instrument(InstrumentClip),
+    Sample(Box<SampleClip>),
+    Automation(Box<AutomationClip>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstrumentClip {
+    pub step: StepMode,
+    pub instruments: Vec<InstrumentDefinition>,
+    pub outputs: Vec<ExplicitOutputConfiguration>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum StepMode {
+    Follow,
+    Fixed(Rational),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstrumentDefinition {
+    pub id: InstrumentId,
+    pub name: String,
+    pub preset: String,
+    pub midi_channel: Option<MidiChannel>,
+    pub transpose: Option<Interval>,
+    /// Declaration order is also the tie-breaker for simultaneous controllers and notes.
+    pub events: Vec<InstrumentEvent>,
+    pub main_mix: Option<OutputMix>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
+#[serde(deny_unknown_fields)]
+pub struct MidiChannel(u8);
+
+impl TryFrom<u8> for MidiChannel {
+    type Error = &'static str;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        crate::midi::is_channel(value)
+            .then_some(Self(value))
+            .ok_or("invalid public MIDI channel")
+    }
+}
+impl MidiChannel {
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Interval {
+    pub semitones: f64,
+    pub cents: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstrumentEvent {
+    pub id: EventId,
+    pub position: Option<Position>,
+    pub channel: Option<MidiChannel>,
+    pub kind: EventKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum EventKind {
+    Notes {
+        pitches: Vec<Pitch>,
+        performance: Performance,
+    },
+    Hits {
+        pads: Vec<String>,
+        performance: Performance,
+    },
+    Rest {
+        duration: Option<Rational>,
+    },
+    Controller(ControllerKind),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Performance {
+    pub duration: Option<Rational>,
+    pub dynamics: Option<Dynamics>,
+    pub velocity: Option<u8>,
+    pub articulation: Option<String>,
+    pub bend: Option<Value>,
+    pub expression: Vec<Expression>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expression {
+    pub parameter: String,
+    pub from: Value,
+    pub to: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplicitOutputConfiguration {
+    pub id: OutputConfigurationId,
+    pub instrument: InstrumentId,
+    pub selector: OutputSelector,
+    pub mix: OutputMix,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputMix {
+    pub gain: Option<Level>,
+    pub pan: Option<f64>,
+    pub routes: AuthoredRoutes,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum AuthoredRoutes {
+    #[default]
+    Omitted,
+    Explicit(Vec<Route>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub destination: RouteDestination,
+    pub level: Option<Level>,
+    pub pan: Option<f64>,
+    pub tap: Option<RouteTap>,
+    pub scope: Option<RouteScope>,
+    pub layout: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Level {
+    Db(f64),
+    Percent(f64),
+    Silence,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SampleClip {
+    pub sample: String,
+    pub source_range: Option<SourceRange>,
+    pub mix: OutputMix,
+    pub gain: Option<Level>,
+    pub gain_envelope: Vec<GainPoint>,
+    pub speed: Option<f64>,
+    pub stretch: Option<f64>,
+    pub reverse: Option<bool>,
+    pub invert: Option<bool>,
+    pub warp: Vec<WarpPoint>,
+    pub pitch: Option<Interval>,
+    pub keep_pitch: Option<bool>,
+    pub tempo_follow: Option<bool>,
+    pub source_tempo: Option<f64>,
+    pub formant: Option<f64>,
+    pub preserve_formants: Option<bool>,
+    pub bypass_processing: Option<bool>,
+    pub tune: Option<Tune>,
+    pub harmonies: Vec<Harmony>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRange {
+    pub start: ExactDecimal,
+    pub end: ExactDecimal,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GainPoint {
+    pub at: ExactDecimal,
+    pub level: Level,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarpPoint {
+    pub source: ExactDecimal,
+    pub destination: ExactDecimal,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tune {
+    pub scale: Option<Scale>,
+    pub snap: Option<VocalSnapPolicy>,
+    pub reference: Option<String>,
+    pub cap: Option<f64>,
+    pub window: Option<f64>,
+    pub max_move: Option<ExactDecimal>,
+    pub settings: TuneSettings,
+    pub notes: Vec<TuneNote>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Scale {
+    Inherit,
+    Key(KeySignature),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuneSettings {
+    pub amount: Option<f64>,
+    pub retune: Option<ExactDecimal>,
+    pub formant: Option<f64>,
+    pub vibrato: Option<VocalVibratoMode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuneNote {
+    pub at: ExactDecimal,
+    pub target: Option<VocalTarget>,
+    pub settings: TuneSettings,
+    pub start: Option<ExactDecimal>,
+    pub length: Option<f64>,
+    pub bypass: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Harmony {
+    pub interval: i32,
+    pub vol: Option<Level>,
+    pub pan: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationClip {
+    pub target: Address,
+    pub step: StepMode,
+    pub smoothing: Option<ExactDecimal>,
+    pub hold: bool,
+    pub mode: Option<LaneMode>,
+    pub period: Option<PlaybackLength>,
+    pub amount: Option<Value>,
+    pub points: Vec<AutomationPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationPoint {
+    pub id: PointId,
+    pub position: Option<Position>,
+    pub value: Value,
+    pub curve: Option<Curve>,
+    pub curvature: Option<f64>,
+    pub tension: Option<f64>,
+    pub bezier: Option<Bezier>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Value {
+    Number(f64),
+    Level(Level),
+    Hertz(f64),
+    Kilohertz(f64),
+    Seconds(ExactDecimal),
+    Semitones(f64),
+    Cents(f64),
+    TruePeak(f64),
+    Bool(bool),
+    Symbol(String),
+    Text(String),
+    Ratio(f64, f64),
+    Band { gain: Level, frequency: Box<Value> },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresetDefinition {
+    pub id: PresetId,
+    pub name: String,
+    pub source: PresetSource,
+    pub create_from: Option<CreateFrom>,
+    pub state: Option<String>,
+    pub bend_range: Option<f64>,
+    pub params: Vec<(ParameterIdentity, Value)>,
+    pub effects: Vec<OutputEffects>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum PresetSource {
+    Device {
+        kind: DeviceKind,
+        plugin: Option<String>,
+        program: Option<u8>,
+        file: Option<String>,
+        root_note: Option<Pitch>,
+    },
+    Kit {
+        max_voices: Option<u32>,
+        pads: Vec<Pad>,
+        layers: Vec<Layer>,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum DeviceKind {
+    Builtin,
+    Soundfont,
+    Sample,
+    Clap,
+    Vst3,
+    Vst2,
+    Au,
+    Lv2,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pad {
+    pub name: String,
+    pub note: Pitch,
+    pub gain: Option<Level>,
+    pub decay: Option<ExactDecimal>,
+    pub one_shot: Option<bool>,
+    pub choke: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer {
+    pub pad: String,
+    pub low: u8,
+    pub high: u8,
+    pub sample: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputEffects {
+    pub selector: OutputSelector,
+    pub chain: Vec<Effect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Effect {
+    pub id: EffectId,
+    pub label: Option<String>,
+    pub device: EffectType,
+    pub attributes: Vec<(ParameterIdentity, Value)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bus {
+    pub id: BusId,
+    pub name: String,
+    pub muted: bool,
+    pub mix: OutputMix,
+    pub effects: Vec<Effect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Master {
+    pub gain: Option<Level>,
+    pub loudness: Option<f64>,
+    pub effects: Vec<Effect>,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlDefinitions {
+    pub sources: Vec<ControlSource>,
+    pub links: Vec<ControlLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlSource {
+    pub name: String,
+    pub from: ControlTapAddress,
+    pub attack: Option<ExactDecimal>,
+    pub release: Option<ExactDecimal>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlLink {
+    pub name: String,
+    pub from: String,
+    pub targets: Vec<LinkTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkTarget {
+    pub target: Address,
+    pub formula: LinkFormula,
+    pub amount: Option<Value>,
+    pub smoothing: Option<ExactDecimal>,
+}
+
+mod resolve;
+pub use resolve::*;

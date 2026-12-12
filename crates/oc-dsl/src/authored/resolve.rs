@@ -1,0 +1,187 @@
+//! Context-free queries leave the document's omissions intact.
+use super::*;
+use crate::address::{OutputPortDeclaration, OutputSelectorError, resolve_output_selector};
+use crate::units::UnitError;
+
+#[derive(Debug, PartialEq)]
+pub enum Extent {
+    Musical(Rational),
+    Seconds(Rational),
+    /// Original media duration is required.
+    Media,
+    /// An elapsed position, tempo-follow or warp needs a playback clock.
+    PlacementDependent,
+}
+
+impl ClipDefinition {
+    pub fn extent(&self) -> Result<Extent, UnitError> {
+        if let Some(length) = self.authored_length {
+            return Ok(Extent::Musical(length));
+        }
+        let mut latest = Rational::zero();
+        match &self.content {
+            ClipContent::Sample(sample) => {
+                if sample.tempo_follow == Some(true) || !sample.warp.is_empty() {
+                    return Ok(Extent::PlacementDependent);
+                }
+                let Some(range) = &sample.source_range else {
+                    return Ok(Extent::Media);
+                };
+                let duration = range.end.checked_sub(range.start)?.to_rational()?;
+                let speed = Rational::parse_decimal(&sample.speed.unwrap_or(1.0).to_string())?;
+                let stretch = Rational::parse_decimal(&sample.stretch.unwrap_or(1.0).to_string())?;
+                return Ok(Extent::Seconds(
+                    duration.checked_mul(stretch)?.checked_div(speed)?,
+                ));
+            }
+            ClipContent::Instrument(clip) => {
+                for instrument in &clip.instruments {
+                    let mut cursor = Rational::zero();
+                    for event in &instrument.events {
+                        let Some(start) = local_start(event.position.as_ref(), cursor) else {
+                            return Ok(Extent::PlacementDependent);
+                        };
+                        let duration = match &event.kind {
+                            EventKind::Notes { performance, .. }
+                            | EventKind::Hits { performance, .. } => performance.duration,
+                            EventKind::Rest { duration } => *duration,
+                            EventKind::Controller(_) => {
+                                cursor = advance(clip.step, start, start)?;
+                                continue;
+                            }
+                        };
+                        let end = start.checked_add(duration.unwrap_or(Rational::from_i128(1)))?;
+                        latest = latest.max(end);
+                        cursor = advance(clip.step, start, end)?;
+                    }
+                }
+            }
+            ClipContent::Automation(clip) => {
+                let mut cursor = Rational::zero();
+                for point in &clip.points {
+                    let Some(start) = local_start(point.position.as_ref(), cursor) else {
+                        return Ok(Extent::PlacementDependent);
+                    };
+                    latest = latest.max(start);
+                    cursor = advance(clip.step, start, start)?;
+                }
+            }
+        }
+        Ok(Extent::Musical(latest))
+    }
+}
+
+fn local_start(position: Option<&Position>, cursor: Rational) -> Option<Rational> {
+    match position {
+        None => Some(cursor),
+        Some(pos) => pos
+            .exact()
+            .filter(|e| !e.has_time && !e.anchored)
+            .map(|e| e.musical),
+    }
+}
+fn advance(step: StepMode, start: Rational, end: Rational) -> Result<Rational, UnitError> {
+    match step {
+        StepMode::Follow => Ok(end),
+        StepMode::Fixed(length) => start.checked_add(length),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SelectedOutput<'a> {
+    pub port: u32,
+    /// Absent for the implicit unity main.
+    pub mix: Option<&'a OutputMix>,
+}
+
+impl SelectedOutput<'_> {
+    pub fn defaults_to_master(&self) -> bool {
+        matches!(
+            self.mix.map(|m| &m.routes),
+            None | Some(AuthoredRoutes::Omitted)
+        )
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum OutputError {
+    MissingInstrument(InstrumentId),
+    Selector(OutputSelectorError),
+    MainEntry(OutputSelector),
+    Duplicate {
+        port: u32,
+        first: OutputSelector,
+        second: OutputSelector,
+    },
+}
+
+impl InstrumentClip {
+    /// Only an instrument's declarations select ports. Preset insert chains
+    /// contribute no routing edges, even when they target another output.
+    pub fn selected_outputs(
+        &self,
+        id: InstrumentId,
+        ports: &[OutputPortDeclaration],
+    ) -> Result<Vec<SelectedOutput<'_>>, OutputError> {
+        let declaration = self
+            .instruments
+            .iter()
+            .find(|d| d.id == id)
+            .ok_or(OutputError::MissingInstrument(id))?;
+        let mut selected = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        for output in self.outputs.iter().filter(|o| o.instrument == id) {
+            let port =
+                resolve_output_selector(&output.selector, ports).map_err(OutputError::Selector)?;
+            if port == 1 {
+                return Err(OutputError::MainEntry(output.selector.clone()));
+            }
+            if let Some(first) = seen.insert(port, output.selector.clone()) {
+                return Err(OutputError::Duplicate {
+                    port,
+                    first,
+                    second: output.selector.clone(),
+                });
+            }
+            selected.push(SelectedOutput {
+                port,
+                mix: Some(&output.mix),
+            });
+        }
+        if selected.is_empty() || declaration.main_mix.is_some() {
+            selected.insert(
+                0,
+                SelectedOutput {
+                    port: 1,
+                    mix: declaration.main_mix.as_ref(),
+                },
+            );
+        }
+        Ok(selected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn midi_channels_are_checked_on_json_input() {
+        for input in [0, 1, 16, 17] {
+            let channel = serde_json::from_str::<MidiChannel>(&input.to_string());
+            assert_eq!(
+                channel.ok().map(MidiChannel::get),
+                crate::midi::is_channel(input).then_some(input)
+            );
+        }
+    }
+    #[test]
+    fn row_json_refuses_sound_and_preview_state() {
+        for field in ["preset", "effects", "routes", "solo"] {
+            let mut row =
+                serde_json::json!({"id":1,"name":"A","color":null,"muted":false,"placements":[]});
+            assert!(serde_json::from_value::<TrackRow>(row.clone()).is_ok());
+            row[field] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<TrackRow>(row).is_err());
+        }
+    }
+}

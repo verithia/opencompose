@@ -38,6 +38,7 @@ pub mod address;
 pub mod ai;
 pub mod arrangement;
 pub mod ast;
+pub mod authored;
 pub mod automation;
 pub mod automation_normalization;
 pub mod change;
