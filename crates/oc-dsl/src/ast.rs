@@ -2866,30 +2866,51 @@ impl ControlLinkSource {
     }
 }
 
-/// How one target maps the control value to a normalized parameter value.
-///
-/// Every mapping is a documented curve over a fixed input domain, so a target's
-/// response does not depend on which control feeds it. The formula says whether
-/// it reads the control's normalized 0..1 position or its raw 0..127 value.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-pub enum LinkFormula {
+// Keep the public array type and derive its length, order and spellings from
+// the same declaration as the enum. Every variant must be reachable by name.
+macro_rules! link_formulas {
+    ($($(#[$attr:meta])* $variant:ident => $name:literal),+ $(,)?) => {
+        /// How one target maps a normalized position or a raw MIDI value.
+        #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+        #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+        pub enum LinkFormula {
+            $(
+                $(#[$attr])*
+                #[serde(rename = $name)]
+                $variant,
+            )+
+        }
+
+        impl LinkFormula {
+            /// Every formula, in menu order.
+            pub const ALL: [Self; [$($name),+].len()] = [$(Self::$variant),+];
+
+            /// Canonical DSL spelling.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+        }
+    };
+}
+
+link_formulas! {
     /// `y = x` over the normalized 0..1 position.
     #[default]
-    Linear,
+    Linear => "linear",
     /// `y = 1 - x` over the normalized 0..1 position.
-    #[serde(rename = "inverse", alias = "inverted")]
-    Inverted,
+    #[serde(alias = "inverted")]
+    Inverted => "inverse",
     /// `y = x^2`, an ease-in that leaves the low end fine-grained.
-    Exponential,
+    Exponential => "exponential",
     /// `y = sqrt(x)`, an ease-out that leaves the high end fine-grained.
-    Logarithmic,
+    Logarithmic => "logarithmic",
     /// `y = raw / 127`, the scaler from a 0..127 controller to 0..1.
-    MidiUnit,
+    MidiUnit => "midi_unit",
     /// Triangle over 0..127 with the top at 64: `raw/64` below the detent,
     /// `(127 - raw)/63` above it. Both ends map to 0.
-    MidiCentered,
+    MidiCentered => "midi_centered",
 }
 
 /// Which value a formula consumes.
@@ -2902,28 +2923,6 @@ pub enum LinkFormulaInput {
 }
 
 impl LinkFormula {
-    /// Every formula, in menu order.
-    pub const ALL: [LinkFormula; 6] = [
-        LinkFormula::Linear,
-        LinkFormula::Inverted,
-        LinkFormula::Exponential,
-        LinkFormula::Logarithmic,
-        LinkFormula::MidiUnit,
-        LinkFormula::MidiCentered,
-    ];
-
-    /// Canonical DSL spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LinkFormula::Linear => "linear",
-            LinkFormula::Inverted => "inverse",
-            LinkFormula::Exponential => "exponential",
-            LinkFormula::Logarithmic => "logarithmic",
-            LinkFormula::MidiUnit => "midi_unit",
-            LinkFormula::MidiCentered => "midi_centered",
-        }
-    }
-
     /// Whether this formula reads the normalized 0..1 position or the raw 7-bit
     /// controller value.
     pub fn input(self) -> LinkFormulaInput {

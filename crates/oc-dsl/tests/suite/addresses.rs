@@ -534,32 +534,24 @@ fn undefined_and_replaced_forms_are_refused_with_typed_errors() {
     assert!(message.contains("control_link_formula"), "{message}");
 }
 
-fn link_formula_variant_name(formula: LinkFormula) -> &'static str {
-    match formula {
-        LinkFormula::Linear => "linear",
-        LinkFormula::Inverted => "inverse",
-        LinkFormula::Exponential => "exponential",
-        LinkFormula::Logarithmic => "logarithmic",
-        LinkFormula::MidiUnit => "midi_unit",
-        LinkFormula::MidiCentered => "midi_centered",
-    }
-}
-
 #[test]
 fn link_formula_wire_names_match_the_gui_catalog_fixture() {
     let fixture: Vec<String> =
         serde_json::from_str(include_str!("../fixtures/link-formulas.json")).unwrap();
-    let wire_names: Vec<String> = LinkFormula::ALL
-        .iter()
-        .map(|&formula| {
-            assert_eq!(
-                serde_json::to_value(formula).unwrap(),
-                serde_json::json!(link_formula_variant_name(formula))
-            );
-            link_formula_variant_name(formula).to_string()
-        })
-        .collect();
-    assert_eq!(fixture, wire_names);
+    assert_eq!(fixture.len(), LinkFormula::ALL.len());
+    for (formula, name) in LinkFormula::ALL.into_iter().zip(fixture) {
+        assert_eq!(formula.as_str(), name);
+        assert_eq!(name.parse::<LinkFormula>().unwrap(), formula);
+        assert_eq!(serde_json::to_value(formula).unwrap(), name);
+        let source = format!(
+            "@project\n@track t | instrument: synth/lead\n@control_link l | from: cc(74)\n  -> track: t, param: filter.cutoff, formula: {name}\n"
+        );
+        let (project, _) = semantic_round_trip(&source);
+        assert_eq!(
+            project.properties.control_links[0].targets[0].formula,
+            formula
+        );
+    }
 }
 
 #[test]
