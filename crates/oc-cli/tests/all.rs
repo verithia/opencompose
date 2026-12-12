@@ -36,3 +36,11 @@ pub fn ocp() -> Command {
         );
     command
 }
+
+/// Score-only engine fixtures enter the CLI as explicit playback snapshots.
+fn snapshot(source: &str) -> Vec<u8> {
+    oc_dsl::diff::compressed::encode_project(&oc_dsl::parse(source).unwrap()).unwrap()
+}
+
+#[path = "suite/authored.rs"]
+mod authored;

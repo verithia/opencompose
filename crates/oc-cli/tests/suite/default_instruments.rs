@@ -22,11 +22,13 @@ fn bare_project(dir: &Path) -> PathBuf {
     let source = dir.join("bare.ocp");
     std::fs::write(
         &source,
-        "@ocp \"0.2.0\"\n@project \"keys\"\n  tempo: 120\n  time_signature: 4/4\n\
+        crate::snapshot(
+            "@ocp \"0.2.0\"\n@project \"keys\"\n  tempo: 120\n  time_signature: 4/4\n\
 @track keys | instrument: piano/acoustic_grand\n\
   @phrase line [1:1 - 3:1]\n\
     C4 q mf\n    E4 q mf\n    G4 q mf\n    C5 q mf\n\
     G4 q mf\n    E4 q mf\n    C4 q mf\n    G3 q mf\n",
+        ),
     )
     .unwrap();
     source
@@ -88,7 +90,9 @@ fn a_hand_written_bare_track_renders_through_its_default() {
     let source = bare_project(&dir);
 
     // `fmt` is a formatting pass: it must leave the document as written.
-    let formatted = run(&["fmt", source.to_str().unwrap()]);
+    let editable = dir.join("editable.ocp");
+    std::fs::write(&editable,"@preset piano | source: soundfont\n@track keys\n  @clip line [1:1 - 2:1]\n    - i | preset: piano\n      C4 q mf\n").unwrap();
+    let formatted = run(&["fmt", editable.to_str().unwrap()]);
     assert!(
         formatted.status.success(),
         "fmt failed: {}",
@@ -135,7 +139,7 @@ fn an_explicit_soundfont_wins_over_the_injected_default() {
     let explicit = dir.join("explicit.ocp");
     std::fs::write(
         &explicit,
-        format!(
+        crate::snapshot(&format!(
             "@ocp \"0.2.0\"\n@project \"keys\"\n  tempo: 120\n  time_signature: 4/4\n\
 @preset grand\n  file: \"{}\"\n\
 @track keys | preset: grand, instrument: piano/acoustic_grand\n\
@@ -143,7 +147,7 @@ fn an_explicit_soundfont_wins_over_the_injected_default() {
     C4 q mf\n    E4 q mf\n    G4 q mf\n    C5 q mf\n\
     G4 q mf\n    E4 q mf\n    C4 q mf\n    G3 q mf\n",
             font.display()
-        ),
+        )),
     )
     .unwrap();
     let declared = render(&dir, &explicit, "declared.wav", Some(&font));
@@ -161,13 +165,24 @@ fn an_explicit_preset_still_wins_over_soundfont() {
     let source = dir.join("mine.ocp");
     std::fs::write(
         &source,
-        "@ocp \"0.2.0\"\n@project \"mine\"\n  tempo: 120\n  time_signature: 4/4\n\
-@preset mine\n  source: builtin\n  plugin: \"builtin.open_synth\"\n\
-  params: {osc.a.waveform: 3, osc.a.level: 0.5, amp.attack: 0.01s, amp.sustain: 0.8, output.gain: 0.8}\n\
-@track keys | preset: mine, instrument: piano/acoustic_grand\n\
-  @phrase line [1:1 - 3:1]\n\
-    C4 q mf\n    E4 q mf\n    G4 q mf\n    C5 q mf\n\
-    G4 q mf\n    E4 q mf\n    C4 q mf\n    G3 q mf\n",
+            r#"@project "mine"
+  tempo: 120
+@preset mine
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {osc.a.waveform: 3, osc.a.level: 0.5, amp.attack: 0.01s, amp.sustain: 0.8, output.gain: 0.8}
+@track keys
+  @clip line [1:1 - 3:1]
+    - piano | preset: mine
+      C4 q mf
+      E4 q mf
+      G4 q mf
+      C5 q mf
+      G4 q mf
+      E4 q mf
+      C4 q mf
+      G3 q mf
+"#,
     )
     .unwrap();
     let font = fixture_font();
@@ -188,10 +203,17 @@ fn a_missing_preset_file_fails_validate_and_names_the_path() {
     let source = dir.join("grand.ocp");
     std::fs::write(
         &source,
-        "@project \"grand\"\n  tempo: 120\n\
-@preset grand\n  file: \"media/grand.sf2\"\n\
-@track keys | preset: grand, instrument: piano/acoustic_grand\n\
-  @phrase line [1:1 - 2:1]\n    C4 q mf\n",
+        r#"@project "grand"
+  tempo: 120
+@preset grand
+  source: soundfont
+  program: 0
+  file: "media/grand.sf2"
+@track keys
+  @clip line [1:1 - 2:1]
+    - keys | preset: grand
+      C4 q mf
+"#,
     )
     .unwrap();
 

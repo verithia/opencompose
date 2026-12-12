@@ -12,7 +12,7 @@ impl Drop for ChildGuard {
 
 fn vst3_tail_render(params: &str) -> (std::process::Output, bool) {
     let source = format!(
-        "@project\n  tempo: 120\n@preset voice\n  source: vst3\n  plugin: \"test.fake.one_bus\"\n  params: {{{params}}}\n@track lead | preset: voice, instrument: synth/lead\n  @phrase held [1:1 - 1:2]\n    C4 q mf\n"
+        "@project\n  tempo: 120\n@preset voice\n  source: vst3\n  plugin: \"test.fake.one_bus\"\n  params: {{{params}}}\n@track lead\n  @clip held [1:1 - 1:2]\n    - keys | preset: voice\n      C4 q mf\n"
     );
     let (output, exists, _) = vst3_component_render(&source);
     (output, exists)
@@ -221,7 +221,7 @@ fn native_vst3_tail_preparation_refuses_unknown_authored_parameters_before_outpu
 fn vst2_tail_render(params: &str) -> ComponentRender {
     component_render(
         &format!(
-            "@project\n  tempo: 120\n@preset voice\n  source: vst2\n  plugin: \"test.fixture.vst2.tone\"\n  params: {{{params}}}\n@track lead | preset: voice, instrument: synth/lead\n  @phrase held [1:1 - 1:2]\n    C4 q mf\n"
+            "@project\n  tempo: 120\n@preset voice\n  source: vst2\n  plugin: \"test.fixture.vst2.tone\"\n  params: {{{params}}}\n@track lead\n  @clip held [1:1 - 1:2]\n    - keys | preset: voice\n      C4 q mf\n"
         ),
         false,
     )
@@ -289,7 +289,7 @@ fn native_vst2_owned_audio_applies_runtime_gain_to_the_real_module() {
     // The score's initial CC7 setup also controls this fixture's gain. Place
     // both observations after explicit automation points beyond that setup.
     let source = "@project\n  tempo: 120\n@preset voice\n  source: vst2\n  plugin: \"test.fixture.vst2.tone\"\n  params: {Gain: 0.25}\n@track lead | preset: voice, instrument: synth/lead\n  automation: pluginparam_4761696e {1:2=0.25 curve=stairs, 1:3=0.75}\n  @phrase held [1:1 - 2:1]\n    C4 w mf\n";
-    let result = component_render(source, false);
+    let result = snapshot_render(source, false);
     let error = String::from_utf8_lossy(&result.output.stderr);
     assert!(result.output.status.success(), "{error}");
     assert!(result.exists);
@@ -307,7 +307,7 @@ fn native_vst2_owned_audio_applies_runtime_gain_to_the_real_module() {
 #[test]
 fn native_vst2_owned_audio_refuses_unknown_runtime_bindings_before_output() {
     let source = "@project\n  tempo: 120\n@preset voice\n  source: vst2\n  plugin: \"test.fixture.vst2.tone\"\n@track lead | preset: voice, instrument: synth/lead\n  automation: pluginparam_6d697373696e675f72756e74696d655f636f6e74726f6c {1:1=0.25}\n  @phrase held [1:1 - 1:2]\n    C4 q mf\n";
-    let result = component_render(source, false);
+    let result = snapshot_render(source, false);
     let error = String::from_utf8_lossy(&result.output.stderr);
     assert_eq!(result.output.status.code(), Some(1), "{error}");
     assert!(error.contains("missing_runtime_control"), "{error}");
@@ -328,7 +328,7 @@ fn native_vst2_multi_output_routes_a_typed_pair_and_an_auxiliary_stem() {
 @bus drums
   routes: [master]
 "#;
-    let result = component_render(source, true);
+    let result = snapshot_render(source, true);
     let error = String::from_utf8_lossy(&result.output.stderr);
     assert!(result.output.status.success(), "{error}");
     let main = &result.stems["lead"];
@@ -344,7 +344,7 @@ fn native_vst2_multi_output_routes_a_typed_pair_and_an_auxiliary_stem() {
         ("lead.out4", "lead.out5", "auxiliary output 5 was requested"),
         ("pair: 1", "pair: 4", "requests output pair 5"),
     ] {
-        let invalid = component_render(&source.replace(from, to), true);
+        let invalid = snapshot_render(&source.replace(from, to), true);
         let error = String::from_utf8_lossy(&invalid.output.stderr);
         assert_eq!(invalid.output.status.code(), Some(1), "{error}");
         assert!(error.contains(expected), "{error}");
@@ -361,8 +361,8 @@ fn native_vst2_owned_audio_shares_declared_main_output_routing() {
             "@track {name} | preset: voice, instrument: synth/lead\n  @phrase held [1:1 - 1:2]\n    C4 q mf\n"
         )
     };
-    let single = component_render(&format!("{prefix}{}", track("first")), false);
-    let shared = component_render(
+    let single = snapshot_render(&format!("{prefix}{}", track("first")), false);
+    let shared = snapshot_render(
         &format!("{prefix}{}{}", track("first"), track("second")),
         true,
     );
@@ -393,7 +393,7 @@ fn native_vst2_owned_audio_shares_declared_main_output_routing() {
 #[test]
 fn native_vst2_owned_audio_keeps_original_inherited_routing_alias_order() {
     let source = "@project\n  tempo: 120\n@preset parent\n  source: vst2\n  plugin: \"test.fixture.vst2.tone\"\n  params: {plugin_output_pair: 1, output_pair: 2}\n@preset child\n  extends: parent\n  params: {plugin_output_pair: 0}\n@track lead | preset: child, instrument: synth/lead\n  @phrase held [1:1 - 1:2]\n    C4 q mf\n";
-    let result = component_render(source, false);
+    let result = snapshot_render(source, false);
     assert!(
         result.output.status.success(),
         "{}",
@@ -406,7 +406,7 @@ fn native_vst2_owned_audio_keeps_original_inherited_routing_alias_order() {
 #[test]
 fn native_vst2_unchanged_io_notice_keeps_rendering_and_exports_stems() {
     let source = "@project\n  tempo: 120\n@preset voice\n  source: vst2\n  plugin: \"test.fixture.vst2.tone\"\n@track lead | preset: voice, instrument: synth/lead\n  performance: { @0 ch0 note_on 60 100; @0 ch0 cc 119 126; @1 ch0 note_off 60 0; }\n";
-    let result = component_render(source, true);
+    let result = snapshot_render(source, true);
     assert!(
         result.output.status.success(),
         "{}",
@@ -419,13 +419,14 @@ fn native_vst2_unchanged_io_notice_keeps_rendering_and_exports_stems() {
 
 #[test]
 fn native_vst2_owned_source_routing_failure_preserves_export_and_refuses_stems() {
-    let source = b"@project\n  tempo: 120\n@preset voice\n  source: vst2\n  plugin: \"test.fixture.vst2.tone\"\n@track lead | preset: voice, instrument: synth/lead\n  performance: { @0 ch0 note_on 60 100; @0 ch0 cc 119 127; @1 ch0 note_off 60 0; }\n";
+    let source = "@project\n  tempo: 120\n@preset voice\n  source: vst2\n  plugin: \"test.fixture.vst2.tone\"\n@track lead | preset: voice, instrument: synth/lead\n  performance: { @0 ch0 note_on 60 100; @0 ch0 cc 119 127; @1 ch0 note_off 60 0; }\n";
+    let bytes = crate::snapshot(source);
     let sentinel = b"existing export must survive";
     for existing_output in [None, Some(sentinel.as_slice())] {
         let result = render_component_case(ComponentCase {
-            source,
+            source: &bytes,
             with_stems: true,
-            compressed: false,
+            compressed: true,
             existing_output,
         });
         let error = String::from_utf8_lossy(&result.output.stderr);
@@ -458,7 +459,7 @@ fn native_clap_render_services_main_callbacks_between_blocks() {
     let wav = dir.join("native.wav");
     let plugin_path = serde_json::to_string(&plugin.to_string_lossy()).unwrap();
     std::fs::write(&project, format!(
-        "@ocp \"0.2.0\"\n@project \"Native main callbacks\"\n  tempo: 120\n  time_signature: 4/4\n@preset silent\n  source: clap\n  plugin: {plugin_path}\n@track keys | preset: silent, instrument: keys/piano\n  @phrase held [1:1 - 2:1]\n    C4 w mf\n"
+        "@ocp \"0.1.0\"\n@project \"Native main callbacks\"\n  tempo: 120\n  time_signature: 4/4\n@preset silent\n  source: clap\n  plugin: {plugin_path}\n@track keys\n  @clip held [1:1 - 2:1]\n    - voice | preset: silent\n      C4 w mf\n"
     )).unwrap();
     let stdout_path = dir.join("stdout.txt");
     let stderr_path = dir.join("stderr.txt");
@@ -517,7 +518,7 @@ fn render_of_an_instrument_insert_exits_nonzero_without_a_wav() {
     let output_path = dir.join("out.wav");
     std::fs::write(
         &project_path,
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "instrument insert"
   tempo: 120
@@ -528,11 +529,12 @@ fn render_of_an_instrument_insert_exits_nonzero_without_a_wav() {
   plugin: "builtin.test_tone"
   params: {frequency: 220, amplitude: 0.2, waveform: 0}
 
-@track Lead | preset: tone, instrument: synth/lead_square
   effects:
-    - plugin("test.fake.two_bus")
-  @phrase held [1:1 - 2:1]
-    C4 w mf
+    - plugin("test.fake.two_bus"):
+@track Lead
+  @clip held [1:1 - 2:1]
+    - keys | preset: tone
+      C4 w mf
 "#,
     )
     .expect("write project");
@@ -561,8 +563,8 @@ fn render_of_an_instrument_insert_exits_nonzero_without_a_wav() {
     assert!(
         stderr.contains(
             "VST3 Plugin: an instrument plugin (0 audio inputs, 2 stereo outputs) cannot be \
-             used as an effect on track 'Lead'; put it on an instrument track, or wrap it in a bus"
-        ),
+             used as an effect on bus"
+        ) && stderr.contains("put it on an instrument track, or wrap it in a bus"),
         "the refusal is not the readable message:\n{stderr}"
     );
     assert!(
@@ -578,7 +580,12 @@ fn render_of_an_instrument_insert_exits_nonzero_without_a_wav() {
 #[test]
 fn the_offline_vst3_renderer_calls_the_plugin_on_every_block() {
     let source = "@project\n  tempo: 120\n@preset voice\n  source: vst3\n  plugin: \"test.fake.block_ordinal\"\n@track lead | preset: voice, instrument: synth/lead\n  @phrase held [1:1 - 4:1]\n    C4 w mf\n    C4 w mf\n    C4 q mf\n";
-    let (output, exists, samples) = vst3_component_render(source);
+    let ComponentRender {
+        output,
+        exists,
+        samples,
+        ..
+    } = snapshot_render(source, false);
     assert!(
         output.status.success(),
         "{}",
@@ -611,7 +618,12 @@ fn the_offline_vst3_renderer_calls_the_plugin_on_every_block() {
 #[test]
 fn owned_vst3_cli_group_fans_main_and_auxiliary_outputs_into_the_mix() {
     let source = "@project\n  tempo: 120\n@preset voice\n  source: vst3\n  plugin: \"test.fake.two_bus\"\n@track host | preset: voice, instrument: keys/piano\n  effects:\n    - gain: factor=0.5\n  mix: | send(host.out2->drums: 100%)\n  @phrase line [1:1 - 2:1]\n    C4 q\n@bus drums\n  routes: [master]\n";
-    let (output, exists, samples) = vst3_component_render(source);
+    let ComponentRender {
+        output,
+        exists,
+        samples,
+        ..
+    } = snapshot_render(source, false);
     assert!(
         output.status.success(),
         "{}",
@@ -636,7 +648,7 @@ fn four_port_source(ports: &[u16]) -> String {
     source
 }
 fn successful_component(source: &str) -> Vec<f32> {
-    let result = component_render(source, false);
+    let result = snapshot_render(source, false);
     assert!(
         result.output.status.success(),
         "{}",
@@ -665,7 +677,7 @@ fn four_tracks_capture_four_declared_ports_and_sum_to_per_port_renders() {
 }
 #[test]
 fn requesting_a_port_beyond_the_declared_buses_is_a_readable_error() {
-    let result = component_render(&four_port_source(&[4]), false);
+    let result = snapshot_render(&four_port_source(&[4]), false);
     assert_eq!(result.output.status.code(), Some(1));
     assert!(!result.exists);
     let error = String::from_utf8_lossy(&result.output.stderr);
@@ -748,7 +760,7 @@ fn shared_plugin_output_coalesces_one_owners_placements_and_fans_distinct_stems_
 #[test]
 fn explicit_unmapped_vst3_program_is_refused_instead_of_treated_as_generated_setup() {
     let source = "@project\n@preset voice\n  source: vst3\n  plugin: \"test.fake.one_bus\"\n  program: 12\n@track lead | preset: voice, instrument: synth/lead\n  @phrase held [1:1 - 1:2]\n    C4 q\n";
-    let result = component_render(source, false);
+    let result = snapshot_render(source, false);
     assert_eq!(result.output.status.code(), Some(1));
     assert!(!result.exists);
     assert!(String::from_utf8_lossy(&result.output.stderr).contains("UnsupportedMidi"));
@@ -808,4 +820,7 @@ fn independent_performance_tracks_can_reuse_a_vst3_preset_without_sharing_an_ins
     assert!(
         String::from_utf8_lossy(&result.output.stderr).contains("cannot share a plugin instance")
     );
+}
+fn snapshot_render(source: &str, with_stems: bool) -> ComponentRender {
+    component_render_bytes(&crate::snapshot(source), with_stems, true)
 }

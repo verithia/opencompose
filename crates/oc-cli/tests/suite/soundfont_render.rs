@@ -23,7 +23,7 @@ fn fixture_font(dir: &Path) -> PathBuf {
 
 fn project_text(volume_db: f64, pan: f64) -> String {
     format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "SoundFont CLI"
   tempo: 120
@@ -33,10 +33,10 @@ fn project_text(volume_db: f64, pan: f64) -> String {
   source: soundfont
   program: 0
 
-@track keys | preset: tone, instrument: piano/acoustic_grand
-  mix: | vol: {volume_db}dB, pan: {pan}
-  @phrase held [1:1 - 2:1]
-    C4 w mf
+@track keys
+  @clip held [1:1 - 2:1]
+    - keys | preset: tone, vol: {volume_db}dB, pan: {pan}
+      C4 w mf
 "#
     )
 }

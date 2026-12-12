@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-const PROJECT: &str = r#"@ocp "0.2.0"
+const PROJECT: &str = r#"@ocp "0.1.0"
 @project "Randomize probe"
   tempo: 120
   time_signature: 4/4
@@ -13,9 +13,10 @@ const PROJECT: &str = r#"@ocp "0.2.0"
   plugin: "builtin.open_synth"
   params: { osc.a.waveform: 1, filter.cutoff: 800, filter.resonance: 0.2, amp.attack: 0.01, amp.sustain: 0.8, output.gain: 0.42 }
 
-@track probe | preset: probe, instrument: synth/virtual_analog
-  @phrase figure [1:1 - 2:1]
-    C2 q mf
+@track probe
+  @clip figure [1:1 - 2:1]
+    - keys | preset: probe
+      C2 q mf
 "#;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -116,4 +117,30 @@ fn randomize_rejects_a_project_without_an_opensynth_preset() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn typed_patch_units_preserve_unchanged_parameters_and_refuse_unresolved_units() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("patch.ocp");
+    let output = temp.path().join("variants");
+    let text = PROJECT
+        .replace("filter.cutoff: 800", "filter.cutoff: 800Hz")
+        .replace("amp.attack: 0.01", "amp.attack: 10ms");
+    std::fs::write(&source, &text).unwrap();
+    let randomize = || run(&["randomize", path(&source), "--output", path(&output)]);
+    let result = randomize();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let [file]: [PathBuf; 1] = variants(&output).try_into().unwrap();
+    let before = std::fs::read_to_string(&file).unwrap();
+    assert!(before.contains("output.gain: 0.42"));
+    let bad = text.replace("filter.cutoff: 800Hz", "filter.cutoff: 1s");
+    std::fs::write(&source, &bad).unwrap();
+    assert!(!randomize().status.success());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(source).unwrap(), bad);
 }

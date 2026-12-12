@@ -1,4 +1,4 @@
-//! `ocp render` / `ocp validate` with `@audio_clip` media.
+//! `ocp render` / `ocp validate` with sample clips.
 
 use std::path::{Path, PathBuf};
 
@@ -61,7 +61,7 @@ fn cli_render_vocoder_reads_the_routed_modulator_without_mixing_it() {
     let peak = |key_file: &str, route: &str| {
         std::fs::write(
             &project,
-            format!(
+            crate::snapshot(&format!(
                 r#"@project
   tempo: 120
 @track carrier | instrument: audio/clip
@@ -77,7 +77,7 @@ fn cli_render_vocoder_reads_the_routed_modulator_without_mixing_it() {
 @audio_clip modulation [1:1 - 1:3] | track: voice
   file: "{key_file}"
 "#,
-            ),
+            )),
         )
         .unwrap();
         let render = run(&[
@@ -114,10 +114,8 @@ fn project_text(file: &str) -> String {
     format!(
         r#"@project "Audio CLI"
   tempo: 120
-@audio_clip hit [2:1 - 3:1] | track: tape
-  file: "{file}"
-  gain: -6dB
-@track tape | instrument: audio/clip
+@track tape
+  @clip hit [2:1 - 3:1] | sample: "{file}", gain: -6dB
 "#
     )
 }
@@ -194,11 +192,8 @@ fn stretch_project_text(file: &str, stretch: f64) -> String {
     format!(
         r#"@project "Audio CLI stretch"
   tempo: 120
-@audio_clip hit [2:1 - 3:1] | track: tape
-  file: "{file}"
-  stretch: {stretch}
-  mode: percussive
-@track tape | instrument: audio/clip
+@track tape
+  @clip hit [2:1 - 3:1] | sample: "{file}", stretch: {stretch}
 "#
     )
 }
@@ -255,7 +250,8 @@ fn cli_validate_refuses_an_out_of_range_stretch_ratio() {
     let validated = run(&["validate", path(&project)]);
     assert!(!validated.status.success());
     let stderr = String::from_utf8_lossy(&validated.stderr);
-    assert!(stderr.contains("audio clip 'hit'"), "{stderr}");
+    let key = oc_dsl::authored::lowering::instance_key("hit", "sample");
+    assert!(stderr.contains(&format!("audio clip '{key}.")), "{stderr}");
     assert!(stderr.contains("outside"), "{stderr}");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -287,10 +283,8 @@ fn resample_project_text(file: &str, export: Option<u8>) -> String {
     format!(
         r#"@project "Audio CLI resample"
   tempo: 120
-{export}@audio_clip hit [2:1 - 3:1] | track: tape
-  file: "{file}"
-  gain: -6dB
-@track tape | instrument: audio/clip
+{export}@track tape
+  @clip hit [2:1 - 3:1] | sample: "{file}", gain: -6dB
 "#
     )
 }

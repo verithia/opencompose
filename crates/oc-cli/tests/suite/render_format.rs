@@ -14,7 +14,7 @@ fn project_text(header_extra: &str) -> String {
 /// track adds 3 dB: two tracks clip, four are refused by the clip margin.
 fn project_text_tracks(header_extra: &str, tracks: usize) -> String {
     let mut text = format!(
-        r#"@ocp "0.2.0"
+        r#"@ocp "0.1.0"
 
 @project "export format"
   tempo: 120
@@ -29,9 +29,10 @@ fn project_text_tracks(header_extra: &str, tracks: usize) -> String {
     for index in 1..=tracks {
         text.push_str(&format!(
             r#"
-@track tone{index} | preset: tone, instrument: piano/acoustic_grand
-  @phrase held [1:1 - 2:1]
-    C4 w mf
+@track tone{index}
+  @clip held{index} [1:1 - 2:1]
+    - key | preset: tone
+      C4 w mf
 "#
         ));
     }

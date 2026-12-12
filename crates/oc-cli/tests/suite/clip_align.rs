@@ -45,12 +45,12 @@ fn write_wav(path: &Path, samples: &[f32]) {
 fn project_text() -> &'static str {
     r#"@project "Comping CLI"
   tempo: 120
-@audio_clip ref [1:1 - 5:1] | track: ref
-  file: "ref.wav"
-@audio_clip take [1:1 - 5:1] | track: take
-  file: "take.wav"
-@track ref | instrument: audio/clip, mute
-@track take | instrument: audio/clip
+@clip ref | sample: "ref.wav"
+@clip take | sample: "take.wav"
+@track ref | mute
+  clip: ref [1:1 - 5:1]
+@track take
+  clip: take [1:1 - 5:1]
 "#
 }
 
@@ -107,11 +107,11 @@ fn cli_align_writes_a_shift_and_the_render_matches_the_reference() {
         String::from_utf8_lossy(&aligned.stderr)
     );
     let text = std::fs::read_to_string(&project).unwrap();
-    let parsed = oc_dsl::parse(&text).unwrap();
+    let parsed = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
     let take_clip = parsed
         .audio_clips()
         .into_iter()
-        .find(|clip| clip.name == "take")
+        .find(|clip| clip.track == "clip.take.sample")
         .unwrap();
     assert!((take_clip.offset_seconds - 0.030).abs() < 1e-6);
     assert_eq!(take_clip.stretch, 1.0);
@@ -233,8 +233,11 @@ fn cli_align_invert_flips_an_out_of_phase_take() {
     let stdout = String::from_utf8_lossy(&plain.stdout);
     assert!(stdout.contains("correlation -1.000"), "{stdout}");
     let plain_text = std::fs::read_to_string(&project).unwrap();
-    let plain_project = oc_dsl::parse(&plain_text).unwrap();
-    assert!(!plain_project.audio_clip(1).unwrap().invert);
+    let plain_project = oc_dsl::authored::parse(&plain_text)
+        .unwrap()
+        .lower()
+        .unwrap();
+    assert!(!plain_project.audio_clip(0).unwrap().invert);
 
     let plain_output = dir.join("plain.wav");
     let rendered = run(&[
@@ -269,8 +272,8 @@ fn cli_align_invert_flips_an_out_of_phase_take() {
         String::from_utf8_lossy(&aligned.stderr)
     );
     let text = std::fs::read_to_string(&project).unwrap();
-    let parsed = oc_dsl::parse(&text).unwrap();
-    assert!(parsed.audio_clip(1).unwrap().invert, "{text}");
+    let parsed = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
+    assert!(parsed.audio_clip(0).unwrap().invert, "{text}");
 
     let output = dir.join("inverted.wav");
     let rendered = run(&[
