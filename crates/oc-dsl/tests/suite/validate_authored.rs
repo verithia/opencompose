@@ -899,7 +899,7 @@ fn hosted_values_use_normalized_numbers_or_physical_units() {
             "p",
         ),
         (
-            "@bus b\n  effects:\n    - x | plugin(\"test\"): \"Gain\"#7=VALUE",
+            "@bus b\n  effects:\n    - x | plugin(\"test\"): ratio=2:1, \"Gain\"#7=VALUE",
             "b",
         ),
         (

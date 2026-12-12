@@ -129,8 +129,8 @@ impl<'a> Report<'a> {
             }
             Device::Effect(id) => {
                 let entry = self.line(id.0)?.text;
-                let parts = split(entry, ':');
-                (*parts.get(1)?, '=')
+                let head = split(entry, ':')[0];
+                (entry[head.len()..].trim().strip_prefix(':')?, '=')
             }
         };
         split(body, ',')
