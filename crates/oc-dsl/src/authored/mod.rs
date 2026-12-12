@@ -734,6 +734,7 @@ impl DeviceKind {
         }
     }
 }
+mod synth_control;
 mod window;
 pub use window::WindowError;
 pub mod lowering;

@@ -413,7 +413,7 @@ impl Finding {
             DuplicateParameter { .. } => (
                 "authored.duplicate",
                 Reference,
-                "Assign each native parameter ID once per device.",
+                "Assign each parameter only once per device.",
             ),
             MissingParameter { .. } => (
                 "authored.missing_parameter",

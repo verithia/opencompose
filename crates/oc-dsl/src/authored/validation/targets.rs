@@ -5,6 +5,8 @@ use crate::address::{
 };
 use crate::automation;
 use FindingKind as F;
+use synth_control::SynthControl;
+use values::ValueRule;
 
 pub(super) fn effect<'a>(
     chain: &'a [Effect],
@@ -79,7 +81,10 @@ impl<'a> Context<'a> {
             .find(|group| self.output(preset.id, &group.selector).as_ref().ok() == Some(port))
             .map(|g| g.chain.as_slice())
     }
-    pub(super) fn target(&self, a: &Address) -> Result<CanonicalTarget, Box<F>> {
+    pub(super) fn target(
+        &self,
+        a: &Address,
+    ) -> Result<(CanonicalTarget, Option<ValueRule>), Box<F>> {
         let bad = || Box::new(F::UnknownTarget { target: a.clone() });
         let preset = match a {
             Address::PresetOutputEffect { preset, .. }
@@ -102,6 +107,7 @@ impl<'a> Context<'a> {
         let mut target = a
             .canonical_target_with_ports(preset.and_then(|p| self.ports(p.id)))
             .map_err(|_| bad())?;
+        let mut rule = ValueRule::target(a);
         let mut device = preset.map(|p| Device::Preset(p.id));
         if let Some(selector) = a.effect_selector() {
             let chain = match a {
@@ -167,37 +173,27 @@ impl<'a> Context<'a> {
                 }
             }
             Address::ClipParameter { .. } | Address::PresetParameter { .. } => {
-                // A declared patch key such as sustain can also spell a
-                // controller alias. Only resolve aliases on known receivers
-                // and only after checking the actual device namespace.
-                if let Some(PresetDefinition {
-                    source:
-                        PresetSource::Device {
-                            kind: DeviceKind::Builtin,
-                            plugin,
-                            ..
-                        },
-                    ..
-                }) = preset
-                    && plugin
-                        .as_deref()
-                        .is_none_or(|s| s == oc_device_schema::synth::SYNTH_PLUGIN_ID)
-                    && let CanonicalPoint::InstrumentParameter { parameter } = &mut target.point
+                if let CanonicalPoint::InstrumentParameter { parameter } = &mut target.point
                     && let CanonicalParameter::Schema(key) = parameter
-                    && !oc_device_schema::synth::is_known_param(key)
                 {
+                    // The instrument adapter recognizes pitch bend on every
+                    // source. Other aliases depend on the receiving device.
                     if automation::is_pitch_bend_lane(key) {
                         *key = "pitch_bend".into();
-                    } else if let Some(cc) = automation::automation_param_to_cc(key) {
-                        *parameter = CanonicalParameter::Controller(cc);
-                    } else {
-                        return Err(bad());
+                    } else if preset.is_some_and(|p| p.source.is_open_synth()) {
+                        if synth_control::bind(key) {
+                            rule = SynthControl::new(key).map(ValueRule::Synth);
+                        } else if let Some(cc) = automation::automation_param_to_cc(key) {
+                            *parameter = CanonicalParameter::Controller(cc);
+                        } else {
+                            return Err(bad());
+                        }
                     }
                 }
             }
             _ => {}
         }
-        Ok(target)
+        Ok((target, rule))
     }
 
     /// Whole-preset ownership is authored, including muted local lanes. The
@@ -261,21 +257,21 @@ impl<'a> Context<'a> {
             let site = r
                 .site(clip.id.0, &clip.name)
                 .at(r.field(clip.id.0, "automation"));
-            let target = match self.target(&a.target) {
+            let (target, rule) = match self.target(&a.target) {
                 Ok(target) => target,
                 Err(error) => {
                     r.issue(site, *error)?;
                     continue;
                 }
             };
-            if let Some(domain) = ValueDomain::target(&a.target) {
+            if let Some(rule) = rule {
                 for point in &a.points {
-                    if !domain.accepts(&point.value) {
+                    if !rule.accepts(&point.value) {
                         let at = r.site(point.id.0, &clip.name).at(r.point_value(point.id));
                         r.issue(
                             at,
                             F::InvalidValue {
-                                domain,
+                                domain: rule.domain(),
                                 subject: ValueSubject::Automation {
                                     target: a.target.clone(),
                                     point: point.id,

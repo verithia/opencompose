@@ -1018,3 +1018,6 @@ fn indexed_synth_paths_bind_in_patches_and_automation() {
         );
     }
 }
+
+#[path = "validate_synth.rs"]
+mod synth;

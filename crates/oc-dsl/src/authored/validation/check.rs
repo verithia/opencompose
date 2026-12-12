@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    address::{output_canonical, resolve_output_selector},
+    address::{CanonicalParameter, output_canonical, resolve_output_selector},
     midi,
 };
 use FindingKind as F;
@@ -257,6 +257,7 @@ impl<'a> Context<'a> {
         }
         self.assignments(
             Device::Preset(p.id),
+            p.source.is_open_synth(),
             &p.params,
             site.at(r.field(p.id.0, "params")),
             r,
@@ -309,39 +310,53 @@ impl<'a> Context<'a> {
     fn assignments(
         &self,
         device: Device,
+        open_synth: bool,
         params: &[(ParameterIdentity, Value)],
         site: Site,
         r: &mut Report,
     ) -> Check {
         let mut seen = HashSet::new();
-        let mut values = None;
+        let mut spans = None;
         for (i, (parameter, value)) in params.iter().enumerate() {
-            if !seen.insert(parameter.canonical_parameter()) {
-                r.issue(
-                    site,
-                    F::DuplicateParameter {
+            let mut identity = parameter.canonical_parameter();
+            let domain = match &mut identity {
+                CanonicalParameter::Schema(key) if open_synth => {
+                    synth_control::bind(key);
+                    synth_control::SynthControl::new(key)
+                        .filter(|control| !control.accepts_assignment(value))
+                        .map(|_| ValueDomain::Synth)
+                }
+                CanonicalParameter::Hosted(_) if !values::ValueRule::Hosted.accepts(value) => {
+                    Some(ValueDomain::Hosted)
+                }
+                _ => None,
+            };
+            let issue = if !seen.insert(identity) {
+                F::DuplicateParameter {
+                    device,
+                    parameter: parameter.clone(),
+                }
+            } else if let Some(issue) = self.missing_id(device, parameter) {
+                issue
+            } else if let Some(domain) = domain {
+                F::InvalidValue {
+                    domain,
+                    subject: ValueSubject::Assignment {
                         device,
                         parameter: parameter.clone(),
                     },
-                )?;
-            } else if let Some(issue) = self.missing_id(device, parameter) {
-                r.issue(site, issue)?;
-            } else if parameter.is_hosted() && !ValueDomain::Hosted.accepts(value) {
-                let at = values
-                    .get_or_insert_with(|| r.assignment_values(device).unwrap_or_default())
-                    .get(i)
-                    .copied();
-                r.issue(
-                    site.at(at),
-                    F::InvalidValue {
-                        domain: ValueDomain::Hosted,
-                        subject: ValueSubject::Assignment {
-                            device,
-                            parameter: parameter.clone(),
-                        },
-                    },
-                )?;
-            }
+                }
+            } else {
+                continue;
+            };
+            let at = spans
+                .get_or_insert_with(|| r.assignments(device).unwrap_or_default())
+                .get(i)
+                .map(|&(key, value)| match issue {
+                    F::InvalidValue { .. } => value,
+                    _ => key,
+                });
+            r.issue(site.at(at), issue)?;
         }
         Ok(())
     }
@@ -349,6 +364,7 @@ impl<'a> Context<'a> {
         for effect in effects {
             self.assignments(
                 Device::Effect(effect.id),
+                false,
                 &effect.attributes,
                 r.site(effect.id.0, owner),
                 r,

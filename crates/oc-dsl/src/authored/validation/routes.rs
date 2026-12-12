@@ -366,7 +366,7 @@ impl<'a> Context<'a> {
             for t in &l.targets {
                 let row = rows.next();
                 let at = site.at(r.value(row, "target").and_then(|v| r.token(v)));
-                let target = match self.target(&t.target) {
+                let (target, _) = match self.target(&t.target) {
                     Ok(v) => v,
                     Err(e) => {
                         r.issue(at, *e)?;

@@ -121,7 +121,7 @@ impl<'a> Report<'a> {
         let tokens = split(self.line(id.0)?.text, ' ');
         self.token(tokens.get(usize::from(tokens.first()?.starts_with('@')))?)
     }
-    pub fn assignment_values(&self, device: Device) -> Option<Vec<ByteSpan>> {
+    pub fn assignments(&self, device: Device) -> Option<Vec<(ByteSpan, ByteSpan)>> {
         let (body, separator) = match device {
             Device::Preset(id) => {
                 let map = self.value(self.line(id.0), "params")?;
@@ -135,7 +135,10 @@ impl<'a> Report<'a> {
         };
         split(body, ',')
             .into_iter()
-            .map(|p| self.token(split(p, separator).get(1)?))
+            .map(|p| {
+                let parts = split(p, separator);
+                Some((self.token(parts.first()?)?, self.token(parts.get(1)?)?))
+            })
             .collect()
     }
     pub fn reserve(&mut self, n: usize, site: Site) -> Check {

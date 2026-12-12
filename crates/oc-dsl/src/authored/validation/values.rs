@@ -2,12 +2,14 @@
 //! parameter needs host metadata to establish its particular range.
 use super::*;
 use crate::address::MixControl;
+use synth_control::SynthControl;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ValueDomain {
     Pan,
     Level,
     Hosted,
+    Synth,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -22,7 +24,14 @@ pub enum ValueSubject {
     },
 }
 
-impl ValueDomain {
+pub(super) enum ValueRule {
+    Pan,
+    Level,
+    Hosted,
+    Synth(SynthControl),
+}
+
+impl ValueRule {
     pub(super) fn target(address: &Address) -> Option<Self> {
         match address.mix_control() {
             Some(MixControl::Pan) => Some(Self::Pan),
@@ -38,8 +47,18 @@ impl ValueDomain {
         }
     }
 
-    pub(super) fn accepts(self, value: &Value) -> bool {
+    pub(super) fn domain(&self) -> ValueDomain {
+        match self {
+            Self::Pan => ValueDomain::Pan,
+            Self::Level => ValueDomain::Level,
+            Self::Hosted => ValueDomain::Hosted,
+            Self::Synth(_) => ValueDomain::Synth,
+        }
+    }
+
+    pub(super) fn accepts(&self, value: &Value) -> bool {
         match (self, value) {
+            (Self::Synth(control), _) => control.native(value).is_some(),
             (Self::Pan, Value::Number(n)) => super::super::valid_pan(*n),
             (Self::Level, Value::Level(Level::Percent(n))) => n.is_finite() && *n >= 0.,
             (Self::Level | Self::Hosted, Value::Level(Level::Silence)) => true,
@@ -64,9 +83,14 @@ impl ValueDomain {
             _ => false,
         }
     }
+}
 
+impl ValueDomain {
     pub(super) fn hint(self) -> &'static str {
         match self {
+            Self::Synth => {
+                "Use the declared synth parameter unit and range or a percentage from 0 to 100."
+            }
             Self::Pan => "Set pan to a bare number between -1 and 1.",
             Self::Level => "Use dB, -inf or a nonnegative percentage for a level.",
             Self::Hosted => {
