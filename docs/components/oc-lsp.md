@@ -1,45 +1,43 @@
 # oc-lsp
 
-The language server for `.ocp` files: diagnostics, completion and hover, over
-the Language Server Protocol.
+The `ocp-lsp` binary serves diagnostics, completion, hover and quick fixes
+for `.ocp` files over the Language Server Protocol. The VS Code extension
+starts the server. See [Troubleshooting](../manual/troubleshooting.md) for
+executable discovery.
 
 ## What it owns
 
-A small server that the VS Code extension starts, and that the editor-facing
-side of the product uses for validation. Every request is answered from
-`oc-dsl`: the same parser and validator the renderer uses, so an editor
-diagnostic and a render failure cannot disagree.
-
-| Module | Answers |
+| Module | Responsibility |
 |---|---|
-| `diagnostics` | Parse and validate a buffer; returns positioned messages. |
-| `completion` | Completions at a position: block keywords, properties, device names. |
-| `hover` | The documentation for the token under the cursor. |
-| `validate` | The reusable `validate_project` entry point, also re-exported at the crate root. |
+| `diagnostics` | Parses the document, locates syntax errors and authoring warnings, and offers exact replacements for supported spellings. |
+| `validate` | Maps semantic findings from `oc-dsl` to diagnostics with severity, hints and related locations. |
+| `completion` | Suggests blocks, properties, events and addresses in the current context, including incomplete lines. |
+| `hover` | Resolves the token under the cursor to a duration, position or project object. |
 
-## Key types
+## Validation
 
-The binary keeps its modules private, so the only item on its API page is
-[`validate_project`](../api/ocp_lsp/fn.validate_project.html), which returns a
-report of errors, warnings and hints. The report and message types stay inside
-the binary.
+The server checks the authored document. It converts source spans to UTF-16
+ranges for the editor and preserves diagnostic codes and structured details
+for clients. A bare `muted` flag, for example, has an exact replacement
+of `mute`. The server leaves a setting such as `muted: false` for the author
+to resolve.
+
+A project can pass document checks even when a sample is missing or a
+feature lacks playback support. Use `ocp check` for document checks and
+`ocp validate` to also check playback support, media and effects. The
+language server never renders or plays audio.
 
 ## Depends on
 
-`oc-dsl`, `tower-lsp`, `tokio` and `serde_json`. It does not depend on the
-engine, the host or the GUI.
-
-## Rules
-
-- The server never renders and never plays. A diagnostic that needs audio
-  belongs in the app, not here.
-- Every diagnostic must come from `oc-dsl`'s own error type, with its line and
-  column. Do not re-implement a check in the server.
-- Completion and hover read the device schema and the DSL's own lists; a new
-  device or block keyword becomes visible without a second edit here.
-- The binary is `ocp-lsp`; the extension finds it on `PATH` or in the workspace
-  target directory (see [Troubleshooting](../manual/troubleshooting.md)).
+The server uses `oc-dsl`, `tower-lsp`, `tokio`, `serde` and `serde_json`.
+It has no dependency on the engine, host or GUI.
 
 ## API
 
-[`api/ocp_lsp/`](../api/ocp_lsp/index.html).
+Editors communicate with [the server](../api/ocp_lsp/index.html) over LSP.
+The server modules are private. Rust callers can use the
+[`oc-dsl` API](../api/oc_dsl/index.html) directly. Call
+`oc_dsl::authored::parse_document` to parse source and read the document's
+warnings, then `oc_dsl::authored::validate` to get semantic findings with
+source spans. For an edited or deserialized project, `Project::validate()`
+returns findings without source spans.
