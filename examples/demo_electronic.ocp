@@ -1,4 +1,6 @@
-// Two OpenSynth cutoff curves move over a repeating beat and a final fill.
+// The OpenSynth lead sweeps over a repeating beat and a final fill.
+// The pad uses fixed timbre. Playback cannot apply the CC74 brightness curve.
+// Playback uses written attack dynamics. Per-note expression ramps and vibrato are unavailable.
 
 @ocp "0.1.0"
 
@@ -10,11 +12,9 @@
 @preset lead | source: builtin, plugin: "builtin.open_synth"
   params: {synth_version: 2, osc.a.waveform: 1, filter.cutoff: 2400Hz, amp.release: 0.2s}
 
-@preset bass | source: builtin, plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 0, filter.cutoff: 2400Hz, amp.release: 0.2s}
+@preset bass | source: soundfont, program: 38
 
-@preset pad | source: builtin, plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 4, filter.cutoff: 2400Hz, amp.release: 0.2s}
+@preset pad | source: soundfont, program: 89
 
 @preset drums | source: soundfont, program: 0
 
@@ -66,11 +66,6 @@
       Ab3 w mp
       Bb3 w mf
       Ab3 w mp
-  @clip pad_cutoff [1:1 - 5:1] | automation: clip(pad_drop).pad.filter.cutoff
-    @0 30%
-    @4 40%
-    @8 70%
-    @12 45%
 
 @track "drums"
   @clip main_beat [1:1 - 2:1], x4
@@ -106,11 +101,11 @@
   routes: [master]
   effects:
     - delay: time_l=375ms, time_r=250ms, feedback=35%, mix=100%
-    - eq: high_cut=8kHz
+    - dynamic_eq: high_cut_enabled=true, high_cut_freq=8kHz
 
 @master
   effects:
-    - eq: low_freq=60Hz, low_gain=+2dB, high_freq=9kHz, high_gain=-1dB
+    - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=60Hz, band1_gain=+2dB, band1_q=0.707, band4_enabled=true, band4_type=high_shelf, band4_freq=14kHz, band4_gain=-1dB, band4_q=0.707
     - compression: ratio=3:1, threshold=-6dB, attack=5ms, release=80ms
     - stereo_width: amount=120%
     - limiter: ceiling=-0.1dB

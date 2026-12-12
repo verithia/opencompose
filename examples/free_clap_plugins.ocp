@@ -1,4 +1,8 @@
 // Install and scan the CLAP instruments. Native patch names require matching plug-in banks.
+// This file has no native parameter IDs. Set these values in each plugin.
+// Bass uses a saw, cutoff 42% and resonance 25%. Lead uses four voices,
+// cutoff 68% and resonance 18%. The lead cutoff sweep is unavailable.
+// For Cardinal use 100% browser zoom, tooltips on and 65% rack brightness.
 
 @ocp "0.1.0"
 
@@ -86,6 +90,6 @@
 
 @master
   effects:
-    - eq: low_freq=90Hz, low_gain=+1dB
+    - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=90Hz, band1_gain=+1dB, band1_q=0.707
     - compression: ratio=2:1, threshold=-12dB, attack=15ms, release=120ms
     - limiter: ceiling=-0.5dB

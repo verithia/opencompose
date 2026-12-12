@@ -1,4 +1,5 @@
 // The orchestra enters in stages. Timpani mark beats one and three in 3/4.
+// Playback uses written attack dynamics. Per-note expression ramps and vibrato are unavailable.
 
 @ocp "0.1.0"
 
@@ -7,11 +8,11 @@
   time_signature: 3/4
   key: D major
 
-@preset violins | source: soundfont, program: 40
+@preset violins | source: soundfont, program: 48
 
-@preset violas | source: soundfont, program: 41
+@preset violas | source: soundfont, program: 48
 
-@preset celli | source: soundfont, program: 42
+@preset celli | source: soundfont, program: 48
 
 @preset flute | source: soundfont, program: 73
 
@@ -141,10 +142,10 @@
   routes: [master]
   effects:
     - reverb: type=hall, size=large, decay=2.8s, predelay=25ms, damping=0.4, mix=100%
-    - eq: high_freq=9kHz, high_gain=-2dB, low_cut=80Hz
+    - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=9kHz, band4_gain=-2dB, band4_q=0.707, low_cut_enabled=true, low_cut_freq=80Hz
 
 @master
   effects:
-    - eq: low_freq=80Hz, low_gain=+1dB, mid_freq=3kHz, mid_gain=+1.5dB
+    - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=80Hz, band1_gain=+1dB, band1_q=0.707, band2_enabled=true, band2_type=bell, band2_freq=3kHz, band2_gain=+1.5dB
     - compression: ratio=2:1, threshold=-10dB, attack=20ms, release=150ms
     - limiter: ceiling=-0.5dB

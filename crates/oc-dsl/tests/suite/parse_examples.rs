@@ -179,6 +179,188 @@ fn parse_free_plugin_warning_cases() {
             .any(|preset| !preset.effects.is_empty())
     );
 }
+
+fn scheduled_onsets(file: &str, key: &str, start_quarters: i128, eighths: &[i128]) {
+    use oc_dsl::units::Rational;
+    let source = std::fs::read_to_string(examples_dir().join(file)).unwrap();
+    let project = authored::parse(&source).unwrap();
+    let plan = project.schedule().unwrap();
+    let onsets: Vec<_> = plan.instances[key]
+        .events
+        .iter()
+        .map(|event| event.start)
+        .collect();
+    let expected: Vec<_> = eighths
+        .iter()
+        .map(|&n| {
+            Rational::from_i128(2 * start_quarters + n)
+                .checked_div(Rational::from_i128(2))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(onsets, expected, "{file}: {key}");
+}
+
+#[test]
+fn successive_bars_use_clip_relative_onsets() {
+    // Explicit positions are clip-relative even in later bars. Count in
+    // eighths to pin offbeats, three-note chords and the final pickup.
+    let clap = "free_clap_plugins.ocp";
+    scheduled_onsets(
+        clap,
+        "clip.bassline.bass",
+        0,
+        &[
+            0, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 19, 20, 22, 24, 28, 29, 30,
+        ],
+    );
+    scheduled_onsets(
+        clap,
+        "clip.hook.lead",
+        0,
+        &[
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 18, 20, 21, 22, 24, 25, 26,
+        ],
+    );
+    scheduled_onsets(
+        clap,
+        "clip.pad.modular_pad",
+        0,
+        &[0, 0, 8, 8, 16, 16, 24, 24],
+    );
+    let warnings = "free_plugin_warning_cases.ocp";
+    scheduled_onsets(
+        warnings,
+        "clip.riff.clean_reference",
+        0,
+        &[
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 26, 28, 30,
+        ],
+    );
+    scheduled_onsets(
+        warnings,
+        "clip.chords.dexed_keys",
+        0,
+        &[0, 0, 0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 24, 24, 24],
+    );
+    scheduled_onsets(
+        warnings,
+        "clip.lead.surge_vst3_lead",
+        0,
+        &[0, 2, 3, 4, 6, 8, 10, 12, 13, 14, 16, 18, 20, 24, 25, 26],
+    );
+    scheduled_onsets(
+        warnings,
+        "clip.pluck.vital_vst3_pluck",
+        0,
+        &[
+            0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 14, 16, 17, 18, 19, 20, 22, 24, 26, 28,
+        ],
+    );
+    scheduled_onsets(
+        "demo_full_featured.ocp",
+        "clip.chord_pad.pad",
+        64,
+        &[
+            0, 0, 0, 4, 4, 4, 8, 8, 8, 12, 12, 12, 16, 16, 16, 20, 20, 20, 24, 24, 24,
+        ],
+    );
+}
+
+fn setting(preset: &oc_dsl::ast::PresetDef, key: &str) -> f64 {
+    preset
+        .params
+        .iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| v.as_f64())
+        .unwrap_or_else(|| panic!("missing {key} in {}", preset.name))
+}
+
+#[test]
+fn indexed_sound_settings_reach_the_score() {
+    for (file, amount) in [("opensynth_showcase.ocp", 0.2), (BENCHMARK, 0.12)] {
+        let path = projects()
+            .into_iter()
+            .find(|path| path.ends_with(file))
+            .unwrap();
+        let source = std::fs::read_to_string(path).unwrap();
+        let score = authored::parse(&source).unwrap().lower().unwrap();
+        let patch = score
+            .presets
+            .iter()
+            .find(|p| p.params.iter().any(|(k, _)| k == "mod.1.amount"))
+            .unwrap();
+        assert_eq!(setting(patch, "mod.1.source"), 0.0);
+        assert_eq!(setting(patch, "mod.1.destination"), 4.0);
+        assert_eq!(setting(patch, "mod.1.amount"), amount);
+        if file == BENCHMARK {
+            for (name, pads) in [
+                (
+                    "kit_house",
+                    [
+                        ("kick", -24.0),
+                        ("snare", -5.0),
+                        ("hat_closed", 24.0),
+                        ("hat_open", 19.0),
+                        ("clap", 12.0),
+                        ("crash", 24.0),
+                    ],
+                ),
+                (
+                    "kit_break",
+                    [
+                        ("kick", -22.0),
+                        ("snare", -3.0),
+                        ("hat_closed", 22.0),
+                        ("tom_low", -14.0),
+                        ("tom_high", -7.0),
+                        ("crash", 21.0),
+                    ],
+                ),
+                (
+                    "kit_hats",
+                    [
+                        ("hat_closed", 24.0),
+                        ("hat_open", 17.0),
+                        ("shaker", 26.0),
+                        ("rim", 19.0),
+                        ("clap", 14.0),
+                        ("crash", 24.0),
+                    ],
+                ),
+                (
+                    "kit_perc",
+                    [
+                        ("kick", -25.0),
+                        ("snare", -2.0),
+                        ("tom_low", -16.0),
+                        ("tom_high", -8.0),
+                        ("crash", 23.0),
+                        ("rim", 20.0),
+                    ],
+                ),
+            ] {
+                let instance = format!("clip.{name}_track_part.{name}_track");
+                let kit = score.presets.iter().find(|p| p.name == instance).unwrap();
+                for (pad, semitones) in pads {
+                    assert_eq!(
+                        setting(kit, &format!("pad.{pad}.tune")),
+                        semitones,
+                        "{name} {pad}"
+                    );
+                }
+            }
+            let kit = score
+                .presets
+                .iter()
+                .find(|p| p.params.iter().any(|(k, _)| k == "pad.shaker.gain"))
+                .unwrap();
+            assert_eq!(setting(kit, "pad.shaker.tune"), 26.0);
+            assert_eq!(setting(kit, "pad.shaker.gain"), -3.0);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Canonical text: formatting a shipped project must not move a single byte.
 //
@@ -225,18 +407,18 @@ fn check_fingerprint(name: &str, canonical: &str) {
 /// Length and FNV-1a fingerprint of the canonical text of every shipped project.
 const CANONICAL: &[(&str, usize, u64)] = &[
     ("au_dls_piano.ocp", 334, 0x8c883c105fcc0e97),
-    ("demo_ballad.ocp", 2051, 0xff6165268766421b),
-    ("demo_electronic.ocp", 3085, 0x3970ed950e251ece),
-    ("demo_full_featured.ocp", 12028, 0x7a20903e9db85e14),
-    ("demo_orchestral.ocp", 4104, 0x540636c814755821),
-    ("demo_presets.ocp", 1923, 0x81db2085e0ec70b5),
+    ("demo_ballad.ocp", 2216, 0xc4f0198538604c2e),
+    ("demo_electronic.ocp", 2918, 0x79f8ec0a59d35221),
+    ("demo_full_featured.ocp", 13375, 0x6888f761b84d181b),
+    ("demo_orchestral.ocp", 4309, 0xb88f0be1c5ed6c1c),
+    ("demo_presets.ocp", 2060, 0xde037198172e582a),
     ("dynamic_eq.ocp", 1211, 0x716e7805781753b9),
-    ("free_clap_plugins.ocp", 2081, 0x03b0e18afeb49bfc),
-    ("free_plugin_warning_cases.ocp", 2524, 0x2fff37241f487f70),
+    ("free_clap_plugins.ocp", 2150, 0x92a4a8fb2e66430f),
+    ("free_plugin_warning_cases.ocp", 2592, 0x762b17c7fc2f0d8c),
     ("opensynth.ocp", 3553, 0xa32d_ed2d_090e_a8a6),
     ("opensynth_hot.ocp", 3582, 0x5886_9f9b_555f_c2fd),
-    ("opensynth_showcase.ocp", 2900, 0xf414933348be6b53),
-    ("session-20tracks.ocp", 37668, 0x855c2c7082fccdaa),
+    ("opensynth_showcase.ocp", 2813, 0xcdd38ac98881f982),
+    ("session-20tracks.ocp", 36702, 0xdd3bc3fe055e1e6a),
     ("tests/reused_clap_preset.ocp", 399, 0xdd02de946794941c),
 ];
 

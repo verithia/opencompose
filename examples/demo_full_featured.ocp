@@ -1,5 +1,7 @@
 // The drum clips place the offbeats at 55% and 60% of each quarter.
+// SoundFont playback cannot automate pad brightness or lead filter cutoff.
 // Install the CLAP instrument and effect for the full arrangement.
+// Playback uses written attack dynamics. Per-note expression ramps and vibrato are unavailable.
 
 @ocp "0.1.0"
 
@@ -13,14 +15,14 @@
   source: soundfont
   program: 89
   effects:
-    - eq: high_freq=9kHz, high_gain=-2dB
+    - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=10kHz, band4_gain=-2dB, band4_q=0.707
     - chorus: rate=0.8, depth=4, mix=30%
 
 @preset aggressive_lead
   source: soundfont
   program: 81
   effects:
-    - eq: low_cut=200Hz, mid_freq=3kHz, mid_gain=+2dB
+    - dynamic_eq: low_cut_enabled=true, low_cut_freq=200Hz, band2_enabled=true, band2_type=bell, band2_freq=3kHz, band2_gain=+2dB
     - compression: ratio=3:1, threshold=-10dB, attack=5ms, release=80ms
 
 @preset punchy_bass
@@ -28,7 +30,7 @@
   program: 33
   effects:
     - duck | compression: ratio=4:1, threshold=-12dB, attack=10ms, release=100ms
-    - eq: low_freq=80Hz, low_gain=+2dB, high_cut=6000Hz
+    - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=80Hz, band1_gain=+2dB, band1_q=0.707, high_cut_enabled=true, high_cut_freq=6000Hz
     - pump | compression: ratio=3:1, threshold=-8dB
 
 @preset tight_drums
@@ -36,19 +38,19 @@
   program: 0
   effects:
     - compression: ratio=3:1, threshold=-8dB, attack=5ms, release=60ms
-    - eq: low_freq=60Hz, low_gain=+2dB, mid_freq=4kHz, mid_gain=+1dB
+    - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=60Hz, band1_gain=+2dB, band1_q=0.707, band2_enabled=true, band2_type=bell, band2_freq=4kHz, band2_gain=+1dB
 
 @preset brass_stab_base
   source: soundfont
   program: 61
   effects:
-    - eq: low_cut=200Hz, mid_freq=2.5kHz, mid_gain=+2dB
+    - dynamic_eq: low_cut_enabled=true, low_cut_freq=200Hz, band2_enabled=true, band2_type=bell, band2_freq=2.5kHz, band2_gain=+2dB
 
 @preset brass_stab
   source: soundfont
   program: 61
   effects:
-    - eq: low_cut=200Hz, mid_freq=2.5kHz, mid_gain=+2dB
+    - dynamic_eq: low_cut_enabled=true, low_cut_freq=200Hz, band2_enabled=true, band2_type=bell, band2_freq=2.5kHz, band2_gain=+2dB
     - reverb: decay=0.8s, mix=15%
 
 @preset clean_guitar
@@ -56,7 +58,7 @@
   program: 27
   effects:
     - chorus: rate=1.2, depth=2.5, mix=25%
-    - eq: low_cut=150Hz
+    - dynamic_eq: low_cut_enabled=true, low_cut_freq=150Hz
     - plugin("org.chowdsp.ChowMultiTool"):
 
 @preset lofi_keys
@@ -64,7 +66,7 @@
   program: 4
   effects:
     - distortion: drive=25%, mix=15%
-    - eq: high_freq=6kHz, high_gain=-5dB
+    - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=6kHz, band4_gain=-5dB, band4_q=0.707
     - reverb: decay=1.2s, mix=20%
 
 @preset surge_lead
@@ -124,16 +126,16 @@
 
 @clip brass_chorus_hits | color: "#ffcc00"
   - brass | preset: brass_stab, vol: -5dB, pan: 0.05, routes: [master, mix_bus: 35%]
-    Bb4 8th ff articulation=marcato
+    Bb4 8th ff articulation=marcato // Hit!
     rest 8th
     rest q
     rest h
-    Db5 8th ff articulation=marcato
+    Db5 8th ff articulation=marcato // Punch!
     rest 8th
     rest q
     rest h
     rest 2w
-    Eb5 8th ff articulation=sforzando
+    Eb5 8th ff articulation=sforzando // Cresc!
     rest 8th
     Db5 8th f
     rest 8th
@@ -146,7 +148,7 @@
     Db5 8th f articulation=accent v=110
     rest 8th
     rest q
-    Eb5 h ff articulation=sustained
+    Eb5 h ff articulation=sustained // Finale
     rest h
 
 @track "pad"
@@ -236,8 +238,9 @@
       Eb5 h. f
       Db5 q mf articulation=legato
       Bb4 h mf
-      Db5 16th f
-      Db5 8th. f
+      Db5 32nd f // Grace note
+      rest 32nd
+      Db5 q f
       Eb5 q f articulation=accent
       F5 w ff
       Gb5 q ff articulation=marcato
@@ -350,6 +353,11 @@
       Db2 q mf
       Bb1 w ff articulation=accent
 
+  // Unmute the optional passing note to fill the rest on beat three.
+  @clip passing [23:3 - 23:4], mute
+    - bass | preset: punchy_bass, vol: -2.7dB, routes: [master, drum_bus: 70%]
+      Eb2 q f articulation=legato
+
 @track "drums"
   clip: drums_verse_beat [9:1 - 10:1]
   clip: drums_verse_beat [10:1 - 11:1]
@@ -424,25 +432,24 @@
 @bus mix_bus
   routes: [master]
   effects:
-    - eq: high_pass=80Hz, low_freq=200Hz, low_gain=-1dB
+    - dynamic_eq: low_cut_enabled=true, low_cut_freq=80Hz, band1_enabled=true, band1_type=low_shelf, band1_freq=200Hz, band1_gain=-1dB, band1_q=0.707
     - reverb: type=hall, size=large, decay=2.5s, predelay=25ms, damping=0.35, mix=35%
     - delay: time_l=340ms, time_r=227ms, feedback=30%, mix=15%
     - compression: ratio=2:1, threshold=-10dB, attack=15ms, release=150ms
-    - eq: high_freq=9kHz, high_gain=-2dB, mid_freq=3kHz, mid_gain=+1dB
+    - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=9kHz, band4_gain=-2dB, band4_q=0.707, band2_enabled=true, band2_type=bell, band2_freq=3kHz, band2_gain=+1dB
 
 @bus drum_bus
   routes: [master]
   effects:
-    - eq: low_freq=60Hz, low_gain=+2dB, high_cut=12kHz
+    - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=60Hz, band1_gain=+2dB, band1_q=0.707, high_cut_enabled=true, high_cut_freq=12kHz
     - compression: ratio=4:1, threshold=-6dB, attack=3ms, release=50ms
     - saturator: drive=15%, mix=20%
     - reverb: type=room, decay=0.8s, mix=10%
-    - eq: mid_freq=4kHz, mid_gain=+1dB
-    - eq: mid_freq=300Hz, mid_gain=-2dB
+    - dynamic_eq: band2_enabled=true, band2_type=bell, band2_freq=4kHz, band2_gain=+1dB, band3_enabled=true, band3_type=notch, band3_freq=300Hz, band3_gain=-2dB, band3_q=4
 
 @master
   effects:
-    - eq: low_freq=60Hz, low_gain=+1dB, high_freq=9kHz, high_gain=-0.5dB, mid_freq=400Hz, mid_gain=-2dB
+    - dynamic_eq: band1_enabled=true, band1_type=low_shelf, band1_freq=60Hz, band1_gain=+1dB, band1_q=0.707, band4_enabled=true, band4_type=high_shelf, band4_freq=14kHz, band4_gain=-0.5dB, band4_q=0.707, band3_enabled=true, band3_type=notch, band3_freq=400Hz, band3_gain=-2dB, band3_q=4
     - compression: ratio=2:1, threshold=-8dB, attack=20ms, release=150ms
     - stereo_width: amount=110%
     - limiter: ceiling=-0.3dB

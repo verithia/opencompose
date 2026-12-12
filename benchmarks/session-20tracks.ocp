@@ -1,5 +1,6 @@
 // 32 bars at 120 quarters per minute. Eight OpenSynth parts, eight
 // SoundFont parts and four kits share four returns. Use a GM bank.
+// Panning is fixed. Playback omits CC74 brightness lanes and per-note vibrato.
 // Kit layers read the same checked-in tone with different envelopes.
 // See docs/performance-targets.md for the render protocol.
 
@@ -20,7 +21,7 @@
 @preset synth_lead
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.62, osc.b.waveform: 2, osc.b.level: 0.18, osc.b.semitones: -12, osc.b.unison: 2, osc.b.detune: 8ct, osc.b.width: 0.4, unison.voices: 1, unison.detune: 6ct, unison.width: 0.5, filter.model: 1, filter.cutoff: 2100Hz, filter.resonance: 0.38, filter.drive: 0.15, filter.env.amount: 3.6, filter_env.attack: 0.005s, filter_env.decay: 0.28s, filter_env.sustain: 0.35, filter_env.release: 0.3s, amp.attack: 0.008s, amp.decay: 0.35s, amp.sustain: 0.55, amp.release: 0.4s, lfo.sync: true, lfo.division: 3, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.22}
+  params: {synth_version: 2, osc.a.waveform: 1, osc.a.level: 0.62, osc.b.waveform: 2, osc.b.level: 0.18, osc.b.semitones: -12, osc.b.unison: 2, osc.b.detune: 8ct, osc.b.width: 0.4, unison.voices: 1, unison.detune: 6ct, unison.width: 0.5, filter.model: 1, filter.cutoff: 2100Hz, filter.resonance: 0.38, filter.drive: 0.15, filter.env.amount: 3.6, filter_env.attack: 0.005s, filter_env.decay: 0.28s, filter_env.sustain: 0.35, filter_env.release: 0.3s, amp.attack: 0.008s, amp.decay: 0.35s, amp.sustain: 0.55, amp.release: 0.4s, lfo.sync: true, lfo.division: 3, mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.12, voice.polyphony: 6, quality.oversampling: 1, output.gain: 0.22}
   effects:
     - delay: time_l=330ms, time_r=495ms, feedback=26%, mix=16%
 
@@ -99,6 +100,7 @@
   program: 73
 
 @kit kit_house
+  params: {pad.kick.tune: -24, pad.snare.tune: -5, pad.hat_closed.tune: 24, pad.hat_open.tune: 19, pad.clap.tune: 12, pad.crash.tune: 24}
   max_voices: 32
   pad kick | note: C2, gain: 12dB, decay: 0.32s, one_shot: true, choke: 1
   pad snare | note: D2, gain: 8dB, decay: 0.22s, one_shot: true
@@ -114,6 +116,7 @@
   layer crash | low: 1, high: 127, sample: "../crates/oc-engine/tests/fixtures/sampler/tone.flac"
 
 @kit kit_break
+  params: {pad.kick.tune: -22, pad.snare.tune: -3, pad.hat_closed.tune: 22, pad.tom_low.tune: -14, pad.tom_high.tune: -7, pad.crash.tune: 21}
   max_voices: 32
   pad kick | note: C2, gain: 12dB, decay: 0.28s, one_shot: true, choke: 1
   pad snare | note: D2, gain: 9dB, decay: 0.2s, one_shot: true
@@ -129,9 +132,11 @@
   layer crash | low: 1, high: 127, sample: "../crates/oc-engine/tests/fixtures/sampler/tone.flac"
 
 @kit kit_hats
+  params: {pad.hat_closed.tune: 24, pad.hat_open.tune: 17, pad.shaker.tune: 26, pad.rim.tune: 19, pad.clap.tune: 14, pad.crash.tune: 24}
   max_voices: 32
   pad hat_closed | note: F#2, gain: 5dB, decay: 0.05s, one_shot: true, choke: 2
   pad hat_open | note: A#2, gain: 4dB, decay: 0.24s, one_shot: true, choke: 2
+  // The single shaker layer combines +3dB on the pad and -6dB on its sample.
   pad shaker | note: A#5, gain: -3dB, decay: 0.04s, one_shot: true
   pad rim | note: C#2, gain: 7dB, decay: 0.06s, one_shot: true
   pad clap | note: D#2, gain: 6dB, decay: 0.12s, one_shot: true
@@ -144,6 +149,7 @@
   layer crash | low: 1, high: 127, sample: "../crates/oc-engine/tests/fixtures/sampler/tone.flac"
 
 @kit kit_perc
+  params: {pad.kick.tune: -25, pad.snare.tune: -2, pad.tom_low.tune: -16, pad.tom_high.tune: -8, pad.crash.tune: 23, pad.rim.tune: 20}
   max_voices: 24
   pad kick | note: C2, gain: 11dB, decay: 0.26s, one_shot: true, choke: 1
   pad snare | note: D2, gain: 8dB, decay: 0.18s, one_shot: true
@@ -1063,15 +1069,6 @@
   clip: synth_pad_part [9:1 - 17:1]
   clip: synth_pad_part [17:1 - 25:1]
   clip: synth_pad_part [25:1 - 33:1]
-  @clip synth_pad_cutoff [1:1 - 33:1] | automation: clip(synth_pad_part).synth_pad.filter.cutoff
-    @0 35%
-    @16 48%
-    @32 62%
-    @48 40%
-    @64 55%
-    @80 72%
-    @96 46%
-    @112 60%
   @clip synth_pad_vol [1:1 - 33:1] | automation: clip(synth_pad_part).synth_pad.mix.vol
     @0 -10dB
     @16 -8dB
@@ -1087,15 +1084,6 @@
   clip: synth_lead_part [9:1 - 17:1]
   clip: synth_lead_part [17:1 - 25:1]
   clip: synth_lead_part [25:1 - 33:1]
-  @clip synth_lead_cutoff [1:1 - 33:1] | automation: clip(synth_lead_part).synth_lead.filter.cutoff
-    @0 45%
-    @16 62%
-    @32 78%
-    @48 50%
-    @64 68%
-    @80 84%
-    @96 55%
-    @112 74%
   @clip synth_lead_vol [1:1 - 33:1] | automation: clip(synth_lead_part).synth_lead.mix.vol
     @0 -8dB
     @16 -6dB
@@ -1111,15 +1099,6 @@
   clip: synth_bass_part [9:1 - 17:1]
   clip: synth_bass_part [17:1 - 25:1]
   clip: synth_bass_part [25:1 - 33:1]
-  @clip synth_bass_cutoff [1:1 - 33:1] | automation: clip(synth_bass_part).synth_bass.filter.cutoff
-    @0 28%
-    @16 42%
-    @32 55%
-    @48 32%
-    @64 48%
-    @80 60%
-    @96 36%
-    @112 52%
   @clip synth_bass_vol [1:1 - 33:1] | automation: clip(synth_bass_part).synth_bass.mix.vol
     @0 -7dB
     @16 -5dB
@@ -1135,15 +1114,6 @@
   clip: synth_pluck_part [9:1 - 17:1]
   clip: synth_pluck_part [17:1 - 25:1]
   clip: synth_pluck_part [25:1 - 33:1]
-  @clip synth_pluck_cutoff [1:1 - 33:1] | automation: clip(synth_pluck_part).synth_pluck.filter.cutoff
-    @0 40%
-    @16 58%
-    @32 70%
-    @48 45%
-    @64 64%
-    @80 76%
-    @96 50%
-    @112 66%
   @clip synth_pluck_vol [1:1 - 33:1] | automation: clip(synth_pluck_part).synth_pluck.mix.vol
     @0 -12dB
     @16 -10dB
@@ -1159,15 +1129,6 @@
   clip: synth_keys_part [9:1 - 17:1]
   clip: synth_keys_part [17:1 - 25:1]
   clip: synth_keys_part [25:1 - 33:1]
-  @clip synth_keys_cutoff [1:1 - 33:1] | automation: clip(synth_keys_part).synth_keys.filter.cutoff
-    @0 38%
-    @16 52%
-    @32 66%
-    @48 44%
-    @64 58%
-    @80 70%
-    @96 48%
-    @112 62%
   @clip synth_keys_vol [1:1 - 33:1] | automation: clip(synth_keys_part).synth_keys.mix.vol
     @0 -11dB
     @16 -9dB
@@ -1183,15 +1144,6 @@
   clip: synth_arp_part [9:1 - 17:1]
   clip: synth_arp_part [17:1 - 25:1]
   clip: synth_arp_part [25:1 - 33:1]
-  @clip synth_arp_cutoff [1:1 - 33:1] | automation: clip(synth_arp_part).synth_arp.filter.cutoff
-    @0 50%
-    @16 66%
-    @32 82%
-    @48 56%
-    @64 72%
-    @80 88%
-    @96 60%
-    @112 78%
   @clip synth_arp_vol [1:1 - 33:1] | automation: clip(synth_arp_part).synth_arp.mix.vol
     @0 -14dB
     @16 -12dB
@@ -1207,15 +1159,6 @@
   clip: synth_brass_part [9:1 - 17:1]
   clip: synth_brass_part [17:1 - 25:1]
   clip: synth_brass_part [25:1 - 33:1]
-  @clip synth_brass_cutoff [1:1 - 33:1] | automation: clip(synth_brass_part).synth_brass.filter.cutoff
-    @0 42%
-    @16 60%
-    @32 74%
-    @48 48%
-    @64 66%
-    @80 80%
-    @96 52%
-    @112 70%
   @clip synth_brass_vol [1:1 - 33:1] | automation: clip(synth_brass_part).synth_brass.mix.vol
     @0 -13dB
     @16 -11dB
@@ -1231,15 +1174,6 @@
   clip: synth_texture_part [9:1 - 17:1]
   clip: synth_texture_part [17:1 - 25:1]
   clip: synth_texture_part [25:1 - 33:1]
-  @clip synth_texture_cutoff [1:1 - 33:1] | automation: clip(synth_texture_part).synth_texture.filter.cutoff
-    @0 30%
-    @16 46%
-    @32 60%
-    @48 36%
-    @64 52%
-    @80 68%
-    @96 42%
-    @112 58%
   @clip synth_texture_vol [1:1 - 33:1] | automation: clip(synth_texture_part).synth_texture.mix.vol
     @0 -16dB
     @16 -14dB

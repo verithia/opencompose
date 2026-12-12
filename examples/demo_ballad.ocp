@@ -1,4 +1,5 @@
 // Piano, cello and strings share a hall. Each part has its own send level.
+// Playback uses written attack dynamics. Per-note expression ramps and vibrato are unavailable.
 
 @ocp "0.1.0"
 
@@ -71,10 +72,10 @@
   routes: [master]
   effects:
     - reverb: type=hall, size=large, decay=3.2s, predelay=30ms, mix=100%
-    - eq: high_freq=9kHz, high_gain=-2dB
+    - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=10kHz, band4_gain=-2dB, band4_q=0.707
 
 @master
   effects:
-    - eq: low_cut=30Hz, high_freq=9kHz, high_gain=-1dB
+    - dynamic_eq: low_cut_enabled=true, low_cut_freq=30Hz, band4_enabled=true, band4_type=high_shelf, band4_freq=12kHz, band4_gain=-1dB, band4_q=0.707
     - compression: ratio=2:1, threshold=-8dB, attack=30ms, release=200ms
     - limiter: ceiling=-0.3dB

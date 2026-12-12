@@ -1,4 +1,5 @@
 //! Every shipped sample project must parse and pass semantic validation.
+use oc_dsl::authored::{self, validation::Severity};
 use std::path::{Path, PathBuf};
 
 // External score fixtures exercise the score validator.
@@ -22,8 +23,20 @@ fn validate_file(path: &Path) {
 fn every_example_is_semantically_valid() {
     for path in super::parse_examples::projects() {
         let source = std::fs::read_to_string(&path).unwrap();
-        let project = oc_dsl::authored::parse(&source)
+        let document = authored::parse_document(&source)
             .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        assert!(
+            document.warnings.is_empty(),
+            "{}: {:?}",
+            path.display(),
+            document.warnings
+        );
+        let errors: Vec<_> = authored::validate(&document)
+            .into_iter()
+            .filter(|issue| issue.severity() == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "{}: {errors:#?}", path.display());
+        let project = document.project;
         assert!(project.master.is_some(), "{} has no master", path.display());
         let score = project
             .lower()

@@ -1,4 +1,8 @@
 // Check missing or incompatible VST3 instruments and the CLAP insert against a SoundFont part.
+// Set the controls in each plugin. This file has no native parameter IDs.
+// Dexed uses algorithm 5, feedback 6 and operator levels 99 and 75.
+// Surge uses a saw, cutoff 55% and resonance 20%.
+// Vital uses oscillator level 80%, cutoff 55% and resonance 20%.
 
 @ocp "0.1.0"
 
@@ -123,5 +127,5 @@
 
 @master
   effects:
-    - eq: high_freq=9000Hz, high_gain=-1dB
+    - dynamic_eq: band4_enabled=true, band4_type=high_shelf, band4_freq=9000Hz, band4_gain=-1dB, band4_q=0.707
     - limiter: ceiling=-0.6dB

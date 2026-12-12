@@ -17,7 +17,7 @@
 @preset glass_pad
   source: builtin
   plugin: "builtin.open_synth"
-  params: {synth_version: 2, osc.a.waveform: 4, osc.a.wavetable_position: 0.58, osc.a.level: 0.58, osc.b.waveform: 0, osc.b.level: 0.32, osc.b.semitones: 12, noise.level: 0.035, unison.detune: 14ct, unison.width: 0.78, filter.cutoff: 4200Hz, filter.resonance: 0.2, amp.attack: 0.72s, amp.decay: 1.4s, amp.sustain: 0.78, amp.release: 3.2s, lfo.sync: true, lfo.division: 4, quality.oversampling: 2, output.gain: 0.18}
+  params: {synth_version: 2, osc.a.waveform: 4, osc.a.wavetable_position: 0.58, osc.a.level: 0.58, osc.b.waveform: 0, osc.b.level: 0.32, osc.b.semitones: 12, noise.level: 0.035, unison.detune: 14ct, unison.width: 0.78, filter.cutoff: 4200Hz, filter.resonance: 0.2, amp.attack: 0.72s, amp.decay: 1.4s, amp.sustain: 0.78, amp.release: 3.2s, lfo.sync: true, lfo.division: 4, mod.1.source: 0, mod.1.destination: 4, mod.1.amount: 0.2, quality.oversampling: 2, output.gain: 0.18}
   effects:
     - chorus: rate=0.35, depth=3.5, mix=28%
     - reverb: decay=3.2s, mix=24%
@@ -60,13 +60,6 @@
       @12.0 C3 w mf
       @12.0 Eb3 w mf
       @12.0 G3 w mf
-
-  @clip motion [1:1 - 5:1] | automation: clip(harmony).pad.filter.cutoff
-    @0 4200Hz
-    @4 6200Hz
-    @8 3200Hz
-    @12 5200Hz
-    @16 4200Hz
 
 @track "pluck"
   @clip motif [1:1 - 5:1]
