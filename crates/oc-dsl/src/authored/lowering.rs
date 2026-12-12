@@ -11,6 +11,12 @@ pub enum LowerError {
     InvalidProject,
     #[error("unknown bus {0}")]
     UnknownBus(String),
+    #[error("overlapping writers {first:?} and {second:?} for {parameter}")]
+    Overlap {
+        first: PlacementId,
+        second: PlacementId,
+        parameter: String,
+    },
     #[error("invalid playback score: {0:?}")]
     Score(Vec<crate::error::ValidationError>),
     #[error("missing shared clip on placement {0:?}")]
@@ -246,3 +252,5 @@ impl<'a> Instance<'a> {
 mod score_adapter;
 
 mod mixer;
+
+mod lanes;

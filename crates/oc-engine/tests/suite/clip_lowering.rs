@@ -212,3 +212,19 @@ fn crossing_legato_releases_before_reentry_without_shortening_interior_legato() 
         ]
     );
 }
+#[cfg(feature = "plugin-host")]
+#[test]
+fn cross_row_bus_effect_holds_until_the_next_lane_then_restores_base() {
+    let dry = render(&lower(
+        "@clip tone\n  - voice | preset: p\n    A4 w\n@track row\n  clip: tone [0 - 4]",
+    ));
+    let actual = render(&lower(
+        "@bus mix\n  effects:\n    - shape | gain: factor=1\n@clip tone\n  - voice | preset: p, routes: [mix]\n    A4 w\n@clip a | automation: bus(mix).fx(shape).factor, hold\n  @0 0.5\n  @1 0.5\n@clip b | automation: bus(mix).fx1.factor\n  @0 0.25\n  @1 0.25\n@track controls\n  clip: b [2 - 3]\n  clip: a [0 - 1]\n@track row\n  clip: tone [0 - 4]",
+    ));
+    for (beat, factor) in [0.5, 0.5, 0.25, 1.0].into_iter().enumerate() {
+        let start = beat * 48000 + 1000;
+        let r = start..start + 24000;
+        let measured = (energy(&actual[r.clone()], 0) / energy(&dry[r], 0)).sqrt();
+        assert!((measured - factor).abs() < 0.0001, "{beat}: {measured}");
+    }
+}

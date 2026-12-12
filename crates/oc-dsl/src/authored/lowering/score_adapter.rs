@@ -7,6 +7,10 @@ impl Project {
     /// Build an ephemeral playback score. Never serialize this projection
     /// back into the authored document.
     pub fn lower(&self) -> Result<score::Project> {
+        self.lower_with_mpe(None)
+    }
+    /// Supply a prepared receiver zone when the host allocates MPE notes.
+    pub fn lower_with_mpe(&self, mpe: Option<score::MpeConfig>) -> Result<score::Project> {
         let mut plan = self.schedule()?;
         let mut output = score::Project {
             name: self.name.clone(),
@@ -21,6 +25,7 @@ impl Project {
             markers: vec![],
             groups: vec![],
         };
+        output.properties.mpe = mpe;
         if !plan.instances.is_empty() && self.clock.swing.is_some_and(|s| s != 50.0) {
             return Err(gap("swing", PlaybackGap::PlacementProcessing));
         }
@@ -45,10 +50,7 @@ impl Project {
                 ClipContent::Sample(_) => {
                     return Err(gap(&occurrence.clip.name, PlaybackGap::ClipSource));
                 }
-                ClipContent::Automation(_) => {
-                    return Err(gap(&occurrence.clip.name, PlaybackGap::TypedAutomationLane));
-                }
-                ClipContent::Instrument(_) => {}
+                ClipContent::Automation(_) | ClipContent::Instrument(_) => {}
             }
         }
         for (key, instance) in &plan.instances {
@@ -57,7 +59,8 @@ impl Project {
                 .push(preset(key, instance.preset, &mut plan.budget)?);
             output.tracks.push(track(key, instance, &mut plan.budget)?);
         }
-        mixer::project(self, &mut plan, &mut output)?;
+        let chains = mixer::project(self, &mut plan, &mut output)?;
+        lanes::project(self, &mut plan, &mut output, &chains)?;
         crate::validate(&output).map_err(LowerError::Score)?;
         Ok(output)
     }

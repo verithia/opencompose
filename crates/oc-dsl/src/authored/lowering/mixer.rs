@@ -45,7 +45,7 @@ pub(super) fn db(level: Option<Level>) -> Result<f64> {
     Ok(n)
 }
 
-fn amount(level: Option<Level>) -> Result<f64> {
+pub(super) fn amount(level: Option<Level>) -> Result<f64> {
     let value = match level {
         Some(Level::Percent(n)) => n / 100.0,
         Some(Level::Silence) => 0.0,

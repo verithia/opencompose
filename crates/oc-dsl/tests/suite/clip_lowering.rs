@@ -181,3 +181,78 @@ fn unknown_routes_invalid_detectors_and_swing_never_fall_through() {
         })
     ));
 }
+#[test]
+fn local_automation_is_an_authored_switch_including_muted_bindings() {
+    let doc=parse("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    C4 q\n  - y | preset: p\n    E4 q\n@clip shared | automation: preset(p).filter.cutoff, hold\n  @0 200Hz\n  @1 300Hz\n@clip local | automation: clip(a).x.amp.sustain, hold\n  @1 50%\n@track row\n  clip: a [0 - 4]\n  clip: shared [0 - 1]\n  clip: local [2 - 3], mute").unwrap();
+    let score = doc.lower().unwrap();
+    assert_eq!(score.tracks[0].automation_count(), 0);
+    let lane = score.tracks[1].automation_lane(0).unwrap();
+    assert_eq!(
+        oc_dsl::automation::decode_plugin_automation_param(&lane.param).as_deref(),
+        Some("filter.cutoff")
+    );
+    assert_eq!(
+        lane.time_range
+            .as_ref()
+            .unwrap()
+            .end
+            .exact()
+            .unwrap()
+            .musical,
+        q(4)
+    );
+}
+
+fn bus_lane(options: &str, ranges: &str) -> Project {
+    parse(&format!("@bus b\n  effects:\n    - amp | gain: factor=1\n@clip a | automation: bus(b).fx(amp).factor{options}\n  @0 0.2\n  @1 0.7\n@track row\n  clip: a {ranges}")).unwrap()
+}
+
+#[test]
+fn overlap_reports_both_writers_and_lfo_settings_never_disappear() {
+    let doc = bus_lane("", "[0 - 3]\n  clip: a [1 - 2]");
+    let p = &doc.tracks[0].placements;
+    assert!(
+        matches!(doc.lower(),Err(LowerError::Overlap{first,second,..}) if first==p[0].id&&second==p[1].id)
+    );
+    for option in [
+        "phase: 90deg",
+        "clock: free",
+        "retrigger: note",
+        "random: occurrence, seed: 42",
+    ] {
+        let doc = bus_lane(&format!(", mode: lfo, rate: 2Hz, {option}"), "[0 - 1]");
+        assert!(matches!(
+            doc.lower(),
+            Err(LowerError::NotYetPlayable {
+                form: PlaybackGap::LfoSettings,
+                ..
+            })
+        ));
+    }
+    let doc = bus_lane(", mode: lfo, period: h", "[0 - 4], x3");
+    let score = doc.lower().unwrap();
+    assert_eq!(score.buses[0].automation.len(), 1);
+    let lane = &score.buses[0].automation[0];
+    assert_eq!(lane.lfo.speed.cycle_quarters(), Some(2.0));
+    assert_eq!(
+        lane.time_range
+            .as_ref()
+            .unwrap()
+            .end
+            .exact()
+            .unwrap()
+            .musical,
+        q(12)
+    );
+}
+
+#[test]
+fn gain_and_extended_hold_project_to_the_receiver_and_stop_at_takeover() {
+    let doc=parse("@bus b\n@clip a | automation: bus(b).vol, hold\n  @0 50%\n  @1 25%\n@track row\n  clip: a [0 - 1]\n  clip: a [3 - 4]").unwrap();
+    let score = doc.lower().unwrap();
+    assert!(score.tracks.is_empty());
+    let clips = &score.buses[0].gain_automation;
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0].time_range.end.exact().unwrap().musical, q(3));
+    assert_eq!(clips[0].points[1].value.as_f64(), Some(0.25));
+}

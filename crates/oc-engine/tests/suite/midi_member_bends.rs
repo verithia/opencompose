@@ -540,3 +540,58 @@ fn master_reservations_follow_each_candidate_members_pedal() {
         }
     }
 }
+#[cfg(feature = "plugin-host")]
+#[test]
+fn clip_mpe_restores_held_interval_on_member_entry_and_keeps_direct_notes() {
+    let project = |bend: &str, interval: i32| {
+        let body = format!(
+            r#"@preset p | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+  params: {{osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.005s, filter.cutoff: 6000Hz, output.loudness_trim_db: 0}}
+@clip duet
+  - voice | preset: p
+    @0 A4 w
+    @1 E5 h {bend}
+    @1 G3 h ch=7
+@clip pitch | automation: clip(duet).voice.pitch_bend, hold
+  @0 {interval}st
+  @2 {}st
+@track controls
+  clip: pitch [0 - 2]
+@track notes
+  clip: duet [0 - 4]
+"#,
+            interval / 2
+        );
+        let doc = oc_dsl::authored::parse(&body).unwrap();
+        doc.lower_with_mpe(Some(oc_dsl::ast::MpeConfig {
+            lower: Some(oc_dsl::ast::MpeMemberRange { first: 2, last: 16 }),
+            upper: None,
+            bend_range: Some(48.0),
+        }))
+        .unwrap()
+    };
+    let bent = project("bend=50ct", 6);
+    let expected = [
+        (0, 1, 6.0),
+        (24000, 2, 6.5),
+        (48000, 1, 3.0),
+        (48000, 2, 3.5),
+        (72000, 2, 3.0),
+    ];
+    let wheels = wheel_points(&bent);
+    assert_eq!(wheels.len(), expected.len());
+    for ((t, c, wheel), (time, channel, value)) in wheels.into_iter().zip(expected) {
+        assert_eq!((t, c), (time, channel));
+        assert_pitch(wheel, 48.0, value)
+    }
+    assert_intervals(
+        project("", 0),
+        bent,
+        &[
+            (0, &[(440.0, 600.0)]),
+            (1, &[(440.0, 600.0), (659.25, 650.0), (196.0, 0.0)]),
+            (2, &[(440.0, 300.0), (659.25, 350.0), (196.0, 0.0)]),
+            (3, &[(440.0, 300.0)]),
+        ],
+    );
+}
