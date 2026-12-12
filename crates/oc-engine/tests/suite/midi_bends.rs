@@ -40,8 +40,21 @@ fn assert_receivers(project: &Project, channel: u8, range: f64, expected: &[f64]
             .mpe
             .map_or(range, |cfg| cfg.bend_range_semitones())
     );
-    let wheels: Vec<_> = try_interpret(&reopened, &InterpretSettings::default())
-        .unwrap()
+    let events = try_interpret(&reopened, &InterpretSettings::default()).unwrap();
+    let attacks: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event.event {
+            Interpreted::NoteOn {
+                channel: ch, note, ..
+            } if ch == channel => Some(note),
+            _ => None,
+        })
+        .collect();
+    assert!(!attacks.is_empty());
+    for key in attacks {
+        assert!(events.iter().any(|event| matches!(event.event,Interpreted::NoteOff{channel:ch,note} if ch==channel && note==key)));
+    }
+    let wheels: Vec<_> = events
         .into_iter()
         .filter_map(|e| match e.event {
             Interpreted::PitchBend { channel: ch, value } if ch == channel => Some(value),
@@ -141,7 +154,7 @@ fn append_preserves_wide_pitches_with_default_or_explicit_sensitivity() {
     };
     for mpe in ["", "  mpe: {lower: 2-16, bend_range: 48}\n"] {
         let base = parsed_project(&format!(
-            "@project\n{mpe}@preset p | source: builtin, plugin: \"builtin.open_synth\", bend_range: 12\n@track t | instrument: synth/lead, preset: p\n  @phrase intro [1:1 - 1:2]\n    C4 q\n  automation: pitch_bend {{1:1=-8st}}\n"
+            "@project\n{mpe}@preset p | source: builtin, plugin: \"builtin.open_synth\", bend_range: 12\n@track t | instrument: synth/lead, preset: p, ch: 2\n  @phrase intro [1:1 - 1:2]\n    C4 q\n  automation: pitch_bend {{1:1=-8st}}\n"
         ));
         for range in [None, Some(2), Some(3)] {
             let result = import_smf(&wheel_file(range), None, &options, Some(&base)).unwrap();
@@ -152,7 +165,7 @@ fn append_preserves_wide_pitches_with_default_or_explicit_sensitivity() {
                 base.tracks[0].phrases[0]
             );
             let half = f64::from(range.unwrap_or(2)) / 2.0;
-            assert_receivers(&result.project, 0, 12.0, &[-8.0, half, -half]);
+            assert_receivers(&result.project, 1, 12.0, &[-8.0, half, -half]);
         }
     }
 }
@@ -768,4 +781,87 @@ fn excluded_channel_override_cannot_take_ownership_of_selected_bends() {
         assert_eq!(wheels, [(0, -2048)]);
         assert!(!events.iter().any(|(_,_,message)|matches!(message,MidiMessage::Controller{controller,..} if controller.as_int()==6)));
     }
+}
+
+fn explicit_mpe_member(bend: &str) -> Project {
+    let project = parsed_project(&format!(
+        r#"@project
+  tempo: 120
+  mpe: {{lower: 2-16, bend_range: 48}}
+@preset p | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+  params: {{osc.a.waveform: 0, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, filter.cutoff: 6000Hz, output.loudness_trim_db: 0}}
+@track t | preset: p, instrument: synth/lead, ch: 2
+  engine_params: {{mpe.bend_range: 24}}
+  @phrase melody [1:1 - 1:4]
+    A4 h
+    D4 q ch=4
+  automation: pitch_bend {{1:1={bend}}}
+"#
+    ));
+    parsed_project(&oc_dsl::serialize(&project))
+}
+
+#[test]
+fn mpe_member_wheel_matches_the_effective_patch_and_note_destination() {
+    let project = explicit_mpe_member("6st");
+    let params = oc_engine::preset::builtin_track_params(
+        &project,
+        Some(&project.presets[0]),
+        &project.tracks[0],
+    );
+    let patch = oc_synth::synth::load_project_patch(&params, None).unwrap();
+    let range = patch.mpe.unwrap().bend_range_semitones();
+    assert_eq!(range, 24.0);
+    let mut attacks = Vec::new();
+    let mut releases = Vec::new();
+    let mut wheels = Vec::new();
+    for event in try_interpret(&project, &InterpretSettings::default()).unwrap() {
+        match event.event {
+            Interpreted::NoteOn { channel, note, .. } => attacks.push((channel, note)),
+            Interpreted::NoteOff { channel, note } => releases.push((channel, note)),
+            Interpreted::PitchBend { channel, value } => wheels.push((channel, value)),
+            Interpreted::ProgramChange { channel, .. }
+            | Interpreted::ControlChange { channel, .. } => assert_eq!(channel, 1),
+            _ => {}
+        }
+    }
+    assert_eq!(attacks, [(1, 69), (3, 62)]);
+    assert_eq!(releases, attacks);
+    assert_eq!(wheels.len(), 1);
+    assert_eq!(wheels[0].0, attacks[0].0);
+    assert_pitch(wheels[0].1, range, 6.0);
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn rendered_mpe_member_interval_matches_the_authored_bend() {
+    fn frequency(bend: &str) -> f64 {
+        let project = explicit_mpe_member(bend);
+        let audio = oc_engine::render_cache::RenderCache::new()
+            .render_full(
+                &project,
+                Path::new("unused.sf2"),
+                48_000,
+                &mut Default::default(),
+            )
+            .unwrap();
+        // Measure positive zero crossings after attack and before the second note.
+        let crossings: Vec<_> = audio
+            .chunks_exact(2)
+            .skip(14_400)
+            .take(24_000)
+            .map(|frame| f64::from(frame[0]))
+            .collect::<Vec<_>>()
+            .windows(2)
+            .enumerate()
+            .filter_map(|(index, pair)| {
+                let [a, b] = [pair[0], pair[1]];
+                (a <= 0.0 && b > 0.0).then(|| index as f64 - a / (b - a))
+            })
+            .collect();
+        assert!(crossings.len() > 100);
+        48_000.0 * (crossings.len() - 1) as f64 / (crossings.last().unwrap() - crossings[0])
+    }
+    let cents = 1200.0 * (frequency("6st") / frequency("0ct")).log2();
+    assert!((cents - 600.0).abs() < 1.0, "{cents} cents");
 }

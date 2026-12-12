@@ -18,6 +18,28 @@ pub(crate) fn playback_range(project: &Project, track: &Track) -> f64 {
     }) {
         return oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES;
     }
+    // An engine override can follow the project zones in the parameter
+    // list. Let OpenSynth apply the same ordered MPE settings as the patch,
+    // without opening assets or measuring loudness during interpretation.
+    let mpe_param = |name: &str| name.starts_with("mpe.") || name.starts_with("mpe_");
+    let has_override = preset
+        .iter()
+        .flat_map(|p| &p.params)
+        .chain(track.engine_params.iter().flatten())
+        .any(|(key, _)| mpe_param(key));
+    if has_override && oc_dsl::automation::track_uses_builtin_synth(project, track).unwrap_or(false)
+    {
+        let mut params =
+            crate::preset::builtin_track_params_untrimmed(project, preset.as_ref(), track);
+        params.retain(|(key, _)| mpe_param(key));
+        let mut patch = oc_synth::synth::SynthPatch::default();
+        patch.apply_params(Some(&params));
+        return patch
+            .mpe
+            .map_or(oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES, |config| {
+                config.bend_range_semitones()
+            });
+    }
     project.properties.mpe.map_or_else(
         || oc_dsl::preset::resolved_bend_range_semitones(preset.as_ref()),
         |config| config.bend_range_semitones(),
