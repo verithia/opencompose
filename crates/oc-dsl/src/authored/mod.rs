@@ -617,3 +617,5 @@ mod read;
 mod syntax;
 pub use read::{parse, parse_document, parse_with_limits};
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree};
+mod write;
+pub use write::serialize;
