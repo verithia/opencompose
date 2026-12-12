@@ -334,7 +334,7 @@ async fn document_owner_rejected_newer_text_keeps_version_admission_without_stal
 async fn authoring_warnings_surface_only_when_an_edit_introduces_them() {
     let (service, _socket) = LspService::new(Backend::new);
     let backend = service.inner();
-    let base = "@project\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @1/129q C4 q\n";
+    let base = "@project\n@preset piano | source: soundfont, program: 0\n@clip p\n  - keys | preset: piano\n    @1/129q C4 q\n";
     let opened = open(backend, 1);
     let diagnostics = analyze(backend, &opened, base);
     assert!(
@@ -343,7 +343,7 @@ async fn authoring_warnings_surface_only_when_an_edit_introduces_them() {
             .all(|diagnostic| diagnostic.severity != Some(DiagnosticSeverity::WARNING)),
         "opening does not report existing authoring limits: {diagnostics:?}"
     );
-    let with_new = "@project\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @1/129q C4 q\n    @0.005q D4 q\n";
+    let with_new = "@project\n@preset piano | source: soundfont, program: 0\n@clip p\n  - keys | preset: piano\n    @1/129q C4 q\n    @0.005q D4 q\n";
     let changed = change(backend, 2);
     let diagnostics = analyze(backend, &changed, with_new);
     let warnings: Vec<_> = diagnostics
@@ -375,7 +375,7 @@ async fn warning_baseline_survives_a_syntax_error() {
     let (service, _socket) = LspService::new(Backend::new);
     let backend = service.inner();
     let publisher = GatedPublisher::new(usize::MAX);
-    let warned = "@project\n@track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    @1/129q C4 q\n";
+    let warned = "@project\n@preset piano | source: soundfont, program: 0\n@clip p\n  - keys | preset: piano\n    @1/129q C4 q\n";
     let opened = open(backend, 1);
     backend
         .run_update(opened, warned, Default::default(), &publisher)

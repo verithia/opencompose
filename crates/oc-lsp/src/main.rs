@@ -5,7 +5,8 @@ use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
-use oc_dsl::ast::*;
+use oc_dsl::authored::Project;
+mod context;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -38,7 +39,9 @@ struct DocumentState {
 #[derive(Clone)]
 struct DiagnosticInfo {
     range: Range,
+    code: &'static str,
     message: String,
+    replacement: Option<&'static str>,
     severity: DiagnosticSeverity,
     location: diagnostics::LocationStatus,
 }
@@ -47,6 +50,7 @@ fn protocol_diagnostic(info: &DiagnosticInfo) -> Diagnostic {
     Diagnostic {
         range: info.range,
         severity: Some(info.severity),
+        code: Some(NumberOrString::String(info.code.into())),
         source: Some("opencompose".into()),
         message: info.message.clone(),
         // LSP requires a range even when a check has no source subject. Keep
@@ -72,9 +76,19 @@ fn server_capabilities() -> ServerCapabilities {
         position_encoding: Some(PositionEncodingKind::UTF16),
         text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
         completion_provider: Some(CompletionOptions {
-            trigger_characters: Some(vec!["@".into(), ":".into(), "=".into(), " ".into()]),
+            trigger_characters: Some(vec![
+                "@".into(),
+                ":".into(),
+                "=".into(),
+                " ".into(),
+                ".".into(),
+                "(".into(),
+                ",".into(),
+                "[".into(),
+            ]),
             ..Default::default()
         }),
+        code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         ..Default::default()
     }
@@ -141,6 +155,15 @@ impl LanguageServer for Backend {
         } else {
             Ok(None)
         }
+    }
+
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let docs = lock_documents(&self.documents);
+        let uri = params.text_document.uri;
+        Ok(docs
+            .cache
+            .get(uri.as_str())
+            .map(|doc| diagnostics::fixes(&uri, doc, &params.context.diagnostics)))
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {

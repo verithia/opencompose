@@ -3,9 +3,8 @@
 use crate::DiagnosticInfo;
 use oc_dsl::{
     ParseWarningKind,
-    ast::Project,
-    diagnostics::DiagnosticLocation,
-    source_map::{DocumentParseError, SourceLimits, SourceMapError},
+    authored::{self, DiagnosticKind, Project},
+    source_map::SourceLimits,
 };
 use serde::Serialize;
 use tower_lsp::lsp_types::{DiagnosticSeverity, Position, Range};
@@ -15,9 +14,7 @@ use tower_lsp::lsp_types::{DiagnosticSeverity, Position, Range};
 pub(crate) enum LocationStatus {
     Located,
     UnknownSubject,
-    UnmappedSubject,
     Document,
-    NoSource,
     InvalidSpan,
 }
 
@@ -69,78 +66,33 @@ pub(crate) fn parse_with_limits(
 }
 
 pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> DocumentAnalysis<'_> {
-    match oc_dsl::parse_document(source, limits) {
+    match authored::parse_with_limits(source, limits) {
         Ok(document) => {
-            let diagnostics = document
-                .validation_diagnostics()
-                .into_iter()
-                .map(|diagnostic| {
-                    let (range, location) = match diagnostic.subject.resolve(&document) {
-                        DiagnosticLocation::Span(span) => match document.utf16_range(span) {
-                            Ok(range) => (
-                                Range::new(
-                                    Position::new(range.start.line, range.start.character),
-                                    Position::new(range.end.line, range.end.character),
-                                ),
-                                LocationStatus::Located,
-                            ),
-                            Err(_) => (Range::default(), LocationStatus::InvalidSpan),
-                        },
-                        DiagnosticLocation::UnknownSubject => {
-                            (Range::default(), LocationStatus::UnknownSubject)
-                        }
-                        DiagnosticLocation::Unmapped(_) => {
-                            (Range::default(), LocationStatus::UnmappedSubject)
-                        }
-                        DiagnosticLocation::Document => {
-                            (Range::default(), LocationStatus::Document)
-                        }
-                        DiagnosticLocation::NoSource => {
-                            (Range::default(), LocationStatus::NoSource)
-                        }
-                    };
-                    DiagnosticInfo {
-                        range,
-                        location,
-                        message: format!(
-                            "{}: {}",
-                            crate::validate::validation_path(&diagnostic.error),
-                            diagnostic.error
-                        ),
-                        severity: DiagnosticSeverity::ERROR,
-                    }
-                })
-                .collect();
+            let errors = crate::validate::diagnostics(&document);
             let warnings = document
-                .authoring_warnings()
+                .warnings
                 .iter()
                 .map(|warning| {
-                    let snippet = warning
-                        .span
-                        .text(document.source())
-                        .unwrap_or("")
-                        .to_string();
-                    let (range, location) = match document.utf16_range(warning.span) {
-                        Ok(range) => (
-                            Range::new(
-                                Position::new(range.start.line, range.start.character),
-                                Position::new(range.end.line, range.end.character),
-                            ),
-                            LocationStatus::Located,
-                        ),
-                        Err(_) => (Range::default(), LocationStatus::InvalidSpan),
-                    };
+                    let (range, location) = mapped_range(&document, warning.span);
                     AuthoringWarning {
                         info: DiagnosticInfo {
                             range,
                             location,
-                            message: format!("Authoring limit: {}", warning.hint),
+                            code: match warning.kind {
+                                ParseWarningKind::UnitDenominator => "authored.unit_denominator",
+                                ParseWarningKind::DecimalCoefficient => {
+                                    "authored.decimal_coefficient"
+                                }
+                                ParseWarningKind::BareDecimal => "authored.bare_decimal",
+                            },
+                            message: warning.hint.clone(),
                             severity: DiagnosticSeverity::WARNING,
+                            replacement: None,
                         },
                         signature: WarningSignature {
                             kind: warning.kind,
                             hint: warning.hint.clone(),
-                            snippet,
+                            snippet: warning.span.text(source).unwrap_or_default().into(),
                         },
                     }
                 })
@@ -148,54 +100,99 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
             DocumentAnalysis {
                 cache: CacheAdmission::Admitted {
                     source,
-                    project: Some(Box::new(document.into_project())),
+                    project: Some(Box::new(document.project)),
                 },
-                errors: diagnostics,
+                errors,
                 warnings,
             }
         }
         Err(error) => {
-            let (range, location) = match &error {
-                DocumentParseError::Parse(
-                    oc_dsl::error::ParseError::Syntax { line, col, .. }
-                    | oc_dsl::error::ParseError::InvalidBendAmount { line, col, .. }
-                    | oc_dsl::error::ParseError::UnexpectedToken { line, col, .. },
-                ) => (
-                    crate::position::parser_range(source, *line, *col),
-                    LocationStatus::Located,
-                ),
-                DocumentParseError::Parse(oc_dsl::error::ParseError::InvalidControlLinkCc {
-                    line,
-                    col,
-                    value,
-                    ..
-                }) => {
-                    let mut range = crate::position::parser_range(source, *line, *col);
-                    // The grammar limits the token to ASCII digits.
-                    range.end.character = range.start.character + value.len() as u32;
-                    (range, LocationStatus::Located)
-                }
-                DocumentParseError::Parse(_) => (Range::default(), LocationStatus::UnknownSubject),
-                DocumentParseError::Source(_) => (Range::default(), LocationStatus::Document),
-            };
-            let cache = match &error {
-                // This is the DSL owner's admission result, not a repeated byte check.
-                DocumentParseError::Source(SourceMapError::SourceLimit) => CacheAdmission::Rejected,
-                _ => CacheAdmission::Admitted {
+            let limited = matches!(error.kind, DiagnosticKind::Limit);
+            let cache = if limited {
+                CacheAdmission::Rejected
+            } else {
+                CacheAdmission::Admitted {
                     source,
                     project: None,
-                },
+                }
+            };
+            let start = crate::position::location(source, error.span.start());
+            let end = crate::position::location(source, error.span.end());
+            let (range, location) = match start.zip(end) {
+                _ if limited => (Range::default(), LocationStatus::Document),
+                Some((a, b)) => (Range::new(a, b), LocationStatus::Located),
+                None => (Range::default(), LocationStatus::InvalidSpan),
+            };
+            let replacement = match &error.kind {
+                DiagnosticKind::Removed {
+                    spelling,
+                    replacement: "mute",
+                } if spelling == "muted" && error.span.text(source) == Some("muted") => {
+                    Some("mute")
+                }
+                _ => None,
             };
             DocumentAnalysis {
                 cache,
                 errors: vec![DiagnosticInfo {
                     range,
                     location,
-                    message: error.to_string(),
+                    code: "authored.syntax",
+                    message: error.kind.to_string(),
                     severity: DiagnosticSeverity::ERROR,
+                    replacement,
                 }],
-                warnings: Vec::new(),
+                warnings: vec![],
             }
         }
     }
+}
+pub(crate) fn mapped_range(
+    document: &authored::Document,
+    span: oc_dsl::source_map::ByteSpan,
+) -> (Range, LocationStatus) {
+    match document.source.utf16_range(span) {
+        Ok(r) => (
+            Range::new(
+                Position::new(r.start.line, r.start.character),
+                Position::new(r.end.line, r.end.character),
+            ),
+            LocationStatus::Located,
+        ),
+        Err(_) => (Range::default(), LocationStatus::InvalidSpan),
+    }
+}
+
+pub(crate) fn fixes(
+    uri: &tower_lsp::lsp_types::Url,
+    doc: &crate::DocumentState,
+    requested: &[tower_lsp::lsp_types::Diagnostic],
+) -> tower_lsp::lsp_types::CodeActionResponse {
+    use tower_lsp::lsp_types::*;
+    doc.errors
+        .iter()
+        .filter_map(|info| {
+            let text = info.replacement?;
+            let diagnostic = crate::protocol_diagnostic(info);
+            if !requested.iter().any(|d| {
+                d.range == diagnostic.range
+                    && d.code == diagnostic.code
+                    && d.source == diagnostic.source
+            }) {
+                return None;
+            }
+            Some(CodeActionOrCommand::CodeAction(CodeAction {
+                title: format!("Replace with {text}"),
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: Some(vec![diagnostic]),
+                edit: Some(WorkspaceEdit {
+                    changes: Some(
+                        [(uri.clone(), vec![TextEdit::new(info.range, text.into())])].into(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        })
+        .collect()
 }
