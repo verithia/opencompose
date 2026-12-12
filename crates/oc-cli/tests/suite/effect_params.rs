@@ -49,7 +49,8 @@ fn validate_and_render_both_refuse_a_typed_effect_value_and_name_it() {
     assert!(stderr.contains("high_gain=0dB"), "{stderr}");
     assert!(!output.exists());
     let authored = r#"@preset piano
-  source: soundfont
+  source: builtin
+  plugin: "builtin.open_synth"
   effects:
     - eq: high_gain=+2dB@8kHz
 @track lead
@@ -58,7 +59,40 @@ fn validate_and_render_both_refuse_a_typed_effect_value_and_name_it() {
       C4 q mf
 "#;
     std::fs::write(&project, authored).unwrap();
-    let validated = run(&["validate", project.to_str().unwrap()]);
-    assert!(!validated.status.success());
+    let document = oc_dsl::authored::parse(authored).unwrap();
+    let gap = document.lower().unwrap_err();
+    assert!(
+        matches!(
+            gap,
+            oc_dsl::authored::lowering::LowerError::NotYetPlayable {
+                form: oc_dsl::error::PlaybackGap::ParameterValue,
+                ..
+            }
+        ),
+        "{gap:?}"
+    );
+    std::fs::write(&output, b"existing output").unwrap();
+    for args in [
+        &["validate", project.to_str().unwrap()][..],
+        &[
+            "render",
+            project.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ],
+    ] {
+        let refused = run(args);
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success());
+        assert!(error.contains(&gap.to_string()), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
+    }
+    std::fs::write(&project, authored.replace("+2dB@8kHz", "0dB")).unwrap();
+    let valid = run(&["validate", project.to_str().unwrap()]);
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
