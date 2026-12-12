@@ -701,7 +701,7 @@ mod resolve;
 pub use resolve::*;
 mod read;
 mod syntax;
-pub use read::{parse, parse_bytes, parse_document, parse_with_limits};
+pub use read::{EditSession, parse, parse_bytes, parse_document, parse_with_limits};
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
 pub use write::serialize;

@@ -16,6 +16,10 @@ impl Edges {
         Self(nodes.min(MAX_EDGES))
     }
 
+    pub fn remaining(&self) -> usize {
+        self.0
+    }
+
     pub fn charge<'a>(&mut self, token: &'a str) -> Read<'a, ()> {
         self.0 = self
             .0
@@ -123,7 +127,7 @@ mod tests {
         let line = format!("//{}", "x".repeat(MAX_LINE_BYTES - 2));
         assert!(parse(&line).is_ok());
         let huge = format!("{line}x");
-        limited(&huge, &huge);
+        limited(&huge, "x");
         let limits = SourceLimits {
             max_parse_nodes: 1,
             ..Default::default()
@@ -213,5 +217,26 @@ mod tests {
             parse_bytes(&[0xff], limits).unwrap_err().kind,
             DiagnosticKind::Limit
         );
+    }
+}
+
+#[test]
+fn malformed_unicode_tokens_keep_byte_boundaries() {
+    use crate::authored::{DiagnosticKind, parse};
+    let alphabet = [
+        '0', '3', '4', 'q', '+', '/', '*', '🎵', 'é', 'λ', '.', '字', '-', 'e',
+    ];
+    let mut state = 0x09af13_u32;
+    for _ in 0..1024 {
+        let mut text = String::from("@marker \"🎵\" @");
+        let start = text.len();
+        for _ in 0..9 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            text.push(alphabet[state as usize % alphabet.len()]);
+        }
+        text.push('🎵');
+        let err = parse(&text).unwrap_err();
+        assert!(matches!(err.kind, DiagnosticKind::Position(_)));
+        assert_eq!(err.span.text(&text), Some(&text[start..]));
     }
 }

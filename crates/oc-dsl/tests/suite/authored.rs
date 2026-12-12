@@ -127,6 +127,7 @@ fn exact_extent_tracks_the_latest_end_per_instrument() {
 
 fn cycle(text: &str) -> (Project, String) {
     let project = parse(text).unwrap_or_else(|e| panic!("{e} {text}"));
+    crate::authored_edits::check_blocks(text);
     let json = serde_json::to_string(&project).unwrap();
     assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), project);
     let canonical = serialize(&project);

@@ -47,6 +47,8 @@ pub enum DiagnosticKind {
     Limit,
     #[error("invalid UTF-8 text")]
     InvalidUtf8,
+    #[error("invalid UTF-16 edit range")]
+    InvalidUtf16,
     #[error("invalid indentation")]
     Indentation,
     #[error("unbalanced delimiters or quote")]
@@ -176,7 +178,11 @@ pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_
     let mut lines = vec![];
     for raw in source.lines() {
         if raw.len() > super::MAX_LINE_BYTES {
-            return Err(Issue(raw, D::Limit));
+            let limit = super::MAX_LINE_BYTES;
+            return Err(Issue(
+                &raw[raw.floor_char_boundary(limit)..raw.ceil_char_boundary(limit + 1)],
+                D::Limit,
+            ));
         }
         let mut end = raw.len();
         let mut quote = false;

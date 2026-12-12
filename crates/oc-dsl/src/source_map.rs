@@ -204,7 +204,9 @@ pub enum DocumentParseError {
     Source(#[from] SourceMapError),
 }
 
-#[derive(Debug)]
+mod edit;
+
+#[derive(Clone, Copy, Debug)]
 struct Checkpoint {
     byte: usize,
     position: Utf16Position,

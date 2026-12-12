@@ -7,6 +7,7 @@ use serde_json::json;
 
 fn cycle(text: &str) -> Project {
     let p = parse(text).unwrap_or_else(|e| panic!("{e} {text}"));
+    crate::authored_edits::check_blocks(text);
     let wire = serde_json::to_string(&p).unwrap();
     let loaded: Project = serde_json::from_str(&wire).unwrap();
     assert_eq!(loaded, p);
