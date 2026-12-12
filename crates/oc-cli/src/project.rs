@@ -15,8 +15,16 @@ fn bytes(input: &Path) -> Result<Vec<u8>> {
         .with_context(|| format!("Cannot read project {}", input.display()))
 }
 
+mod diagnostics;
+
+fn checked(data: &[u8]) -> Result<Project> {
+    let document = authored::parse_document(std::str::from_utf8(data)?)?;
+    diagnostics::require_valid(&authored::validate(&document))?;
+    Ok(document.project)
+}
+
 pub fn read(input: &Path) -> Result<Project> {
-    Ok(authored::parse(std::str::from_utf8(&bytes(input)?)?)?)
+    checked(&bytes(input)?)
 }
 
 pub fn render(input: &Path) -> Result<(ast::Project, Option<Project>)> {
@@ -27,13 +35,14 @@ pub fn render(input: &Path) -> Result<(ast::Project, Option<Project>)> {
             None,
         ));
     }
-    let project = authored::parse(std::str::from_utf8(&data)?)?;
+    let project = checked(&data)?;
     let score = crate::samples::render(&project)?;
     declared_media(&project, &score, input)?;
     Ok((score, Some(project)))
 }
 
 pub fn canonical(project: &Project) -> Result<String> {
+    diagnostics::require_valid(&project.validate())?;
     let text = authored::serialize(project);
     let reopened = authored::parse(&text)?;
     if project != &reopened || authored::serialize(&reopened) != text {
@@ -78,7 +87,6 @@ pub fn compile(input: &Path) -> Result<()> {
     if raw != serde_json::to_value(&project)? {
         bail!("Expected complete canonical project state");
     }
-    project.schedule()?;
     print!("{}", canonical(&project)?);
     Ok(())
 }
@@ -120,7 +128,6 @@ pub fn format(input: &Path, write: bool) -> Result<()> {
 
 pub fn export(input: &Path, output: Option<&Path>) -> Result<()> {
     let project = read(input)?;
-    project.schedule()?;
     let json = serde_json::to_string_pretty(&project)? + "\n";
     if let Some(path) = output {
         publish(path, json.as_bytes())?;
@@ -213,46 +220,7 @@ pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
     preflight(document, &crate::samples::render(document)?, input)
 }
 
-pub fn check(input: &Path, json: bool, playback: bool) -> Result<()> {
-    let data = bytes(input)?;
-    let document = authored::parse_document(std::str::from_utf8(&data)?);
-    let mut diagnostics = Vec::new();
-    let result = match document {
-        Ok(doc) => {
-            for warning in doc.warnings {
-                diagnostics.push(serde_json::json!({"code":format!("{:?}",warning.kind),"severity":"warning","hint":warning.hint,"start":warning.span.start(),"end":warning.span.end()}));
-            }
-            if playback {
-                validate_playback(&doc.project, input)
-            } else {
-                doc.project
-                    .schedule()
-                    .map(|_| ())
-                    .map_err(anyhow::Error::from)
-            }
-        }
-        Err(error) => {
-            diagnostics.push(serde_json::json!({"code":"authored.syntax","severity":"error","message":error.kind.to_string(),"start":error.span.start(),"end":error.span.end()}));
-            Err(error.into())
-        }
-    };
-    if json {
-        if let Err(error) = &result
-            && !diagnostics.iter().any(|d| d["severity"] == "error")
-        {
-            diagnostics.push(serde_json::json!({"code":"project.preflight","category":"playback","severity":"error","message":error.to_string()}));
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &serde_json::json!({"valid":result.is_ok(),"diagnostics":diagnostics})
-            )?
-        );
-    } else if result.is_ok() {
-        println!("Valid: {}", input.display());
-    }
-    result
-}
+pub use diagnostics::check;
 
 /// Playlist rows may contain multiple instruments, and a reused definition
 /// may sound on several rows. A single-track operation needs a one-to-one

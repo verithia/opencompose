@@ -127,7 +127,7 @@ enum Commands {
         #[arg(value_name = "JSON_FILE")]
         input: PathBuf,
     },
-    /// Parse an .ocp file and check for syntax errors
+    /// Parse a valid authored .ocp document and inspect its project state
     Parse {
         /// Input file path
         #[arg(value_name = "FILE")]

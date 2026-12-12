@@ -121,6 +121,8 @@ fn removed(token: &str) {
     assert_eq!(result["valid"], false);
     let diagnostic = &result["diagnostics"][0];
     assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(diagnostic["code"], error.code());
+    assert_eq!(diagnostic["hint"], error.hint());
     assert_eq!(diagnostic["message"], error.kind.to_string());
     assert_eq!(diagnostic["start"], error.span.start());
     assert_eq!(diagnostic["end"], error.span.end());
@@ -189,5 +191,114 @@ fn authored_validity_is_separate_from_playback_preflight() {
                 .iter()
                 .any(|d| d["severity"] == "error" && d["category"] == "playback")
         );
+    }
+}
+
+#[test]
+fn overlapping_writers_are_reported_before_playback_and_before_any_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = "@project \"🎼\"\r\n@bus b\r\n@clip up | automation: bus(b).vol\r\n  @1 40%\r\n@clip down | automation: bus(b).vol\r\n  @1 30%\r\n@track row\r\n  clip: up [0 - 1], x2, name: first\r\n  clip: down [1 - 3], name: second\r\n";
+    let document = authored::parse_document(source).unwrap();
+    let findings = authored::validate(&document);
+    let finding = findings
+        .iter()
+        .find(|f| f.code() == "authored.automation_overlap")
+        .unwrap();
+    fs::write(root.join("source.ocp"), source).unwrap();
+    fs::write(
+        root.join("source.json"),
+        serde_json::to_vec(&document.project).unwrap(),
+    )
+    .unwrap();
+    for command in ["check", "validate"] {
+        let failed = run(root, &[command, "source.ocp", "--json"], false);
+        let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+        assert_eq!(report["valid"], false);
+        let values = report["diagnostics"].as_array().unwrap();
+        assert_eq!(values.len(), findings.len());
+        let d = values
+            .iter()
+            .find(|item| item["code"] == finding.code())
+            .unwrap();
+        assert_eq!(d["severity"], "error");
+        assert_eq!(d["category"], "automation");
+        assert_eq!(d["hint"], finding.hint());
+        assert_eq!(d["start"], finding.span.unwrap().start());
+        assert_eq!(d["end"], finding.span.unwrap().end());
+        assert_eq!(d["related"][0]["start"], finding.related[0].start());
+        assert_eq!(d["related"][0]["end"], finding.related[0].end());
+    }
+    fs::write(root.join("existing"), b"previous").unwrap();
+    for args in [
+        &["fmt", "source.ocp", "--write"][..],
+        &["compile-project", "source.json"],
+        &[
+            "export",
+            "source.ocp",
+            "--format",
+            "json",
+            "--output",
+            "existing",
+        ],
+        &["midi", "export", "source.ocp", "--out", "existing"],
+        &["render", "source.ocp", "--output", "existing"],
+        &["randomize", "source.ocp", "--output", "variants"],
+    ] {
+        let failed = run(root, args, false);
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(error.contains(finding.code()), "{args:?} {error}");
+        assert!(failed.stdout.is_empty());
+        assert_eq!(fs::read(root.join("existing")).unwrap(), b"previous");
+        assert_eq!(fs::read_to_string(root.join("source.ocp")).unwrap(), source);
+        assert!(!root.join("variants").exists());
+    }
+    fs::write(root.join("source.ocp"), source.replace(", x2", "")).unwrap();
+    run(root, &["fmt", "source.ocp", "--write"], true);
+}
+
+#[test]
+fn precision_and_semantic_warnings_are_nonfatal_and_keep_their_source_spans() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = "@clip a | automation: master.vol, hold\n  @0.005q 40%\n@clip b | automation: master.vol\n  @1 30%\n@track t\n  clip: a [0 - 1]\n  clip: b [2 - 3]\n";
+    let document = authored::parse_document(source).unwrap();
+    let warnings = authored::validate(&document);
+    assert_eq!(document.warnings.len(), 1);
+    assert_eq!(warnings.len(), 1);
+    fs::write(temp.path().join("song.ocp"), source).unwrap();
+    let result = run(temp.path(), &["check", "song.ocp", "--json"], true);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics.iter().all(|d| d["severity"] == "warning"));
+    assert_eq!(diagnostics[0]["hint"], document.warnings[0].hint);
+    assert_eq!(diagnostics[0]["start"], document.warnings[0].span.start());
+    assert_eq!(diagnostics[1]["code"], warnings[0].code());
+    assert_eq!(diagnostics[1]["start"], warnings[0].span.unwrap().start());
+    assert_eq!(diagnostics[1]["hint"], warnings[0].hint());
+}
+
+#[test]
+fn malformed_bytes_and_read_failures_have_structured_reports() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("bytes.ocp"), b"@ocp \xff").unwrap();
+    for command in ["check", "validate"] {
+        for (file, code, category) in [
+            ("bytes.ocp", "authored.invalid_utf8", "syntax"),
+            ("missing.ocp", "project.read", "io"),
+        ] {
+            let result = run(temp.path(), &[command, file, "--json"], false);
+            let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(report["valid"], false);
+            let diagnostic = &report["diagnostics"][0];
+            assert_eq!(diagnostic["severity"], "error");
+            assert_eq!(diagnostic["category"], category);
+            assert_eq!(diagnostic["code"], code);
+            if file == "bytes.ocp" {
+                assert_eq!(diagnostic["start"], 5);
+                assert_eq!(diagnostic["end"], 5);
+            }
+        }
     }
 }
