@@ -32,7 +32,7 @@ pub(super) struct Report<'a> {
 }
 
 impl<'a> Report<'a> {
-    pub fn new(doc: Option<&'a Document<'a>>) -> Self {
+    pub fn new(doc: Option<&'a Document<'a>>, caps: &Capabilities) -> Self {
         let limits = SourceLimits::default();
         let mut r = Self {
             doc,
@@ -42,7 +42,10 @@ impl<'a> Report<'a> {
             findings: vec![],
             remaining: MAX_DIAGNOSTICS.saturating_sub(doc.map_or(0, |d| d.warnings.len())),
             work: limits.max_index_entries,
-            bytes: limits.document.max_decoded_bytes,
+            bytes: limits
+                .document
+                .max_decoded_bytes
+                .min(caps.max_expansion_bytes.unwrap_or(usize::MAX)),
         };
         if let Some(d) = doc {
             let mut todo = d.source.blocks.iter().collect::<Vec<_>>();
@@ -97,6 +100,15 @@ impl<'a> Report<'a> {
     pub fn reserve(&mut self, n: usize, site: Site) -> Check {
         self.bytes = self.bytes.checked_sub(n).ok_or(site.span)?;
         Ok(())
+    }
+    pub fn expand<T>(&mut self, count: usize, site: Site) -> Check {
+        self.charge(count, site)?;
+        self.reserve(
+            count
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or(site.span)?,
+            site,
+        )
     }
     pub fn charge(&mut self, n: usize, site: Site) -> Check {
         self.work = self.work.checked_sub(n).ok_or(site.span)?;

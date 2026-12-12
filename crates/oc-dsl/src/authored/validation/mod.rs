@@ -188,6 +188,8 @@ mod timing;
 /// Offline validation never queries a host or infers song end from sections.
 #[derive(Debug, Default, Clone)]
 pub struct Capabilities {
+    /// Optional tighter budget for validation expansion and retained findings.
+    pub max_expansion_bytes: Option<usize>,
     pub song_end: Option<Rational>,
     pub outputs: BTreeMap<PresetId, Vec<OutputPortDeclaration>>,
     pub hosted_parameters: BTreeMap<Device, BTreeSet<u32>>,
@@ -480,7 +482,10 @@ struct Context<'a> {
 }
 
 fn run(project: &Project, caps: &Capabilities, document: Option<&Document>) -> Vec<Finding> {
-    let mut report = Report::new(document);
+    let mut report = Report::new(document, caps);
+    if let Some(warning) = document.and_then(|d| d.warnings.get(MAX_DIAGNOSTICS)) {
+        return report.finish(Err(Some(warning.span)));
+    }
     let mut context = Context {
         project,
         caps,

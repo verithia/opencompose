@@ -605,3 +605,67 @@ fn native_effect_inputs_and_ids_come_from_loaded_capabilities() {
         FindingKind::MissingParameter { id: 7, .. }
     ));
 }
+
+#[test]
+fn shared_payload_budget_covers_typed_and_located_receivers() {
+    let key = "a".repeat(4096);
+    for binding in [
+        format!("@clip lane | automation: preset(p).{key}\n  @1 50%\n"),
+        format!(
+            "@control_source sensor | from: clip(song).key.out(main)\n@control_link follow | from: sensor\n  -> target: preset(p).{key}, formula: linear\n"
+        ),
+    ] {
+        let prefix = "@preset p | source: vst3\n@preset mic | source: builtin\n@clip song\n  - key | preset: mic\n    C4 q\n";
+        let entries = (0..8)
+            .map(|i| format!("  - e{i} | preset: p\n    C4 q\n"))
+            .collect::<String>();
+        let source = format!("{prefix}{entries}@track row\n  clip: song [0 - 1]\n{binding}");
+        let doc = parse_document(&source).unwrap();
+        let caps = Capabilities {
+            max_expansion_bytes: Some(16000),
+            ..Default::default()
+        };
+        assert!(validate(&doc).is_empty());
+        for (findings, located) in [
+            (validate_with(&doc, &caps), true),
+            (doc.project.validate_with(&caps), false),
+        ] {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].code(), "authored.limit");
+            assert_eq!(findings[0].span.is_some(), located);
+        }
+        let short = source.replace(&key, "small");
+        let d = parse_document(&short).unwrap();
+        assert!(validate_with(&d, &caps).is_empty());
+        assert!(d.project.validate_with(&caps).is_empty());
+    }
+}
+
+#[test]
+fn warning_budget_combines_source_and_semantic_diagnostics() {
+    let source = "@clip exact | automation: master.vol\n  @1/129q 30%";
+    let mut doc = parse_document(source).unwrap();
+    let warning = doc.warnings[0].clone();
+    doc.warnings.resize(MAX_DIAGNOSTICS, warning.clone());
+    assert!(validate(&doc).is_empty());
+    doc.warnings.push(warning.clone());
+    let excess = validate(&doc);
+    assert_eq!(excess.len(), 1);
+    assert!(matches!(excess[0].kind, FindingKind::Limit));
+    assert_eq!(excess[0].span, Some(warning.span));
+    let mixed = format!("{source}\n@track row\n  clip: missing [0 - 1]");
+    let mut doc = parse_document(&mixed).unwrap();
+    doc.warnings.resize(MAX_DIAGNOSTICS - 1, warning.clone());
+    assert!(matches!(
+        validate(&doc)[0].kind,
+        FindingKind::MissingClip { .. }
+    ));
+    doc.warnings.push(warning);
+    let findings = validate(&doc);
+    assert_eq!(findings.len(), 1);
+    assert!(matches!(findings[0].kind, FindingKind::Limit));
+    assert_eq!(
+        findings[0].span.unwrap().text(&mixed),
+        Some("clip: missing [0 - 1]")
+    );
+}

@@ -39,7 +39,7 @@ impl<'a> Graph<'a> {
         site: Site<'a>,
         r: &mut Report,
     ) -> Check {
-        r.charge(1, site)?;
+        r.expand::<Edge>(1, site)?;
         self.edges[from].push(Edge { to, kind, site });
         Ok(())
     }
@@ -126,7 +126,15 @@ impl<'a> Context<'a> {
                                 return Ok(());
                             };
                             let site = site.at(r.line(id).map(|l| l.span));
-                            r.reserve(c.name.len() + d.name.len(), site)?;
+                            let selector_bytes = match selector {
+                                OutputSelector::Port(n) => n.len(),
+                                _ => 0,
+                            };
+                            // A quoted name may escape every byte plus delimiters.
+                            r.reserve(
+                                2 * (c.name.len() + d.name.len() + selector_bytes) + 40,
+                                site,
+                            )?;
                             let src = graph.node(Node::Output(d.id, output), || {
                                 ControlTapAddress::Clip {
                                     clip: c.name.clone(),
@@ -367,7 +375,7 @@ impl<'a> Context<'a> {
                 };
                 let Some(from) = src else { continue };
                 let receivers = if matches!(target.owner, CanonicalOwner::Preset(_)) {
-                    self.receivers(&target, at, r)?
+                    self.receivers(target, at, r)?
                 } else {
                     vec![target]
                 };

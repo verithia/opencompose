@@ -1,7 +1,7 @@
 use super::*;
 use crate::address::{
     CanonicalEffect, CanonicalOwner, CanonicalParameter, CanonicalPoint, CanonicalTarget,
-    EffectSelector, MixControl,
+    EffectSelector, MixCanonical, MixControl,
 };
 use crate::automation;
 use FindingKind as F;
@@ -33,6 +33,34 @@ fn has_send(mix: Option<&OutputMix>, control: &MixControl) -> bool {
         })
         .count()
         == 1
+}
+
+/// Account for owned strings without relying on a source span. In particular,
+/// a typed edit can expand one long parameter key into many receiver keys.
+fn payload(target: &CanonicalTarget) -> usize {
+    let param = |p: &CanonicalParameter| match p {
+        CanonicalParameter::Schema(s) | CanonicalParameter::Legacy(s) => s.len(),
+        CanonicalParameter::Hosted(_) => 0,
+    };
+    let port = match &target.output {
+        CanonicalOutput::Port(_) => 0,
+        CanonicalOutput::Named(s) => s.len(),
+    };
+    let point = match &target.point {
+        CanonicalPoint::EffectParameter { effect, parameter } => {
+            let label = match effect {
+                CanonicalEffect::Label(label) => label.len(),
+                CanonicalEffect::Resolved(_) | CanonicalEffect::Position(_) => 0,
+            };
+            label + param(parameter)
+        }
+        CanonicalPoint::InstrumentParameter { parameter } => param(parameter),
+        CanonicalPoint::Mix(MixCanonical::To(s))
+        | CanonicalPoint::LegacyControlLane { parameter: s } => s.len(),
+        CanonicalPoint::Mix(MixCanonical::Pan | MixCanonical::Vol)
+        | CanonicalPoint::MasterMix(_) => 0,
+    };
+    port + point
 }
 
 impl<'a> Context<'a> {
@@ -163,7 +191,7 @@ impl<'a> Context<'a> {
     /// mixer domain does not participate in the inheritance switch.
     pub(super) fn receivers(
         &self,
-        target: &CanonicalTarget,
+        target: CanonicalTarget,
         site: Site,
         r: &mut Report,
     ) -> Check<Vec<CanonicalTarget>> {
@@ -176,27 +204,33 @@ impl<'a> Context<'a> {
             {
                 return Ok(vec![]);
             }
-            return Ok(vec![target.clone()]);
+            return Ok(vec![target]);
         };
         let mut out = vec![];
         r.charge(self.entries.len(), site)?;
+        let bytes = payload(&target);
         for (&key @ (clip, instrument), entry) in &self.entries {
             if entry.preset == *name
                 && !self.local.contains(&key)
                 && self.active.contains(&self.clips[clip].id)
-                && (!matches!(target.point, CanonicalPoint::EffectParameter { .. })
-                    || self.mixes.contains_key(&(entry.id, target.output.clone())))
             {
-                r.reserve(
-                    clip.len() + instrument.len() + site.span.map_or(0, |s| s.end() - s.start()),
-                    site,
-                )?;
+                if matches!(target.point, CanonicalPoint::EffectParameter { .. }) {
+                    if let CanonicalOutput::Named(s) = &target.output {
+                        r.reserve(s.len(), site)?;
+                    }
+                    if !self.mixes.contains_key(&(entry.id, target.output.clone())) {
+                        continue;
+                    }
+                }
+                r.expand::<CanonicalTarget>(1, site)?;
+                r.reserve(clip.len() + instrument.len() + bytes, site)?;
                 out.push(CanonicalTarget {
                     owner: CanonicalOwner::Clip {
                         clip: clip.into(),
                         instrument: Some(instrument.into()),
                     },
-                    ..target.clone()
+                    output: target.output.clone(),
+                    point: target.point.clone(),
                 });
             }
         }
@@ -221,7 +255,7 @@ impl<'a> Context<'a> {
                     continue;
                 }
             };
-            let receivers = self.receivers(&target, site, r)?;
+            let receivers = self.receivers(target, site, r)?;
             if receivers.is_empty() && a.target.preset_name().is_some() {
                 r.issue(
                     site,
@@ -252,7 +286,7 @@ impl<'a> Context<'a> {
                 let Some(&(clip, lane, ref groups)) = id.and_then(|id| targets.get(&id)) else {
                     continue;
                 };
-                r.charge(groups.len(), r.site(p.id.0, &clip.name))?;
+                r.expand::<Write>(groups.len(), r.site(p.id.0, &clip.name))?;
                 for &g in groups {
                     streams[g].push(Write {
                         start,
