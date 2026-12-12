@@ -48,9 +48,9 @@ struct TurnState {
 }
 
 impl TurnState {
-    fn remaining_gap(&self) -> Duration {
+    fn remaining_gap(&self, elapsed: &mut impl FnMut(Instant) -> Duration) -> Duration {
         self.finished_at
-            .map_or(Duration::ZERO, |at| self.gap.saturating_sub(at.elapsed()))
+            .map_or(Duration::ZERO, |at| self.gap.saturating_sub(elapsed(at)))
     }
 }
 
@@ -103,8 +103,20 @@ impl ControlTurns {
         executor: &ApplicationMainExecutor,
         task: ApplicationMainTask,
     ) -> Result<Admission, (String, ApplicationMainTask)> {
+        self.submit_with_clock(executor, task, |at| at.elapsed())
+    }
+
+    fn submit_with_clock(
+        self: &Arc<Self>,
+        executor: &ApplicationMainExecutor,
+        task: ApplicationMainTask,
+        mut elapsed: impl FnMut(Instant) -> Duration + Send + 'static,
+    ) -> Result<Admission, (String, ApplicationMainTask)> {
         let mut state = self.lock();
-        if !state.in_flight && state.waiting.is_empty() && state.remaining_gap().is_zero() {
+        if !state.in_flight
+            && state.waiting.is_empty()
+            && state.remaining_gap(&mut elapsed).is_zero()
+        {
             state.in_flight = true;
             drop(state);
             return Ok(Admission::Now(self.wrap(task)));
@@ -123,7 +135,7 @@ impl ControlTurns {
             let lane_executor = executor.clone();
             let spawned = std::thread::Builder::new()
                 .name("oc-main-control-lane".into())
-                .spawn(move || turns.run_lane(&lane_executor));
+                .spawn(move || turns.run_lane(&lane_executor, elapsed));
             if spawned.is_err() {
                 // Without a lane the burst goes to the main thread unpaced.
                 let waiting = {
@@ -157,7 +169,11 @@ impl ControlTurns {
         })
     }
 
-    fn run_lane(self: Arc<Self>, executor: &ApplicationMainExecutor) {
+    fn run_lane(
+        self: Arc<Self>,
+        executor: &ApplicationMainExecutor,
+        mut elapsed: impl FnMut(Instant) -> Duration,
+    ) {
         let mut state = self.lock();
         loop {
             if !executor.accepts_dispatch() {
@@ -180,7 +196,7 @@ impl ControlTurns {
                     .0;
                 continue;
             }
-            let remaining = state.remaining_gap();
+            let remaining = state.remaining_gap(&mut elapsed);
             if !remaining.is_zero() {
                 state = self
                     .changed
@@ -381,14 +397,34 @@ mod tests {
 
         let replied = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&replied);
-        let second = main
-            .executor
-            .dispatch_control(move || Ok((Instant::now(), observed.load(Ordering::Acquire))))
-            .unwrap();
+        let (second_tx, second_rx) = mpsc::channel();
+        let task = Box::new(move || {
+            second_tx
+                .send((Instant::now(), observed.load(Ordering::Acquire)))
+                .unwrap();
+        });
+        // The reply takes longer than the minimum gap. Hold the simulated
+        // clock there even if the OS deschedules the loop between events.
+        let (tick_tx, tick_rx) = mpsc::channel();
+        let mut tick = Some(tick_tx);
+        let resume = Arc::clone(&replied);
+        let turns = main.executor.inner.turns.as_ref().unwrap();
+        let admission = turns.submit_with_clock(&main.executor, task, move |at| {
+            if resume.load(Ordering::Acquire) {
+                at.elapsed()
+            } else {
+                if let Some(tx) = tick.take() {
+                    tx.send(()).unwrap();
+                }
+                Duration::from_millis(12)
+            }
+        });
+        assert!(matches!(admission, Ok(Admission::Queued)));
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let post = main.post.clone();
         main.post
             .send(Box::new(move || {
+                tick_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 post.send(Box::new(move || replied.store(true, Ordering::Release)))
                     .unwrap();
             }))
@@ -396,7 +432,7 @@ mod tests {
         release_tx.send(()).unwrap();
 
         let finished = first.wait().unwrap();
-        let (started, saw_reply) = second.wait().unwrap();
+        let (started, saw_reply) = second_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(saw_reply);
         assert!(started.duration_since(finished) >= Duration::from_millis(30));
     }
@@ -419,13 +455,18 @@ mod tests {
             .map_err(|(error, _)| error)
             .unwrap();
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        thread::sleep(CONTROL_TURN_GAP);
-        let second = main
-            .executor
-            .dispatch_control(|| Ok(Instant::now()))
-            .unwrap();
+        // Observe admission exactly at the minimum. The lane then waits
+        // on the real clock, so its actual dispatch must also honor the hold.
+        let turns = main.executor.inner.turns.as_ref().unwrap();
+        let mut admission_time = Some(CONTROL_TURN_GAP);
+        let (second_tx, second_rx) = mpsc::channel();
+        let task = Box::new(move || second_tx.send(Instant::now()).unwrap());
+        let admission = turns.submit_with_clock(&main.executor, task, move |at| {
+            admission_time.take().unwrap_or_else(|| at.elapsed())
+        });
+        assert!(matches!(admission, Ok(Admission::Queued)));
         let finished = first.wait().unwrap();
-        let started = second.wait().unwrap();
+        let started = second_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(started.duration_since(finished) >= Duration::from_millis(30));
     }
 
