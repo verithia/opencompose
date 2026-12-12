@@ -18,7 +18,7 @@ fn bytes(input: &Path) -> Result<Vec<u8>> {
 mod diagnostics;
 
 fn checked(data: &[u8]) -> Result<Project> {
-    let document = authored::parse_document(std::str::from_utf8(data)?)?;
+    let document = authored::parse_bytes(data, Default::default())?;
     diagnostics::require_valid(&authored::validate(&document))?;
     Ok(document.project)
 }
@@ -43,8 +43,7 @@ pub fn render(input: &Path) -> Result<(ast::Project, Option<Project>)> {
 
 pub fn canonical(project: &Project) -> Result<String> {
     diagnostics::require_valid(&project.validate())?;
-    let text = authored::serialize(project);
-    let reopened = authored::parse(&text)?;
+    let (text, reopened) = authored::serialize_and_reopen(project, Default::default())?;
     if project != &reopened || authored::serialize(&reopened) != text {
         bail!("Project state is not exactly representable as canonical OCP");
     }
