@@ -19,6 +19,18 @@ pub enum ParseWarningKind {
     Omitted { count: usize },
 }
 
+impl ParseWarningKind {
+    /// Stable diagnostic code for clients of the authored reader.
+    pub fn authored_code(self) -> &'static str {
+        match self {
+            Self::UnitDenominator => "authored.unit_denominator",
+            Self::DecimalCoefficient => "authored.decimal_coefficient",
+            Self::BareDecimal => "authored.bare_decimal",
+            Self::Omitted { .. } => "authored.omitted_warnings",
+        }
+    }
+}
+
 /// Reserve at least half of the document's diagnostic slots for semantic
 /// findings. The last authoring slot holds a summary only on overflow.
 pub const MAX_AUTHORING_WARNINGS: usize = crate::authored::MAX_DIAGNOSTICS / 2;

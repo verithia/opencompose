@@ -402,3 +402,37 @@ async fn warning_baseline_survives_a_syntax_error() {
         "the pre-existing warning is not reintroduced after a syntax error: {last:?}"
     );
 }
+
+#[tokio::test]
+async fn edited_precision_summary_points_at_the_first_omitted_hint() {
+    let (service, _socket) = LspService::new(Backend::new);
+    let backend = service.inner();
+    let publisher = GatedPublisher::new(usize::MAX);
+    let cap = oc_dsl::authored::MAX_AUTHORING_WARNINGS;
+    let base = format!(
+        "@preset p | source: builtin\r@clip c\r  - d | preset: p\r{}",
+        "    C4 1/129q\r".repeat(cap - 1)
+    );
+    let opened = open(backend, 1);
+    assert!(analyze(backend, &opened, &base).is_empty());
+    let changed = change(backend, 2);
+    let more = format!("{base}{}", "    D4 1/129q\r".repeat(3));
+    let diagnostics = analyze(backend, &changed, &more);
+    assert_eq!(diagnostics.len(), 1);
+    let summary = &diagnostics[0];
+    let row = cap as u32 + 2;
+    assert_eq!(
+        summary.code,
+        Some(NumberOrString::String("authored.omitted_warnings".into()))
+    );
+    assert_eq!(summary.severity, Some(DiagnosticSeverity::WARNING));
+    assert_eq!(
+        summary.range,
+        Range::new(Position::new(row, 7), Position::new(row, 13))
+    );
+    assert_eq!(summary.message, "3 additional authoring warnings omitted.");
+    backend
+        .publish_document(changed, diagnostics, &publisher)
+        .await;
+    assert!(analyze(backend, &change(backend, 3), &base).is_empty());
+}

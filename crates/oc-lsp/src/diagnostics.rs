@@ -78,13 +78,7 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                         info: DiagnosticInfo {
                             range,
                             location,
-                            code: match warning.kind {
-                                ParseWarningKind::UnitDenominator => "authored.unit_denominator",
-                                ParseWarningKind::DecimalCoefficient => {
-                                    "authored.decimal_coefficient"
-                                }
-                                ParseWarningKind::BareDecimal => "authored.bare_decimal",
-                            },
+                            code: warning.kind.authored_code(),
                             details: serde_json::json!({}),
                             category: authored::validation::Category::Timing,
                             related: vec![],
