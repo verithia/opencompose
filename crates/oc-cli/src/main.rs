@@ -16,6 +16,7 @@ mod midi_project;
 mod play;
 mod plugin_migration;
 mod project;
+mod render_warnings;
 mod sample;
 mod samples;
 mod session;
@@ -1463,9 +1464,7 @@ fn run() -> Result<()> {
                     )
                 };
                 let export = rendered.map_err(|e| anyhow::anyhow!("Render error: {}", e))?;
-                for warning in oc_engine::render_warnings::take() {
-                    eprintln!("warning: {warning}");
-                }
+                render_warnings::print();
                 let song = project
                     .name
                     .clone()
@@ -1490,9 +1489,7 @@ fn run() -> Result<()> {
                     },
                 )
                 .map_err(|e| anyhow::anyhow!("Stems export error: {}", e))?;
-                for warning in oc_engine::render_warnings::take() {
-                    eprintln!("warning: {warning}");
-                }
+                render_warnings::print();
                 println!(
                     "  Stems: mix + {} stem(s) at {} Hz, {} frames; manifest {}",
                     export.stems.len(),
@@ -1538,9 +1535,7 @@ fn run() -> Result<()> {
                 let render_run =
                     |target: &std::path::Path| -> Result<oc_engine::encode::EncodeReport, String> {
                         let rendered = render_once(target);
-                        for warning in oc_engine::render_warnings::take() {
-                            eprintln!("warning: {warning}");
-                        }
+                        render_warnings::print();
                         rendered
                     };
 
@@ -1696,9 +1691,7 @@ fn run() -> Result<()> {
                 to_beat,
             )
             .map_err(|e| anyhow::anyhow!("Bounce error: {}", e))?;
-            for warning in oc_engine::render_warnings::take() {
-                eprintln!("warning: {warning}");
-            }
+            render_warnings::print();
             oc_engine::wav::write_stereo_f32_wav(&output, &samples, sample_rate)
                 .map_err(|e| anyhow::anyhow!("Bounce error: {}", e))?;
             let frames = samples.len() / 2;
