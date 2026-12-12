@@ -59,3 +59,6 @@ mod authored;
 
 #[path = "suite/authored_bounds.rs"]
 mod authored_bounds;
+
+#[path = "suite/clip_lowering.rs"]
+mod clip_lowering;

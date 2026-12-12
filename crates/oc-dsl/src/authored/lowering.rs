@@ -1,0 +1,240 @@
+//! Bounded preparation of authored placements. The event plan keeps source
+//! ownership and exact musical time until the score adapter needs samples.
+use super::window::{Clock, Window, WindowError};
+use super::*;
+use crate::{ast as score, error::PlaybackGap, units::UnitError};
+use std::collections::BTreeMap;
+
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum LowerError {
+    #[error("invalid project snapshot")]
+    InvalidProject,
+    #[error("missing shared clip on placement {0:?}")]
+    MissingClip(PlacementId),
+    #[error("missing preset for instrument {0:?}")]
+    MissingPreset(InstrumentId),
+    #[error("empty clip {0:?} needs a positive length")]
+    Empty(ClipId),
+    #[error("clip expansion budget exceeded")]
+    Limit,
+    #[error("cannot play {owner}: {form}")]
+    NotYetPlayable { owner: String, form: PlaybackGap },
+    #[error(transparent)]
+    Window(#[from] WindowError),
+    #[error(transparent)]
+    Units(#[from] UnitError),
+}
+type Result<T> = std::result::Result<T, LowerError>;
+
+fn gap(owner: impl Into<String>, form: PlaybackGap) -> LowerError {
+    LowerError::NotYetPlayable {
+        owner: owner.into(),
+        form,
+    }
+}
+
+/// Escape delimiters inside a component so even quoted names are injective.
+pub fn instance_key(clip: &str, entry: &str) -> String {
+    let part = |s: &str| s.replace('%', "%25").replace('.', "%2E");
+    format!("clip.{}.{}", part(clip), part(entry))
+}
+
+#[derive(Debug)]
+pub struct ScheduledEvent<'a> {
+    pub placement: PlacementId,
+    pub pass: usize,
+    pub event: &'a InstrumentEvent,
+    pub start: Rational,
+    /// Exclusive note end. Controllers are instantaneous.
+    pub end: Option<Rational>,
+    pub channel: u8,
+}
+
+#[derive(Debug)]
+pub struct Instance<'a> {
+    pub clip: &'a ClipDefinition,
+    pub instrument: &'a InstrumentDefinition,
+    pub preset: &'a PresetDefinition,
+    pub events: Vec<ScheduledEvent<'a>>,
+}
+
+#[derive(Debug)]
+struct Occurrence<'a> {
+    clip: &'a ClipDefinition,
+    placement: &'a Placement,
+    index: usize,
+    window: Window,
+}
+
+#[derive(Debug)]
+pub struct Schedule<'a> {
+    pub instances: BTreeMap<String, Instance<'a>>,
+    occurrences: Vec<Occurrence<'a>>,
+    budget: Budget,
+}
+
+#[derive(Debug)]
+struct Budget(usize);
+impl Budget {
+    fn charge(&mut self, n: usize) -> Result<()> {
+        self.0 = self.0.checked_sub(n).ok_or(LowerError::Limit)?;
+        Ok(())
+    }
+}
+
+impl Project {
+    /// Project the active windows, independently of playback capabilities.
+    /// Ordered controller intent survives even on hosts without a receiver.
+    pub fn schedule(&self) -> Result<Schedule<'_>> {
+        self.check_session()
+            .map_err(|_| LowerError::InvalidProject)?;
+        let clock = Clock::new(&self.properties())?;
+        let mut plan = Schedule {
+            instances: BTreeMap::new(),
+            occurrences: Vec::new(),
+            budget: Budget(crate::source_map::SourceLimits::default().max_index_entries),
+        };
+        let mut entries = BTreeMap::new();
+        let mut clips = BTreeMap::new();
+        let presets = self
+            .presets
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect::<BTreeMap<_, _>>();
+        for c in self.definitions() {
+            clips.insert(c.id, c);
+            if matches!(c.extent()?,Extent::Musical(q) if !q.is_positive()) {
+                return Err(LowerError::Empty(c.id));
+            }
+        }
+        for row in &self.tracks {
+            for p in &row.placements {
+                let clip = match &p.content {
+                    PlacedContent::Inline(c) => c.as_ref(),
+                    PlacedContent::Shared(r) => {
+                        r.id.and_then(|id| clips.get(&id).copied())
+                            .ok_or(LowerError::MissingClip(p.id))?
+                    }
+                };
+                if row.muted || p.muted {
+                    continue;
+                }
+                let (start, period, total) = clock.span(p)?;
+                let end = start.checked_add(total)?;
+                let work = match &clip.content {
+                    ClipContent::Instrument(c) => {
+                        1 + c
+                            .instruments
+                            .iter()
+                            .map(|e| 1 + e.events.len())
+                            .sum::<usize>()
+                    }
+                    ClipContent::Automation(c) => 1 + c.points.len(),
+                    ClipContent::Sample(_) => 1,
+                };
+                if total
+                    > period.checked_mul(Rational::from_i128((plan.budget.0 / work) as i128))?
+                {
+                    return Err(LowerError::Limit);
+                }
+                let mut at = start;
+                let mut index = 0;
+                while at < end {
+                    plan.budget.charge(1)?;
+                    let stop = at.checked_add(period)?.min(end);
+                    let occurrence = Occurrence {
+                        clip,
+                        placement: p,
+                        index,
+                        window: Window {
+                            start: at,
+                            end: stop,
+                            origin: clock.origin(at, p.offset)?,
+                        },
+                    };
+                    if let ClipContent::Instrument(content) = &clip.content {
+                        for entry in &content.instruments {
+                            plan.budget.charge(1)?;
+                            let key = entries
+                                .entry(entry.id)
+                                .or_insert_with(|| instance_key(&clip.name, &entry.name));
+                            let preset = *presets
+                                .get(entry.preset.as_str())
+                                .ok_or(LowerError::MissingPreset(entry.id))?;
+                            let instance =
+                                plan.instances
+                                    .entry(key.clone())
+                                    .or_insert_with(|| Instance {
+                                        clip,
+                                        instrument: entry,
+                                        preset,
+                                        events: Vec::new(),
+                                    });
+                            instance.append(&clock, content.step, &occurrence, &mut plan.budget)?;
+                        }
+                    }
+                    plan.occurrences.push(occurrence);
+                    index += 1;
+                    at = stop;
+                }
+            }
+        }
+        for instance in plan.instances.values_mut() {
+            // Stable ties preserve the source stream, including a selective
+            // pedal written between two note-ons.
+            instance.events.sort_by_key(|e| e.start);
+        }
+        Ok(plan)
+    }
+}
+
+impl<'a> Instance<'a> {
+    fn append(
+        &mut self,
+        clock: &Clock,
+        step: StepMode,
+        pass: &Occurrence<'a>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let w = pass.window;
+        let mut cursor = w.origin;
+        budget.charge(self.instrument.events.len())?;
+        for event in &self.instrument.events {
+            let start = match &event.position {
+                Some(pos) => clock.local(w.origin, pos)?,
+                None => cursor,
+            };
+            let length = match &event.kind {
+                EventKind::Controller(_) => None,
+                EventKind::Rest { duration } => Some(*duration),
+                EventKind::Notes { performance, .. } | EventKind::Hits { performance, .. } => {
+                    Some(performance.duration)
+                }
+            };
+            let end = length
+                .map(|q| start.checked_add(q.unwrap_or(Rational::from_i128(1))))
+                .transpose()?;
+            cursor = super::resolve::advance(step, start, end.unwrap_or(start))?;
+            if matches!(event.kind, EventKind::Rest { .. })
+                || start >= w.end
+                || end.map_or(start < w.start, |q| q <= w.start)
+            {
+                continue;
+            }
+            self.events.push(ScheduledEvent {
+                placement: pass.placement.id,
+                pass: pass.index,
+                event,
+                start: start.max(w.start),
+                end: end.map(|q| q.min(w.end)),
+                channel: event
+                    .channel
+                    .or(self.instrument.midi_channel)
+                    .map_or(crate::midi::DEFAULT_CHANNEL, MidiChannel::get),
+            });
+        }
+        Ok(())
+    }
+}
+
+mod score_adapter;

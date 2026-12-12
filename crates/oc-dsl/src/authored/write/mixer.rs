@@ -121,19 +121,7 @@ pub(super) fn preset(lengths: &LengthSpellings, out: &mut String, p: &PresetDefi
             file,
             root_note,
         } => {
-            f.add(
-                "source",
-                match kind {
-                    DeviceKind::Builtin => "builtin",
-                    DeviceKind::Sample => "sample",
-                    DeviceKind::Soundfont => "soundfont",
-                    DeviceKind::Vst3 => "vst3",
-                    DeviceKind::Vst2 => "vst2",
-                    DeviceKind::Clap => "clap",
-                    DeviceKind::Au => "au",
-                    DeviceKind::Lv2 => "lv2",
-                },
-            );
+            f.add("source", kind.token());
             f.opt("plugin", plugin.as_deref().map(quote));
             f.opt("program", *program);
             f.opt("file", file.as_deref().map(quote));

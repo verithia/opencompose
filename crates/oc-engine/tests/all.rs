@@ -92,3 +92,6 @@ mod stereo_matrix;
 
 #[path = "transfer_shaper.rs"]
 mod transfer_shaper;
+
+#[path = "suite/clip_lowering.rs"]
+mod clip_lowering;

@@ -395,6 +395,14 @@ pub enum RouteMapErrorKind {
 /// Audio form kept in text/formatting but not honored by the current engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaybackGap {
+    AutomationWindow,
+    ClipMix,
+    ParameterValue,
+    LfoSettings,
+    PlacementProcessing,
+    ClipSource,
+    ClipExpression,
+    ControllerEvent,
     SidechainSend,
     SendPreFxTap,
     SendRouteLayout,
@@ -417,6 +425,14 @@ pub enum PlaybackGap {
 impl std::fmt::Display for PlaybackGap {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
+            Self::ControllerEvent => "ordered instrument controller event",
+            Self::ClipExpression => "instrument expression",
+            Self::ClipSource => "clip source",
+            Self::PlacementProcessing => "placement processing",
+            Self::LfoSettings => "automation LFO settings",
+            Self::ParameterValue => "parameter value",
+            Self::ClipMix => "clip output mix",
+            Self::AutomationWindow => "automation window",
             Self::SidechainSend => "sidechain send route",
             Self::SendPreFxTap => "send tap `pre_fx`",
             Self::SendRouteLayout => "send layout conversion",
