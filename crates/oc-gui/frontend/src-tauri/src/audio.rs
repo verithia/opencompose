@@ -845,6 +845,7 @@ impl AudioState {
         }
         let _ = self.reap_live_synth_failure();
         let was_playing = self.playback_state == PlaybackState::Playing;
+        let pending_frame = self.pending_start.map(|start| start.frame);
         if was_playing {
             self.pause();
         }
@@ -857,7 +858,7 @@ impl AudioState {
         if let Some(rate) = opened.filter(|&rate| rate != self.sample_rate) {
             self.adopt_sample_rate(rate);
         } else if was_playing && status.failure.is_none() {
-            let _ = self.resume_streaming();
+            let _ = self.resume_streaming(pending_frame);
         }
         self.sync_idle_monitor();
         self.audio_io_view()
@@ -974,17 +975,21 @@ impl AudioState {
     }
 
     /// Resume the streaming transport on the stream that a sweep rebuilt.
-    fn resume_streaming(&mut self) -> Result<(), String> {
+    fn resume_streaming(&mut self, pending_frame: Option<u64>) -> Result<(), String> {
         if !self.streaming_active {
             return Ok(());
         }
         let Some(rt) = self.render_thread.as_ref() else {
             return Ok(());
         };
-        let requested = self.parked_cursor.take().map(ParkedCursor::frame);
-        let resume = requested.is_none();
-        let frame =
-            requested.unwrap_or_else(|| rt.playback.play_cursor_frames.load(Ordering::Acquire));
+        // Pause can restore an edit endpoint while the queued Play starts
+        // at zero. The device sweep continues that Play at its requested frame.
+        let retry = self.parked_cursor.take();
+        let resume = retry.is_none();
+        let frame = match retry {
+            Some(cursor) => pending_frame.unwrap_or_else(|| cursor.frame()),
+            None => rt.playback.play_cursor_frames.load(Ordering::Acquire),
+        };
         let before_applied = rt.playback.play_applied.load(Ordering::Acquire);
         rt.send(RenderCommand::Play {
             start_frame: frame,
@@ -995,7 +1000,7 @@ impl AudioState {
         self.pending_start = Some(PendingStart {
             started: std::time::Instant::now(),
             frame,
-            retry: requested.map(ParkedCursor::Seek),
+            retry,
             before_applied,
         });
         self.transport_status = None;

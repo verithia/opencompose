@@ -4220,3 +4220,51 @@ fn rejected_restart_on_the_worker_returns_the_edit_position_on_the_first_poll() 
     assert_eq!(failed.position_seconds, parked);
     assert!(audio.settled_transport(&project).is_some());
 }
+
+#[test]
+fn pending_restart_resumes_at_zero_after_a_buffer_change_and_keeps_its_retry() {
+    let backend = fake_backend();
+    let mut audio = audio_on(&backend);
+    let short = native_test_project();
+    let clock = oc_dsl::timing::ProjectClock::new(&short.properties).unwrap();
+    audio.settle_cursor_on(&late_clip_project());
+    audio.seek(10.0, &clock).unwrap();
+    audio.preload_project(&short);
+    let worker = audio.render_thread.as_ref().unwrap();
+    worker
+        .wait_project_loaded(std::time::Duration::from_secs(5))
+        .unwrap();
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    worker.send(RenderCommand::TestBarrier {
+        entered,
+        release: blocked,
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    audio
+        .play(&short, &mut std::collections::HashMap::new())
+        .unwrap();
+    assert_eq!(
+        audio.transport_snapshot(&clock).unwrap().position_seconds,
+        0.0
+    );
+    let status = audio
+        .set_audio_io(AudioSelection {
+            buffer_frames: Some(512),
+            ..Default::default()
+        })
+        .status;
+    assert!(status.failure.is_none());
+    assert_eq!(audio.sample_rate, 8_000);
+    let resumed = audio.transport_snapshot(&clock).unwrap();
+    audio.pause();
+    release.send(()).unwrap();
+    assert!(resumed.playing && resumed.starting);
+    assert_eq!(resumed.position_seconds, 0.0);
+    assert_eq!(
+        audio.settled_transport(&short).unwrap().position_seconds,
+        2.0
+    );
+}

@@ -466,3 +466,101 @@ fn a_closed_worker_queue_rejects_restart_without_losing_the_edit_position() {
     let retry = play_inner(&state).unwrap();
     assert!(retry.playing && retry.position_seconds < 1.0);
 }
+
+fn blocked_restart(name: &str) -> (AppState, TempDir, std::sync::mpsc::Sender<()>) {
+    let (state, dir) = shortened(name);
+    state
+        .lock_inner()
+        .audio
+        .render_thread
+        .as_ref()
+        .unwrap()
+        .wait_project_loaded(Duration::from_secs(5))
+        .unwrap();
+    let (entered, release) = barrier(&state);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let start = play_inner(&state).unwrap();
+    assert!(start.playing && start.starting);
+    assert_eq!(start.position_seconds, 0.0);
+    (state, dir, release)
+}
+
+#[test]
+fn pending_restart_paused_after_extension_restores_an_interior_seek() {
+    let (state, _dir, release) = blocked_restart("extend-pending");
+    update_dsl_inner(LONG.into(), &mut state.lock_inner()).unwrap();
+    assert_eq!(seconds_of(&state), 0.0);
+    let paused = pause_inner(&state).unwrap();
+    assert_eq!(paused.position_seconds, 4.0);
+    assert_eq!(
+        crate::commands::shared::snapshot(&state.lock_inner()).settled_transport,
+        None
+    );
+    assert_eq!(play_inner(&state).unwrap().position_seconds, 4.0);
+    release.send(()).unwrap();
+}
+
+#[test]
+fn pending_restart_rejected_after_extension_restores_an_interior_seek() {
+    let (state, _dir, release) = blocked_restart("reject-extended");
+    // Missing an identifier, this source fails on the worker before loading any plug-in.
+    let broken = LONG.replace(
+        "source: builtin\n  plugin: \"builtin.test_tone\"",
+        "source: vst3",
+    );
+    update_dsl_inner(broken, &mut state.lock_inner()).unwrap();
+    assert_eq!(seconds_of(&state), 0.0);
+    release.send(()).unwrap();
+    wait_until(|| {
+        state
+            .lock_inner()
+            .audio
+            .render_thread
+            .as_ref()
+            .unwrap()
+            .load_error()
+            .is_some()
+    });
+    let failed = transport_state_inner(&state).unwrap();
+    assert!(failed.status.is_some() && !failed.playing);
+    assert_eq!(failed.position_seconds, 4.0);
+    assert_eq!(
+        crate::commands::shared::snapshot(&state.lock_inner()).settled_transport,
+        None
+    );
+}
+
+#[test]
+fn pending_restart_paused_after_a_further_trim_cannot_restore_the_old_end() {
+    let (state, _dir, release) = blocked_restart("trim-pending");
+    let shorter = SHORT.replace("3:1", "2:1").replace("    D4 w mf\n", "");
+    let edit = update_dsl_inner(shorter, &mut state.lock_inner())
+        .unwrap()
+        .0;
+    assert_eq!(edit.duration_seconds, 2.0);
+    assert_eq!(edit.settled_transport, None);
+    assert_eq!(seconds_of(&state), 0.0);
+    let paused = pause_inner(&state).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(paused.position_seconds, 0.0);
+    assert_eq!(
+        crate::commands::shared::snapshot(&state.lock_inner()).settled_transport,
+        None
+    );
+    assert!(play_inner(&state).unwrap().position_seconds < 1.0);
+}
+
+#[test]
+fn pending_restart_with_a_new_seek_restores_that_seek_after_extension() {
+    let (state, _dir, release) = blocked_restart("seek-pending");
+    seek_inner(2.0, &state).unwrap();
+    update_dsl_inner(LONG.into(), &mut state.lock_inner()).unwrap();
+    assert_eq!(seconds_of(&state), 1.0);
+    let paused = pause_inner(&state).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(paused.position_seconds, 1.0);
+    assert_eq!(
+        crate::commands::shared::snapshot(&state.lock_inner()).settled_transport,
+        None
+    );
+}

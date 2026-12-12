@@ -48,16 +48,34 @@ pub struct SettledTransport {
     pub build: Option<crate::build_progress::BuildSnapshot>,
 }
 
+fn written_end_frame(seconds: f64, sample_rate: u32) -> u64 {
+    (seconds * f64::from(sample_rate)).round() as u64
+}
+
 impl AudioState {
     /// A changed extent releases the old endpoint but keeps the cursor.
     /// A further trim can then settle it again against the new end.
     pub(super) fn remember_arrangement(&mut self, project: &Project) -> Option<f64> {
         let seconds = crate::project_extent::arrangement_seconds(project).ok();
         let previous = std::mem::replace(&mut self.arrangement_seconds, seconds);
-        if seconds != previous
-            && let Some(ParkedCursor::EditEnd(frame)) = self.parked_cursor
-        {
-            self.parked_cursor = Some(ParkedCursor::Seek(frame));
+        if seconds != previous {
+            if let Some(ParkedCursor::EditEnd(frame)) = self.parked_cursor {
+                self.parked_cursor = Some(ParkedCursor::Seek(frame));
+            }
+            // A pending restart can still restore the old end on pause or
+            // failure. Keep it as an interior seek only while it still fits.
+            if let Some(start) = &mut self.pending_start
+                && let Some(retry) = start.retry
+            {
+                let frame = retry.frame();
+                let beyond_end = seconds
+                    .is_some_and(|length| frame > written_end_frame(length, self.sample_rate));
+                start.retry = Some(ParkedCursor::Seek(if beyond_end {
+                    start.frame
+                } else {
+                    frame
+                }));
+            }
         }
         previous
     }
@@ -76,7 +94,7 @@ impl AudioState {
         if seconds >= previous || self.recorder.recording() || self.midi_recorder.recording() {
             return;
         }
-        let end = (seconds * f64::from(self.sample_rate)).round() as u64;
+        let end = written_end_frame(seconds, self.sample_rate);
         if self.timeline_cursor_frame() <= end {
             return;
         }
