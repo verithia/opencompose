@@ -1,0 +1,43 @@
+import { store } from "../stores/project";
+import type { InstrumentPath, PresetDef, Track } from "../types/project";
+import { isDrumKitPreset } from "../utils/drumkit";
+import { resolvePresetForDisplay } from "../utils/presetInheritance";
+
+export const PRESET_DOCUMENT_TYPE = "application/x-preset-document";
+
+/** A shared SoundFont program is only a kit when every assignment uses the drum channel. */
+function usedOnlyForDrums(name: string): boolean {
+  let used = false;
+  const matches = (part: Pick<Track, "preset" | "instrument">) => {
+    if (part.preset !== name) return true;
+    used = true;
+    // Match the drum families in oc_dsl::instruments::is_drum_instrument.
+    return ["drums", "drumkit", "kit"].includes(part.instrument.category.trim().toLowerCase());
+  };
+  return store.project.tracks.every(track => matches(track) && track.inline_patterns.every(matches))
+    && store.project.patterns.every(matches) && used;
+}
+
+/** Interpret the effective source, retaining the authored preset name for its assignments. */
+export function presetInstrument(preset: PresetDef): InstrumentPath {
+  if (isDrumKitPreset(preset)) return { category: "drums", name: "drumkit" };
+  if (preset.source === "soundfont" && preset.program === 0) {
+    return usedOnlyForDrums(preset.name)
+      ? { category: "drums", name: "acoustic_kit" }
+      : { category: "piano", name: "acoustic_grand" };
+  }
+  if (preset.source === "clap") return { category: "synth", name: `clap_${preset.name}` };
+  return { category: "keys", name: "piano" };
+}
+
+export function addPresetTrack(name: string): void {
+  // A drag may outlive its preset. Never submit an unbound track as a fallback.
+  if (store.loading() || !name.trim()) return;
+  const presets = store.project.presets;
+  const preset = presets.find(candidate => candidate.name === name);
+  if (!preset) return;
+  const effective = resolvePresetForDisplay(preset, presets);
+  if (!effective) return;
+  const instrument = presetInstrument(effective);
+  void store.addTrack(name.replace(/\s+\d+$/, ""), instrument.category, instrument.name, name);
+}
