@@ -456,3 +456,148 @@ fn a_single_source_with_two_unconfigured_channels_never_gains_program_changes() 
         assert_eq!(project.tracks.len(), if split { 2 } else { 1 });
     }
 }
+
+#[test]
+fn conductor_program_follows_its_receiving_channel_even_when_empty_tracks_are_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("parallel.mid");
+    let project = temp.path().join("parallel.ocp");
+    let export = temp.path().join("out.mid");
+    let program = MidiMessage::ProgramChange { program: 53.into() };
+    let events = [
+        (0, 3, program),
+        (0, 3, key_down(60, 96)),
+        (120, 3, key_up(60)),
+    ];
+    let bytes = timed_source(&events);
+    let mut smf = Smf::parse(&bytes).unwrap();
+    smf.header.format = Format::Parallel;
+    let mut conductor: Vec<_> = smf.tracks[0].drain(..3).collect();
+    conductor.push(TrackEvent {
+        delta: 0.into(),
+        kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+    });
+    smf.tracks.insert(0, conductor);
+    let save = |smf: &Smf<'_>| {
+        smf.write_std(std::fs::File::create(&source).unwrap())
+            .unwrap()
+    };
+    save(&smf);
+    for args in [
+        &["midi", "import", path(&source), "--out", path(&project)][..],
+        &[
+            "midi",
+            "import",
+            path(&source),
+            "--out",
+            path(&project),
+            "--keep-empty",
+        ],
+        &["midi2ocp", path(&source), "-o", path(&project)],
+    ] {
+        let result = run(args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result = run(&["midi", "export", path(&project), "--out", path(&export)]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let reopened = std::fs::read(&export).unwrap();
+        let reopened = Smf::parse(&reopened).unwrap();
+        let mut messages = vec![];
+        for track in reopened.tracks {
+            let mut tick = 0;
+            for event in track {
+                tick += event.delta.as_int();
+                if let TrackEventKind::Midi { channel, message } = event.kind
+                    && !matches!(message, MidiMessage::Controller { .. })
+                {
+                    messages.push((tick, channel.as_int() + 1, message));
+                }
+            }
+        }
+        assert_eq!(messages, events);
+    }
+    let previous = std::fs::read(&project).unwrap();
+    smf.tracks.push(smf.tracks[1].clone());
+    save(&smf);
+    let result = run(&["midi", "import", path(&source), "--out", path(&project)]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("exactly one receiving track"));
+    assert_eq!(std::fs::read(&project).unwrap(), previous);
+}
+
+#[test]
+fn midi_import_refuses_program_retiming_and_collapsed_controls_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("events.mid");
+    let project = temp.path().join("events.ocp");
+    std::fs::write(&project, b"saved").unwrap();
+    let refuse = |events: &[Message], reason: &str| {
+        std::fs::write(&source, timed_source(events)).unwrap();
+        for args in [
+            &["midi", "import", path(&source), "--out", path(&project)][..],
+            &["midi2ocp", path(&source), "-o", path(&project)],
+        ] {
+            let result = run(args);
+            assert!(!result.status.success());
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(std::fs::read(&project).unwrap(), b"saved");
+        }
+    };
+    let program = MidiMessage::ProgramChange { program: 53.into() };
+    refuse(
+        &[
+            (0, 3, key_down(60, 96)),
+            (120, 3, key_up(60)),
+            (180, 3, program),
+            (240, 3, key_down(64, 96)),
+            (360, 3, key_up(64)),
+        ],
+        "tick 180",
+    );
+    refuse(
+        &[
+            (0, 3, key_down(60, 96)),
+            (0, 3, program),
+            (120, 3, key_up(60)),
+        ],
+        "program change",
+    );
+    refuse(
+        &[
+            (0, 3, key_down(60, 96)),
+            (60, 3, cc(64, 127)),
+            (120, 3, key_up(60)),
+            (240, 3, cc(64, 0)),
+            (240, 3, cc(64, 127)),
+            (480, 3, cc(64, 0)),
+        ],
+        "multiple CC64",
+    );
+    let pressure = |v: u8| MidiMessage::ChannelAftertouch { vel: v.into() };
+    let wheel = |v| MidiMessage::PitchBend {
+        bend: midly::PitchBend::from_int(v),
+    };
+    for (a, b, reason) in [
+        (cc(1, 90), cc(1, 10), "multiple CC1"),
+        (pressure(90), pressure(10), "multiple channel pressure"),
+        (wheel(100), wheel(50), "multiple pitch wheel"),
+    ] {
+        refuse(
+            &[
+                (0, 3, key_down(60, 96)),
+                (60, 3, a),
+                (60, 3, b),
+                (120, 3, key_up(60)),
+            ],
+            reason,
+        );
+    }
+}

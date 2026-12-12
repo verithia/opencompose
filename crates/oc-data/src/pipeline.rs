@@ -93,7 +93,7 @@ pub fn process_single(
     };
 
     // Step 1: MIDI → AST
-    let imported = match midi2dsl::midi_to_import(midi_path) {
+    let imported = match midi2dsl::midi_for_authoring(midi_path) {
         Ok(imported) => imported,
         Err(e) => {
             result.error = Some(format!("MIDI parse: {}", e));

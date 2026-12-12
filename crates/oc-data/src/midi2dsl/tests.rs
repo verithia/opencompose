@@ -516,6 +516,34 @@ fn batch_reopens_exact_clip_text_and_refuses_unsupported_import_before_writing()
     assert_eq!(authored::serialize(&document), text);
     let wav = std::fs::read(&audio.0).unwrap();
     assert!(wav.starts_with(b"RIFF"));
+    let pedal = |value: u8| TrackEventKind::Midi {
+        channel: 0.into(),
+        message: MidiMessage::Controller {
+            controller: 64.into(),
+            value: value.into(),
+        },
+    };
+    std::fs::write(
+        &midi.0,
+        fixture(
+            480,
+            Format::SingleTrack,
+            vec![vec![
+                (0, on(0, 60, 96)),
+                (60, pedal(127)),
+                (120, off(0, 60)),
+                (240, pedal(0)),
+                (240, pedal(127)),
+                (480, pedal(0)),
+            ]],
+        ),
+    )
+    .unwrap();
+    let refused = run();
+    assert!(!refused.success);
+    assert!(refused.error.unwrap().contains("multiple CC64"));
+    assert_eq!(std::fs::read_to_string(&project.0).unwrap(), text);
+    assert_eq!(std::fs::read(&audio.0).unwrap(), wav);
     let change = TrackEventKind::Midi {
         channel: 9.into(),
         message: MidiMessage::ProgramChange { program: 2.into() },

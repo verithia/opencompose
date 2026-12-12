@@ -1731,15 +1731,11 @@ fn run() -> Result<()> {
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .map(str::to_string);
-                // Preserve channels and physical releases at the engine
-                // boundary. The CLI flag controls playlist grouping only.
-                let options = oc_engine::midi::ImportOptions {
-                    split_channels: true,
-                    expand_sustain: false,
-                    drop_empty: !keep_empty,
-                    ..Default::default()
-                };
-                let result = oc_engine::midi::import_smf(&data, name, &options, None)?;
+                let result = oc_engine::midi::import_smf_authored(
+                    &data,
+                    name,
+                    oc_engine::midi::AuthoringProfile::Application { keep_empty },
+                )?;
                 let (document, summary) =
                     oc_data::midi2dsl::authored_import_with_channels(&result, split_channels)
                         .map_err(anyhow::Error::msg)?;

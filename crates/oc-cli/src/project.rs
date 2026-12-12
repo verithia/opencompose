@@ -309,7 +309,7 @@ pub fn track_index(project: &Project, score: &ast::Project, row_index: usize) ->
 }
 
 pub fn dataset(input: &Path) -> Result<Project, String> {
-    let imported = oc_data::midi2dsl::midi_to_import(input)?;
+    let imported = oc_data::midi2dsl::midi_for_authoring(input)?;
     oc_data::midi2dsl::validate_dataset_summary(&imported.summary)?;
     oc_data::midi2dsl::authored_import(&imported)
 }
