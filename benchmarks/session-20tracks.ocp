@@ -1,8 +1,9 @@
 // 32 bars at 120 quarters per minute. Eight OpenSynth parts, eight
 // SoundFont parts and four kits share four returns. Use a GM bank.
-// Panning is fixed. Playback omits CC74 brightness lanes and per-note vibrato.
+// Panning is fixed. Playback omits CC74 brightness curves and the vibrato cues.
 // Kit layers read the same checked-in tone with different envelopes.
 // See docs/performance-targets.md for the render protocol.
+// Keep this source copy. Formatting removes the performance cues.
 
 @ocp "0.1.0"
 
@@ -211,7 +212,7 @@
     G4 8th mp
     Bb4 q mf
     C5 q f
-    C5 h f
+    C5 h f // Vibrato at 5 Hz, 18 cents after 0.2 s.
     G4 q mp
     rest q
     Ab4 q mf
@@ -229,7 +230,7 @@
     G4 8th mp
     D5 q mf
     G5 q f
-    C5 h. f
+    C5 h. f // Vibrato at 5.5 Hz, 22 cents after 0.15 s.
     Eb5 q f
 
 @clip synth_bass_part
@@ -832,21 +833,21 @@
 
 @clip violin_part
   - violin | preset: sf_violin, ch: 5, vol: -14dB, pan: 0.18, routes: [master, inst_bus: 38%, space_bus: 22%]
-    @0 C5 h. mf
+    @0 C5 h. mf // Vibrato at 4.8 Hz, 16 cents after 0.25 s.
     @3 G4 q mp
-    @4 Ab4 h. mf
+    @4 Ab4 h. mf // Vibrato at 5 Hz, 18 cents after 0.2 s.
     @7 Eb4 q mp
-    @8 Bb4 h. mf
+    @8 Bb4 h. mf // Vibrato at 5.2 Hz, 17 cents after 0.22 s.
     @11 F4 q mp
-    @12 D5 h. f
+    @12 D5 h. f // Vibrato at 5.1 Hz, 20 cents after 0.18 s.
     @15 Bb4 q mp
-    @16 C5 h. mf
+    @16 C5 h. mf // Vibrato at 4.9 Hz, 18 cents after 0.24 s.
     @19 Ab4 q mp
-    @20 Db5 h. f
+    @20 Db5 h. f // Vibrato at 5.3 Hz, 20 cents after 0.18 s.
     @23 Ab4 q mp
-    @24 G4 h. mf
+    @24 G4 h. mf // Vibrato at 5 Hz, 16 cents after 0.22 s.
     @27 D5 q mp
-    @28 C5 w f
+    @28 C5 w f // Vibrato at 5.4 Hz, 22 cents after 0.15 s.
 
 @clip strings_part
   - strings | preset: sf_strings, ch: 6, vol: -15dB, pan: -0.3, routes: [master, inst_bus: 36%, space_bus: 26%]

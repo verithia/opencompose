@@ -1,5 +1,6 @@
 // Compare three SoundFont presets with distinct insert chains over an electric bass.
-// Playback uses written attack dynamics. Per-note expression ramps are unavailable.
+// Playback uses attack dynamics. The dynamics ramp is a cue for performers.
+// Keep this source copy. Formatting removes the performance cues.
 
 @ocp "0.1.0"
 
@@ -52,7 +53,7 @@
     - pads | preset: warm_pad, vol: -10dB, pan: 0
       C3 w pp articulation=sustained
       F3 w pp
-      G3 w p
+      G3 w p // Dynamics from pp to p.
       C3 w pp
 
 @track "keys"

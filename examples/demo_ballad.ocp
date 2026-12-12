@@ -1,5 +1,6 @@
 // Piano, cello and strings share a hall. Each part has its own send level.
-// Playback uses written attack dynamics. Per-note expression ramps and vibrato are unavailable.
+// Playback uses attack dynamics. Dynamics ramps and vibrato are cues for performers.
+// Keep this source copy. Formatting removes the performance cues.
 
 @ocp "0.1.0"
 
@@ -19,26 +20,26 @@
     - piano | preset: piano, vol: -3dB, pan: 0, routes: [master, hall_reverb: 25%]
       A3 q mp
       C4 q mp articulation=legato
-      E4 h mf
+      E4 h mf // Dynamics from mp to mf.
       F4 q. mf
       E4 8th mp
       D4 h mp articulation=legato
       C4 q mp
       B3 q p
-      A3 h p
+      A3 h p // Dynamics from p to pp.
       rest w
   @clip piano_verse [5:1 - 12:4]
     - piano | preset: piano, vol: -3dB, pan: 0, routes: [master, hall_reverb: 25%]
       A3 8th mp
       C4 8th mp
       E4 q mf articulation=legato
-      A4 q. f
+      A4 q. f // Vibrato at 4.5 Hz, 15 cents after 0.2 s.
       G4 8th mf
-      F4 h. mf
+      F4 h. mf // Dynamics from mf to mp.
       E4 q mp
       D4 q mp articulation=legato
       E4 q mp
-      C4 h p
+      C4 h p // Dynamics from mp to p.
       rest h
       A3 q pp
       B3 q pp articulation=legato
@@ -49,23 +50,23 @@
       A2 w p articulation=sustained
       F2 h p articulation=legato
       E2 h p
-      D2 w mp articulation=tremolo
-      A2 w pp
+      D2 w mp articulation=tremolo // Vibrato at 5 Hz, 20 cents from attack.
+      A2 w pp // Dynamics from pp to ppp.
   @clip cello_verse [5:1 - 12:4]
     - cello | preset: cello, vol: -6dB, pan: -0.15, routes: [master, hall_reverb: 40%]
       A2 h mp articulation=legato
       C3 h mp
-      D3 w mf
+      D3 w mf // Vibrato at 5.5 Hz, 25 cents after 0.3 s.
       E3 h. mf articulation=legato
       D3 q mp
-      C3 w p
+      C3 w p // Dynamics from mp to p.
 
 @track "strings_pad"
   @clip verse_bg [5:1 - 12:4]
     - strings_pad | preset: strings_pad, vol: -10dB, pan: 0, routes: [master, hall_reverb: 60%]
       A3 w pp articulation=sustained
       D4 w pp articulation=sustained
-      E4 w pp
+      E4 w pp // Dynamics from pp to p.
       A3 w ppp
 
 @bus hall_reverb

@@ -1,6 +1,7 @@
-// The OpenSynth lead sweeps over a repeating beat and a final fill.
+// The lead uses an OpenSynth saw in place of GM program 81 so the cutoff sweep can play.
 // The pad uses fixed timbre. Playback cannot apply the CC74 brightness curve.
-// Playback uses written attack dynamics. Per-note expression ramps and vibrato are unavailable.
+// Playback uses attack dynamics. Dynamics ramps and vibrato are cues for performers.
+// Keep this source copy. Formatting removes the performance cues.
 
 @ocp "0.1.0"
 
@@ -25,14 +26,14 @@
       rest 8th
       Ab4 8th f articulation=staccato
       rest 8th
-      Bb4 q ff articulation=accent
-      C5 q. ff
+      Bb4 q ff articulation=accent // Vibrato at 6 Hz, 30 cents after 0.1 s.
+      C5 q. ff // Dynamics from ff to mf.
       Bb4 8th mf
       Ab4 q mf articulation=legato
       F4 q mp
-      Eb4 h mf
+      Eb4 h mf // Vibrato at 5 Hz, 25 cents from attack.
       F4 h mf articulation=legato
-      Ab4 w f
+      Ab4 w f // Dynamics from mf to f. Vibrato at 5.5 Hz, 35 cents after 0.2 s.
   @clip lead_cutoff [1:1 - 5:1] | automation: clip(lead_drop).lead.filter.cutoff
     @0 20%
     @4 60%
@@ -64,8 +65,8 @@
     - pad | preset: pad, vol: -12dB, pan: 0, routes: [master, plate_reverb: 50%]
       F3 w mp articulation=sustained
       Ab3 w mp
-      Bb3 w mf
-      Ab3 w mp
+      Bb3 w mf // Dynamics from mp to mf.
+      Ab3 w mp // Dynamics from mf to mp.
 
 @track "drums"
   @clip main_beat [1:1 - 2:1], x4

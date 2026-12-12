@@ -3,6 +3,7 @@
 // Bass uses a saw, cutoff 42% and resonance 25%. Lead uses four voices,
 // cutoff 68% and resonance 18%. The lead cutoff sweep is unavailable.
 // For Cardinal use 100% browser zoom, tooltips on and 65% rack brightness.
+// Count four successive bars from the clip start at 0, 4, 8 and 12 quarters.
 
 @ocp "0.1.0"
 

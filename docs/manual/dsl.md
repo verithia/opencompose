@@ -152,6 +152,19 @@ The first two notes have different ends. The explicit `@1.5` leaves the upper G 
 
 For a grace note, start the short note just before the beat. For a slide, place a series of notes at increasing offsets. See [Ornaments](../ornaments.md) for a rolled chord and trill. Dynamics run from `ppp` through `pp`, `p`, `mp`, `mf`, `f` and `ff` to `fff`. Use velocity 1 for a very quiet attack. For silence write a rest.
 
+## Reading performance cues in the examples
+
+Run `ocp check` on the document, then `ocp validate` to check playback support. The `//` comments include directions for performers. Keep the source because both `ocp fmt` and project JSON discard comments.
+
+| Where to look | What plays and what to try |
+|---|---|
+| Piano A4 in `demo_ballad.ocp` | The written dynamic sets the attack. A player can add 4.5 Hz vibrato at 15 cents after 0.2 seconds. Playback omits this gesture and the per-note dynamics ramps. A preset-wide LFO would also affect neighboring notes |
+| Lead in `demo_electronic.ocp` | Neon Drive uses an OpenSynth saw in place of GM program 81 to demonstrate the cutoff sweep. Bass and pad retain GM programs 38 and 89. Supply a GM bank. The sound varies with the bank |
+| Pad and brass in `demo_full_featured.ocp` | Seven triads enter two quarters apart from the start of the clip. The last brass E-flat falls on the exclusive end of the placement. Extend it to hear the note. Lyrics stay in comments |
+| `free_clap_plugins.ocp` and `free_plugin_warning_cases.ocp` | Four successive bars begin at `@0`, `@4`, `@8` and `@12`. Repeating `@0` would return to the start of the clip. Set the controls in the plugins as directed in the comments. Patch names must match the installed banks |
+
+MIDI CC74 controls brightness according to the receiver. Copying its values to a cutoff control can change the sound. The examples omit unsupported brightness curves and filter sweeps on SoundFont and hosted instruments. The 20-track benchmark keeps volume automation and uses fixed pan. If you need the exact per-note expression, print audio from an instrument that supports it and import the result as a [sample clip](../audio-clip.md).
+
 ## Save and share
 
 Keep a copy of the source before formatting. The formatter normalizes aliases, property order and units. Compare the placements, named targets and references after a large edit. To rename a clip, update every placement and address that uses it. To rename a preset, check both instrument references and automation. To remove a bus, reroute incoming sends first.

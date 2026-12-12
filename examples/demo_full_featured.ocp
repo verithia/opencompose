@@ -1,7 +1,8 @@
 // The drum clips place the offbeats at 55% and 60% of each quarter.
 // SoundFont playback cannot automate pad brightness or lead filter cutoff.
 // Install the CLAP instrument and effect for the full arrangement.
-// Playback uses written attack dynamics. Per-note expression ramps and vibrato are unavailable.
+// Playback uses attack dynamics. Dynamics ramps and vibrato are cues for performers.
+// Keep this source copy. Formatting removes the performance cues.
 
 @ocp "0.1.0"
 
@@ -148,29 +149,31 @@
     Db5 8th f articulation=accent v=110
     rest 8th
     rest q
-    Eb5 h ff articulation=sustained // Finale
+    // The final note starts at the exclusive end. Extend the placement to hear it.
+    Eb5 h ff articulation=sustained // Finale. Vibrato at 5 Hz, 20 cents after 0.3 s.
     rest h
 
 @track "pad"
   @clip intro_pad [1:1 - 9:1]
     - pad | preset: lush_pad, vol: -4dB, routes: [master, mix_bus: 55%]
       Bb3 w mp articulation=sustained
-      Db4 w mp
-      Eb4 w mf articulation=sustained
+      Db4 w mp // Dynamics from mp to mf.
+      Eb4 w mf articulation=sustained // Vibrato at 4 Hz, 15 cents after 0.5 s.
       F4 w mf
       F4 w f articulation=sustained
-      Eb4 w mf
-      Db4 w mp
+      Eb4 w mf // Dynamics from f to mf.
+      Db4 w mp // Dynamics from mf to mp.
   @clip verse_pad [9:1 - 17:1]
     - pad | preset: lush_pad, vol: -4dB, routes: [master, mix_bus: 55%]
       Bb3 w mf articulation=sustained
       Db4 w mf
-      Eb4 w f
+      Eb4 w f // Dynamics from mf to f.
       F4 w f
       Bb3 w mf
       Db4 w mf
       Eb4 w f
-      F4 w mf
+      F4 w mf // Dynamics from f to mf.
+  // Seven triads enter two quarters apart. Each position counts from the clip start.
   @clip chord_pad [17:1 - 25:1]
     - pad | preset: lush_pad, vol: -4dB, routes: [master, mix_bus: 55%]
       @0 Bb3 h mf articulation=sustained
@@ -208,7 +211,7 @@
       Bb4 8th mf
       Bb4 8th mf articulation=staccato
       Eb5 8th mf
-      Gb5 8th f articulation=accent
+      Gb5 8th f articulation=accent // Vibrato at 6 Hz, 25 cents from attack.
       Eb5 8th mf
       Bb4 8th mf
       Gb5 8th f
@@ -228,32 +231,32 @@
       Eb5 8th mf articulation=accent
       Gb4 8th mp
       Bb4 8th mf
-      Eb5 q f articulation=legato
+      Eb5 q f articulation=legato // Dynamics from mp to f.
   @clip chorus_lead [17:1 - 25:1]
     - lead | preset: aggressive_lead, vol: -6dB, pan: 0.15, routes: [master, mix_bus: 40%]
-      Bb5 q. ff articulation=accent
+      Bb5 q. ff articulation=accent // Vibrato at 5.5 Hz, 30 cents after 0.15 s.
       Ab5 8th f
       Gb5 q f articulation=legato
       F5 q mf
-      Eb5 h. f
+      Eb5 h. f // Dynamics from f to mf.
       Db5 q mf articulation=legato
-      Bb4 h mf
+      Bb4 h mf // Vibrato at 5 Hz, 20 cents from attack.
       Db5 32nd f // Grace note
       rest 32nd
       Db5 q f
       Eb5 q f articulation=accent
-      F5 w ff
+      F5 w ff // Dynamics from f to ff. Vibrato at 6 Hz, 35 cents after 0.2 s.
       Gb5 q ff articulation=marcato
       F5 q f articulation=legato
       Eb5 q f
       Db5 q mf
-      Bb4 h mf
+      Bb4 h mf // Dynamics from f to mf.
       rest h
       F5 q. f articulation=accent
       Eb5 8th mf
       Db5 q mf articulation=legato
       Bb4 q mp
-      Db5 q~h f articulation=sustained
+      Db5 q~h f articulation=sustained // Dynamics from mf to f.
 
 @track "surge_synth"
   @clip surge_melody [17:1 - 25:1]
@@ -267,7 +270,7 @@
       Eb5 8th mf
       Db5 q mf articulation=legato
       Bb4 q mp
-      C5 q~h mf
+      C5 q~h mf // Vibrato at 5 Hz, 25 cents from attack.
       Db5 h mf articulation=legato
       Bb4 w f
       Db5 8th f articulation=staccato
@@ -279,7 +282,7 @@
       F5 8th mf
       Eb5 q mf
       Db5 q mp
-      Eb5 q5:4 f
+      Eb5 q5:4 f // Vibrato at 5.5 Hz, 30 cents from attack.
       F5 q5:4 f
       Gb5 q5:4 f articulation=accent
       Db5 q5:4 mf
@@ -404,9 +407,9 @@
       F4 8th mp articulation=palm_mute
       F4 8th mp articulation=palm_mute
       F4 q mf articulation=legato
-      Gb4 h mf
+      Gb4 h mf // Dynamics from mf to mp.
       F4 h mp articulation=legato
-      Eb4 w mp
+      Eb4 w mp // Dynamics from mp to pp.
       rest 2w
 
 @track "keys"
@@ -420,14 +423,14 @@
       Db4 h mp
       Bb3 q mp
       Db4 q mp
-      F4 h mf
-      Eb4 w mp
+      F4 h mf // Dynamics from mp to mf.
+      Eb4 w mp // Dynamics from mf to mp.
       rest w
       rest w
       Bb3 q mp
       Db4 q mp articulation=legato
       Eb4 h mf
-      Db4 q~h p
+      Db4 q~h p // Dynamics from mp to p.
 
 @bus mix_bus
   routes: [master]

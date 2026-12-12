@@ -3,6 +3,7 @@
 // Dexed uses algorithm 5, feedback 6 and operator levels 99 and 75.
 // Surge uses a saw, cutoff 55% and resonance 20%.
 // Vital uses oscillator level 80%, cutoff 55% and resonance 20%.
+// Count four successive bars from the clip start at 0, 4, 8 and 12 quarters.
 
 @ocp "0.1.0"
 

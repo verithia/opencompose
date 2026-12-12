@@ -69,10 +69,11 @@ once per sample. The effective range is:
 - otherwise 2 semitones, which is exactly the legacy
   `value / 8192 * 2` law.
 
-The range also scales `cents_to_pitch_bend` in the interpreter, so `bend=`,
-`expression` and vibrato events produced for an MPE project land at the right
-pitch. A range change invalidates the cached voice frequency and takes effect on
-the next sample.
+The range also scales `cents_to_pitch_bend` in the interpreter. A range
+change invalidates the cached voice frequency and takes effect on the next
+sample. The engine can process generated MPE events, while authored note
+events only support a fixed bend for playback. The reader accepts expression
+maps for editing and rejects per-note vibrato.
 
 ## 3. Per-voice expression and routing
 
