@@ -41,6 +41,7 @@ midi_live                                Rust module, not an agent tool
 midi_nonregular_input                    Shared MIDI input refusal code, not an agent tool
 midi_note                                DSL or serialized project field, not an agent tool
 midi_payload_limit                       Shared MIDI input refusal code, not an agent tool
+midi_project                             CLI adapter for authored MIDI export
 midi_to_import                           Data conversion API, not an agent tool
 midi_to_project                          Data conversion API, not an agent tool
 midi_unit                                DSL or serialized project field, not an agent tool
@@ -64,6 +65,7 @@ project_bound                            Host notice kind, not an agent tool
 project_data                             Rust module, not an agent tool
 project_extent                           Rust module, not an agent tool
 project_instrument_tail_samples          Internal rendering helper, not an agent tool
+project_out                              Output field in the CLI leveler report
 project_resources                        Rust module, not an agent tool
 project_unsaved                          Sample download refusal code, not an agent tool
 read_plugin_state                        Tauri command, not a published agent tool
