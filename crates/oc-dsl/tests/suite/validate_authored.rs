@@ -1129,3 +1129,36 @@ fn invalid_port_list_is_charged_before_copying_its_inventory() {
     assert_eq!(detached[0].code(), "authored.limit");
     assert_eq!(detached[0].span, None);
 }
+
+#[test]
+fn missing_layer_and_hit_charge_the_pad_inventory_before_cloning() {
+    use std::fmt::Write;
+    let mut kit = String::from("@kit k\n");
+    for i in 0..64 {
+        writeln!(kit, "  pad k{i} | note: C4").unwrap();
+    }
+    let caps = Capabilities {
+        max_expansion_bytes: Some(64 * size_of::<String>() - 1),
+        ..Default::default()
+    };
+    for (entry, token) in [
+        ("", "layer missing | low: 1, high: 127, sample: \"a.wav\""),
+        ("@clip c\n  - drums | preset: k\n  ", "missing q"),
+    ] {
+        let text = format!("{kit}{entry}  {token}");
+        let doc = parse_document(&text).unwrap();
+        let findings = validate(&doc);
+        let FindingKind::UnknownPad { available, .. } = &findings[0].kind else {
+            panic!("{findings:?}")
+        };
+        assert_eq!(available.len(), 64);
+        let findings = validate_with(&doc, &caps);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code(), "authored.limit");
+        assert_eq!(findings[0].span.unwrap().text(&text), Some(token));
+        let detached = doc.project.validate_with(&caps);
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].code(), "authored.limit");
+        assert_eq!(detached[0].span, None);
+    }
+}

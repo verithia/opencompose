@@ -262,7 +262,7 @@ impl<'a> Context<'a> {
                 for layer in layers {
                     let span = rows.next().map(|l| l.span);
                     if !notes.contains_key(layer.pad.as_str()) {
-                        r.issue(site.at(span), unknown_pad(p, pads, &layer.pad))?;
+                        unknown_pad(p, pads, &layer.pad, site.at(span), r)?;
                     }
                 }
                 self.pad_notes.insert(p.id, notes);
@@ -456,12 +456,19 @@ impl<'a> Context<'a> {
     }
 }
 
-fn unknown_pad(p: &PresetDefinition, pads: &[Pad], pad: &str) -> FindingKind {
-    F::UnknownPad {
-        preset: p.name.clone(),
-        pad: pad.into(),
-        available: pads.iter().map(|v| v.name.clone()).collect(),
+fn unknown_pad(p: &PresetDefinition, pads: &[Pad], pad: &str, site: Site, r: &mut Report) -> Check {
+    r.expand::<String>(pads.len(), site)?;
+    for available in pads {
+        r.reserve(available.name.len(), site)?;
     }
+    r.issue(
+        site,
+        F::UnknownPad {
+            preset: p.name.clone(),
+            pad: pad.into(),
+            available: pads.iter().map(|v| v.name.clone()).collect(),
+        },
+    )
 }
 
 fn events(
@@ -501,7 +508,7 @@ fn events(
                     if let Some(note) = notes.and_then(|map| map.get(pad.as_str())) {
                         bad |= outside(note);
                     } else {
-                        r.issue(at, unknown_pad(p, pads, pad))?;
+                        unknown_pad(p, pads, pad, at, r)?;
                     }
                 }
             }
