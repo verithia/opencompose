@@ -199,7 +199,7 @@ The file is written exactly as rendered, with no dither, no loudness
 normalisation and no clipping, so a hot track keeps its headroom. The GUI bounce
 uses the same path, so you can check a bounce without opening the app. The
 semantics and the FX-baking rule are in
-[Audio clips, section 11](../audio-clip.md#11-bounce-and-consolidate).
+[Bounce and consolidate](../audio-clip.md#11-bounce-and-consolidate).
 
 ## Comping
 
@@ -210,7 +210,7 @@ ocp clip align song.ocp lead-take take-a --dry-run
 ocp clip align song.ocp lead-take take-a --invert
 ```
 
-`clip align` analyses the named `@audio_clip` takes against a reference clip.
+`clip align` analyses the named sample clip takes against a reference clip.
 It writes a head trim to `offset:` and a tempo correction to `stretch:` in the
 project, and reports the aligned correlation. With `--invert` it writes
 `invert: true` when that correlation is below `-0.25`, and clears the flag
@@ -238,7 +238,7 @@ ocp level song.ocp --track lead --json
 
 `level` renders one track dry, then steps that track's leveler over the
 rendered signal with the device's own detector law. It writes the result into
-the track's `gain_automation` lane, one point on each 10 ms control boundary,
+a gain curve, one point on each 10 ms control boundary,
 and drops points that linear gain interpolation reproduces within 0.05 dB. It
 then removes the leveler from the track, so the project stores the gain
 decision and no longer rides the level in real time.

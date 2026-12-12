@@ -123,11 +123,7 @@ start values. The decoded samples stay loaded.
 @preset pad
   source: builtin
   plugin: "builtin.sampler"
-  params: {
-    sampler.sfz_file: "pad.sfz",
-    sampler.root: "samples",
-    sampler.gain: 1.0
-  }
+  params: { sampler.sfz_file: "pad.sfz", sampler.root: "samples", sampler.gain: 1.0 }
 ```
 
 A preset names its source with one of three parameters. When several are set,

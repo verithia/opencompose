@@ -151,7 +151,7 @@ ocp bounce song.ocp --track lead --from 9:1 --to 17:1 --output /tmp/lead.wav
 | `--sample-rate HZ` | 渲染采样率。默认取工程的导出采样率，没有则为 44100。 |
 | `--soundfont PATH` | 为没有工程自带乐器的轨道提供后备 SoundFont；也可从 `OCP_SOUNDFONT` 读取。 |
 
-文件按渲染结果原样写出：没有抖动、没有响度标准化、也不削波，所以电平偏高的轨道会保留它的余量。GUI 的单轨渲染走的是同一条路径，因此不打开应用也能检查渲染结果。具体语义和效果器烘焙规则见[音频片段第 11 节](../../audio-clip.html#11-bounce-and-consolidate)（英文）。
+文件按渲染结果原样写出：没有抖动、没有响度标准化、也不削波，所以电平偏高的轨道会保留它的余量。GUI 的单轨渲染走的是同一条路径，因此不打开应用也能检查渲染结果。具体语义和效果器烘焙规则见[音频片段的渲染及合并](../audio-clip.md#11-bounce-and-consolidate)。
 
 ## 拼接录音
 
@@ -162,7 +162,7 @@ ocp clip align song.ocp lead-take take-a --dry-run
 ocp clip align song.ocp lead-take take-a --invert
 ```
 
-`clip align` 把指定的 `@audio_clip` 录音与参考片段对比分析，把开头裁剪量写入 `offset:`，把速度校正写入 `stretch:`，并报告对齐后的相关系数。加上 `--invert` 时，相关系数低于 `-0.25` 就写入 `invert: true`，否则清除该标记。
+`clip align` 把指定的 采样片段 录音与参考片段对比分析，把开头裁剪量写入 `offset:`，把速度校正写入 `stretch:`，并报告对齐后的相关系数。加上 `--invert` 时，相关系数低于 `-0.25` 就写入 `invert: true`，否则清除该标记。
 
 `--sample-rate` 设置分析用的采样率（默认 48000）。写入的秒数和比例与这个采样率无关。所有录音都分析完之后才会写入，所以任何一条失败都不会改动工程。默认改写输入文件；`--output` 写到别处，`--dry-run` 只报告。
 
@@ -176,7 +176,7 @@ ocp level song.ocp --track lead --output baked.ocp
 ocp level song.ocp --track lead --json
 ```
 
-`level` 先干渲染一条轨道，再用设备自身的检测规律让该轨道的 leveler 在渲染出的信号上逐步运行。结果写入轨道的 `gain_automation` 自动化，每个 10 ms 控制边界放一个点；线性增益插值在 0.05 dB 以内就能还原的点会被去掉。随后 leveler 从轨道上移除，工程里保存的是增益决策，不再实时调节电平。
+`level` 先干渲染一条轨道，再用设备自身的检测规律让该轨道的 leveler 在渲染出的信号上逐步运行。结果写入增益自动化曲线，每个 10 ms 控制边界放一个点；线性增益插值在 0.05 dB 以内就能还原的点会被去掉。随后 leveler 从轨道上移除，工程里保存的是增益决策，不再实时调节电平。
 
 | 选项 | 含义 |
 |---|---|

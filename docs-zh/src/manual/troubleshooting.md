@@ -61,7 +61,7 @@ unsupported effect parameter: high_shelf
   ```
 
   请缩短片段，或用 `OCP_DERIVED_CACHE_BYTES` 提高磁盘上限（默认 2 GiB）。
-- 重命名轨道不会改写指向它的 `@audio_clip ... | track:` 引用，校验随后会报告这个失效的引用。请把片段的 `track:` 改成新名称。
+- 音频片段无声时，请检查放置或轨道是否静音，并确认采样路径相对于工程目录。
 
 ## 混音器与路由
 

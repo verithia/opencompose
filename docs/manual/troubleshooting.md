@@ -110,9 +110,7 @@ silently. To find the effect that fails, parse the file with `ocp parse --json`.
 
   Shorten the clips, or raise the disk cap with `OCP_DERIVED_CACHE_BYTES`
   (2 GiB by default).
-- Renaming a track does not rewrite the `@audio_clip ... | track:` references
-  to it. Validation then reports the stale reference. Change the clip's
-  `track:` to the new name.
+- If a sample is silent, check for a muted placement or row. Resolve the sample path relative to the project folder.
 
 ## Mixer and routing
 

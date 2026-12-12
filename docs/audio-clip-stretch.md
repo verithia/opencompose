@@ -1,77 +1,19 @@
 # Audio clip time-stretch
 
-Scope: the clip stretch surface (DSL, ratio resolution, derived-media cache,
-track invalidation, load-time budget) and the two stretch algorithms: WSOLA for
-`mode: percussive` and a phase vocoder for `mode: musical`.
-See `docs/audio-clip.md` for decode, resampling, placement and the streaming
-lane itself.
+## 1. Sample duration
 
-Both stretch modes are implemented: percussive WSOLA and the `mode: musical`
-phase vocoder. Both are baked into the derived cache and the mix path still
-reads one buffer 1:1.
-
-## 1. DSL surface
+Write a positive `stretch:` ratio on the sample definition. A ratio of 1.25 makes four seconds of media last five seconds. The placement determines how much you hear.
 
 ```ocp
 @project "Stretch"
-@track tape | instrument: audio/clip
-@audio_clip intro [1:1 - 5:1] | track: tape
-  file: "media/intro.flac"
-  stretch: 1.25        // output duration / media duration; 1.0 = untouched
-  mode: percussive     // off | percussive | musical | varispeed
-  tempo_follow: true   // derive the ratio from the range and the media length
+@track "Tape"
+  @clip intro [0s - 5s] | sample: "media/intro.flac"
+    stretch: 1.25
 ```
 
-| Property | Meaning | Default |
-|---|---|---|
-| `stretch:` | time-stretch factor: output duration = media duration × `stretch` | `1.0` |
-| `mode:` | algorithm; `off` disables processing even when a ratio is set | `musical` |
-| `tempo_follow:` | ignore `stretch:` and derive it at load (see below) | `false` |
+The playback offset reads the processed media. A pitch shift such as `pitch: -2st` composes with the ratio. The renderer checks the combined ratio against its supported range. See [Audio clips](audio-clip.md) for supported source settings.
 
-Semantics:
-
-- **Varispeed** (`mode: varispeed`) links playback speed and pitch. At
-  `stretch: 2`, the sample plays at half speed, one octave lower. At
-  `stretch: 0.5`, it plays twice as fast, one octave higher. It resamples in
-  sections: one section for the whole clip, or one per warp interval, each
-  resampled to the length its anchors ask for, so anchors keep their timing at
-  any speed. `pitch:` transposes on top of the tape step, and
-  `preserve_formants:` cancels each section's own tape shift so the voice keeps
-  its size while the pitch follows. A compensation the formant shifter cannot
-  reach is refused rather than clamped. In the Clip Playback panel clear
-  **Keep Pitch** to choose it. Alt-drag the right edge changes placement length
-  and rate together, the speed field changes the rate and keeps the range, and
-  **Fit cropped audio** stretches the selected crop to fill the range.
-
-- **1.0 is a bit-exact bypass.** The decoded/resampled buffer is used as-is;
-  no variant is baked, cached or allocated. `mode: off` forces the same bypass
-  for any ratio, which keeps an A/B path.
-- **`tempo_follow`** fits the whole decoded media to the clip range:
-  `ratio = range frames / media frames` at the project rate. A tempo or
-  tempo-map change moves the range in frames, so the ratio is recomputed.
-  It takes precedence over an authored `stretch:`. Applying **Fit source to clip
-  length** in the GUI, or explicitly sending `tempo_follow: true` through
-  `audio_clip_set_playback`, clears the existing source offset and loop so the
-  full fitted tail can play. That edit refuses an explicit duration ratio or
-  processing mode `off`. Other playback edits that omit `tempo_follow` preserve
-  authored offsets and loops; opening an older project does not rewrite them.
-- **Offset is output-time** when stretch is active: the whole media is
-  stretched first, then `offset:` trims the stretched buffer. This keeps the
-  cache key independent of `offset` (slip editing does not invalidate
-  variants) at the cost of offset seconds meaning stretched seconds.
-- The clip's musical range still decides placement and project length. Longer
-  stretched media is trimmed by the range; shorter media holds silence after
-  it ends, exactly as before.
-- Ratios outside `0.25..=4.0` are refused with the clip name at validate and
-  render time.
-- **`pitch:` composes with the ratio.** A transposition reads the media at
-  `2^(semitones/12)` times the project rate and multiplies the stretch ratio by
-  the same factor, so the clip keeps `stretch` × media duration. The composed
-  ratio — not the written `stretch` — is what the range check above sees. The
-  range is `-24..=+24` semitones; see `docs/audio-clip.md` section 3 for the
-  formant note.
-- **`mode: off` with a non-zero pitch is refused.** There is no pitch-only
-  bypass: without a stretch the transposition would shorten the clip.
+The following sections describe internal renderer algorithms. The clip reader does not expose a choice of algorithm.
 
 ## 2. Derived-media cache
 
@@ -137,7 +79,7 @@ changes while a project is open keeps the loaded decode (documented in
 `docs/audio-clip.md`); the derived key does pick up the new `mtime` on the
 next load.
 
-## 5. Percussive WSOLA (`mode: percussive`)
+## 5. Percussive WSOLA
 
 - 1920-sample Hann analysis window, 960 hop (50 % overlap, windows sum to 1),
   ±480-sample similarity search, coarse on a 4× decimated copy then refined to
@@ -158,7 +100,7 @@ next load.
 
 ## 6. Musical phase vocoder
 
-`mode: musical` is a block phase vocoder with identity phase locking, a phase
+The musical algorithm is a block phase vocoder with identity phase locking, a phase
 reset at every detected onset, a local ratio between resets, and a short
 one-to-one splice around each attack.
 
@@ -277,7 +219,7 @@ window.
   The reported ratio is `stretch × pitch`, so a large stretch plus a large pitch
   is refused even when each is written inside its own bound.
 - **Pitch out of range** — validation and render refuse beyond ±24 semitones
-  and name the clip; a non-zero pitch on `mode: off` is refused rather than
+  and name the clip; a non-zero pitch on a disabled stretcher is refused rather than
   shortening the clip.
 - **Formant movement** — a transposition moves the formants by default.
   `preserve_formants: true` applies an approximate inverse spectral-envelope
@@ -324,7 +266,7 @@ window.
   −20 dBFS of the peak creates extra segment boundaries; each splice is a
   32-sample fade.
 - **Sustained tonal material at ≥1.5× (percussive)** — WSOLA repeats waveform
-  segments ("machine gun"); `mode: musical` is the fix.
+  segments ("machine gun"); The musical algorithm is the fix.
 - **Tail** — the last `hop × (1 − 1/ratio)` frames fade where the source window
   runs out (10 ms at 2×, 4 ms at 1.25× for percussive; the vocoder's tail is
   zero-padded and normalised instead).

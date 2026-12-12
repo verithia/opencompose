@@ -82,11 +82,7 @@
 @preset pad
   source: builtin
   plugin: "builtin.sampler"
-  params: {
-    sampler.sfz_file: "pad.sfz",
-    sampler.root: "samples",
-    sampler.gain: 1.0
-  }
+  params: { sampler.sfz_file: "pad.sfz", sampler.root: "samples", sampler.gain: 1.0 }
 ```
 
 预设用以下三个参数之一指定来源。同时设置了多个时，按列表顺序以第一个为准：

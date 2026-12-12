@@ -399,7 +399,7 @@ ocp vocal analyze <project.ocp> <clip-or-track-selector> --json --output lead.oc
 ocp vocal analyze <project.ocp> <clip-or-track-selector>          # table
 ```
 
-The selector is an `@audio_clip` name first, then a track name that owns
+The selector is a sample clip name first, then a track name that owns
 exactly one audio clip. `--sample-rate` defaults to 48000 and names the rate of
 the analysed playback buffer. `--json` prints clip metadata, the cache result,
 the notes and the frame array:

@@ -103,7 +103,7 @@ reached; only the program level moves the gain.
 ### Baking the decision into a project
 
 `ocp level` runs the same law offline over a track's dry signal and writes the
-decision into the track's `gain_automation` lane, then removes the device. The
+decision into a gain curve, then removes the device. The
 lane stores linear gain factors on the project clock's `ppq=4800` grid, so the
 control points follow the tempo map. The dry pass renders the track with the
 leveler removed but with every effect before it, so the leveler must be the
