@@ -22,7 +22,7 @@ impl<'a> Cursor<'a> {
         let mut parents = Vec::new();
         let mut siblings = Vec::new();
         let offset = line.as_ptr() as usize - source.as_ptr() as usize;
-        for row in source[..offset].lines().rev() {
+        for row in source[..offset].rsplit(['\r', '\n']) {
             let row = code(row)?;
             if row.trim().is_empty() {
                 continue;

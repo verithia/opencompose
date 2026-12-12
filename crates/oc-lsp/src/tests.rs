@@ -156,7 +156,11 @@ async fn document_update_never_caches_byte_rejected_text_or_keeps_its_old_ast() 
     assert_eq!(analysis.errors.len(), 1);
     assert_eq!(
         analysis.errors[0].location,
-        diagnostics::LocationStatus::Document
+        diagnostics::LocationStatus::Located
+    );
+    assert_eq!(
+        analysis.errors[0].range,
+        Range::new(Position::new(0, 32), Position::new(0, 33))
     );
     backend
         .update_document_with_limits(uri, &too_large, limits)
@@ -318,4 +322,21 @@ fn syntax_diagnostic_retains_the_entry_and_supplied_channel() {
     assert_eq!(data["subject"], serde_json::json!(error.subject));
     assert_eq!(data["subject"]["entry"], "keys");
     assert_eq!(data["subject"]["supplied"], "17");
+}
+
+#[test]
+fn mixed_newlines_keep_completion_hover_and_errors_on_the_same_row() {
+    let source = "// 😀\r\n@preset piano | source: builtin\r@clip c\r  - i | preset: ";
+    let items = completion::complete(source, &None, Position::new(3, 16));
+    assert!(items.iter().any(|item| item.label == "piano"));
+    let source = "// 😀\r@project \"中😀\" | tempo: 120";
+    let hover = hover::hover_info(source, &None, Position::new(1, 19)).unwrap();
+    assert_eq!(hover.range.unwrap().start, Position::new(1, 17));
+    let bad = "// 😀\r\n\r@project \"中😀\" ]";
+    let (_, diagnostics) = diagnostics::parse_and_diagnose(bad);
+    let column = "@project \"中😀\" ".encode_utf16().count() as u32;
+    assert_eq!(
+        diagnostics[0].range,
+        Range::new(Position::new(2, column), Position::new(2, column + 1))
+    );
 }

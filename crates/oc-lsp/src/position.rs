@@ -4,10 +4,13 @@ use tower_lsp::lsp_types::Position;
 
 /// Return a zero-based line without its line ending.
 pub fn line_at(source: &str, line: u32) -> Option<&str> {
-    source
-        .split('\n')
-        .nth(line as usize)
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+    let mut tail = source;
+    for _ in 0..line {
+        let end = tail.find(['\r', '\n'])?;
+        let rest = &tail[end..];
+        tail = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
+    }
+    Some(tail.split(['\r', '\n']).next().unwrap_or_default())
 }
 
 /// Out-of-line columns clamp to the end; a split surrogate has no byte boundary.
@@ -28,10 +31,18 @@ pub fn byte_column(line: &str, character: u32) -> Option<usize> {
 /// Parser failures carry a byte span even when no source tree was built.
 pub fn location(source: &str, offset: usize) -> Option<Position> {
     let prefix = source.get(..offset)?;
-    let line = prefix.bytes().filter(|b| *b == b'\n').count();
-    let tail = prefix.rsplit('\n').next()?;
+    let mut line = 0;
+    let mut start = 0;
+    for (byte, separator) in prefix.match_indices(['\r', '\n']) {
+        if separator == "\r" && source.as_bytes().get(byte + 1) == Some(&b'\n') {
+            continue;
+        }
+        line += 1;
+        start = byte + 1;
+    }
+    let tail = &prefix[start..];
     Some(Position::new(
-        line as u32,
+        line,
         tail.trim_end_matches('\r').encode_utf16().count() as u32,
     ))
 }
