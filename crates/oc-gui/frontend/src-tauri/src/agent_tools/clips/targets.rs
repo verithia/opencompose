@@ -154,7 +154,7 @@ pub(crate) fn replacement(
     text: &str,
 ) -> Result<Candidate, Issue> {
     if path == "project" {
-        return Candidate::parse(text.into());
+        return Candidate::parse_edit(text.into(), project);
     }
     let region = locate(project, source, path)?;
     let owner = region.owner.unwrap();
@@ -175,7 +175,7 @@ pub(crate) fn replacement(
     }
     let mut updated = source.to_owned();
     updated.replace_range(region.bytes, text);
-    let candidate = Candidate::parse(updated)?;
+    let candidate = Candidate::parse_edit(updated, project)?;
     let parsed = authored::parse_document(&candidate.source)?;
     if !targets(&parsed.project)
         .iter()

@@ -139,7 +139,7 @@ fn moved_since(
 }
 
 /// [`recall`] over its parts.
-fn recall_in(
+pub(crate) fn recall_in(
     requests: &Requests,
     state: &AppState,
     store: &Store,
@@ -260,6 +260,7 @@ fn recall_with(
                 inner.authored.clone(),
                 inner.dsl_source.clone(),
                 inner.dirty,
+                inner.discard_pending,
                 inner.undo.take_copy(),
             ));
             inner.restore_level(level)?;
@@ -271,10 +272,11 @@ fn recall_with(
     // was chosen, so a compaction in between cannot move it.
     let cut_result = (|| {
         if request.undo_edits
-            && point
-                .history_at
-                .as_ref()
-                .is_some_and(|position| position.at.is_none())
+            && (inner.authored.is_some()
+                || point
+                    .history_at
+                    .as_ref()
+                    .is_some_and(|position| position.at.is_none()))
             && !recall_root_matches(store, session_id, &point.message, &inner)?
         {
             return Err(CutFailure::PositionCleared);
@@ -282,13 +284,14 @@ fn recall_with(
         cut(store, &point)
     })();
     if let Err(error) = cut_result {
-        if let Some((project, authored, source, dirty, history)) = before {
+        if let Some((project, authored, source, dirty, discard_pending, history)) = before {
             inner.authored = authored;
             inner.project = project;
             inner.undo.put_back(history);
             inner.resync_after_history();
             inner.dsl_source = source;
             inner.dirty = dirty;
+            inner.discard_pending = discard_pending;
         }
         return match error {
             CutFailure::ConversationChanged => {

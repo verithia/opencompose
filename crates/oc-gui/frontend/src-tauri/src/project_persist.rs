@@ -92,6 +92,33 @@ pub fn flush_state(state: &AppState) -> Result<Option<usize>, String> {
     Ok(published.and_then(|published| published.bytes))
 }
 
+/// Publish the exact revision a tool committed. In particular a late save
+/// must never pick up an unrelated dirty edit or a different open project.
+pub(crate) fn flush_receipt(
+    state: &AppState,
+    receipt: &serde_json::Value,
+) -> Result<Option<usize>, String> {
+    if receipt["publish"] == false || receipt["provisional"] == true {
+        return Ok(None);
+    }
+    let mut inner = state.lock_inner();
+    if receipt["revision"]
+        .as_u64()
+        .is_some_and(|revision| revision != inner.revision)
+    {
+        return Err("The project changed before the tool could save it.".into());
+    }
+    if inner.authored.is_some() {
+        if !receipt["revision"].is_u64() {
+            return Ok(None);
+        }
+        inner.sync_history();
+        return flush(&mut inner);
+    }
+    drop(inner);
+    flush_state(state)
+}
+
 /// Decide whether the document may be published and capture what the write
 /// needs. Runs under the document lock and does no filesystem work.
 fn snapshot_for_publish(inner: &AppStateInner) -> Result<Option<Publication>, String> {
@@ -211,7 +238,7 @@ pub fn after_tool(state: &AppState, tool: &str, result: &mut serde_json::Value) 
         "undo" | "redo" | "transaction_begin" | "transaction_rollback" => false,
         _ => crate::tool_registry::is_mutation_tool(tool) || tool == "transaction_commit",
     };
-    if publishes && let Err(reason) = flush_state(state) {
+    if publishes && let Err(reason) = flush_receipt(state, result) {
         mark_stale(result, &reason);
     }
     // A tool's entries join the journal before the next autosave tick; an open

@@ -338,8 +338,21 @@ pub async fn update_clip_source(
     expected_revision: u64,
     state: State<'_, AppState>,
 ) -> Result<ProjectSnapshot, String> {
+    let previous = {
+        let inner = state.lock_inner();
+        inner.refuse_in_transaction()?;
+        if inner.revision != expected_revision {
+            return Err("The document changed. Reload before applying.".into());
+        }
+        inner
+            .authored
+            .as_ref()
+            .ok_or("Open a clip project first.")?
+            .project
+            .clone()
+    };
     let next = run_blocking(move || {
-        crate::state::clip_document::Candidate::parse(source).map_err(|e| e.message)
+        crate::state::clip_document::Candidate::parse_edit(source, &previous).map_err(|e| e.message)
     })
     .await?;
     let mut inner = state.lock_inner();
@@ -938,11 +951,18 @@ pub(crate) fn write_save_with_library(
 /// older revision and the newer document must stay dirty. Otherwise returns
 /// whether the destination moved playback's resource root.
 pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Option<bool> {
-    let mut inner = state.lock_inner();
-    if inner.revision != request.revision || inner.transaction.is_some() {
+    publish_locked(&mut state.lock_inner(), request)
+}
+
+fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Option<bool> {
+    if inner.revision != request.revision
+        || inner.file_path != request.old_path
+        || inner.transaction.is_some()
+        || inner.previewing()
+    {
         return None;
     }
-    if has_active_take(&inner)
+    if has_active_take(inner)
         && inner.file_path.as_deref().and_then(Path::parent) != request.save_path.parent()
     {
         return None;
@@ -1001,21 +1021,37 @@ pub(crate) fn save_document(
 ) -> Result<SavedFile, ProjectError> {
     let _timer = oc_diag::perf_counter("cmd.save_file.ms").map(oc_diag::Timer::start);
     let mut request = snapshot_for_save(path, state)?;
-    // The write runs unlocked; the session key is part of the recovery store's
-    // identity, so capture it with the snapshot.
-    let session = state.lock_inner().session_id.clone();
-    write_save(&mut request).map_err(ProjectError::other)?;
-    // A clean save makes the recovery copies obsolete, including any written
-    // while the project had no path yet.
-    if let Err(error) = crate::autosave::clear_saved(
-        &crate::autosave::app_root(),
-        &request.save_path,
-        request.old_path.is_none(),
-        &session,
-    ) {
-        log::warn!("autosave: {error}");
-    }
-    let published = publish_save(state, &mut request);
+    let published = {
+        // Keep heavy score preparation outside the document lock. Clip saves
+        // publish the exact authored bytes under the same lock as automatic
+        // writes. An older request cannot clear a newer revision's recovery.
+        if request.authored.is_none() {
+            write_save(&mut request).map_err(ProjectError::other)?;
+        }
+        let mut inner = state.lock_inner();
+        if request.authored.is_some() {
+            if inner.revision != request.revision
+                || inner.file_path != request.old_path
+                || inner.transaction.is_some()
+                || inner.previewing()
+            {
+                return Err(ProjectError::other("The clip project changed during save."));
+            }
+            write_save(&mut request).map_err(ProjectError::other)?;
+        }
+        let published = publish_locked(&mut inner, &mut request);
+        if published.is_some()
+            && let Err(error) = crate::autosave::clear_saved(
+                &crate::autosave::app_root(),
+                &request.save_path,
+                request.old_path.is_none(),
+                &inner.session_id,
+            )
+        {
+            log::warn!("autosave: {error}");
+        }
+        published
+    };
     if let Some(pending) = request.pending.take() {
         let report = pending.run();
         state

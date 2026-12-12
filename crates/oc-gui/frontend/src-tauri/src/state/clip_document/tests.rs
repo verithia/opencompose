@@ -205,3 +205,193 @@ fn clip_workspace_a_failed_tool_cannot_publish_an_unsaved_user_edit() {
         SONG
     );
 }
+
+#[test]
+fn clip_workspace_save_as_requires_unused_sampler_paths() {
+    let (dir, _) = opened();
+    let source = r#"@preset s | source: builtin, plugin: "builtin.sampler", params: {sampler.sample_file: "tone.wav"}
+"#;
+    let project = authored::parse(source).unwrap();
+    let old = dir.path().join("Clip.ocp");
+    let target = dir.path().join("other");
+    fs::create_dir_all(&target).unwrap();
+    let file = target.join("song.ocp");
+    let save = || crate::project_resources::save_clips(&project, source, Some(&old), &file);
+    assert!(save().is_err());
+    assert!(!file.exists());
+    fs::write(dir.path().join("tone.wav"), b"original").unwrap();
+    save().unwrap();
+    assert_eq!(fs::read(target.join("tone.wav")).unwrap(), b"original");
+}
+
+fn clip_tool(inner: &mut AppStateInner, tool: &str, args: serde_json::Value) -> serde_json::Value {
+    let id = crate::tool_registry::ToolId::parse(tool).unwrap();
+    crate::agent_tools::clips::dispatch(inner, id, &args, "agent").unwrap()
+}
+
+#[test]
+fn stale_revision_cannot_edit_a_matching_source_after_undo() {
+    use serde_json::json;
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let stale = inner.revision;
+    let source = SONG.replace("C4 q", "D4 q");
+    let args = json!({"path":"project","expected_revision":stale,"expected_dsl":SONG,"dsl":source});
+    assert_eq!(
+        clip_tool(&mut inner, "project_edit", args.clone())["ok"],
+        true
+    );
+    inner.undo_step().unwrap();
+    let revision = inner.revision;
+    assert_eq!(inner.dsl_source, SONG);
+    let refusal = clip_tool(&mut inner, "project_edit", args);
+    assert_eq!(refusal["code"], "clip.stale");
+    assert_eq!(inner.revision, revision);
+    assert_eq!(inner.undo.applied_level(), 0);
+    assert_eq!(inner.dsl_source, SONG);
+}
+
+#[test]
+fn an_isolated_placement_keeps_ids_across_source_edits_history_trim_and_reopen() {
+    use serde_json::json;
+    let (dir, state) = opened();
+    let path = dir.path().join("Clip.ocp");
+    let (source, placement, clip) = {
+        let mut inner = state.lock_inner();
+        let doc = inner.authored.as_ref().unwrap();
+        let placement = doc.project.tracks[0].placements[1].id;
+        let shared = doc.project.clips[0].id;
+        let revision = inner.revision;
+        let first = clip_tool(
+            &mut inner,
+            "project_extract",
+            json!({"path":format!("clip:{}",shared.0)}),
+        );
+        assert_eq!(first["owner"]["affected_placements"], 2);
+        let isolated = clip_tool(
+            &mut inner,
+            "clip_operation",
+            json!({
+                "action":"make_unique","placement_id":placement.0,"expected_revision":revision,"name":"solo"
+            }),
+        );
+        assert_eq!(isolated["ok"], true, "{isolated}");
+        let clip = inner
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .clips
+            .last()
+            .unwrap()
+            .id;
+        assert_ne!(clip, shared);
+        let path = format!("clip:{}", clip.0);
+        let second = clip_tool(&mut inner, "project_extract", json!({"path":path}));
+        assert_eq!(second["owner"]["affected_placements"], 1);
+        let draft = second["dsl_text"].as_str().unwrap().replace("C4", "D4");
+        let source = inner.dsl_source.clone();
+        let revision = inner.revision;
+        let edited = clip_tool(
+            &mut inner,
+            "project_edit",
+            json!({"path":path,"dsl":draft,"expected_dsl":source,"expected_revision":revision}),
+        );
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(inner.dsl_source.matches("D4").count(), 1);
+        assert_eq!(inner.dsl_source.matches("C4").count(), 1);
+        let project = &inner.authored.as_ref().unwrap().project;
+        assert_eq!(project.tracks[0].placements[1].id, placement);
+        assert_eq!(project.clips.last().unwrap().id, clip);
+        inner.try_sync_history().unwrap();
+        inner.undo.clear_older(0).unwrap();
+        crate::project_persist::flush(&mut inner).unwrap();
+        (inner.dsl_source.clone(), placement, clip)
+    };
+    drop(state);
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    commands::install_clip_project(
+        &mut inner,
+        path.clone(),
+        Candidate::parse(fs::read_to_string(path).unwrap()).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(inner.dsl_source, source);
+    let project = &inner.authored.as_ref().unwrap().project;
+    assert_eq!(project.tracks[0].placements[1].id, placement);
+    assert_eq!(project.clips.last().unwrap().id, clip);
+}
+
+#[test]
+fn clip_batch_undo_and_approval_require_the_exact_provisional_document() {
+    use crate::ai::agent_loop::Document;
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let before = inner.revision;
+    let source = SONG.replace("C4", "D4");
+    inner
+        .commit_clip(
+            Candidate::parse(source.clone()).unwrap(),
+            edit(),
+            before,
+            None,
+        )
+        .unwrap();
+    let base = inner
+        .begin_transaction("batch".into(), "agent".into())
+        .unwrap();
+    let capture = Document {
+        dsl: source.clone(),
+        revision: base,
+        epoch: Some(inner.content_epoch),
+        transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
+        track_count: 1,
+    };
+    inner
+        .commit_clip(
+            Candidate::parse(SONG.replace("C4", "G4")).unwrap(),
+            edit(),
+            base,
+            Some("agent"),
+        )
+        .unwrap();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+    assert_eq!(inner.revision, base);
+    assert!(
+        crate::agent_tools::clips::apply_proposal(&mut inner, "project", SONG, &capture, "agent")
+            .is_err()
+    );
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.rollback_transaction().unwrap();
+    assert_eq!(inner.dsl_source, source);
+    assert_eq!(inner.undo.applied_level(), 1);
+}
+
+#[test]
+fn unsupported_clip_position_uses_its_authored_meter() {
+    use serde_json::json;
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let source = SONG
+        .replace("@preset", "  time_signature: 3/4\n@preset")
+        .replace("name: second", "name: second, fade_in: 0.1s");
+    let rev = inner.revision;
+    inner
+        .commit_clip(Candidate::parse(source).unwrap(), edit(), rev, None)
+        .unwrap();
+    assert!(inner.require_playback().is_err());
+    assert_eq!(inner.project.properties.time_signature.numerator, 3);
+    let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+    let mut args = json!({"expected_revision":inner.revision,"action":"move","track_id":row.id.0,"placement_id":row.placements[0].id.0,"start":"2:4"});
+    let invalid = clip_tool(&mut inner, "clip_operation", args.clone());
+    assert_eq!(invalid["ok"], false, "{invalid}");
+    args["start"] = json!("2:3");
+    let moved = clip_tool(&mut inner, "clip_operation", args);
+    assert_eq!(moved["ok"], true, "{moved}");
+    assert!(inner.require_playback().is_err());
+}

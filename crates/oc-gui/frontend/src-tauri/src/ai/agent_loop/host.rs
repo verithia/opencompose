@@ -384,7 +384,7 @@ impl Host for AppHost {
             let state = app.state::<AppState>();
             let inner = state.lock_inner();
             if inner.authored.is_some() {
-                return None;
+                return inner.clip_batch_changes();
             }
             let base = inner.transaction_base_project()?;
             crate::agent_api::describe_edit(base, &inner.project)
@@ -672,11 +672,18 @@ impl Host for AppHost {
                         "Project changed during approval. Read it again before editing.".into(),
                     );
                 }
-                if inner.authored.is_some() {
+                if let Some(current) = &inner.authored {
+                    let original = current.project.clone();
                     return crate::agent_tools::clips::apply_proposal(
                         &mut inner, &path, &dsl, &expected, &owner,
                     )
-                    .map(|(snapshot, warnings)| (snapshot, None, warnings));
+                    .map(|(snapshot, warnings)| {
+                        let changes = crate::state::clip_document::changes(
+                            &original,
+                            &inner.authored.as_ref().unwrap().project,
+                        );
+                        (snapshot, (!changes.is_empty()).then_some(changes), warnings)
+                    });
                 }
                 let before = inner.project.clone();
                 let snapshot =

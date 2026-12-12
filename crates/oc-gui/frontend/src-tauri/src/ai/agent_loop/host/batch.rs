@@ -16,10 +16,10 @@ pub(crate) fn commit_stranded(state: &AppState) -> Result<Option<Result<(), Stri
     else {
         return Ok(None);
     };
-    if crate::agent_api::transaction_commit(state, &owner)?["publish"] == false {
-        return Ok(Some(Ok(())));
-    }
-    Ok(Some(crate::project_persist::flush_state(state).map(|_| ())))
+    let receipt = crate::agent_api::transaction_commit(state, &owner)?;
+    Ok(Some(
+        crate::project_persist::flush_receipt(state, &receipt).map(|_| ()),
+    ))
 }
 
 /// Opens a turn's batch, committing a stranded one first. A stranded batch
@@ -53,12 +53,9 @@ pub(crate) fn begin_loop_batch(
 }
 
 pub(crate) fn commit_batch_and_save(state: &AppState, owner: &str) -> Result<(), CommitError> {
-    if crate::agent_api::transaction_commit(state, owner).map_err(CommitError::commit)?["publish"]
-        == false
-    {
-        return Ok(());
-    }
-    crate::project_persist::flush_state(state)
+    let receipt =
+        crate::agent_api::transaction_commit(state, owner).map_err(CommitError::commit)?;
+    crate::project_persist::flush_receipt(state, &receipt)
         .map(|_| ())
         .map_err(|reason| {
             CommitError::save(format!(

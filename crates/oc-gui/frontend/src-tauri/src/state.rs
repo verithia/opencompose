@@ -99,6 +99,9 @@ pub(crate) fn entry_changes(
     inverse: &[u8],
     properties: &oc_dsl::ast::ProjectProperties,
 ) -> oc_dsl::change::ChangeSet {
+    if let Some(changes) = clip_document::entry_changes(forward, inverse) {
+        return changes;
+    }
     match (
         compressed::decode_patch(forward),
         compressed::decode_patch(inverse),
@@ -1209,6 +1212,7 @@ impl AppState {
     }
 
     /// Close a batch, publishing it; the pre-transaction render is now stale.
+    #[cfg(test)]
     pub fn commit_transaction(&self) -> Result<(String, u64), String> {
         self.commit_owned_transaction(None)
             .map(|(receipt, _)| receipt)
@@ -1233,6 +1237,7 @@ impl AppState {
     }
 
     /// Restore the pre-transaction project and its render.
+    #[cfg(test)]
     pub fn rollback_transaction(&self) -> Result<(String, u64), String> {
         self.rollback_owned_transaction(None)
     }
@@ -1396,6 +1401,10 @@ pub struct MixerTouch {
 pub struct ProjectTransaction {
     authored: Option<clip_document::ClipDocument>,
     clip_entry: Option<UndoEntry>,
+    // Previous staged states and the number of undo steps taken before
+    // the batch. The published cursor stays put until commit.
+    clip_steps: Vec<Vec<u8>>,
+    clip_undos: usize,
     pub(crate) id: u64,
     pub(crate) handoff_media: Vec<crate::commands::HandoffMedia>,
     project: Project,
@@ -1414,7 +1423,7 @@ pub struct ProjectTransaction {
     /// Content epoch at `begin`; a rollback restores it so the held render fits.
     base_epoch: u64,
     /// Set by the first mutation inside the batch; the commit owns the bump.
-    changed: bool,
+    pub(crate) changed: bool,
 }
 
 impl AppState {
@@ -1575,6 +1584,9 @@ impl AppStateInner {
     /// restores the history the batch found.
     pub fn undo_step(&mut self) -> Result<String, String> {
         self.refuse_in_preview()?;
+        if self.authored.is_some() && self.transaction.is_some() {
+            return self.undo_clip_step();
+        }
         self.ensure_history_window(true)?;
         if self.authored.is_some() {
             let label = self.undo.undo.last().ok_or("Nothing to undo")?.tag.clone();
@@ -1638,6 +1650,13 @@ impl AppStateInner {
 
     /// The project an open batch started from. The commit leaves the document
     /// as it is, so the batch is described from this base to the document.
+    pub(crate) fn clip_batch_changes(&self) -> Option<oc_dsl::change::ChangeSet> {
+        let base = self.transaction.as_ref()?.authored.as_ref()?;
+        let current = self.authored.as_ref()?;
+        let changes = clip_document::changes(&base.project, &current.project);
+        (!changes.is_empty()).then_some(changes)
+    }
+
     pub(crate) fn transaction_base_project(&self) -> Option<&Project> {
         self.transaction
             .as_ref()
@@ -1659,6 +1678,8 @@ impl AppStateInner {
         self.transaction = Some(ProjectTransaction {
             authored: self.authored.clone(),
             clip_entry: None,
+            clip_steps: vec![],
+            clip_undos: 0,
             id: NEXT_TRANSACTION_ID.fetch_add(1, Ordering::Relaxed),
             handoff_media: Vec::new(),
             project: self.project.clone(),

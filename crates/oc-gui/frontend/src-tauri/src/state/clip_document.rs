@@ -1,6 +1,7 @@
 //! A clip workspace owns its source and identities. Only a checked, disposable
 //! playback projection reaches the engine. History stores the typed document
 //! alongside the exact source because parsing fresh text assigns fresh IDs.
+mod identities;
 use super::{AppStateInner, UndoEdit, UndoEntry, UndoStack, fresh_entry_id};
 use oc_dsl::{
     ast,
@@ -41,20 +42,35 @@ pub(crate) struct Issue {
     pub code: &'static str,
     pub message: String,
     pub span: Option<ByteSpan>,
-    pub related: Vec<ByteSpan>,
+    pub related: Box<[ByteSpan]>,
     pub owner: Option<String>,
-    pub hint: String,
+    pub hint: Box<str>,
 }
 
 impl Issue {
+    fn located(mut self, source: &str) -> Self {
+        if let Some(prefix) = self.span.and_then(|span| source.get(..span.start())) {
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = prefix
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                + 1;
+            self.message = format!("Line {line}, column {column} — {}", self.message);
+        }
+        self
+    }
+
     pub fn refusal(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
             span: None,
-            related: vec![],
+            related: Box::default(),
             owner: None,
-            hint: String::new(),
+            hint: Box::default(),
         }
     }
 }
@@ -64,7 +80,7 @@ impl From<authored::Diagnostic> for Issue {
             code: value.code(),
             message: value.to_string(),
             span: Some(value.span),
-            related: vec![],
+            related: Box::default(),
             owner: None,
             hint: value.hint().into(),
         }
@@ -77,7 +93,7 @@ impl From<Finding> for Issue {
             message: value.to_string(),
             hint: value.hint().into(),
             span: value.span,
-            related: value.related,
+            related: value.related.into(),
             owner: Some(value.owner),
         }
     }
@@ -93,7 +109,13 @@ pub(crate) struct Candidate {
 
 impl Candidate {
     pub fn parse(source: String) -> Result<Self, Issue> {
-        let input = authored::parse_bytes(source.as_bytes(), Default::default())?;
+        let (project, warnings) = Self::read(&source)?;
+        Ok(Self::prepare(project, source, warnings))
+    }
+
+    fn read(source: &str) -> Result<(authored::Project, Vec<Issue>), Issue> {
+        let input = authored::parse_bytes(source.as_bytes(), Default::default())
+            .map_err(|error| Issue::from(error).located(source))?;
         let report = authored::validation::diagnostics(&input);
         let mut warnings: Vec<_> = report
             .hints
@@ -101,32 +123,37 @@ impl Candidate {
             .map(|hint| Issue {
                 code: hint.kind.authored_code(),
                 message: hint.hint.clone(),
-                hint: hint.hint.clone(),
+                hint: hint.hint.clone().into(),
                 span: Some(hint.span),
-                related: vec![],
+                related: Box::default(),
                 owner: None,
             })
             .collect();
         for finding in report.findings {
             if finding.severity() == Severity::Error {
-                return Err(finding.into());
+                return Err(Issue::from(finding).located(source));
             }
             warnings.push(finding.into());
         }
-        let project = input.project;
+        Ok((input.project, warnings))
+    }
+
+    pub(crate) fn parse_edit(source: String, previous: &authored::Project) -> Result<Self, Issue> {
+        let (parsed, warnings) = Self::read(&source)?;
+        let project = identities::reconcile(previous, &parsed).unwrap_or(parsed);
         Ok(Self::prepare(project, source, warnings))
     }
 
     pub fn from_project(project: authored::Project) -> Result<Self, Issue> {
         let source = authored::serialize_checked(&project)?;
-        let candidate = Self::parse(source)?;
-        if authored::serialize(&candidate.document.project) != candidate.source {
+        let (parsed, warnings) = Self::read(&source)?;
+        if authored::serialize(&parsed) != source {
             return Err(Issue::refusal(
                 "authored.roundtrip",
                 "Cannot reopen this edit without changing the document",
             ));
         }
-        Ok(Self::prepare(project, candidate.source, candidate.warnings))
+        Ok(Self::prepare(project, source, warnings))
     }
 
     fn prepare(project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
@@ -149,10 +176,10 @@ impl Candidate {
                 };
                 // The UI still needs a title and a transport clock. There is
                 // deliberately no earlier score to start or export.
-                (
-                    crate::commands::new_project_document(project.name.clone().unwrap_or_default()),
-                    Some(gap),
-                )
+                let mut shell =
+                    crate::commands::new_project_document(project.name.clone().unwrap_or_default());
+                shell.properties = project.properties();
+                (shell, Some(gap))
             }
         };
         Self {
@@ -184,6 +211,30 @@ fn encode(project: &authored::Project, source: &str) -> Result<Vec<u8>, String> 
     Ok(result)
 }
 
+pub(super) const HEAD_PREFIX: &str = "oc-clip-history-v1:";
+pub(super) fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, String> {
+    use base64::Engine;
+    let data = encode(&doc.project, source)?;
+    Ok(format!(
+        "{HEAD_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(data)
+    ))
+}
+
+pub(super) fn decode_head(head: &str) -> Result<Candidate, String> {
+    use base64::Engine;
+    let raw = head
+        .strip_prefix(HEAD_PREFIX)
+        .ok_or("Incompatible history")?;
+    if raw.len() > SourceLimits::default().document.max_encoded_bytes * 2 {
+        return Err("Clip history exceeds size limit".into());
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map_err(|error| error.to_string())?;
+    decode(&data)
+}
+
 fn decode(bytes: &[u8]) -> Result<Candidate, String> {
     let limits = SourceLimits::default().document;
     let data = bytes
@@ -202,13 +253,99 @@ fn decode(bytes: &[u8]) -> Result<Candidate, String> {
     }
     let (project, source): (authored::Project, String) =
         serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
-    let parsed = Candidate::parse(source).map_err(|e| e.message)?;
+    let (parsed, warnings) = Candidate::read(&source).map_err(|e| e.message)?;
     if authored::serialize_checked(&project).map_err(|e| e.to_string())?
-        != authored::serialize(&parsed.document.project)
+        != authored::serialize(&parsed)
     {
         return Err("Clip history source and document disagree".into());
     }
-    Ok(Candidate::prepare(project, parsed.source, parsed.warnings))
+    Ok(Candidate::prepare(project, source, warnings))
+}
+
+pub(super) fn entry_changes(forward: &[u8], inverse: &[u8]) -> Option<oc_dsl::change::ChangeSet> {
+    if !forward.starts_with(HEADER) {
+        return None;
+    }
+    let after = decode(forward).ok()?;
+    let before = decode(inverse).ok()?;
+    Some(changes(&before.document.project, &after.document.project))
+}
+
+/// Use authored owners for history, including projects that cannot lower.
+/// A shared definition can affect several tracks. Report each one once.
+pub(crate) fn changes(
+    before: &authored::Project,
+    after: &authored::Project,
+) -> oc_dsl::change::ChangeSet {
+    use oc_dsl::change::{Change, ChangeSet, MAX_CHANGES};
+    use std::collections::{BTreeMap, BTreeSet};
+    let old: BTreeMap<_, _> = before.tracks.iter().map(|row| (&row.name, row)).collect();
+    let new: BTreeMap<_, _> = after.tracks.iter().map(|row| (&row.name, row)).collect();
+    let old_clips: BTreeMap<_, _> = before.clips.iter().map(|clip| (&clip.name, clip)).collect();
+    let changed: BTreeSet<_> = after
+        .clips
+        .iter()
+        .filter(|clip| old_clips.get(&clip.name).copied() != Some(*clip))
+        .map(|clip| &clip.name)
+        .collect();
+    let mut changes = vec![];
+    for row in &before.tracks {
+        if !new.contains_key(&row.name) {
+            changes.push(Change::TrackRemoved {
+                track: row.name.clone(),
+            });
+        }
+    }
+    for row in &after.tracks {
+        let track = row.name.clone();
+        let Some(prior) = old.get(&track) else {
+            changes.push(Change::TrackAdded { track });
+            continue;
+        };
+        let uses_changed=row.placements.iter().any(|p|matches!(&p.content,authored::PlacedContent::Shared(r) if changed.contains(&r.name)));
+        if prior.placements != row.placements || uses_changed {
+            changes.push(Change::ClipsEdited { track, span: None });
+        } else if *prior != row {
+            changes.push(Change::TrackChanged { track });
+        }
+    }
+    if before.clock != after.clock || before.export != after.export {
+        changes.push(Change::ProjectSettings);
+    }
+    if before.name != after.name {
+        changes.push(Change::ProjectRenamed {
+            from: before.name.clone(),
+            to: after.name.clone(),
+        });
+    }
+    if before.master != after.master {
+        changes.push(Change::MasterChanged);
+    }
+    for bus in &after.buses {
+        if before
+            .buses
+            .iter()
+            .any(|prior| prior.name == bus.name && prior != bus)
+        {
+            changes.push(Change::BusChanged {
+                bus: bus.name.clone(),
+            });
+        }
+    }
+    for preset in &after.presets {
+        if before
+            .presets
+            .iter()
+            .any(|prior| prior.name == preset.name && prior != preset)
+        {
+            changes.push(Change::PresetChanged {
+                preset: preset.name.clone(),
+            });
+        }
+    }
+    let more = changes.len().saturating_sub(MAX_CHANGES) as u32;
+    changes.truncate(MAX_CHANGES);
+    ChangeSet { changes, more }
 }
 
 impl UndoStack {
@@ -305,7 +442,7 @@ impl AppStateInner {
     }
     pub(crate) fn commit_clip(
         &mut self,
-        next: Candidate,
+        mut next: Candidate,
         edit: UndoEdit,
         expected: u64,
         owner: Option<&str>,
@@ -323,6 +460,17 @@ impl AppStateInner {
         if self.dsl_source == next.source {
             return Ok(());
         }
+        // Comments and formatting never replace the established identities.
+        // A restored recovery can also match the typed journal predecessor.
+        if authored::serialize(&current.project) == authored::serialize(&next.document.project) {
+            next.document = current.clone();
+            next.score = self.project.clone();
+        } else if let Some(previous) = self.undo.undo.last()
+            && let Ok(saved) = decode(&previous.inverse)
+            && saved.source == next.source
+        {
+            next = saved;
+        }
         let before = match &self.transaction {
             Some(batch) => (
                 batch.authored.as_ref().ok_or("Workspace changed")?,
@@ -336,6 +484,15 @@ impl AppStateInner {
             .undo
             .clip_entry(before, (&next.document, &next.source), edit)?;
         if let Some(batch) = &mut self.transaction {
+            let step = batch.clip_entry.as_ref().map_or_else(
+                || entry.inverse.clone(),
+                |previous| previous.forward.clone(),
+            );
+            let budget = SourceLimits::default().document.max_decoded_bytes;
+            if step.len() + batch.clip_steps.iter().map(Vec::len).sum::<usize>() > budget {
+                return Err("Finish this transaction before making more edits.".into());
+            }
+            batch.clip_steps.push(step);
             batch.clip_entry = Some(entry);
         } else {
             self.undo.push_clip_entry(entry);
@@ -343,6 +500,38 @@ impl AppStateInner {
         self.install_clip(next);
         Ok(())
     }
+    pub(super) fn undo_clip_step(&mut self) -> Result<String, String> {
+        let batch = self.transaction.as_mut().ok_or("no active transaction")?;
+        let previous = batch.clip_steps.last();
+        let index = self.undo.undo.len().checked_sub(batch.clip_undos + 1);
+        let base = index.and_then(|index| self.undo.undo.get(index));
+        let bytes = previous
+            .or_else(|| base.map(|entry| &entry.inverse))
+            .ok_or("Nothing to undo")?;
+        let candidate = decode(bytes)?;
+        let entry = self.undo.clip_entry(
+            (
+                batch.authored.as_ref().ok_or("Workspace changed")?,
+                &batch.dsl_source,
+            ),
+            (&candidate.document, &candidate.source),
+            UndoEdit::new(batch.label.clone(), super::UndoScope::Project)
+                .by(crate::edit_history::Author::from_caller(&batch.owner)),
+        )?;
+        if batch.clip_steps.pop().is_none() {
+            batch.clip_undos += 1;
+        }
+        let unchanged = candidate.source == batch.dsl_source;
+        batch.clip_entry = (!unchanged).then_some(entry);
+        let label = batch.label.clone();
+        self.install_clip(candidate);
+        if unchanged && let Some(batch) = self.transaction.as_mut() {
+            batch.changed = false;
+            self.dirty = batch.dirty;
+        }
+        Ok(label)
+    }
+
     pub(super) fn install_clip(&mut self, next: Candidate) {
         self.authored = Some(next.document);
         self.project = next.score;

@@ -797,7 +797,13 @@ impl AppStateInner {
         {
             return Ok(());
         }
-        self.undo.sync_journal(&self.dsl_source)?;
+        if let Some(doc) = &self.authored {
+            let head =
+                super::clip_document::encode_head(doc, &self.dsl_source).map_err(restore_text)?;
+            self.undo.sync_journal(&head)?;
+        } else {
+            self.undo.sync_journal(&self.dsl_source)?;
+        }
         Ok(())
     }
 
@@ -875,13 +881,21 @@ impl AppStateInner {
                 return;
             }
         };
+        let typed = journal
+            .head()
+            .filter(|head| head.starts_with(super::clip_document::HEAD_PREFIX));
+        if typed.is_some() && self.authored.is_none() {
+            log::warn!("[history] opening a score leaves the clip journal untouched");
+            return;
+        }
         if self.authored.is_some() {
+            let saved = typed.map(super::clip_document::decode_head);
             if let Err(error) = self.undo.attach_journal(journal) {
                 log::warn!("[history] {error}");
                 self.undo.clear();
                 return;
             }
-            match self.undo.clip_head() {
+            match saved.map_or_else(|| self.undo.clip_head(), |result| result.map(Some)) {
                 Ok(Some(head)) if head.source == self.dsl_source => {
                     self.authored = Some(head.document);
                     if let Some(doc) = &mut self.authored {
