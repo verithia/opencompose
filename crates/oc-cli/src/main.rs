@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod conformance;
 mod midi;
+mod midi_project;
 mod play;
 mod plugin_migration;
 mod project;
@@ -1699,12 +1700,11 @@ fn run() -> Result<()> {
             project::randomize(&input, preset.as_deref(), count, seed, &output)?;
         }
         Commands::Midi2ocp { input, output } => {
-            let project = oc_data::midi2dsl::midi_to_project(&input)
-                .map_err(|e| anyhow::anyhow!("MIDI conversion: {}", e))?;
-            let ocp_text = oc_dsl::serialize(&project);
+            let project =
+                project::dataset(&input).map_err(|e| anyhow::anyhow!("MIDI conversion: {}", e))?;
 
             if let Some(out_path) = output {
-                std::fs::write(&out_path, &ocp_text)?;
+                project::write(&out_path, &project)?;
                 println!(
                     "Converted: {} → {} ({} tracks)",
                     input.display(),
@@ -1712,7 +1712,7 @@ fn run() -> Result<()> {
                     project.tracks.len()
                 );
             } else {
-                print!("{}", ocp_text);
+                print!("{}", project::canonical(&project)?);
             }
         }
         Commands::Midi { command } => match command {
@@ -1737,9 +1737,9 @@ fn run() -> Result<()> {
                     ..Default::default()
                 };
                 let result = oc_engine::midi::import_smf(&data, name, &options, None)?;
-                oc_dsl::validate(&result.project)
-                    .map_err(|errors| anyhow::anyhow!("Imported project is invalid: {errors:?}"))?;
-                std::fs::write(&out, oc_dsl::serialize(&result.project))?;
+                let document =
+                    oc_data::midi2dsl::authored_import(&result).map_err(anyhow::Error::msg)?;
+                project::write(&out, &document)?;
                 if json_summary {
                     println!("{}", serde_json::to_string_pretty(&result.summary)?);
                 } else {
@@ -1762,6 +1762,14 @@ fn run() -> Result<()> {
                             .sum::<usize>(),
                         out.display(),
                     );
+                    for track in &result.summary.tracks {
+                        for event in &track.ignored {
+                            eprintln!(
+                                "warning: {} omitted {} {} event(s)",
+                                track.name, event.count, event.kind
+                            );
+                        }
+                    }
                     for warning in &result.summary.warnings {
                         eprintln!("warning: {warning}");
                     }
@@ -1795,8 +1803,12 @@ fn run() -> Result<()> {
             // Write manifest
             let manifest_path = output.join("manifest.json");
             let json = serde_json::to_string_pretty(&results)?;
-            std::fs::write(&manifest_path, json)?;
+            project::publish(&manifest_path, json.as_bytes())?;
             println!("Manifest written to {}", manifest_path.display());
+            let failed = results.iter().filter(|r| !r.success).count();
+            if failed > 0 {
+                anyhow::bail!("{failed} training pair(s) failed conversion");
+            }
         }
         Commands::GenerateMidi {
             output,
@@ -2630,14 +2642,32 @@ fn export_midi_file(
     tracks: Option<&str>,
     json_report: bool,
 ) -> Result<()> {
-    let source = std::fs::read_to_string(input)?;
-    let project =
-        oc_dsl::parse(&source).map_err(|error| anyhow::anyhow!("Parse error: {error}"))?;
-    oc_dsl::validate(&project)
-        .map_err(|errors| anyhow::anyhow!("Validation failed: {errors:?}"))?;
-    let scope = match tracks {
-        Some(value) => parse_track_scope(value)?,
-        None => oc_engine::midi::ExportScope::Project,
+    let document = project::read(input)?;
+    let project = midi_project::for_export(&document, ppq)?;
+    use oc_engine::midi::ExportScope;
+    let scope = match tracks
+        .map(parse_track_scope)
+        .transpose()?
+        .unwrap_or(ExportScope::Project)
+    {
+        ExportScope::Project => ExportScope::Project,
+        ExportScope::Track(i) => ExportScope::Track(project::track_index(&document, &project, i)?),
+        ExportScope::Tracks { start, end } => {
+            if end > document.tracks.len() {
+                anyhow::bail!("Unknown playlist row");
+            }
+            let mut selection = (start..end)
+                .map(|i| project::track_index(&document, &project, i))
+                .collect::<Result<Vec<_>>>()?;
+            selection.sort_unstable();
+            if selection.windows(2).any(|w| w[0] + 1 != w[1]) {
+                anyhow::bail!("Selected rows do not map to a contiguous MIDI range");
+            }
+            ExportScope::Tracks {
+                start: selection[0],
+                end: selection[0] + selection.len(),
+            }
+        }
     };
     let options = oc_engine::midi::ExportOptions {
         format,
@@ -2646,7 +2676,7 @@ fn export_midi_file(
         channels: Vec::new(),
     };
     let result = oc_engine::midi::export_smf(&project, &options)?;
-    std::fs::write(out, &result.bytes)?;
+    project::publish(out, &result.bytes)?;
     if json_report {
         println!("{}", serde_json::to_string_pretty(&result.report)?);
     } else {
@@ -2696,7 +2726,9 @@ fn parse_track_scope(value: &str) -> Result<oc_engine::midi::ExportScope> {
     }
     Ok(oc_engine::midi::ExportScope::Tracks {
         start,
-        end: end + 1,
+        end: end
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Track range overflow"))?,
     })
 }
 
@@ -3166,9 +3198,9 @@ fn convert_batch_job(job: &BatchJob) -> Result<(), BatchFailure> {
     if job.target.exists() {
         return Err(BatchFailure::Skipped);
     }
-    let project = oc_data::midi2dsl::midi_to_project(&job.source)
+    let project = project::dataset(&job.source)
         .map_err(|error| BatchFailure::Failed(format!("{}: {error}", job.source.display())))?;
-    let text = oc_dsl::serialize(&project);
+    let text = oc_dsl::authored::serialize(&project);
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -135,3 +135,106 @@ fn cli_midi_import_export_and_legacy_converter_still_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn fixture_with(message: MidiMessage) -> Vec<u8> {
+    let bytes = fixture();
+    let mut smf = Smf::parse(&bytes).unwrap();
+    smf.tracks[0].insert(
+        4,
+        TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Midi {
+                channel: 0.into(),
+                message,
+            },
+        },
+    );
+    let mut encoded = vec![];
+    smf.write_std(&mut encoded).unwrap();
+    encoded
+}
+
+#[test]
+fn typed_import_and_export_keep_controller_program_channel_and_velocity() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("controller.mid");
+    let project = temp.path().join("controller.ocp");
+    let export = temp.path().join("reopened.mid");
+    let cc = MidiMessage::Controller {
+        controller: 71.into(),
+        value: 92.into(),
+    };
+    std::fs::write(&source, fixture_with(cc)).unwrap();
+    let imported = run(&["midi", "import", path(&source), "--out", path(&project)]);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let text = std::fs::read_to_string(&project).unwrap();
+    let authored = oc_dsl::authored::parse(&text).unwrap();
+    assert_eq!(text, oc_dsl::authored::serialize(&authored));
+    let checked = run(&["check", path(&project), "--json"]);
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    let exported = run(&["midi", "export", path(&project), "--out", path(&export)]);
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let bytes = std::fs::read(&export).unwrap();
+    let smf = Smf::parse(&bytes).unwrap();
+    let events: Vec<_> = smf
+        .tracks
+        .iter()
+        .flatten()
+        .filter_map(|event| match event.kind {
+            TrackEventKind::Midi { message, channel } if channel.as_int() == 0 => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(events.contains(&cc));
+    assert!(events.contains(&MidiMessage::ProgramChange { program: 0.into() }));
+    assert!(events.contains(&MidiMessage::NoteOn {
+        key: 60.into(),
+        vel: 100.into()
+    }));
+}
+
+#[test]
+fn unrepresentable_midi_changes_never_replace_an_existing_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("performance.mid");
+    let project = temp.path().join("performance.ocp");
+    std::fs::write(
+        &source,
+        fixture_with(MidiMessage::Aftertouch {
+            key: 60.into(),
+            vel: 65.into(),
+        }),
+    )
+    .unwrap();
+    std::fs::write(&project, b"existing source").unwrap();
+    for args in [
+        &["midi", "import", path(&source), "--out", path(&project)][..],
+        &["midi2ocp", path(&source), "-o", path(&project)],
+    ] {
+        let failed = run(args);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("poly_aftertouch"));
+        assert_eq!(std::fs::read(&project).unwrap(), b"existing source");
+    }
+    let text = "@preset piano | source: soundfont\n@track keys\n  @clip line [1:1 - 2:1]\n    - first | preset: piano\n      @0 C4 q\n      @1 poly C4 65\n";
+    oc_dsl::authored::parse(text).unwrap();
+    std::fs::write(&project, text).unwrap();
+    let before = std::fs::read(&source).unwrap();
+    let failed = run(&["midi", "export", path(&project), "--out", path(&source)]);
+    assert!(!failed.status.success());
+    assert_eq!(std::fs::read(&source).unwrap(), before);
+}
