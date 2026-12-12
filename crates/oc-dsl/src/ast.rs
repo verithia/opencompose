@@ -452,9 +452,14 @@ impl MpeConfig {
         self.lower.is_some() || self.upper.is_some()
     }
 
-    /// The configured bend range in semitones, clamped to the supported 0..96.
+    /// The configured bend range in semitones, clamped to the supported domain.
     pub fn bend_range_semitones(&self) -> f64 {
-        self.bend_range.unwrap_or(48.0).clamp(0.0, 96.0)
+        self.bend_range
+            .unwrap_or(oc_device_schema::midi::MPE_BEND_RANGE_DEFAULT_SEMITONES)
+            .clamp(
+                oc_device_schema::midi::BEND_RANGE_MIN_SEMITONES,
+                oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES,
+            )
     }
 
     /// Member channel for a note ordinal, round-robin across the active zone.
@@ -565,6 +570,9 @@ pub struct PresetDef {
     /// Pinned resource path for the preset's captured native state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Pitch-bend range in semitones for controller bend events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend_range: Option<f64>,
 }
 
 /// Authored source selector for a native preset carried by `create_from:`.
@@ -618,6 +626,9 @@ pub struct PatternDef {
     /// each mark on its hosting track, like a phrase mark.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hairpins: Vec<HairpinMark>,
+    /// Controller events authored in this pattern's event stream.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<ControllerEvent>,
     pub hits: Vec<HitEvent>,
     pub color: Option<String>,
 }
@@ -1997,7 +2008,10 @@ pub struct Phrase {
     /// Hairpins; a mark spans notes, so it is not a note modifier.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hairpins: Vec<HairpinMark>,
-    /// MIDI channel override; None inherits the track channel.
+    /// Controller events authored in the phrase event stream.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<ControllerEvent>,
+    /// MIDI channel override (1-16); None inherits the track channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<u8>,
 }
@@ -2070,6 +2084,56 @@ pub struct TimeRange {
 pub type BarBeat = Position;
 
 // ============================================================================
+// Controller Event
+// ============================================================================
+
+/// A controller event at a beat position inside its owning container.
+///
+/// Controller events are durationless state changes: `ccN`, `bend`, `pressure`
+/// and `poly`. An omitted authored position means the event took the shared
+/// sequential cursor. `channel` is a 1-based per-event override; `None`
+/// inherits the phrase or track channel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct ControllerEvent {
+    /// Absolute beat position from the start of the owning container.
+    pub start_beat: f64,
+    /// Exact authored position when the event carried an explicit `@`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<Box<Position>>,
+    /// 1-based per-event MIDI channel override; `None` inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
+    pub kind: ControllerKind,
+}
+
+/// The typed controller message kind.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControllerKind {
+    /// A 7-bit control change (`ccN value`).
+    ControlChange { controller: u8, value: u8 },
+    /// A pitch bend, authored as semitones or raw 14-bit signed value.
+    PitchBend { value: PitchBendValue },
+    /// Channel pressure (`pressure value`).
+    ChannelPressure { pressure: u8 },
+    /// Polyphonic key pressure (`poly note value`).
+    PolyPressure { note: Pitch, pressure: u8 },
+}
+
+/// Authored pitch-bend domain.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(tag = "unit", rename_all = "snake_case")]
+pub enum PitchBendValue {
+    /// Bend in semitones, resolved against the source preset's `bend_range:`.
+    Semitones { semitones: f64 },
+    /// Raw signed 14-bit bend value in -8192..=8191.
+    Raw { value: i16 },
+}
+
+// ============================================================================
 // Note Event
 // ============================================================================
 
@@ -2097,6 +2161,9 @@ pub struct NoteEvent {
     pub dynamics: Option<Dynamics>,
     /// Exact MIDI velocity (1-127), overrides dynamics if set
     pub velocity: Option<u8>,
+    /// 1-based per-event MIDI channel override; `None` inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
     pub articulation: Option<Articulation>,
     pub vibrato: Option<VibratoParams>,
     pub expression: Option<Vec<ExpressionCurve>>,
@@ -2139,14 +2206,17 @@ impl Pitch {
     /// Convert only pitches representable by the seven-bit MIDI note domain.
     pub fn checked_to_midi(&self) -> Option<u8> {
         let midi = self.semitone_number();
-        (0..=127).contains(&midi).then_some(midi as u8)
+        (i16::from(oc_device_schema::midi::SEVEN_BIT_MIN)
+            ..=i16::from(oc_device_schema::midi::SEVEN_BIT_MAX))
+            .contains(&midi)
+            .then_some(midi as u8)
     }
 
     /// Construct a MIDI pitch, preserving octave -1 and using the application's
     /// canonical spelling (C#, Eb, F#, Ab and Bb). Authored spellings are not
     /// rewritten by this conversion. Values above 127 are rejected.
     pub fn from_midi(midi: u8) -> Option<Self> {
-        if midi > 127 {
+        if !oc_device_schema::midi::is_seven_bit(midi) {
             return None;
         }
         const NAMES: [(NoteName, Accidental); 12] = [
@@ -2608,6 +2678,8 @@ pub struct Pattern {
     pub name: String,
     pub time_range: Option<TimeRange>,
     pub repeat: u32, // number of repetitions
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<ControllerEvent>,
     pub hits: Vec<HitEvent>,
 }
 
@@ -2621,6 +2693,9 @@ pub struct HitEvent {
     /// Exact MIDI velocity (1-127), overrides dynamics if set
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub velocity: Option<u8>,
+    /// 1-based per-event MIDI channel override; `None` inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
     pub articulation: Option<DrumArticulation>,
     pub modifiers: Vec<(String, ParamValue)>,
 }
@@ -2824,8 +2899,8 @@ pub enum ControlLinkCcArgument {
 impl ControlLinkCcArgument {
     pub fn range(self) -> std::ops::RangeInclusive<u8> {
         match self {
-            Self::Controller => 0..=127,
-            Self::Channel => 1..=16,
+            Self::Controller => crate::midi::SEVEN_BIT_MIN..=crate::midi::SEVEN_BIT_MAX,
+            Self::Channel => crate::midi::CHANNEL_MIN..=crate::midi::CHANNEL_MAX,
         }
     }
 }
@@ -2840,7 +2915,7 @@ impl std::fmt::Display for ControlLinkCcArgument {
 }
 
 pub(crate) fn default_midi_channel() -> u8 {
-    1
+    crate::midi::DEFAULT_CHANNEL
 }
 
 impl ControlLinkSource {

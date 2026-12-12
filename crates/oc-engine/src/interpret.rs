@@ -4,7 +4,7 @@
 //! that any backend engine can consume.
 
 use oc_dsl::ast::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::render_control::InstrumentProfile;
 
@@ -12,6 +12,7 @@ mod articulation;
 mod automation;
 mod gliss;
 mod mapping;
+mod member_bends;
 mod params;
 mod pattern;
 mod section;
@@ -23,9 +24,11 @@ use self::articulation::*;
 use self::automation::*;
 use self::gliss::*;
 use self::mapping::*;
+use self::member_bends::MemberBends;
 use self::params::*;
 use self::pattern::*;
 
+pub(crate) use self::automation::effective_lane_points;
 pub(crate) use self::pattern::{
     pattern_occurrences, placed_pedal_marks, shifted_pattern_onset, swing_offset_quarters,
     transpose_pattern_note,
@@ -62,9 +65,38 @@ impl Default for InterpretSettings {
             sample_rate: 44100,
             default_velocity: 80,
             mpe: None,
-            pitch_bend_range: 2.0,
+            pitch_bend_range: oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES,
         }
     }
+}
+
+/// Public default channel for a track that does not state `ch:`.
+///
+/// Drum tracks default to the drum channel. Melodic tracks derive from their
+/// project index across the 15 melodic channels, skipping the drum channel and
+/// wrapping above 15 tracks.
+pub fn default_public_channel(track_index: usize, is_drum: bool) -> u8 {
+    if is_drum {
+        return oc_dsl::midi::DRUM_CHANNEL;
+    }
+    let offset = track_index % (usize::from(oc_dsl::midi::CHANNEL_MAX) - 1);
+    let channel = offset as u8 + oc_dsl::midi::CHANNEL_MIN;
+    if channel >= oc_dsl::midi::DRUM_CHANNEL {
+        channel + 1
+    } else {
+        channel
+    }
+}
+
+/// Convert one public 1–16 channel to its zero-based wire channel.
+pub fn public_to_wire_channel(public: u8) -> Result<u8, String> {
+    oc_dsl::midi::channel_to_wire(public).ok_or_else(|| {
+        format!(
+            "MIDI channel {public} is outside {}..={}",
+            oc_dsl::midi::CHANNEL_MIN,
+            oc_dsl::midi::CHANNEL_MAX
+        )
+    })
 }
 
 /// Trusted-AST compatibility wrapper. For user/model input use `try_interpret`
@@ -149,26 +181,24 @@ fn try_interpret_with_setup(
     }
     let mut settings = settings.clone();
     settings.mpe = project.properties.mpe;
-    settings.pitch_bend_range = settings
-        .mpe
-        .map_or(2.0, |config| config.bend_range_semitones());
-    let settings = &settings;
     let mut events = Vec::new();
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
     let project_swing = project.properties.swing;
     let section_flags = section::table(project, &clock)?;
+    let selected_tracks: Vec<usize> = (0..project.tracks.len()).collect();
+    let channel_plan =
+        crate::channel_plan::resolve_track_channels(project, &selected_tracks, &BTreeMap::new())?;
 
     for (track_idx, track) in project.tracks.iter().enumerate() {
         if track.performance.is_some() {
             return Err("performance timeline playback is not yet qualified; refusing silent or doubled rendering".into());
         }
-        let channel = track.channel.unwrap_or_else(|| {
-            if track.instrument.category == "drums" {
-                9 // GM drum channel (MIDI channel 10)
-            } else {
-                track_idx.min(15) as u8
-            }
-        });
+        let (range, receiver_zones) = crate::mpe::playback_receiver(project, track);
+        settings.pitch_bend_range = range;
+        let track_start = events.len();
+        let settings = &settings;
+        let public_channel = channel_plan[&track_idx];
+        let channel = public_to_wire_channel(public_channel)?;
 
         // Resolve GM program: preset takes priority over instrument path
         let gm_program = resolve_gm_program(track, &project.presets);
@@ -241,12 +271,19 @@ fn try_interpret_with_setup(
             });
         }
 
+        let mut member_bends = MemberBends::prepare(track, &clock, settings, &profile)?;
+
         // Process phrases
         let hairpin_cc11 = oc_dsl::dynamics::track_uses_expression_cc11(project, track);
         for phrase in &track.phrases {
+            let phrase_channel = phrase
+                .channel
+                .map(public_to_wire_channel)
+                .transpose()?
+                .unwrap_or(channel);
             interpret_phrase(
                 phrase,
-                phrase.channel.unwrap_or(channel),
+                phrase_channel,
                 track_idx,
                 &clock,
                 settings,
@@ -259,6 +296,7 @@ fn try_interpret_with_setup(
                 project.properties.swing_subdivision,
                 hairpin_cc11,
                 &section_flags,
+                &mut member_bends,
                 &mut events,
             )?;
         }
@@ -303,6 +341,7 @@ fn try_interpret_with_setup(
                     pat_def.swing.or(project_swing),
                     project.properties.swing_subdivision,
                     &section_flags,
+                    &mut member_bends,
                     &mut events,
                 )?;
             }
@@ -329,6 +368,7 @@ fn try_interpret_with_setup(
                 inline.swing.or(project_swing),
                 project.properties.swing_subdivision,
                 &section_flags,
+                &mut member_bends,
                 &mut events,
             )?;
         }
@@ -343,6 +383,7 @@ fn try_interpret_with_setup(
             builtin: normalization.builtin,
             recalibrate_legacy: normalization.recalibrate_legacy,
         };
+        let routed_bends = member_bends.is_some();
         interpret_automation(
             track,
             AutomationContext {
@@ -352,9 +393,24 @@ fn try_interpret_with_setup(
                 settings,
                 profile: &profile,
                 synth_lanes,
+                routed_bends,
             },
             &mut events,
         )?;
+        if let Some(bends) = member_bends {
+            let zones = if synth_lanes.builtin {
+                receiver_zones
+            } else {
+                None
+            };
+            bends.emit(
+                track_idx,
+                settings.pitch_bend_range,
+                zones,
+                track_start,
+                &mut events,
+            )?;
+        }
     }
 
     // Sort all events by time
@@ -462,7 +518,7 @@ fn drum_events_dump(events: &[MidiEvent], project: &Project) -> Option<String> {
     let track_index = project
         .tracks
         .iter()
-        .position(|track| track.instrument.category == "drums")?;
+        .position(|track| oc_dsl::instruments::is_drum_instrument(&track.instrument))?;
     let drum_events: Vec<_> = events
         .iter()
         .filter(|event| event.track_index == track_index)

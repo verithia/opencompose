@@ -364,6 +364,7 @@ fn figure_events(semitones: i16) -> Vec<NoteEvent> {
             },
             dynamics: None,
             velocity: Some(velocity),
+            channel: None,
             articulation: None,
             vibrato: None,
             expression: None,

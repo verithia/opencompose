@@ -76,7 +76,10 @@ pub fn project_plan(
         };
         let initial = match initial {
             Some(ParamValue::Number(v))
-                if v.is_finite() && (0.0..=127.).contains(v) && v.fract() == 0. =>
+                if v.is_finite()
+                    && *v >= f64::from(oc_dsl::midi::SEVEN_BIT_MIN)
+                    && *v <= f64::from(oc_dsl::midi::SEVEN_BIT_MAX)
+                    && v.fract() == 0. =>
             {
                 *v as u8
             }
@@ -115,7 +118,10 @@ impl SendEnvelope {
         controller: u8,
         initial: u8,
     ) -> Result<Self, String> {
-        if channel > 15 || ![91, 93].contains(&controller) || initial > 127 {
+        if !oc_dsl::midi::is_wire_channel(channel)
+            || ![91, 93].contains(&controller)
+            || !oc_dsl::midi::is_seven_bit(initial)
+        {
             return Err("invalid explicit performance send binding".into());
         }
         if commands.windows(2).any(|p| p[0].sample > p[1].sample) {
@@ -131,7 +137,7 @@ impl SendEnvelope {
                 value,
             } = command.message
             {
-                if cc > 127 || value > 127 {
+                if !oc_dsl::midi::is_seven_bit(cc) || !oc_dsl::midi::is_seven_bit(value) {
                     return Err("invalid MIDI1 controller value".into());
                 }
                 if cc == controller {

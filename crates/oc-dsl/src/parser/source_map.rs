@@ -1,8 +1,8 @@
 //! Capture subjects from the same pest nodes used to construct their AST owners.
 use super::{Pair, Rule};
 use crate::source_map::{
-    ByteSpan, ProjectField, ReferenceKind, SourceLimits, SourceMap, SourceMapError, SourceOwner,
-    SourcePart, SourceSubject,
+    ByteSpan, EventContainer, ProjectField, ReferenceKind, SourceLimits, SourceMap, SourceMapError,
+    SourceOwner, SourcePart, SourceSubject,
 };
 
 #[derive(Default)]
@@ -140,6 +140,205 @@ impl<'a> Recorder<'a> {
     pub(super) fn block(&mut self, owner: SourceOwner, pair: &Pair<'_>) {
         self.insert(owner, SourcePart::Whole, pair);
         self.fields(owner, pair.clone(), &mut Fields::default());
+        match owner {
+            SourceOwner::Track(_) => self.record_track_controllers(owner, pair),
+            SourceOwner::Pattern(_) => {
+                self.record_pattern_def_block_controllers(owner, pair, EventContainer::Pattern, 0)
+            }
+            _ => {}
+        }
+    }
+
+    fn insert_controller(
+        &mut self,
+        owner: SourceOwner,
+        container: EventContainer,
+        index: usize,
+        occurrence: &mut usize,
+        event: &Pair<'_>,
+    ) {
+        self.insert(
+            owner,
+            SourcePart::Controller {
+                container,
+                index,
+                occurrence: *occurrence,
+            },
+            event,
+        );
+        *occurrence += 1;
+    }
+
+    fn record_phrase_like(
+        &mut self,
+        owner: SourceOwner,
+        container: EventContainer,
+        index: usize,
+        block: &Pair<'_>,
+    ) {
+        let mut occurrence = 0;
+        for child in block.clone().into_inner() {
+            if child.as_rule() != Rule::phrase_event {
+                continue;
+            }
+            if let Some(event) = child.into_inner().next()
+                && event.as_rule() == Rule::controller_event
+            {
+                self.insert_controller(owner, container, index, &mut occurrence, &event);
+            }
+        }
+    }
+
+    fn record_pattern_block_controllers(
+        &mut self,
+        owner: SourceOwner,
+        container: EventContainer,
+        index: usize,
+        block: &Pair<'_>,
+    ) {
+        let mut occurrence = 0;
+        for child in block.clone().into_inner() {
+            if child.as_rule() != Rule::pattern_event {
+                continue;
+            }
+            if let Some(event) = child.into_inner().next()
+                && event.as_rule() == Rule::controller_event
+            {
+                self.insert_controller(owner, container, index, &mut occurrence, &event);
+            }
+        }
+    }
+
+    fn record_pattern_def_block_controllers(
+        &mut self,
+        owner: SourceOwner,
+        pair: &Pair<'_>,
+        container: EventContainer,
+        index: usize,
+    ) {
+        let mut occurrence = 0;
+        for child in pair.clone().into_inner() {
+            match child.as_rule() {
+                Rule::pattern_def_block => {
+                    self.record_pattern_def_content_controllers(
+                        owner,
+                        &child,
+                        container,
+                        index,
+                        &mut occurrence,
+                    );
+                }
+                Rule::pattern_def_content => {
+                    self.record_pattern_def_content_controllers(
+                        owner,
+                        &child,
+                        container,
+                        index,
+                        &mut occurrence,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_pattern_def_content_controllers(
+        &mut self,
+        owner: SourceOwner,
+        content: &Pair<'_>,
+        container: EventContainer,
+        index: usize,
+        occurrence: &mut usize,
+    ) {
+        let rule = content.as_rule();
+        if rule == Rule::pattern_def_content || rule == Rule::pattern_def_block {
+            for child in content.clone().into_inner() {
+                self.record_pattern_def_content_controllers(
+                    owner, &child, container, index, occurrence,
+                );
+            }
+            return;
+        }
+        if rule == Rule::events_block {
+            for evt in content.clone().into_inner() {
+                if evt.as_rule() == Rule::phrase_event
+                    && let Some(event) = evt.into_inner().next()
+                    && event.as_rule() == Rule::controller_event
+                {
+                    self.insert_controller(owner, container, index, occurrence, &event);
+                }
+            }
+        } else if rule == Rule::hits_block {
+            for evt in content.clone().into_inner() {
+                if evt.as_rule() == Rule::hit_entry
+                    && let Some(event) = evt.into_inner().next()
+                    && event.as_rule() == Rule::controller_event
+                {
+                    self.insert_controller(owner, container, index, occurrence, &event);
+                }
+            }
+        }
+    }
+
+    fn record_track_controllers(&mut self, owner: SourceOwner, block: &Pair<'_>) {
+        let mut phrases = 0;
+        let mut patterns = 0;
+        let mut inline_patterns = 0;
+        let mut lane = 0;
+        for child in block.clone().into_inner() {
+            let content = if child.as_rule() == Rule::track_content {
+                child
+            } else {
+                continue;
+            };
+            let Some(inner) = content.into_inner().next() else {
+                continue;
+            };
+            match inner.as_rule() {
+                Rule::automation_line => {
+                    let mut parts = inner.into_inner();
+                    if parts.next().is_some_and(|target| {
+                        crate::automation::is_pitch_bend_lane(target.as_str())
+                    }) && let Some(points) =
+                        parts.find(|part| part.as_rule() == Rule::automation_points)
+                    {
+                        for (point, anchor) in points.into_inner().enumerate() {
+                            if let Some(value) = anchor.into_inner().nth(1) {
+                                self.insert(
+                                    owner,
+                                    SourcePart::PitchBendPoint { lane, point },
+                                    &value,
+                                );
+                            }
+                        }
+                    }
+                    lane += 1;
+                }
+                Rule::phrase_block => {
+                    self.record_phrase_like(owner, EventContainer::Phrase, phrases, &inner);
+                    phrases += 1;
+                }
+                Rule::pattern_block => {
+                    self.record_pattern_block_controllers(
+                        owner,
+                        EventContainer::Pattern,
+                        patterns,
+                        &inner,
+                    );
+                    patterns += 1;
+                }
+                Rule::pattern_def_block => {
+                    self.record_pattern_def_block_controllers(
+                        owner,
+                        &inner,
+                        EventContainer::InlinePattern,
+                        inline_patterns,
+                    );
+                    inline_patterns += 1;
+                }
+                _ => {}
+            }
+        }
     }
     fn reference(&mut self, owner: SourceOwner, kind: ReferenceKind, pair: Pair<'_>) {
         if let Some(value) = pair.into_inner().next_back() {

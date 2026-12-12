@@ -175,7 +175,7 @@ fn hosted_input_keeps_track_program_routing_and_derived_origins_distinct() {
   program: 25
   params: {midi_program: 7, plugin_output_pair: 1, mpe.bend_range: 0.25, profile_manifest: "profile.json"}
 @track lead | instrument: synth/lead_saw, preset: tone
-  engine_params: {midi_program: 33, midi_bend_range: 12, plugin_output_pair: 3}
+  engine_params: {midi_program: 33, plugin_output_pair: 3}
 "#).unwrap();
     let derived = vec![
         ("mpe.bend_range".into(), ParamValue::Number(48.0)),
@@ -216,11 +216,7 @@ fn hosted_input_keeps_track_program_routing_and_derived_origins_distinct() {
         AssignmentAnnotation::Engine(KnownEngineConsumer::MidiProgram)
     );
     assert_eq!(assembled.authored[4].value, &ParamValue::Number(33.0));
-    assert_eq!(
-        assembled.authored[5].annotation,
-        AssignmentAnnotation::Engine(KnownEngineConsumer::MidiBendRange)
-    );
-    assert_eq!(assembled.authored[6].value, &ParamValue::Number(3.0));
+    assert_eq!(assembled.authored[5].value, &ParamValue::Number(3.0));
     assert_eq!(assembled.derived.len(), 3);
     assert!(
         assembled
@@ -231,6 +227,42 @@ fn hosted_input_keeps_track_program_routing_and_derived_origins_distinct() {
     );
     assert!(assembled.host_parameters.is_empty());
     assert!(std::ptr::eq(assembled.track.unwrap(), &project.tracks[0]));
+}
+
+#[test]
+fn hosted_input_refuses_legacy_midi_bend_range_track_override() {
+    let project = oc_dsl::parse(
+        r#"@project
+@preset tone
+  source: clap
+  plugin: "fixture"
+@track lead | instrument: synth/lead_saw, preset: tone
+  engine_params: {midi_bend_range: 12}
+"#,
+    )
+    .unwrap();
+    let error = assemble_hosted_parameters(input(&project, "tone")).unwrap_err();
+    assert!(matches!(
+        error,
+        HostedInputError::MidiBendRangeUnsupported { ref origin } if origin == "track 'lead'"
+    ));
+    assert!(error.to_string().contains("bend_range:"));
+
+    let preset_project = oc_dsl::parse(
+        r#"@project
+@preset tone
+  source: clap
+  plugin: "fixture"
+  params: {midi_bend_range: 12}
+@track lead | instrument: synth/lead_saw, preset: tone
+"#,
+    )
+    .unwrap();
+    let error = assemble_hosted_parameters(input(&preset_project, "tone")).unwrap_err();
+    assert!(matches!(
+        error,
+        HostedInputError::MidiBendRangeUnsupported { ref origin } if origin == "preset 'tone'"
+    ));
 }
 
 #[test]

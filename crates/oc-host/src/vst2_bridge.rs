@@ -149,7 +149,10 @@ impl MidiPacket {
         if self.offset as usize >= frames {
             return Err(MidiInputError::InvalidOffset);
         }
-        if !matches!(self.bytes[0], 0x80..=0xef) || self.bytes[1] > 127 || self.bytes[2] > 127 {
+        if !matches!(self.bytes[0], 0x80..=0xef)
+            || !oc_device_schema::midi::is_seven_bit(self.bytes[1])
+            || !oc_device_schema::midi::is_seven_bit(self.bytes[2])
+        {
             return Err(MidiInputError::InvalidMessage);
         }
         Ok(())

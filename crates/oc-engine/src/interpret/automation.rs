@@ -19,12 +19,20 @@ fn lane_span(
     clock: &oc_dsl::timing::ProjectClock,
     sample_rate: u32,
 ) -> Result<Option<(u64, u64)>, String> {
+    lane_span_in(lane, &mut |position| {
+        clock.sample_at_quarter(automation_quarter(clock, lane, position)?, sample_rate)
+    })
+}
+
+fn lane_span_in<T: PartialOrd>(
+    lane: &AutomationLane,
+    at: &mut impl FnMut(&BarBeat) -> Result<T, String>,
+) -> Result<Option<(T, T)>, String> {
     let Some(range) = &lane.time_range else {
         return Ok(None);
     };
-    let start =
-        clock.sample_at_quarter(automation_quarter(clock, lane, &range.start)?, sample_rate)?;
-    let end = clock.sample_at_quarter(automation_quarter(clock, lane, &range.end)?, sample_rate)?;
+    let start = at(&range.start)?;
+    let end = at(&range.end)?;
     if end <= start {
         return Err(format!(
             "automation lane '{}' must end after its start",
@@ -34,33 +42,43 @@ fn lane_span(
     Ok(Some((start, end)))
 }
 
-/// A lane's points with its clip applied, as sample positions.
-///
-/// A clip writes nothing outside its span. When its first point sits after its
-/// head, the first value is written at the head, so the clip opens on the value
-/// it was authored with instead of waiting for the first anchor.
-fn lane_points<'a>(
+pub(super) fn lane_points<'a>(
     lane: &'a AutomationLane,
     clock: &oc_dsl::timing::ProjectClock,
     sample_rate: u32,
 ) -> Result<Vec<(u64, &'a AutomationPoint)>, String> {
-    let span = lane_span(lane, clock, sample_rate)?;
+    effective_lane_points(lane, |position| {
+        clock.sample_at_quarter(automation_quarter(clock, lane, position)?, sample_rate)
+    })
+}
+
+/// Select the active anchors in playback samples or musical time before SMF
+/// quantization. The first in-range value also opens the clip at its head.
+pub(crate) fn effective_lane_points<T: Copy + PartialOrd>(
+    lane: &AutomationLane,
+    mut at: impl FnMut(&BarBeat) -> Result<T, String>,
+) -> Result<Vec<(T, &AutomationPoint)>, String> {
+    if lane.muted {
+        return Ok(Vec::new());
+    }
+    let span = lane_span_in(lane, &mut at)?;
     let mut points = Vec::with_capacity(lane.points.len());
+    let mut first = None;
     for point in &lane.points {
-        let sample = clock.sample_at_quarter(
-            automation_quarter(clock, lane, &point.position)?,
-            sample_rate,
-        )?;
-        if span.is_some_and(|(start, end)| sample < start || sample >= end) {
+        let time = at(&point.position)?;
+        if span.is_some_and(|(start, end)| time < start || time >= end) {
             continue;
         }
-        points.push((sample, point));
+        if first.is_none_or(|(earliest, _)| time < earliest) {
+            first = Some((time, point));
+        }
+        points.push((time, point));
     }
     if let Some((start, _)) = span
-        && let Some((sample, point)) = points.iter().copied().min_by_key(|(sample, _)| *sample)
-        && sample > start
+        && let Some((time, point)) = first
+        && time > start
     {
-        points.push((start, point));
+        points.insert(0, (start, point));
     }
     Ok(points)
 }
@@ -83,6 +101,7 @@ pub(super) struct AutomationContext<'a> {
     pub settings: &'a InterpretSettings,
     pub profile: &'a InstrumentProfile,
     pub synth_lanes: SynthLanes,
+    pub routed_bends: bool,
 }
 
 pub(super) fn interpret_automation(
@@ -97,6 +116,7 @@ pub(super) fn interpret_automation(
         settings,
         profile,
         synth_lanes,
+        routed_bends,
     } = context;
     let normalization = crate::automation::PatchNormalization {
         builtin: synth_lanes.builtin,
@@ -193,15 +213,18 @@ pub(super) fn interpret_automation(
                         track_index,
                     });
                 }
-            } else if matches!(lane.param.as_str(), "pitch_bend" | "bend")
-                && let Some(value) = point.value.as_f64()
-            {
+            } else if !routed_bends && oc_dsl::automation::is_pitch_bend_lane(&lane.param) {
+                let value = oc_dsl::controller::BendInterval::from_point(&point.value)
+                    .and_then(|interval| interval.to_wire(settings.pitch_bend_range))
+                    .map_err(|reason| {
+                        format!(
+                            "{} pitch bend at ±{}st: {reason}",
+                            track.name, settings.pitch_bend_range
+                        )
+                    })?;
                 events.push(MidiEvent {
                     time_samples,
-                    event: MidiMessage::PitchBend {
-                        channel,
-                        value: cents_to_pitch_bend(value, settings.pitch_bend_range),
-                    },
+                    event: MidiMessage::PitchBend { channel, value },
                     track_index,
                 });
             }

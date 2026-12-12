@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use oc_dsl::ast::*;
+use oc_dsl::controller::BendInterval;
 use oc_dsl::position::{ExactMeterMap, Position};
 use oc_dsl::timing::ProjectClock;
-use oc_dsl::units::{MAX_PARSE_DENOMINATOR, Rational};
+use oc_dsl::units::{MAX_COEFFICIENT, MAX_PARSE_DENOMINATOR, Rational};
 
 use super::{
     IgnoredEvent, ImportOptions, ImportResult, ImportStage, ImportSummary, ImportTrackSummary,
@@ -42,12 +43,27 @@ fn exact_project_position(
     let (bar, beat, residual) = meters
         .bar_beat_floor(quarter)
         .map_err(|message| invalid_event(offset, message))?;
+    // Two individually valid positions can add to a fraction that the
+    // canonical bar:beat residual cannot express in a saved project.
+    if residual.denominator() > MAX_PARSE_DENOMINATOR || residual.numerator() > MAX_COEFFICIENT {
+        return Err(invalid_event(
+            offset,
+            format!(
+                "MIDI point at {bar}:{beat}+{}/{}q exceeds the saved position limits. Choose a different append boundary.",
+                residual.numerator(),
+                residual.denominator()
+            ),
+        ));
+    }
     if residual.is_zero() {
         Ok(Position::new(bar, beat, 0))
     } else {
         Ok(Position::anchored_quarters(bar, beat, residual))
     }
 }
+
+mod bend;
+use bend::{BendInput, Command, RawBend};
 
 #[path = "dataset.rs"]
 mod dataset;
@@ -377,6 +393,7 @@ fn import_with_profile(
     let mut tracks = Vec::with_capacity(parsed.tracks.len());
     let total_events = parsed.tracks.iter().map(Vec::len).sum::<usize>().max(1);
     let mut scanned_events = 0_usize;
+    let mut bend_inputs = Vec::new();
     for (index, events) in parsed.tracks.iter().enumerate() {
         progress.check()?;
         let offset = raw
@@ -391,6 +408,7 @@ fn import_with_profile(
             &mut clocks,
             &mut warnings,
             &mut progress,
+            &mut bend_inputs,
             &mut scanned_events,
             total_events,
             profile,
@@ -430,7 +448,23 @@ fn import_with_profile(
     if profile == ImportProfile::Dataset {
         dataset::validate_clocks(&clocks)?;
     }
+    let is_parallel = matches!(raw.format, midly::Format::Parallel);
+    bend::resolve(
+        &mut tracks,
+        bend_inputs,
+        is_parallel,
+        &mut warnings,
+        &progress,
+    )?;
     let units = make_units(&tracks, options, &mut tick_map, &mut progress)?;
+    for unit in &units {
+        if unit.mixed_bend_range || unit.combined_bends {
+            warnings.push(format!(
+                "Track {} has mixed MIDI bend ranges or channel bends. Split channels to retain independent channel state.",
+                unit.source_track + 1
+            ));
+        }
+    }
     progress.stage(ImportStage::Tracks, TRACK_END);
     progress.check()?;
 
@@ -438,7 +472,10 @@ fn import_with_profile(
         .map(|project| project.properties.clone())
         .unwrap_or_default();
     if options.import_clock {
+        let mpe = properties.mpe;
         properties = build_properties(&clocks, &mut tick_map, &mut warnings, &mut progress)?;
+        // A clock import cannot change the receiver's pitch sensitivity.
+        properties.mpe = mpe;
     }
     progress.stage(ImportStage::Clock, CLOCK_END);
     progress.check()?;
@@ -465,7 +502,6 @@ fn import_with_profile(
         project.name = name;
     }
 
-    let is_parallel = matches!(raw.format, midly::Format::Parallel);
     let unit_count = units.len().max(1);
     let mut prepared = Vec::with_capacity(units.len());
     for (index, unit) in units.into_iter().enumerate() {
@@ -562,35 +598,42 @@ fn import_with_profile(
                             message: format!("existing track {target_index} does not exist"),
                         }
                     })?;
-                    let Some(target) = project.tracks.get_mut(*target_index) else {
-                        return Err(MidiError::InvalidMapping {
-                            source_track: unit.source_track,
-                            message: format!("existing track {target_index} does not exist"),
-                        });
-                    };
                     let mut added = 0;
-                    if let Some(phrase) = phrase {
-                        let mut phrase = append_phrase(*phrase, offset, &clock)?;
-                        phrase.name = unique_phrase_name(target, &progress)?;
-                        added = phrase.events.len();
-                        target.phrases.push(phrase);
+                    {
+                        let Some(target) = project.tracks.get_mut(*target_index) else {
+                            return Err(MidiError::InvalidMapping {
+                                source_track: unit.source_track,
+                                message: format!("existing track {target_index} does not exist"),
+                            });
+                        };
+                        if let Some(phrase) = phrase {
+                            let mut phrase =
+                                append_phrase(*phrase, offset, &clock, &project.properties)?;
+                            phrase.name = unique_phrase_name(target, &progress)?;
+                            added = phrase.events.len();
+                            target.phrases.push(phrase);
+                        }
+                        let mut merged = target.automation().cloned().collect::<Vec<_>>();
+                        merge_lanes(
+                            &mut merged,
+                            shift_lanes(lanes, offset, &clock, &project.properties)?,
+                            &project.properties,
+                            unit.source_track,
+                        )?;
+                        target.set_automation_lanes(merged);
                     }
-                    let mut merged = target.automation().cloned().collect::<Vec<_>>();
-                    merge_lanes(
-                        &mut merged,
-                        shift_lanes(lanes, offset, &clock, &project.properties)?,
-                        &project.properties,
-                    );
-                    target.set_automation_lanes(merged);
-                    let (name, preset, instrument) = (
-                        target.name.clone(),
-                        target.preset.clone(),
-                        target.instrument.as_path(),
-                    );
+                    ensure_import_bend_range(
+                        &mut project,
+                        *target_index,
+                        &unit,
+                        Destination::Append,
+                        &progress,
+                    )?;
+                    let target = &project.tracks[*target_index];
                     let mut summary = unit.summary(&clock, Some(*target_index), false);
-                    summary.name = name;
-                    summary.preset = preset;
-                    summary.instrument = Some(instrument);
+                    summary.name = target.name.clone();
+                    summary.preset = target.preset.clone();
+                    summary.instrument = Some(target.instrument.as_path());
                     summary.note_count = added;
                     summaries.push(summary);
                 } else {
@@ -617,16 +660,13 @@ fn import_with_profile(
                             ParamValue::Number(f64::from(program)),
                         ));
                     }
-                    if let Some(range) = unit.bend_range
-                        && (range - 2.0).abs() > f64::EPSILON
-                    {
-                        engine_params
-                            .push(("midi_bend_range".to_string(), ParamValue::Number(range)));
-                    }
 
                     let mut track = Track {
                         name: track_name.clone(),
-                        channel: unit.channel,
+                        channel: unit
+                            .channel
+                            .or(unit.primary_channel)
+                            .and_then(oc_dsl::midi::wire_to_channel),
                         instrument,
                         preset,
                         engine: None,
@@ -656,6 +696,13 @@ fn import_with_profile(
                     }
                     let target = project.tracks.len();
                     project.tracks.push(track);
+                    ensure_import_bend_range(
+                        &mut project,
+                        target,
+                        &unit,
+                        Destination::New,
+                        &progress,
+                    )?;
                     let mut summary = unit.summary(&clock, Some(target), false);
                     summary.name = track_name;
                     summary.preset = project.tracks[target].preset.clone();
@@ -797,13 +844,6 @@ struct RawCc {
 }
 
 #[derive(Clone)]
-struct RawBend {
-    tick: u64,
-    channel: u8,
-    value: i16,
-}
-
-#[derive(Clone)]
 struct RawPressure {
     tick: u64,
     channel: u8,
@@ -856,6 +896,7 @@ fn read_track(
     clocks: &mut ClockCollector,
     warnings: &mut Vec<String>,
     progress: &mut Progress<'_>,
+    bend_inputs: &mut Vec<BendInput>,
     scanned: &mut usize,
     total: usize,
     profile: ImportProfile,
@@ -866,7 +907,6 @@ fn read_track(
     };
     let mut tick = 0_u64;
     let mut active: BTreeMap<(u8, u8), Vec<(u64, u8)>> = BTreeMap::new();
-    let mut rpn: BTreeMap<u8, (u8, u8)> = BTreeMap::new();
 
     for event in events {
         progress.check()?;
@@ -884,7 +924,6 @@ fn read_track(
         match &event.kind {
             TrackEventKind::Midi { channel, message } => {
                 let channel = channel.as_int();
-                let control = rpn.entry(channel).or_insert((127, 127));
                 match message {
                     MidiMessage::NoteOn { key, vel } if vel.as_int() != 0 => {
                         let key = key.as_int();
@@ -913,20 +952,13 @@ fn read_track(
                         let controller = controller.as_int();
                         let value = value.as_int();
                         match controller {
-                            101 => control.0 = value,
-                            100 => control.1 = value,
-                            6 => {
-                                if *control == (0, 0) {
-                                    track.bend_ranges.insert(channel, f64::from(value.max(1)));
-                                    *control = (127, 127);
-                                } else {
-                                    track.ignore("cc_6");
-                                }
-                            }
-                            38 => {
-                                if *control != (0, 0) {
-                                    track.ignore("cc_38");
-                                }
+                            101 | 100 | 99 | 98 | 6 | 38 => {
+                                bend_inputs.push(BendInput {
+                                    tick,
+                                    channel,
+                                    source_track,
+                                    command: Command::Control(controller, value),
+                                });
                             }
                             _ => {
                                 if gm::cc_to_lane(controller).is_some() {
@@ -952,11 +984,11 @@ fn read_track(
                         }
                     }
                     MidiMessage::PitchBend { bend } => {
-                        let value = bend.0.as_int() as i32 - 8192;
-                        track.bends.push(RawBend {
+                        bend_inputs.push(BendInput {
                             tick,
                             channel,
-                            value: value as i16,
+                            source_track,
+                            command: Command::Wheel(bend.as_int()),
                         });
                     }
                     MidiMessage::ChannelAftertouch { vel } => {
@@ -1304,7 +1336,7 @@ struct CcTick {
 
 struct BendTick {
     tick: u64,
-    semitones: f64,
+    interval: BendInterval,
 }
 
 struct PressureTick {
@@ -1326,6 +1358,8 @@ struct Unit {
     pressures: Vec<PressureTick>,
     program: Option<u8>,
     bend_range: Option<f64>,
+    mixed_bend_range: bool,
+    combined_bends: bool,
     ignored: Vec<IgnoredEvent>,
     has_clock: bool,
     channel_events: bool,
@@ -1333,13 +1367,16 @@ struct Unit {
 
 impl Unit {
     fn is_drum(&self) -> bool {
-        self.channel.or(self.primary_channel) == Some(9)
+        self.channel.or(self.primary_channel) == Some(oc_dsl::midi::DRUM_WIRE_CHANNEL)
     }
 
     fn default_name(&self) -> String {
         if let Some(name) = &self.source_name {
             return if self.split {
-                let channel = self.channel.unwrap_or(0) + 1;
+                let channel = self
+                    .channel
+                    .and_then(oc_dsl::midi::wire_to_channel)
+                    .unwrap_or(oc_dsl::midi::DEFAULT_CHANNEL);
                 format!("{name} ch{channel}")
             } else {
                 name.clone()
@@ -1385,7 +1422,7 @@ impl Unit {
             channel: self
                 .channel
                 .or(self.primary_channel)
-                .map(|channel| channel + 1),
+                .and_then(oc_dsl::midi::wire_to_channel),
             program: self.program,
             program_name: self.program.map(gm::gm_program_name).map(str::to_string),
             preset: None,
@@ -1425,11 +1462,15 @@ fn make_units(
             });
         }
         if let Some(channel) = mapping.channel
-            && !(1..=16).contains(&channel)
+            && !oc_dsl::midi::is_channel(channel)
         {
             return Err(MidiError::InvalidMapping {
                 source_track: mapping.source_track,
-                message: format!("channel {channel} is outside 1..=16"),
+                message: format!(
+                    "channel {channel} is outside {}..={}",
+                    oc_dsl::midi::CHANNEL_MIN,
+                    oc_dsl::midi::CHANNEL_MAX
+                ),
             });
         }
     }
@@ -1460,15 +1501,14 @@ fn make_units(
                 .iter()
                 .filter(|mapping| mapping.source_track == track.source_track)
             {
-                if let Some(channel) = mapping.channel {
-                    let channel = channel - 1;
-                    if channels.contains(&channel) {
-                        split.insert(channel);
-                    }
+                if let Some(channel) = mapping.channel.and_then(oc_dsl::midi::channel_to_wire)
+                    && channels.contains(&channel)
+                {
+                    split.insert(channel);
                 }
             }
-            if channels.len() > 1 && channels.contains(&9) {
-                split.insert(9);
+            if channels.len() > 1 && channels.contains(&oc_dsl::midi::DRUM_WIRE_CHANNEL) {
+                split.insert(oc_dsl::midi::DRUM_WIRE_CHANNEL);
             }
         }
         let ignored = track
@@ -1535,6 +1575,7 @@ fn build_unit(
         Some(channel) => event_channel == channel,
         None => channels.contains(&event_channel),
     };
+    let mut sounding_channels = BTreeSet::new();
     let mut notes = Vec::new();
     for note in &track.notes {
         progress.check()?;
@@ -1545,6 +1586,7 @@ fn build_unit(
         if done.is_multiple_of(PROGRESS_STRIDE) {
             progress.span(ImportStage::Tracks, READ_END, TRACK_END, *done, total);
         }
+        sounding_channels.insert(note.channel);
         let start_tick = ticks.convert(note.start_tick);
         let mut end_tick = ticks.convert(note.end_tick);
         if end_tick <= start_tick {
@@ -1575,7 +1617,7 @@ fn build_unit(
             value: cc.value,
         });
     }
-    let channel_range = channel.and_then(|channel| track.bend_ranges.get(&channel).copied());
+    let mut widest = 0.0_f64;
     let mut bends = Vec::new();
     for bend in &track.bends {
         progress.check()?;
@@ -1586,12 +1628,11 @@ fn build_unit(
         if done.is_multiple_of(PROGRESS_STRIDE) {
             progress.span(ImportStage::Tracks, READ_END, TRACK_END, *done, total);
         }
-        let range = channel_range
-            .or_else(|| track.bend_ranges.get(&bend.channel).copied())
-            .unwrap_or(2.0);
+        sounding_channels.insert(bend.channel);
+        widest = widest.max(bend.range);
         bends.push(BendTick {
             tick: ticks.convert(bend.tick),
-            semitones: gm::pitch_bend_to_semitones(bend.value, range),
+            interval: bend.interval,
         });
     }
     let mut pressures = Vec::new();
@@ -1616,17 +1657,38 @@ fn build_unit(
                 .iter()
                 .find_map(|channel| track.programs.get(channel).copied())
         });
-    let bend_range = channel
-        .and_then(|channel| track.bend_ranges.get(&channel).copied())
-        .or_else(|| {
-            let mut ranges = channels
-                .iter()
-                .filter_map(|channel| track.bend_ranges.get(channel).copied());
-            let first = ranges.next()?;
-            ranges
-                .all(|range| (range - first).abs() < f64::EPSILON)
-                .then_some(first)
+    let mut ranges = channels.iter().filter(|&&ch| wanted(ch)).map(|ch| {
+        track
+            .bend_ranges
+            .get(ch)
+            .copied()
+            .unwrap_or(oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES)
+    });
+    let first_range = ranges.next();
+    let mixed_bend_range = first_range.is_some_and(|first| ranges.any(|range| range != first));
+    // A static preset can express every sampled interval at the widest
+    // sensitivity in use. Preserve a setup-only RPN when no wheel is present.
+    let bend_range = if widest > 0.0 {
+        Some(widest)
+    } else if mixed_bend_range {
+        None
+    } else {
+        first_range.filter(|range| *range != oc_dsl::midi::DEFAULT_BEND_RANGE_SEMITONES)
+    };
+    let mut ignored = ignored;
+    let combined_bends = !bends.is_empty() && sounding_channels.len() > 1;
+    if combined_bends {
+        ignored.push(IgnoredEvent {
+            kind: "combined_channel_bends".into(),
+            count: sounding_channels.len(),
         });
+    }
+    if mixed_bend_range {
+        ignored.push(IgnoredEvent {
+            kind: "mixed_bend_range".into(),
+            count: 1,
+        });
+    }
     let primary_channel = channel
         .or_else(|| {
             track
@@ -1652,6 +1714,8 @@ fn build_unit(
         pressures,
         program,
         bend_range,
+        mixed_bend_range,
+        combined_bends,
         ignored,
         has_clock: track.has_clock && channel.is_none(),
         channel_events,
@@ -1659,7 +1723,7 @@ fn build_unit(
 }
 
 fn mapping_for<'a>(options: &'a ImportOptions, unit: &Unit) -> Option<&'a TrackMapping> {
-    let channel = unit.channel.map(|channel| channel + 1);
+    let channel = unit.channel.and_then(oc_dsl::midi::wire_to_channel);
     options
         .mappings
         .iter()
@@ -1715,6 +1779,7 @@ fn notes_to_phrase(
             },
             dynamics: Some(velocity_to_dynamics(note.velocity)),
             velocity: Some(note.velocity.max(1)),
+            channel: None,
             articulation: None,
             vibrato: None,
             expression: None,
@@ -1735,6 +1800,7 @@ fn notes_to_phrase(
         playlist_lane: None,
         name,
         channel: None,
+        controllers: Vec::new(),
         pedals: Vec::new(),
         hairpins: Vec::new(),
         time_range: Some(TimeRange {
@@ -1755,7 +1821,8 @@ fn build_lanes(
     let meters = ExactMeterMap::from_properties(Some(properties));
     let total = (unit.ccs.len() + unit.bends.len() + unit.pressures.len()).max(1);
     let mut done = 0_usize;
-    let mut lanes: BTreeMap<&'static str, BTreeMap<u64, AutomationPoint>> = BTreeMap::new();
+    let mut lanes: BTreeMap<&'static str, BTreeMap<(u64, usize), AutomationPoint>> =
+        BTreeMap::new();
     for cc in &unit.ccs {
         progress.check()?;
         done += 1;
@@ -1773,7 +1840,7 @@ fn build_lanes(
         };
         let value = ParamValue::Percentage(f64::from(cc.value) / 127.0 * 100.0);
         lanes.entry(param).or_default().insert(
-            cc.tick,
+            (cc.tick, 0),
             automation_point(&meters, unit.ppq, cc.tick, value)?,
         );
     }
@@ -1790,13 +1857,8 @@ fn build_lanes(
             );
         }
         lanes.entry("pitch_bend").or_default().insert(
-            bend.tick,
-            automation_point(
-                &meters,
-                unit.ppq,
-                bend.tick,
-                ParamValue::Number(bend.semitones),
-            )?,
+            (bend.tick, done),
+            automation_point(&meters, unit.ppq, bend.tick, bend.interval.point())?,
         );
     }
     for pressure in &unit.pressures {
@@ -1813,7 +1875,7 @@ fn build_lanes(
         }
         let value = ParamValue::Percentage(f64::from(pressure.value) / 127.0 * 100.0);
         lanes.entry("pressure").or_default().insert(
-            pressure.tick,
+            (pressure.tick, 0),
             automation_point(&meters, unit.ppq, pressure.tick, value)?,
         );
     }
@@ -1879,15 +1941,39 @@ fn merge_lanes(
     target: &mut Vec<AutomationLane>,
     lanes: Vec<AutomationLane>,
     properties: &ProjectProperties,
-) {
+    source_track: usize,
+) -> Result<(), MidiError> {
     let meters = ExactMeterMap::from_properties(Some(properties));
     let clock = ProjectClock::new(properties).ok();
     for lane in lanes {
-        if let Some(existing) = target
-            .iter_mut()
-            .find(|existing| existing.param == lane.param && existing.ppq == lane.ppq)
-        {
-            let ppq = lane.ppq;
+        let pitch_bend = oc_dsl::automation::is_pitch_bend_lane(&lane.param);
+        if let Some(existing) = target.iter_mut().find(|existing| {
+            if pitch_bend {
+                oc_dsl::automation::is_pitch_bend_lane(&existing.param)
+            } else {
+                existing.param == lane.param && existing.ppq == lane.ppq
+            }
+        }) {
+            let ppq = existing.ppq;
+            if pitch_bend {
+                if existing.time_range.is_some()
+                    || existing.muted
+                    || existing.mode != LaneMode::Envelope
+                    || existing.value_mapping.is_some()
+                {
+                    return Err(MidiError::InvalidMapping {
+                        source_track,
+                        message: "pitch-bend append requires an active, unscoped envelope without value mapping. Import to a separate track to preserve the bends".into(),
+                    });
+                }
+                // Shifted SMF anchors use exact positions, independent of the
+                // destination lane's PPQ. Preserve the existing point order at ties.
+                existing.points.extend(lane.points);
+                existing.points.sort_by_cached_key(|point| {
+                    lane_point_quarter(&point.position, ppq, &meters, clock.as_ref())
+                });
+                continue;
+            }
             let mut merged: BTreeMap<String, (AutomationPoint, Option<Rational>)> = BTreeMap::new();
             let all: Vec<AutomationPoint> = existing.points.drain(..).chain(lane.points).collect();
             for point in all {
@@ -1910,6 +1996,7 @@ fn merge_lanes(
             target.push(lane);
         }
     }
+    Ok(())
 }
 
 // ============================================================================
@@ -1971,14 +2058,15 @@ fn append_phrase(
     mut phrase: Phrase,
     offset: f64,
     clock: &ProjectClock,
+    properties: &ProjectProperties,
 ) -> Result<Phrase, MidiError> {
     let length = match &phrase.time_range {
         Some(range) => quarter_at(clock, &range.end)? - quarter_at(clock, &range.start)?,
         None => bar_end_quarter(clock, phrase_content_quarters(&phrase))?,
     };
     phrase.time_range = Some(TimeRange {
-        start: position_at_quarter(clock, offset)?,
-        end: position_at_quarter(clock, offset + length)?,
+        start: position_at_quarter(clock, properties, offset)?,
+        end: position_at_quarter(clock, properties, offset + length)?,
     });
     Ok(phrase)
 }
@@ -1991,20 +2079,18 @@ fn shift_lanes(
     properties: &ProjectProperties,
 ) -> Result<Vec<AutomationLane>, MidiError> {
     let meters = ExactMeterMap::from_properties(Some(properties));
+    // The source points already use the import grid. Do not quantize the
+    // destination's clip boundary to that grid a second time.
+    let offset = append_quarter(offset)?;
     let mut shifted = Vec::with_capacity(lanes.len());
     for mut lane in lanes {
         for point in &mut lane.points {
-            let quarter = if lane.ppq == 0 {
-                quarter_at(clock, &point.position)?
-            } else {
-                clock
-                    .quarter_notes_at_ppq(&point.position, lane.ppq)
-                    .map_err(|message| MidiError::InvalidEvent { offset: 0, message })?
-            };
-            let tick = ((quarter + offset) * f64::from(TARGET_PPQ)).round();
-            let tick = if tick <= 0.0 { 0 } else { tick as u64 };
-            point.position =
-                automation_point(&meters, TARGET_PPQ, tick, point.value.clone())?.position;
+            let quarter = lane_point_quarter(&point.position, lane.ppq, &meters, Some(clock))
+                .ok_or_else(|| invalid_event(0, "invalid automation position"))?;
+            let shifted_quarter = quarter
+                .checked_add(offset)
+                .map_err(|error| invalid_event(0, error.to_string()))?;
+            point.position = exact_project_position(&meters, shifted_quarter, 0)?;
         }
         shifted.push(lane);
     }
@@ -2017,10 +2103,21 @@ fn quarter_at(clock: &ProjectClock, position: &BarBeat) -> Result<f64, MidiError
         .map_err(|message| MidiError::InvalidEvent { offset: 0, message })
 }
 
-fn position_at_quarter(clock: &ProjectClock, quarter: f64) -> Result<BarBeat, MidiError> {
-    clock
-        .bar_beat_at_quarter(quarter)
-        .map_err(|message| MidiError::InvalidEvent { offset: 0, message })
+fn append_quarter(quarter: f64) -> Result<Rational, MidiError> {
+    Rational::from_f64_bounded(quarter, MAX_PARSE_DENOMINATOR)
+        .ok_or_else(|| invalid_event(0, "invalid append position"))
+}
+
+fn position_at_quarter(
+    clock: &ProjectClock,
+    properties: &ProjectProperties,
+    quarter: f64,
+) -> Result<BarBeat, MidiError> {
+    if let Ok(position) = clock.bar_beat_at_quarter(quarter) {
+        return Ok(position);
+    }
+    let meters = ExactMeterMap::from_properties(Some(properties));
+    exact_project_position(&meters, append_quarter(quarter)?, 0)
 }
 
 /// Start of the bar that contains `quarter`, or of the bar that starts at it.
@@ -2090,6 +2187,103 @@ fn unique_phrase_name(track: &Track, progress: &Progress<'_>) -> Result<String, 
         used.insert(phrase.name.clone());
     }
     unique_name("main", &used, progress)
+}
+
+enum Destination {
+    New,
+    Append,
+}
+
+/// Persist an imported file's MIDI bend range on the track's preset.
+///
+/// Keep an existing wide preset. For a narrower receiver, the track adapter
+/// can extend its preset without changing other users of the same sound.
+/// A bare instrument retains its default source when it needs a preset.
+fn ensure_import_bend_range(
+    project: &mut Project,
+    track_index: usize,
+    unit: &Unit,
+    destination: Destination,
+    progress: &Progress<'_>,
+) -> Result<(), MidiError> {
+    let Some(range) = unit
+        .bend_range
+        .filter(|range| range.is_finite() && *range > 0.0)
+    else {
+        return Ok(());
+    };
+    let current = project.tracks[track_index].preset.clone();
+    let receiver = oc_dsl::preset::bend_range_semitones(&project.presets, current.as_deref());
+    // An implicit receiver can already be carrying authored intervals.
+    // Only widen it when the incoming points need the extra range, or an
+    // explicit setup-only RPN asks for a wider range.
+    let append = matches!(destination, Destination::Append);
+    if range == receiver || ((append || current.is_some()) && range < receiver) {
+        return Ok(());
+    }
+    if append
+        && !unit.bends.is_empty()
+        && unit
+            .bends
+            .iter()
+            .all(|bend| bend.interval.validate(receiver).is_ok())
+    {
+        return Ok(());
+    }
+    progress.check()?;
+    let base_name = current
+        .as_deref()
+        .unwrap_or(&project.tracks[track_index].name)
+        .to_string();
+    let used: BTreeSet<String> = project.presets.iter().map(|p| p.name.clone()).collect();
+    let name = unique_name(
+        &sanitize_identifier(&format!("{base_name}_bend")),
+        &used,
+        progress,
+    )?;
+    let definition = if let Some(parent) = current {
+        PresetDef {
+            name: name.clone(),
+            source: None,
+            plugin: None,
+            program: None,
+            patch: None,
+            file: None,
+            root_note: None,
+            params: Vec::new(),
+            effects: Vec::new(),
+            extends: Some(parent),
+            create_from: None,
+            state: None,
+            bend_range: Some(range),
+        }
+    } else {
+        let instrument = project.tracks[track_index].instrument.clone();
+        let mut definition = oc_dsl::instruments::default_preset_definition(&instrument)
+            .unwrap_or_else(|| PresetDef {
+                name: String::new(),
+                source: None,
+                plugin: None,
+                program: unit
+                    .program
+                    .or_else(|| gm::instrument_gm_program(&instrument)),
+                patch: None,
+                file: None,
+                root_note: None,
+                params: Vec::new(),
+                effects: Vec::new(),
+                extends: None,
+                create_from: None,
+                state: None,
+                bend_range: None,
+            });
+        definition.name = name.clone();
+        definition.bend_range = Some(range);
+        definition
+    };
+    project.presets.push(definition);
+    project.tracks[track_index].preset = Some(name);
+    Ok(())
 }
 
 fn matching_preset(project: &Project, program: &str, track_name: &str) -> Option<String> {

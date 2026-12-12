@@ -87,7 +87,7 @@ pub(crate) fn resolve_preset_with_layers_checked<'a>(
     for child in layers.iter().skip(1) {
         merged.name = child.name.clone();
         macro_rules! overlay { ($($field:ident),*) => { $(if child.$field.is_some() { merged.$field = child.$field.clone(); })* }; }
-        overlay!(source, plugin, program, patch, file, root_note);
+        overlay!(source, plugin, program, patch, file, root_note, bend_range);
         for (name, value) in &child.params {
             if let Some((_, old)) = merged.params.iter_mut().find(|(key, _)| key == name) {
                 *old = value.clone();
@@ -108,6 +108,27 @@ pub(crate) fn resolve_preset_with_layers_checked<'a>(
 /// Resolve a preset and its ancestors into one definition.
 pub fn resolve_preset(definitions: &[PresetDef], name: &str) -> Result<PresetDef, String> {
     resolve_preset_with_layers(definitions, name).map(|resolved| resolved.preset)
+}
+
+/// Effective pitch-bend range in semitones for a preset, or the standard MIDI
+/// default when the preset omits it or names no preset.
+///
+/// This is the single resolution point shared by validation and MIDI export.
+pub fn bend_range_semitones(definitions: &[PresetDef], preset_name: Option<&str>) -> f64 {
+    let preset = preset_name.and_then(|name| resolve_preset(definitions, name).ok());
+    resolved_bend_range_semitones(preset.as_ref())
+}
+
+/// Read a prepared preset without repeating inheritance resolution.
+pub fn resolved_bend_range_semitones(preset: Option<&PresetDef>) -> f64 {
+    preset
+        .and_then(|preset| preset.bend_range)
+        .filter(|range| {
+            range.is_finite()
+                && *range > oc_device_schema::midi::BEND_RANGE_MIN_SEMITONES
+                && *range <= oc_device_schema::midi::BEND_RANGE_MAX_SEMITONES
+        })
+        .unwrap_or(oc_device_schema::midi::DEFAULT_BEND_RANGE_SEMITONES)
 }
 
 /// Resolve every preset reference and inherited layer.

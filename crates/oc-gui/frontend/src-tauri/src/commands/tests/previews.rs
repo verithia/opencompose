@@ -880,6 +880,7 @@ fn the_ab_audition_take_is_the_projects_own_render() {
         params,
         effects: Vec::new(),
         extends: None,
+        bend_range: None,
     });
     let prepared =
         crate::audio::prepare_preset_audition(&audition, name, None).expect("audition project");

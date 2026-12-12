@@ -83,6 +83,7 @@ fn inner_with_a_four_bar_clip() -> AppStateInner {
         events: Vec::new(),
         pedals: Vec::new(),
         hairpins: Vec::new(),
+        controllers: Vec::new(),
         hits: Vec::new(),
         color: None,
     });

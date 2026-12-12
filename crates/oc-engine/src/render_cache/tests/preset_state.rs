@@ -151,6 +151,7 @@ fn sfizz_state_encodes_canonical_project_relative_sfz_path() {
         params: vec![],
         effects: vec![],
         extends: None,
+        bend_range: None,
     };
 
     let state = sfizz_vst3_state_bytes(&preset, Some(&root)).unwrap();

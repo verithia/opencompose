@@ -4,7 +4,7 @@ use oc_dsl::ast::{
     ControlLink, ControlLinkCcArgument, ControlLinkSource, ControlLinkTarget, LinkFormula,
     LinkFormulaInput,
 };
-use oc_dsl::error::ParseError;
+use oc_dsl::error::{ParseError, ValidationError};
 use oc_dsl::{parse, serialize, validator};
 
 fn cc_link(arguments: &str) -> String {
@@ -36,6 +36,36 @@ fn cc_link_preserves_controller_then_channel_and_defaults_only_an_omitted_channe
         let reopened = parse(&text).unwrap();
         assert_eq!(reopened, project);
         assert_eq!(serialize(&reopened), text);
+    }
+}
+
+#[test]
+fn cc_link_deserialized_sources_use_the_same_domains_as_text() {
+    let mut project = parse(&cc_link("0")).unwrap();
+    let source: ControlLinkSource =
+        serde_json::from_str(r#"{"kind":"midi_cc","controller":0}"#).unwrap();
+    assert_eq!(source, project.properties.control_links[0].source);
+    assert_eq!(
+        source,
+        ControlLinkSource::MidiCc {
+            controller: 0,
+            channel: 1,
+        }
+    );
+
+    for (controller, channel, invalid) in [(128, 16, 128), (0, 0, 0), (127, 17, 17)] {
+        project.properties.control_links[0].source = ControlLinkSource::MidiCc {
+            controller,
+            channel,
+        };
+        let errors = validator::validate(&project).unwrap_err();
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [ValidationError::InvalidValue { value, .. }] if value == &invalid.to_string()
+            ),
+            "{errors:?}"
+        );
     }
 }
 

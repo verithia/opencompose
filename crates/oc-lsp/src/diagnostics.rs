@@ -158,6 +158,7 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
             let (range, location) = match &error {
                 DocumentParseError::Parse(
                     oc_dsl::error::ParseError::Syntax { line, col, .. }
+                    | oc_dsl::error::ParseError::InvalidBendAmount { line, col, .. }
                     | oc_dsl::error::ParseError::UnexpectedToken { line, col, .. },
                 ) => (
                     crate::position::parser_range(source, *line, *col),

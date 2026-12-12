@@ -454,3 +454,15 @@ fn preset_resolution_lsp_cycle_closure_and_dangling_edges_have_exact_utf16_range
         }
     }
 }
+
+#[test]
+fn bare_bend_diagnostic_locates_the_amount() {
+    let source = "@project\n@track t | instrument: synth/lead\n  automation: pitch_bend {1:1=0}\n";
+    let (project, diagnostics) = diagnostics::parse_and_diagnose(source);
+    assert!(project.is_none());
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        diagnostics[0].range,
+        Range::new(Position::new(2, 30), Position::new(2, 31))
+    );
+}

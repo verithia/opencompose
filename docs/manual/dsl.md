@@ -281,6 +281,7 @@ duration, dynamics, velocity or articulation stay on separate lines.
 | duration | `w h q 8th 16th 32nd 64th`, dots, tuplets, ties |
 | dynamics | `ppp pp p mp mf f ff fff` (optional) |
 | `v=` | numeric velocity 0–127, overrides dynamics |
+| `ch=N` | per-event MIDI channel 1–16; overrides the phrase and track channel |
 | `@N` | absolute start beat inside the pattern, applied to every member on the line |
 | `articulation=` | `legato`, `staccato`, `pizzicato`, `tremolo`, `palm_mute`, `ghost_note`, `sforzando`, … (29 names in the grammar) |
 | `text=` | per-note annotation, e.g. lyrics |
@@ -288,6 +289,50 @@ duration, dynamics, velocity or articulation stay on separate lines.
 | `vibrato={rate: 5Hz, depth: 20ct, delay: 0.2s}` | vibrato |
 | `expression={dynamics: mp->mf}` | expression curve; any control name with an optional `->` target |
 | `ornament=` | `trill`, `mordent`, `fermata`, `arpeggio` (see [Ornaments](../ornaments.md)) |
+
+### Controller events
+
+Controller lines share the event cursor, optional `@N` position and per-event
+`ch=N` channel attribute. You can read, validate and save these events. Playback
+and MIDI export support the automation lanes described below. Scheduling
+controller lines in clips is still pending.
+
+```ocp
+@project
+@track lead | instrument: synth/lead
+  @phrase p [1:1 - 3:1]
+    @0 cc64 127
+    @1 cc1 50% ch=3
+    @2 bend -2st
+    @3 bend raw=-2048
+    @4 pressure 80%
+    @5 poly C4 40%
+```
+
+| Form | Values |
+|---|---|
+| `cc<N> <value>` | controller 0–127; value 0–127 or `%` of 127 |
+| `bend 1st`, `bend -50ct` | semitones or cents within the preset `bend_range:` |
+| `bend raw=<int>` | signed 14-bit `-8192..=8191`; `0` is centre |
+| `pressure <value>` | channel pressure 0–127 or `%` |
+| `poly <note> <value>` | poly pressure for a pitch or MIDI note, 0–127 or `%` |
+| `ch=N` | per-event public channel 1–16 |
+
+`%` is a fraction of 127 rounded once (`50%` is 64). Controllers in a clip use
+the same grammar for pitched and drum instruments.
+
+Write a pitch unit even at zero, for example `bend 0ct`. The amounts `50ct`
+and `0.5st` both raise the pitch by half a semitone. Only `bend raw=4096`
+specifies the positive half of the wheel travel, whose interval depends on
+the receiver's sensitivity.
+
+In the clip model a track owns placements. Each instrument entry selects a
+preset and a default MIDI channel. A note's `ch=` selects the channel for
+both the attack and release. The next note inherits the default again.
+Selecting a channel leaves its program, volume (CC7) and pan (CC10) intact.
+You can configure them through explicit messages or the instrument's native
+state. The track and phrase examples here use the existing score adapter.
+Its channel allocation and preset inheritance apply only to that representation.
 
 ## Sustain pedal
 
@@ -433,7 +478,8 @@ A hit is `drum beat:subdivision dynamics modifiers`. Drum names are free
 identifiers (`kick`, `snare`, `hihat`, `ride`, `crash`, …), and what they
 trigger depends on the kit or preset. Write an exact velocity as `v=1` to
 `v=127` in the same place as a note's velocity. It overrides the written
-dynamic: `kick 1:0 mp v=120` plays at 120.
+dynamic: `kick 1:0 mp v=120` plays at 120. A hit also accepts `ch=N` to
+override the track channel for that hit (public 1–16).
 
 ```ocp
 hits:
@@ -502,8 +548,39 @@ allowed.
 The lane name selects a control the track's instrument understands. `volume`
 and `pan` always map to MIDI CC. The other General MIDI controls
 (`modulation`, `expression`, `sustain`, `resonance`, `brightness`, `pressure`)
-depend on the instrument's control profile. `pitch_bend` is in cents. On a
-built-in synth track, validation refuses a name outside that vocabulary and
+depend on the instrument's control profile. Write every `pitch_bend` point
+with `ct` or `st`, including `0ct`. The formatter writes points in cents.
+The preset range limits the written interval. During playback OpenSynth uses
+the patch's effective sensitivity to encode the wheel. With project MPE
+enabled, a track's `engine_params` setting for `mpe.bend_range` takes
+precedence over the project range.
+
+An instrument's pitch lane follows its automatically assigned MPE notes.
+A new note starts with the held interval. Moving the lane changes every
+active member while retaining each note's own bend and vibrato. For example,
+a `6st` lane raises a plain note by 600 cents and a note with `bend=50ct`
+by 650 cents. Releasing one leaves the other unchanged. A sustain pedal
+holds the note's static bend until pedal-up. The lane keeps moving its
+pitch while timed expression ends as written.
+
+A note with an explicit `ch=` and a raw MIDI command keep their own
+destinations. OpenSynth can reuse an idle member for a note sent to the
+zone master. That note starts without the previous member's instrument bend.
+Playback refuses a combined interval outside the receiver's range or
+overlapping notes that need independent wheels on one member. OpenSynth
+may reuse a pedal-held member or steal one in a full zone. If a master note
+would risk changing an independent bend, release the pedal or free a member
+before playing it. Playback refuses the overlap.
+
+If you play the master note first, OpenSynth chooses its member internally.
+Until the note and pedal are released, playback treats every member that
+was free at entry as a possible destination. If the zone was full, any
+member is possible. Playback refuses an automatic bend on a possible
+destination even if OpenSynth might have chosen a different one. Delay
+the bend until release or send the explicit note to a channel outside
+the zone.
+
+On a built-in synth track, validation refuses a name outside that vocabulary and
 lists the names that work. On other instruments, a name the profile does not
 cover produces no events.
 
@@ -752,6 +829,7 @@ On macOS, an AudioUnit preset uses `source: au` with a display name
 | `params: { ... }` | plugin or built-in patch parameters |
 | `effects:` | an effect chain applied to this preset |
 | `extends:` | inherit another preset, then override |
+| `bend_range:` | pitch-bend range in semitones (>0 and at most 96, default 2) |
 
 Plugin state goes in `params:`; there is no preset field for it. Write
 `<format>_state_file` or `<format>_state_hex` with the format name, for example
@@ -806,7 +884,8 @@ Pad fields are `note`, `gain`, `pan`, `tune`, `cents`, `decay`, `release`,
 `instrument:` is `category/name` (`piano/acoustic_grand`, `drums/acoustic_kit`,
 `synth/lead_square`, `audio/clip`, …). A bare name is a drum-kit instrument.
 
-`channel:` (0–15) sets the MIDI channel for events derived from notes. `port:`
+In this score form, `ch:` (alias `channel:`) selects the default MIDI channel
+for note events. Use 1–16. The parser rejects 0 and applies no migration. `port:`
 (0-based) selects one of a plugin's declared MIDI ports, and `pair:` (0-based
 within that port) selects the stereo output pair the track reads; see
 [multi-output routing](../multi-output-routing.md).

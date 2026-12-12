@@ -42,10 +42,13 @@ pub mod automation;
 pub mod automation_normalization;
 pub mod change;
 pub mod clips;
+pub mod controller;
 pub mod diagnostics;
 pub mod diff;
 pub mod dynamics;
 pub mod source_map;
+/// Shared MIDI channel, seven-bit value and pitch-bend domains.
+pub use oc_device_schema::midi;
 pub use parser::{parse_document, parse_with_authoring_warnings, parse_with_warnings};
 pub use warning::{ParseWarning, ParseWarningKind};
 mod effect;

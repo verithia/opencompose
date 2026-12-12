@@ -58,6 +58,7 @@ pub(super) fn emit_control_noise_trigger(
 pub(super) fn emit_note_expression_events(
     note_event: &NoteEvent,
     voice_indices: (usize, usize),
+    member_bends: &mut Option<MemberBends>,
     identified: bool,
     channel: u8,
     note: u8,
@@ -173,6 +174,15 @@ pub(super) fn emit_note_expression_events(
         }
     }
 
+    let mut member = member_bends.as_mut().and_then(|bends| {
+        bends.note(
+            note_event,
+            channel,
+            onset_sample,
+            note_off_sample,
+            voice_indices,
+        )
+    });
     if note_event.pitch_bend.is_none()
         && note_event.expression.is_none()
         && note_event.vibrato.is_none()
@@ -188,7 +198,11 @@ pub(super) fn emit_note_expression_events(
         .saturating_add(authored_end.saturating_sub(authored_start))
         .min(note_off_sample);
 
-    if let Some(cents) = note_event.pitch_bend {
+    if let Some(member) = member.as_deref_mut() {
+        if let Some(cents) = note_event.pitch_bend {
+            member.offset(onset_sample, cents);
+        }
+    } else if let Some(cents) = note_event.pitch_bend {
         events.push(MidiEvent {
             time_samples: onset_sample,
             event: MidiMessage::PitchBend {
@@ -344,23 +358,41 @@ pub(super) fn emit_note_expression_events(
             let mut seconds = start_seconds;
             let mut sign = 1.0;
             while seconds < end_seconds {
-                events.push(MidiEvent {
-                    time_samples: onset_sample + (seconds * rate) as u64,
-                    event: MidiMessage::PitchBend {
-                        channel,
-                        value: cents_to_pitch_bend(depth_cents * sign, settings.pitch_bend_range),
-                    },
-                    track_index,
-                });
+                let time = onset_sample + (seconds * rate) as u64;
+                if let Some(member) = member.as_deref_mut() {
+                    member.offset(
+                        time,
+                        note_event.pitch_bend.unwrap_or(0.0) + depth_cents * sign,
+                    );
+                } else {
+                    events.push(MidiEvent {
+                        time_samples: time,
+                        event: MidiMessage::PitchBend {
+                            channel,
+                            value: cents_to_pitch_bend(
+                                depth_cents * sign,
+                                settings.pitch_bend_range,
+                            ),
+                        },
+                        track_index,
+                    });
+                }
                 sign = -sign;
                 seconds += step_seconds;
             }
-            events.push(MidiEvent {
-                time_samples: release_sample,
-                event: MidiMessage::PitchBend { channel, value: 0 },
-                track_index,
-            });
+            if member.is_none() {
+                events.push(MidiEvent {
+                    time_samples: release_sample,
+                    event: MidiMessage::PitchBend { channel, value: 0 },
+                    track_index,
+                });
+            }
         }
+    }
+    if let Some(member) = member
+        && (note_event.pitch_bend.is_some() || note_event.vibrato.is_some())
+    {
+        member.offset(release_sample, 0.0);
     }
     Ok(())
 }

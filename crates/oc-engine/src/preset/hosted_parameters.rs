@@ -48,8 +48,6 @@ impl AssignmentOrigin<'_> {
 pub enum KnownEngineConsumer {
     /// Exact track.engine_params key consumed by MIDI import/export.
     MidiProgram,
-    /// Exact track.engine_params key consumed by MIDI import/export.
-    MidiBendRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +105,10 @@ pub enum HostedInputError {
         #[source]
         source: ParameterErrorKind,
     },
+    #[error(
+        "{origin} parameter 'midi_bend_range' is unsupported; set the preset's bend_range: instead"
+    )]
+    MidiBendRangeUnsupported { origin: String },
 }
 
 fn annotate(
@@ -118,20 +120,10 @@ fn annotate(
     if let Some(parameter) = classify_host_parameter(format, name)? {
         return Ok(AssignmentAnnotation::Host(parameter));
     }
-    if matches!(origin, AssignmentOrigin::TrackOverride(_)) {
-        match name {
-            "midi_program" => {
-                return Ok(AssignmentAnnotation::Engine(
-                    KnownEngineConsumer::MidiProgram,
-                ));
-            }
-            "midi_bend_range" => {
-                return Ok(AssignmentAnnotation::Engine(
-                    KnownEngineConsumer::MidiBendRange,
-                ));
-            }
-            _ => {}
-        }
+    if matches!(origin, AssignmentOrigin::TrackOverride(_)) && name == "midi_program" {
+        return Ok(AssignmentAnnotation::Engine(
+            KnownEngineConsumer::MidiProgram,
+        ));
     }
     if let Some(candidate) = crate::render_control::classify_profile_assignment(name, value) {
         return Ok(AssignmentAnnotation::ProfileCandidate(candidate));
@@ -148,6 +140,11 @@ pub fn assemble_hosted_parameters<'a>(
             .map_err(HostedInputError::PresetResolution)?;
     let mut authored = Vec::new();
     let mut push = |name: &'a str, value: &'a ParamValue, origin: AssignmentOrigin<'a>| {
+        if name == "midi_bend_range" {
+            return Err(HostedInputError::MidiBendRangeUnsupported {
+                origin: origin.describe(),
+            });
+        }
         let annotation = annotate(input.format, name, value, origin).map_err(|source| {
             HostedInputError::HostParameter {
                 origin: origin.describe(),

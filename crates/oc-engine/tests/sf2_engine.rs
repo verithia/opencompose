@@ -380,6 +380,146 @@ fn the_drum_channel_plays_the_bank_128_kit_while_streaming() {
 }
 
 #[test]
+fn authored_drum_channel_plays_the_melodic_program_while_streaming() {
+    let mut font = Font::new("Channel");
+    let kick = font.add_sample(Sample::sine("kick", 44_100, 36, 880.0, 4096));
+    let melodic = font.add_sample(Sample::sine("melodic", 44_100, 60, 220.0, 4096));
+    let melodic_instrument = font.add_instrument(
+        "melodic",
+        vec![vec![
+            (generators::SAMPLE_ID, melodic as i16),
+            (generators::KEY_RANGE, sf2_builder::range(0, 127) as i16),
+        ]],
+    );
+    let kit = font.add_instrument(
+        "kit",
+        vec![vec![
+            (generators::SAMPLE_ID, kick as i16),
+            (generators::KEY_RANGE, sf2_builder::range(36, 36) as i16),
+        ]],
+    );
+    font.add_preset(
+        "melodic",
+        0,
+        0,
+        vec![vec![(generators::INSTRUMENT, melodic_instrument as i16)]],
+    );
+    font.add_preset(
+        "kit",
+        128,
+        0,
+        vec![vec![(generators::INSTRUMENT, kit as i16)]],
+    );
+    let path = font.write_temp();
+    let project = oc_dsl::parse(
+        r#"@ocp "0.2.0"
+@project "Authored drum channel"
+  tempo: 120
+@preset kit
+  source: soundfont
+  program: 0
+@track drums | preset: kit, instrument: drums/kit, ch: 3
+  @phrase hit [1:1 - 2:1]
+    C4 q mf
+"#,
+    )
+    .expect("project parses");
+    let mut events = interpret_events(&project);
+    events.sort_by_key(|event| event.time_samples);
+    assert!(
+        events.iter().any(|event| matches!(
+            event.event,
+            MidiMessage::NoteOn {
+                channel: 2,
+                note: 60,
+                ..
+            }
+        )),
+        "public ch: 3 becomes wire 2: {events:?}"
+    );
+    let preset = project
+        .presets
+        .iter()
+        .find(|preset| preset.name == "kit")
+        .expect("preset");
+    let mut source = BlockSource::new(Some(preset), &Vec::new(), &path, SAMPLE_RATE, 120.0, None)
+        .expect("streaming source builds");
+    let audio = stream_blocks(&mut source, &events, SAMPLE_RATE as usize / 2, 128);
+    let measured = dominant_frequency(&mono(&audio), f64::from(SAMPLE_RATE), 150.0, 300.0, 1.0);
+    assert!(
+        (measured - 220.0).abs() < 20.0,
+        "authored drum channel played {measured:.1} Hz instead of the melodic program"
+    );
+}
+
+#[test]
+fn pattern_preview_hit_uses_the_authored_public_channel() {
+    let mut font = Font::new("Preview");
+    let kick = font.add_sample(Sample::sine("kick", 44_100, 36, 880.0, 4096));
+    let melodic = font.add_sample(Sample::sine("melodic", 44_100, 60, 220.0, 4096));
+    let melodic_instrument = font.add_instrument(
+        "melodic",
+        vec![vec![
+            (generators::SAMPLE_ID, melodic as i16),
+            (generators::KEY_RANGE, sf2_builder::range(0, 127) as i16),
+        ]],
+    );
+    let kit = font.add_instrument(
+        "kit",
+        vec![vec![
+            (generators::SAMPLE_ID, kick as i16),
+            (generators::KEY_RANGE, sf2_builder::range(36, 36) as i16),
+        ]],
+    );
+    font.add_preset(
+        "melodic",
+        0,
+        0,
+        vec![vec![(generators::INSTRUMENT, melodic_instrument as i16)]],
+    );
+    font.add_preset(
+        "kit",
+        128,
+        0,
+        vec![vec![(generators::INSTRUMENT, kit as i16)]],
+    );
+    let path = font.write_temp();
+    let project = oc_dsl::parse(
+        r#"@ocp "0.2.0"
+@project "Preview channels"
+  tempo: 120
+@preset keys
+  source: soundfont
+  program: 0
+@pattern groove | instrument: drums/kit
+  hits:
+    kick 1:0 ff ch=3
+@track keys | preset: keys, instrument: piano/acoustic_grand
+  @phrase held [1:1 - 1:2]
+    C4 q mf
+"#,
+    )
+    .expect("project parses");
+    let mut cache = RenderCache::new();
+    cache.set_pattern_previews(true);
+    let mut plugins = std::collections::HashMap::new();
+    let _ = cache
+        .render_full(&project, &path, SAMPLE_RATE, &mut plugins)
+        .expect("render with preview");
+    let buffer = cache
+        .get_pattern_buffer("groove")
+        .expect("pattern preview buffer")
+        .to_vec();
+    let mono = mono(&buffer);
+    let low = sf2_analysis::goertzel(&mono, f64::from(SAMPLE_RATE), 55.0);
+    let high = sf2_analysis::goertzel(&mono, f64::from(SAMPLE_RATE), 880.0);
+    assert!(
+        low > high,
+        "preview hit should follow ch=3 to wire 2: 55Hz={low}, 880Hz={high}"
+    );
+}
+
+#[test]
 fn voice_stealing_keeps_rendering_inside_the_reserved_block() {
     // One zone per note, so every note-on allocates a voice: well past the cap.
     let mut player = Sf2Renderer::new(SAMPLE_RATE, &fixture()).expect("bank loads");

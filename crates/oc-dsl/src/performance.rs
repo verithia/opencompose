@@ -44,22 +44,26 @@ impl PerformanceTimeline {
     pub fn validate(&self) -> Result<(), String> {
         let mut previous = 0.0;
         for (index, event) in self.events.iter().enumerate() {
-            if !event.quarter.is_finite() || event.quarter < previous || event.channel > 15 {
+            if !event.quarter.is_finite()
+                || event.quarter < previous
+                || !oc_device_schema::midi::is_wire_channel(event.channel)
+            {
                 return Err(format!(
                     "invalid performance position/channel at event {index}"
                 ));
             }
             previous = event.quarter;
+            let seven = oc_device_schema::midi::is_seven_bit;
             let valid = match event.message {
                 ChannelCommand::NoteOn { note, velocity }
-                | ChannelCommand::NoteOff { note, velocity } => note < 128 && velocity < 128,
+                | ChannelCommand::NoteOff { note, velocity } => seven(note) && seven(velocity),
                 ChannelCommand::ControlChange { controller, value } => {
-                    controller < 128 && value < 128
+                    seven(controller) && seven(value)
                 }
-                ChannelCommand::ProgramChange { program } => program < 128,
-                ChannelCommand::PitchBend { value } => (-8192..=8191).contains(&value),
-                ChannelCommand::ChannelPressure { pressure } => pressure < 128,
-                ChannelCommand::PolyPressure { note, pressure } => note < 128 && pressure < 128,
+                ChannelCommand::ProgramChange { program } => seven(program),
+                ChannelCommand::PitchBend { value } => oc_device_schema::midi::is_pitch_bend(value),
+                ChannelCommand::ChannelPressure { pressure } => seven(pressure),
+                ChannelCommand::PolyPressure { note, pressure } => seven(note) && seven(pressure),
             };
             if !valid {
                 return Err(format!("invalid performance message at event {index}"));

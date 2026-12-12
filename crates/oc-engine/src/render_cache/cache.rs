@@ -765,7 +765,7 @@ impl RenderCache {
                     } else {
                         Vec::new()
                     };
-                    let is_drum = track.instrument.category == "drums";
+                    let is_drum = oc_dsl::instruments::is_drum_instrument(&track.instrument);
                     let (output_gain_db, output_pan) = crate::soundfont::preset_output(preset);
                     // Per-track duration: last event in this track + tail.
                     // This avoids rendering 54s of silence for a track with 3s of content.

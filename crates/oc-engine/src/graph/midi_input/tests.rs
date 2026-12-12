@@ -438,8 +438,27 @@ fn source_clock_channel_and_rename_are_preserved_by_projection() {
     let project = oc_dsl::parse(text).unwrap();
     let messages = source_events(&project, "notes", 1000).unwrap();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0], on(3000, 60));
-    assert_eq!(messages[1], off(4000, 60));
+    assert_eq!(
+        messages[0],
+        Timed {
+            at: 3000,
+            message: MidiInputMessage::NoteOn {
+                channel: 1,
+                key: 60,
+                velocity: 100,
+            },
+        }
+    );
+    assert_eq!(
+        messages[1],
+        Timed {
+            at: 4000,
+            message: MidiInputMessage::NoteOff {
+                channel: 1,
+                key: 60
+            },
+        }
+    );
     let mut renamed = project.clone();
     renamed.tracks[1].name = "renamed".into();
     let routes = vec![oc_dsl::ast::InputRoute {

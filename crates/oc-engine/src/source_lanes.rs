@@ -390,6 +390,7 @@ mod tests {
             events: Vec::new(),
             pedals: Vec::new(),
             hairpins: Vec::new(),
+            controllers: Vec::new(),
             hits: Vec::new(),
             color: None,
         });

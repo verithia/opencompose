@@ -19,7 +19,7 @@ pub(crate) fn instrument_gm_program(path: &InstrumentPath) -> Option<u8> {
 }
 
 pub(crate) fn is_drum_instrument(path: &InstrumentPath) -> bool {
-    path.category == "drums"
+    oc_dsl::instruments::is_drum_instrument(path)
 }
 
 pub(crate) fn drum_name_to_midi(name: &str) -> u8 {
@@ -74,9 +74,7 @@ pub(crate) fn lane_to_cc(param: &str) -> Option<u8> {
     })
 }
 
-pub(crate) fn is_pitch_bend_lane(param: &str) -> bool {
-    matches!(normalize_param(param).as_str(), "pitchbend" | "bend")
-}
+pub(crate) use oc_dsl::automation::is_pitch_bend_lane;
 
 pub(crate) fn is_pressure_lane(param: &str) -> bool {
     normalize_param(param) == "pressure"
@@ -88,14 +86,6 @@ pub(crate) fn normalize_param(param: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
-}
-
-pub(crate) fn pitch_bend_to_semitones(raw: i16, range: f64) -> f64 {
-    f64::from(raw) / 8192.0 * range
-}
-
-pub(crate) fn semitones_to_pitch_bend(semitones: f64, range: f64) -> i16 {
-    (semitones / range * 8192.0).round().clamp(-8192.0, 8191.0) as i16
 }
 
 pub(crate) fn midi_key_signature(sharps_flats: i8, minor: bool) -> KeySignature {

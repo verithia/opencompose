@@ -263,10 +263,122 @@ static DRUMS: Patch = Patch {
     sound: Sound::DrumKit,
 };
 
+#[derive(Clone, Copy)]
+enum SourceTemplate {
+    Audio,
+    Patch(&'static Patch),
+    Unknown,
+}
+
+/// Single owner for mapping an instrument path category to its default patch
+/// source template. Patch/source-capability queries derive from this mapping.
+fn source_template(instrument: &InstrumentPath) -> SourceTemplate {
+    match instrument.category.trim().to_ascii_lowercase().as_str() {
+        "audio" => SourceTemplate::Audio,
+        "piano" | "keys" => SourceTemplate::Patch(&KEYS),
+        "bass" => SourceTemplate::Patch(&BASS),
+        "organ" | "strings" | "pad" | "vocal" | "woodwinds" => SourceTemplate::Patch(&STRINGS),
+        "guitar" | "percussion" => SourceTemplate::Patch(&GUITAR),
+        "brass" => SourceTemplate::Patch(&BRASS),
+        "lead" | "synth" | "fx" => SourceTemplate::Patch(&LEAD),
+        "drums" | "drumkit" | "kit" => SourceTemplate::Patch(&DRUMS),
+        _ => SourceTemplate::Unknown,
+    }
+}
+
+/// True when the instrument path names a drum family, independent of preset.
+pub fn is_drum_instrument(instrument: &InstrumentPath) -> bool {
+    matches!(
+        source_template(instrument),
+        SourceTemplate::Patch(patch) if matches!(patch.sound, Sound::DrumKit)
+    )
+}
+
 /// Plugin the default patch for a bare instrument family uses, without adding
 /// it to a document. Validation needs it to know what the track will play.
 pub fn default_patch_plugin(instrument: &InstrumentPath) -> Option<&'static str> {
     patch_for(instrument).map(|patch| patch.plugin)
+}
+
+/// The default preset a bare instrument family receives without adding it to a
+/// document. Boundaries can materialize the same source when they need a preset
+/// to carry a property such as `bend_range:`.
+pub fn default_preset_definition(instrument: &InstrumentPath) -> Option<PresetDef> {
+    let patch = patch_for(instrument)?;
+    Some(PresetDef {
+        name: patch.name.to_string(),
+        source: Some("builtin".into()),
+        plugin: Some(patch.plugin.into()),
+        program: None,
+        patch: None,
+        file: None,
+        root_note: None,
+        params: params(patch),
+        effects: Vec::new(),
+        extends: None,
+        create_from: None,
+        state: None,
+        bend_range: None,
+    })
+}
+
+/// What kind of sound source a track or pattern plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    /// An audio clip host with no MIDI channel input.
+    Audio,
+    /// A built-in drum kit: MIDI notes and controllers but not pitched bends.
+    DrumKit,
+    /// The built-in pitched synth.
+    PitchedSynth,
+    /// A MIDI-only output instrument.
+    MidiOnly,
+    /// SoundFont, hosted plugin, sampler or another MIDI source.
+    MidiSource,
+}
+
+impl Patch {
+    fn source_kind(&self) -> SourceKind {
+        match self.sound {
+            Sound::DrumKit => SourceKind::DrumKit,
+            Sound::Synth(_) => SourceKind::PitchedSynth,
+        }
+    }
+}
+
+/// Classify a source from its instrument and resolved preset metadata.
+pub fn source_kind(
+    project: &Project,
+    preset_name: Option<&str>,
+    instrument: &InstrumentPath,
+) -> SourceKind {
+    let template = source_template(instrument);
+    if matches!(template, SourceTemplate::Audio) {
+        return SourceKind::Audio;
+    }
+    if instrument.is_midi_only() {
+        return SourceKind::MidiOnly;
+    }
+    if let Some(preset) =
+        preset_name.and_then(|name| crate::preset::resolve_preset(&project.presets, name).ok())
+    {
+        if let Some(plugin) = preset.plugin.as_deref() {
+            if plugin == crate::DRUMKIT_PLUGIN_ID {
+                return SourceKind::DrumKit;
+            }
+            if plugin == oc_device_schema::synth::SYNTH_PLUGIN_ID {
+                return SourceKind::PitchedSynth;
+            }
+        }
+        if preset.source.is_some() || preset.plugin.is_some() {
+            return SourceKind::MidiSource;
+        }
+    }
+    match template {
+        SourceTemplate::Audio => SourceKind::Audio,
+        SourceTemplate::Patch(patch) => patch.source_kind(),
+        SourceTemplate::Unknown => SourceKind::MidiSource,
+    }
 }
 
 /// MIDI-only sources retain score data but cannot hide an authored audio source.
@@ -394,24 +506,16 @@ pub(crate) fn track_instrument<'a>(
 
 fn known(instrument: &InstrumentPath) -> bool {
     !matches!(
-        instrument.category.trim().to_ascii_lowercase().as_str(),
-        "" | "unknown" | "audio"
+        source_template(instrument),
+        SourceTemplate::Unknown | SourceTemplate::Audio
     )
 }
 
 fn patch_for(instrument: &InstrumentPath) -> Option<&'static Patch> {
-    let category = instrument.category.trim().to_ascii_lowercase();
-    let patch = match category.as_str() {
-        "piano" | "keys" => &KEYS,
-        "bass" => &BASS,
-        "organ" | "strings" | "pad" | "vocal" | "woodwinds" => &STRINGS,
-        "guitar" | "percussion" => &GUITAR,
-        "brass" => &BRASS,
-        "lead" | "synth" | "fx" => &LEAD,
-        "drums" | "drumkit" | "kit" => &DRUMS,
-        _ => return None,
-    };
-    Some(patch)
+    match source_template(instrument) {
+        SourceTemplate::Patch(patch) => Some(patch),
+        SourceTemplate::Audio | SourceTemplate::Unknown => None,
+    }
 }
 
 /// Reuse an identical preset already in the document; otherwise add one under a
@@ -447,6 +551,7 @@ fn ensure_preset(project: &mut Project, patch: &Patch) -> String {
         extends: None,
         create_from: None,
         state: None,
+        bend_range: None,
     });
     name
 }

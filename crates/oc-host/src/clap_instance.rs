@@ -1939,7 +1939,10 @@ impl ClapInstance {
         velocity: u8,
         sample_offset: u32,
     ) -> bool {
-        if channel > 15 || key > 127 || velocity > 127 {
+        if !oc_device_schema::midi::is_wire_channel(channel)
+            || !oc_device_schema::midi::is_seven_bit(key)
+            || !oc_device_schema::midi::is_seven_bit(velocity)
+        {
             return false;
         }
         self.pending_events.push(ClapPendingEvent::Note(NoteEvent {

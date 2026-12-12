@@ -16,6 +16,8 @@ use super::{
 };
 use super::{gm, smf};
 
+mod bend;
+
 const RANK_META: u8 = 0;
 const RANK_PROGRAM: u8 = 1;
 const RANK_CONTROL: u8 = 2;
@@ -48,8 +50,13 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
             message: format!("project clock: {message}"),
         })?;
     let selected = selected_tracks(project, &options.scope)?;
-    let channels = assign_channels(project, &selected, &options.channels)?;
+    let mut channels = assign_channels(project, &selected, &options.channels)?;
+    // Overrides outside the selection can reserve channels in the allocator,
+    // but cannot supply setup or automation to the file.
+    channels.retain(|index, _| selected.binary_search(index).is_ok());
     let mut losses = LossBook::default();
+    let mut wheel_users = BTreeMap::new();
+    let mut bends = bend::plan(project, &channels, &clock, options.ppq, &mut wheel_users)?;
     let mut payloads = Vec::with_capacity(selected.len());
     let mut reports = Vec::with_capacity(selected.len());
 
@@ -68,26 +75,27 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
                 EventKind::Program(program),
             ));
         }
-        let bend_range = bend_range(track);
-        if (bend_range - 2.0).abs() > f64::EPSILON
-            && track
-                .automation()
-                .any(|lane| gm::is_pitch_bend_lane(&lane.param))
-        {
-            push_rpn_range(&mut events, &mut sequence, channel, bend_range);
-        }
+        let bend_count = if let Some(stream) = bends.remove(&index) {
+            stream.write(&mut events, &mut sequence, channel)?
+        } else {
+            0
+        };
 
         let TrackMusic {
             notes,
             pedals,
             expression,
-        } = collect_music(project, index, &clock, options.ppq, &mut losses)?;
+        } = collect_music(project, index, channel, &clock, options.ppq, &mut losses)?;
         for note in &notes {
+            // Notes can override both track and phrase channels.
+            if let Some(users) = wheel_users.get_mut(&note.channel) {
+                users.insert(index);
+            }
             events.push(PayloadEvent::new(
                 note.tick,
                 RANK_NOTE_ON,
                 &mut sequence,
-                channel,
+                note.channel,
                 EventKind::NoteOn {
                     key: note.key,
                     velocity: note.velocity,
@@ -97,44 +105,44 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
                 note.tick + note.duration,
                 RANK_NOTE_OFF,
                 &mut sequence,
-                channel,
+                note.channel,
                 EventKind::NoteOff { key: note.key },
             ));
         }
         // Track automation has final say when it shares a tick with a written
         // pedal mark, matching the renderer's insertion order.
-        for &(tick, down) in &pedals {
+        for pedal in &pedals {
             events.push(PayloadEvent::new(
-                tick,
+                pedal.tick,
                 RANK_SUSTAIN,
                 &mut sequence,
-                channel,
+                pedal.channel,
                 EventKind::Cc {
                     controller: 64,
-                    value: if down { 127 } else { 0 },
+                    value: if pedal.down { 127 } else { 0 },
                 },
             ));
         }
-        for &(tick, value) in &expression {
+        for expression in &expression {
             events.push(PayloadEvent::new(
-                tick,
+                expression.tick,
                 RANK_CONTROL,
                 &mut sequence,
-                channel,
+                expression.channel,
                 EventKind::Cc {
                     controller: 11,
-                    value,
+                    value: expression.value,
                 },
             ));
         }
-        let automation = pedals.len()
+        let automation = bend_count
+            + pedals.len()
             + expression.len()
             + collect_automation(
                 track,
                 channel,
                 &clock,
                 options.ppq,
-                bend_range,
                 &mut EventSink {
                     events: &mut events,
                     sequence: &mut sequence,
@@ -158,6 +166,15 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
         });
     }
 
+    for (channel, users) in wheel_users {
+        if users.len() > 1 {
+            losses.add(
+                LossKind::Automation,
+                users.len() - 1,
+                format!("Channel {channel} shares one pitch wheel across {} tracks. Use separate channels for independent bends.", users.len()),
+            );
+        }
+    }
     collect_selection_losses(project, &selected, &mut losses);
     collect_unplaced_pattern_losses(project, &mut losses);
 
@@ -257,49 +274,37 @@ fn selected_tracks(project: &Project, scope: &ExportScope) -> Result<Vec<usize>,
     Ok(selected)
 }
 
+fn resolve_export_channel(channel: u8, context: &str) -> Result<u8, MidiError> {
+    if oc_dsl::midi::is_channel(channel) {
+        Ok(channel)
+    } else {
+        Err(MidiError::InvalidExport {
+            message: format!(
+                "{context} channel {channel} is outside {}..={}",
+                oc_dsl::midi::CHANNEL_MIN,
+                oc_dsl::midi::CHANNEL_MAX
+            ),
+        })
+    }
+}
+
 fn assign_channels(
     project: &Project,
     selected: &[usize],
     overrides: &[ChannelAssignment],
 ) -> Result<BTreeMap<usize, u8>, MidiError> {
-    let mut assigned = BTreeMap::new();
+    let mut explicit = BTreeMap::new();
     for assignment in overrides {
         if assignment.track >= project.tracks.len() {
             return Err(MidiError::InvalidExport {
                 message: format!("channel override for missing track {}", assignment.track),
             });
         }
-        if !(1..=16).contains(&assignment.channel) {
-            return Err(MidiError::InvalidExport {
-                message: format!("channel {} is outside 1..=16", assignment.channel),
-            });
-        }
-        assigned.insert(assignment.track, assignment.channel);
+        resolve_export_channel(assignment.channel, "channel override")?;
+        explicit.insert(assignment.track, assignment.channel);
     }
-    let mut melodic = 0_usize;
-    for &index in selected {
-        if assigned.contains_key(&index) {
-            continue;
-        }
-        let channel = if gm::is_drum_instrument(&project.tracks[index].instrument) {
-            10
-        } else {
-            let channel = melodic_channel(melodic);
-            melodic += 1;
-            channel
-        };
-        assigned.insert(index, channel);
-    }
-    Ok(assigned)
-}
-
-fn melodic_channel(index: usize) -> u8 {
-    let offset = index % 15;
-    if offset < 9 {
-        offset as u8 + 1
-    } else {
-        offset as u8 + 2
-    }
+    crate::channel_plan::resolve_track_channels(project, selected, &explicit)
+        .map_err(|message| MidiError::InvalidExport { message })
 }
 
 fn track_program(track: &Track) -> Option<u8> {
@@ -321,35 +326,44 @@ fn track_program(track: &Track) -> Option<u8> {
     }
 }
 
-fn bend_range(track: &Track) -> f64 {
-    track
-        .engine_params
-        .iter()
-        .flatten()
-        .find(|(key, _)| key == "midi_bend_range")
-        .and_then(|(_, value)| value.as_f64())
-        .filter(|range| range.is_finite() && *range > 0.0)
-        .unwrap_or(2.0)
-}
-
 // ============================================================================
 // Notes
 // ============================================================================
+
+#[derive(Clone, Copy)]
+struct NoteMessage {
+    key: u8,
+    velocity: u8,
+    channel: u8,
+}
 
 struct NoteOut {
     tick: u64,
     duration: u64,
     key: u8,
     velocity: u8,
+    channel: u8,
     widened: bool,
+}
+
+struct PedalOut {
+    tick: u64,
+    down: bool,
+    channel: u8,
+}
+
+struct ExpressionOut {
+    tick: u64,
+    value: u8,
+    channel: u8,
 }
 
 #[derive(Default)]
 struct TrackMusic {
     notes: Vec<NoteOut>,
-    pedals: Vec<(u64, bool)>,
+    pedals: Vec<PedalOut>,
     /// CC11 values from a hosted phrase hairpin, already in ticks.
-    expression: Vec<(u64, u8)>,
+    expression: Vec<ExpressionOut>,
 }
 
 /// Count the content of named patterns no clip places. Such a pattern is never
@@ -390,6 +404,7 @@ fn collect_unplaced_pattern_losses(project: &Project, losses: &mut LossBook) {
 fn collect_music(
     project: &Project,
     track_index: usize,
+    track_channel: u8,
     clock: &ProjectClock,
     ppq: u16,
     losses: &mut LossBook,
@@ -398,6 +413,10 @@ fn collect_music(
     let project_swing = project.properties.swing;
     let mut music = TrackMusic::default();
     for phrase in &track.phrases {
+        let phrase_channel = resolve_export_channel(
+            phrase.channel.unwrap_or(track_channel),
+            &format!("phrase '{}'", phrase.name),
+        )?;
         let first_note = music.notes.len();
         let offset = phrase
             .time_range
@@ -417,6 +436,8 @@ fn collect_music(
             if note.articulation.is_some() {
                 losses.add(LossKind::Articulation, 1, "articulations");
             }
+            let note_channel =
+                resolve_export_channel(note.channel.unwrap_or(phrase_channel), "phrase note")?;
             let segments =
                 oc_dsl::ornament::segments(note, project.properties.key, note_duration(note))
                     .map_err(|message| MidiError::InvalidExport { message })?;
@@ -437,16 +458,18 @@ fn collect_music(
                             project.properties.swing_subdivision,
                         ),
                     segment.duration_quarters,
-                    segment
-                        .pitch
-                        .checked_to_midi()
-                        .ok_or_else(|| MidiError::InvalidExport {
-                            message: format!(
-                                "pitch {} is outside MIDI 0..127",
-                                segment.pitch.to_text()
-                            ),
+                    NoteMessage {
+                        key: segment.pitch.checked_to_midi().ok_or_else(|| {
+                            MidiError::InvalidExport {
+                                message: format!(
+                                    "pitch {} is outside MIDI 0..127",
+                                    segment.pitch.to_text()
+                                ),
+                            }
                         })?,
-                    velocity,
+                        velocity,
+                        channel: note_channel,
+                    },
                     None,
                 )?;
             }
@@ -456,9 +479,11 @@ fn collect_music(
                 .map_err(|message| MidiError::InvalidExport { message })?
             {
                 for (quarter, value) in expansion.expression_points() {
-                    music
-                        .expression
-                        .push(((quarter * f64::from(ppq)).round() as u64, value));
+                    music.expression.push(ExpressionOut {
+                        tick: (quarter * f64::from(ppq)).round() as u64,
+                        value,
+                        channel: phrase_channel,
+                    });
                 }
             }
         }
@@ -481,6 +506,7 @@ fn collect_music(
                 ppq,
                 &music.notes[first_note..],
                 phrase_end,
+                phrase_channel,
                 &mut music.pedals,
             )?;
         }
@@ -488,10 +514,10 @@ fn collect_music(
     for pattern in &track.patterns {
         collect_drum_pattern(
             pattern,
+            track_channel,
             clock,
             ppq,
-            project_swing,
-            project.properties.swing_subdivision,
+            &project.properties,
             &mut music.notes,
             losses,
         )?;
@@ -513,6 +539,7 @@ fn collect_music(
             collect_pattern_def(
                 pattern,
                 window,
+                track_channel,
                 ppq,
                 project.properties.key,
                 &mut music,
@@ -531,6 +558,7 @@ fn collect_music(
                 swing: pattern.swing.or(project_swing),
                 subdivision: project.properties.swing_subdivision,
             },
+            track_channel,
             ppq,
             project.properties.key,
             &mut music,
@@ -543,10 +571,10 @@ fn collect_music(
 
 fn collect_drum_pattern(
     pattern: &Pattern,
+    track_channel: u8,
     clock: &ProjectClock,
     ppq: u16,
-    swing: Option<f64>,
-    subdivision: oc_dsl::ast::SwingSubdivision,
+    properties: &ProjectProperties,
     notes: &mut Vec<NoteOut>,
     losses: &mut LossBook,
 ) -> Result<(), MidiError> {
@@ -571,8 +599,9 @@ fn collect_drum_pattern(
         let repeat_offset = quarter_at(clock, &BarBeat::new(bar, 1, 0))? - first_start;
         for hit in &pattern.hits {
             let written = start + repeat_offset + hit.written_quarters();
-            let beat =
-                written + swing_offset_quarters(written, swing, subdivision) + hit_offset(hit);
+            let beat = written
+                + swing_offset_quarters(written, properties.swing, properties.swing_subdivision)
+                + hit_offset(hit);
             let beat = if beat < 0.0 { 0.0 } else { beat };
             let key = hit_value(hit, "midi_note")
                 .map(|value| value as u8)
@@ -585,7 +614,20 @@ fn collect_drum_pattern(
             let duration = performance_gate_quarters(&hit.modifiers)
                 .map_err(|message| MidiError::InvalidExport { message })?
                 .unwrap_or(0.125);
-            push_note(notes, ppq, beat, duration, key, velocity, None)?;
+            let hit_channel =
+                resolve_export_channel(hit.channel.unwrap_or(track_channel), "drum hit")?;
+            push_note(
+                notes,
+                ppq,
+                beat,
+                duration,
+                NoteMessage {
+                    key,
+                    velocity,
+                    channel: hit_channel,
+                },
+                None,
+            )?;
             if hit.articulation.is_some() {
                 losses.add(LossKind::Articulation, 1, "drum articulations");
             }
@@ -619,15 +661,13 @@ impl ClipWindow {
 
 /// Push every rendered start of one content beat, returning how many were
 /// written. Zero means the placement hides the event before its first play.
-#[allow(clippy::too_many_arguments)]
 fn push_occurrences(
     window: &ClipWindow,
     content_beat: f64,
     ppq: u16,
     delay: f64,
     duration: f64,
-    key: u8,
-    velocity: u8,
+    note: NoteMessage,
     notes: &mut Vec<NoteOut>,
 ) -> Result<usize, MidiError> {
     // A looped placement may not render more repeats than a whole song holds.
@@ -650,8 +690,7 @@ fn push_occurrences(
             ppq,
             beat,
             window.duration(beat, duration),
-            key,
-            velocity,
+            note,
             Some(window),
         )? {
             emitted += 1;
@@ -663,6 +702,7 @@ fn push_occurrences(
 fn collect_pattern_def(
     pattern: &PatternDef,
     window: ClipWindow,
+    track_channel: u8,
     ppq: u16,
     project_key: Option<KeySignature>,
     music: &mut TrackMusic,
@@ -687,6 +727,10 @@ fn collect_pattern_def(
             .velocity
             .or_else(|| note.dynamics.map(|dynamics| dynamics.to_velocity()))
             .unwrap_or(80);
+        let note_channel = resolve_export_channel(
+            note.channel.unwrap_or(track_channel),
+            &format!("pattern '{}' note", pattern.name),
+        )?;
         let mut emitted = 0;
         for segment in segments {
             let midi_key = crate::interpret::transpose_pattern_note(
@@ -707,8 +751,11 @@ fn collect_pattern_def(
                 ppq,
                 0.0,
                 segment.duration_quarters,
-                midi_key,
-                velocity,
+                NoteMessage {
+                    key: midi_key,
+                    velocity,
+                    channel: note_channel,
+                },
                 &mut music.notes,
             )?;
         }
@@ -734,14 +781,21 @@ fn collect_pattern_def(
             .map_err(|message| MidiError::InvalidExport { message })?
             .unwrap_or(0.125);
         let delay = hit_offset(hit);
+        let hit_channel = resolve_export_channel(
+            hit.channel.unwrap_or(track_channel),
+            &format!("pattern '{}' hit", pattern.name),
+        )?;
         let emitted = push_occurrences(
             &window,
             content_beat,
             ppq,
             delay,
             duration,
-            key,
-            velocity,
+            NoteMessage {
+                key,
+                velocity,
+                channel: hit_channel,
+            },
             &mut music.notes,
         )?;
         if emitted == 0 {
@@ -761,6 +815,7 @@ fn collect_pattern_def(
         ppq,
         &music.notes[first_note..],
         None,
+        track_channel,
         &mut music.pedals,
     )
 }
@@ -771,7 +826,8 @@ fn collect_written_pedals(
     ppq: u16,
     notes: &[NoteOut],
     phrase_end: Option<f64>,
-    out: &mut Vec<(u64, bool)>,
+    channel: u8,
+    out: &mut Vec<PedalOut>,
 ) -> Result<(), MidiError> {
     if pedals.is_empty() {
         return Ok(());
@@ -795,12 +851,19 @@ fn collect_written_pedals(
         }
         let tick = tick_at(beat);
         if clip_end.is_none_or(|end| tick < end) {
-            out.push((tick, down));
+            out.push(PedalOut {
+                tick,
+                down,
+                channel,
+            });
         }
     }
     let marks = &mut out[first_mark..];
-    marks.sort_by_key(|&(tick, _)| tick);
-    if let Some(&(last_down, true)) = marks.last() {
+    marks.sort_by_key(|mark| mark.tick);
+    if let Some(last) = marks.last()
+        && last.down
+    {
+        let last_down = last.tick;
         let release = notes
             .iter()
             .map(|note| note.tick.saturating_add(note.duration))
@@ -808,7 +871,11 @@ fn collect_written_pedals(
             .unwrap_or(0)
             .max(phrase_end.map_or(0, tick_at))
             .max(last_down);
-        out.push((release, false));
+        out.push(PedalOut {
+            tick: release,
+            down: false,
+            channel,
+        });
     }
     Ok(())
 }
@@ -818,8 +885,7 @@ fn push_note(
     ppq: u16,
     start_quarter: f64,
     duration_quarter: f64,
-    key: u8,
-    velocity: u8,
+    note: NoteMessage,
     window: Option<&ClipWindow>,
 ) -> Result<bool, MidiError> {
     if !start_quarter.is_finite() || start_quarter < 0.0 || !duration_quarter.is_finite() {
@@ -846,8 +912,9 @@ fn push_note(
     notes.push(NoteOut {
         tick,
         duration,
-        key: key.min(127),
-        velocity: velocity.clamp(1, 127),
+        key: note.key.min(127),
+        velocity: note.velocity.clamp(1, 127),
+        channel: note.channel,
         widened,
     });
     Ok(true)
@@ -898,20 +965,18 @@ fn collect_automation(
     channel: u8,
     clock: &ProjectClock,
     ppq: u16,
-    bend_range: f64,
     sink: &mut EventSink<'_>,
 ) -> Result<usize, MidiError> {
     let mut written = 0;
     for lane in track.automation() {
-        if lane.effect_lane().is_some() {
+        if lane.muted || lane.effect_lane().is_some() || gm::is_pitch_bend_lane(&lane.param) {
             continue;
         }
         if let Some(controller) = gm::lane_to_cc(&lane.param) {
-            for point in &lane.points {
+            for (tick, point) in lane_ticks(clock, lane, ppq)? {
                 let Some(value) = param_to_cc(&point.value) else {
                     continue;
                 };
-                let tick = lane_tick(clock, lane, &point.position, ppq)?;
                 sink.events.push(PayloadEvent::new(
                     tick,
                     if controller == 64 {
@@ -927,29 +992,11 @@ fn collect_automation(
             }
             continue;
         }
-        if gm::is_pitch_bend_lane(&lane.param) {
-            for point in &lane.points {
-                let Some(semitones) = point.value.as_f64() else {
-                    continue;
-                };
-                let tick = lane_tick(clock, lane, &point.position, ppq)?;
-                sink.events.push(PayloadEvent::new(
-                    tick,
-                    RANK_CONTROL,
-                    sink.sequence,
-                    channel,
-                    EventKind::Bend(gm::semitones_to_pitch_bend(semitones, bend_range)),
-                ));
-                written += 1;
-            }
-            continue;
-        }
         if gm::is_pressure_lane(&lane.param) {
-            for point in &lane.points {
+            for (tick, point) in lane_ticks(clock, lane, ppq)? {
                 let Some(value) = param_to_normalized(&point.value) else {
                     continue;
                 };
-                let tick = lane_tick(clock, lane, &point.position, ppq)?;
                 sink.events.push(PayloadEvent::new(
                     tick,
                     RANK_CONTROL,
@@ -972,32 +1019,18 @@ fn collect_automation(
     Ok(written)
 }
 
-fn lane_tick(
+fn lane_ticks<'a>(
     clock: &ProjectClock,
-    lane: &AutomationLane,
-    position: &BarBeat,
+    lane: &'a AutomationLane,
     ppq: u16,
-) -> Result<u64, MidiError> {
-    let quarter = if lane.ppq == 0 {
-        clock.quarter_notes_at(position)
-    } else {
-        clock.quarter_notes_at_ppq(position, lane.ppq)
-    }
+) -> Result<impl Iterator<Item = (u64, &'a AutomationPoint)>, MidiError> {
+    let points = crate::interpret::effective_lane_points(lane, |position| {
+        oc_dsl::automation::lane_quarter(clock, lane, position)
+    })
     .map_err(|message| MidiError::InvalidExport { message })?;
-    Ok((quarter * f64::from(ppq)).round().max(0.0) as u64)
-}
-
-fn push_rpn_range(events: &mut Vec<PayloadEvent>, sequence: &mut usize, channel: u8, range: f64) {
-    let range = range.round().clamp(1.0, 127.0) as u8;
-    for (controller, value) in [(101, 0), (100, 0), (6, range), (101, 127), (100, 127)] {
-        events.push(PayloadEvent::new(
-            0,
-            RANK_CONTROL,
-            sequence,
-            channel,
-            EventKind::Cc { controller, value },
-        ));
-    }
+    Ok(points
+        .into_iter()
+        .map(move |(quarter, point)| ((quarter * f64::from(ppq)).round().max(0.0) as u64, point)))
 }
 
 fn param_to_cc(value: &ParamValue) -> Option<u8> {
@@ -1339,7 +1372,7 @@ fn encode_track<'a>(
 }
 
 fn to_midly(kind: EventKind, channel: u8) -> Result<TrackEventKind<'static>, MidiError> {
-    let channel = u4_value(channel)?;
+    let channel = u4_channel(channel)?;
     Ok(match kind {
         EventKind::Tempo(micros) => TrackEventKind::Meta(MetaMessage::Tempo(u24_value(micros)?)),
         EventKind::TimeSignature(numerator, denominator) => {
@@ -1400,13 +1433,15 @@ fn delta_u28(delta: u64) -> Result<midly::num::u28, MidiError> {
     })
 }
 
-fn u4_value(value: u8) -> Result<midly::num::u4, MidiError> {
-    if !(1..=16).contains(&value) {
-        return Err(MidiError::InvalidExport {
-            message: format!("channel {value} is invalid"),
-        });
-    }
-    midly::num::u4::try_from(value.saturating_sub(1)).ok_or_else(|| MidiError::InvalidExport {
+fn u4_channel(channel: u8) -> Result<midly::num::u4, MidiError> {
+    let wire = oc_dsl::midi::channel_to_wire(channel).ok_or_else(|| MidiError::InvalidExport {
+        message: format!(
+            "channel {channel} is outside {}..={}",
+            oc_dsl::midi::CHANNEL_MIN,
+            oc_dsl::midi::CHANNEL_MAX
+        ),
+    })?;
+    midly::num::u4::try_from(wire).ok_or_else(|| MidiError::InvalidExport {
         message: "invalid MIDI channel".into(),
     })
 }

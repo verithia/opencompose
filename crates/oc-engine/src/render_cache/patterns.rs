@@ -58,11 +58,15 @@ impl RenderCache {
             // Assign unique channels per pattern to avoid instrument conflicts.
             // Channel 9 is reserved for drums (GM standard).
             // Non-drum patterns get channels 0-8, 10-15 (skipping 9).
-            let channel: u8 = if pattern.instrument.category == "drums" {
-                9
+            let channel: u8 = if oc_dsl::instruments::is_drum_instrument(&pattern.instrument) {
+                oc_dsl::midi::DRUM_WIRE_CHANNEL
             } else {
                 let ch = pat_idx % 15;
-                if ch >= 9 { (ch + 1) as u8 } else { ch as u8 }
+                if ch >= oc_dsl::midi::DRUM_WIRE_CHANNEL as usize {
+                    (ch + 1) as u8
+                } else {
+                    ch as u8
+                }
             };
 
             // Send program change for this pattern's instrument
@@ -78,6 +82,12 @@ impl RenderCache {
                 let velocity = ev
                     .velocity
                     .unwrap_or_else(|| ev.dynamics.map(|d| d.to_velocity()).unwrap_or(80));
+                let note_channel = ev
+                    .channel
+                    .map(interpret::public_to_wire_channel)
+                    .transpose()
+                    .map_err(|error| format!("pattern '{}': {error}", pattern.name))?
+                    .unwrap_or(channel);
                 let note =
                     crate::interpret::transpose_pattern_note(ev.pitch.to_midi(), pattern.transpose);
                 let note_on = crate::interpret::beats_to_samples(ev.start_beat, tempo, sample_rate);
@@ -89,7 +99,7 @@ impl RenderCache {
                 events.push(MidiEvent {
                     time_samples: note_on,
                     event: MidiMessage::NoteOn {
-                        channel,
+                        channel: note_channel,
                         note,
                         velocity,
                     },
@@ -97,7 +107,10 @@ impl RenderCache {
                 });
                 events.push(MidiEvent {
                     time_samples: note_off,
-                    event: MidiMessage::NoteOff { channel, note },
+                    event: MidiMessage::NoteOff {
+                        channel: note_channel,
+                        note,
+                    },
                     track_index: 0,
                 });
             }
@@ -107,13 +120,19 @@ impl RenderCache {
                 let vel = hit
                     .velocity
                     .unwrap_or_else(|| hit.dynamics.map(|d| d.to_velocity()).unwrap_or(100));
+                let hit_channel = hit
+                    .channel
+                    .map(interpret::public_to_wire_channel)
+                    .transpose()
+                    .map_err(|error| format!("pattern '{}': {error}", pattern.name))?
+                    .unwrap_or(channel);
                 let hit_beat = hit.written_quarters();
                 let on = crate::interpret::beats_to_samples(hit_beat, tempo, sample_rate);
                 let off = crate::interpret::beats_to_samples(hit_beat + 0.125, tempo, sample_rate);
                 events.push(MidiEvent {
                     time_samples: on,
                     event: MidiMessage::NoteOn {
-                        channel: 9,
+                        channel: hit_channel,
                         note,
                         velocity: vel,
                     },
@@ -121,7 +140,10 @@ impl RenderCache {
                 });
                 events.push(MidiEvent {
                     time_samples: off,
-                    event: MidiMessage::NoteOff { channel: 9, note },
+                    event: MidiMessage::NoteOff {
+                        channel: hit_channel,
+                        note,
+                    },
                     track_index: 0,
                 });
             }
