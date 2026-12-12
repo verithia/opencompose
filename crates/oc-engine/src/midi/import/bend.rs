@@ -101,7 +101,48 @@ pub(super) struct BendInput {
 struct Stream {
     state: ChannelBend,
     receivers: BTreeSet<usize>,
-    last: Option<(u64, usize)>,
+    writes: TickWrites,
+}
+
+#[derive(Default)]
+struct TickWrites {
+    tick: u64,
+    parameter: Option<usize>,
+    pitch: Option<usize>,
+}
+
+impl TickWrites {
+    /// Independent parameter selection and wheel changes commute. A data
+    /// entry that actually changes sensitivity touches both kinds of state.
+    fn record(
+        &mut self,
+        tick: u64,
+        channel: u8,
+        source: usize,
+        command: &Command,
+        changes_range: bool,
+    ) -> Result<(), MidiError> {
+        if self.tick != tick {
+            *self = Self {
+                tick,
+                ..Default::default()
+            };
+        }
+        let conflicts = |owner: &mut Option<usize>| *owner.get_or_insert(source) != source;
+        if (matches!(command, Command::Control(..)) && conflicts(&mut self.parameter))
+            || ((changes_range || matches!(command, Command::Wheel(_)))
+                && conflicts(&mut self.pitch))
+        {
+            return Err(invalid_event(
+                0,
+                format!(
+                    "Ambiguous simultaneous pitch commands on channel {} at tick {tick}. Place the commands in one SMF track.",
+                    channel + 1
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Parallel tracks address the same MIDI channels. Sequential tracks start
@@ -142,39 +183,37 @@ pub(super) fn resolve(
     {
         progress.check()?;
         let stream = streams.entry(key(source_track, channel)).or_default();
-        if stream
-            .last
-            .is_some_and(|(time, source)| time == tick && source != source_track)
-        {
-            return Err(invalid_event(
-                0,
-                format!(
-                    "Ambiguous simultaneous pitch commands on channel {} at tick {tick}. Place the commands in one SMF track.",
-                    channel + 1
-                ),
-            ));
-        }
-        stream.last = Some((tick, source_track));
         if !parallel {
             stream.receivers.insert(source_track);
         }
         let state = &mut stream.state;
+        let before = state.range();
         let derived = match command {
             Command::Wheel(wheel) => {
                 state.wheel = wheel;
                 false
             }
             Command::Control(controller, value) => {
-                if !state.control(tick, controller, value, &mut tracks[source_track], warnings) {
-                    continue;
-                }
-                true
+                state.control(tick, controller, value, &mut tracks[source_track], warnings)
             }
         };
+        stream.writes.record(
+            tick,
+            channel,
+            source_track,
+            &command,
+            state.range() != before,
+        )?;
+        if !derived && matches!(command, Command::Control(..)) {
+            continue;
+        }
         // A wheel-only stream stays with the first wheel's source.
         if stream.receivers.is_empty() {
             stream.receivers.insert(source_track);
         }
+        // The scanner has already charged the source controller or wheel.
+        // Only a new point on an additional track consumes extra budget.
+        let mut source_credit = true;
         for &receiver in &stream.receivers {
             progress.check()?;
             let bends = &mut tracks[receiver].bends;
@@ -185,6 +224,8 @@ pub(super) fn resolve(
                 .is_some_and(|last| last.derived && last.tick == tick && last.channel == channel)
             {
                 bends.pop();
+            } else if source_credit {
+                source_credit = false;
             } else {
                 progress.charge_output(1, 0)?;
             }

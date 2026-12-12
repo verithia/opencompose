@@ -55,7 +55,8 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
     // but cannot supply setup or automation to the file.
     channels.retain(|index, _| selected.binary_search(index).is_ok());
     let mut losses = LossBook::default();
-    let mut bends = bend::plan(project, &channels, &clock, options.ppq, &mut losses)?;
+    let mut wheel_users = BTreeMap::new();
+    let mut bends = bend::plan(project, &channels, &clock, options.ppq, &mut wheel_users)?;
     let mut payloads = Vec::with_capacity(selected.len());
     let mut reports = Vec::with_capacity(selected.len());
 
@@ -86,6 +87,10 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
             expression,
         } = collect_music(project, index, channel, &clock, options.ppq, &mut losses)?;
         for note in &notes {
+            // Notes can override both track and phrase channels.
+            if let Some(users) = wheel_users.get_mut(&note.channel) {
+                users.insert(index);
+            }
             events.push(PayloadEvent::new(
                 note.tick,
                 RANK_NOTE_ON,
@@ -161,6 +166,15 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
         });
     }
 
+    for (channel, users) in wheel_users {
+        if users.len() > 1 {
+            losses.add(
+                LossKind::Automation,
+                users.len() - 1,
+                format!("Channel {channel} shares one pitch wheel across {} tracks. Use separate channels for independent bends.", users.len()),
+            );
+        }
+    }
     collect_selection_losses(project, &selected, &mut losses);
     collect_unplaced_pattern_losses(project, &mut losses);
 

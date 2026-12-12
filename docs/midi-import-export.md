@@ -42,7 +42,8 @@ Format 1 tracks share the same channel state. A range change in one track
 affects later bends in any track on that channel. Commands at the same tick
 keep their order within a track. Put simultaneous pitch commands for one
 channel in the same track. Import refuses them across tracks because their
-order is ambiguous. Format 2 sequences have independent channel state.
+order is ambiguous. Selecting an unrelated NRPN can coincide with a wheel
+change on another track. Format 2 sequences have independent channel state.
 
 Choose **Split by channel** to preserve independent bends. One combined lane
 cannot reproduce two channel states. Import warns even when only one of the
@@ -74,8 +75,10 @@ The dialog proposes a mapping, and you can change any part of it:
 An append starts after the target track's last written content: the end of a
 phrase, the end of a clip or the written bars of a pattern, whichever is
 latest. This boundary can fall between 480 PPQ ticks. Notes and automation
-use the same offset after the file's timing conversion. Every unit that
-lands on the same track starts at the same point, so the parts of a multi-track
+use the same offset after the file's timing conversion. If a shifted position
+exceeds the document's fraction limits, import refuses the append and leaves
+the project unchanged. Every unit that lands on the same track starts at the
+same point, so the parts of a multi-track
 file stay in sync. The appended material is one undo entry, and the existing
 content is not touched.
 
@@ -129,7 +132,8 @@ the loss list described below.
   the widest active range, rounding up fractional cents for RPN 0. The default
   ±2 needs no setup. Wheel values preserve intervals within wheel resolution.
   The original sensitivity changes are lost. The report flags tracks sharing a
-  wheel. Conflicting bends at the same tick on different tracks require
+  wheel, including notes routed there by a phrase or note override.
+  Conflicting bends at the same tick on different tracks require
   separate channels.
 - Tempo, meter and key changes at their ticks.
 

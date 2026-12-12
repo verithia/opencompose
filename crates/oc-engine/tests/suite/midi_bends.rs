@@ -865,3 +865,186 @@ fn rendered_mpe_member_interval_matches_the_authored_bend() {
     let cents = 1200.0 * (frequency("6st") / frequency("0ct")).log2();
     assert!((cents - 600.0).abs() < 1.0, "{cents} cents");
 }
+
+#[test]
+fn append_refuses_an_unserializable_residual_without_changing_the_project() {
+    let file = smf_bytes(
+        Format::SingleTrack,
+        480,
+        vec![vec![
+            (0, note_on(0, 60, 90)),
+            (1, bend(0, 4096)),
+            (480, note_off(0, 60)),
+            (480, end_of_track()),
+        ]],
+    );
+    for denominator in [2173, 2083] {
+        let base = parsed_project(&format!(
+            "@project\n@track t | instrument: synth/lead\n  @phrase intro [1:1 - 1:2+1/{denominator}q]\n    C4 q\n"
+        ));
+        let original = base.clone();
+        let result = import_smf(&file, None, &append_first(), Some(&base));
+        assert_eq!(base, original);
+        if denominator == 2173 {
+            assert!(matches!(result, Err(MidiError::InvalidEvent { .. })));
+        } else {
+            let project = result.unwrap().project;
+            let reopened = parsed_project(&oc_dsl::serialize(&project));
+            let anchor = &lane(&reopened.tracks[0], "pitch_bend").points[0].position;
+            let exact = anchor.exact().unwrap().musical;
+            assert_eq!((exact.numerator(), exact.denominator()), (2563, 999840));
+        }
+    }
+}
+
+#[test]
+fn parallel_nrpn_selection_does_not_conflict_with_a_wheel() {
+    let controls = vec![
+        (0, cc(0, 99, 2)),
+        (0, cc(0, 98, 9)),
+        (0, cc(0, 6, 12)),
+        (480, end_of_track()),
+    ];
+    let notes = vec![
+        (0, note_on(0, 60, 90)),
+        (0, bend(0, 4096)),
+        (480, note_off(0, 60)),
+        (480, end_of_track()),
+    ];
+    for tracks in [vec![controls.clone(), notes.clone()], vec![notes, controls]] {
+        let result = import(&smf_bytes(Format::Parallel, 480, tracks));
+        assert_receivers(&result.project, 0, 2.0, &[1.0]);
+        for kind in ["cc_99", "cc_98", "cc_6"] {
+            assert!(
+                result
+                    .summary
+                    .tracks
+                    .iter()
+                    .flat_map(|t| &t.ignored)
+                    .any(|item| item.kind == kind && item.count == 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn charge_only_additional_shared_channel_wheel_copies() {
+    use oc_engine::midi::{ImportLimit, ImportLimits, import_smf_with_limits};
+    let notes = vec![
+        (0, note_on(0, 60, 90)),
+        (120, bend(0, 4096)),
+        (480, note_off(0, 60)),
+        (480, end_of_track()),
+    ];
+    let single = smf_bytes(Format::SingleTrack, 480, vec![notes.clone()]);
+    let parallel = smf_bytes(
+        Format::Parallel,
+        480,
+        vec![
+            notes,
+            vec![
+                (0, note_on(0, 64, 90)),
+                (480, note_off(0, 64)),
+                (480, end_of_track()),
+            ],
+        ],
+    );
+    let limited = |data: &[u8], max_output_events| {
+        import_smf_with_limits(
+            data,
+            None,
+            &Default::default(),
+            None,
+            &ImportLimits {
+                max_output_events,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(limited(&single, 2).is_ok());
+    assert!(limited(&parallel, 4).is_ok());
+    assert!(matches!(
+        limited(&parallel, 3),
+        Err(MidiError::LimitExceeded {
+            kind: ImportLimit::OutputEvents,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn export_detects_cross_track_wheel_sharing_on_note_and_phrase_overrides() {
+    for (phrase, note, shared) in [
+        ("", " ch=1", true),
+        (" | ch: 1", "", true),
+        (" | ch: 1", " ch=3", false),
+    ] {
+        let project = parsed_project(&format!(
+            r#"@project
+@preset p | source: builtin, plugin: "builtin.open_synth", bend_range: 12
+@track a | preset: p, instrument: synth/lead, ch: 1
+  @phrase first [1:1 - 1:2]
+    C4 q
+  automation: pitch_bend {{1:1=50ct}}
+@track b | instrument: synth/lead, ch: 2
+  @phrase second [1:1 - 1:2]{phrase}
+    D4 q{note}
+"#
+        ));
+        let options = ExportOptions::default();
+        let file = export_smf(&project, &options).unwrap();
+        assert_eq!(
+            file.report
+                .losses
+                .iter()
+                .any(|item| item.kind == LossKind::Automation),
+            shared
+        );
+        let mut attacks = Vec::new();
+        let mut releases = Vec::new();
+        for (_, channel, message) in wire_events(&project, &options) {
+            match message {
+                MidiMessage::NoteOn { key, .. } => attacks.push((key.as_int(), channel)),
+                MidiMessage::NoteOff { key, .. } => releases.push((key.as_int(), channel)),
+                MidiMessage::Controller { .. } | MidiMessage::ProgramChange { .. } => {
+                    assert!(channel < 2)
+                }
+                MidiMessage::PitchBend { .. } => assert_eq!(channel, 0),
+                _ => {}
+            }
+        }
+        assert_eq!(attacks, [(60, 0), (62, if shared { 0 } else { 2 })]);
+        assert_eq!(releases, attacks);
+    }
+}
+
+#[test]
+fn default_channel_mpe_append_keeps_track_wheels_and_member_notes_distinct() {
+    let base = parsed_project(
+        "@project\n  mpe: {lower: 2-16, bend_range: 48}\n@preset p | source: builtin, plugin: \"builtin.open_synth\", bend_range: 12\n@track t | instrument: synth/lead, preset: p\n  @phrase intro [1:1 - 1:2]\n    C4 q\n  automation: pitch_bend {1:1=-8st}\n",
+    );
+    let project = import_smf(&wheel_file(Some(3)), None, &append_first(), Some(&base))
+        .unwrap()
+        .project;
+    let reopened = parsed_project(&oc_dsl::serialize(&project));
+    let mut notes = Vec::new();
+    let mut releases = Vec::new();
+    let mut wheels = Vec::new();
+    for event in try_interpret(&reopened, &Default::default()).unwrap() {
+        match event.event {
+            Interpreted::NoteOn { channel, note, .. } => notes.push((channel, note)),
+            Interpreted::NoteOff { channel, note } => releases.push((channel, note)),
+            Interpreted::PitchBend { channel, value } => wheels.push((channel, value)),
+            _ => {}
+        }
+    }
+    assert_eq!(notes, [(1, 60), (1, 62)]);
+    assert_eq!(notes, releases);
+    // Track wheels still target the track channel. These values alone do
+    // not establish an audible interval on an automatically chosen member.
+    assert_eq!(wheels.len(), 3);
+    for ((channel, value), expected) in wheels.into_iter().zip([-8.0, 1.5, -1.5]) {
+        assert_eq!(channel, 0);
+        assert_pitch(value, 48.0, expected);
+    }
+}

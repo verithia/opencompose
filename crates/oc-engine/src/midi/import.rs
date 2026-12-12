@@ -9,7 +9,7 @@ use oc_dsl::ast::*;
 use oc_dsl::controller::BendInterval;
 use oc_dsl::position::{ExactMeterMap, Position};
 use oc_dsl::timing::ProjectClock;
-use oc_dsl::units::{MAX_PARSE_DENOMINATOR, Rational};
+use oc_dsl::units::{MAX_COEFFICIENT, MAX_PARSE_DENOMINATOR, Rational};
 
 use super::{
     IgnoredEvent, ImportOptions, ImportResult, ImportStage, ImportSummary, ImportTrackSummary,
@@ -43,6 +43,18 @@ fn exact_project_position(
     let (bar, beat, residual) = meters
         .bar_beat_floor(quarter)
         .map_err(|message| invalid_event(offset, message))?;
+    // Two individually valid positions can add to a fraction that the
+    // canonical bar:beat residual cannot express in a saved project.
+    if residual.denominator() > MAX_PARSE_DENOMINATOR || residual.numerator() > MAX_COEFFICIENT {
+        return Err(invalid_event(
+            offset,
+            format!(
+                "MIDI point at {bar}:{beat}+{}/{}q exceeds the saved position limits. Choose a different append boundary.",
+                residual.numerator(),
+                residual.denominator()
+            ),
+        ));
+    }
     if residual.is_zero() {
         Ok(Position::new(bar, beat, 0))
     } else {

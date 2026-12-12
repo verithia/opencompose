@@ -16,7 +16,7 @@ pub(super) fn plan(
     channels: &BTreeMap<usize, u8>,
     clock: &ProjectClock,
     ppq: u16,
-    losses: &mut LossBook,
+    wheel_users: &mut BTreeMap<u8, BTreeSet<usize>>,
 ) -> Result<BTreeMap<usize, ChannelBends>, MidiError> {
     let mut streams = BTreeMap::new();
     for (&index, &channel) in channels {
@@ -37,6 +37,7 @@ pub(super) fn plan(
                     range,
                     points: Vec::new(),
                 });
+                wheel_users.entry(channel).or_default().insert(index);
                 stream.range = stream.range.max(range);
                 stream.points.push((tick, index, interval));
             }
@@ -44,10 +45,7 @@ pub(super) fn plan(
     }
     let mut by_track = BTreeMap::new();
     for (channel, mut stream) in streams {
-        let tracks = channels.values().filter(|&&ch| ch == channel).count();
-        if tracks > 1 {
-            losses.add(LossKind::Automation, tracks - 1,
-                format!("Channel {channel} shares one pitch wheel across {tracks} tracks. Use separate channels for independent bends."));
+        if wheel_users[&channel].len() > 1 {
             stream.points.sort_by_key(|&(tick, _, _)| tick);
             for group in stream.points.chunk_by(|a, b| a.0 == b.0) {
                 let (tick, first, value) = group[0];
