@@ -1,0 +1,498 @@
+//! Session snapshots can carry IDs from any revision. Validate links before
+//! exposing them to editors or resolving a name for the canonical writer.
+use super::*;
+use crate::{ast::PitchBendValue, midi};
+use std::collections::{HashMap, HashSet};
+
+pub(super) type Check = Result<(), &'static str>;
+
+#[derive(Default)]
+struct Ids(HashSet<u64>);
+impl Ids {
+    fn add(&mut self, id: u64) -> Check {
+        self.0
+            .insert(id)
+            .then_some(())
+            .ok_or("duplicate object identity")
+    }
+}
+
+fn name(n: &str) -> Check {
+    if n.is_empty() || n.chars().any(char::is_control) {
+        return Err("invalid name");
+    }
+    Ok(())
+}
+fn output(s: &OutputSelector) -> Check {
+    if let OutputSelector::Port(n) = s {
+        name(n)?;
+    }
+    if matches!(s, OutputSelector::Output(0)) {
+        return Err("zero output number");
+    }
+    Ok(())
+}
+
+fn check_parameter(key: &ParameterIdentity) -> Check {
+    let token = key.canonical_text();
+    // The line scanner terminates a bare token at a comment. Inside a
+    // quoted hosted label the same characters are ordinary display text.
+    if (!key.is_hosted() && token.contains("//"))
+        || crate::address::parameter_identity(&token).as_ref().ok() != Some(key)
+    {
+        return Err("invalid parameter identity");
+    }
+    Ok(())
+}
+
+fn check_parameters(parameters: &[(ParameterIdentity, Value)], lengths: &LengthSpellings) -> Check {
+    let mut names = HashSet::new();
+    for (key, value) in parameters {
+        check_parameter(key)?;
+        if !names.insert(key) {
+            return Err("duplicate parameter identity");
+        }
+        lengths.value(value)?;
+    }
+    Ok(())
+}
+
+fn check_address(a: &Address) -> Check {
+    if let Some(key) = a.parameter_identity() {
+        check_parameter(key)?;
+    }
+    if crate::address::parse_address(&a.canonical_text())
+        .as_ref()
+        .ok()
+        != Some(a)
+    {
+        return Err("invalid address");
+    }
+    if let Some(selector) = a.output_selector() {
+        output(selector)?
+    }
+    if matches!(
+        a.effect_selector(),
+        Some(crate::address::EffectSelector::Position(0))
+    ) {
+        return Err("zero insert number");
+    }
+    Ok(())
+}
+
+impl Project {
+    pub(super) fn check_session(&self) -> Check {
+        self.check_clock()?;
+        let lengths = &self.length_spellings;
+        let mut ids = Ids::default();
+        let mut names = HashSet::new();
+        let mut placed = HashSet::new();
+        let shared = self
+            .clips
+            .iter()
+            .map(|c| (&c.name, c.id))
+            .collect::<HashMap<_, _>>();
+        for track in &self.tracks {
+            ids.add(track.id.0)?;
+            name(&track.name)?;
+            for p in &track.placements {
+                ids.add(p.id.0)?;
+                if let Some(n) = &p.name {
+                    name(n)?;
+                }
+                if let PlacedContent::Shared(r) = &p.content {
+                    name(&r.name)?;
+                }
+                if let Some(n) = &p.name {
+                    if !names.insert(n) {
+                        return Err("duplicate placement name");
+                    }
+                    placed.insert(p.id);
+                }
+                if let PlacedContent::Shared(r) = &p.content
+                    && r.id != shared.get(&r.name).copied()
+                {
+                    return Err("mismatched shared clip identity");
+                }
+                match p.loop_length {
+                    Some(PlaybackLength::Quarters(q))
+                        if !q.is_positive() || !lengths.supports_musical(q) =>
+                    {
+                        return Err("invalid loop length");
+                    }
+                    Some(PlaybackLength::Seconds(t))
+                        if t.is_negative() || t.is_zero() || !lengths.supports_seconds(t) =>
+                    {
+                        return Err("invalid loop length");
+                    }
+                    _ => {}
+                }
+                for offset in [
+                    p.offset,
+                    p.fades.fade_in,
+                    p.fades.fade_out,
+                    p.fades.crossfade,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let valid = match offset {
+                        ClipOffset::Quarters(q) => !q.is_negative() && lengths.supports_musical(q),
+                        ClipOffset::Seconds(t) => !t.is_negative() && lengths.supports_seconds(t),
+                    };
+                    if !valid {
+                        return Err("invalid offset");
+                    }
+                }
+                if p.stereo_offset
+                    .is_some_and(|t| !lengths.supports_seconds(t))
+                {
+                    return Err("invalid stereo offset");
+                }
+            }
+        }
+        names.clear();
+        for group in &self.placement_groups {
+            ids.add(group.id.0)?;
+            name(&group.name)?;
+            if !names.insert(&group.name) {
+                return Err("duplicate group name");
+            }
+            if !group.linked_operations.contains(&GroupOperation::Selection) {
+                return Err("group selection missing");
+            }
+            let mut members = HashSet::new();
+            for id in &group.members {
+                if !placed.contains(id) || !members.insert(id) {
+                    return Err("invalid group member");
+                }
+            }
+        }
+        names.clear();
+        for c in self.definitions() {
+            ids.add(c.id.0)?;
+            name(&c.name)?;
+            if let Some(q) = c.authored_length {
+                lengths.positive(q)?;
+            }
+            if !names.insert(&c.name) {
+                return Err("duplicate clip name");
+            }
+            match &c.content {
+                ClipContent::Instrument(i) => {
+                    lengths.step(i.step)?;
+                    let mut instruments = HashSet::new();
+                    let mut instrument_names = HashSet::new();
+                    let mut ports = HashSet::new();
+                    for d in &i.instruments {
+                        ids.add(d.id.0)?;
+                        instruments.insert(d.id);
+                        name(&d.name)?;
+                        name(&d.preset)?;
+                        if !instrument_names.insert(&d.name) {
+                            return Err("duplicate instrument");
+                        }
+                        if let Some(main) = &d.main_mix {
+                            if *main == OutputMix::default() {
+                                return Err("missing explicit main mix properties");
+                            }
+                            mix(main)?;
+                        }
+                        for event in &d.events {
+                            ids.add(event.id.0)?;
+                            lengths.event_fields(event)?;
+                        }
+                    }
+                    for o in &i.outputs {
+                        ids.add(o.id.0)?;
+                        output(&o.selector)?;
+                        mix(&o.mix)?;
+                        if !ports.insert((o.instrument, &o.selector)) {
+                            return Err("duplicate output");
+                        }
+                        if o.selector.is_main_port() || !instruments.contains(&o.instrument) {
+                            return Err("invalid output owner");
+                        }
+                    }
+                }
+                ClipContent::Automation(a) => {
+                    check_address(&a.target)?;
+                    if (a.mode == Some(LaneMode::Lfo)) != a.lfo.is_some() {
+                        return Err("inconsistent LFO mode");
+                    }
+                    if let Some(lfo) = a.lfo {
+                        match lfo.speed {
+                            LfoSpeed::Period(q) => lengths.positive(q)?,
+                            LfoSpeed::Hertz(hz) if !hz.is_finite() || hz <= 0.0 => {
+                                return Err("invalid LFO rate");
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(v) = &a.amount {
+                        lengths.numeric(v)?;
+                    }
+                    lengths.step(a.step)?;
+                    if let Some(t) = a.smoothing {
+                        lengths.elapsed(t)?;
+                    }
+                    for point in &a.points {
+                        ids.add(point.id.0)?;
+                        if let Some(p) = &point.position {
+                            read::check_local(p)?;
+                        } else if a.step == StepMode::Follow {
+                            return Err("automation point without position or step");
+                        }
+                        lengths.numeric(&point.value)?;
+                    }
+                }
+                ClipContent::Sample(s) => {
+                    mix(&s.mix)?;
+                    lengths.sample(s)?;
+                }
+            }
+            let extent = c.extent().map_err(|_| "invalid extent")?;
+            if matches!(extent, Extent::Musical(q) | Extent::Seconds(q) if !q.is_positive()) {
+                return Err("empty clip extent");
+            }
+        }
+        names.clear();
+        for p in &self.presets {
+            ids.add(p.id.0)?;
+            name(&p.name)?;
+            if let PresetSource::Kit { pads, .. } = &p.source {
+                for pad in pads {
+                    if let Some(t) = pad.decay {
+                        lengths.elapsed(t)?;
+                    }
+                }
+            }
+            check_parameters(&p.params, lengths)?;
+            if !names.insert(&p.name) {
+                return Err("duplicate preset name");
+            }
+            for group in &p.effects {
+                output(&group.selector)?;
+                for e in &group.chain {
+                    ids.add(e.id.0)?;
+                    check_parameters(&e.attributes, lengths)?;
+                }
+            }
+        }
+        for b in &self.buses {
+            ids.add(b.id.0)?;
+            name(&b.name)?;
+            mix(&b.mix)?;
+            for e in &b.effects {
+                ids.add(e.id.0)?;
+                check_parameters(&e.attributes, lengths)?;
+            }
+        }
+        if let Some(m) = &self.master {
+            for e in &m.effects {
+                ids.add(e.id.0)?;
+                check_parameters(&e.attributes, lengths)?;
+            }
+        }
+        for s in &self.controls.sources {
+            let ControlTapAddress::Clip {
+                output: selector, ..
+            } = &s.from;
+            output(selector)?;
+            for t in [s.attack, s.release].into_iter().flatten() {
+                lengths.elapsed(t)?;
+            }
+        }
+        for l in &self.controls.links {
+            if let LinkSource::MidiCc { controller, .. } = l.from
+                && !crate::midi::is_seven_bit(controller)
+            {
+                return Err("invalid MIDI controller");
+            }
+            for t in &l.targets {
+                check_address(&t.target)?;
+                if let Some(v) = &t.amount {
+                    lengths.numeric(v)?;
+                }
+                if let Some(v) = t.smoothing {
+                    lengths.elapsed(v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mix(m: &OutputMix) -> Check {
+    let invalid = |v: f64| !(-1.0..=1.0).contains(&v);
+    if m.pan.is_some_and(invalid) {
+        return Err("invalid pan");
+    }
+    if let AuthoredRoutes::Explicit(routes) = &m.routes {
+        for route in routes {
+            let dest = &route.destination;
+            if route.pan.is_some_and(invalid)
+                || crate::address::parse_route_destination(&dest.canonical_text())
+                    .as_ref()
+                    .ok()
+                    != Some(dest)
+            {
+                return Err("invalid route");
+            }
+            if let Some(RouteScope::Placement(n)) = &route.scope {
+                name(n)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl LengthSpellings {
+    fn positive(&self, q: Rational) -> Check {
+        if q.is_positive() && self.supports_musical(q) {
+            Ok(())
+        } else {
+            Err("invalid musical duration")
+        }
+    }
+    fn step(&self, s: StepMode) -> Check {
+        if let StepMode::Fixed(q) = s {
+            self.positive(q)?;
+        }
+        Ok(())
+    }
+    fn elapsed(&self, t: ExactDecimal) -> Check {
+        if t.is_negative() || !self.supports_seconds(t) {
+            return Err("invalid elapsed time");
+        }
+        Ok(())
+    }
+    fn value(&self, v: &Value) -> Check {
+        match v {
+            Value::Seconds(t) if !self.supports_seconds(*t) => Err("invalid elapsed value"),
+            _ => Ok(()),
+        }
+    }
+    fn numeric(&self, v: &Value) -> Check {
+        match v {
+            Value::Bool(_)
+            | Value::Symbol(_)
+            | Value::Text(_)
+            | Value::Ratio(..)
+            | Value::Band { .. } => Err("expected numeric value"),
+            _ => self.value(v),
+        }
+    }
+    fn sample(&self, s: &SampleClip) -> Check {
+        if let Some(r) = &s.source_range {
+            self.elapsed(r.start)?;
+            self.elapsed(r.end)?;
+            if !r
+                .end
+                .checked_sub(r.start)
+                .is_ok_and(|t| !t.is_negative() && !t.is_zero())
+            {
+                return Err("invalid source range");
+            }
+        }
+        for w in &s.warp {
+            self.elapsed(w.source)?;
+            self.elapsed(w.destination)?;
+        }
+        for e in &s.gain_envelope {
+            self.elapsed(e.at)?;
+        }
+        if let Some(t) = &s.tune {
+            for v in [t.max_move, t.settings.retune].into_iter().flatten() {
+                self.elapsed(v)?;
+            }
+            for note in &t.notes {
+                self.elapsed(note.at)?;
+                if let Some(t) = note.settings.retune {
+                    self.elapsed(t)?;
+                }
+                if note.start.is_some_and(|t| !self.supports_seconds(t)) {
+                    return Err("invalid tune note start");
+                }
+            }
+        }
+        Ok(())
+    }
+    fn event_fields(&self, event: &InstrumentEvent) -> Check {
+        if let Some(p) = &event.position {
+            read::check_local(p)?;
+        }
+        let duration = match &event.kind {
+            EventKind::Notes {
+                pitches,
+                performance,
+            } => {
+                if pitches.is_empty() || pitches.iter().any(|p| p.checked_to_midi().is_none()) {
+                    return Err("invalid pitch list");
+                }
+                self.performance(performance)?;
+                performance.duration
+            }
+            EventKind::Hits { pads, performance } => {
+                if pads.is_empty() {
+                    return Err("empty pad list");
+                }
+                for pad in pads {
+                    name(pad)?;
+                }
+                self.performance(performance)?;
+                performance.duration
+            }
+            EventKind::Rest { duration } => {
+                if event.channel.is_some() {
+                    return Err("unexpected rest channel");
+                }
+                *duration
+            }
+            EventKind::Controller(c) => {
+                let valid = match c {
+                    ControllerKind::ControlChange { controller, value } => {
+                        midi::is_seven_bit(*controller) && midi::is_seven_bit(*value)
+                    }
+                    ControllerKind::ChannelPressure { pressure } => midi::is_seven_bit(*pressure),
+                    ControllerKind::PolyPressure { note, pressure } => {
+                        note.checked_to_midi().is_some() && midi::is_seven_bit(*pressure)
+                    }
+                    ControllerKind::PitchBend {
+                        value: PitchBendValue::Raw { value },
+                    } => midi::is_pitch_bend(*value),
+                    ControllerKind::PitchBend {
+                        value: PitchBendValue::Semitones { semitones },
+                    } => semitones.is_finite(),
+                };
+                if !valid {
+                    return Err("invalid controller");
+                }
+                None
+            }
+        };
+        if duration.is_some_and(|q| !q.is_positive() || !self.supports_event(q)) {
+            return Err("invalid event duration");
+        }
+        Ok(())
+    }
+    fn performance(&self, p: &Performance) -> Check {
+        if p.velocity.is_some_and(|v| v == 0 || !midi::is_seven_bit(v)) {
+            return Err("invalid velocity");
+        }
+        if p.bend
+            .as_ref()
+            .is_some_and(|v| !matches!(v, Value::Cents(_) | Value::Semitones(_)))
+        {
+            return Err("invalid bend");
+        }
+        for e in &p.expression {
+            name(&e.parameter)?;
+            self.value(&e.from)?;
+            if let Some(v) = &e.to {
+                self.value(v)?;
+            }
+        }
+        Ok(())
+    }
+}

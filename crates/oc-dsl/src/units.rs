@@ -99,12 +99,27 @@ fn pow10(scale: u32) -> Option<i128> {
     Some(value)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 /// Exact signed rational number, always reduced with a positive denominator.
 pub struct Rational {
     num: i128,
     den: i128,
+}
+
+impl<'de> Deserialize<'de> for Rational {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Components {
+            num: i128,
+            den: i128,
+        }
+        let input = Components::deserialize(deserializer)?;
+        if input.num == i128::MIN || input.den <= 0 {
+            return Err(serde::de::Error::custom("invalid rational components"));
+        }
+        Self::new(input.num, input.den).map_err(serde::de::Error::custom)
+    }
 }
 
 impl fmt::Debug for Rational {
@@ -420,12 +435,28 @@ fn overflow_value() -> UnitError {
     UnitError::new("the position value is out of the supported exact range")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 /// Exact signed decimal value, stored as `mantissa / 10^scale`.
 pub struct ExactDecimal {
     mantissa: i128,
     scale: u32,
+}
+
+impl<'de> Deserialize<'de> for ExactDecimal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Components {
+            mantissa: i128,
+            scale: u32,
+        }
+        let input = Components::deserialize(deserializer)?;
+        if input.mantissa == i128::MIN {
+            return Err(serde::de::Error::custom("invalid decimal mantissa"));
+        }
+        Self::new(input.mantissa, input.scale)
+            .ok_or_else(|| serde::de::Error::custom("invalid decimal scale"))
+    }
 }
 
 impl fmt::Debug for ExactDecimal {
@@ -759,4 +790,24 @@ mod tests {
             i128::MIN / 2
         );
     }
+}
+
+#[test]
+fn checked_exact_json_components() {
+    use serde_json::from_str;
+    assert_eq!(
+        from_str::<Rational>(r#"{"num":2,"den":4}"#).unwrap(),
+        Rational::new(1, 2).unwrap()
+    );
+    for den in [0, -1, i128::MIN] {
+        assert!(from_str::<Rational>(&format!(r#"{{"num":1,"den":{den}}}"#)).is_err());
+    }
+    let min = i128::MIN;
+    assert!(from_str::<Rational>(&format!(r#"{{"num":{min},"den":1}}"#)).is_err());
+    assert!(from_str::<ExactDecimal>(&format!(r#"{{"mantissa":{min},"scale":1}}"#)).is_err());
+    assert!(from_str::<ExactDecimal>(r#"{"mantissa":1,"scale":4294967295}"#).is_err());
+    assert_eq!(
+        from_str::<ExactDecimal>(r#"{"mantissa":10,"scale":2}"#).unwrap(),
+        ExactDecimal::new(1, 1).unwrap()
+    );
 }

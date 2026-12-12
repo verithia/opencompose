@@ -88,9 +88,31 @@ impl std::error::Error for SchemaPathError {}
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub enum ParameterIdentity {
     /// Dotted schema path of a built-in parameter, for example `filter.cutoff`.
-    SchemaPath(#[cfg_attr(feature = "json-schema", schemars(with = "Vec<String>"))] SchemaPath),
+    SchemaPath(
+        #[serde(deserialize_with = "deserialize_parameter_path")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Vec<String>"))]
+        SchemaPath,
+    ),
     /// Hosted plugin parameter. `label` is display-only; `id` binds.
     Hosted { label: String, id: u32 },
+}
+
+// A parameter in an insert or preset can itself be named "mix". Only
+// direct instrument addresses reserve mixer and insert segments.
+fn deserialize_parameter_path<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<SchemaPath, D::Error> {
+    SchemaPath::after_effect(Vec::<String>::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_instrument_parameter<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<ParameterIdentity, D::Error> {
+    let value = ParameterIdentity::deserialize(d)?;
+    if let ParameterIdentity::SchemaPath(path) = &value {
+        SchemaPath::new(path.parts().to_vec()).map_err(serde::de::Error::custom)?;
+    }
+    Ok(value)
 }
 
 impl ParameterIdentity {
@@ -244,6 +266,7 @@ pub enum Address {
     ClipParameter {
         clip: String,
         instrument: String,
+        #[serde(deserialize_with = "deserialize_instrument_parameter")]
         parameter: ParameterIdentity,
     },
     ClipMix {
@@ -307,7 +330,7 @@ impl Address {
             } => format!(
                 "clip({}).{}.{}",
                 format_address_name(clip),
-                format_address_name(instrument),
+                format_instrument_segment(instrument),
                 parameter.canonical_text()
             ),
             Self::ClipMix {
@@ -319,7 +342,7 @@ impl Address {
                 let mut text = format!("clip({})", format_address_name(clip));
                 if let Some(instrument) = instrument {
                     text.push('.');
-                    text.push_str(&format_address_name(instrument));
+                    text.push_str(&format_instrument_segment(instrument));
                 }
                 if let Some(output) = output {
                     text.push('.');
@@ -338,7 +361,7 @@ impl Address {
             } => format!(
                 "clip({}).{}.{}.{}.{}",
                 format_address_name(clip),
-                format_address_name(instrument),
+                format_instrument_segment(instrument),
                 output.canonical_text(),
                 effect.canonical_text(),
                 parameter.canonical_text()
@@ -854,7 +877,7 @@ impl RouteDestination {
                     } => format!(
                         "clip({}).{}.{}",
                         format_address_name(clip),
-                        format_address_name(instrument),
+                        format_instrument_segment(instrument),
                         output.canonical_text()
                     ),
                 };
@@ -974,7 +997,7 @@ impl ControlTapAddress {
             } => format!(
                 "clip({}).{}.{}",
                 format_address_name(clip),
-                format_address_name(instrument),
+                format_instrument_segment(instrument),
                 output.canonical_text()
             ),
         }
@@ -1362,11 +1385,10 @@ impl<'a> Cursor<'a> {
             AddressParseErrorKind::ExpectedName,
             "to open a quoted name",
         )?;
-        let inner_start = self.pos;
+        let mut value = String::new();
         loop {
             match self.peek() {
                 Some('"') => {
-                    let value = self.text[inner_start..self.pos].to_string();
                     self.pos += 1;
                     return Ok(value);
                 }
@@ -1377,8 +1399,13 @@ impl<'a> Cursor<'a> {
                         "",
                     ));
                 }
-                Some(_) => {
+                Some(ch) => {
                     self.bump();
+                    if ch == '\\' && matches!(self.peek(), Some('"' | '\\')) {
+                        value.push(self.bump().expect("peeked escape"));
+                    } else {
+                        value.push(ch)
+                    }
                 }
             }
         }
@@ -1771,6 +1798,24 @@ fn is_fx_position_word(word: &str) -> bool {
     word.strip_prefix("fx").is_some_and(|digits| {
         !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
     })
+}
+
+/// Read the selector token shared by a port entry and an address.
+pub(crate) fn port_selector(input: &str) -> Result<OutputSelector, AddressParseError> {
+    let wrapped = format!("out({input})");
+    let mut cursor = Cursor::new(&wrapped);
+    let result = cursor.parse_output_selector()?;
+    check_trailing(&cursor)?;
+    Ok(result)
+}
+
+/// Read a schema path or a native parameter identity without an owner.
+pub(crate) fn parameter_identity(input: &str) -> Result<ParameterIdentity, AddressParseError> {
+    let suffix = format!(".{input}");
+    let mut cursor = Cursor::new(&suffix);
+    let segments = parse_segments(&mut cursor)?;
+    check_trailing(&cursor)?;
+    parse_parameter(&segments, 0, ParameterContext::AfterSelector)
 }
 
 /// Parse one typed address. The input is the whole address token.
@@ -2387,10 +2432,11 @@ pub fn parse_tap_address(input: &str) -> Result<ControlTapAddress, AddressParseE
 /// Format a name with quoting only when the address grammar needs it.
 pub fn format_address_name(name: &str) -> String {
     let mut chars = name.chars();
-    let bare = chars
-        .next()
-        .map(|c| c.is_ascii_alphabetic() || c == '_' || c == '/')
-        .unwrap_or(false)
+    let bare = !name.contains("//")
+        && chars
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_' || c == '/')
+            .unwrap_or(false)
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-'));
@@ -2401,21 +2447,20 @@ pub fn format_address_name(name: &str) -> String {
     }
 }
 
-fn format_output_port_name(name: &str) -> String {
-    let bare = !name.is_empty()
-        && name != "main"
-        && !is_fx_like_port_name(name)
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '/')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-'));
-    if bare {
-        name.to_string()
-    } else {
+// A bare mix names the sample fader. A bare fxN selects an insert.
+fn format_instrument_segment(name: &str) -> String {
+    if name == "mix" || is_fx_position_word(name) {
         format!("\"{}\"", quote_label(name))
+    } else {
+        format_address_name(name)
+    }
+}
+
+fn format_output_port_name(name: &str) -> String {
+    if name == "main" || is_fx_like_port_name(name) {
+        format!("\"{}\"", quote_label(name))
+    } else {
+        format_address_name(name)
     }
 }
 
@@ -2426,7 +2471,7 @@ fn is_fx_like_port_name(name: &str) -> bool {
 }
 
 fn quote_label(label: &str) -> String {
-    label.replace('"', "'")
+    label.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// One declared output port used to resolve selector aliases.
@@ -2441,16 +2486,10 @@ pub fn resolve_output_selector(
     selector: &OutputSelector,
     ports: &[OutputPortDeclaration],
 ) -> Result<u32, OutputSelectorError> {
-    let max_number = ports
-        .iter()
-        .map(|port| port.number)
-        .max()
-        .unwrap_or(1)
-        .max(1);
     match selector {
         OutputSelector::Main => Ok(1),
         OutputSelector::Output(number) => {
-            if *number == 0 || *number > max_number {
+            if *number == 0 || (*number != 1 && !ports.iter().any(|p| p.number == *number)) {
                 Err(OutputSelectorError::UnknownPort {
                     number: *number,
                     available: ports.iter().map(|port| port.number).collect(),
@@ -2462,7 +2501,7 @@ pub fn resolve_output_selector(
         OutputSelector::Port(name) => {
             let mut matches: Vec<u32> = ports
                 .iter()
-                .filter(|port| port.name.as_deref() == Some(name.as_str()))
+                .filter(|port| port.number != 0 && port.name.as_deref() == Some(name.as_str()))
                 .map(|port| port.number)
                 .collect();
             matches.sort_unstable();

@@ -53,3 +53,9 @@ mod block_form_bus_master;
 
 #[path = "suite/block_form_distinctions.rs"]
 mod block_form_distinctions;
+
+#[path = "suite/authored.rs"]
+mod authored;
+
+#[path = "suite/authored_bounds.rs"]
+mod authored_bounds;

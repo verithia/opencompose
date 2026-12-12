@@ -136,6 +136,37 @@ pub(crate) fn serialize_position_maps(properties: &ProjectProperties) -> String 
     out
 }
 
+pub(crate) fn write_export(export: &ExportSettings, out: &mut String) {
+    let mut settings = format!(
+        "container: {}, wav: {{depth: {}, dither: {}}}",
+        export.container.as_str(),
+        export.wav.depth.as_str(),
+        export.wav.dither
+    );
+    // Omit codec blocks that match the defaults.
+    if export.flac != crate::ast::FlacSettings::default() {
+        settings.push_str(&format!(
+            ", flac: {{depth: {}, level: {}}}",
+            export.flac.depth.as_str(),
+            export.flac.level
+        ));
+    }
+    if export.mp3 != crate::ast::Mp3Settings::default() {
+        let mut mp3 = vec![format!("bitrate: {}", export.mp3.bitrate)];
+        if let Some(quality) = export.mp3.vbr_quality {
+            mp3.push(format!("vbr_quality: {quality}"));
+        }
+        settings.push_str(&format!(", mp3: {{{}}}", mp3.join(", ")));
+    }
+    if let Some(rate) = export.sample_rate {
+        settings.push_str(&format!(", sample_rate: {rate}"));
+    }
+    if let Some(step) = export.resample {
+        settings.push_str(&format!(", resample: {step}"));
+    }
+    out.push_str(&format!("  export: {{{settings}}}\n"));
+}
+
 fn write_position_lines(properties: &ProjectProperties, out: &mut String) {
     out.push_str(&format!("  tempo: {}\n", format_number(properties.tempo)));
     for point in &properties.tempo_map {
@@ -233,36 +264,7 @@ pub fn serialize(project: &Project) -> String {
     write_position_lines(&project.properties, &mut out);
 
     if let Some(export) = &project.properties.export {
-        let mut settings = format!(
-            "container: {}, wav: {{depth: {}, dither: {}}}",
-            export.container.as_str(),
-            export.wav.depth.as_str(),
-            export.wav.dither
-        );
-        // The FLAC block only appears when it says something the defaults do
-        // not, so a WAV project's block keeps its historical spelling.
-        if export.flac != crate::ast::FlacSettings::default() {
-            settings.push_str(&format!(
-                ", flac: {{depth: {}, level: {}}}",
-                export.flac.depth.as_str(),
-                export.flac.level
-            ));
-        }
-        // The same rule for MP3: a WAV project never grows an `mp3:` block.
-        if export.mp3 != crate::ast::Mp3Settings::default() {
-            let mut mp3 = vec![format!("bitrate: {}", export.mp3.bitrate)];
-            if let Some(quality) = export.mp3.vbr_quality {
-                mp3.push(format!("vbr_quality: {quality}"));
-            }
-            settings.push_str(&format!(", mp3: {{{}}}", mp3.join(", ")));
-        }
-        if let Some(rate) = export.sample_rate {
-            settings.push_str(&format!(", sample_rate: {rate}"));
-        }
-        if let Some(step) = export.resample {
-            settings.push_str(&format!(", resample: {step}"));
-        }
-        out.push_str(&format!("  export: {{{settings}}}\n"));
+        write_export(export, &mut out);
     }
     if let Some(mpe) = &project.properties.mpe {
         let mut settings = Vec::new();
@@ -631,7 +633,7 @@ fn serialize_vocal_harmony(harmony: &VocalHarmony, out: &mut String) {
     out.push('\n');
 }
 
-fn format_vocal_target(target: &VocalTarget) -> String {
+pub(crate) fn format_vocal_target(target: &VocalTarget) -> String {
     match target {
         VocalTarget::Pitch(midi) => format_midi(*midi),
         VocalTarget::Cents(cents) => format!("{}ct", format_number(*cents)),
@@ -1350,20 +1352,8 @@ fn serialize_event_stream(events: &[NoteEvent], controllers: &[ControllerEvent],
     }
 }
 
-fn push_controller_line(controller: &ControllerEvent, sequential_beat: f64, out: &mut String) {
-    out.push_str("    ");
-    let position = controller
-        .position
-        .as_deref()
-        .filter(|position| position_matches_start(position, controller.start_beat));
-    if let Some(position) = position {
-        out.push_str(&format!("@{} ", format_note_position(position)));
-    } else if controller.position.is_some()
-        || (controller.start_beat - sequential_beat).abs() > 0.001
-    {
-        out.push_str(&format!("@{} ", format_clip_f64(controller.start_beat)));
-    }
-    match &controller.kind {
+pub(crate) fn write_controller(kind: &ControllerKind, out: &mut String) {
+    match kind {
         ControllerKind::ControlChange { controller, value } => {
             out.push_str(&format!("cc{controller} {value}"));
         }
@@ -1384,6 +1374,22 @@ fn push_controller_line(controller: &ControllerEvent, sequential_beat: f64, out:
             out.push_str(&format!("poly {} {pressure}", format_pitch(note)));
         }
     }
+}
+
+fn push_controller_line(controller: &ControllerEvent, sequential_beat: f64, out: &mut String) {
+    out.push_str("    ");
+    let position = controller
+        .position
+        .as_deref()
+        .filter(|position| position_matches_start(position, controller.start_beat));
+    if let Some(position) = position {
+        out.push_str(&format!("@{} ", format_note_position(position)));
+    } else if controller.position.is_some()
+        || (controller.start_beat - sequential_beat).abs() > 0.001
+    {
+        out.push_str(&format!("@{} ", format_clip_f64(controller.start_beat)));
+    }
+    write_controller(&controller.kind, out);
     if let Some(channel) = controller.channel {
         out.push_str(&format!(" ch={channel}"));
     }
@@ -2043,7 +2049,7 @@ fn format_duration(d: &Duration) -> String {
     s
 }
 
-fn format_dynamics(d: &Dynamics) -> &'static str {
+pub(crate) fn format_dynamics(d: &Dynamics) -> &'static str {
     match d {
         Dynamics::PPP => "ppp",
         Dynamics::PP => "pp",
@@ -2181,7 +2187,7 @@ fn format_canonical_length(quarters: crate::units::Rational) -> String {
     }
 }
 
-fn format_key(k: &KeySignature) -> String {
+pub(crate) fn format_key(k: &KeySignature) -> String {
     let mode = match k.mode {
         KeyMode::Major => "major",
         KeyMode::Minor => "minor",

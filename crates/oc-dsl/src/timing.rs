@@ -159,10 +159,39 @@ impl ProjectClock {
     }
     /// Build the clock from project tempo and meter maps.
     pub fn new(properties: &ProjectProperties) -> Result<Self, String> {
+        let mut builder = ClockBuilder::base(properties)?;
+        for point in &properties.time_sig_map {
+            builder.meter(point)?;
+        }
+        for point in &properties.tempo_map {
+            builder.tempo(point)?;
+        }
+        Ok(builder.clock)
+    }
+
+    pub(crate) fn exact_meters(&self) -> &ExactMeterMap {
+        &self.exact_meters
+    }
+}
+
+/// Append validated points in score order, making the clock up to each
+/// change available to parse subsequent anchors and elapsed-time terms.
+pub(crate) struct ClockBuilder {
+    pub(crate) clock: ProjectClock,
+    previous_bar: Option<u32>,
+    previous_quarter: Option<f64>,
+}
+impl Default for ClockBuilder {
+    fn default() -> Self {
+        Self::base(&ProjectProperties::default()).expect("valid default meter and tempo")
+    }
+}
+impl ClockBuilder {
+    pub(crate) fn base(properties: &ProjectProperties) -> Result<Self, String> {
         if !valid_meter(properties.time_signature) || !valid_tempo(properties.tempo) {
             return Err("invalid base meter or tempo".into());
         }
-        let mut clock = Self {
+        let clock = ProjectClock {
             meters: vec![MeterSegment {
                 bar: 1,
                 quarter: 0.0,
@@ -173,77 +202,90 @@ impl ProjectClock {
                 seconds: 0.0,
                 bpm: properties.tempo,
             }],
-            exact_meters: ExactMeterMap::from_properties(Some(properties)),
+            exact_meters: ExactMeterMap::from_spans(vec![(
+                1,
+                crate::units::Rational::zero(),
+                properties.time_signature,
+            )]),
         };
-        let mut previous_bar = None;
-        for point in &properties.time_sig_map {
-            let signature = TimeSignature {
-                numerator: point.numerator,
-                denominator: point.denominator,
-            };
-            if !ExactMeterMap::is_bar_start(&point.position)
-                || !valid_meter(signature)
-                || previous_bar.is_some_and(|bar| point.position.bar <= bar)
-            {
-                return Err(
-                    "meter map must have unique ascending bar-start positions and valid meters"
-                        .into(),
-                );
-            }
-            previous_bar = Some(point.position.bar);
-            let quarter = clock.quarter_notes_at(&point.position)?;
-            let segment = MeterSegment {
-                bar: point.position.bar,
-                quarter,
-                signature,
-            };
-            if point.position.bar == 1 {
-                clock.meters[0] = segment;
-            } else {
-                clock.meters.push(segment);
-            }
-        }
-        let mut previous_quarter = None;
-        for point in &properties.tempo_map {
-            let anchor = clock.quarter_notes_at(&point.position)?;
-            let denominator = clock
-                .meters
-                .iter()
-                .rev()
-                .find(|m| m.bar <= point.position.bar)
-                .unwrap()
-                .signature
-                .denominator;
-            if !point.offset_quarters.is_finite()
-                || point.offset_quarters < 0.0
-                || point.offset_quarters >= 1.0 / f64::from(denominator)
-            {
-                return Err("tempo residual must fit within its anchor subdivision".into());
-            }
-            let quarter = anchor + point.offset_quarters;
-            if !valid_tempo(point.bpm)
-                || previous_quarter.is_some_and(|previous| quarter <= previous)
-            {
-                return Err(
-                    "tempo map must have unique ascending positions and valid tempos".into(),
-                );
-            }
-            previous_quarter = Some(quarter);
-            let seconds = clock.seconds_at_quarter(quarter)?;
-            let segment = TempoSegment {
-                quarter,
-                seconds,
-                bpm: point.bpm,
-            };
-            if quarter == 0.0 {
-                clock.tempos[0] = segment;
-            } else {
-                clock.tempos.push(segment);
-            }
-        }
-        Ok(clock)
-    }
 
+        Ok(Self {
+            clock,
+            previous_bar: None,
+            previous_quarter: None,
+        })
+    }
+    pub(crate) fn meter(&mut self, point: &crate::ast::TimeSigPoint) -> Result<(), String> {
+        let clock = &mut self.clock;
+        let signature = TimeSignature {
+            numerator: point.numerator,
+            denominator: point.denominator,
+        };
+        if !ExactMeterMap::is_bar_start(&point.position)
+            || !valid_meter(signature)
+            || self
+                .previous_bar
+                .is_some_and(|bar| point.position.bar <= bar)
+        {
+            return Err(
+                "meter map must have unique ascending bar-start positions and valid meters".into(),
+            );
+        }
+
+        let quarter = clock.quarter_notes_at(&point.position)?;
+        clock
+            .exact_meters
+            .append_change(point.position.bar, signature)?;
+        self.previous_bar = Some(point.position.bar);
+        let segment = MeterSegment {
+            bar: point.position.bar,
+            quarter,
+            signature,
+        };
+        if point.position.bar == 1 {
+            clock.meters[0] = segment;
+        } else {
+            clock.meters.push(segment);
+        }
+
+        Ok(())
+    }
+    pub(crate) fn tempo(&mut self, point: &crate::ast::TempoPoint) -> Result<(), String> {
+        let clock = &mut self.clock;
+        let anchor = clock.quarter_notes_at(&point.position)?;
+        let denominator = clock.meter_at_bar(point.position.bar)?.denominator;
+        if !point.offset_quarters.is_finite()
+            || point.offset_quarters < 0.0
+            || point.offset_quarters >= 1.0 / f64::from(denominator)
+        {
+            return Err("tempo residual must fit within its anchor subdivision".into());
+        }
+        let quarter = anchor + point.offset_quarters;
+        if !valid_tempo(point.bpm)
+            || self
+                .previous_quarter
+                .is_some_and(|previous| quarter <= previous)
+        {
+            return Err("tempo map must have unique ascending positions and valid tempos".into());
+        }
+        self.previous_quarter = Some(quarter);
+        let seconds = clock.seconds_at_quarter(quarter)?;
+        let segment = TempoSegment {
+            quarter,
+            seconds,
+            bpm: point.bpm,
+        };
+        if quarter == 0.0 {
+            clock.tempos[0] = segment;
+        } else {
+            clock.tempos.push(segment);
+        }
+
+        Ok(())
+    }
+}
+
+impl ProjectClock {
     /// Time signature in effect at a one-indexed bar.
     pub fn meter_at_bar(&self, bar: u32) -> Result<TimeSignature, String> {
         if bar == 0 {

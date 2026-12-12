@@ -28,6 +28,7 @@ use crate::warning::{
 #[grammar = "grammar.pest"]
 struct OcpParser;
 
+pub(crate) mod leaf;
 mod source_map;
 
 type Pair<'a> = pest::iterators::Pair<'a, Rule>;
@@ -3374,7 +3375,7 @@ fn parse_bool_token(text: &str) -> Option<bool> {
 
 /// Decode one tune-target token. The token's shape selects the target kind, so a
 /// signed cents value is a relative offset and an unsigned one is absolute.
-fn parse_vocal_target(text: &str) -> Result<VocalTarget, &'static str> {
+pub(crate) fn parse_vocal_target(text: &str) -> Result<VocalTarget, &'static str> {
     const EXPECTED: &str = "a pitch like A3, an offset like +2st, a cents target like 5700ct or +25ct, or a degree like 5@4";
     if let Some((degree, octave)) = text.split_once('@') {
         let degree: u8 = degree.parse().map_err(|_| EXPECTED)?;
