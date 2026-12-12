@@ -2,7 +2,9 @@
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "name": "OpenCompose",
   "scopeName": "source.ocp",
-  "fileTypes": ["ocp"],
+  "fileTypes": [
+    "ocp"
+  ],
   "patterns": [
     { "include": "#comments" },
     { "include": "#keywords" },
@@ -12,11 +14,11 @@
     { "include": "#pitches" },
     { "include": "#durations" },
     { "include": "#dynamics" },
+    { "include": "#controllers" },
     { "include": "#articulations" },
     { "include": "#modifiers" },
     { "include": "#numbers" },
-    { "include": "#barline" },
-    { "include": "#drums" },
+    { "include": "#addresses" },
     { "include": "#rest" },
     { "include": "#operators" },
     { "include": "#identifiers" }
@@ -27,15 +29,15 @@
       "name": "comment.line.double-slash.ocp"
     },
     "keywords": {
-      "match": "@(control_source|vocal_harmony|control_link|audio_clip|vocal_tune|pattern|project|section|marker|master|phrase|preset|grace|group|track|bus|kit|ocp)\\b",
+      "match": "@(control_source|control_link|project|section|marker|master|preset|group|track|clip|bus|kit|ocp)\\b",
       "name": "keyword.control.ocp"
     },
     "properties": {
-      "match": "\\b(tempo|time_signature|key|swing|instrument|engine|mix|effects|routes|automation|loudness|repeat|label|engine_params|preset|source|plugin|program|patch|file|root_note|params):",
+      "match": "\\b(tempo|time_signature|key|swing|swing_subdivision|export|color|label|preset|ch|channel|transpose|vol|volume|pan|effects|routes|level|tap|scope|layout|name|automation|loudness|source|plugin|program|file|root_note|create_from|state|bend_range|params|max_voices|gain|decay|one_shot|choke|note|low|high|sample|gain_envelope|tune|harmony|interval|source_range|speed|stretch|reverse|invert|warp|pitch|keep_pitch|tempo_follow|source_tempo|formant|preserve_formants|bypass_processing|scale|snap|amount|retune|vibrato|reference|cap|window|max_move|clip|step|length|offset|loop|fade_in|fade_out|fade_in_curve|fade_out_curve|crossfade|trim|stereo_offset|take_group|take|members|link|from|target|formula|attack|release|mode|smoothing|rate|period|phase|clock|retrigger|random|seed):",
       "name": "support.type.property-name.ocp"
     },
     "preset-source": {
-      "match": "\\b(soundfont|clap|vst3|builtin|sample)\\b",
+      "match": "\\b(soundfont|clap|vst3|vst2|au|lv2|builtin|sample)\\b",
       "name": "constant.language.source.ocp"
     },
     "strings": {
@@ -50,16 +52,22 @@
       ]
     },
     "pitches": {
-      "match": "\\b([A-G])(##?|bb?)?([0-9])\\b",
+      "match": "\\b([A-G])([#b]?)(-1|[0-9])\\b",
       "name": "constant.other.pitch.ocp",
       "captures": {
-        "1": { "name": "constant.other.pitch.note.ocp" },
-        "2": { "name": "constant.other.pitch.accidental.ocp" },
-        "3": { "name": "constant.numeric.pitch.octave.ocp" }
+        "1": {
+          "name": "constant.other.pitch.note.ocp"
+        },
+        "2": {
+          "name": "constant.other.pitch.accidental.ocp"
+        },
+        "3": {
+          "name": "constant.numeric.pitch.octave.ocp"
+        }
       }
     },
     "durations": {
-      "match": "\\b(w|h|q|8th|16th|32nd|64th)(\\.{1,2})?(t)?(~(w|h|q|8th|16th|32nd|64th))?\\b",
+      "match": "(?<!\\w)(?:\\d+(?:[./]\\d+)?\\*?)?(?:w|h|q|\\d+(?:st|nd|rd|th))(?:\\.{1,2}|/\\d+|\\d+:\\d+)?(?!\\w)",
       "name": "constant.other.duration.ocp"
     },
     "dynamics": {
@@ -71,37 +79,25 @@
       "name": "variable.other.articulation.ocp"
     },
     "modifiers": {
-      "match": "\\b(articulation|vibrato|expression|send|vol|pan|mute|solo)\\b",
+      "match": "\\b(articulation|vibrato|expression|raw|v|ch|mute|hold|follow|curve|tension|curvature|bezier)\\b",
       "name": "variable.parameter.modifier.ocp"
     },
     "numbers": {
       "patterns": [
         {
-          "match": "[+-]?\\d+(\\.\\d+)?dB",
-          "name": "constant.numeric.db.ocp"
-        },
-        {
-          "match": "\\d+(\\.\\d+)?%",
-          "name": "constant.numeric.percentage.ocp"
-        },
-        {
-          "match": "\\d+(\\.\\d+)?Hz",
-          "name": "constant.numeric.frequency.ocp"
-        },
-        {
-          "match": "\\d+(\\.\\d+)?(ms|s|ct)",
+          "match": "[+-]?\\d+(\\.\\d+)?(dBTP|dB|kHz|Hz|ms|s|ct|st|deg|cycles|LUFS|%)",
           "name": "constant.numeric.unit.ocp"
         },
         {
           "match": "\\d+/\\d+",
-          "name": "constant.numeric.time-sig.ocp"
+          "name": "constant.numeric.fraction.ocp"
         },
         {
-          "match": "x\\d+",
+          "match": "\\bx[1-9]\\d*\\b",
           "name": "constant.numeric.repeat.ocp"
         },
         {
-          "match": "\\d+:\\d+(:\\d+)?",
+          "match": "\\d+:\\d+",
           "name": "constant.numeric.position.ocp"
         },
         {
@@ -110,25 +106,25 @@
         }
       ]
     },
-    "barline": {
-      "match": "^\\s*\\|\\s*$",
-      "name": "punctuation.separator.barline.ocp"
-    },
-    "drums": {
-      "match": "\\b(kick|snare|hihat|crash|ride|splash|china|tom_high|tom_mid|tom_low|cowbell|clap|rim|shaker|tambourine|cabasa|guiro|woodblock|conga_high|conga_low|bongo_high|bongo_low)\\b",
-      "name": "entity.name.function.drum.ocp"
-    },
     "rest": {
       "match": "\\brest\\b",
       "name": "keyword.other.rest.ocp"
     },
     "operators": {
-      "match": "(->|\\||=)",
+      "match": "(->|[|=@~*+.-])",
       "name": "keyword.operator.ocp"
     },
     "identifiers": {
-      "match": "\\b[a-z_][a-z0-9_]*(/[a-z_][a-z0-9_]*)?\\b",
+      "match": "\\b[a-z_][a-z0-9_]*\\b",
       "name": "variable.other.ocp"
+    },
+    "controllers": {
+      "match": "\\b(cc\\d+|pressure|poly|bend)\\b",
+      "name": "keyword.other.controller.ocp"
+    },
+    "addresses": {
+      "match": "\\b((?:clip|preset|bus|to|out|fx|placement)(?=\\()|mix|master|fx\\d+|sidechain\\d+)\\b",
+      "name": "support.variable.address.ocp"
     }
   }
 }
