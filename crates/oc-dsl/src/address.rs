@@ -330,7 +330,7 @@ impl Address {
             } => format!(
                 "clip({}).{}.{}",
                 format_address_name(clip),
-                format_address_name(instrument),
+                format_instrument_segment(instrument),
                 parameter.canonical_text()
             ),
             Self::ClipMix {
@@ -342,7 +342,7 @@ impl Address {
                 let mut text = format!("clip({})", format_address_name(clip));
                 if let Some(instrument) = instrument {
                     text.push('.');
-                    text.push_str(&format_address_name(instrument));
+                    text.push_str(&format_instrument_segment(instrument));
                 }
                 if let Some(output) = output {
                     text.push('.');
@@ -361,7 +361,7 @@ impl Address {
             } => format!(
                 "clip({}).{}.{}.{}.{}",
                 format_address_name(clip),
-                format_address_name(instrument),
+                format_instrument_segment(instrument),
                 output.canonical_text(),
                 effect.canonical_text(),
                 parameter.canonical_text()
@@ -877,7 +877,7 @@ impl RouteDestination {
                     } => format!(
                         "clip({}).{}.{}",
                         format_address_name(clip),
-                        format_address_name(instrument),
+                        format_instrument_segment(instrument),
                         output.canonical_text()
                     ),
                 };
@@ -997,7 +997,7 @@ impl ControlTapAddress {
             } => format!(
                 "clip({}).{}.{}",
                 format_address_name(clip),
-                format_address_name(instrument),
+                format_instrument_segment(instrument),
                 output.canonical_text()
             ),
         }
@@ -2444,6 +2444,15 @@ pub fn format_address_name(name: &str) -> String {
         name.to_string()
     } else {
         format!("\"{}\"", quote_label(name))
+    }
+}
+
+// A bare mix names the sample fader. A bare fxN selects an insert.
+fn format_instrument_segment(name: &str) -> String {
+    if name == "mix" || is_fx_position_word(name) {
+        format!("\"{}\"", quote_label(name))
+    } else {
+        format_address_name(name)
     }
 }
 

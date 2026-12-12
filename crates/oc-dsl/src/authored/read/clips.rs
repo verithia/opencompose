@@ -217,6 +217,12 @@ impl Reader {
             let mut events = vec![];
             for child in &row.children {
                 let token = child.text;
+                if token
+                    .split_once('=')
+                    .is_some_and(|(key, _)| key.trim() == "output")
+                {
+                    return Err(reject(token));
+                }
                 let key = token.split_once(':').map(|(k, _)| k);
                 if key.is_some_and(|k| k.chars().all(|c| c.is_ascii_alphabetic() || c == '_')) {
                     if !child.children.is_empty() {

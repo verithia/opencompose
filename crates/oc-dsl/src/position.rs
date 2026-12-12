@@ -1284,12 +1284,7 @@ fn parse_one_term(
                 let canonical = ordinal_parts(unit_text)
                     .map(|(n, _)| canonical_ordinal(n))
                     .unwrap_or_else(|| unit_text.to_string());
-                let mut end = unit_end;
-                let mut dots = 0_u8;
-                while end < bytes.len() && bytes[end] == b'.' {
-                    dots += 1;
-                    end += 1;
-                }
+                let (end, dots) = unit_dots(bytes, unit_end)?;
                 reject_tuplet_or_tie(text, end)?;
                 let parsed = apply_unit(unit, dots, text, cursor)?;
                 let normalized = (canonical != unit_text)
@@ -1536,6 +1531,17 @@ fn apply_unit(
     }
 }
 
+fn unit_dots(bytes: &[u8], start: usize) -> Result<(usize, u8), PositionError> {
+    let mut end = start;
+    while bytes.get(end) == Some(&b'.') {
+        if end - start == 2 {
+            return Err(PositionError::new(end, "a unit has at most two dots"));
+        }
+        end += 1;
+    }
+    Ok((end, (end - start) as u8))
+}
+
 fn parse_unit_and_modifiers(
     text: &str,
     start: usize,
@@ -1589,15 +1595,7 @@ fn parse_unit_and_modifiers(
         ));
     }
     let unit = parse_unit(&raw).map_err(|error| PositionError::new(start, error.message))?;
-    let mut dots = 0_u8;
-    let mut cursor = end;
-    while cursor < bytes.len() && bytes[cursor] == b'.' {
-        dots += 1;
-        cursor += 1;
-    }
-    if dots > 2 {
-        return Err(PositionError::new(end, "a unit has at most two dots"));
-    }
+    let (cursor, dots) = unit_dots(bytes, end)?;
     if dots > 0 && !matches!(unit, UnitKind::Musical(_)) {
         return Err(PositionError::new(
             end,

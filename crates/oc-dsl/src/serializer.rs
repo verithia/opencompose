@@ -143,8 +143,7 @@ pub(crate) fn write_export(export: &ExportSettings, out: &mut String) {
         export.wav.depth.as_str(),
         export.wav.dither
     );
-    // The FLAC block only appears when it says something the defaults do
-    // not, so a WAV project's block keeps its historical spelling.
+    // Omit codec blocks that match the defaults.
     if export.flac != crate::ast::FlacSettings::default() {
         settings.push_str(&format!(
             ", flac: {{depth: {}, level: {}}}",
@@ -152,7 +151,6 @@ pub(crate) fn write_export(export: &ExportSettings, out: &mut String) {
             export.flac.level
         ));
     }
-    // The same rule for MP3: a WAV project never grows an `mp3:` block.
     if export.mp3 != crate::ast::Mp3Settings::default() {
         let mut mp3 = vec![format!("bitrate: {}", export.mp3.bitrate)];
         if let Some(quality) = export.mp3.vbr_quality {

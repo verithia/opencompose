@@ -24,7 +24,14 @@ impl Project {
             .ok_or(RenameError::Missing)?
             .name
             .clone();
-        if all().any(|p| p.id != id && p.name.as_deref() == Some(new)) {
+        if old.as_deref() == Some(new) {
+            return Ok(());
+        }
+        let mut occupied = all().any(|p| p.id != id && p.name.as_deref() == Some(new));
+        self.visit_routes(|r| {
+            occupied |= matches!(&r.scope,Some(RouteScope::Placement(name)) if name==new)
+        });
+        if occupied {
             return Err(RenameError::Duplicate);
         }
         for p in self
@@ -60,38 +67,26 @@ impl Project {
             }
         }
         let old = old.ok_or(RenameError::Missing)?;
-        // Reopening resolves shared references by name. A rename must not
-        // turn an unrelated, unresolved placement into a use of this clip.
-        if self.clips.iter().any(|clip| clip.id == id)
-            && self.tracks.iter().flat_map(|t| &t.placements).any(
-                |p| matches!(&p.content,PlacedContent::Shared(r) if r.name==new && r.id!=Some(id)),
-            )
+        if old == new {
+            return Ok(());
+        }
+        // A declaration must not capture another use's unresolved symbol.
+        let mut occupied = false;
+        if self
+            .tracks
+            .iter()
+            .flat_map(|t| &t.placements)
+            .any(|p| matches!(&p.content,PlacedContent::Shared(r) if r.name==new))
         {
             return Err(RenameError::Duplicate);
         }
-        let rename = |symbol: &mut String| {
-            if *symbol == old {
-                new.clone_into(symbol)
-            }
-        };
-        let address = |target: &mut Address| match target {
-            Address::ClipParameter { clip, .. }
-            | Address::ClipMix { clip, .. }
-            | Address::ClipOutputEffect { clip, .. } => rename(clip),
-            _ => {}
-        };
+        self.visit_clip_references(|symbol| occupied |= symbol == new);
+        if occupied {
+            return Err(RenameError::Duplicate);
+        }
         for c in self.definitions_mut() {
             if c.id == id {
                 new.clone_into(&mut c.name)
-            }
-            match &mut c.content {
-                ClipContent::Automation(a) => address(&mut a.target),
-                ClipContent::Sample(s) => {
-                    if let Some(reference) = s.tune.as_mut().and_then(|t| t.reference.as_mut()) {
-                        rename(reference)
-                    }
-                }
-                ClipContent::Instrument(_) => {}
             }
         }
         for p in self.tracks.iter_mut().flat_map(|t| &mut t.placements) {
@@ -101,12 +96,42 @@ impl Project {
                 new.clone_into(&mut r.name)
             }
         }
+        self.visit_clip_references(|symbol| {
+            if *symbol == old {
+                new.clone_into(symbol)
+            }
+        });
+        self.revision = revision;
+        Ok(())
+    }
+
+    fn visit_clip_references(&mut self, mut visit: impl FnMut(&mut String)) {
+        fn address_symbol(target: &mut Address) -> Option<&mut String> {
+            match target {
+                Address::ClipParameter { clip, .. }
+                | Address::ClipMix { clip, .. }
+                | Address::ClipOutputEffect { clip, .. } => Some(clip),
+                _ => None,
+            }
+        }
+        for c in self.definitions_mut() {
+            let reference = match &mut c.content {
+                ClipContent::Automation(a) => address_symbol(&mut a.target),
+                ClipContent::Sample(s) => s.tune.as_mut().and_then(|t| t.reference.as_mut()),
+                ClipContent::Instrument(_) => None,
+            };
+            if let Some(symbol) = reference {
+                visit(symbol)
+            }
+        }
         for source in &mut self.controls.sources {
             let ControlTapAddress::Clip { clip, .. } = &mut source.from;
-            rename(clip)
+            visit(clip)
         }
         for target in self.controls.links.iter_mut().flat_map(|l| &mut l.targets) {
-            address(&mut target.target)
+            if let Some(symbol) = address_symbol(&mut target.target) {
+                visit(symbol)
+            }
         }
         self.visit_routes(|route| {
             if let RouteDestination::Sidechain {
@@ -114,11 +139,9 @@ impl Project {
                 ..
             } = &mut route.destination
             {
-                rename(clip)
+                visit(clip)
             }
         });
-        self.revision = revision;
-        Ok(())
     }
 
     fn next_revision(&self, name: &str) -> Result<u64, RenameError> {

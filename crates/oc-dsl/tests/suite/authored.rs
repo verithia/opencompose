@@ -143,7 +143,12 @@ fn instrument(c: &ClipDefinition) -> &InstrumentClip {
 }
 #[test]
 fn equal_time_order_includes_hits_and_both_pedal_orders() {
-    for (a, b) in [("cc66 127 ch=16", "D4 q"), ("D4 q", "cc66 127 ch=16")] {
+    for (a, b) in [
+        ("cc66 127", "D4 q"),
+        ("D4 q", "cc66 127"),
+        ("cc66 127 ch=16", "D4 q ch=16"),
+        ("D4 q ch=16", "cc66 127 ch=16"),
+    ] {
         let (p, text) = cycle(&format!(
             "@pattern jam | step: follow\n  - k | preset: keys, channel: 1\n    C4 w ch=1\n    @1 {a}\n    @1 [tap roll] 8th f\n    @1 {b}\n    @2 pressure 25%\n    @2 poly D4 40\n    @2 bend -23ct\n    @3 bend raw=-8192"
         ));
@@ -165,7 +170,16 @@ fn equal_time_order_includes_hits_and_both_pedal_orders() {
                 value: 127
             })
         ));
-        assert_eq!(e[index].channel.unwrap().get(), 16);
+        let ch = e[index]
+            .channel
+            .unwrap_or(i.instruments[0].midi_channel.unwrap());
+        assert_eq!(
+            ch,
+            e[4 - index]
+                .channel
+                .unwrap_or(i.instruments[0].midi_channel.unwrap())
+        );
+        assert_eq!(ch.get(), if a.contains("ch=") { 16 } else { 1 });
         assert!(matches!(e[4 - index].kind, EventKind::Notes { .. }));
     }
 }
