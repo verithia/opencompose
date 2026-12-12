@@ -86,10 +86,7 @@ pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
         content_epoch: inner.content_epoch,
         transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
         authored: inner.authored.clone(),
-        track_count: inner
-            .authored
-            .as_ref()
-            .map_or(inner.project.tracks.len(), |doc| doc.project.tracks.len()),
+        track_count: inner.track_count(),
         duration_seconds: crate::project_extent::arrangement_seconds(&inner.project).unwrap_or(0.0),
         project: inner.project.clone(),
         dsl_source: inner.dsl_source.clone(),

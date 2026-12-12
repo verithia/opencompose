@@ -64,6 +64,70 @@ fn clip_workspace_keeps_source_and_journal_across_save_reopen_and_rewind() {
 }
 
 #[test]
+fn switching_clip_projects_writes_the_outgoing_typed_journal_before_install() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let first = dir.path().join("Clip.ocp");
+    let updated = SONG.replace("C4 q", "E4 q");
+    let revision = inner.revision;
+    inner
+        .commit_clip(
+            Candidate::parse(updated.clone()).unwrap(),
+            edit(),
+            revision,
+            None,
+        )
+        .unwrap();
+    fs::write(&first, &updated).unwrap();
+    assert!(inner.history_due());
+    commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Other.ocp"),
+        Candidate::parse("@project \"Other\"\n".into()).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(inner.undo.applied_level(), 0);
+    let next = Candidate::parse(fs::read_to_string(&first).unwrap()).unwrap();
+    commands::install_clip_project(&mut inner, first, next, false).unwrap();
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, updated);
+}
+
+#[test]
+fn switching_score_to_clips_and_back_keeps_the_score_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Score.ocp");
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let source = oc_dsl::serialize(&commands::new_project_document("Score".into()));
+    fs::write(&path, &source).unwrap();
+    commands::open_project(&mut inner, &source, Some(path.clone())).unwrap();
+    let old = inner.project.clone();
+    inner.project.name = Some("Renamed".into());
+    commands::resync_with_undo(&mut inner, old, edit()).unwrap();
+    fs::write(&path, &inner.dsl_source).unwrap();
+    assert!(inner.history_due());
+    commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Clip.ocp"),
+        Candidate::parse(SONG.into()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    commands::open_project(&mut inner, &saved, Some(path)).unwrap();
+    assert!(inner.authored.is_none());
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.project.name.as_deref(), Some("Score"));
+}
+
+#[test]
 fn clip_workspace_refuses_stale_or_unrecordable_edits_and_score_writers() {
     let (_dir, state) = opened();
     let mut inner = state.lock_inner();
@@ -111,10 +175,35 @@ fn clip_workspace_retains_unplayable_edits_and_rejects_stale_preparation() {
     assert!(!commands::warm_preload_if_current(&state, revision));
     assert!(!commands::warm_preload_if_current(&state, revision + 1));
     assert!(commands::capture_offline_snapshot(&state, None, &Default::default()).is_err());
+    let gap = state.lock_inner().require_playback().unwrap_err();
+    assert_eq!(commands::play_inner(&state).unwrap_err(), gap);
+    assert!(state.lock_inner().audio.render_thread.is_none());
     let mut inner = state.lock_inner();
     assert_eq!(inner.dsl_source, source);
     inner.undo_step().unwrap();
     assert!(inner.require_playback().is_ok());
+}
+
+#[test]
+fn transaction_receipts_count_authored_tracks_even_without_playback() {
+    let (_dir, state) = opened();
+    let revision = state.lock_inner().revision;
+    let next =
+        Candidate::parse(SONG.replace("name: second", "name: second, fade_in: 0.1s")).unwrap();
+    state
+        .lock_inner()
+        .commit_clip(next, edit(), revision, None)
+        .unwrap();
+    for finish in [
+        crate::agent_api::transaction_commit,
+        crate::agent_api::transaction_rollback,
+    ] {
+        let begin = crate::agent_api::transaction_begin(&state, None, "agent").unwrap();
+        let result = finish(&state, "agent").unwrap();
+        assert_eq!(result["track_count"], 1);
+        assert_eq!(result["content_epoch"], begin["content_epoch"]);
+        assert!(result["content_epoch"].is_u64());
+    }
 }
 
 #[test]

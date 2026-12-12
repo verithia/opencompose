@@ -366,16 +366,28 @@ pub async fn update_clip_source(
 }
 
 #[tauri::command]
-pub fn clip_operation(
+pub async fn clip_operation(
     request: crate::agent_tools::clips::ClipOperation,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<ProjectSnapshot, String> {
+    let revision = request.expected_revision.0;
+    let (project, epoch) = {
+        let inner = state.lock_inner();
+        inner.refuse_in_transaction()?;
+        (
+            request.capture(&inner).map_err(|error| error.message)?,
+            inner.content_epoch,
+        )
+    };
+    let next = run_blocking(move || request.stage(project).map_err(|error| error.message)).await?;
     let mut inner = state.lock_inner();
-    let next = request.stage(&inner).map_err(|error| error.message)?;
+    if epoch != inner.content_epoch {
+        return Err("The document changed. Reload before applying.".into());
+    }
     inner.commit_clip(
         next,
         UndoEdit::new("Placement edit", UndoScope::Project),
-        request.expected_revision.0,
+        revision,
         None,
     )?;
     Ok(snapshot(&inner))
@@ -696,6 +708,9 @@ fn replace_project_unchecked(
     inner.plugin_automation_gestures.clear();
     inner.plugin_param_cache.clear();
     oc_host::param_edit::clear_param_edit_buses();
+    // The journal head pairs the outgoing text with its typed document.
+    // Write it before adopting any part of the incoming document.
+    inner.sync_history();
     inner.authored = text.as_ref().and_then(|t| t.authored.clone());
     if inner.authored.is_none() {
         oc_dsl::instruments::apply_defaults(&mut project);
@@ -716,8 +731,6 @@ fn replace_project_unchecked(
     inner.exit_ready = false;
     inner.autosave_at = None;
     inner.autosave_digest = 0;
-    // The outgoing document's history is complete on disk before it goes.
-    inner.sync_history();
     inner.undo.clear();
     inner.history_move = None;
     inner.transaction = None;

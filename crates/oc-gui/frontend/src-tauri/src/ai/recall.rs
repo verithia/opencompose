@@ -222,8 +222,13 @@ fn recall_with(
                 None => return Ok(RecallOutcome::refused(RecallRefusal::PositionCleared)),
             },
         };
+        // A user undo can land at or before the recorded level while the
+        // dialog is open. A stale confirmation must not cut the conversation.
+        let token = RecallToken::of(&inner);
+        if (request.confirmed || request.token.is_some()) && request.token != Some(token) {
+            return Ok(RecallOutcome::refused(RecallRefusal::EditsChanged));
+        }
         if applied > level {
-            let token = RecallToken::of(&inner);
             if !request.confirmed {
                 let entries =
                     inner
@@ -247,10 +252,6 @@ fn recall_with(
                 if !others.is_empty() {
                     return Ok(RecallOutcome::NeedsConfirmation { others, token });
                 }
-            } else if request.token != Some(token) {
-                // The person confirmed a history that has since moved. Undoing
-                // it would apply a different set of edits than the dialog named.
-                return Ok(RecallOutcome::refused(RecallRefusal::EditsChanged));
             }
             // Everything the move touches, so a failed cut puts it back
             // exactly: both history stacks, the project, its text and the
@@ -685,6 +686,47 @@ mod tests {
             3,
             "the conversation is whole"
         );
+    }
+
+    #[test]
+    fn stale_confirmation_cannot_cut_a_conversation_after_undo_reaches_or_passes_the_target() {
+        for undo_count in [1, 2] {
+            let (_root, store, id, state, _path) = fixture();
+            let requests = Requests::default();
+            apply_edit(&state, "@project \"Recall\"\n  tempo: 160\n");
+            let request = RecallRequest {
+                index: 2,
+                undo_edits: true,
+                confirmed: false,
+                token: None,
+            };
+            let RecallOutcome::NeedsConfirmation { token, .. } =
+                recall_in(&requests, &state, &store, &id, request).unwrap()
+            else {
+                panic!("the user edit requires confirmation")
+            };
+            for _ in 0..undo_count {
+                state.lock_inner().undo_step().unwrap();
+            }
+            let before = store.view(&id).unwrap();
+            let source = state.lock_inner().dsl_source.clone();
+            let outcome = recall_in(
+                &requests,
+                &state,
+                &store,
+                &id,
+                RecallRequest {
+                    index: 2,
+                    undo_edits: true,
+                    confirmed: true,
+                    token: Some(token),
+                },
+            )
+            .unwrap();
+            assert_eq!(refused(outcome), RecallRefusal::EditsChanged);
+            assert_eq!(store.view(&id).unwrap(), before);
+            assert_eq!(state.lock_inner().dsl_source, source);
+        }
     }
 
     #[test]

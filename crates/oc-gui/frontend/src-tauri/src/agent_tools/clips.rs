@@ -56,15 +56,16 @@ fn edit() -> UndoEdit {
 }
 
 impl ClipOperation {
-    pub(crate) fn stage(&self, inner: &AppStateInner) -> Result<Candidate, Issue> {
+    pub(crate) fn capture(&self, inner: &AppStateInner) -> Result<authored::Project, Issue> {
         let project = &inner
             .authored
             .as_ref()
             .ok_or_else(|| Issue::refusal("clip.workspace", "Open a clip project first."))?
             .project;
-        if self
-            .expected_content_epoch
-            .is_some_and(|epoch| epoch != inner.content_epoch)
+        if self.expected_revision.0 != inner.revision
+            || self
+                .expected_content_epoch
+                .is_some_and(|epoch| epoch != inner.content_epoch)
             || (self.expected_content_epoch.is_none()
                 && inner.transaction.as_ref().is_some_and(|tx| tx.changed))
         {
@@ -73,6 +74,10 @@ impl ClipOperation {
                 "Refresh project_get and pass the current expected_content_epoch.",
             ));
         }
+        Ok(project.clone())
+    }
+
+    pub(crate) fn stage(&self, project: authored::Project) -> Result<Candidate, Issue> {
         let id = authored::PlacementId(self.placement_id);
         let op = match (&self.action, self.track_id, &self.start, &self.name) {
             (Action::Move, Some(track), Some(start), None) => Edit::Move {
@@ -98,7 +103,7 @@ impl ClipOperation {
             authored::ops::EditError::Source(d) => Issue::from(*d),
             other => Issue::refusal("clip.operation", other.to_string()),
         };
-        let editor = Editor::new(project.clone(), 1).map_err(fail)?;
+        let editor = Editor::new(project, 1).map_err(fail)?;
         let mut gesture = editor.begin();
         gesture.push(op).map_err(fail)?;
         Candidate::from_project(editor.preview(&gesture).map_err(fail)?)
@@ -125,7 +130,9 @@ pub(crate) fn panel_tools(selection: Option<&[String]>, clips: bool) -> Vec<Valu
 }
 
 pub(crate) fn offers(name: &str) -> bool {
-    name == "read_toolcall" || ToolId::parse(name).is_some_and(allowed)
+    // Panel edits are batched. Redo is available only outside a clip batch.
+    name == "read_toolcall"
+        || ToolId::parse(name).is_some_and(|id| id != ToolId::Redo && allowed(id))
 }
 
 pub(crate) fn allowed(id: ToolId) -> bool {
@@ -327,7 +334,10 @@ fn execute(
             }
             replacement(project, &inner.dsl_source, &args.path, &args.dsl)?
         }
-        ToolId::ClipOperation => ClipOperation::decode(args).map_err(invalid)?.stage(inner)?,
+        ToolId::ClipOperation => {
+            let request = ClipOperation::decode(args).map_err(invalid)?;
+            request.stage(request.capture(inner)?)?
+        }
         ToolId::Undo | ToolId::Redo => {
             if id == ToolId::Undo {
                 inner.undo_step()

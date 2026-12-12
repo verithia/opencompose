@@ -1085,6 +1085,31 @@ pub struct RangeCacheEntry {
     pub cache: RenderCache,
 }
 
+/// Facts captured under the same lock as the transaction transition.
+pub(crate) struct TransactionSnapshot {
+    pub revision: u64,
+    pub content_epoch: u64,
+    pub dirty: bool,
+    pub track_count: usize,
+}
+
+impl AppStateInner {
+    pub(crate) fn track_count(&self) -> usize {
+        self.authored
+            .as_ref()
+            .map_or(self.project.tracks.len(), |d| d.project.tracks.len())
+    }
+
+    fn transaction_snapshot(&self) -> TransactionSnapshot {
+        TransactionSnapshot {
+            revision: self.revision,
+            content_epoch: self.content_epoch,
+            dirty: self.dirty,
+            track_count: self.track_count(),
+        }
+    }
+}
+
 impl AppState {
     /// Lock the inner state, recovering from mutex poisoning.
     pub fn lock_inner(&self) -> MutexGuard<'_, AppStateInner> {
@@ -1196,8 +1221,22 @@ impl AppState {
     }
 
     /// Open a batch and keep its pre-transaction render aside for a rollback.
+    #[cfg(test)]
     pub fn begin_transaction(&self, label: String, owner: String) -> Result<u64, String> {
-        let base = self.lock_inner().begin_transaction(label, owner)?;
+        self.begin_owned_transaction(label, owner)
+            .map(|snapshot| snapshot.revision)
+    }
+
+    pub(crate) fn begin_owned_transaction(
+        &self,
+        label: String,
+        owner: String,
+    ) -> Result<TransactionSnapshot, String> {
+        let base = {
+            let mut inner = self.lock_inner();
+            inner.begin_transaction(label, owner)?;
+            inner.transaction_snapshot()
+        };
         let current = self.lock_range_cache().take();
         *self.lock_range_cache_hold() = current;
         Ok(base)
@@ -1215,12 +1254,12 @@ impl AppState {
     #[cfg(test)]
     pub fn commit_transaction(&self) -> Result<(String, u64), String> {
         self.commit_owned_transaction(None)
-            .map(|(receipt, _)| receipt)
+            .map(|(label, snapshot, _)| (label, snapshot.revision))
     }
     pub(crate) fn commit_owned_transaction(
         &self,
         owner: Option<&str>,
-    ) -> Result<((String, u64), bool), String> {
+    ) -> Result<(String, TransactionSnapshot, bool), String> {
         let committed = {
             let mut inner = self.lock_inner();
             let batch = inner.transaction.as_ref().ok_or("no active transaction")?;
@@ -1228,9 +1267,9 @@ impl AppState {
                 return Err("The transaction owner changed".into());
             }
             let publish = inner.authored.is_none() || batch.changed;
-            let committed = inner.commit_transaction()?;
+            let (label, _) = inner.commit_transaction()?;
             inner.sync_history();
-            (committed, publish)
+            (label, inner.transaction_snapshot(), publish)
         };
         *self.lock_range_cache_hold() = None;
         Ok(committed)
@@ -1240,11 +1279,12 @@ impl AppState {
     #[cfg(test)]
     pub fn rollback_transaction(&self) -> Result<(String, u64), String> {
         self.rollback_owned_transaction(None)
+            .map(|(label, snapshot)| (label, snapshot.revision))
     }
     pub(crate) fn rollback_owned_transaction(
         &self,
         owner: Option<&str>,
-    ) -> Result<(String, u64), String> {
+    ) -> Result<(String, TransactionSnapshot), String> {
         let rolled_back = {
             let mut inner = self.lock_inner();
             if let Some(owner) = owner
@@ -1255,7 +1295,8 @@ impl AppState {
             {
                 return Err("The transaction owner changed".into());
             }
-            inner.rollback_transaction()?
+            let (label, _) = inner.rollback_transaction()?;
+            (label, inner.transaction_snapshot())
         };
         let held = self.lock_range_cache_hold().take();
         *self.lock_range_cache() = held;

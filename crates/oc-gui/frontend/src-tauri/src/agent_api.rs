@@ -1276,39 +1276,40 @@ pub fn transaction_begin(
     owner: &str,
 ) -> Result<Value, String> {
     let label = label.unwrap_or_else(|| "agent transaction".to_string());
-    let revision = state.begin_transaction(label.clone(), owner.to_string())?;
+    let snapshot = state.begin_owned_transaction(label.clone(), owner.to_string())?;
     Ok(json!({
         "active": true,
         "label": label,
         "owner": owner,
-        "revision": revision,
+        "revision": snapshot.revision,
+        "content_epoch": snapshot.content_epoch,
     }))
 }
 
 pub fn transaction_commit(state: &AppState, owner: &str) -> Result<Value, String> {
     guard_batch_owner(state, owner)?;
-    let ((label, revision), publish) = state.commit_owned_transaction(Some(owner))?;
-    let inner = state.lock_inner();
+    let (label, snapshot, publish) = state.commit_owned_transaction(Some(owner))?;
     Ok(json!({
         "committed": true,
         "publish":publish,
         "label": label,
-        "revision": revision,
-        "dirty": inner.dirty,
-        "track_count": inner.project.tracks.len(),
+        "revision": snapshot.revision,
+        "content_epoch": snapshot.content_epoch,
+        "dirty": snapshot.dirty,
+        "track_count": snapshot.track_count,
     }))
 }
 
 pub fn transaction_rollback(state: &AppState, owner: &str) -> Result<Value, String> {
     guard_batch_owner(state, owner)?;
-    let (label, revision) = state.rollback_owned_transaction(Some(owner))?;
-    let inner = state.lock_inner();
+    let (label, snapshot) = state.rollback_owned_transaction(Some(owner))?;
     Ok(json!({
         "rolled_back": true,
         "label": label,
-        "revision": revision,
-        "dirty": inner.dirty,
-        "track_count": inner.project.tracks.len(),
+        "revision": snapshot.revision,
+        "content_epoch": snapshot.content_epoch,
+        "dirty": snapshot.dirty,
+        "track_count": snapshot.track_count,
     }))
 }
 
