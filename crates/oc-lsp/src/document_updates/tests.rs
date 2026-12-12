@@ -436,3 +436,30 @@ async fn edited_precision_summary_points_at_the_first_omitted_hint() {
         .await;
     assert!(analyze(backend, &change(backend, 3), &base).is_empty());
 }
+
+#[tokio::test]
+async fn combined_summary_stays_visible_on_open() {
+    use oc_dsl::authored::MAX_DIAGNOSTICS;
+    use std::fmt::Write;
+    let (service, _socket) = LspService::new(Backend::new);
+    let backend = service.inner();
+    let mut text = String::from("@preset p | source: builtin\n");
+    for i in 0..MAX_DIAGNOSTICS {
+        writeln!(
+            text,
+            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+        )
+        .unwrap();
+    }
+    let diagnostics = analyze(backend, &open(backend, 1), &text);
+    assert_eq!(diagnostics.len(), MAX_DIAGNOSTICS);
+    let summary = diagnostics.last().unwrap();
+    assert_eq!(
+        summary.code,
+        Some(NumberOrString::String("authored.omitted_warnings".into()))
+    );
+    assert_eq!(
+        summary.message,
+        format!("{MAX_DIAGNOSTICS} authoring warnings and 1 semantic warning omitted.")
+    );
+}

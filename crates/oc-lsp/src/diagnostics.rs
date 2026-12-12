@@ -68,9 +68,10 @@ pub(crate) fn parse_with_limits(
 pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> DocumentAnalysis<'_> {
     match authored::parse_with_limits(source, limits) {
         Ok(document) => {
-            let errors = crate::validate::diagnostics(&document);
-            let warnings = document
-                .warnings
+            let report = authored::validation::diagnostics(&document);
+            let mut errors = crate::validate::diagnostics(&document, report.findings);
+            let mut warnings: Vec<_> = report
+                .hints
                 .iter()
                 .map(|warning| {
                     let (range, location) = mapped_range(&document, warning.span);
@@ -95,6 +96,9 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                     }
                 })
                 .collect();
+            if report.mixed_summary {
+                errors.extend(warnings.drain(..).map(|w| w.info));
+            }
             DocumentAnalysis {
                 cache: CacheAdmission::Admitted {
                     source,

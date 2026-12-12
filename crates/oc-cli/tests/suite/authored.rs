@@ -368,3 +368,38 @@ fn canonical_line_overflow_keeps_the_input_file_unchanged() {
     assert!(result.stdout.is_empty());
     assert_eq!(fs::read_to_string(&path).unwrap(), source);
 }
+
+#[test]
+fn formatting_cannot_let_new_precision_hints_displace_semantic_warnings() {
+    use std::fmt::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("song.ocp");
+    let clips = authored::MAX_DIAGNOSTICS - authored::MAX_AUTHORING_WARNINGS + 1;
+    let mut text = String::from("@preset p | source: builtin\n");
+    for i in 0..clips {
+        writeln!(
+            text,
+            "@clip c{i} | length: q\n  - lead | preset: p\n    C4 q129:1\n    D4 2q"
+        )
+        .unwrap();
+    }
+    fs::write(&path, text).unwrap();
+    run(dir.path(), &["check", "song.ocp", "--json"], true);
+    run(dir.path(), &["fmt", "song.ocp", "--write"], true);
+    let result = run(dir.path(), &["check", "song.ocp", "--json"], true);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), authored::MAX_DIAGNOSTICS);
+    let count = |code: &str| diagnostics.iter().filter(|d| d["code"] == code).count();
+    assert_eq!(count("authored.short_length"), clips);
+    assert_eq!(count("authored.omitted_warnings"), 1);
+    assert_eq!(
+        count("authored.unit_denominator"),
+        authored::MAX_DIAGNOSTICS - clips - 1
+    );
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        run(dir.path(), &["fmt", "song.ocp"], true).stdout,
+        saved.as_bytes()
+    );
+}

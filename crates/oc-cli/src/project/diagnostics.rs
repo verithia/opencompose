@@ -69,16 +69,16 @@ fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result
             "start":error.span.start(), "end":error.span.end()
         }));
     })?;
-    for warning in &doc.warnings {
+    let report = authored::validation::diagnostics(&doc);
+    for warning in report.hints.iter() {
         diagnostics.push(json!({
             "code":warning.kind.authored_code(), "category":"timing", "severity":"warning",
             "message":warning.hint, "hint":warning.hint,
             "start":warning.span.start(), "end":warning.span.end()
         }));
     }
-    let findings = authored::validate(&doc);
-    diagnostics.extend(findings.iter().map(finding));
-    require_valid(&findings)?;
+    diagnostics.extend(report.findings.iter().map(finding));
+    require_valid(&report.findings)?;
     if playback {
         validate_playback(&doc.project, input).inspect_err(|error| {
             diagnostics.push(json!({

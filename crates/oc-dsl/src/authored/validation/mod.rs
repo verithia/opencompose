@@ -482,7 +482,63 @@ impl Finding {
     }
 }
 
-/// Validate a freshly parsed snapshot. Report `document.warnings` separately.
+/// A combined, bounded view for CLI and editor publication.
+pub struct Diagnostics<'a> {
+    pub hints: std::borrow::Cow<'a, [crate::ParseWarning]>,
+    pub findings: Vec<Finding>,
+    /// The sole hint also reports an omitted semantic warning, so editors
+    /// should display it even when they normally suppress existing hints.
+    pub mixed_summary: bool,
+}
+
+/// Collect the document's precision hints and semantic findings for display.
+/// Use a shorter precision prefix when canonical spelling introduces more
+/// hints than will fit alongside a valid document's semantic warnings.
+pub fn diagnostics<'a>(document: &'a Document<'_>) -> Diagnostics<'a> {
+    use crate::ParseWarningKind::Omitted;
+    use std::borrow::Cow;
+
+    let mut findings = validate(document);
+    let hints = &document.warnings;
+    let free = MAX_DIAGNOSTICS - findings.len();
+    // The validator has already located any forged over-budget vector.
+    if hints.len() <= free || hints.len() > MAX_DIAGNOSTICS {
+        return Diagnostics {
+            hints: Cow::Borrowed(if hints.len() <= free { hints } else { &[] }),
+            findings,
+            mixed_summary: false,
+        };
+    }
+
+    // Only an all-warning report can consume every slot alongside hints.
+    // In that case one summary accounts for both kinds of omitted warnings.
+    let keep = free.saturating_sub(1);
+    let mut retained = hints[..=keep].to_vec();
+    let count = hints[keep..].iter().fold(0usize, |total, hint| {
+        total.saturating_add(match hint.kind {
+            Omitted { count } => count,
+            _ => 1,
+        })
+    });
+    let summary = &mut retained[keep];
+    summary.kind = Omitted { count };
+    summary.hint = if free == 0 {
+        let omitted = findings.pop().expect("full report");
+        debug_assert_eq!(omitted.severity(), Severity::Warning);
+        let noun = if count == 1 { "warning" } else { "warnings" };
+        format!("{count} authoring {noun} and 1 semantic warning omitted.")
+    } else {
+        crate::warning::omitted_hint(count)
+    };
+    Diagnostics {
+        hints: Cow::Owned(retained),
+        findings,
+        mixed_summary: free == 0,
+    }
+}
+
+/// Validate semantic rules. Use [`diagnostics`] to display precision hints
+/// alongside these findings within a single document budget.
 pub fn validate(document: &Document<'_>) -> Vec<Finding> {
     validate_with(document, &Capabilities::default())
 }

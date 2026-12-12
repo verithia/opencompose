@@ -340,3 +340,33 @@ fn mixed_newlines_keep_completion_hover_and_errors_on_the_same_row() {
         Range::new(Position::new(2, column), Position::new(2, column + 1))
     );
 }
+
+#[test]
+fn precision_summary_leaves_room_for_all_short_length_diagnostics() {
+    use oc_dsl::authored::{MAX_AUTHORING_WARNINGS, MAX_DIAGNOSTICS};
+    use std::fmt::Write;
+    let mut text = String::from("@preset p | source: builtin\n");
+    let count = MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS + 1;
+    for i in 0..count {
+        writeln!(
+            text,
+            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+        )
+        .unwrap();
+    }
+    let (project, diagnostics) = diagnostics::parse_and_diagnose(&text);
+    assert!(project.is_some());
+    assert_eq!(diagnostics.len(), MAX_DIAGNOSTICS);
+    assert!(
+        diagnostics[..count]
+            .iter()
+            .all(|f| f.code == "authored.short_length")
+    );
+    let summary = diagnostics.last().unwrap();
+    assert_eq!(summary.code, "authored.omitted_warnings");
+    assert_eq!(summary.message, "3 additional authoring warnings omitted.");
+    assert_eq!(
+        summary.range.start,
+        Position::new((MAX_AUTHORING_WARNINGS as u32 - 2) * 4 + 3, 7)
+    );
+}

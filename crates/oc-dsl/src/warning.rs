@@ -31,6 +31,10 @@ impl ParseWarningKind {
     }
 }
 
+pub(crate) fn omitted_hint(count: usize) -> String {
+    format!("{count} additional authoring warnings omitted.")
+}
+
 /// Reserve at least half of the document's diagnostic slots for semantic
 /// findings. The last authoring slot holds a summary only on overflow.
 pub const MAX_AUTHORING_WARNINGS: usize = crate::authored::MAX_DIAGNOSTICS / 2;
@@ -161,9 +165,7 @@ fn finish_warnings_with(
                     span,
                     kind: hit.kind,
                     hint: match hit.kind {
-                        ParseWarningKind::Omitted { count } => {
-                            format!("{count} additional authoring warnings omitted.")
-                        }
+                        ParseWarningKind::Omitted { count } => omitted_hint(count),
                         _ => hit.hint.to_string(),
                     },
                 })

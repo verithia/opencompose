@@ -3,7 +3,10 @@ use crate::{
     DiagnosticInfo,
     diagnostics::{LocationStatus, mapped_range},
 };
-use oc_dsl::authored::{self, Document, validation::Severity};
+use oc_dsl::authored::{
+    Document,
+    validation::{Finding, Severity},
+};
 use tower_lsp::lsp_types::DiagnosticSeverity;
 
 pub(crate) fn severity(value: Severity) -> DiagnosticSeverity {
@@ -13,8 +16,8 @@ pub(crate) fn severity(value: Severity) -> DiagnosticSeverity {
     }
 }
 
-pub(crate) fn diagnostics(document: &Document) -> Vec<DiagnosticInfo> {
-    authored::validate(document)
+pub(crate) fn diagnostics(document: &Document, findings: Vec<Finding>) -> Vec<DiagnosticInfo> {
+    findings
         .into_iter()
         .map(|f| {
             let (range, location) = f

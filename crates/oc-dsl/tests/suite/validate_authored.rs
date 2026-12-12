@@ -1162,3 +1162,102 @@ fn missing_layer_and_hit_charge_the_pad_inventory_before_cloning() {
         assert_eq!(detached[0].span, None);
     }
 }
+
+fn short_clips(count: usize) -> String {
+    use std::fmt::Write;
+    let mut text = String::from("@preset p | source: builtin\n");
+    for i in 0..count {
+        writeln!(
+            text,
+            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+        )
+        .unwrap();
+    }
+    text
+}
+
+#[test]
+fn advisory_reports_account_for_both_warning_kinds_at_the_last_slot() {
+    use oc_dsl::ParseWarningKind::Omitted;
+    for n in [
+        MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS + 1,
+        MAX_DIAGNOSTICS - 1,
+        MAX_DIAGNOSTICS,
+    ] {
+        let text = short_clips(n);
+        let doc = parse_document(&text).unwrap();
+        assert_eq!(validate(&doc).len(), n);
+        assert_eq!(doc.project.validate().len(), n);
+        let Diagnostics {
+            hints, findings, ..
+        } = diagnostics(&doc);
+        assert_eq!(hints.len() + findings.len(), MAX_DIAGNOSTICS);
+        assert_eq!(findings.len(), n.min(MAX_DIAGNOSTICS - 1));
+        assert!(findings.iter().all(|f| f.kind == FindingKind::ShortLength));
+        let index = hints.len() - 1;
+        let count = n - index;
+        assert_eq!(hints[index].kind, Omitted { count });
+        assert_eq!(
+            hints[index].span.start(),
+            text.match_indices("1/129q").nth(index).unwrap().0
+        );
+        assert_eq!(
+            hints[index].hint.contains("1 semantic warning"),
+            n == MAX_DIAGNOSTICS
+        );
+        assert_eq!(doc.warnings.len(), MAX_AUTHORING_WARNINGS);
+    }
+    let text = short_clips(MAX_DIAGNOSTICS + 1);
+    let doc = parse_document(&text).unwrap();
+    let Diagnostics {
+        hints, findings, ..
+    } = diagnostics(&doc);
+    assert!(hints.len() + findings.len() <= MAX_DIAGNOSTICS);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, FindingKind::Limit);
+    assert_eq!(
+        findings[0].span.unwrap().start(),
+        text.rfind("length: q").unwrap() + "length: ".len()
+    );
+    assert_eq!(doc.project.validate()[0].kind, FindingKind::Limit);
+}
+
+#[test]
+fn warnings_never_hide_an_error_or_move_the_first_excess_site() {
+    let room = MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS;
+    let missing = "@track row\n  clip: missing [0 - 1]";
+    for n in [room - 1, room, room + 1, MAX_DIAGNOSTICS] {
+        let mut text = short_clips(n);
+        if n < room {
+            // Fill the authoring budget while leaving one semantic slot free.
+            text.push_str("    C4 1/129q\n");
+        }
+        text.push_str(missing);
+        let doc = parse_document(&text).unwrap();
+        let Diagnostics {
+            hints, findings, ..
+        } = diagnostics(&doc);
+        assert!(hints.len() + findings.len() <= MAX_DIAGNOSTICS);
+        let error = findings.last().unwrap();
+        assert_eq!(error.severity(), Severity::Error);
+        if n < room {
+            assert_eq!(hints.len() + findings.len(), MAX_DIAGNOSTICS);
+            assert_eq!(error.code(), "authored.missing_clip");
+        } else {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(error.code(), "authored.limit");
+        }
+        let token = if n > room {
+            "q"
+        } else {
+            "clip: missing [0 - 1]"
+        };
+        assert_eq!(error.span.unwrap().text(&text), Some(token));
+        let detached = doc.project.validate();
+        if n == MAX_DIAGNOSTICS {
+            assert_eq!(detached[0].kind, FindingKind::Limit);
+        } else {
+            assert!(detached.iter().any(|f| f.code() == "authored.missing_clip"));
+        }
+    }
+}
