@@ -245,7 +245,11 @@ fn value(lengths: &LengthSpellings, v: &Value) -> String {
         Value::Text(t) => quote(t),
         Value::Ratio(a, b) => format!("{a}:{b}"),
         Value::Band { gain, frequency } => {
-            format!("{}@{}", level(*gain), value(lengths, frequency))
+            let freq = match frequency {
+                BandFrequency::Hertz(hz) => Value::Hertz(*hz),
+                BandFrequency::Kilohertz(khz) => Value::Kilohertz(*khz),
+            };
+            format!("{}@{}", level(*gain), value(lengths, &freq))
         }
     }
 }

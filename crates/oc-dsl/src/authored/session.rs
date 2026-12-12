@@ -351,11 +351,6 @@ impl LengthSpellings {
     fn value(&self, v: &Value) -> Check {
         match v {
             Value::Seconds(t) if !self.supports_seconds(*t) => Err("invalid elapsed value"),
-            Value::Band { frequency, .. }
-                if !matches!(**frequency, Value::Hertz(_) | Value::Kilohertz(_)) =>
-            {
-                Err("invalid band frequency")
-            }
             _ => Ok(()),
         }
     }

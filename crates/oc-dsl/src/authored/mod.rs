@@ -551,7 +551,18 @@ pub enum Value {
     Symbol(String),
     Text(String),
     Ratio(f64, f64),
-    Band { gain: Level, frequency: Box<Value> },
+    Band {
+        gain: Level,
+        frequency: BandFrequency,
+    },
+}
+
+/// Band parameters contain a scalar frequency, never another parameter tree.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum BandFrequency {
+    Hertz(f64),
+    Kilohertz(f64),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

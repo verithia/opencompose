@@ -255,13 +255,14 @@ pub(super) fn attributes<'s>(
             && !v.starts_with('"')
             && let Some((gain, freq)) = v.split_once('@')
         {
-            let frequency = value(lengths, freq)?;
-            if !matches!(frequency, Value::Hertz(_) | Value::Kilohertz(_)) {
-                return Err(expected(freq, "a frequency"));
-            }
+            let frequency = match value(lengths, freq)? {
+                Value::Hertz(hz) => BandFrequency::Hertz(hz),
+                Value::Kilohertz(khz) => BandFrequency::Kilohertz(khz),
+                _ => return Err(expected(freq, "a frequency")),
+            };
             Value::Band {
                 gain: level(gain)?,
-                frequency: Box::new(frequency),
+                frequency,
             }
         } else if sep == '='
             && !v.starts_with('"')

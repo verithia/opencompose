@@ -27,6 +27,16 @@ fn dots_stop_at_two() {
                 n <= 2
             );
             assert_eq!(parse_event_duration(&token).is_ok(), n <= 2);
+            if n > 2 {
+                let expected = unit.len() + 2;
+                assert_eq!(parse_event_duration(&token).unwrap_err().offset, expected);
+                assert_eq!(
+                    parse_position(&token, PositionContext::Clip, None)
+                        .unwrap_err()
+                        .offset,
+                    expected
+                );
+            }
             assert_eq!(parse(&format!("@clip a | length: {token}")).is_ok(), n <= 2);
         }
     }
@@ -351,4 +361,14 @@ fn malformed_lfo_settings_and_snapshots_are_refused() {
             .unwrap() = bad;
         assert!(serde_json::from_value::<Project>(wire).is_err(), "{path}");
     }
+}
+
+#[test]
+fn band_frequency_is_a_scalar_on_the_wire() {
+    let band = json!({"Band":{"gain":{"Db":1.0},"frequency":{"Hertz":1000.0}}});
+    let typed = serde_json::from_value::<Value>(band.clone()).unwrap();
+    assert_eq!(serde_json::to_value(typed).unwrap(), band);
+    let mut nested = band.clone();
+    nested["Band"]["frequency"] = band;
+    assert!(serde_json::from_value::<Value>(nested).is_err());
 }
