@@ -87,7 +87,7 @@ import { preferencesUi } from "../stores/preferencesUi";
 import { useTooltip } from "./Tooltip";
 import { Dropdown } from "./Dropdown";
 import { AiStats, type ContextBreakdown } from "./AiStats";
-import { activitySummary, appendThinking, preparingActivity, preparingToolFromText, readableName, thinkingPreview } from "../ai/activity";
+import { activitySummary, appendThinking, preparingToolFromText } from "../ai/activity";
 import { AiThinking, thinkingState } from "./AiThinking";
 
 /**
@@ -223,7 +223,8 @@ export function AiPanel(props: { onClose?: () => void }) {
    */
   const [reloadNotice, setReloadNotice] = createSignal<"lost" | "finished" | null>(null);
   /** The call the loop is running right now, named in the pending row. */
-  const [currentTool, setCurrentTool] = createSignal<string | null>(null);
+  const [activeCall, setActiveCall] = createSignal<{ id: string; tool: string } | null>(null);
+  const currentTool = () => activeCall()?.tool ?? null;
   const [clock, setClock] = createSignal(Date.now());
   /** The settings button opens the one Preferences surface on its AI page. */
   const openSettings = (
@@ -299,13 +300,10 @@ export function AiPanel(props: { onClose?: () => void }) {
     ...visibleMessages(),
     ...(loading() && reasoning().trim() ? [liveReasoningMessage] : []),
   ], loading() || reattached() !== null || stoppingInherited() !== null));
-  /** What the running step says when folded: the tool, else the latest thinking. */
-  const liveActivity = createMemo(() => {
-    if (toolPreparation()) return preparingActivity(toolPreparation()!);
-    const tool = currentTool();
-    if (tool) return readableName(tool);
-    return thinkingPreview(reasoning() || partial()) || null;
-  });
+  // The folded step follows the pending row without echoing partial tool JSON.
+  const liveActivity = () => loading() && (
+    stopRequestedAt() !== null || approval() || currentTool() || toolPreparation() || partial()
+  ) ? phaseText() : undefined;
   /** 0-based row the `/` palette highlights. */
   const [commandIndex, setCommandIndex] = createSignal(0);
   /** The project path one request reads, chosen from the `@` palette. */
@@ -1736,7 +1734,8 @@ export function AiPanel(props: { onClose?: () => void }) {
         paintSaved(turn, event.message);
         break;
       case "running":
-        setCurrentTool(event.tool);
+        setPreparingTool(null);
+        setActiveCall({ id: event.call_id, tool: event.tool });
         break;
       case "ask":
         showQuestion(event.request_id, event.request);
@@ -1801,14 +1800,19 @@ export function AiPanel(props: { onClose?: () => void }) {
     if (message.role === "assistant") {
       // Streamed reasoning the saved message does not carry still gets its row.
       const streamed = reasoning().trim();
-      if (streamed && !rows.some(row => row.reasoning)) {
+      if (streamed && !Array.isArray(message.thinking) && !rows.some(row => row.reasoning)) {
         rows.unshift({ role: "assistant", content: "", reasoning: reasoning(), timestamp: Date.now() });
       }
       setPartial("");
       setReasoning("");
       setPreparingTool(null);
     }
-    if (message.role === "tool") setCurrentTool(null);
+    // A text-protocol receipt is a user envelope but paints a tool row.
+    const active = activeCall();
+    if (active && rows.some(row => row.role === "tool")) {
+      const answered = message.tool_call_id ?? message.message_meta?.text_call?.id;
+      if (!answered || answered === active.id) setActiveCall(null);
+    }
     if (!rows.length) return;
     turn.last = rows[rows.length - 1];
     rows.forEach(row => { if (row.state) goal.apply(row.state); });
@@ -2023,7 +2027,7 @@ export function AiPanel(props: { onClose?: () => void }) {
     setAuthError(null);
     setMediaError(null);
     setMediaNotice(null);
-    setCurrentTool(null);
+    setActiveCall(null);
     setStopRequestedAt(null);
     setTurnStartedAt(startedAt);
     setClock(startedAt);
@@ -2077,7 +2081,10 @@ export function AiPanel(props: { onClose?: () => void }) {
       if (!sent) {
         const tools = await aiApi.listTools(selectedSets());
         if (!liveTurn(token)) return posted;
-        const context = await aiApi.buildContext(reference ?? targetPath(), question.content);
+        const clips = store.authored?.();
+        const context = clips
+          ? { dsl_context: store.dslSource() }
+          : await aiApi.buildContext(reference ?? targetPath(), question.content);
         if (!liveTurn(token)) return posted;
         // The backend owns the skill index; it is read only when the tools that
         // can serve it are offered, and a failure just drops the index.
@@ -2091,6 +2098,7 @@ export function AiPanel(props: { onClose?: () => void }) {
 
         // Build system prompt adapted to model capabilities
         const systemPrompt = buildSystemPrompt({
+          clips: !!clips,
           projectName: store.project.name || "Untitled",
           projectDsl: context.dsl_context || store.dslSource(),
           tempo: store.project.properties.tempo,
@@ -2098,8 +2106,8 @@ export function AiPanel(props: { onClose?: () => void }) {
           key: store.project.properties.key
             ? `${store.project.properties.key.root}${store.project.properties.key.accidental === "Sharp" ? "#" : store.project.properties.key.accidental === "Flat" ? "b" : ""} ${store.project.properties.key.mode.toLowerCase()}`
             : "not set",
-          trackCount: store.project.tracks.length,
-          busCount: store.project.buses.length,
+          trackCount: (clips?.project ?? store.project).tracks.length,
+          busCount: (clips?.project ?? store.project).buses.length,
           projectNote: note.text,
         }, { ...provider.capabilities, audioIn: supportsAudio }, tools, Array.isArray(skillIndex) ? skillIndex : undefined);
         // The saved goal and plan ride in the backend's derived context row,
@@ -2182,7 +2190,7 @@ export function AiPanel(props: { onClose?: () => void }) {
         setLoading(false);
         setTurnStartedAt(null);
         setStopRequestedAt(null);
-        setCurrentTool(null);
+        setActiveCall(null);
         // The turn settled here, so no window may report it as still running.
         aiSession.setTurn(null);
         // A file opened while the turn ran is the one the conversation follows
@@ -3064,7 +3072,7 @@ export function AiPanel(props: { onClose?: () => void }) {
                 end={(entry() as TranscriptStep).end}
                 toolCalls={(entry() as TranscriptStep).toolCalls}
                 running={(entry() as TranscriptStep).running}
-                latest={(entry() as TranscriptStep).running ? liveActivity() ?? undefined : undefined}
+                latest={(entry() as TranscriptStep).running ? liveActivity() : undefined}
                 now={() => clock()}
                 render={renderMessage}
               />

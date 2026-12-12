@@ -47,6 +47,8 @@ const emptyProject: Project = {
 };
 
 const [project, setProject] = createStore<Project>(emptyProject);
+const [authored, setAuthored] = createSignal<ProjectSnapshot["authored"]>();
+const [documentRevision, setDocumentRevision] = createSignal(-1);
 const [dslSource, setDslSource] = createSignal("");
 const [filePath, setFilePath] = createSignal<string | null>(null);
 const [dirty, setDirty] = createSignal(false);
@@ -330,6 +332,8 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
   if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
     setSelectedPresetName(null);
   }
+  setAuthored(snap.authored);
+  setDocumentRevision(appliedRevision);
   setDslSource(snap.dsl_source);
   setFilePath(snap.file_path);
   setDirty(snap.dirty);
@@ -530,6 +534,11 @@ async function newProjectAt(path: string, template?: "starter"): Promise<boolean
   return installNewProject(() => api.newProjectAt(path, template));
 }
 
+function clipProject(path: string, create: boolean) {
+  const expected = Math.max(0, appliedRevision);
+  return installNewProject(() => api.clipProject(path, create, expected));
+}
+
 async function installNewProject(create: () => Promise<ProjectSnapshot>): Promise<boolean> {
   const loadEpoch = await prepareProjectReplacement();
   if (loadEpoch !== projectLoadEpoch) return false;
@@ -674,8 +683,13 @@ async function restoreFromRecovery(path: string): Promise<boolean> {
   }
 }
 
-async function updateDsl(source: string) {  try {
-    const snap = await api.updateDsl(source);
+async function movePlacement(placement: number, track: number, start: string, expected: number) {
+  applyWithUndo(await api.movePlacement(placement, track, start, expected));
+}
+
+async function updateDsl(source: string, expected = appliedRevision) {
+  try {
+    const snap = authored() ? await api.updateClipSource(source, expected) : await api.updateDsl(source);
     applySnapshot(snap);
     refreshUndoState();
   } catch (e) {
@@ -1736,6 +1750,8 @@ const selectedPattern = createMemo(() => {
 export const store = {
   // State
   project,
+  authored,
+  documentRevision,
   dslSource,
   filePath,
   documentIdentity,
@@ -1781,6 +1797,9 @@ export const store = {
   initProject,
   initStartupProject,
   newProjectAt,
+  newClipProject: (path: string) => clipProject(path, true),
+  openClipFile: (path: string) => clipProject(path, false),
+  movePlacement,
   moveProject,
   setProjectName,
   openFile,

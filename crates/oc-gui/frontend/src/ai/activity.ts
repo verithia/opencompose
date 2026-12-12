@@ -194,7 +194,47 @@ function projectSectionRange(payload: Record<string, unknown> | null): string {
     : "";
 }
 
+/** A closed step lists kinds of work, never arguments, file paths or provider text. */
+export function stepActivity(tool: string): string | null {
+  switch (tool) {
+    case "read_skill": case "list_skills": return i18n.t("ai.step.skills");
+    case "sample_search": return i18n.t("ai.step.samples");
+    case "plugin_search": return i18n.t("ai.step.plugins");
+    case "devices_catalog": case "device_presets_list": case "presets_list":
+    case "content_libraries": case "soundfonts_list": case "plugins_list":
+      return i18n.t("ai.step.catalog");
+    case "tracks_list": return i18n.t("ai.step.tracks");
+    case "clip_operation": return i18n.t("ai.step.clip");
+    case "edit_subtree": case "project_edit": return i18n.t("ai.step.edit");
+    case "project_validate": return i18n.t("ai.step.check");
+    case "audition_range": return i18n.t("ai.step.audition");
+    case "audition_clip_source": return i18n.t("ai.step.source");
+    case "render_range": return i18n.t("ai.step.render");
+    default: return null;
+  }
+}
+
+/** Status comes from the receipt. The requested action alone never implies success. */
+function projectAction(tool: ToolRow, result: string | undefined): string {
+  const receipt = resultOf(result ?? tool.result);
+  let label = stepActivity(tool.name)!;
+  if (tool.name === "clip_operation") {
+    const args = resultOf(tool.args);
+    const id = receipt?.placement_id ?? args?.placement_id;
+    if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) {
+      if (args?.action === "move") label = i18n.t("ai.activity.moveClip", { id });
+      if (args?.action === "make_unique") label = i18n.t("ai.activity.uniqueClip", { id });
+    }
+  } else if (receipt?.valid === false) {
+    label = i18n.t("ai.activity.invalid");
+  } else if (receipt?.valid === true && receipt.ok !== false && !("error" in receipt)) {
+    label = i18n.t("ai.activity.valid");
+  }
+  return receipt?.playback_gap ? [label, i18n.t("ai.activity.playbackGap")].join(" · ") : label;
+}
+
 export function activitySummary(tool: ToolRow, result?: string, options?: ChangeSetOptions): string {
+  if (tool.name === "clip_operation" || tool.name === "project_validate") return projectAction(tool, result);
   if (tool.changes && hasChangeFacts(tool.changes)) return changeSetText(tool.changes, options);
   let args: Record<string, unknown> = {};
   try {
@@ -231,6 +271,7 @@ export function activitySummary(tool: ToolRow, result?: string, options?: Change
     case "tracks_solo": return i18n.t("ai.activity.soloTrack", { index: index ?? "?" });
     case "tracks_send_add": return i18n.t("ai.activity.sendTrack", { index: index ?? "?", bus: name("bus") });
     case "tracks_preset": return i18n.t("ai.activity.setTrackPreset", { index: index ?? "?", preset: name("preset") });
+    case "edit_subtree": return i18n.t("ai.activity.editProject");
     case "project_edit": return projectEditLabel(args);
     case "project_set_name": return i18n.t("ai.activity.renameProject", { name: name("name") });
     case "project_set_tempo": return i18n.t("ai.activity.setTempo", { tempo: argNumber(args, "tempo") ?? "?" });
@@ -298,6 +339,10 @@ export function appendThinking(previous: string, delta: string): string {
 /** Partial tool names are progress hints, never executable calls. */
 export function preparingActivity(name: string): string {
   const value = name.replace(/^functions\./, "");
+  if (value === "clip_operation") return i18n.t("ai.preparing.clip");
+  if (value === "project_validate") return i18n.t("ai.preparing.check");
+  if (value === "audition_range" || value === "audition_clip_source") return i18n.t("ai.preparing.audition");
+  if (value === "render_range") return i18n.t("ai.preparing.render");
   const key: I18nKey = /^(edit_subtree|replace_project|dsl_|patterns_|notes_|clips_|tracks_add)/.test(value)
     ? "ai.preparing.edit"
     : /^sample_search/.test(value) ? "ai.preparing.samples"

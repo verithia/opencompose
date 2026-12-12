@@ -38,6 +38,7 @@ function mockBackend(options: {
     calls.push(cmd);
     if (cmd === "scan_plugins") return [];
     if (cmd === "get_project") return options.project ? options.project() : cleanSnapshot();
+    if (cmd === "clip_project") return { ...makeSnapshot(), file_path: NEW_PATH };
     if (cmd === "open_file") {
       return { ...makeSnapshot({ name: "Opened" }), file_path: NEW_PATH };
     }
@@ -173,6 +174,40 @@ describe("the Open guard", () => {
     expect(calls).not.toContain("open_file");
     expect(store.filePath()).toBe(OLD_PATH);
   });
+});
+
+describe("explicit clip actions on the toolbar", () => {
+  it.each(["workspace.newClipProject", "workspace.openClipProject"] as const)(
+    "guards %s before the picker, then uses the clip command on discard", async key => {
+      mockBackend({ project: dirtySnapshot });
+      await store.initProject();
+      const view = render(() => <Toolbar />);
+      const expectedRevision = store.projectRevision;
+      const pickAction = () => {
+        fireEvent.click(view.getByRole("button", { name: i18n.t("toolbar.fileMenu") }));
+        fireEvent.click(view.getByRole("menuitem", { name: i18n.t(key) }));
+      };
+      pickAction();
+      await waitFor(() => expect(overlay(view.container)).toBeInTheDocument());
+      fireEvent.click(view.container.querySelector(".quit-btn-cancel")!);
+      await waitFor(() => expect(overlay(view.container)).not.toBeInTheDocument());
+      await waitFor(() => expect(workspaceStore.busy()).toBe(false));
+      expect(saveDialogMock).not.toHaveBeenCalled();
+      expect(openDialogMock).not.toHaveBeenCalled();
+      expect(calls).not.toContain("clip_project");
+      saveDialogMock.mockResolvedValueOnce(NEW_PATH);
+      pickAction();
+      await waitFor(() => expect(overlay(view.container)).toBeInTheDocument());
+      fireEvent.click(view.container.querySelector(".quit-btn-discard")!);
+      await waitFor(() => expect(store.filePath()).toBe(NEW_PATH));
+      expect(invokeMock).toHaveBeenCalledWith("clip_project", {
+        path: NEW_PATH, create: key === "workspace.newClipProject", expectedRevision,
+      });
+      expect(calls).not.toContain("open_file");
+      expect(calls).not.toContain("new_project_at");
+      expect(calls).not.toContain("workspace_open");
+    },
+  );
 });
 
 describe("the New guard", () => {

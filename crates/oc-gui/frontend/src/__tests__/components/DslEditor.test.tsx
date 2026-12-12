@@ -120,3 +120,44 @@ describe("DslEditor", () => {
     expect(pre!.innerHTML.length).toBeGreaterThan(0);
   });
 });
+
+function clipSnapshot(revision: number) {
+  return {
+    ...makeSnapshot(), revision,
+    authored: {
+      project: { tracks: [{ id: 7, name: "Keys", placements: [{ id: 21, name: "First" }] }], buses: [] },
+      playback_gap: null,
+    },
+  };
+}
+
+it("keeps a conflicting clip draft across a move, undo and panel switch", async () => {
+  const revision = store.projectRevision + 1;
+  const snapshot = clipSnapshot(revision);
+  store.applyPreviewSnapshot(snapshot);
+  const view = render(() => <DslEditor />);
+  const draft = snapshot.dsl_source + "\n// keep this";
+  fireEvent.input(view.container.querySelector("textarea")!, { target: { value: draft } });
+  store.applyPreviewSnapshot({ ...snapshot, revision: revision + 1, dsl_source: "changed" });
+  store.applyPreviewSnapshot({ ...snapshot, revision: revision + 2 });
+  view.unmount();
+  const restored = render(() => <DslEditor />);
+  const input = restored.container.querySelector("textarea")!;
+  expect(input.value).toBe(draft);
+  expect(restored.container.querySelector(".dsl-apply")).toBeDisabled();
+  fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+  expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("update_clip_source");
+  fireEvent.click(restored.container.querySelector('[role="status"] button')!);
+  expect(input.value).toBe(snapshot.dsl_source);
+});
+
+it("moves only the selected placement and guards the captured revision", async () => {
+  const revision = store.projectRevision + 1;
+  store.applyPreviewSnapshot(clipSnapshot(revision));
+  const view = render(() => <DslEditor />);
+  fireEvent.input(view.container.querySelector(".dsl-clip-tools input")!, { target: { value: "3:1" } });
+  fireEvent.submit(view.container.querySelector("form")!);
+  await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("clip_operation", {
+    request: { action: "move", placement_id: 21, track_id: 7, start: "3:1", expected_revision: revision },
+  }));
+});

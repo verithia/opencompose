@@ -87,6 +87,8 @@ function installBackend() {
       case "save_file":
         backend.saved.push(String(typed.path));
         return { path: String(typed.path), snapshot: null };
+      case "clip_project":
+        return { ...makeSnapshot(), file_path: String(typed.path) };
       case "open_file":
         backend.openedFiles.push(String(typed.path));
         return { ...makeSnapshot(), file_path: String(typed.path) };
@@ -154,7 +156,8 @@ describe("the start surface", () => {
     // With no project open, the surface offers to create one as well.
     const actions = [...view.container.querySelectorAll(".workspace-action")].map((node) => node.textContent);
     expect(actions).toEqual([
-      "Open folder…", "Open project file…", "New project", "Create starter sketch", "Continue without a workspace",
+      "Open folder…", "Open project file…", "Open clip project…", "New project", "New clip project",
+      "Create starter sketch", "Continue without a workspace",
     ]);
   });
 
@@ -171,7 +174,8 @@ describe("the start surface", () => {
 
     fireEvent.click(document.querySelectorAll(".workspace-project")[1]);
     await waitFor(() => expect(backend.openedFiles).toEqual(["/Users/me/songs/b.ocp"]));
-    // The file's directory is the workspace, so the list stays on this folder.
+    // The file's directory becomes the workspace only after the file opens.
+    await settled();
     expect(backend.opened).toEqual(["/Users/me/songs", "/Users/me/songs/b.ocp"]);
   });
 
@@ -217,6 +221,91 @@ describe("the start surface", () => {
     expect(store.filePath()).toBe("/Users/me/empty/Quiet Morning.ocp");
     expect(store.project.name).toBe("Quiet Morning");
     expect(saveDialogMock).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "/Users/me/empty/untitled.ocp", title: "New project" }));
+  });
+
+  it("creates one clip project at the chosen filename and hides New after loading", async () => {
+    await workspaceStore.init();
+    await workspaceStore.open("/songs");
+    saveDialogMock.mockResolvedValueOnce("/songs/夜");
+    const view = render(() => <WorkspaceChooser />);
+    const expectedRevision = store.projectRevision;
+    invokeMock.mockClear();
+    fireEvent.click(view.getByRole("button", { name: "New clip project" }));
+    await waitFor(() => expect(store.filePath()).toBe("/songs/夜.ocp"));
+    await settled();
+    expect(saveDialogMock).toHaveBeenCalledWith(expect.objectContaining({
+      title: "New clip project", defaultPath: "/songs/untitled.ocp",
+    }));
+    expect(invokeMock).toHaveBeenCalledWith("clip_project", { path: "/songs/夜.ocp", create: true, expectedRevision });
+    expect(backend.createdAt).toEqual([]);
+    expect(backend.saved).toEqual([]);
+    expect(view.queryByRole("button", { name: "New clip project" })).toBeNull();
+  });
+
+  it.each(["picker", "list"])("opens a clip project explicitly from the %s", async route => {
+    backend.path = "/songs";
+    const path = "/songs/intro.ocp";
+    backend.projects = [{ name: "intro.ocp", path }];
+    await workspaceStore.init();
+    const expectedRevision = store.projectRevision;
+    const view = render(() => <WorkspaceChooser />);
+    openDialogMock.mockResolvedValueOnce(path);
+    const name = route === "picker" ? "Open clip project…" : "Open intro.ocp as a clip project";
+    fireEvent.click(view.getByRole("button", { name }));
+    await waitFor(() => expect(store.filePath()).toBe(path));
+    await settled();
+    expect(openDialogMock).toHaveBeenCalledTimes(route === "picker" ? 1 : 0);
+    expect(invokeMock).toHaveBeenCalledWith("clip_project", { path, create: false, expectedRevision });
+    expect(backend.opened).toEqual([path]);
+    expect(backend.openedFiles).toEqual([]);
+    expect(backend.createdAt).toEqual([]);
+  });
+
+  it.each(["score", "clip"] as const)("keeps the chooser and scope on a refused %s read without retry", async reader => {
+    await workspaceStore.init();
+    await workspaceStore.open("/songs");
+    await store.openFile("/songs/current.ocp");
+    workspaceStore.openChooser();
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "clip_project" || command === "open_file") throw new Error("Invalid at line 9");
+      return original(command, args);
+    });
+    invokeMock.mockClear();
+    const view = render(() => <WorkspaceChooser />);
+    openDialogMock.mockResolvedValueOnce("/other/wrong.ocp");
+    const score = i18n.t("workspace.openProject");
+    const clip = i18n.t("workspace.openClipProject");
+    fireEvent.click(view.getByRole("button", { name: reader === "score" ? score : clip }));
+    const alert = await view.findByRole("alert");
+    await settled();
+    expect(alert.textContent).toContain(reader === "score" ? clip : score);
+    expect(alert.textContent).toContain("Invalid at line 9");
+    expect(workspaceStore.chooserOpen()).toBe(true);
+    expect(workspaceStore.scopePath()).toBe("/songs");
+    expect(store.filePath()).toBe("/songs/current.ocp");
+    expect(invokeMock.mock.calls.map(([name]) => name)
+      .filter(name => ["open_file", "clip_project", "workspace_open"].includes(name)))
+      .toEqual([reader === "score" ? "open_file" : "clip_project"]);
+  });
+
+  it("cancels a picker and refuses its stale selection after an edit", async () => {
+    await workspaceStore.init();
+    invokeMock.mockClear();
+    expect(await workspaceStore.newProjectHere("clip")).toBe(false);
+    openDialogMock.mockResolvedValueOnce(null);
+    expect(await workspaceStore.openProjectFile("clip")).toBe(false);
+    expect(workspaceStore.error()).toBeNull();
+    let choose!: (path: string) => void;
+    openDialogMock.mockImplementationOnce(() => new Promise<string>(resolve => { choose = resolve; }));
+    const opening = workspaceStore.openProjectFile("clip");
+    await waitFor(() => expect(openDialogMock).toHaveBeenCalledTimes(2));
+    await store.setProjectName("Fresh draft");
+    choose("/songs/other.ocp");
+    expect(await opening).toBe(false);
+    expect(workspaceStore.error()).toBe(i18n.t("workspace.projectChanged"));
+    expect(store.project.name).toBe("Fresh draft");
+    expect(invokeMock.mock.calls.some(([name]) => ["clip_project", "open_file", "workspace_open"].includes(name))).toBe(false);
   });
 
   it("creates the bundled starter in one command at the chosen filename", async () => {
@@ -393,6 +482,11 @@ describe("the start surface", () => {
     for (const locale of ["en", "zh-Hans", "zh-Hant", "ja", "es"] as const) {
       expect(i18n.has(locale, "workspace.truncated"), `workspace.truncated ${locale}`).toBe(true);
       expect(i18n.has(locale, "workspace.newProject"), `workspace.newProject ${locale}`).toBe(true);
+      for (const key of ["workspace.newClipProject", "workspace.openClipProject", "workspace.asClip",
+        "workspace.asClipNamed", "workspace.asScoreNamed", "workspace.scoreOpenFailed", "workspace.clipOpenFailed",
+        "workspace.createFailed", "workspace.projectChanged"] as const) {
+        expect(i18n.has(locale, key), key).toBe(true);
+      }
       expect(i18n.has(locale, "workspace.starterProject"), `workspace.starterProject ${locale}`).toBe(true);
     }
     // The new-project label carries no keyboard shortcut; the menu keeps that.

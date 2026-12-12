@@ -199,7 +199,7 @@ export function Toolbar() {
             <path d="M7.5 5v5M5 7.5h5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
           </svg>
         </button>
-        <button class="toolbar-btn" aria-label={i18n.t("toolbar.openFile")} onClick={openFileDialog} {...useTooltip(() => i18n.t("toolbar.openFile"))}>
+        <button class="toolbar-btn" aria-label={i18n.t("toolbar.openFile")} onClick={() => void openFileDialog()} {...useTooltip(() => i18n.t("toolbar.openFile"))}>
           <svg width="15" height="15" viewBox="0 0 15 15" fill="none">
             <path d="M2.5 2h3.382a1 1 0 01.894.553L7.5 4h5a1 1 0 011 1v7.5a1 1 0 01-1 1h-10a1 1 0 01-1-1V3a1 1 0 011-1z" stroke="currentColor" stroke-width="1.2" fill="none"/>
           </svg>
@@ -229,6 +229,12 @@ export function Toolbar() {
             <div class="preferences-popover toolbar-menu-popover" role="menu">
               <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); workspaceStore.openChooser(); }}>
                 {i18n.t("workspace.switch")}
+              </button>
+              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void newProjectDialog("clip"); }}>
+                {i18n.t("workspace.newClipProject")}
+              </button>
+              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void openFileDialog("clip"); }}>
+                {i18n.t("workspace.openClipProject")}
               </button>
               <div class="preferences-divider" />
               <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void saveAsFileDialog(); }}>

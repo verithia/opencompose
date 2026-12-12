@@ -1,5 +1,5 @@
 import { Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
-import { preparingActivity, thinkingPreview } from "../ai/activity";
+import { preparingActivity, stepActivity, thinkingPreview } from "../ai/activity";
 import { AiMarkdown } from "./AiMarkdown";
 import { i18n } from "../stores/i18n";
 
@@ -18,7 +18,7 @@ export interface ThinkingFacts {
   partial: string;
   /** A destructive call is paused on the user's answer. */
   approval: boolean;
-  /** The tool the transcript last reported, or null before the first one. */
+  /** The active call, cleared when its result arrives. */
   lastTool: string | null;
   /** The identity string the header shows: `provider/model`. */
   identity: string;
@@ -52,10 +52,10 @@ export function lastToolOf(messages: readonly { role: string; tool?: { name: str
 export function thinkingPhase(facts: ThinkingFacts): ThinkingPhase | null {
   if (!facts.loading) return null;
   if (facts.approval) return "approval";
+  if (facts.lastTool) return "tool";
   if (facts.preparingTool) return "preparing";
   if (facts.streaming || facts.partial) return "streaming";
   if (facts.retrying) return "retry";
-  if (facts.lastTool) return "tool";
   return "waiting";
 }
 
@@ -65,7 +65,14 @@ export function thinkingState(facts: ThinkingFacts): ThinkingState | null {
     case null: return null;
     case "preparing": return { phase: "preparing", label: preparingActivity(facts.preparingTool ?? "") };
     case "waiting": return { phase: "waiting", label: i18n.t("ai.thinking.waiting", { model: facts.identity }) };
-    case "tool": return { phase: "tool", label: i18n.t("ai.thinking.tool", { tool: facts.lastTool ?? "" }) };
+    case "tool": {
+      const tool = facts.lastTool ?? "";
+      const action = stepActivity(tool);
+      return {
+        phase: "tool",
+        label: action ? i18n.t("ai.thinking.action", { action }) : i18n.t("ai.thinking.tool", { tool }),
+      };
+    }
     case "approval": return { phase: "approval", label: i18n.t("ai.thinking.approval") };
     case "retry": return { phase: "retry", label: i18n.t("ai.thinking.retry") };
     case "streaming": return {

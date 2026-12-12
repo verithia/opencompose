@@ -1,0 +1,9 @@
+@project "First pass"
+  tempo: 110
+@preset keys | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - voice | preset: keys
+    C4 q
+    @2 [E4 G4] h mf
+@track Keys
+  clip: line [1:1 - 2:1], x2

@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { createSignal } from "solid-js";
 import { fireEvent, render } from "@solidjs/testing-library";
 import { AiStepGroup, stepDuration } from "../components/AiStepGroup";
-import { restoredTranscript, stepTranscript, type ChatMessage } from "../ai/transcript";
+import { i18n } from "../stores/i18n";
+import { restoredTranscript, savedWireIndex, stepTranscript, type ChatMessage } from "../ai/transcript";
 
 function row(role: ChatMessage["role"], timestamp?: number, content = ""): ChatMessage {
   return { role, content, ...(timestamp === undefined ? {} : { timestamp }) };
@@ -23,6 +24,72 @@ describe("transcript step groups", () => {
     expect(step.toolCalls).toBe(2);
     expect(step.running).toBe(false);
   });
+  it("pairs tagged text calls by id, keeps the full result link and rewinds to the answer", () => {
+    const text_call = { id: "t", tool: "clip_operation" };
+    const args = { action: "move", placement_id: 9, expected_revision: 4 };
+    const envelope = JSON.stringify({ tool: text_call.tool, args });
+    const answer = {
+      role: "user", message_meta: { version: 1, kind: "application_result", text_call },
+      content: '{"tool_failed":true,"result_truncated":true,"preview":"too long"}',
+      result_sha: "a".repeat(64),
+    } as const;
+    for (const content of [envelope, "```json\n" + envelope + "\n```"]) {
+      const assistant = { role: "assistant", content, message_meta: { version: 1, kind: "assistant", text_call } } as const;
+      const rows = restoredTranscript([assistant, answer]);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        role: "tool", error: true, resultSha: answer.result_sha, wireIndex: 1,
+        tool: { call_id: "t", name: "clip_operation", args: JSON.stringify(args) },
+      });
+      expect(savedWireIndex(rows[0], [assistant, answer])).toBe(1);
+      expect(savedWireIndex(rows[0], [assistant])).toBeNull();
+    }
+    expect(restoredTranscript([answer], 10)[0]).toMatchObject({
+      wireIndex: 10, tool: { name: "clip_operation", call_id: "t" },
+    });
+    expect(restoredTranscript([{ role: "assistant", content: envelope }])[0].content).toBe(envelope);
+    const prose = "Example " + envelope;
+    expect(restoredTranscript([{
+      role: "assistant", content: prose, message_meta: { version: 1, kind: "assistant", text_call },
+    }, answer])[0].content).toBe(prose);
+  });
+
+  it("keeps a folded history compact, localizable and free of tool payloads", () => {
+    const names = ["read_skill", "read_skill", "sample_search", "clip_operation", "project_validate", "audition_range"];
+    const rows: ChatMessage[] = names.map(name => ({
+      role: "tool", tool: { name, args: '{"query":"private"}' }, content: "private result",
+      error: name === "project_validate",
+    }));
+    rows.push({ role: "context", content: "private audio", context: "audition" });
+    const view = render(() => (
+      <AiStepGroup rows={rows} start={null} end={null} running={false} toolCalls={names.length}
+        now={() => 1000} render={message => <div>{message.content}</div>} />
+    ));
+    const group = view.container.querySelector("details")!;
+    const summary = group.querySelector("summary")!;
+    expect(group.open).toBe(false);
+    expect(summary.querySelector(".ai-step-failed")?.textContent).toBe("Failed calls · 1/6");
+    expect(summary.querySelector(".ai-step-activities")?.textContent)
+      .toBe("Skill lookup · Sample search · Clip edit · Project check · Audition");
+    expect(group.textContent).not.toMatch(/private|Completed|0s/);
+    try {
+      for (const locale of i18n.locales) {
+        i18n.setLocale(locale);
+        expect(summary.textContent).toContain(i18n.t("ai.step.clip"));
+        expect(summary.textContent).toContain(i18n.t("ai.step.failures", { failed: 1, count: 6 }));
+      }
+    } finally {
+      i18n.setLocale("en");
+    }
+    summary.focus();
+    expect(document.activeElement).toBe(summary);
+    fireEvent.click(summary);
+    fireEvent(group, new Event("toggle"));
+    expect(group.open).toBe(true);
+    expect(group.textContent).toContain("private audio");
+    expect(summary.textContent).not.toContain("private");
+  });
+
   it("restores exposed thinking in order with tool work and omits private provider state", () => {
     const rows = restoredTranscript([
       { role: "user", content: "Find a drum loop" },

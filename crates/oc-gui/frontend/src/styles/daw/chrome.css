@@ -9,6 +9,26 @@
   background: var(--bg-primary);
 }
 
+.dsl-clip-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-sm);
+}
+.dsl-clip-tools :is(input, select) {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 7em;
+  background: var(--bg-primary);
+  color: inherit;
+  border: 1px solid var(--border);
+}
+
 .dsl-editor-toolbar {
   display: flex;
   align-items: center;

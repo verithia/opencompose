@@ -2,7 +2,7 @@
 import { store } from "./project";
 import { importAlignedStems } from "./api";
 import { i18n } from "./i18n";
-import { workspaceStore } from "./workspace";
+import { projectPickerTarget, workspaceStore, type ProjectReader } from "./workspace";
 
 let stemImportPending = false;
 
@@ -51,14 +51,8 @@ export async function openAlignedStemsDialog() {
   }
 }
 
-export async function openFileDialog() {
-  // Ask before the picker: Cancel must not even open it.
-  if (!await store.confirmDiscardChanges()) return;
-  const { open } = await import("@tauri-apps/plugin-dialog");
-  const path = await open({
-    filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
-  });
-  if (path) void store.openFile(path as string);
+export async function openFileDialog(reader: ProjectReader = "score") {
+  await workspaceStore.openProjectFile(reader, "toolbar");
 }
 
 /** `untitled.ocp` beside the open project, or in the workspace folder. */
@@ -78,16 +72,23 @@ function projectPath(picked: string): string {
  * place. Every project has a file from the start, because its edit history is
  * kept beside it.
  */
-export async function newProjectDialog() {
-  if (!await store.confirmDiscardChanges()) return;
+export async function newProjectDialog(kind: ProjectReader = "score") {
+  if (workspaceStore.busy() || store.loading() || !await store.confirmDiscardChanges()) return;
+  const current = projectPickerTarget();
   try {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const picked = await save({
-      title: i18n.t("workspace.newProject"),
+      title: i18n.t(kind === "clip" ? "workspace.newClipProject" : "workspace.newProject"),
       defaultPath: newProjectDefaultPath(),
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
     });
-    if (picked) await store.newProjectAt(projectPath(picked));
+    if (!picked) return;
+    if (!current()) {
+      store.setError(i18n.t("workspace.projectChanged"));
+      return;
+    }
+    if (kind === "clip") await store.newClipProject(projectPath(picked));
+    else await store.newProjectAt(projectPath(picked));
   } catch (error) {
     store.setError(String(error));
   }
