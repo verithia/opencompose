@@ -40,6 +40,22 @@ fn cc_link_preserves_controller_then_channel_and_defaults_only_an_omitted_channe
 }
 
 #[test]
+fn cc_link_requires_a_controller() {
+    let error = parse(&cc_link("")).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ParseError::Syntax {
+                line: 3,
+                col: 32,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn cc_link_refuses_out_of_range_arguments_at_the_original_decimal() {
     use ControlLinkCcArgument::{Channel, Controller};
     let oversized = "9".repeat(512);

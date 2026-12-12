@@ -5411,8 +5411,16 @@ fn parse_control_link_source(pair: Pair) -> Result<ControlLinkSource, ParseError
         })?;
     match value.as_rule() {
         Rule::control_link_cc => {
+            let start = value.as_span().start_pos();
             let mut numbers = value.into_inner();
-            let controller = numbers.next().expect("cc requires a controller");
+            let controller = numbers.next().ok_or_else(|| {
+                let (line, col) = start.line_col();
+                ParseError::Syntax {
+                    line,
+                    col,
+                    message: "cc requires a controller".into(),
+                }
+            })?;
             Ok(ControlLinkSource::MidiCc {
                 controller: parse_cc_argument(controller, ControlLinkCcArgument::Controller)?,
                 channel: numbers
