@@ -2573,20 +2573,15 @@ fn align_clips(
                 correction.offset_seconds * 1000.0
             );
         }
-        // Corrections compare raw sources, so trim and stretch are
-        // absolute. Never compound an earlier take correction.
-        if (clip.offset_seconds != 0.0 || clip.stretch != 1.0)
-            && ((clip.offset_seconds - correction.offset_seconds).abs() * f64::from(sample_rate)
-                > 0.5
-                || (clip.stretch - correction.ratio).abs() > 1e-9)
-        {
-            anyhow::bail!("Take '{}' already has a different source window", clip.name);
-        }
         plans.push((index, alignment, correction));
     }
 
     for (index, alignment, correction) in &plans {
         let clip = project.audio_clip_mut(*index).unwrap();
+        // The comparison uses raw media. A fresh identity correction must
+        // clear any earlier trim or stretch even when write_into is a no-op.
+        clip.offset_seconds = 0.0;
+        clip.stretch = 1.0;
         oc_engine::align::write_into(clip, correction)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let was_inverted = clip.invert;
@@ -2620,7 +2615,11 @@ fn align_clips(
             println!("    cleared invert");
         }
         if correction.is_identity() && !polarity_changed {
-            println!("    already aligned; clip left untouched");
+            if clips[*index].offset_seconds != 0.0 || clips[*index].stretch != 1.0 {
+                println!("    source aligned; cleared previous timing correction");
+            } else {
+                println!("    already aligned; clip left untouched");
+            }
         }
         if !alignment.within_usable_tempo() {
             eprintln!(

@@ -378,3 +378,46 @@ fn alignment_refuses_a_shifted_reference_before_writing() {
     assert!(!result.status.success());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 }
+
+#[test]
+fn realignment_replaces_the_last_correction_and_clears_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("song.ocp");
+    let times = reference_times();
+    write_wav(&dir.path().join("ref.wav"), &click_train(&times, 3.2));
+    std::fs::write(&project, project_text()).unwrap();
+    for (index, offset) in [0.03, 0.04, 0.0].into_iter().enumerate() {
+        let onsets = times.iter().map(|t| t + offset).collect::<Vec<_>>();
+        // Change the actual take and file size between analyses.
+        write_wav(
+            &dir.path().join("take.wav"),
+            &click_train(&onsets, 3.25 + index as f64 * 0.01),
+        );
+        let result = run(&[
+            "clip",
+            "align",
+            project.to_str().unwrap(),
+            "ref",
+            "take",
+            "--sample-rate",
+            "48000",
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let text = std::fs::read_to_string(&project).unwrap();
+        let score = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
+        let take = score
+            .audio_clips()
+            .into_iter()
+            .find(|clip| clip.track == "clip.take.sample")
+            .unwrap();
+        assert!((take.offset_seconds - offset).abs() < 1e-6, "{text}");
+        assert_eq!(take.stretch, 1.0);
+        if offset == 0.0 {
+            assert!(!text.contains("offset:"), "{text}");
+        }
+    }
+}
