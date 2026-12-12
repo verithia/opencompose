@@ -808,11 +808,12 @@ pub enum CanonicalEffect {
     Label(String),
 }
 
-/// Parameter identity: schema path, hosted id or legacy key.
+/// Parameter identity after resolving the receiving device.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CanonicalParameter {
     Schema(String),
     Hosted(u32),
+    Controller(u8),
     Legacy(String),
 }
 

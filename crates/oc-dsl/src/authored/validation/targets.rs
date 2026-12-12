@@ -40,7 +40,7 @@ fn has_send(mix: Option<&OutputMix>, control: &MixControl) -> bool {
 fn payload(target: &CanonicalTarget) -> usize {
     let param = |p: &CanonicalParameter| match p {
         CanonicalParameter::Schema(s) | CanonicalParameter::Legacy(s) => s.len(),
-        CanonicalParameter::Hosted(_) => 0,
+        CanonicalParameter::Hosted(_) | CanonicalParameter::Controller(_) => 0,
     };
     let port = match &target.output {
         CanonicalOutput::Port(_) => 0,
@@ -167,17 +167,30 @@ impl<'a> Context<'a> {
                 }
             }
             Address::ClipParameter { .. } | Address::PresetParameter { .. } => {
-                if let CanonicalPoint::InstrumentParameter {
-                    parameter: CanonicalParameter::Schema(key),
-                } = &mut target.point
+                // A declared patch key such as sustain can also spell a
+                // controller alias. Only resolve aliases on known receivers
+                // and only after checking the actual device namespace.
+                if let Some(PresetDefinition {
+                    source:
+                        PresetSource::Device {
+                            kind: DeviceKind::Builtin,
+                            plugin,
+                            ..
+                        },
+                    ..
+                }) = preset
+                    && plugin
+                        .as_deref()
+                        .is_none_or(|s| s == oc_device_schema::synth::SYNTH_PLUGIN_ID)
+                    && let CanonicalPoint::InstrumentParameter { parameter } = &mut target.point
+                    && let CanonicalParameter::Schema(key) = parameter
+                    && !oc_device_schema::synth::is_known_param(key)
                 {
                     if automation::is_pitch_bend_lane(key) {
                         *key = "pitch_bend".into();
-                    } else if let Some(p) = preset
-                        && matches!(&p.source,PresetSource::Device{kind:DeviceKind::Builtin,plugin,..} if plugin.as_deref().is_none_or(|s|s==oc_device_schema::synth::SYNTH_PLUGIN_ID))
-                        && !oc_device_schema::synth::is_known_param(key)
-                        && automation::automation_param_to_cc(key).is_none()
-                    {
+                    } else if let Some(cc) = automation::automation_param_to_cc(key) {
+                        *parameter = CanonicalParameter::Controller(cc);
+                    } else {
                         return Err(bad());
                     }
                 }

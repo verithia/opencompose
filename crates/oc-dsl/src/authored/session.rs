@@ -49,7 +49,7 @@ fn check_parameters(parameters: &[(ParameterIdentity, Value)], lengths: &LengthS
     let mut names = HashSet::new();
     for (key, value) in parameters {
         check_parameter(key)?;
-        if !names.insert(key) {
+        if !names.insert(key.canonical_parameter()) {
             return Err("duplicate parameter identity");
         }
         lengths.value(value)?;

@@ -251,7 +251,7 @@ pub(super) fn attributes<'s>(
             .try_into()
             .map_err(|_| expected(item, "a parameter assignment"))?;
         let key = address::parameter_identity(k).map_err(|e| Issue(k, D::Address(e.kind)))?;
-        if !names.insert(key.clone()) {
+        if !names.insert(key.canonical_parameter()) {
             return Err(duplicate(k));
         }
         let val = if sep == '='

@@ -269,11 +269,12 @@ impl<'a> Context<'a> {
             }
             _ => {}
         }
-        for (parameter, _) in &p.params {
-            if let Some(issue) = self.missing_id(Device::Preset(p.id), parameter) {
-                r.issue(site.at(r.field(p.id.0, "params")), issue)?;
-            }
-        }
+        self.assignments(
+            Device::Preset(p.id),
+            &p.params,
+            site.at(r.field(p.id.0, "params")),
+            r,
+        )?;
         let mut seen = HashMap::new();
         let mut selectors = r.effect_selectors(p.id);
         for group in &p.effects {
@@ -319,13 +320,37 @@ impl<'a> Context<'a> {
         }
         None
     }
+    fn assignments(
+        &self,
+        device: Device,
+        params: &[(ParameterIdentity, Value)],
+        site: Site,
+        r: &mut Report,
+    ) -> Check {
+        let mut seen = HashSet::new();
+        for (parameter, _) in params {
+            if !seen.insert(parameter.canonical_parameter()) {
+                r.issue(
+                    site,
+                    F::DuplicateParameter {
+                        device,
+                        parameter: parameter.clone(),
+                    },
+                )?;
+            } else if let Some(issue) = self.missing_id(device, parameter) {
+                r.issue(site, issue)?;
+            }
+        }
+        Ok(())
+    }
     fn effect_ids(&self, effects: &[Effect], owner: &str, r: &mut Report) -> Check {
         for effect in effects {
-            for (param, _) in &effect.attributes {
-                if let Some(issue) = self.missing_id(Device::Effect(effect.id), param) {
-                    r.issue(r.site(effect.id.0, owner), issue)?;
-                }
-            }
+            self.assignments(
+                Device::Effect(effect.id),
+                &effect.attributes,
+                r.site(effect.id.0, owner),
+                r,
+            )?;
         }
         Ok(())
     }

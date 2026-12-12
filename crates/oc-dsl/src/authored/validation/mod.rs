@@ -271,6 +271,11 @@ pub enum FindingKind {
     },
     #[error("unresolved control or automation target '{target}'")]
     UnknownTarget { target: Address },
+    #[error("duplicate parameter {parameter:?} on {device:?}")]
+    DuplicateParameter {
+        device: Device,
+        parameter: ParameterIdentity,
+    },
     #[error("missing hosted parameter {id} on {device:?}")]
     MissingParameter {
         device: Device,
@@ -389,6 +394,11 @@ impl Finding {
                 "authored.unknown_target",
                 Automation,
                 "Select one existing parameter, output or send.",
+            ),
+            DuplicateParameter { .. } => (
+                "authored.duplicate",
+                Reference,
+                "Assign each native parameter ID once per device.",
             ),
             MissingParameter { .. } => (
                 "authored.missing_parameter",

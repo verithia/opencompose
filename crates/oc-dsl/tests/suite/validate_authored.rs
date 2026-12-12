@@ -793,3 +793,61 @@ fn transposed_kit_hits_use_the_mapped_midi_pitch() {
         }
     }
 }
+
+#[test]
+fn hosted_assignments_bind_by_native_id_per_device() {
+    use oc_dsl::address::ParameterIdentity;
+    for body in [
+        "@preset p | source: clap\n  params: {\"A\"#7: 0, \"B\"#7: 1}",
+        "@bus b\n  effects:\n    - plugin(\"example\"): \"A\"#7=0, \"B\"#7=1",
+    ] {
+        syntax(body, "authored.duplicate", "\"B\"#7");
+        let mut valid = parse(&body.replace("\"B\"#7", "\"B\"#8")).unwrap();
+        assert!(valid.validate().is_empty());
+        let assignments = if let Some(p) = valid.presets.first_mut() {
+            &mut p.params
+        } else {
+            &mut valid.buses[0].effects[0].attributes
+        };
+        let ParameterIdentity::Hosted { id, .. } = &mut assignments[1].0 else {
+            panic!()
+        };
+        *id = 7;
+        assert!(matches!(
+            valid.validate()[0].kind,
+            FindingKind::DuplicateParameter { .. }
+        ));
+        let wire = serde_json::to_vec(&valid).unwrap();
+        assert!(serde_json::from_slice::<Project>(&wire).is_err());
+    }
+    let s = "@preset p | source: vst3\n  params: {\"A\"#7: 0}\n  effects:\n    - plugin(\"example\"): \"B\"#7=1";
+    assert!(validate(&parse_document(s).unwrap()).is_empty());
+}
+
+#[test]
+fn controller_aliases_are_scoped_to_their_receiver() {
+    let source = "@preset p | source: builtin\n@clip c\n  - x | preset: p\n    C4\n  - y | preset: p\n    D4\n@clip a | automation: clip(c).x.mod\n  @1 50%\n@clip b | automation: clip(c).x.modulation\n  @1 50%\n@track t\n  clip: c [0 - 2]\n  clip: a [0 - 1]\n  clip: b [0 - 1]";
+    one(
+        source,
+        "authored.automation_overlap",
+        "b",
+        "clip: b [0 - 1]",
+    );
+    for clean in [
+        source.replace("clip: b [0 - 1]", "clip: b [1 - 2]"),
+        source.replace("x.modulation", "y.modulation"),
+        source.replace("source: builtin", "source: vst3"),
+        source
+            .replace("x.modulation", "x.damper")
+            .replace("x.mod", "x.sustain"),
+        source
+            .replace("x.modulation", "x.\"A\"#8")
+            .replace("x.mod", "x.\"A\"#7")
+            .replace("source: builtin", "source: clap"),
+    ] {
+        let doc = parse_document(&clean).unwrap();
+        assert!(validate(&doc).is_empty(), "{clean}");
+        assert!(doc.project.validate().is_empty());
+        assert_eq!(parse(&serialize(&doc.project)).unwrap(), doc.project);
+    }
+}
