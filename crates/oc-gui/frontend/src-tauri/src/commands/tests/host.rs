@@ -1174,7 +1174,7 @@ fn review_cold_first_press_latency() {
 
     let path = PathBuf::from(std::env::var_os("OCP_STREAM_PROJECT").unwrap());
     let source = std::fs::read_to_string(&path).unwrap();
-    let project = oc_dsl::parse(&source).unwrap();
+    let project = oc_dsl::authored::parse(&source).unwrap().lower().unwrap();
     let mut inner = test_state();
     inner.audio.resource_root = path.parent().map(Path::to_path_buf);
 

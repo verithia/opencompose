@@ -998,7 +998,10 @@ fn review_fresh_project_first_block() {
     let path = std::path::PathBuf::from(
         std::env::var_os("OCP_STREAM_PROJECT").expect("set OCP_STREAM_PROJECT to the project path"),
     );
-    let project = oc_dsl::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let project = oc_dsl::authored::parse(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .lower()
+        .unwrap();
     let mut audio = test_audio(fixture_soundfont());
     audio.resource_root = path.parent().map(std::path::Path::to_path_buf);
     let path = if std::env::var_os("OCP_STREAM_PRELOAD").is_some() {
