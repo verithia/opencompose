@@ -626,3 +626,22 @@ fn quoted_address_parts_and_output_names_stay_quoted() {
     };
     assert_eq!(a.target.clip_name(), Some("rack\"1"));
 }
+
+#[test]
+fn rename_cannot_capture_an_unresolved_shared_reference() {
+    let (mut p, _) =
+        cycle("@clip live | length: 4q\n@track r\n  clip: live [0 - 2]\n  clip: missing [2 - 4]");
+    let before = p.clone();
+    assert_eq!(
+        p.rename_clip(p.clips[0].id, "missing"),
+        Err(RenameError::Duplicate)
+    );
+    assert_eq!(p, before);
+    p.rename_clip(p.clips[0].id, "active").unwrap();
+    let loaded: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(p, loaded);
+    let PlacedContent::Shared(unresolved) = &p.tracks[0].placements[1].content else {
+        panic!()
+    };
+    assert_eq!(unresolved.id, None);
+}

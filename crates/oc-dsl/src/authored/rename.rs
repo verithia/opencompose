@@ -60,6 +60,15 @@ impl Project {
             }
         }
         let old = old.ok_or(RenameError::Missing)?;
+        // Reopening resolves shared references by name. A rename must not
+        // turn an unrelated, unresolved placement into a use of this clip.
+        if self.clips.iter().any(|clip| clip.id == id)
+            && self.tracks.iter().flat_map(|t| &t.placements).any(
+                |p| matches!(&p.content,PlacedContent::Shared(r) if r.name==new && r.id!=Some(id)),
+            )
+        {
+            return Err(RenameError::Duplicate);
+        }
         let rename = |symbol: &mut String| {
             if *symbol == old {
                 new.clone_into(symbol)
