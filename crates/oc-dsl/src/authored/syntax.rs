@@ -285,7 +285,7 @@ pub(super) fn split(s: &str, sep: char) -> Vec<&str> {
     split_tokens(s, sep).collect()
 }
 
-fn split_tokens(s: &str, sep: char) -> impl Iterator<Item = &str> {
+pub(super) fn split_tokens(s: &str, sep: char) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut escape = false;
     let mut depth = 0i32;
@@ -371,7 +371,7 @@ impl<'a> Fields<'a> {
         Ok(fields)
     }
     pub fn add(&mut self, props: &'a str) -> Read<'a, ()> {
-        for item in split(props, ',') {
+        for item in split_tokens(props, ',') {
             if let Some((k, v)) = item.split_once(':') {
                 self.insert(k.trim(), Some(v.trim()))?;
             } else {

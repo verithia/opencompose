@@ -8,21 +8,46 @@ pub const MAX_EDGES: usize = 65_536;
 use super::DiagnosticKind;
 use super::syntax::{Issue, Read};
 
-#[derive(Default)]
-pub(super) struct Edges(usize);
+/// Independent limits for graph connections and variable-length collections
+/// inside lines. A single note already has its own source node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Budget {
+    edges: usize,
+    items: usize,
+}
 
-impl Edges {
+impl Budget {
     pub fn new(nodes: usize) -> Self {
-        Self(nodes.min(MAX_EDGES))
+        Self {
+            edges: nodes.min(MAX_EDGES),
+            items: nodes,
+        }
     }
 
-    pub fn remaining(&self) -> usize {
-        self.0
+    pub fn spent(self, remaining: Self) -> Self {
+        Self {
+            edges: self.edges - remaining.edges,
+            items: self.items - remaining.items,
+        }
     }
 
-    pub fn charge<'a>(&mut self, token: &'a str) -> Read<'a, ()> {
-        self.0 = self
-            .0
+    pub fn reclaim(self, spent: Self) -> Self {
+        Self {
+            edges: self.edges + spent.edges,
+            items: self.items + spent.items,
+        }
+    }
+
+    pub fn edge<'a>(&mut self, token: &'a str) -> Read<'a, ()> {
+        Self::charge(&mut self.edges, token)
+    }
+
+    pub fn item<'a>(&mut self, token: &'a str) -> Read<'a, ()> {
+        Self::charge(&mut self.items, token)
+    }
+
+    fn charge<'a>(remaining: &mut usize, token: &'a str) -> Read<'a, ()> {
+        *remaining = remaining
             .checked_sub(1)
             .ok_or(Issue(token, DiagnosticKind::Limit))?;
         Ok(())

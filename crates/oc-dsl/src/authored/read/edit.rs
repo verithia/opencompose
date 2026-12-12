@@ -23,16 +23,16 @@ pub(super) enum Owner {
 }
 
 /// The parser allocates in canonical order, independently of source order.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Entry {
     owner: Owner,
     before: usize,
     after: usize,
-    edges: usize,
+    spent: bounds::Budget,
 }
 
 pub(super) struct Index {
-    remaining: usize,
+    remaining: bounds::Budget,
     entries: Vec<(usize, Entry)>,
 }
 
@@ -40,15 +40,15 @@ impl Reader {
     pub(super) fn record(&mut self, line: &Line<'_>, owner: Owner) {
         if let Some(index) = &mut self.index {
             let before = index.entries.last().map_or(0, |(_, p)| p.after);
-            let edges = index.remaining - self.edges.remaining();
-            index.remaining = self.edges.remaining();
+            let spent = index.remaining.spent(self.budget);
+            index.remaining = self.budget;
             index.entries.push((
                 line.span.start(),
                 Entry {
                     owner,
                     before,
                     after: self.lines.len(),
-                    edges,
+                    spent,
                 },
             ));
         }
@@ -62,6 +62,7 @@ pub struct EditSession<'s> {
     document: Document<'s>,
     limits: SourceLimits,
     index: Arc<[Entry]>,
+    remaining: bounds::Budget,
     reparsed: Option<ByteSpan>,
 }
 
@@ -69,7 +70,7 @@ impl<'s> EditSession<'s> {
     pub fn open(text: &'s str, limits: SourceLimits) -> Result<Self, Diagnostic> {
         let mut reader = Reader::new(text, limits);
         reader.index = Some(Index {
-            remaining: reader.edges.remaining(),
+            remaining: reader.budget,
             entries: Vec::new(),
         });
         let document = read_document(text, limits, &mut reader)?;
@@ -81,6 +82,7 @@ impl<'s> EditSession<'s> {
             document,
             limits,
             index,
+            remaining: reader.budget,
             reparsed: None,
         })
     }
@@ -159,7 +161,10 @@ impl<'s> EditSession<'s> {
         let mut reader = Reader::new(fragment, limits);
         reader.id_base = entry.before;
         entry.owner.seed(&mut reader, &self.document.project)?;
-        let remaining = reader.edges.remaining();
+        // Retained declarations keep their charges. Only this declaration's
+        // old contribution becomes available to the fragment parser.
+        let available = self.remaining.reclaim(entry.spent);
+        reader.budget = available;
         let changed = read_document(fragment, limits, &mut reader).ok()?;
         let [line] = changed.source.blocks.as_slice() else {
             return None;
@@ -170,7 +175,6 @@ impl<'s> EditSession<'s> {
         if keyword(line.text) != keyword(source.blocks[i].text)
             || line.span.start() != 0
             || entry.before + changed.lines.len() != entry.after
-            || remaining - reader.edges.remaining() != entry.edges
             || !changed.project.length_spellings.is_empty()
         {
             return None;
@@ -179,10 +183,16 @@ impl<'s> EditSession<'s> {
         let span = ByteSpan::checked(old, first, last).ok()?;
         let new_span = ByteSpan::checked(text, first, after).ok()?;
         let document = self.splice(i, span, text, changed)?;
+        let spent = available.spent(reader.budget);
+        let mut index = Arc::clone(&self.index);
+        if spent != entry.spent {
+            Arc::make_mut(&mut index)[i].spent = spent;
+        }
         Some(EditSession {
             document,
             limits,
-            index: Arc::clone(&self.index),
+            index,
+            remaining: reader.budget,
             reparsed: Some(new_span),
         })
     }

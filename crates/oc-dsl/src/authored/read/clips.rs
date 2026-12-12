@@ -157,12 +157,12 @@ impl Reader {
         let content = if let Some(sample) = f.get("sample", quoted)? {
             ClipContent::Sample(Box::new(samples::sample(
                 &mut self.lengths,
-                &mut self.edges,
+                &mut self.budget,
                 sample,
                 &mut f,
                 rows,
             )?))
-        } else if let Some(target) = f.get("automation", address)? {
+        } else if let Some(target) = f.get("automation", |s| address(&mut self.budget, s))? {
             ClipContent::Automation(Box::new(self.automation(target, &mut f, rows)?))
         } else {
             let step = self.step(&mut f)?;
@@ -241,7 +241,7 @@ impl Reader {
                     events.push(child)
                 }
             }
-            let mix = mixer::mix(&mut self.edges, &mut f)?;
+            let mix = mixer::mix(&mut self.budget, &mut f)?;
             match split(head, '.').as_slice() {
                 [n] => {
                     let n = name(n)?;

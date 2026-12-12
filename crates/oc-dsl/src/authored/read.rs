@@ -84,7 +84,7 @@ struct Reader {
     timeline: ClockBuilder,
     lengths: LengthSpellings,
     base: usize,
-    edges: bounds::Edges,
+    budget: bounds::Budget,
     warnings: warning::AuthoringWarnings,
     id_base: usize,
     lines: Vec<crate::source_map::ByteSpan>,
@@ -97,7 +97,7 @@ impl Reader {
     fn new(text: &str, limits: SourceLimits) -> Self {
         Self {
             base: text.as_ptr() as usize,
-            edges: bounds::Edges::new(limits.max_parse_nodes),
+            budget: bounds::Budget::new(limits.max_parse_nodes),
             ..Self::default()
         }
     }
@@ -152,7 +152,7 @@ impl Reader {
                 "@control_link" => {
                     p.controls
                         .links
-                        .push(mixer::link(&mut self.lengths, &mut self.edges, line)?);
+                        .push(mixer::link(&mut self.lengths, &mut self.budget, line)?);
                     self.record(line, Owner::Link(p.controls.links.len() - 1));
                 }
                 "@project" | "@master" | "@ocp" => return Err(duplicate(keyword)),
@@ -220,7 +220,7 @@ impl Reader {
             let mut members = vec![];
             let mut seen = HashSet::new();
             for symbol in list(fields.required("members", line.text)?)? {
-                self.edges.charge(symbol)?;
+                self.budget.edge(symbol)?;
                 let id = *self
                     .placements
                     .get(&name(symbol)?)

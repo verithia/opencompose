@@ -469,3 +469,101 @@ fn normalized_lengths_summarize_new_hints_on_reopen() {
         stable_within_budget(&doc, MAX_DIAGNOSTICS + extra);
     }
 }
+
+#[test]
+fn inline_collections_are_charged_before_the_excess_member() {
+    let limits = SourceLimits {
+        max_parse_nodes: 4,
+        ..Default::default()
+    };
+    let clip = "@clip c\n  - drums | preset: kit\n    ";
+    for body in ["C4 q", "k q", "[k k k k] q", "[C4 D4 E4 F4] q"] {
+        assert!(parse_with_limits(&format!("{clip}{body}"), limits).is_ok());
+    }
+    for (source, excess) in [
+        (format!("{clip}[k k k k k] q"), "k"),
+        (format!("{clip}[C4 D4 E4 F4 A4] q"), "A4"),
+        (format!("{clip}[k k] q expression={{a:1,b:2,c:3}}"), "c:3"),
+        (
+            format!("{clip}k q expression={{a:1,b:2,c:3,d:4,e:5}}"),
+            "e:5",
+        ),
+        (
+            "@preset p | source: builtin, params: {a:1,b:2,c:3,d:4,e:5}".to_owned(),
+            "e:5",
+        ),
+        (
+            "@bus b\n  effects:\n    - gain: a=1,b=2,c=3,d=4,e=5".to_owned(),
+            "e=5",
+        ),
+        (
+            "@preset p | source: builtin, params: {a.b.c.d.e:1}".to_owned(),
+            "e",
+        ),
+        (
+            "@clip c | automation: preset(p).a.b.c.d.e\n  @0 10%".to_owned(),
+            "e",
+        ),
+    ] {
+        let err = parse_with_limits(&source, limits).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Limit, "{source}");
+        assert_eq!(err.span.text(&source), Some(excess));
+        if source.ends_with("k] q") {
+            assert_eq!(err.span.start(), source.rfind("k]").unwrap());
+        }
+    }
+}
+
+#[test]
+fn incremental_chord_budget_reserves_members_in_other_blocks() {
+    let limits = SourceLimits {
+        max_parse_nodes: 6,
+        ..Default::default()
+    };
+    let source = "@clip a\n  - d | preset: k\n    [one two]\n@clip b\n  - d | preset: k\n    [three four five]";
+    let session = EditSession::open(source, limits).unwrap();
+    let at = source.find("two]").unwrap() + 3;
+    let valid = source.replace("two]", "two six]");
+    let filled = session
+        .reparse(&valid, range(session.document(), at, at))
+        .unwrap();
+    assert!(filled.reparsed_block().is_some());
+    same_as_reopen(filled.document(), &valid);
+    for word in ["six", "five"] {
+        let at = valid.find(word).unwrap() + word.len();
+        let mut changed = valid.clone();
+        changed.insert_str(at, " excess");
+        let err = filled
+            .reparse(&changed, range(filled.document(), at, at))
+            .unwrap_err();
+        assert_eq!(err, parse_with_limits(&changed, limits).unwrap_err());
+        assert_eq!(err.kind, DiagnosticKind::Limit);
+        assert_eq!(
+            err.span.text(&changed),
+            Some(if word == "six" { "five" } else { "excess" })
+        );
+    }
+    // Remove one member from the second declaration and spend it in
+    // the first. The second no longer owns the space it just released.
+    let at = valid.find(" five").unwrap();
+    let short = valid.replace(" five", "");
+    let freed = filled
+        .reparse(&short, range(filled.document(), at, at + 5))
+        .unwrap();
+    let at = short.find("six]").unwrap() + 3;
+    let moved = short.replace("six]", "six seven]");
+    let reused = freed
+        .reparse(&moved, range(freed.document(), at, at))
+        .unwrap();
+    assert!(freed.reparsed_block().is_some() && reused.reparsed_block().is_some());
+    same_as_reopen(reused.document(), &moved);
+    let at = moved.find("four]").unwrap() + 4;
+    let excess = moved.replace("four]", "four five]");
+    let err = reused
+        .reparse(&excess, range(reused.document(), at, at))
+        .unwrap_err();
+    assert_eq!(err, parse_with_limits(&excess, limits).unwrap_err());
+    assert_eq!(err.span.text(&excess), Some("five"));
+    same_as_reopen(session.document(), source);
+    same_as_reopen(filled.document(), &valid);
+}

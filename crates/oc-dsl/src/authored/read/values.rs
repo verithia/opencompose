@@ -253,6 +253,7 @@ pub(super) fn value<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, V
 }
 pub(super) fn attributes<'s>(
     lengths: &mut LengthSpellings,
+    budget: &mut bounds::Budget,
     body: &'s str,
     sep: char,
 ) -> Read<'s, Vec<(ParameterIdentity, Value)>> {
@@ -261,10 +262,12 @@ pub(super) fn attributes<'s>(
     if body.is_empty() {
         return Ok(result);
     }
-    for item in split(body, ',') {
+    for item in split_tokens(body, ',') {
+        budget.item(item)?;
         let [k, v] = split(item, sep)
             .try_into()
             .map_err(|_| expected(item, "a parameter assignment"))?;
+        path_components(budget, k)?;
         let key = address::parameter_identity(k).map_err(|e| Issue(k, D::Address(e.kind)))?;
         if !names.insert(key.canonical_parameter()) {
             return Err(duplicate(k));
@@ -297,7 +300,16 @@ pub(super) fn attributes<'s>(
 pub(super) fn selector(s: &str) -> Read<'_, OutputSelector> {
     address::port_selector(s).map_err(|e| Issue(s, D::Address(e.kind)))
 }
-pub(super) fn address(s: &str) -> Read<'_, Address> {
+// The first component belongs to the assignment or address itself.
+fn path_components<'a>(budget: &mut bounds::Budget, s: &'a str) -> Read<'a, ()> {
+    for part in split_tokens(s, '.').skip(1) {
+        budget.item(part)?;
+    }
+    Ok(())
+}
+
+pub(super) fn address<'a>(budget: &mut bounds::Budget, s: &'a str) -> Read<'a, Address> {
+    path_components(budget, s)?;
     address::parse_address(s).map_err(|e| Issue(s, D::Address(e.kind)))
 }
 
