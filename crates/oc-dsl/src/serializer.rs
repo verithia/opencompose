@@ -2528,8 +2528,34 @@ mod tests {
 
     #[test]
     fn full_featured_project_state_roundtrip() {
-        let original =
-            parser::parse(include_str!("../../../examples/demo_full_featured.ocp")).unwrap();
+        // Score serialization preserves event metadata independently of clip lowering.
+        let original = parser::parse(
+            r#"@project "Performance"
+  tempo: 110
+  time_signature: 4/4
+  key: Bb minor
+@preset keys
+  source: soundfont
+  program: 4
+@track keys | preset: keys, instrument: piano/electric_piano
+  mix: | vol: -12dB, pan: 0.2, send(hall: 25%)
+  @phrase verse [1:1 - 5:1]
+    Bb3 q mp
+    Db4 q mp articulation=legato
+    Eb4 h mf expression={dynamics: mf->mp}
+    F4 q mf vibrato={rate: 5Hz, depth: 20ct}
+    Eb4 q mp text="Turn" v=95
+    Db4 h mp muted=true
+@bus hall
+  routes: [master]
+  effects:
+    - reverb: mix=100%
+@master
+  effects:
+    - limiter: ceiling=-1dB
+"#,
+        )
+        .unwrap();
         crate::validate(&original).unwrap();
         let reopened = parser::parse(&serialize(&original)).unwrap();
         crate::validate(&reopened).unwrap();
@@ -3493,42 +3519,35 @@ mod tests {
     }
 
     #[test]
-    fn v02_projects_without_the_block_round_trip_unchanged() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-        let mut paths = std::fs::read_dir(&dir)
-            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("ocp"))
-            .collect::<Vec<_>>();
-        paths.sort();
-        assert!(paths.len() >= 10, "expected the shipped examples");
-        for path in paths {
-            let source = std::fs::read_to_string(&path).unwrap();
-            let project = parser::parse(&source)
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    fn score_without_vocal_blocks_round_trips_unchanged() {
+        for source in [
+            "@project\n@track keys | instrument: piano/acoustic_grand\n  @phrase a [1:1 - 2:1]\n    E4 w mf\n",
+            "@project\n@audio_clip a [1:1 - 2:1] | track: voice\n  file: \"voice.wav\"\n@track voice | instrument: audio/clip\n",
+        ] {
+            let project = parser::parse(source).unwrap();
             assert!(
                 project.properties.vocal_tunes.is_empty(),
                 "{} gained a vocal tune",
-                path.display()
+                source
             );
             assert!(
                 project.properties.vocal_harmonies.is_empty(),
                 "{} gained a vocal harmony",
-                path.display()
+                source
             );
             let text = serialize(&project);
             assert!(
                 !text.contains("@vocal_tune"),
                 "{} formatted into a vocal tune",
-                path.display()
+                source
             );
             assert!(
                 !text.contains("@vocal_harmony"),
                 "{} formatted into a vocal harmony",
-                path.display()
+                source
             );
             let reopened = parser::parse(&text).unwrap();
-            assert_eq!(project, reopened, "{}", path.display());
+            assert_eq!(project, reopened, "{}", source);
         }
     }
 

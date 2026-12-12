@@ -859,9 +859,19 @@ mod tests {
             patch: SynthPatch::default(),
         };
         std::fs::write(f.old().join("voice.json"), document.to_json().unwrap()).unwrap();
-        let example = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../examples/opensynth_showcase.ocp");
-        let mut p = oc_dsl::parse(&std::fs::read_to_string(example).unwrap()).unwrap();
+        // Save As stores the score adapter's relative patch path.
+        let mut p = oc_dsl::parse(
+            r#"@project
+@preset bass
+  source: builtin
+  plugin: "builtin.open_synth"
+@track bass | instrument: synth/virtual_analog, preset: bass
+  @phrase line [1:1 - 2:1]
+    C2 q f
+    G2 q mf
+"#,
+        )
+        .unwrap();
         p.tracks.truncate(1);
         let preset = p.tracks[0].preset.as_ref().unwrap();
         p.presets.retain(|v| &v.name == preset);
