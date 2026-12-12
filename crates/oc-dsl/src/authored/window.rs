@@ -18,7 +18,9 @@ pub enum WindowError {
 type Result<T> = std::result::Result<T, WindowError>;
 
 impl Project {
-    pub(super) fn properties(&self) -> ProjectProperties {
+    /// The authored timeline and export settings, including defaults, for
+    /// position parsing even when the full project cannot yet play.
+    pub fn properties(&self) -> ProjectProperties {
         let c = &self.clock;
         let defaults = ProjectProperties::default();
         ProjectProperties {

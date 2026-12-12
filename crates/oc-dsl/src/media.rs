@@ -222,6 +222,81 @@ fn push_effect_assets(
     }
 }
 
+/// Paths in the instrument parameters and insert chains of a clip workspace.
+/// Inspect every owner, including unused presets and unplayable projects.
+/// Sample clips, kit layers, preset source files and preset state are explicit
+/// fields that the collector visits separately.
+pub fn authored_parameter_media(project: &crate::authored::Project) -> Vec<MediaDeclaration> {
+    use crate::authored::{self, Value};
+    fn inserts(
+        out: &mut Vec<MediaDeclaration>,
+        name: &str,
+        owner: SourceOwner,
+        chain: &[authored::Effect],
+    ) {
+        // A device can be bypassed now and enabled later. Save As must carry
+        // that asset too. Keep the order of state settings for last-value wins.
+        let effects: Vec<_> = chain
+            .iter()
+            .map(|effect| Effect {
+                effect_type: effect.device.clone(),
+                label: effect.label.clone(),
+                params: effect
+                    .attributes
+                    .iter()
+                    .filter_map(|(key, value)| match value {
+                        Value::Text(path) => {
+                            Some((key.canonical_text(), ParamValue::String(path.clone())))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                bypass: false,
+                sidechain_source: None,
+            })
+            .collect();
+        push_effect_assets(out, name, owner, &effects);
+    }
+    let mut out = vec![];
+    for (index, preset) in project.presets.iter().enumerate() {
+        let subject = SourceSubject {
+            owner: SourceOwner::Preset(index),
+            part: SourcePart::Whole,
+        };
+        for (key, value) in &preset.params {
+            if let Value::Text(path) = value {
+                push_param(
+                    &mut out,
+                    &preset.name,
+                    subject,
+                    &key.canonical_text(),
+                    &ParamValue::String(path.clone()),
+                );
+            }
+        }
+        for effects in &preset.effects {
+            inserts(&mut out, &preset.name, subject.owner, &effects.chain);
+        }
+    }
+    for (index, bus) in project.buses.iter().enumerate() {
+        inserts(&mut out, &bus.name, SourceOwner::Bus(index), &bus.effects);
+    }
+    if let Some(master) = &project.master {
+        inserts(&mut out, "master", SourceOwner::Master, &master.effects);
+    }
+    out
+}
+
+#[test]
+fn authored_sampler_paths_use_the_same_classification_as_rendering() {
+    let project=crate::authored::parse(r#"@preset s | source: builtin, plugin: "builtin.sampler", params: {sampler.sample_file: "tone.wav"}
+"#).unwrap();
+    let files = authored_parameter_media(&project);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "tone.wav");
+    assert_eq!(files[0].kind, MediaKind::File);
+}
+
 /// Every local media path the document declares, in document order.
 pub fn declarations(project: &Project) -> Vec<MediaDeclaration> {
     let mut out = Vec::new();

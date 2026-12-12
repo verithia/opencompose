@@ -148,13 +148,9 @@ pub(crate) fn save_clips(
             if let Some(path) = &preset.state {
                 collection.add(Path::new(path), &preset.name)?;
             }
-            for (key, value) in &preset.params {
-                if key.canonical_text() == "open_synth_state_file"
-                    && let oc_dsl::authored::Value::Text(path) = value
-                {
-                    collection.add_synth_document(Path::new(path), &preset.name)?;
-                }
-            }
+        }
+        for declaration in oc_dsl::media::authored_parameter_media(project) {
+            collection.declare(&declaration)?;
         }
     }
     publish_text(collection, &destination, new, source)
