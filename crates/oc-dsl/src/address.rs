@@ -525,15 +525,16 @@ impl Address {
         &self,
         ports: Option<&[OutputPortDeclaration]>,
     ) -> Result<CanonicalTarget, OutputSelectorError> {
-        let resolve_output =
-            |selector: &OutputSelector| -> Result<CanonicalOutput, OutputSelectorError> {
-                match ports {
-                    Some(ports) => {
-                        resolve_output_selector(selector, ports).map(CanonicalOutput::Port)
-                    }
-                    None => Ok(output_canonical(selector)),
-                }
-            };
+        self.canonical_target_using(|selector| match ports {
+            Some(ports) => resolve_output_selector(selector, ports).map(CanonicalOutput::Port),
+            None => Ok(output_canonical(selector)),
+        })
+    }
+
+    pub(crate) fn canonical_target_using<E>(
+        &self,
+        resolve_output: impl Fn(&OutputSelector) -> Result<CanonicalOutput, E>,
+    ) -> Result<CanonicalTarget, E> {
         match self {
             Self::PresetParameter { preset, parameter } => Ok(CanonicalTarget {
                 owner: CanonicalOwner::Preset(preset.clone()),
@@ -2503,18 +2504,77 @@ pub struct OutputPortDeclaration {
     pub name: Option<String>,
 }
 
+/// Resolve repeated selectors without copying display names. Missing and
+/// ambiguous selectors defer diagnostic allocation to the reporting owner.
+#[derive(Default)]
+pub(crate) struct PortIndex<'a> {
+    ordered: Vec<(u32, Option<&'a str>)>,
+    numbers: std::collections::HashSet<u32>,
+    names: std::collections::HashMap<&'a str, Option<u32>>,
+}
+
+impl<'a> PortIndex<'a> {
+    pub fn new(ports: &'a [OutputPortDeclaration]) -> Self {
+        let mut index = Self::default();
+        for port in ports {
+            index.add(port.number, port.name.as_deref());
+        }
+        index
+    }
+
+    pub fn add(&mut self, number: u32, name: Option<&'a str>) {
+        self.ordered.push((number, name));
+        if number != 0 {
+            self.numbers.insert(number);
+            if let Some(name) = name {
+                self.names
+                    .entry(name)
+                    .and_modify(|n| *n = None)
+                    .or_insert(Some(number));
+            }
+        }
+    }
+
+    pub fn lookup(&self, selector: &OutputSelector) -> Option<u32> {
+        let number = match selector {
+            OutputSelector::Port(name) => return self.names.get(name.as_str()).copied().flatten(),
+            OutputSelector::Output(n) => *n,
+            OutputSelector::Main => 1,
+        };
+        self.numbers.contains(&number).then_some(number)
+    }
+
+    pub fn entries(&self) -> &[(u32, Option<&str>)] {
+        &self.ordered
+    }
+
+    pub fn error(&self, selector: &OutputSelector) -> OutputSelectorError {
+        resolve_ports(selector, self.ordered.iter().copied()).expect_err("unresolved port")
+    }
+}
+
 /// Resolve `main`, `outN` or a unique display name against a complete port
 /// inventory. Main is port 1 only when that port exists.
 pub fn resolve_output_selector(
     selector: &OutputSelector,
     ports: &[OutputPortDeclaration],
 ) -> Result<u32, OutputSelectorError> {
+    resolve_ports(
+        selector,
+        ports.iter().map(|p| (p.number, p.name.as_deref())),
+    )
+}
+
+fn resolve_ports<'a>(
+    selector: &OutputSelector,
+    ports: impl Iterator<Item = (u32, Option<&'a str>)> + Clone,
+) -> Result<u32, OutputSelectorError> {
     match output_canonical(selector) {
         CanonicalOutput::Port(number) => {
-            if number == 0 || !ports.iter().any(|p| p.number == number) {
+            if number == 0 || !ports.clone().any(|(n, _)| n == number) {
                 Err(OutputSelectorError::UnknownPort {
                     number,
-                    available: ports.iter().map(|port| port.number).collect(),
+                    available: ports.map(|(n, _)| n).collect(),
                 })
             } else {
                 Ok(number)
@@ -2522,20 +2582,22 @@ pub fn resolve_output_selector(
         }
         CanonicalOutput::Named(name) => {
             let mut matches: Vec<u32> = ports
-                .iter()
-                .filter(|port| port.number != 0 && port.name.as_deref() == Some(name.as_str()))
-                .map(|port| port.number)
+                .clone()
+                .filter(|(n, label)| *n != 0 && *label == Some(name.as_str()))
+                .map(|(n, _)| n)
                 .collect();
             matches.sort_unstable();
             match matches.as_slice() {
                 [number] => Ok(*number),
                 [] => Err(OutputSelectorError::UnknownName {
                     name,
-                    available: ports.iter().filter_map(|port| port.name.clone()).collect(),
+                    available: ports
+                        .filter_map(|(_, label)| label.map(str::to_owned))
+                        .collect(),
                 }),
-                numbers => Err(OutputSelectorError::DuplicateName {
+                _ => Err(OutputSelectorError::DuplicateName {
                     name,
-                    ports: numbers.to_vec(),
+                    ports: matches,
                 }),
             }
         }

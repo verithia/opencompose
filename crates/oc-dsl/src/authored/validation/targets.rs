@@ -105,7 +105,10 @@ impl<'a> Context<'a> {
             _ => None,
         };
         let mut target = a
-            .canonical_target_with_ports(preset.and_then(|p| self.ports(p.id)))
+            .canonical_target_using(|selector| match preset {
+                Some(p) => self.output(p.id, selector),
+                None => Ok(crate::address::output_canonical(selector)),
+            })
             .map_err(|_| bad())?;
         let mut rule = ValueRule::target(a);
         let mut device = preset.map(|p| Device::Preset(p.id));

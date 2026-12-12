@@ -130,7 +130,7 @@ fn growth<T>(stage: &str, medium: impl Fn() -> T, large: impl Fn() -> T) {
     }
     ratios.sort_by(f64::total_cmp);
     let ratio = ratios[ratios.len() / 2];
-    println!("{stage}: 4x notes, median paired time ratio {ratio:.2}");
+    println!("{stage}: 4x entries, median paired time ratio {ratio:.2}");
     assert!(
         ratio <= 10.,
         "{stage} growth exceeded the budget: {ratios:?}"
@@ -188,17 +188,30 @@ fn scoped_routes(size: usize) -> String {
     text
 }
 
+fn kit_outputs(size: usize) -> String {
+    let mut text = kit(size);
+    for n in 0..size {
+        writeln!(text, "  - d.k{n} | routes: []").unwrap();
+    }
+    text
+}
+
 #[test]
 fn repeated_validation_lookups() {
-    for size in [1024, 4096] {
-        for (case, text) in [
-            ("kit pads and hits", kit(size)),
-            ("placements and scoped routes", scoped_routes(size)),
-        ] {
-            let doc = parse_document(&text).unwrap();
-            assert_eq!(validate(&doc).first(), None);
-            let time = median(|| validate(black_box(&doc)));
+    for (case, generate) in [
+        ("kit pads and hits", kit as fn(usize) -> String),
+        ("placements and scoped routes", scoped_routes),
+        ("kit pads, hits and auxiliary outputs", kit_outputs),
+    ] {
+        let medium = generate(1024);
+        let large = generate(4096);
+        let medium = parse_document(&medium).unwrap();
+        let large = parse_document(&large).unwrap();
+        for (size, doc) in [(1024, &medium), (4096, &large)] {
+            assert_eq!(validate(doc).first(), None);
+            let time = median(|| validate(black_box(doc)));
             println!("warm median of 7, {size} {case}, semantic validation {time:?}");
         }
+        growth(case, || validate(&medium), || validate(&large));
     }
 }

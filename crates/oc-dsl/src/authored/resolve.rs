@@ -1,6 +1,6 @@
 //! Context-free queries leave the document's omissions intact.
 use super::*;
-use crate::address::{OutputPortDeclaration, OutputSelectorError, resolve_output_selector};
+use crate::address::{OutputPortDeclaration, OutputSelectorError, PortIndex};
 use crate::units::UnitError;
 
 #[derive(Debug, PartialEq)]
@@ -143,11 +143,16 @@ impl InstrumentClip {
             .iter()
             .find(|d| d.id == id)
             .ok_or(OutputError::MissingInstrument(id))?;
+        let index = PortIndex::new(ports);
+        let resolve = |selector| {
+            index
+                .lookup(selector)
+                .ok_or_else(|| OutputError::Selector(index.error(selector)))
+        };
         let mut selected = Vec::new();
         let mut seen = std::collections::HashMap::new();
         for output in self.outputs.iter().filter(|o| o.instrument == id) {
-            let port =
-                resolve_output_selector(&output.selector, ports).map_err(OutputError::Selector)?;
+            let port = resolve(&output.selector)?;
             if port == 1 {
                 return Err(OutputError::MainEntry(output.selector.clone()));
             }
@@ -167,8 +172,7 @@ impl InstrumentClip {
             selected.insert(
                 0,
                 SelectedOutput {
-                    port: resolve_output_selector(&OutputSelector::Main, ports)
-                        .map_err(OutputError::Selector)?,
+                    port: resolve(&OutputSelector::Main)?,
                     mix: declaration.main_mix.as_ref(),
                 },
             );

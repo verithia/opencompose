@@ -181,7 +181,7 @@ impl Diagnostic {
 }
 
 use crate::{
-    address::{CanonicalOutput, OutputPortDeclaration, OutputSelectorError},
+    address::{CanonicalOutput, OutputPortDeclaration, OutputSelectorError, PortIndex},
     source_map::{ByteSpan, SourceLimits},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -511,7 +511,7 @@ struct Context<'a> {
     pad_notes: HashMap<PresetId, HashMap<&'a str, &'a Pitch>>,
     placements: HashMap<&'a str, &'a Placement>,
     buses: HashMap<&'a str, &'a Bus>,
-    ports: HashMap<PresetId, Vec<OutputPortDeclaration>>,
+    ports: HashMap<PresetId, PortIndex<'a>>,
     active: HashSet<ClipId>,
     windows: HashMap<PlacementId, (Rational, Rational)>,
     local: HashSet<Key<'a>>,

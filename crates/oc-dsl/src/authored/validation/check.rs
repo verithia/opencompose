@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    address::{CanonicalParameter, output_canonical, resolve_output_selector},
+    address::{CanonicalParameter, output_canonical},
     midi,
 };
 use FindingKind as F;
@@ -178,21 +178,17 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    pub(super) fn ports(&self, preset: PresetId) -> Option<&[OutputPortDeclaration]> {
-        self.caps
-            .outputs
-            .get(&preset)
-            .or_else(|| self.ports.get(&preset))
-            .map(Vec::as_slice)
-    }
     pub(super) fn output(
         &self,
         preset: PresetId,
-        s: &OutputSelector,
-    ) -> Result<CanonicalOutput, OutputSelectorError> {
-        match self.ports(preset) {
-            Some(ports) => resolve_output_selector(s, ports).map(CanonicalOutput::Port),
-            None => Ok(output_canonical(s)),
+        selector: &OutputSelector,
+    ) -> Result<CanonicalOutput, &PortIndex<'a>> {
+        match self.ports.get(&preset) {
+            Some(index) => index
+                .lookup(selector)
+                .map(CanonicalOutput::Port)
+                .ok_or(index),
+            None => Ok(output_canonical(selector)),
         }
     }
     fn selected(
@@ -204,7 +200,19 @@ impl<'a> Context<'a> {
     ) -> Check<Option<CanonicalOutput>> {
         match self.output(p.id, selector) {
             Ok(port) => Ok(Some(port)),
-            Err(cause) => {
+            Err(index) => {
+                // Only retained findings copy the available inventory.
+                // Charge before allocating a list for each failed selector.
+                let entries = index.entries();
+                if matches!(selector, OutputSelector::Port(_)) {
+                    r.expand::<String>(entries.len(), site)?;
+                    for (_, name) in entries {
+                        r.reserve(name.map_or(0, str::len), site)?;
+                    }
+                } else {
+                    r.expand::<u32>(entries.len(), site)?;
+                }
+                let cause = index.error(selector);
                 r.issue(
                     site,
                     F::InvalidOutput {
@@ -218,14 +226,16 @@ impl<'a> Context<'a> {
         }
     }
     fn preset(&mut self, p: &'a PresetDefinition, site: Site, r: &mut Report) -> Check {
-        let main = OutputPortDeclaration {
-            number: 1,
-            name: None,
-        };
+        let declared = self.caps.outputs.get(&p.id);
+        if let Some(ports) = declared {
+            r.charge(ports.len(), site)?;
+            self.ports.insert(p.id, PortIndex::new(ports));
+        }
         match &p.source {
             PresetSource::Kit { pads, layers, .. } => {
                 let mut notes = HashMap::new();
-                let mut ports = vec![main];
+                let mut ports = PortIndex::default();
+                ports.add(1, None);
                 let lines = r.line(p.id.0).map_or(&[][..], |l| l.children.as_slice());
                 let mut rows = lines.iter().filter(|l| l.text.starts_with("pad "));
                 for pad in pads {
@@ -244,10 +254,9 @@ impl<'a> Context<'a> {
                             )?;
                         }
                     }
-                    ports.push(OutputPortDeclaration {
-                        number: ports.len() as u32 + 1,
-                        name: Some(pad.name.clone()),
-                    });
+                    if declared.is_none() {
+                        ports.add(ports.entries().len() as u32 + 1, Some(&pad.name));
+                    }
                 }
                 let mut rows = lines.iter().filter(|l| l.text.starts_with("layer "));
                 for layer in layers {
@@ -257,13 +266,15 @@ impl<'a> Context<'a> {
                     }
                 }
                 self.pad_notes.insert(p.id, notes);
-                self.ports.insert(p.id, ports);
+                if declared.is_none() {
+                    self.ports.insert(p.id, ports);
+                }
             }
             PresetSource::Device {
                 kind: DeviceKind::Builtin | DeviceKind::Sample | DeviceKind::Soundfont,
                 ..
-            } => {
-                self.ports.insert(p.id, vec![main]);
+            } if declared.is_none() => {
+                self.ports.entry(p.id).or_default().add(1, None);
             }
             _ => {}
         }

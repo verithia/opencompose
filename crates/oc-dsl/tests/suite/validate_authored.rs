@@ -1048,3 +1048,84 @@ fn route_scope_resolves_the_named_placement_and_its_clip() {
         }
     }
 }
+
+#[test]
+fn repeated_port_queries_match_the_declared_inventory() {
+    use oc_dsl::address::resolve_output_selector;
+    let text = "@preset p | source: vst3\n@clip c\n  - d | preset: p\n    C4 q\n  - d.room\n  - d.missing\n  - d.out12";
+    let doc = parse_document(text).unwrap();
+    assert!(validate(&doc).is_empty());
+    let ClipContent::Instrument(content) = &doc.project.clips[0].content else {
+        panic!()
+    };
+    let preset = doc.project.presets[0].id;
+    let mut caps = Capabilities::default();
+    let ports = [(0, "missing"), (20, "room"), (7, "room"), (3, "other")].map(|(number, name)| {
+        OutputPortDeclaration {
+            number,
+            name: Some(name.into()),
+        }
+    });
+    caps.outputs.insert(preset, ports.to_vec());
+    let findings = validate_with(&doc, &caps);
+    assert_eq!(findings.len(), content.outputs.len());
+    for (finding, output) in findings.iter().zip(&content.outputs) {
+        let FindingKind::InvalidOutput { cause, .. } = &finding.kind else {
+            panic!("{finding:?}")
+        };
+        assert_eq!(
+            cause,
+            &resolve_output_selector(&output.selector, &ports).unwrap_err()
+        );
+    }
+    caps.outputs.insert(preset, vec![]);
+    let empty = validate_with(&doc, &caps);
+    assert_eq!(empty.len(), content.outputs.len());
+    assert!(
+        empty
+            .iter()
+            .all(|f| matches!(f.kind, FindingKind::InvalidOutput { .. }))
+    );
+    caps.outputs.insert(
+        preset,
+        [(2, "room"), (3, "missing"), (12, "other")]
+            .map(|(number, name)| OutputPortDeclaration {
+                number,
+                name: Some(name.into()),
+            })
+            .to_vec(),
+    );
+    assert!(validate_with(&doc, &caps).is_empty());
+}
+
+#[test]
+fn invalid_port_list_is_charged_before_copying_its_inventory() {
+    let text = "@preset p | source: clap\n@clip c\n  - d | preset: p\n    C4 q\n  - d.missing\n  - d.another";
+    let doc = parse_document(text).unwrap();
+    let mut caps = Capabilities::default();
+    caps.outputs.insert(
+        doc.project.presets[0].id,
+        (1..=64)
+            .map(|number| OutputPortDeclaration {
+                number,
+                name: Some(format!("p{number}")),
+            })
+            .collect(),
+    );
+    let findings = validate_with(&doc, &caps);
+    assert_eq!(findings.len(), 2);
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.code() == "authored.invalid_output")
+    );
+    caps.max_expansion_bytes = Some(1024);
+    let findings = validate_with(&doc, &caps);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].code(), "authored.limit");
+    assert_eq!(findings[0].span.unwrap().text(text), Some("- d.missing"));
+    let detached = doc.project.validate_with(&caps);
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].code(), "authored.limit");
+    assert_eq!(detached[0].span, None);
+}
