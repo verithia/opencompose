@@ -109,3 +109,30 @@ fn patches_and_points_share_native_units_and_ranges() {
         "@preset p | source: {SYNTH}\n  params: {{synth_version: 2, waveform: saw, osc.b.waveform: \"sine\", lfo.rate_x10: true, lfo.rate: 0.005Hz}}"
     ));
 }
+
+#[test]
+fn authored_aliases_keep_their_spelling_and_lower_to_one_reset_key() {
+    for (base, lane, canonical) in [
+        ("sustain", "amp.sustain", "amp.sustain"),
+        ("amp.sustain", "sustain", "amp.sustain"),
+        ("mod.01.amount", "mod.1.amount", "mod.1.amount"),
+    ] {
+        let s = format!(
+            "@preset p | source: {SYNTH}\n  params: {{{base}: 0.5}}\n@clip c\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(c).x.{lane}\n  @0 0.25\n  @1 0.75\n@track t\n  clip: c [0 - 4]\n  clip: a [0 - 2]"
+        );
+        let p = valid(&s);
+        let text = serialize(&p);
+        assert!(text.contains(&format!("{base}: 0.5")));
+        assert!(text.contains(&format!("clip(c).x.{lane}")));
+        let score = p.lower().unwrap();
+        assert_eq!(score.presets[0].params[0].0, canonical);
+        assert_eq!(score.tracks[0].automation_count(), 2);
+        for i in 0..2 {
+            let lane = score.tracks[0].automation_lane(i).unwrap();
+            assert_eq!(
+                oc_dsl::automation::decode_plugin_automation_param(&lane.param).as_deref(),
+                Some(canonical)
+            );
+        }
+    }
+}
