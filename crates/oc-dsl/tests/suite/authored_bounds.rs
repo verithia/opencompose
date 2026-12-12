@@ -577,3 +577,41 @@ fn compact_fractional_digits_and_ties_fit_a_line_on_reopen() {
     assert!(saved.contains("0.000001q"));
     assert!(saved.contains("0.000001ms"));
 }
+
+#[test]
+fn shared_elapsed_divisions_fit_parameter_and_offset_grammars() {
+    for (parameter, offset) in [
+        ("1/2000ms", "ms/2000"),
+        ("1/2s+1/2000ms", "s/2+ms/2000"),
+        ("1/2000ms+1/2s", "ms/2000+s/2"),
+        ("1/2000ms-1/4000ms", "-ms/4000+ms/2000"),
+        ("1/2000ms+2ms", "ms/2000+2ms"),
+    ] {
+        for sign in ["", "+", "-"] {
+            let text = format!(
+                "@preset p | source: builtin, params: {{attack: {sign}{parameter}, mode: ms/2000}}\n@clip c | length: q\n@track t\n  clip: c [0 - 1], offset: {offset}, stereo_offset: {sign}{parameter}"
+            );
+            let p = cycle(&text);
+            let Value::Seconds(attack) = p.presets[0].params[0].1 else {
+                unreachable!()
+            };
+            assert_eq!(p.presets[0].params[1].1, Value::Symbol("ms/2000".into()));
+            let placement = &p.tracks[0].placements[0];
+            assert_eq!(placement.stereo_offset, Some(attack));
+            let positive = if sign == "-" {
+                attack.checked_neg().unwrap()
+            } else {
+                attack
+            };
+            assert_eq!(placement.offset, Some(ClipOffset::Seconds(positive)));
+            let saved = serialize(&p);
+            assert!(saved.contains(&format!("offset: {parameter},")), "{saved}");
+            let mut wire = serde_json::to_value(&p).unwrap();
+            wire["length_spellings"][0][1] = json!(offset.replace("/2000", "/0002000"));
+            let loaded: Project = serde_json::from_value(wire).unwrap();
+            assert_eq!(loaded, p);
+            assert_eq!(serialize(&loaded), saved);
+            assert_eq!(cycle(&serialize(&loaded)), p);
+        }
+    }
+}

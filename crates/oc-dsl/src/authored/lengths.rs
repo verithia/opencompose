@@ -45,6 +45,24 @@ fn compact_digits(token: &str) -> String {
 impl Domain {
     fn compact(self, q: Rational, token: &str) -> String {
         let reduced = compact_digits(token);
+        // Parameters recognize elapsed values by their unit suffix. Rewrite
+        // each divided unit in a parsed sum before comparing spellings, so
+        // an offset or a snapshot cannot supply a shorter, ambiguous token.
+        if self == Self::Elapsed && reduced.contains("s/") {
+            let mut result = String::new();
+            for part in reduced.split_inclusive(['+', '-']) {
+                let term = part.trim_end_matches(['+', '-']);
+                if let Some((unit @ ("s" | "ms"), divisor)) = term.split_once('/') {
+                    result.push_str("1/");
+                    result.push_str(divisor);
+                    result.push_str(unit);
+                } else {
+                    result.push_str(term);
+                }
+                result.push_str(&part[term.len()..]);
+            }
+            return result;
+        }
         // Unlike additive positions a tie can contain arbitrarily many
         // atoms. A single qN:M tuplet encodes the same reduced M/N ratio
         // in at most two i128 digit runs, even for a very long tie.
