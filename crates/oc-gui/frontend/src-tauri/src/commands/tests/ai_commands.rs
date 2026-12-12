@@ -758,30 +758,30 @@ async fn a_key_for_an_unknown_provider_is_refused() {
 
 #[tokio::test]
 async fn a_saved_key_is_reported_as_present_and_never_returned() {
-    let (_fixture, _config, _limits) = config_at("key-round-trip", BASE_YAML);
-    match ai_set_key("fixture".into(), KEY.into()).await {
-        Ok(()) => {
-            assert!(ai_key_status("fixture".into()).await.unwrap());
-            ai_remove_key("fixture".into()).await.unwrap();
-            assert!(!ai_key_status("fixture".into()).await.unwrap());
-            // Removing an absent key is not an error.
-            ai_remove_key("fixture".into()).await.unwrap();
-        }
-        Err(error) => {
-            // Only an environment without a usable store may skip this test; a
-            // reachable store that refuses the write is a defect, not a skip.
-            assert!(!error.contains(KEY), "{error}");
-            assert!(
-                error == crate::ai::auth::STORE_UNAVAILABLE
-                    || error == crate::ai::auth::STORE_LOCKED,
-                "the credential store is reachable but the write failed: {error}"
-            );
-            eprintln!(
-                "SKIP a_saved_key_is_reported_as_present_and_never_returned: {error} \
-                 (headless Linux has no Secret Service; a locked keyring needs the user)"
-            );
-        }
-    }
+    use crate::ai::{auth, credential_store};
+
+    let id = "key-round-trip";
+    let (fixture, _config, _limits) = config_at(id, &BASE_YAML.replace("fixture", id));
+    let store = credential_store::KeyringSecrets::new(auth::API_KEY_SERVICE);
+    let account = auth::api_key_account(&entry(id));
+    let saved = || credential_store::load_text(&store, &account).unwrap();
+    assert!(saved().is_none());
+    ai_set_key(id.into(), KEY.into()).await.unwrap();
+    // A successful command also populates a cache, so check the store itself.
+    let secret = saved().unwrap();
+    assert!(secret.as_str() == KEY);
+    assert!(!format!("{secret:?}").contains(KEY));
+    assert!(ai_key_status(id.into()).await.unwrap());
+    assert!(
+        !std::fs::read_to_string(&fixture.config)
+            .unwrap()
+            .contains(KEY)
+    );
+
+    ai_remove_key(id.into()).await.unwrap();
+    assert!(saved().is_none());
+    assert!(!ai_key_status(id.into()).await.unwrap());
+    ai_remove_key(id.into()).await.unwrap();
 }
 
 // ============================================================================

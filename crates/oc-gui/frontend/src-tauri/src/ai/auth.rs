@@ -560,6 +560,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn oauth_credentials_round_trip_and_are_pruned_with_the_provider() {
+        use crate::ai::credential_lifecycle::{KeyringSink, delete_stale_with};
+
+        let mut provider = entry(AuthKind::OAuth, Some(AuthProvider::OpenAiChatGpt));
+        provider.id = "oauth-store-fixture".into();
+        let token = tokens("fixture-access");
+        write_oauth_token(&provider, &token).unwrap();
+        assert_eq!(read_oauth_token(&provider).unwrap(), Some(token));
+        delete_stale_with(&KeyringSink, std::slice::from_ref(&provider), &[]).unwrap();
+        assert_eq!(read_oauth_token(&provider).unwrap(), None);
+        delete_oauth_token(&provider).unwrap();
+    }
+
     fn plan_with(
         entry: &AiProviderEntry,
         credential: &Credential,

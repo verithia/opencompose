@@ -49,8 +49,64 @@ impl KeyringSecrets {
         Self { service }
     }
 
+    #[cfg(not(test))]
     fn entry(&self, account: &str) -> Result<keyring::Entry, StoreError> {
         keyring::Entry::new(self.service, account).map_err(|_| StoreError::Unavailable)
+    }
+
+    #[cfg(test)]
+    fn entry(&self, account: &str) -> Result<memory::Entry, StoreError> {
+        Ok(memory::Entry((self.service, account.to_owned())))
+    }
+}
+
+// Worker threads open fresh handles. Only the in-memory entries are shared,
+// so a miss cannot fall through to a native credential.
+#[cfg(test)]
+mod memory {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    type Key = (&'static str, String);
+    static ENTRIES: Mutex<BTreeMap<Key, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+    pub(super) struct Entry(pub(super) Key);
+
+    impl Entry {
+        pub(super) fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            ENTRIES
+                .lock()
+                .unwrap()
+                .get(&self.0)
+                .cloned()
+                .ok_or(keyring::Error::NoEntry)
+        }
+
+        pub(super) fn set_secret(&self, value: &[u8]) -> keyring::Result<()> {
+            ENTRIES
+                .lock()
+                .unwrap()
+                .insert(self.0.clone(), value.to_vec());
+            Ok(())
+        }
+
+        pub(super) fn delete_credential(&self) -> keyring::Result<()> {
+            ENTRIES
+                .lock()
+                .unwrap()
+                .remove(&self.0)
+                .map(|_| ())
+                .ok_or(keyring::Error::NoEntry)
+        }
+    }
+}
+
+/// Unit tests must never inherit the operator's credential overrides.
+pub(crate) fn environment_value(name: &str) -> Option<String> {
+    if cfg!(test) {
+        None
+    } else {
+        std::env::var(name).ok()
     }
 }
 
@@ -307,6 +363,34 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn keyring_entries_are_scoped_to_service_and_account_across_threads() {
+        let store = KeyringSecrets::new("fixture-a");
+        let other = KeyringSecrets::new("fixture-b");
+        assert_eq!(store.get("first"), Ok(None));
+        store.set("first", &[0, 255]).unwrap();
+        assert_eq!(store.get("second"), Ok(None));
+        assert_eq!(other.get("first"), Ok(None));
+        store.set("second", b"neighbor").unwrap();
+        other.set("first", b"independent").unwrap();
+
+        std::thread::spawn(|| {
+            let worker = KeyringSecrets::new("fixture-a");
+            assert_eq!(worker.get("first"), Ok(Some(vec![0, 255])));
+            worker.set("first", b"replacement").unwrap();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(store.get("first"), Ok(Some(b"replacement".to_vec())));
+        store.delete("first").unwrap();
+        assert_eq!(store.get("first"), Ok(None));
+        store.delete("first").unwrap();
+        assert_eq!(store.get("second"), Ok(Some(b"neighbor".to_vec())));
+        assert_eq!(other.get("first"), Ok(Some(b"independent".to_vec())));
+        store.delete("second").unwrap();
+        other.delete("first").unwrap();
+    }
 
     struct FakeStore {
         limit: usize,
