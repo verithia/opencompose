@@ -51,7 +51,15 @@ OCP_RENDER_THREADS=4 taskpolicy -t 0 cargo test --release -p oc-engine \
   synth::range_window_perf::cold_full_mix_ten_second_budget -- --exact --nocapture
 ```
 
-`OCP_RANGE_PROJECT` and `OCP_SF2` select another project and resource bank;
+For a debug check, use the same cold path with one run and the full PCM
+comparison. The debug check makes no speed assertion.
+
+```sh
+cargo test -p oc-engine --features perf-tests --test all \
+  synth::range_window_perf::cold_full_mix_matches_the_reference -- --exact --nocapture
+```
+
+`OCP_RANGE_PROJECT` and `OCP_SF2` select another authored clip project and resource bank.
 `OCP_RANGE_REPEAT` controls repetition. Report cold-window and warm-cache
 measurements separately. External plugins may add loading or readiness delays;
 those remain part of the measured cold duration and are not a passing result
@@ -97,7 +105,7 @@ Rules:
   interleaved A/B taken in the same window, never against a ratio recorded on a
   different day.
 - **The first-block target** is measured by the playback harness in
-  `crates/oc-gui` (`commands::tests::review_preview_latency` prints the stage
+  `crates/oc-gui` (`commands::tests::host::review_preview_latency` prints the stage
   table) and by the app's own log (`Play dispatched` → first callback), not by
   the offline renderer.
 
@@ -163,7 +171,7 @@ A scoped harness run works the same way:
 
 ```sh
 OCP_RENDER_THREADS=4 cargo test -p oc-engine --features perf-tests --profile perf \
-    --test synth range_window_perf:: -- --nocapture
+    --test all synth::range_window_perf::range_window_cost -- --exact --nocapture
 ```
 
 ## Reference measurement (example)
@@ -279,7 +287,7 @@ often enough that it has its own harness and protocol:
 
 ```sh
 OCP_RENDER_THREADS=4 cargo test -p oc-engine --features perf-tests --profile perf \
-    --test synth range_window_perf:: -- --nocapture
+    --test all synth::range_window_perf::range_window_cost -- --exact --nocapture
 ```
 
 The harness renders `benchmarks/session-20tracks.ocp` in one process and times,
@@ -356,7 +364,7 @@ process boundary on every call pays that round trip a few times per chunk.
 Measure a project with the opt-in harness:
 
 ```sh
-OCP_STREAM_PROJECT=path/to/project.ocp OCP_STREAM_SECONDS=60 \
+OCP_STREAM_PROJECT=/path/to/project.ocp OCP_STREAM_SECONDS=60 \
   OCP_STREAM_SEEK_SECONDS=30 cargo test -p oc-gui --profile perf --lib \
   render_thread::stream_budget_tests::review_stream_chunk_budget \
   -- --exact --ignored --nocapture
