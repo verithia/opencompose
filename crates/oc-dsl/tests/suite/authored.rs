@@ -330,3 +330,171 @@ fn presets_kit_effects_and_graph_fields() {
     assert!(matches!(p.presets[2].source, PresetSource::Kit { .. }));
     assert!(p.buses[0].muted);
 }
+
+#[test]
+fn cc_link_sources_share_public_domains() {
+    for (source, cc, ch) in [
+        ("cc(0)", 0, 1),
+        ("cc(127, 16)", 127, 16),
+        ("cc(00001, 0002)", 1, 2),
+    ] {
+        let (p, _) = cycle(&format!(
+            "@control_link l | from: {source}\n  -> target: master.vol, formula: midi_unit"
+        ));
+        assert_eq!(
+            p.controls.links[0].from,
+            LinkSource::MidiCc {
+                controller: cc,
+                channel: MidiChannel::try_from(ch).unwrap()
+            }
+        );
+    }
+    for bad in ["00000128", "-1", "256", "9999999999999999999999999"] {
+        for input in [format!("cc({bad})"), format!("cc(7, {bad})")] {
+            let s = format!(
+                "@control_link l | from: {input}\n  -> target: master.vol, formula: midi_unit"
+            );
+            let e = parse(&s).unwrap_err();
+            assert!(matches!(e.kind, DiagnosticKind::CcArgument(_)));
+            assert_eq!(e.span.text(&s), Some(bad));
+        }
+    }
+    assert!(parse("@control_source env | from: track(t)").is_err());
+}
+
+#[test]
+fn output_selection_preserves_authorship_and_routes() {
+    use oc_dsl::address::{OutputPortDeclaration, OutputSelectorError};
+    let port = |number, n: &str| OutputPortDeclaration {
+        number,
+        name: Some(n.into()),
+    };
+    let ports = [
+        port(1, "main"),
+        port(2, "kick"),
+        port(3, "snare"),
+        port(4, "room"),
+        port(5, "room"),
+    ];
+    for (main, entries, expected) in [
+        ("", "", vec![(1, true)]),
+        (", routes: [mixbus]", "", vec![(1, false)]),
+        (
+            "",
+            "\n  - kit.kick\n  - kit.out3 | pan: 0",
+            vec![(2, true), (3, true)],
+        ),
+        (
+            ", vol: 0dB",
+            "\n  - kit.out2 | routes: [room]",
+            vec![(1, true), (2, false)],
+        ),
+        ("", "\n  - kit.snare | routes: []", vec![(3, false)]),
+        (", routes: []", "", vec![(1, false)]),
+        (
+            "",
+            "\n  - kit.out4\n  - kit.out5",
+            vec![(4, true), (5, true)],
+        ),
+    ] {
+        let s = format!(
+            "@preset p | source: builtin\n  effects:\n    out(2):\n      - gain: gain=2dB\n@clip c\n  - kit | preset: p{main}\n    tap{entries}"
+        );
+        let (p, _) = cycle(&s);
+        let i = instrument(&p.clips[0]);
+        let d = &i.instruments[0];
+        assert_eq!(d.main_mix.is_some(), !main.is_empty());
+        let selected = i.selected_outputs(d.id, &ports).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|s| (s.port, s.defaults_to_master()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        if s.ends_with("routes: []") {
+            assert_eq!(
+                selected[0].mix.unwrap().routes,
+                AuthoredRoutes::Explicit(vec![])
+            )
+        }
+    }
+    for (selector, ambiguous) in [("room", true), ("kick\n  - kit.out2", false)] {
+        let (p, _) = cycle(&format!(
+            "@clip c\n  - kit | preset: p\n    kick\n  - kit.{selector}"
+        ));
+        let i = instrument(&p.clips[0]);
+        let error = i.selected_outputs(i.instruments[0].id, &ports).unwrap_err();
+        if ambiguous {
+            assert!(matches!(
+                error,
+                OutputError::Selector(OutputSelectorError::DuplicateName { .. })
+            ))
+        } else {
+            assert!(matches!(error, OutputError::Duplicate { port: 2, .. }))
+        }
+    }
+    for entry in [
+        "main",
+        "out1",
+        "out0",
+        "kick | preset: p",
+        "kick\n    kick",
+        "out2\n    effects:\n      - gain: gain=0dB",
+        "kick\n  - kit.kick",
+    ] {
+        assert!(
+            parse(&format!(
+                "@clip c\n  - kit | preset: p\n    kick\n  - kit.{entry}"
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn malformed_forms_are_refused() {
+    for text in [
+        "@clip c",
+        "@clip c | step: 0",
+        "@clip c | automation: master.vol\n  @0 50%",
+        "@clip c | automation: master.vol\n  50%",
+        "@clip c | automation: clip(c).i.pitch_bend\n  @2 0",
+        "@clip c | sample: \"a\", source_range: [1q - 2q]",
+        "@clip c | sample: \"a\"\n  tune:\n    @0q A4",
+        "@clip c | sample: \"a\", gain: 1",
+        "@clip c | sample: \"a\", pitch: 1",
+        "@clip c | length: 4q\n@track t\n  @clip c [0 - 2] | length: 2q",
+        "@kit k\n@preset k | source: clap",
+        "@preset p | source: clap, extends: other",
+        "@preset p | source: clap\n  effects:\n    - gain: gain=2dB\n    out(main):\n      - gain: gain=1dB",
+        "@clip c | length: 2q\n  - k | preset: p\n  - k | preset: q",
+        "@group g | members: [missing]",
+        "@group g | members: []\n@group g | members: []",
+        "@track a\n  clip: c [0 - 1], name: x\n@track b\n  clip: c [0 - 1], name: x",
+        "@track t\n  @clip c | length: 1q",
+        "@clip c [1:1 - 2:1] | length: 1q",
+        "@bus b | routes: [room: {level: 5}]",
+        "@master | loudness: NaNLUFS",
+    ] {
+        assert!(parse(text).is_err(), "{text}")
+    }
+    for event in [
+        "C4 q ch=17",
+        "C4 q v=0",
+        "A9 q",
+        "kick q ch=0",
+        "@1:1 A4 q",
+        "cc1 128",
+        "bend 0",
+        "pressure 1 ch=17",
+    ] {
+        assert!(
+            parse(&format!(
+                "@clip c | length: 1q\n  - k | preset: p\n    {event}"
+            ))
+            .is_err(),
+            "{event}"
+        );
+    }
+}

@@ -60,6 +60,8 @@ pub enum DiagnosticKind {
     Channel,
     #[error("invalid controller event")]
     Controller,
+    #[error("invalid CC {0}")]
+    CcArgument(crate::ast::ControlLinkCcArgument),
     #[error("invalid or unrepresentable loop length")]
     Loop,
     #[error("main mix fields belong on the instrument declaration")]
@@ -390,6 +392,12 @@ impl<'a> Fields<'a> {
             Some(Some(v)) => Err(expected(v, "a bare flag")),
             None => Ok(false),
         }
+    }
+    pub fn reject_key(&self, key: &str) -> Read<'a, ()> {
+        if let Some((token, _)) = self.0.get_key_value(key) {
+            return Err(reject(token));
+        }
+        Ok(())
     }
     pub fn count(&mut self) -> Read<'a, Option<&'a str>> {
         let key = self.0.keys().find(|s| s.starts_with('x')).copied();

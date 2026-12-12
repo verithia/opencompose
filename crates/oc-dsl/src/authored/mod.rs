@@ -598,7 +598,7 @@ pub struct ControlSource {
 #[serde(deny_unknown_fields)]
 pub struct ControlLink {
     pub name: String,
-    pub from: String,
+    pub from: LinkSource,
     pub targets: Vec<LinkTarget>,
 }
 
@@ -619,3 +619,13 @@ pub use read::{parse, parse_document, parse_with_limits};
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree};
 mod write;
 pub use write::serialize;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LinkSource {
+    Declared(String),
+    MidiCc {
+        controller: u8,
+        channel: MidiChannel,
+    },
+}

@@ -54,7 +54,13 @@ pub(super) fn controls(out: &mut String, controls: &ControlDefinitions) {
             out,
             "\n@control_link {} | from: {}",
             name(&link.name),
-            name(&link.from)
+            match &link.from {
+                LinkSource::Declared(n) => name(n),
+                LinkSource::MidiCc {
+                    controller,
+                    channel,
+                } => format!("cc({controller}, {})", channel.get()),
+            }
         )
         .unwrap();
         for target in &link.targets {

@@ -123,15 +123,7 @@ impl Reader {
             }
         } else {
             let kind = f.get("source", device)?;
-            if let Some(v) = f.take("extends")? {
-                return Err(Issue(
-                    v,
-                    D::Removed {
-                        spelling: "extends".into(),
-                        replacement: "create_from: on @preset",
-                    },
-                ));
-            }
+            f.reject_key("extends")?;
             PresetSource::Device {
                 kind: kind.ok_or_else(|| expected(line.text, "source"))?,
                 plugin: f.get("plugin", quoted)?,
@@ -343,7 +335,34 @@ pub(super) fn link<'s>(line: &Line<'s>) -> Read<'s, ControlLink> {
             f.add(leaf(child)?)?
         }
     }
-    let from = name(f.required("from", line.text)?)?;
+    let raw = f.required("from", line.text)?;
+    let from = if let Some(args) = raw
+        .strip_prefix("cc(")
+        .and_then(|body| body.strip_suffix(')'))
+    {
+        use crate::ast::ControlLinkCcArgument;
+        let parts = split(args, ',');
+        let argument = |token: &'s str, field: ControlLinkCcArgument| {
+            token
+                .parse::<u8>()
+                .ok()
+                .filter(|n| token.bytes().all(|b| b.is_ascii_digit()) && field.range().contains(n))
+                .ok_or(Issue(token, D::CcArgument(field)))
+        };
+        let controller = argument(parts[0], ControlLinkCcArgument::Controller)?;
+        let channel = match parts.as_slice() {
+            [_] => crate::midi::DEFAULT_CHANNEL,
+            [_, ch] => argument(ch, ControlLinkCcArgument::Channel)?,
+            _ => return Err(expected(raw, "cc(controller, channel)")),
+        };
+        LinkSource::MidiCc {
+            controller,
+            channel: MidiChannel(channel),
+        }
+    } else {
+        LinkSource::Declared(name(raw)?)
+    };
+
     f.finish()?;
     if targets.is_empty() {
         return Err(expected(line.text, "a link target"));
