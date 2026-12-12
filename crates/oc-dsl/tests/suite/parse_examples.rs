@@ -267,6 +267,61 @@ fn successive_bars_use_clip_relative_onsets() {
     );
 }
 
+#[test]
+fn muted_passing_note_and_exclusive_brass_end_are_independent() {
+    use oc_dsl::authored::EventKind;
+    use oc_dsl::units::Rational;
+    let source = std::fs::read_to_string(examples_dir().join("demo_full_featured.ocp")).unwrap();
+    let q = Rational::from_i128;
+    let bass = "clip.passing.bass";
+    let brass = "clip.brass_chorus_hits.brass";
+    let pitches = |event: &authored::lowering::ScheduledEvent<'_>| {
+        let EventKind::Notes { pitches, .. } = &event.event.kind else {
+            panic!("expected pitched notes");
+        };
+        pitches
+            .iter()
+            .map(|p| p.checked_to_midi().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let project = authored::parse(&source).unwrap();
+    let plan = project.schedule().unwrap();
+    assert!(!plan.instances.contains_key(bass));
+    let hits = &plan.instances[brass].events;
+    assert_eq!(hits.len(), 7);
+    assert!(
+        hits.iter()
+            .all(|e| e.start < q(96) && e.window_end == q(96))
+    );
+
+    // Unmuting the one-beat placement restores Eb2 at 23:3.
+    let unmuted = source.replace(
+        "@clip passing [23:3 - 23:4], mute",
+        "@clip passing [23:3 - 23:4]",
+    );
+    let project = authored::parse(&unmuted).unwrap();
+    let plan = project.schedule().unwrap();
+    let passing = &plan.instances[bass].events;
+    assert_eq!(passing.len(), 1);
+    assert_eq!(pitches(&passing[0]), [39]);
+    assert_eq!((passing[0].start, passing[0].end), (q(90), Some(q(91))));
+    assert_eq!(plan.instances[brass].events.len(), hits.len());
+
+    // Extending only the brass through 25:3 includes the entire final Eb5.
+    let extended = source.replace(
+        "clip: brass_chorus_hits [17:1 - 25:1]",
+        "clip: brass_chorus_hits [17:1 - 25:3]",
+    );
+    let project = authored::parse(&extended).unwrap();
+    let plan = project.schedule().unwrap();
+    assert!(!plan.instances.contains_key(bass));
+    let longer = &plan.instances[brass].events;
+    assert_eq!(longer.len(), hits.len() + 1);
+    let last = longer.last().unwrap();
+    assert_eq!(pitches(last), [75]);
+    assert_eq!((last.start, last.end), (q(96), Some(q(98))));
+}
+
 fn setting(preset: &oc_dsl::ast::PresetDef, key: &str) -> f64 {
     preset
         .params
@@ -504,7 +559,7 @@ fn ocp_files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 // ---------------------------------------------------------------------------
-// JSON document shape: `.ocpc` files and the agent API read this.
+// Editable project JSON and the internal score have independent contracts.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -520,7 +575,7 @@ fn every_example_json_round_trips_through_the_dsl() {
     }
 }
 
-/// A project that uses all three clip stores: project-level `@audio_clip`
+/// The internal score has three clip stores: project-level `@audio_clip`
 /// blocks, a track's pattern clips and its automation.
 const THREE_STORES: &str = r#"@ocp "0.2.0"
 @project "Three stores"
@@ -575,4 +630,24 @@ fn the_json_shape_keeps_the_three_stores_where_they_were() {
             "a track must not grow an audio_clips key"
         );
     }
+}
+
+#[test]
+fn internal_score_json_and_text_preserve_all_three_clip_stores() {
+    fn stores(project: &oc_dsl::ast::Project) -> (serde_json::Value, Vec<serde_json::Value>) {
+        let value = serde_json::to_value(project).unwrap();
+        let tracks = value["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|track| serde_json::json!([track["clips"], track["automation"]]))
+            .collect();
+        (value["properties"]["audio_clips"].clone(), tracks)
+    }
+    let score = oc_dsl::parse(THREE_STORES).unwrap();
+    let json = serde_json::to_string(&score).unwrap();
+    let loaded: oc_dsl::ast::Project = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded, score);
+    let reopened = oc_dsl::parse(&oc_dsl::serialize(&loaded)).unwrap();
+    assert_eq!(stores(&reopened), stores(&score));
 }
