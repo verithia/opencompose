@@ -97,4 +97,4 @@ Work on a copy. Convert the source and event owners first, then place the clips 
 | `sidechain=`, `route: control`, `lane(…)` and `macro(…)` link sources | Send to an insert input, use `@control_source` for output taps or choose `cc(…)`. Replace shared lanes with separate target clips |
 | `mpe:`, `solo_safe:`, `pdc:`, `latency:`, `smart_disable:`, `display_name:`, `pan_law:` | Use device or session controls where available. Name the row directly. These mixer overrides have no row equivalent |
 | `placement_start_quantization:`, `gain_envelope_interpolation:`, `stretch_to:`, `fit_crop:`, sample `mode:` | Use placement endpoints, source-time gain points and a `stretch:` ratio. Print the source when an exact algorithm or interpolation matters |
-| Pad `tune:`, `cents:`, `pan:`, `release:`, `reverse:`, `voice:` and layer `gain:` | Prepare the sample with the desired sound, adjust the pad gain and route separate instruments when needed |
+| Pad `tune:`, `cents:`, `pan:`, `release:`, `reverse:`, `voice:` and layer `gain:` | Set [kit parameters](../drum-kit.md) such as `params: {pad.kick.tune: -12}`. For one layer, add its gain in dB to the pad gain |

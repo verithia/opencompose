@@ -97,4 +97,4 @@
 | `sidechain=`、`route: control`、`lane(…)` 和 `macro(…)` 链接源 | 发送到插入输入，用 `@control_source` 取输出信号或选择 `cc(…)`。共享轨道改为各目标独立片段 |
 | `mpe:`、`solo_safe:`、`pdc:`、`latency:`、`smart_disable:`、`display_name:`、`pan_law:` | 优先使用设备或会话控件。直接为行命名。行没有对应的混音覆盖属性 |
 | `placement_start_quantization:`、`gain_envelope_interpolation:`、`stretch_to:`、`fit_crop:`、采样 `mode:` | 使用放置端点、源时间增益点和 `stretch:` 比例。必须保留特定算法或插值时请先渲染音源 |
-| 打击垫 `tune:`、`cents:`、`pan:`、`release:`、`reverse:`、`voice:` 及层 `gain:` | 先处理采样得到所需音色，调整打击垫增益，需要时分别路由不同乐器 |
+| 打击垫 `tune:`、`cents:`、`pan:`、`release:`、`reverse:`、`voice:` 及层 `gain:` | 设置[鼓组参数](../drum-kit.md)，例如 `params: {pad.kick.tune: -12}`。只有一层时，将该层与鼓垫的 dB 增益相加 |

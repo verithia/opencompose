@@ -4,6 +4,7 @@ Choose `@kit` when a sound needs named pads. Each pad maps one name to a note. E
 
 ```ocp
 @kit basic | max_voices: 32
+  params: {pad.kick.tune: -12, pad.open_hat.reverse: true}
   pad kick | note: C2, gain: -2dB, decay: 0.35s, one_shot: true
   pad snare | note: D2
   pad closed | note: F#2, gain: -3dB, choke: 2
@@ -47,7 +48,7 @@ A hit in a nonzero choke group fades the group's sounding voices over 4ms. When 
 
 A pad name in an event must exist in the kit. Selecting an output by the same name is a separate operation. See [Multi-output instruments](multi-output-routing.md) for playback restrictions.
 
-The renderer defaults to 32 voices with a maximum of 64. The following measurements describe the sampler engine. The score editor can expose more controls than the kit syntax. For fixed tuning or reversal, prepare the sample before adding it to the kit.
+The renderer defaults to 32 voices with a maximum of 64. The following measurements describe the sampler engine. The kit’s `params:` map lowers the kick by 12 semitones and reverses the open hat. The middle path component names the pad. For a single layer, add the gains in decibels. A +3 dB pad and a −6 dB layer give `gain: -3dB`. If layers need different levels, adjust the samples individually first.
 
 ## Envelope and level laws
 

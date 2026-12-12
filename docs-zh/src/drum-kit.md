@@ -4,6 +4,7 @@
 
 ```ocp
 @kit basic | max_voices: 32
+  params: {pad.kick.tune: -12, pad.open_hat.reverse: true}
   pad kick | note: C2, gain: -2dB, decay: 0.35s, one_shot: true
   pad snare | note: D2
   pad closed | note: F#2, gain: -3dB, choke: 2
@@ -47,7 +48,7 @@
 
 事件里的鼓垫名必须已经在鼓组中定义。选择同名输出是另一项操作。播放限制见[多输出乐器](multi-output-routing.md)。
 
-引擎默认支持 32 个声部，最多 64 个。下表列出采样引擎的测量结果。内部编辑器提供的控件多于鼓组语法。需要固定调音或反转时，可先处理采样再加入鼓组。
+引擎默认支持 32 个声部，最多 64 个。下表列出采样引擎的测量结果。示例在鼓组的 `params:` 中把底鼓降低 12 个半音，并反转开镲采样。路径中间写鼓垫名。鼓垫只有一层时，可以把两级增益相加。例如鼓垫增益为 +3 dB，采样层增益为 −6 dB，合起来写 `gain: -3dB`。各层增益不同时，先分别调整采样电平。
 
 ## 包络与电平规律 {#envelope-and-level-laws}
 
