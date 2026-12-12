@@ -2613,7 +2613,9 @@ fn align_clips(
         }
     }
 
-    samples::measurement(&document)?;
+    // Measurement intentionally removes pending tunes. Check the edited
+    // playback document with its real source windows before publication.
+    project::validate_playback(&document, output.as_deref().unwrap_or(input))?;
     if dry_run {
         println!(
             "Dry run: {} take(s) aligned; {} unchanged",

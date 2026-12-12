@@ -208,6 +208,11 @@ fn preflight(document: &Project, project: &ast::Project, input: &Path) -> Result
     }
     Ok(())
 }
+
+pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
+    preflight(document, &crate::samples::render(document)?, input)
+}
+
 pub fn check(input: &Path, json: bool, playback: bool) -> Result<()> {
     let data = bytes(input)?;
     let document = authored::parse_document(std::str::from_utf8(&data)?);
@@ -218,8 +223,7 @@ pub fn check(input: &Path, json: bool, playback: bool) -> Result<()> {
                 diagnostics.push(serde_json::json!({"code":format!("{:?}",warning.kind),"severity":"warning","hint":warning.hint,"start":warning.span.start(),"end":warning.span.end()}));
             }
             if playback {
-                crate::samples::render(&doc.project)
-                    .and_then(|p| preflight(&doc.project, &p, input))
+                validate_playback(&doc.project, input)
             } else {
                 doc.project
                     .schedule()

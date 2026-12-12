@@ -294,3 +294,43 @@ fn cli_align_invert_flips_an_out_of_phase_take() {
     eprintln!("cli polarity: raw {raw_correlation:.3}, flipped {flipped_correlation:.3}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn align_does_not_write_an_offset_that_invalidates_a_pending_tune() {
+    let dir = tempfile::tempdir().unwrap();
+    let times = reference_times();
+    let shifted = times.iter().map(|t| t + 0.030).collect::<Vec<_>>();
+    write_wav(&dir.path().join("ref.wav"), &click_train(&times, 3.2));
+    write_wav(&dir.path().join("take.wav"), &click_train(&shifted, 3.25));
+    let project = dir.path().join("project.ocp");
+    let text = project_text().replace(
+        "sample: \"take.wav\"",
+        "sample: \"take.wav\"\n  tune: | amount: 0%",
+    );
+    std::fs::write(&project, &text).unwrap();
+    let validate = || run(&["validate", project.to_str().unwrap()]);
+    let before = validate();
+    assert!(
+        before.status.success(),
+        "{}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+    for flag in [&[][..], &["--dry-run"]] {
+        let mut args = vec![
+            "clip",
+            "align",
+            project.to_str().unwrap(),
+            "ref",
+            "take",
+            "--sample-rate",
+            "48000",
+        ];
+        args.extend_from_slice(flag);
+        let result = run(&args);
+        let reason = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(reason.contains("source window"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), text);
+        assert!(validate().status.success());
+    }
+}
