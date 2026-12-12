@@ -957,6 +957,11 @@ impl RenderThreadHandle {
 
     /// Send a command to the render thread.
     pub fn send(&self, cmd: RenderCommand) {
+        let _ = self.try_send(cmd);
+    }
+
+    /// A start needs to know whether a worker still owns the receiver.
+    pub(crate) fn try_send(&self, cmd: RenderCommand) -> Result<(), String> {
         // Retire at request time: a queued Stop must not clear a newer touch
         // admitted while the worker is still handling an older command.
         match &cmd {
@@ -992,7 +997,9 @@ impl RenderThreadHandle {
             self.playback.project_loaded.store(false, Ordering::Release);
             *self.playback.load_error.lock().unwrap() = None;
         }
-        let _ = self.cmd_tx.send(cmd);
+        self.cmd_tx
+            .send(cmd)
+            .map_err(|_| "The playback worker stopped".into())
     }
 
     /// Wait until the render thread has produced at least one chunk (test helper).
@@ -3756,6 +3763,11 @@ fn render_loop(
                         state.paused = false;
                         state.seek_target = None;
                         state.start_playing();
+                        // An older seek can land after warm-up was requested.
+                        // Publish the ring's actual origin before enabling output.
+                        playback
+                            .play_cursor_frames
+                            .store(start_frame, Ordering::Release);
                         playback.warm_state.store(WARM_READY, Ordering::Release);
                         playback.ready.store(true, Ordering::Release);
                         playback.publish_play_run(start_frame);

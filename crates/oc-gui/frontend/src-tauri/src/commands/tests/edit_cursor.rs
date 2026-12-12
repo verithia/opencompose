@@ -321,3 +321,148 @@ fn stop_clears_even_an_edit_position_at_zero() {
         None
     );
 }
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "transport did not settle");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn barrier(state: &AppState) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    state
+        .lock_inner()
+        .audio
+        .render_thread
+        .as_ref()
+        .unwrap()
+        .send(crate::render_thread::RenderCommand::TestBarrier {
+            entered,
+            release: blocked,
+        });
+    (wait, release)
+}
+
+#[test]
+fn warm_restart_owns_the_cursor_even_after_an_older_seek() {
+    let dir = TempDir::new("warm-trim");
+    let state = state_with_project(LONG, dir.path());
+    let playback = {
+        let mut inner = state.lock_inner();
+        let project = inner.project.clone();
+        inner.audio.preload_project(&project);
+        inner.audio.render_thread.as_ref().unwrap().playback.clone()
+    };
+    let warm = || {
+        playback.project_loaded.load(Ordering::Acquire)
+            && playback.warm_state.load(Ordering::Acquire) == crate::render_thread::WARM_READY
+    };
+    wait_until(warm);
+    let (entered, release) = barrier(&state);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    seek_inner(20.0, &state).unwrap();
+    update_dsl_inner(SHORT.into(), &mut state.lock_inner()).unwrap();
+    assert_eq!(seconds_of(&state), 4.0);
+    release.send(()).unwrap();
+    wait_until(warm);
+    let heard = state.lock_inner().audio.simulated_output_heard_blocks();
+    let start = play_inner(&state).unwrap();
+    assert!(start.playing && start.position_seconds < 1.0);
+    wait_until(|| state.lock_inner().audio.simulated_output_heard_blocks() > heard + 1);
+    let playing = transport_state_inner(&state).unwrap();
+    assert!(playing.playing && !playing.starting, "{playing:?}");
+    assert!(
+        (0.0..2.0).contains(&playing.position_seconds),
+        "{playing:?}"
+    );
+}
+
+fn trim_between_seeks(name: &str, first: f64, latest: f64) {
+    let dir = TempDir::new(name);
+    let state = state_with_project(LONG, dir.path());
+    play_inner(&state).unwrap();
+    wait_until(|| !transport_state_inner(&state).unwrap().starting);
+    let (entered, release) = barrier(&state);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    seek_inner(first, &state).unwrap();
+    let (between, finish) = barrier(&state);
+    seek_inner(latest, &state).unwrap();
+    release.send(()).unwrap();
+    between.recv_timeout(Duration::from_secs(5)).unwrap();
+    let position = seconds_of(&state);
+    let reply = update_dsl_inner(SHORT.into(), &mut state.lock_inner())
+        .unwrap()
+        .0;
+    let playing = transport_state_inner(&state).unwrap().playing;
+    finish.send(()).unwrap();
+    assert_eq!(reply.settled_transport.is_some(), latest > 8.0);
+    assert_eq!(playing, latest <= 8.0);
+    assert_eq!(position, latest / 2.0);
+}
+
+#[test]
+fn a_newer_seek_inside_the_trim_keeps_playing() {
+    trim_between_seeks("latest-inside", 20.0, 4.0);
+}
+
+#[test]
+fn a_newer_seek_past_the_trim_settles() {
+    trim_between_seeks("latest-outside", 4.0, 20.0);
+}
+
+#[test]
+fn a_newer_seek_exactly_to_the_trim_keeps_playing() {
+    trim_between_seeks("latest-exact", 20.0, 8.0);
+}
+
+#[test]
+fn a_failed_track_preview_cannot_bound_the_next_arrangement_play() {
+    let dir = TempDir::new("failed-preview-trim");
+    let state = state_with_project(
+        r#"@project "Unsaved"
+  tempo: 120
+@audio_clip lead [1:1 - 9:1] | track: lead
+  file: "lead.wav"
+@track lead | instrument: audio/clip
+"#,
+        dir.path(),
+    );
+    state.lock_inner().file_path = None;
+    crate::commands::transport::preview_track_inner(0, false, &state).unwrap_err();
+    seek_inner(20.0, &state).unwrap();
+    update_dsl_inner(SHORT.into(), &mut state.lock_inner()).unwrap();
+    assert_eq!(seconds_of(&state), 4.0);
+    let start = play_inner(&state).unwrap();
+    assert!(start.playing && start.position_seconds < 1.0, "{start:?}");
+}
+
+#[test]
+fn a_closed_worker_queue_rejects_restart_without_losing_the_edit_position() {
+    let (state, _dir) = shortened("closed-queue");
+    state
+        .lock_inner()
+        .audio
+        .render_thread
+        .as_ref()
+        .unwrap()
+        .send(crate::render_thread::RenderCommand::Shutdown);
+    let (entered, _release) = barrier(&state);
+    assert_eq!(
+        entered.recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    play_inner(&state).unwrap_err();
+    let failed = transport_state_inner(&state).unwrap();
+    assert!(!failed.playing && !failed.starting);
+    assert_eq!(failed.position_seconds, 4.0);
+    assert!(
+        crate::commands::shared::snapshot(&state.lock_inner())
+            .settled_transport
+            .is_some()
+    );
+    let retry = play_inner(&state).unwrap();
+    assert!(retry.playing && retry.position_seconds < 1.0);
+}

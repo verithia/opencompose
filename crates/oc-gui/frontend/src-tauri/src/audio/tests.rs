@@ -2601,7 +2601,7 @@ fn play_returns_promptly_and_reports_a_bounded_first_chunk_failure() {
             - FIRST_CHUNK_DEADLINE
             - std::time::Duration::from_secs(1),
         frame: 0,
-        resume: false,
+        retry: Some(ParkedCursor::Seek(0)),
         before_applied: 0,
     });
     audio.transport_status = None;
@@ -2620,7 +2620,7 @@ fn pending_play_does_not_report_a_first_block_timeout_during_project_loading() {
             - FIRST_CHUNK_DEADLINE
             - std::time::Duration::from_secs(1),
         frame: 48_000,
-        resume: false,
+        retry: Some(ParkedCursor::Seek(48_000)),
         before_applied: 0,
     });
     audio.poll_stream_state(false, 0, None);
@@ -3277,7 +3277,7 @@ fn live_keyboard_parks_and_resumes_the_arrangement_cursor() {
     let parked_frame = playback.play_cursor_frames.load(Ordering::Acquire);
     audio.play(&project, &mut instances).unwrap();
     assert_eq!(audio.pending_start.unwrap().frame, parked_frame);
-    assert!(audio.pending_start.unwrap().resume);
+    assert!(audio.pending_start.unwrap().retry.is_none());
     assert!(!audio.live_synth_active());
 }
 
@@ -3300,7 +3300,7 @@ fn live_keyboard_keeps_a_paused_explicit_seek() {
     audio
         .play(&project, &mut std::collections::HashMap::new())
         .unwrap();
-    assert!(!audio.pending_start.unwrap().resume);
+    assert!(audio.pending_start.unwrap().retry.is_some());
     assert_eq!(
         audio.transport_snapshot(&clock).unwrap().position_beats,
         2.0
@@ -3709,7 +3709,7 @@ fn a_take_ignores_the_previous_runs_cursor_until_the_new_roll() {
     audio.pending_start = Some(super::PendingStart {
         started: std::time::Instant::now(),
         frame: 24_000,
-        resume: false,
+        retry: Some(ParkedCursor::Seek(24_000)),
         before_applied: pb.play_applied.load(Ordering::Acquire),
     });
     assert_eq!(audio.take_progress_frame(), 0);
@@ -4167,4 +4167,56 @@ fn bounded_private_preview_finishes_at_its_run_end_not_a_pending_replay() {
     release.send(()).unwrap();
     assert!(!pending_finished);
     audio.stop_audition();
+}
+
+#[test]
+fn rejected_restart_on_output_open_keeps_the_edit_position_for_extension() {
+    let backend = fake_backend();
+    backend.fail_open("Speakers", "busy");
+    backend.fail_open("Interface", "busy");
+    let mut audio = audio_on(&backend);
+    let short = native_test_project();
+    let long = late_clip_project();
+    let clock = oc_dsl::timing::ProjectClock::new(&short.properties).unwrap();
+    audio.settle_cursor_on(&long);
+    audio.seek(10.0, &clock).unwrap();
+    audio.settle_cursor_on(&short);
+    assert!(
+        audio
+            .play(&short, &mut std::collections::HashMap::new())
+            .is_err()
+    );
+    assert_eq!(
+        audio.transport_snapshot(&clock).unwrap().position_seconds,
+        2.0
+    );
+    assert!(audio.settled_transport(&short).is_some());
+    audio.settle_cursor_on(&long);
+    assert_eq!(
+        audio.transport_snapshot(&clock).unwrap().position_seconds,
+        2.0
+    );
+}
+
+#[test]
+fn rejected_restart_on_the_worker_returns_the_edit_position_on_the_first_poll() {
+    // A missing identifier rejects the load before any plug-in is opened.
+    let project = oc_dsl::parse(
+        "@project\n@preset p\n  source: vst3\n@track t | preset: p, instrument: synth/lead\n  @phrase main [1:1 - 2:1]\n    C4 w mf\n",
+    ).unwrap();
+    let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    let mut audio = AudioState::new();
+    audio.enable_simulated_output();
+    audio.settle_cursor_on(&late_clip_project());
+    audio.seek(10.0, &clock).unwrap();
+    audio.settle_cursor_on(&project);
+    let parked = audio.settled_transport(&project).unwrap().position_seconds;
+    audio
+        .play(&project, &mut std::collections::HashMap::new())
+        .unwrap();
+    wait_for_audio(|| audio.render_thread.as_ref().unwrap().load_error().is_some());
+    let failed = audio.transport_snapshot(&clock).unwrap();
+    assert!(failed.status.is_some() && !failed.playing && !failed.starting);
+    assert_eq!(failed.position_seconds, parked);
+    assert!(audio.settled_transport(&project).is_some());
 }
