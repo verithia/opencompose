@@ -392,9 +392,15 @@ impl Candidate {
             Edit::MakeClipUnique { id, name } => p.unique_clip(*id, name, &mut self.ids)?,
             Edit::MakePresetUnique { id, name } => p.unique_preset(*id, name, &mut self.ids)?,
             Edit::Rename { target, name } => match target {
-                Target::Placement(id) => p.rename_placement(*id, name)?,
-                Target::Definition(Definition::Clip(id)) => p.rename_clip(*id, name)?,
-                Target::Definition(Definition::Preset(id)) => p.rename_preset(*id, name)?,
+                Target::Placement(id) => {
+                    p.rename_placement_bounded(*id, name, &mut self.ids.copies.0)?
+                }
+                Target::Definition(Definition::Clip(id)) => {
+                    p.rename_clip_bounded(*id, name, &mut self.ids.copies.0)?
+                }
+                Target::Definition(Definition::Preset(id)) => {
+                    p.rename_preset(*id, name, &mut self.ids.copies.0)?
+                }
             },
             Edit::Delete(target) => p.delete(*target)?,
         }
@@ -449,4 +455,30 @@ fn scoped_detector_renames_share_the_gesture_copy_allowance() {
     ));
     assert_eq!(editor.project().clips.len(), 1);
     assert_eq!(editor.undo_len(), 0);
+}
+
+#[test]
+fn renames_charge_references_before_modifying_the_candidate() {
+    let project = parse("@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n@track t\n  clip: c [0 - 1], name: a\n@bus b | routes: [bus(dst).fx1.sidechain1: {scope: placement(a)}]\n@bus dst\n  effects:\n    - compression: ratio=2:1").unwrap();
+    let targets = [
+        Target::Placement(project.tracks[0].placements[0].id),
+        Target::Definition(Definition::Clip(project.clips[0].id)),
+        Target::Definition(Definition::Preset(project.presets[0].id)),
+    ];
+    let editor = Editor::new(project.clone(), 2).unwrap();
+    for target in targets {
+        let mut g = editor.begin();
+        g.push(Edit::Rename {
+            target,
+            name: "four".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            editor.stage_with_limit(&g, 7),
+            Err(EditError::Rename(RenameError::Limit))
+        ));
+        editor.stage_with_limit(&g, 8).unwrap();
+        assert_eq!(editor.project(), &project);
+        assert_eq!(editor.undo_len(), 0);
+    }
 }

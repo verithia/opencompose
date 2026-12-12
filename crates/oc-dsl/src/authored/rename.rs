@@ -13,10 +13,28 @@ pub enum RenameError {
     InvalidName,
     #[error("revision exhausted")]
     Revision,
+    #[error("renamed references exceed the document byte budget")]
+    Limit,
+}
+
+pub(super) fn reserve_name(bytes: &mut usize, copies: usize, new: &str) -> Result<(), RenameError> {
+    let needed = copies.checked_mul(new.len()).ok_or(RenameError::Limit)?;
+    *bytes = bytes.checked_sub(needed).ok_or(RenameError::Limit)?;
+    Ok(())
 }
 
 impl Project {
     pub fn rename_placement(&mut self, id: PlacementId, new: &str) -> Result<(), RenameError> {
+        let mut bytes = crate::source_map::SourceLimits::default().max_source_bytes();
+        self.rename_placement_bounded(id, new, &mut bytes)
+    }
+
+    pub(super) fn rename_placement_bounded(
+        &mut self,
+        id: PlacementId,
+        new: &str,
+        bytes: &mut usize,
+    ) -> Result<(), RenameError> {
         let revision = self.next_revision(new)?;
         let all = || self.tracks.iter().flat_map(|track| &track.placements);
         let old = all()
@@ -28,12 +46,17 @@ impl Project {
             return Ok(());
         }
         let mut occupied = all().any(|p| p.id != id && p.name.as_deref() == Some(new));
+        let mut copies = 1;
         self.visit_routes(|r| {
-            occupied |= matches!(&r.scope,Some(RouteScope::Placement(name)) if name==new)
+            if let Some(RouteScope::Placement(name)) = &r.scope {
+                occupied |= name == new;
+                copies += usize::from(old.as_ref() == Some(name));
+            }
         });
         if occupied {
             return Err(RenameError::Duplicate);
         }
+        reserve_name(bytes, copies, new)?;
         for p in self
             .tracks
             .iter_mut()
@@ -57,6 +80,16 @@ impl Project {
     }
 
     pub fn rename_clip(&mut self, id: ClipId, new: &str) -> Result<(), RenameError> {
+        let mut bytes = crate::source_map::SourceLimits::default().max_source_bytes();
+        self.rename_clip_bounded(id, new, &mut bytes)
+    }
+
+    pub(super) fn rename_clip_bounded(
+        &mut self,
+        id: ClipId,
+        new: &str,
+        bytes: &mut usize,
+    ) -> Result<(), RenameError> {
         let revision = self.next_revision(new)?;
         let mut old = None;
         for c in self.definitions() {
@@ -72,18 +105,21 @@ impl Project {
         }
         // A declaration must not capture another use's unresolved symbol.
         let mut occupied = false;
-        if self
-            .tracks
-            .iter()
-            .flat_map(|t| &t.placements)
-            .any(|p| matches!(&p.content,PlacedContent::Shared(r) if r.name==new))
-        {
-            return Err(RenameError::Duplicate);
+        let mut copies = 1;
+        for placement in self.tracks.iter().flat_map(|track| &track.placements) {
+            if let PlacedContent::Shared(reference) = &placement.content {
+                occupied |= reference.name == new;
+                copies += usize::from(reference.id == Some(id));
+            }
         }
-        self.visit_clip_references(|symbol| occupied |= symbol == new);
+        self.visit_clip_references(|symbol| {
+            occupied |= symbol == new;
+            copies += usize::from(*symbol == old);
+        });
         if occupied {
             return Err(RenameError::Duplicate);
         }
+        reserve_name(bytes, copies, new)?;
         for c in self.definitions_mut() {
             if c.id == id {
                 new.clone_into(&mut c.name)

@@ -84,7 +84,12 @@ impl Project {
         }
         Ok(())
     }
-    pub(super) fn rename_preset(&mut self, id: PresetId, name: &str) -> Result<()> {
+    pub(super) fn rename_preset(
+        &mut self,
+        id: PresetId,
+        name: &str,
+        bytes: &mut usize,
+    ) -> Result<()> {
         let index = self
             .presets
             .iter()
@@ -94,7 +99,11 @@ impl Project {
             return Ok(());
         }
         self.check_preset_name(name)?;
-        let old = std::mem::replace(&mut self.presets[index].name, name.into());
+        let old = self.presets[index].name.clone();
+        let mut copies = 1;
+        self.preset_uses(|s| copies += usize::from(*s == old));
+        super::super::rename::reserve_name(bytes, copies, name)?;
+        name.clone_into(&mut self.presets[index].name);
         self.preset_uses(|s| {
             if *s == old {
                 name.clone_into(s)
