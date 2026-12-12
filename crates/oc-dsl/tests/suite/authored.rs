@@ -498,3 +498,23 @@ fn malformed_forms_are_refused() {
         );
     }
 }
+
+#[test]
+fn sparse_port_table_never_fabricates_a_port() {
+    use oc_dsl::address::{OutputPortDeclaration, OutputSelectorError};
+    let table =
+        [(0, "invalid"), (1, "sum"), (3, "third")].map(|(number, n)| OutputPortDeclaration {
+            number,
+            name: Some(n.into()),
+        });
+    for name in ["out2", "invalid"] {
+        let (p, _) = cycle(&format!("@clip c\n  - i | preset: p\n    C4\n  - i.{name}"));
+        let i = instrument(&p.clips[0]);
+        assert!(matches!(
+            i.selected_outputs(i.instruments[0].id, &table),
+            Err(OutputError::Selector(
+                OutputSelectorError::UnknownPort { .. } | OutputSelectorError::UnknownName { .. }
+            ))
+        ));
+    }
+}

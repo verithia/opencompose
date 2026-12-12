@@ -2482,16 +2482,10 @@ pub fn resolve_output_selector(
     selector: &OutputSelector,
     ports: &[OutputPortDeclaration],
 ) -> Result<u32, OutputSelectorError> {
-    let max_number = ports
-        .iter()
-        .map(|port| port.number)
-        .max()
-        .unwrap_or(1)
-        .max(1);
     match selector {
         OutputSelector::Main => Ok(1),
         OutputSelector::Output(number) => {
-            if *number == 0 || *number > max_number {
+            if *number == 0 || (*number != 1 && !ports.iter().any(|p| p.number == *number)) {
                 Err(OutputSelectorError::UnknownPort {
                     number: *number,
                     available: ports.iter().map(|port| port.number).collect(),
@@ -2503,7 +2497,7 @@ pub fn resolve_output_selector(
         OutputSelector::Port(name) => {
             let mut matches: Vec<u32> = ports
                 .iter()
-                .filter(|port| port.name.as_deref() == Some(name.as_str()))
+                .filter(|port| port.number != 0 && port.name.as_deref() == Some(name.as_str()))
                 .map(|port| port.number)
                 .collect();
             matches.sort_unstable();
