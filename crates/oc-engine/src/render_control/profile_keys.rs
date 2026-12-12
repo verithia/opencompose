@@ -377,5 +377,26 @@ pub fn classify_profile_assignment(
     ProfileKeys::new(&normalized).candidate(value)
 }
 
+/// Only OpenSynth patch members are public 1–16 channels. Adapt the
+/// profile's private copy in order, leaving patch and hosted values intact.
+pub(super) fn adapt_synth_members(params: &mut [(std::string::String, ParamValue)]) {
+    for (key, value) in params {
+        if !key.starts_with("mpe") {
+            continue;
+        }
+        let profile_key = match oc_dsl::authored::synth_receiver_key(key).as_deref() {
+            Some("mpe.lower_first") => "mpe_first_channel",
+            Some("mpe.lower_last") => "mpe_last_channel",
+            _ => continue,
+        };
+        if let Some(public) = param_value_as_f64(value)
+            && let Some(wire) = oc_dsl::midi::channel_to_wire(public.round() as u8)
+        {
+            *key = profile_key.into();
+            *value = ParamValue::Number(f64::from(wire));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
