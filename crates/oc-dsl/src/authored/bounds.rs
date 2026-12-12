@@ -355,3 +355,46 @@ fn malformed_unicode_tokens_keep_byte_boundaries() {
         assert_eq!(err.span.text(&text), Some(&text[start..]));
     }
 }
+
+#[test]
+fn field_limit_is_per_owner_and_includes_unknown_child_properties() {
+    use crate::authored::{DiagnosticKind as D, parse};
+    for sep in [", ", "\n  "] {
+        let keys = (0..32)
+            .map(|i| format!("field{i}: 1"))
+            .collect::<Vec<_>>()
+            .join(sep);
+        let source = format!("@project | {keys}");
+        for (suffix, kind, token) in [
+            (String::new(), D::Unknown("field0".into()), "field0"),
+            (
+                format!("{sep}field0: 1"),
+                D::Duplicate("field0".into()),
+                "field0",
+            ),
+            (format!("{sep}extra: 1"), D::Limit, "extra"),
+        ] {
+            let text = format!("{source}{suffix}");
+            let err = parse(&text).unwrap_err();
+            assert_eq!(err.kind, kind);
+            assert_eq!(err.span.text(&text), Some(token));
+        }
+    }
+}
+
+#[test]
+fn chord_capacity_precedes_channel_errors_and_channel_precedes_pitch_errors() {
+    use crate::{authored::*, source_map::SourceLimits};
+    let text = "@clip c\n  - d | preset: p\n    [C4 k] q ch=0";
+    let err = parse(text).unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::Channel);
+    assert_eq!(err.span.text(text), Some("0"));
+    let limits = SourceLimits {
+        max_parse_nodes: 3,
+        ..Default::default()
+    };
+    let more = text.replace("C4 k", "C4 k k last");
+    let err = parse_with_limits(&more, limits).unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::Limit);
+    assert_eq!(err.span.text(&more), Some("last"));
+}

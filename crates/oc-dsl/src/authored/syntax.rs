@@ -360,6 +360,10 @@ pub(super) fn leaf<'s>(line: &Line<'s>) -> Read<'s, &'s str> {
     Ok(line.text)
 }
 
+// Fixed vocabulary per owner. Even sample declarations have fewer than
+// 32 properties. Parameter and expression maps use separate item budgets.
+const MAX_FIELDS: usize = 32;
+
 #[derive(Default)]
 pub(super) struct Fields<'a>(BTreeMap<&'a str, Option<&'a str>>);
 impl<'a> Fields<'a> {
@@ -392,10 +396,16 @@ impl<'a> Fields<'a> {
         if k.is_empty() || v == Some("") {
             return Err(reject(k));
         }
-        if self.0.insert(k, v).is_some() {
-            return Err(duplicate(k));
+        use std::collections::btree_map::Entry;
+        let full = self.0.len() >= MAX_FIELDS;
+        match self.0.entry(k) {
+            Entry::Occupied(_) => Err(duplicate(k)),
+            Entry::Vacant(_) if full => Err(Issue(k, D::Limit)),
+            Entry::Vacant(slot) => {
+                slot.insert(v);
+                Ok(())
+            }
         }
-        Ok(())
     }
     pub fn take(&mut self, k: &str) -> Read<'a, Option<&'a str>> {
         if let Some((token, _)) = self.0.get_key_value(k)

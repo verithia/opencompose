@@ -65,11 +65,16 @@ impl Reader {
                 }
                 (None, EventKind::Rest { duration })
             } else {
-                let targets = if head.starts_with('[') {
-                    let members = split_tokens(wrapped(head, '[', ']')?, ' ');
-                    self.targets(head, members, true)?
+                // Charge a chord before processing attributes but defer
+                // pitch and pad diagnostics until the channel is checked.
+                let chord = if head.starts_with('[') {
+                    let body = wrapped(head, '[', ']')?;
+                    for member in split_tokens(body, ' ') {
+                        self.budget.item(member)?;
+                    }
+                    Some(body)
                 } else {
-                    self.targets(head, std::iter::once(head), false)?
+                    None
                 };
                 let dynamics = parts.first().and_then(|v| Dynamics::from_token(v));
                 if dynamics.is_some() {
@@ -98,6 +103,10 @@ impl Reader {
                         .unwrap_or_default(),
                 };
                 attrs.finish()?;
+                let targets = match chord {
+                    Some(body) => Self::targets(head, split_tokens(body, ' '))?,
+                    None => Self::targets(head, std::iter::once(head))?,
+                };
                 let kind = match targets {
                     Targets::Notes(pitches) => EventKind::Notes {
                         pitches,
@@ -116,17 +125,9 @@ impl Reader {
         })
     }
 
-    fn targets<'s>(
-        &mut self,
-        head: &'s str,
-        members: impl Iterator<Item = &'s str>,
-        chord: bool,
-    ) -> Read<'s, Targets> {
+    fn targets<'s>(head: &'s str, members: impl Iterator<Item = &'s str>) -> Read<'s, Targets> {
         let mut targets = None;
         for member in members {
-            if chord {
-                self.budget.item(member)?;
-            }
             let list = targets.get_or_insert_with(|| {
                 if Pitch::from_text(member).is_some() {
                     Targets::Notes(Vec::new())
