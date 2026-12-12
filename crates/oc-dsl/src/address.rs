@@ -88,9 +88,31 @@ impl std::error::Error for SchemaPathError {}
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub enum ParameterIdentity {
     /// Dotted schema path of a built-in parameter, for example `filter.cutoff`.
-    SchemaPath(#[cfg_attr(feature = "json-schema", schemars(with = "Vec<String>"))] SchemaPath),
+    SchemaPath(
+        #[serde(deserialize_with = "deserialize_parameter_path")]
+        #[cfg_attr(feature = "json-schema", schemars(with = "Vec<String>"))]
+        SchemaPath,
+    ),
     /// Hosted plugin parameter. `label` is display-only; `id` binds.
     Hosted { label: String, id: u32 },
+}
+
+// A parameter in an insert or preset can itself be named "mix". Only
+// direct instrument addresses reserve mixer and insert segments.
+fn deserialize_parameter_path<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<SchemaPath, D::Error> {
+    SchemaPath::after_effect(Vec::<String>::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_instrument_parameter<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<ParameterIdentity, D::Error> {
+    let value = ParameterIdentity::deserialize(d)?;
+    if let ParameterIdentity::SchemaPath(path) = &value {
+        SchemaPath::new(path.parts().to_vec()).map_err(serde::de::Error::custom)?;
+    }
+    Ok(value)
 }
 
 impl ParameterIdentity {
@@ -244,6 +266,7 @@ pub enum Address {
     ClipParameter {
         clip: String,
         instrument: String,
+        #[serde(deserialize_with = "deserialize_instrument_parameter")]
         parameter: ParameterIdentity,
     },
     ClipMix {
@@ -1771,6 +1794,24 @@ fn is_fx_position_word(word: &str) -> bool {
     word.strip_prefix("fx").is_some_and(|digits| {
         !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
     })
+}
+
+/// Read the selector token shared by a port entry and an address.
+pub(crate) fn port_selector(input: &str) -> Result<OutputSelector, AddressParseError> {
+    let wrapped = format!("out({input})");
+    let mut cursor = Cursor::new(&wrapped);
+    let result = cursor.parse_output_selector()?;
+    check_trailing(&mut cursor)?;
+    Ok(result)
+}
+
+/// Read a schema path or a native parameter identity without an owner.
+pub(crate) fn parameter_identity(input: &str) -> Result<ParameterIdentity, AddressParseError> {
+    let suffix = format!(".{input}");
+    let mut cursor = Cursor::new(&suffix);
+    let segments = parse_segments(&mut cursor)?;
+    check_trailing(&mut cursor)?;
+    parse_parameter(&segments, 0, ParameterContext::AfterSelector)
 }
 
 /// Parse one typed address. The input is the whole address token.

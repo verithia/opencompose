@@ -327,7 +327,11 @@ impl SourceMap {
         self.entries.dedup_by_key(|(subject, _)| *subject);
         self.entries.reverse();
     }
-    fn position(&self, source: &str, byte: usize) -> Result<Utf16Position, SourceMapError> {
+    pub(crate) fn position(
+        &self,
+        source: &str,
+        byte: usize,
+    ) -> Result<Utf16Position, SourceMapError> {
         ByteSpan::checked(source, byte, byte)?;
         let index = self
             .checkpoints
