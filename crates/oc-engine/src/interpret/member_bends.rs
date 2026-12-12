@@ -323,18 +323,24 @@ impl Ownership {
         result
     }
 
-    fn apply_pedal(&self, note: &mut MemberNote) {
-        let controls = &self.pedals[note.channel as usize];
-        let next = controls.partition_point(|p| p.0 < (note.end, note.voice_indices.1));
+    fn sounding_end(&self, channel: u8, key_up: EventOrder) -> u64 {
+        let controls = &self.pedals[channel as usize];
+        let next = controls.partition_point(|p| p.0 < key_up);
         if next > 0 && controls[next - 1].1 {
-            let lift = controls.get(next).map_or(u64::MAX, |point| point.0.0);
-            // A finite vibrato ends as authored. The static note bend remains
-            // part of the held pitch until the pedal actually releases it.
-            if lift > note.end && note.offsets.last().is_some_and(|p| p.1 != note.static_bend) {
-                note.offsets.push((note.end, note.static_bend));
-            }
-            note.end = lift;
+            controls.get(next).map_or(u64::MAX, |point| point.0.0)
+        } else {
+            key_up.0
         }
+    }
+
+    fn apply_pedal(&self, note: &mut MemberNote) {
+        let lift = self.sounding_end(note.channel, (note.end, note.voice_indices.1));
+        // A finite vibrato ends as authored. The static note bend remains
+        // part of the held pitch until the pedal actually releases it.
+        if lift > note.end && note.offsets.last().is_some_and(|p| p.1 != note.static_bend) {
+            note.offsets.push((note.end, note.static_bend));
+        }
+        note.end = lift;
     }
 
     /// OpenSynth may allocate a master note to a key-up member, even
@@ -408,14 +414,17 @@ impl Ownership {
                 return Err("MPE zone has too few free members for a master note and independent pitch bends.".into());
             }
             if channel == master {
-                // The synth chooses a free member internally. Keep each possible
-                // destination reserved through pedal-up. In an exhausted zone
-                // any member may be stolen, including one with its key down.
+                // Each possible destination has its own pedal history at key-up,
+                // including both master and direct member CC64. An exhausted
+                // zone can also steal a member with its key down.
+                let off = note.voice_indices.1;
+                let key_up = (events[off].time_samples, off);
                 for member in WIRE_CHANNEL_MIN..=WIRE_CHANNEL_MAX {
                     let slot = member as usize;
                     if self.master(member) == Some(master) && (down[slot] == 0 || requested > free)
                     {
-                        reserved_until[slot] = reserved_until[slot].max(note.end);
+                        let release = self.sounding_end(member, key_up);
+                        reserved_until[slot] = reserved_until[slot].max(release);
                     }
                 }
             }

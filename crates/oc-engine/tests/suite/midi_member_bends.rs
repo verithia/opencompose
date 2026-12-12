@@ -509,3 +509,34 @@ fn released_and_unrelated_masters_leave_automatic_bends_available() {
         assert!(wheel_points(&project).contains(&(48_000, 1, 1024)));
     }
 }
+
+#[test]
+fn master_reservations_follow_each_candidate_members_pedal() {
+    for (zone, master, first, second) in [("lower: 2-3", 1, 2, 3), ("upper: 15-14", 16, 14, 15)] {
+        let project = |channel, middle: &str, pedal: &str| {
+            let notes = format!(
+                "@0 G3 q ch={master}\n    @0.5 A4 q{middle}\n    @2 E5 h\n  automation: sustain {{{pedal}}}"
+            );
+            let mut score = member_project(zone, &notes, "1:1=0ct, 1:3=6st");
+            score.tracks[0].channel = Some(channel);
+            score
+        };
+        let held = "1:1=100%, 1:4=0%";
+        // The master can hold G3 on the first member until after E5 enters.
+        assert!(play(&project(first, "", held)).is_err());
+        // A4 itself stays under the second member's pedal. The synth could
+        // have assigned G3 there too, so its later bend is also ambiguous.
+        assert!(play(&project(second, "", held)).is_err());
+
+        for score in [
+            project(first, "", "1:1=100%, 1:2=0%"),
+            project(first, "", "1:2=100%, 1:4=0%"),
+            project(7, "", held),
+            // The second member's pedal cannot hold the first. Keep A4 direct
+            // here so only the first member needs the instrument bend.
+            project(second, " ch=7", held),
+        ] {
+            assert!(wheel_points(&score).contains(&(48_000, first - 1, 1024)));
+        }
+    }
+}
