@@ -164,8 +164,11 @@ excluded tool stays excluded even when a set names it.
 A skill is a short reference note the model reads when it needs it. The bundled
 skills are compiled in, and `~/.opencompose/ai/skills/<id>.md` adds your own; a
 user skill may not redefine a bundled id. The index carries no note bodies.
-`list_skills` returns the id, title, category and version of each skill and the
-tools it mentions, and `read_skill` returns one note.
+`list_skills` returns each skill’s ID, title, category, version, source and
+guidance on when to read it. `read_skill` returns the note and its referenced
+panel tools. In a clip project, this list respects the workspace and the
+panel’s selected toolsets. Shared notes flag steps to skip when their tools
+are unavailable.
 
 When a refusal is one that a bundled skill explains, the answer carries
 `"skill": "<id>"` beside the error, so the caller can read the note on how to do

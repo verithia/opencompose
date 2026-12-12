@@ -50,10 +50,103 @@ pub fn dispatch(id: ToolId, args: &Value) -> Option<Result<Value, String>> {
         .map(|request| request.map_err(|error| error.to_string()).and_then(execute))
 }
 
+/// A shared recipe may mention score operations or tools switched off for
+/// this conversation. Restrict the returned copy, never the stored skill.
+pub(crate) fn scope_clip_skill(skill: &mut Value, selection: Option<&[String]>) {
+    let tools = crate::agent_tools::clips::panel_tools(selection, true);
+    let names = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    filter_clip_tools(skill, &names);
+}
+
+fn filter_clip_tools(skill: &mut Value, names: &std::collections::BTreeSet<&str>) {
+    let mut unavailable = std::collections::BTreeSet::new();
+    if let Some(tools) = skill.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| match tool.as_str() {
+            Some(name) if names.contains(name) => true,
+            Some(name) => {
+                unavailable.insert(name.to_owned());
+                false
+            }
+            None => false,
+        });
+    }
+    if let Some(body) = skill["body"].as_str() {
+        // A tool mentioned in prose can be absent from the frontmatter.
+        for word in body.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+            if !names.contains(word) && crate::tool_registry::is_panel_tool(word) {
+                unavailable.insert(word.to_owned());
+            }
+        }
+        if !unavailable.is_empty() {
+            let skipped = unavailable.into_iter().collect::<Vec<_>>().join(", ");
+            skill["body"] = Value::String(format!(
+                "Clip project. Skip steps that require {skipped}. These tools are unavailable in this session.\n\n{body}"
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn clip_references_match_the_active_registry_and_preserve_score_copies() {
+        let tools = crate::agent_tools::clips::panel_tools(None, true);
+        let names = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        for skill in crate::ai::skills::list() {
+            let mut result = dispatch(ToolId::ReadSkill, &json!({"id":skill.id}))
+                .unwrap()
+                .unwrap();
+            let before = result.clone();
+            filter_clip_tools(&mut result, &names);
+            let remaining = result["tools"].as_array().unwrap();
+            assert!(!remaining.is_empty(), "{}", skill.id);
+            if matches!(
+                skill.id.as_str(),
+                "select-samples-by-role" | "route-groups-and-returns"
+            ) {
+                assert_eq!(before, result, "{}", skill.id);
+                assert!(remaining.contains(&json!("audio_compare")));
+            }
+            for tool in before["tools"].as_array().unwrap() {
+                assert_eq!(
+                    remaining.contains(tool),
+                    names.contains(tool.as_str().unwrap()),
+                    "{}",
+                    skill.id
+                );
+            }
+        }
+        let read = || {
+            dispatch(ToolId::ReadSkill, &json!({"id":"dsl-subtree-paths"}))
+                .unwrap()
+                .unwrap()
+        };
+        let mut skill = read();
+        skill["body"] = Value::String("Consult tracks_list.".into());
+        scope_clip_skill(&mut skill, Some(&["dsl-edit".into()]));
+        let tools = skill["tools"].as_array().unwrap();
+        assert!(tools.contains(&json!("edit_subtree")));
+        assert!(tools.contains(&json!("clip_operation")));
+        assert!(!tools.contains(&json!("audition_range")));
+        let body = skill["body"].as_str().unwrap();
+        assert_eq!(body.matches("Skip steps").count(), 1);
+        assert!(body.contains("audition_range, tracks_list"));
+        assert!(
+            read()["tools"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("audition_range"))
+        );
+    }
 
     #[test]
     fn typed_reference_requests_preserve_external_optional_and_unknown_fields() {

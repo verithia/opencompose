@@ -3,8 +3,8 @@ id: prepare-project-media
 title: Prepare portable project media
 when: A project uses imported audio, sample libraries or hosted patches and needs to reopen reliably elsewhere.
 category: workflow
-version: 9
-tools: [presets_list, project_get, project_extract, project_validate, edit_subtree, render_compat_report, tracks_list, render_range, audition_range]
+version: 10
+tools: [project_get, project_extract, project_validate, edit_subtree, render_range, audition_range]
 ---
 Inventory source clips, sample zones, SoundFonts, tables, hosted states and
 required sibling files with project_extract. Confirm the saved directory using
@@ -28,8 +28,8 @@ Do not delete a currently unused file if retained session states still use it.
 
 ## Verify the saved project
 Reopen a copy from another folder through the supported project flow. Confirm
-the actual project identity and run render_compat_report on the receiving
-setup. Hear a short part exercising each unusual dependency and a dense part
+the actual project identity and check authored.playback_gap before rendering.
+When playable, hear a short part exercising each unusual dependency and a dense part
 with complete routing. Check pickups, sample starts, releases and shared tails.
 A file being present or a nonzero meter cannot prove the intended sound.
 

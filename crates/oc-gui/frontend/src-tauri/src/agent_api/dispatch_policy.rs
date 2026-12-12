@@ -1,6 +1,7 @@
 //! Host-selected authority for installation; never deserialized from tool input.
 
-pub(super) struct DispatchOptions {
+pub(super) struct DispatchOptions<'a> {
+    pub(super) toolsets: Option<&'a [String]>,
     pub(super) install_policy: InstallPolicy,
     pub(super) attach_changes: bool,
     pub(super) reply_projection: super::mutation_reply::ReplyProjection,

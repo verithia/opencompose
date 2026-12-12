@@ -3,8 +3,8 @@ id: route-groups-and-returns
 title: Route groups and parallel returns
 when: You need drum or vocal groups, shared effects, separate processing, or a route that avoids doubled dry audio.
 category: mixing
-version: 4
-tools: [tracks_list, project_extract, buses_add, buses_routes, buses_mix, tracks_output, tracks_send_add, project_validate, render_range, audition_clip_source, audition_range, read_skill, edit_subtree]
+version: 5
+tools: [project_get, project_extract, project_validate, render_range, audio_compare, audition_range, read_skill, edit_subtree]
 ---
 Draw the audible path from source to main output, then the detector/control paths separately. Inspect outputs, sends,
 inserts and every downstream gain. An enabled strip can feed a silent parent; a named empty bus proves no processing.
@@ -41,6 +41,7 @@ The kick keys the labelled compressor without adding dry kick to the bass. Verif
 Playback rejects control taps and links. Avoid restricted scopes and unsupported auxiliary sends.
 
 ## Prove the routes you keep
-Use render_range with bus and no tracks to retain the detector graph. Hear the saved path with audition_clip_source.
+Save the same render_range twice, first with bus and no tracks to retain the detector graph, then the full mix.
+Keep distinct paths. Hear both files with audio_compare, listen=true and listening_only=true for a 0.4–8 second passage.
 Compare sparse and dense passages. Check key timing, doubled paths, silence and pre_encode clipping.
 Restore temporary monitoring settings and hear the full mix before keeping the change.

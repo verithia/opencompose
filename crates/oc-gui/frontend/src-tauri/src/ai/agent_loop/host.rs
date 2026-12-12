@@ -403,6 +403,7 @@ impl Host for AppHost {
         }
         let (tool, args, owner) = (tool.to_owned(), args.clone(), self.owner.clone());
         let stop = cancel.flag();
+        let toolsets = self.toolsets.clone();
         let result = self
             .blocking(move |app| {
                 if !crate::agent_tools::clips::offers(&tool)
@@ -418,7 +419,7 @@ impl Host for AppHost {
                         },
                     );
                 }
-                crate::agent_api::dispatch_panel(&app, &tool, &args, &owner)
+                crate::agent_api::dispatch_panel(&app, &tool, &args, &owner, toolsets.as_deref())
             })
             .await;
         let result = result

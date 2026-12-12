@@ -1438,6 +1438,7 @@ pub fn dispatch(
         args,
         caller,
         DispatchOptions {
+            toolsets: None,
             install_policy: InstallPolicy::External,
             attach_changes: false,
             reply_projection: ReplyProjection::Snapshot,
@@ -1453,6 +1454,7 @@ pub(crate) fn dispatch_panel(
     tool: &str,
     args: &Value,
     caller: &str,
+    toolsets: Option<&[String]>,
 ) -> Result<crate::ai::agent_loop::Dispatched, String> {
     dispatch_with_policy(
         app,
@@ -1460,6 +1462,7 @@ pub(crate) fn dispatch_panel(
         args,
         caller,
         DispatchOptions {
+            toolsets,
             install_policy: InstallPolicy::Panel,
             attach_changes: true,
             reply_projection: ReplyProjection::AgentReceipt,
@@ -1551,7 +1554,7 @@ fn dispatch_with_policy(
     tool: &str,
     args: &Value,
     caller: &str,
-    options: DispatchOptions,
+    options: DispatchOptions<'_>,
 ) -> Result<crate::ai::agent_loop::Dispatched, ToolError> {
     let tool = tool.replace('.', "_");
     let state = state(app);
@@ -1567,6 +1570,9 @@ fn dispatch_with_policy(
         options.reply_projection,
     )?;
     drop(acting);
+    if tool == "read_skill" && state.lock_inner().authored.is_some() {
+        crate::agent_tools::reference::scope_clip_skill(&mut result, options.toolsets);
+    }
     let published = published_revision(&result);
     let changes = tool_changes(&state, baseline.as_ref(), published);
     // A call that published a document leaves the project file stale, and the
