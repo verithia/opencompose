@@ -12,13 +12,23 @@ path instead of a copy of it:
 | Module | Owns |
 |---|---|
 | `main` | The clap command tree and one function per subcommand. |
-| `midi` | The `midi` subcommands: import, export, port listing, monitoring. |
+| `project` | Reads authored documents, checks diagnostics, formats canonical text and publishes edits. |
+| `midi_project` | Converts selected placements and supported controller events for MIDI export. |
+| `midi` | Port listing and monitoring. |
+| `samples` | Finds the original sample behind a placement for analysis, alignment and tuning. |
 | `play` | Streaming playback through the audio device, with optional live MIDI. |
 | `plugin_index` | Building, verifying and signing the remote plugin index: catalog parsing, archive download, manifest and signature. |
 
-`render`, `validate`, `fmt`, `export` and `midi2ocp` are command-line wrappers
-over `oc-dsl` and `oc-engine`. The CLI decides arguments and output paths; it
-does not decide audio behaviour.
+`check` uses the same document diagnostics as the language server.
+`validate` adds playback preparation and media and effect checks.
+`parse --json` and `export --format json` return the authored project.
+`compile-project` verifies that formatting and reopening preserve that state
+before publishing text.
+
+Rendering consumes a prepared score. Only `render` and `bounce` also read
+binary OCPC snapshots. A track name on an authored document selects a playlist
+row. Single-source commands reject ambiguous selections. The playback score
+cannot be written back as the editable document.
 
 ## Key types
 

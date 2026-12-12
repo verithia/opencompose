@@ -15,7 +15,7 @@ Write `@marker`, a name and a [position](units.md) such as `@9:1` or `@41:1+8th`
 ```
 
 Markers are project data. They survive save and load, they appear in the DSL
-text, and `ocp fmt` keeps them in timeline order. A project without markers
+text, and `ocp fmt` preserves their written order. A project without markers
 writes no marker lines.
 
 A marker annotates the timeline and has no effect on the arrangement:
@@ -23,8 +23,8 @@ A marker annotates the timeline and has no effect on the arrangement:
 - It may sit after the last audio. The ruler shows it there, and the
   arrangement does not change.
 - It never changes what `ocp render` or an export produces.
-- Two markers cannot have the same name. The validator and the marker commands
-  refuse a duplicate and name the marker that already uses it.
+- Use distinct names. The marker editor rejects a duplicate and names the
+  marker that already uses it.
 - A position with bar or beat `0` is refused, because bars and beats start at
   `1`. Choose a beat within the active bar.
 
