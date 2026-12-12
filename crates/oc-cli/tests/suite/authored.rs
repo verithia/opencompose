@@ -298,6 +298,7 @@ fn malformed_bytes_and_read_failures_have_structured_reports() {
             if file == "bytes.ocp" {
                 assert_eq!(diagnostic["start"], 5);
                 assert_eq!(diagnostic["end"], 5);
+                assert_eq!(diagnostic["kind"], "InvalidUtf8");
             }
         }
     }
@@ -316,4 +317,89 @@ fn syntax_diagnostic_retains_the_entry_and_supplied_channel() {
     assert_eq!(diagnostic["subject"], serde_json::json!(error.subject));
     assert_eq!(diagnostic["subject"]["entry"], "keys");
     assert_eq!(diagnostic["subject"]["supplied"], "17");
+}
+
+#[test]
+fn canonical_precision_summary_is_located_and_keeps_semantic_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("song.ocp");
+    let notes = "    C4 q129:1\n".repeat(authored::MAX_DIAGNOSTICS + 1);
+    let source =
+        format!("@preset p | source: builtin\n@clip c | length: 2q\n  - lead | preset: p\n{notes}");
+    fs::write(&path, source).unwrap();
+    run(dir.path(), &["fmt", "song.ocp", "--write"], true);
+    let saved = fs::read_to_string(&path).unwrap();
+    let cap = authored::MAX_AUTHORING_WARNINGS;
+    let start = saved.match_indices("1/129q").nth(cap - 1).unwrap().0;
+    let result = run(dir.path(), &["check", "song.ocp", "--json"], true);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), cap + 1);
+    assert_eq!(diagnostics[cap]["code"], "authored.short_length");
+    let summary = &diagnostics[cap - 1];
+    assert_eq!(summary["severity"], "warning");
+    assert_eq!(summary["code"], "authored.omitted_warnings");
+    assert_eq!(summary["start"], start);
+    assert_eq!(summary["end"], start + "1/129q".len());
+    let count = authored::MAX_DIAGNOSTICS + 2 - cap;
+    assert_eq!(
+        summary["message"],
+        format!("{count} additional authoring warnings omitted.")
+    );
+    assert_eq!(
+        run(dir.path(), &["fmt", "song.ocp"], true).stdout,
+        saved.as_bytes()
+    );
+}
+
+#[test]
+fn canonical_line_overflow_keeps_the_input_file_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.ocp");
+    let body = "a:1,".repeat(12_000);
+    let source = format!(
+        "@preset p | source: builtin\n@clip c\n  - i | preset: p\n    C4 q expression={{{body}z:2}}"
+    );
+    fs::write(&path, &source).unwrap();
+    run(dir.path(), &["check", "large.ocp"], true);
+    let result = run(dir.path(), &["fmt", "large.ocp", "--write"], false);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("source limit exceeded"));
+    assert!(result.stdout.is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+}
+
+#[test]
+fn formatting_cannot_let_new_precision_hints_displace_semantic_warnings() {
+    use std::fmt::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("song.ocp");
+    let clips = authored::MAX_DIAGNOSTICS - authored::MAX_AUTHORING_WARNINGS + 1;
+    let mut text = String::from("@preset p | source: builtin\n");
+    for i in 0..clips {
+        writeln!(
+            text,
+            "@clip c{i} | length: q\n  - lead | preset: p\n    C4 q129:1\n    D4 2q"
+        )
+        .unwrap();
+    }
+    fs::write(&path, text).unwrap();
+    run(dir.path(), &["check", "song.ocp", "--json"], true);
+    run(dir.path(), &["fmt", "song.ocp", "--write"], true);
+    let result = run(dir.path(), &["check", "song.ocp", "--json"], true);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), authored::MAX_DIAGNOSTICS);
+    let count = |code: &str| diagnostics.iter().filter(|d| d["code"] == code).count();
+    assert_eq!(count("authored.short_length"), clips);
+    assert_eq!(count("authored.omitted_warnings"), 1);
+    assert_eq!(
+        count("authored.unit_denominator"),
+        authored::MAX_DIAGNOSTICS - clips - 1
+    );
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        run(dir.path(), &["fmt", "song.ocp"], true).stdout,
+        saved.as_bytes()
+    );
 }

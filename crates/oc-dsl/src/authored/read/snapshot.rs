@@ -1,9 +1,27 @@
 use super::*;
 use crate::authored::session::Check;
 
-pub(in crate::authored) fn check_local(p: &Position) -> Check {
-    position(p, None)
+/// Clip time is independent of the project clock. Repeated spellings can
+/// share one parse within a validation pass, even across different clips.
+#[derive(Default)]
+pub(in crate::authored) struct LocalPositions<'a>(HashMap<&'a str, &'a Position>);
+
+impl<'a> LocalPositions<'a> {
+    pub(in crate::authored) fn check(&mut self, p: &'a Position) -> Check {
+        let Some(token) = p.authored_text() else {
+            return position(p, None);
+        };
+        if let Some(checked) = self.0.get(token) {
+            return consistent(p, checked);
+        }
+        position(p, None)?;
+        if self.0.len() < CACHED_POSITIONS {
+            self.0.insert(token, p);
+        }
+        Ok(())
+    }
 }
+
 // Check the spelling in the same domain and at the same point on the
 // incremental clock as the text reader. Position equality also equates some
 // legacy 4/4 coordinates, which is too permissive for checking a snapshot.
@@ -21,13 +39,25 @@ fn position(p: &Position, reader: Option<&Reader>) -> Check {
             &mut vec![],
         )
     } else {
-        position::parse_position(&p.canonical_clip_text(), PositionContext::Clip, None)
+        let generated;
+        let token = match p.authored_text() {
+            Some(text) => text,
+            None => {
+                generated = p.canonical_clip_text();
+                &generated
+            }
+        };
+        position::parse_position(token, PositionContext::Clip, None)
     }
     .map_err(|_| bad)?;
+    consistent(p, &parsed)
+}
+
+fn consistent(p: &Position, parsed: &Position) -> Check {
     if (p.bar, p.beat, p.subdivision, p.exact())
         != (parsed.bar, parsed.beat, parsed.subdivision, parsed.exact())
     {
-        return Err(bad);
+        return Err("inconsistent position spelling");
     }
     Ok(())
 }
@@ -85,5 +115,51 @@ impl Project {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_spelling_never_masks_a_forged_position() {
+        let text = "@clip melody\n  - lead | preset: p\n    @1q C4\n    @1q D4\n@clip lane | automation: master.vol\n  @1q 50%";
+        let project = parse(text).unwrap();
+        project.check_session().unwrap();
+        let wire = serde_json::to_value(project).unwrap();
+        for location in [
+            "/clips/0/content/Instrument/instruments/0/events/1/position",
+            "/clips/1/content/Automation/points/0/position",
+        ] {
+            for (field, value) in [
+                ("/bar", 2),
+                ("/beat", 3),
+                ("/subdivision", 1),
+                ("/exact/musical/num", 4),
+            ] {
+                let mut changed = wire.clone();
+                *changed.pointer_mut(&format!("{location}{field}")).unwrap() =
+                    serde_json::json!(value);
+                assert!(
+                    serde_json::from_value::<Project>(changed).is_err(),
+                    "{location}{field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unique_positions_do_not_grow_the_cache_with_the_score() {
+        let positions: Vec<_> = (0..1024)
+            .map(|n| {
+                position::parse_position(&format!("{n}q"), PositionContext::Clip, None).unwrap()
+            })
+            .collect();
+        let mut cache = LocalPositions::default();
+        for p in &positions {
+            cache.check(p).unwrap();
+        }
+        assert_eq!(cache.0.len(), CACHED_POSITIONS);
     }
 }

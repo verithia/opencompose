@@ -102,17 +102,22 @@ impl Reader {
         let mut hits = vec![];
         let result = parse(self, &mut hits).map_err(|e| Issue(token, D::Position(e.message)))?;
         let offset = token.as_ptr() as usize - self.base;
-        self.warnings.extend(hits.into_iter().map(|mut hit| {
-            hit.offset += offset;
-            hit
-        }));
+        for hit in hits {
+            self.warnings.record(offset, hit);
+        }
         Ok(result)
     }
     pub(super) fn at<'s>(&mut self, s: &'s str, context: PositionContext) -> Read<'s, Position> {
         let token = s
             .strip_prefix('@')
             .ok_or_else(|| expected(s, "@position"))?;
-        self.timed(token, |reader, hits| {
+        if context == PositionContext::Clip
+            && let Some(p) = self.local.get(token)
+        {
+            return Ok(p.clone());
+        }
+        let before = self.warnings.total();
+        let p = self.timed(token, |reader, hits| {
             if context == PositionContext::Project {
                 position::parse_position_cached(
                     token,
@@ -124,7 +129,17 @@ impl Reader {
             } else {
                 position::parse_position_inner(token, context, None, hits)
             }
-        })
+        })?;
+        // Only short, context-free spellings without per-occurrence hints
+        // can be replayed without clock or source-location dependencies.
+        if context == PositionContext::Clip
+            && self.warnings.total() == before
+            && token.len() <= 32
+            && self.local.len() < CACHED_POSITIONS
+        {
+            self.local.insert(token.to_owned(), p.clone());
+        }
+        Ok(p)
     }
 }
 pub(super) fn seconds<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, ExactDecimal> {
@@ -238,6 +253,7 @@ pub(super) fn value<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, V
 }
 pub(super) fn attributes<'s>(
     lengths: &mut LengthSpellings,
+    budget: &mut bounds::Budget,
     body: &'s str,
     sep: char,
 ) -> Read<'s, Vec<(ParameterIdentity, Value)>> {
@@ -246,10 +262,12 @@ pub(super) fn attributes<'s>(
     if body.is_empty() {
         return Ok(result);
     }
-    for item in split(body, ',') {
+    for item in split_tokens(body, ',') {
+        budget.item(item)?;
         let [k, v] = split(item, sep)
             .try_into()
             .map_err(|_| expected(item, "a parameter assignment"))?;
+        path_components(budget, k)?;
         let key = address::parameter_identity(k).map_err(|e| Issue(k, D::Address(e.kind)))?;
         if !names.insert(key.canonical_parameter()) {
             return Err(duplicate(k));
@@ -282,6 +300,37 @@ pub(super) fn attributes<'s>(
 pub(super) fn selector(s: &str) -> Read<'_, OutputSelector> {
     address::port_selector(s).map_err(|e| Issue(s, D::Address(e.kind)))
 }
-pub(super) fn address(s: &str) -> Read<'_, Address> {
+// The first component belongs to the assignment or address itself.
+fn path_components<'a>(budget: &mut bounds::Budget, s: &'a str) -> Read<'a, ()> {
+    for part in split_tokens(s, '.').skip(1) {
+        budget.item(part)?;
+    }
+    Ok(())
+}
+
+pub(super) fn address<'a>(budget: &mut bounds::Budget, s: &'a str) -> Read<'a, Address> {
+    path_components(budget, s)?;
     address::parse_address(s).map_err(|e| Issue(s, D::Address(e.kind)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_clip_positions_keep_each_warning_and_exclude_project_time() {
+        let text = "@clip c\n  - lead | preset: p\n    @1/129q C4\n    @1/129q E4\n    @32th G4\n    @32th A4";
+        let doc = parse_document(text).unwrap();
+        let offsets: Vec<_> = doc.warnings.iter().map(|w| w.span.start()).collect();
+        assert_eq!(
+            offsets,
+            [text.find("1/129q").unwrap(), text.rfind("1/129q").unwrap()]
+        );
+        let mut reader = Reader::default();
+        reader.at("@1q", PositionContext::Clip).unwrap();
+        reader.at("@2q", PositionContext::Project).unwrap();
+        assert_eq!(reader.local.len(), 1);
+        assert!(reader.local.contains_key("1q"));
+        assert_eq!(serialize(&doc.project).matches("@32nd").count(), 2);
+    }
 }

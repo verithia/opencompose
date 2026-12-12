@@ -4,7 +4,10 @@ use super::*;
 use crate::context::symbol;
 
 pub(super) fn names(items: &mut Items, source: &str, kinds: &[&str]) {
-    for line in source.lines().filter(|line| kinds.contains(&keyword(line))) {
+    for line in source
+        .split(['\r', '\n'])
+        .filter(|line| kinds.contains(&keyword(line)))
+    {
         if let Some(name) = symbol(line) {
             items.add(format_address_name(&name), "Declared name");
         }
@@ -68,7 +71,7 @@ pub(super) fn suggest(
         let mut current = false;
         let mut sample = false;
         let mut preset = None;
-        for line in source.lines().map(str::trim) {
+        for line in source.split(['\r', '\n']).map(str::trim) {
             if is_clip(line) {
                 current = symbol(line)
                     .is_some_and(|n| format!("clip({})", format_address_name(&n)) == *root);
@@ -147,7 +150,7 @@ pub(super) fn suggest(
     let mut active = false;
     let mut selected = false;
     let mut index = 0;
-    for line in source.lines().map(str::trim) {
+    for line in source.split(['\r', '\n']).map(str::trim) {
         if BLOCKS.contains(&keyword(line)) {
             let scope = match keyword(line) {
                 "@master" => "master".into(),

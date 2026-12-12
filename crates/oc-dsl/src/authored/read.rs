@@ -12,13 +12,39 @@ use DiagnosticKind as D;
 use std::collections::{HashMap, HashSet};
 
 mod clips;
+mod edit;
+pub use edit::EditSession;
+use edit::Owner;
 mod snapshot;
-pub(super) use snapshot::check_local;
+pub(super) use snapshot::LocalPositions;
 mod events;
 mod mixer;
 mod samples;
 mod values;
 use values::*;
+
+/// Check the wire size before UTF-8 decoding. A malformed byte sequence
+/// points to the end of the valid prefix, including on truncated input.
+pub fn parse_bytes(bytes: &[u8], limits: SourceLimits) -> Result<Document<'_>, Diagnostic> {
+    let cap = limits.max_source_bytes();
+    if bytes.len() > cap {
+        // A scalar that starts exactly at the cap needs at most four
+        // bytes of lookahead. Never validate the unbounded suffix.
+        let peek = &bytes[..bytes.len().min(cap.saturating_add(4))];
+        let prefix = std::str::from_utf8(peek).unwrap_or_else(|e| {
+            std::str::from_utf8(&peek[..e.valid_up_to()]).expect("valid UTF-8 prefix")
+        });
+        let token = limits
+            .excess_scalar(prefix)
+            .unwrap_or(&prefix[prefix.len()..]);
+        return Err(Issue(token, D::Limit).locate(prefix, &[]));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|err| {
+        let prefix = std::str::from_utf8(&bytes[..err.valid_up_to()]).expect("valid UTF-8 prefix");
+        Issue(&prefix[prefix.len()..], D::InvalidUtf8).locate(prefix, &[])
+    })?;
+    parse_with_limits(text, limits)
+}
 
 pub fn parse(source: &str) -> Result<Project, Diagnostic> {
     Ok(parse_document(source)?.project)
@@ -27,30 +53,40 @@ pub fn parse_document(source: &str) -> Result<Document<'_>, Diagnostic> {
     parse_with_limits(source, SourceLimits::default())
 }
 pub fn parse_with_limits(text: &str, limits: SourceLimits) -> Result<Document<'_>, Diagnostic> {
+    read_document(text, limits, &mut Reader::new(text, limits))
+}
+
+fn read_document<'a>(
+    text: &'a str,
+    limits: SourceLimits,
+    reader: &mut Reader,
+) -> Result<Document<'a>, Diagnostic> {
     let source = scan(text, limits).map_err(|e| e.locate(text, &[]))?;
-    let mut reader = Reader {
-        base: text.as_ptr() as usize,
-        ..Reader::default()
-    };
     let project = reader
         .project(&source.blocks)
         .map_err(|e| e.locate(text, &source.blocks))?;
-    let warnings = warning::finish_strict_warnings(text, reader.warnings);
+    let warnings = std::mem::take(&mut reader.warnings).finish(text);
     Ok(Document {
         project,
         source,
         warnings,
-        lines: reader.lines,
+        lines: std::mem::take(&mut reader.lines),
     })
 }
 
+const CACHED_POSITIONS: usize = 256;
+
 #[derive(Default)]
 struct Reader {
+    index: Option<edit::Index>,
+    local: HashMap<String, Position>,
     clock: ProjectProperties,
     timeline: ClockBuilder,
     lengths: LengthSpellings,
     base: usize,
-    warnings: Vec<WarningHit>,
+    budget: bounds::Budget,
+    warnings: warning::AuthoringWarnings,
+    id_base: usize,
     lines: Vec<crate::source_map::ByteSpan>,
     clips: HashMap<String, ClipId>,
     placements: HashMap<String, PlacementId>,
@@ -58,9 +94,17 @@ struct Reader {
 }
 
 impl Reader {
+    fn new(text: &str, limits: SourceLimits) -> Self {
+        Self {
+            base: text.as_ptr() as usize,
+            budget: bounds::Budget::new(limits.max_parse_nodes),
+            ..Self::default()
+        }
+    }
+
     fn id(&mut self, line: &Line) -> u64 {
         self.lines.push(line.span);
-        self.lines.len() as u64
+        (self.id_base + self.lines.len()) as u64
     }
 
     fn project<'s>(&mut self, blocks: &[Line<'s>]) -> Read<'s, Project> {
@@ -78,23 +122,39 @@ impl Reader {
             let s = line.text;
             let keyword = s.split_whitespace().next().unwrap();
             match keyword {
-                "@ocp" if index == 0 => p.version = Some(quoted(leaf(line)?[4..].trim())?),
+                "@ocp" if index == 0 => {
+                    p.version = Some(quoted(leaf(line)?[4..].trim())?);
+                    self.record(line, Owner::Version);
+                }
                 "@project" if !project => {
                     self.clock(line, &mut p)?;
+                    self.record(line, Owner::Header);
                     project = true;
                 }
                 "@section" | "@marker" => sections.push(line),
                 "@clip" | "@pattern" | "@phrase" => clips.push(line),
                 "@track" => tracks.push(line),
-                "@group" => groups.push(line),
+                "@group" => {
+                    if groups.len() >= MAX_GROUPS {
+                        return Err(Issue(keyword, D::Limit));
+                    }
+                    groups.push(line);
+                }
                 "@preset" | "@kit" => presets.push(line),
                 "@bus" => buses.push(line),
                 "@master" if master.is_none() => master = Some(line),
-                "@control_source" => p
-                    .controls
-                    .sources
-                    .push(mixer::source(&mut self.lengths, line)?),
-                "@control_link" => p.controls.links.push(mixer::link(&mut self.lengths, line)?),
+                "@control_source" => {
+                    p.controls
+                        .sources
+                        .push(mixer::source(&mut self.lengths, line)?);
+                    self.record(line, Owner::Source(p.controls.sources.len() - 1));
+                }
+                "@control_link" => {
+                    p.controls
+                        .links
+                        .push(mixer::link(&mut self.lengths, &mut self.budget, line)?);
+                    self.record(line, Owner::Link(p.controls.links.len() - 1));
+                }
                 "@project" | "@master" | "@ocp" => return Err(duplicate(keyword)),
                 _ => return Err(reject(s)),
             }
@@ -114,6 +174,7 @@ impl Reader {
                         label: fields.get("label", quoted)?,
                     });
                     fields.finish()?;
+                    self.record(line, Owner::Section(p.sections.len() - 1));
                 }
                 ["@marker", n, pos] if props.is_none() => {
                     leaf(line)?;
@@ -121,6 +182,7 @@ impl Reader {
                         name: name(n)?,
                         position: self.at(pos, PositionContext::Project)?,
                     });
+                    self.record(line, Owner::Marker(p.markers.len() - 1));
                 }
                 _ => return Err(expected(head, "a section range or marker position")),
             }
@@ -133,6 +195,7 @@ impl Reader {
                 return Err(duplicate(line.text));
             }
             p.presets.push(preset);
+            self.record(line, Owner::Preset(p.presets.len() - 1));
         }
         for line in clips {
             let (head, props) = header(line.text)?;
@@ -142,9 +205,11 @@ impl Reader {
             let clip = self.clip(n.trim(), props, line)?;
             self.clips.insert(clip.name.clone(), clip.id);
             p.clips.push(clip);
+            self.record(line, Owner::Clip(p.clips.len() - 1));
         }
         for line in tracks {
-            p.tracks.push(self.track(line)?)
+            p.tracks.push(self.track(line)?);
+            self.record(line, Owner::Track(p.tracks.len() - 1));
         }
         names.clear();
         for line in groups {
@@ -155,6 +220,7 @@ impl Reader {
             let mut members = vec![];
             let mut seen = HashSet::new();
             for symbol in list(fields.required("members", line.text)?)? {
+                self.budget.edge(symbol)?;
                 let id = *self
                     .placements
                     .get(&name(symbol)?)
@@ -186,11 +252,16 @@ impl Reader {
                 members,
                 linked_operations,
             });
+            self.record(line, Owner::Group(p.placement_groups.len() - 1));
         }
         for line in buses {
-            p.buses.push(self.bus(line)?)
+            p.buses.push(self.bus(line)?);
+            self.record(line, Owner::Bus(p.buses.len() - 1));
         }
-        p.master = master.map(|line| self.master(line)).transpose()?;
+        if let Some(line) = master {
+            p.master = Some(self.master(line)?);
+            self.record(line, Owner::Master);
+        }
         p.length_spellings = std::mem::take(&mut self.lengths);
         Ok(p)
     }

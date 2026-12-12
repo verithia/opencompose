@@ -2482,23 +2482,35 @@ pub fn parse_source_time(input: &str) -> Result<Position, PositionError> {
 /// Parse a duration in the event duration slot, including whole-note fractions,
 /// tuplets and ties. Position expressions reject those two modifiers.
 pub fn parse_event_duration(token: &str) -> Result<LengthValue, PositionError> {
-    let mut warnings = Vec::new();
-    parse_event_duration_inner(token, &mut warnings)
+    parse_duration_recording(token, |_| {})
 }
 
 /// Parse an event duration and return its non-fatal authoring warnings.
 pub fn parse_event_duration_with_warnings(
     token: &str,
 ) -> Result<(LengthValue, Vec<ParseWarning>), PositionError> {
-    let mut warnings = Vec::new();
-    let length = parse_event_duration_inner(token, &mut warnings)?;
-    Ok((length, finish_warnings(token, warnings)))
+    let mut warnings = crate::warning::AuthoringWarnings::default();
+    let length = parse_duration_recording(token, |hit| {
+        if !hit.manual_only {
+            warnings.record(0, hit)
+        }
+    })?;
+    Ok((length, warnings.finish(token)))
 }
 
 pub(crate) fn parse_event_duration_inner(
     token: &str,
     warnings: &mut Vec<WarningHit>,
 ) -> Result<LengthValue, PositionError> {
+    parse_duration_recording(token, |hit| warnings.push(hit))
+}
+
+pub(crate) fn parse_duration_recording(
+    token: &str,
+    mut record: impl FnMut(WarningHit),
+) -> Result<LengthValue, PositionError> {
+    // Drain after each atom so ties never accumulate an unbounded vector.
+    let mut warnings = Vec::new();
     let mut cursor = 0_usize;
     let mut total = Rational::zero();
     let mut authored = token.to_string();
@@ -2552,8 +2564,9 @@ pub(crate) fn parse_event_duration_inner(
                         start,
                         token.len(),
                         numerator.numerator().abs() != 1,
-                        warnings,
+                        &mut warnings,
                     );
+                    warnings.drain(..).for_each(&mut record);
                 }
                 let whole_fraction = numerator
                     .checked_div(denominator)
@@ -2574,7 +2587,10 @@ pub(crate) fn parse_event_duration_inner(
                 ));
             }
         }
-        let term = parse_duration_atom(token, cursor, warnings)?;
+        let term = parse_duration_atom(token, cursor, &mut warnings)?;
+        if !warnings.is_empty() {
+            warnings.drain(..).for_each(&mut record);
+        }
         if let Some(normalized) = &term.normalized {
             edits.push((term.start, term.end, normalized.clone()));
         }

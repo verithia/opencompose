@@ -26,7 +26,7 @@ pub(super) struct Report<'a> {
     pub controls: Vec<&'a Line<'a>>,
     pub links: Vec<&'a Line<'a>>,
     findings: Vec<Finding>,
-    remaining: usize,
+    combined_limit: usize,
     work: usize,
     bytes: usize,
 }
@@ -40,7 +40,7 @@ impl<'a> Report<'a> {
             controls: vec![],
             links: vec![],
             findings: vec![],
-            remaining: MAX_DIAGNOSTICS.saturating_sub(doc.map_or(0, |d| d.warnings.len())),
+            combined_limit: MAX_DIAGNOSTICS.saturating_sub(doc.map_or(0, |d| d.warnings.len())),
             work: limits.max_index_entries,
             bytes: limits
                 .document
@@ -162,7 +162,7 @@ impl<'a> Report<'a> {
         self.related(site, kind, None)
     }
     pub fn related(&mut self, site: Site, kind: FindingKind, related: Option<ByteSpan>) -> Check {
-        self.remaining = self.remaining.checked_sub(1).ok_or(site.span)?;
+        let n = self.findings.len();
         let finding = Finding {
             kind,
             owner: site.owner.into(),
@@ -170,6 +170,24 @@ impl<'a> Report<'a> {
             span: site.span,
             related: related.into_iter().collect(),
         };
+        // An all-warning document may reclaim space from precision hints.
+        // An error keeps the original combined limit and its first excess site.
+        if n >= self.combined_limit
+            && (finding.severity() == Severity::Error
+                || (n == self.combined_limit
+                    && self
+                        .findings
+                        .iter()
+                        .any(|f| f.severity() == Severity::Error)))
+        {
+            return Err(self
+                .findings
+                .get(self.combined_limit)
+                .map_or(site.span, |f| f.span));
+        }
+        if n == MAX_DIAGNOSTICS {
+            return Err(site.span);
+        }
         let mut budget = ByteBudget(&mut self.bytes);
         serde_json::to_writer(&mut budget, &finding).map_err(|_| site.span)?;
         self.findings.push(finding);

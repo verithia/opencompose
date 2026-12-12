@@ -156,7 +156,11 @@ async fn document_update_never_caches_byte_rejected_text_or_keeps_its_old_ast() 
     assert_eq!(analysis.errors.len(), 1);
     assert_eq!(
         analysis.errors[0].location,
-        diagnostics::LocationStatus::Document
+        diagnostics::LocationStatus::Located
+    );
+    assert_eq!(
+        analysis.errors[0].range,
+        Range::new(Position::new(0, 32), Position::new(0, 33))
     );
     backend
         .update_document_with_limits(uri, &too_large, limits)
@@ -318,4 +322,51 @@ fn syntax_diagnostic_retains_the_entry_and_supplied_channel() {
     assert_eq!(data["subject"], serde_json::json!(error.subject));
     assert_eq!(data["subject"]["entry"], "keys");
     assert_eq!(data["subject"]["supplied"], "17");
+}
+
+#[test]
+fn mixed_newlines_keep_completion_hover_and_errors_on_the_same_row() {
+    let source = "// 😀\r\n@preset piano | source: builtin\r@clip c\r  - i | preset: ";
+    let items = completion::complete(source, &None, Position::new(3, 16));
+    assert!(items.iter().any(|item| item.label == "piano"));
+    let source = "// 😀\r@project \"中😀\" | tempo: 120";
+    let hover = hover::hover_info(source, &None, Position::new(1, 19)).unwrap();
+    assert_eq!(hover.range.unwrap().start, Position::new(1, 17));
+    let bad = "// 😀\r\n\r@project \"中😀\" ]";
+    let (_, diagnostics) = diagnostics::parse_and_diagnose(bad);
+    let column = "@project \"中😀\" ".encode_utf16().count() as u32;
+    assert_eq!(
+        diagnostics[0].range,
+        Range::new(Position::new(2, column), Position::new(2, column + 1))
+    );
+}
+
+#[test]
+fn precision_summary_leaves_room_for_all_short_length_diagnostics() {
+    use oc_dsl::authored::{MAX_AUTHORING_WARNINGS, MAX_DIAGNOSTICS};
+    use std::fmt::Write;
+    let mut text = String::from("@preset p | source: builtin\n");
+    let count = MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS + 1;
+    for i in 0..count {
+        writeln!(
+            text,
+            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+        )
+        .unwrap();
+    }
+    let (project, diagnostics) = diagnostics::parse_and_diagnose(&text);
+    assert!(project.is_some());
+    assert_eq!(diagnostics.len(), MAX_DIAGNOSTICS);
+    assert!(
+        diagnostics[..count]
+            .iter()
+            .all(|f| f.code == "authored.short_length")
+    );
+    let summary = diagnostics.last().unwrap();
+    assert_eq!(summary.code, "authored.omitted_warnings");
+    assert_eq!(summary.message, "3 additional authoring warnings omitted.");
+    assert_eq!(
+        summary.range.start,
+        Position::new((MAX_AUTHORING_WARNINGS as u32 - 2) * 4 + 3, 7)
+    );
 }

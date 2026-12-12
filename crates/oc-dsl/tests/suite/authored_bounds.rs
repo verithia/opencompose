@@ -7,6 +7,7 @@ use serde_json::json;
 
 fn cycle(text: &str) -> Project {
     let p = parse(text).unwrap_or_else(|e| panic!("{e} {text}"));
+    crate::authored_edits::check_blocks(text);
     let wire = serde_json::to_string(&p).unwrap();
     let loaded: Project = serde_json::from_str(&wire).unwrap();
     assert_eq!(loaded, p);
@@ -614,4 +615,53 @@ fn shared_elapsed_divisions_fit_parameter_and_offset_grammars() {
             assert_eq!(cycle(&serialize(&loaded)), p);
         }
     }
+}
+
+#[test]
+fn canonical_titles_fit_at_the_exact_line_limit() {
+    for prefix in ["@project ", "@track "] {
+        for spare in 0..=2 {
+            let title = "a".repeat(MAX_LINE_BYTES - prefix.len() - spare);
+            let p = parse(&format!("{prefix}{title}")).unwrap();
+            let text = serialize_checked(&p).unwrap();
+            let line = text.lines().find(|s| s.starts_with(prefix)).unwrap();
+            assert!(line.len() <= MAX_LINE_BYTES);
+            assert_eq!(line.contains('"'), spare == 2);
+            assert_eq!(parse(&text).unwrap(), p);
+            assert_eq!(serialize(&parse(&text).unwrap()), text);
+        }
+    }
+}
+
+#[test]
+fn long_child_properties_remain_on_independent_lines_when_folding_would_overflow() {
+    let part = "a".repeat(MAX_LINE_BYTES / 2);
+    for text in [
+        format!("@track {part}\n  color: \"{part}\"\n  mute"),
+        format!("@preset p\n  source: clap\n  plugin: \"{part}\"\n  file: \"{part}\""),
+        format!("@clip c\n  sample: \"{part}\"\n  color: \"{part}\""),
+        format!("@clip c\n  - {part}\n    preset: {part}\n    C4 q"),
+        format!("@section {part} [0 - 1]\n  label: \"{part}\""),
+    ] {
+        let project = parse(&text).unwrap();
+        let saved = serialize_checked(&project).unwrap();
+        assert!(saved.lines().all(|line| line.len() <= MAX_LINE_BYTES));
+        let reopened = parse(&saved).unwrap();
+        assert_eq!(reopened, project);
+        assert_eq!(serialize(&reopened), saved);
+    }
+}
+
+#[test]
+fn indivisible_canonical_value_reports_the_first_excess_scalar() {
+    // A compact expression map gains canonical whitespace between entries.
+    let body = "a:1,".repeat(12_000);
+    let text = format!("@clip c\n  - i | preset: p\n    C4 q expression={{{body}z:2}}");
+    let project = parse(&text).unwrap();
+    let saved = serialize(&project);
+    let at = saved.find("    C4").unwrap() + MAX_LINE_BYTES;
+    let err = serialize_checked(&project).unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::Limit);
+    assert_eq!((err.span.start(), err.span.end()), (at, at + 1));
+    assert_eq!(err, parse(&saved).unwrap_err());
 }

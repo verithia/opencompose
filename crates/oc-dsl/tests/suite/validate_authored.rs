@@ -1021,3 +1021,243 @@ fn indexed_synth_paths_bind_in_patches_and_automation() {
 
 #[path = "validate_synth.rs"]
 mod synth;
+
+#[test]
+fn duplicate_pads_preserve_the_first_mapping_per_kit() {
+    let text = "@kit drums\n  pad kick | note: C4\n  pad kick | note: G9\n@kit other\n  pad kick | note: G9\n@clip beat\n  - d | preset: drums, transpose: 1st\n    kick q";
+    one(
+        text,
+        "authored.duplicate_name",
+        "drums",
+        "pad kick | note: G9",
+    );
+}
+
+#[test]
+fn route_scope_resolves_the_named_placement_and_its_clip() {
+    let prefix = "@preset p | source: builtin\n  effects:\n    - compression: ratio=2:1\n@clip c\n  - i | preset: p\n    C4 q\n@clip d | sample: \"sample.wav\"\n@track t\n  clip: d [0 - 1], name: wrong\n  clip: c [1 - 2], name: right\n";
+    for scope in ["wrong", "missing", "right"] {
+        let route = format!("clip(c).i.out(main).fx1.sidechain1: {{scope: placement({scope})}}");
+        let text = format!("{prefix}@bus b | routes: [{route}]");
+        if scope == "right" {
+            let doc = parse_document(&text).unwrap();
+            assert!(validate(&doc).is_empty());
+            assert!(doc.project.validate().is_empty());
+        } else {
+            one(&text, "authored.unknown_route", "b", &route);
+        }
+    }
+}
+
+#[test]
+fn repeated_port_queries_match_the_declared_inventory() {
+    use oc_dsl::address::resolve_output_selector;
+    let text = "@preset p | source: vst3\n@clip c\n  - d | preset: p\n    C4 q\n  - d.room\n  - d.missing\n  - d.out12";
+    let doc = parse_document(text).unwrap();
+    assert!(validate(&doc).is_empty());
+    let ClipContent::Instrument(content) = &doc.project.clips[0].content else {
+        panic!()
+    };
+    let preset = doc.project.presets[0].id;
+    let mut caps = Capabilities::default();
+    let ports = [(0, "missing"), (20, "room"), (7, "room"), (3, "other")].map(|(number, name)| {
+        OutputPortDeclaration {
+            number,
+            name: Some(name.into()),
+        }
+    });
+    caps.outputs.insert(preset, ports.to_vec());
+    let findings = validate_with(&doc, &caps);
+    assert_eq!(findings.len(), content.outputs.len());
+    for (finding, output) in findings.iter().zip(&content.outputs) {
+        let FindingKind::InvalidOutput { cause, .. } = &finding.kind else {
+            panic!("{finding:?}")
+        };
+        assert_eq!(
+            cause,
+            &resolve_output_selector(&output.selector, &ports).unwrap_err()
+        );
+    }
+    caps.outputs.insert(preset, vec![]);
+    let empty = validate_with(&doc, &caps);
+    assert_eq!(empty.len(), content.outputs.len());
+    assert!(
+        empty
+            .iter()
+            .all(|f| matches!(f.kind, FindingKind::InvalidOutput { .. }))
+    );
+    caps.outputs.insert(
+        preset,
+        [(2, "room"), (3, "missing"), (12, "other")]
+            .map(|(number, name)| OutputPortDeclaration {
+                number,
+                name: Some(name.into()),
+            })
+            .to_vec(),
+    );
+    assert!(validate_with(&doc, &caps).is_empty());
+}
+
+#[test]
+fn invalid_port_list_is_charged_before_copying_its_inventory() {
+    let text = "@preset p | source: clap\n@clip c\n  - d | preset: p\n    C4 q\n  - d.missing\n  - d.another";
+    let doc = parse_document(text).unwrap();
+    let mut caps = Capabilities::default();
+    caps.outputs.insert(
+        doc.project.presets[0].id,
+        (1..=64)
+            .map(|number| OutputPortDeclaration {
+                number,
+                name: Some(format!("p{number}")),
+            })
+            .collect(),
+    );
+    let findings = validate_with(&doc, &caps);
+    assert_eq!(findings.len(), 2);
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.code() == "authored.invalid_output")
+    );
+    caps.max_expansion_bytes = Some(1024);
+    let findings = validate_with(&doc, &caps);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].code(), "authored.limit");
+    assert_eq!(findings[0].span.unwrap().text(text), Some("- d.missing"));
+    let detached = doc.project.validate_with(&caps);
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].code(), "authored.limit");
+    assert_eq!(detached[0].span, None);
+}
+
+#[test]
+fn missing_layer_and_hit_charge_the_pad_inventory_before_cloning() {
+    use std::fmt::Write;
+    let mut kit = String::from("@kit k\n");
+    for i in 0..64 {
+        writeln!(kit, "  pad k{i} | note: C4").unwrap();
+    }
+    let caps = Capabilities {
+        max_expansion_bytes: Some(64 * size_of::<String>() - 1),
+        ..Default::default()
+    };
+    for (entry, token) in [
+        ("", "layer missing | low: 1, high: 127, sample: \"a.wav\""),
+        ("@clip c\n  - drums | preset: k\n  ", "missing q"),
+    ] {
+        let text = format!("{kit}{entry}  {token}");
+        let doc = parse_document(&text).unwrap();
+        let findings = validate(&doc);
+        let FindingKind::UnknownPad { available, .. } = &findings[0].kind else {
+            panic!("{findings:?}")
+        };
+        assert_eq!(available.len(), 64);
+        let findings = validate_with(&doc, &caps);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code(), "authored.limit");
+        assert_eq!(findings[0].span.unwrap().text(&text), Some(token));
+        let detached = doc.project.validate_with(&caps);
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].code(), "authored.limit");
+        assert_eq!(detached[0].span, None);
+    }
+}
+
+fn short_clips(count: usize) -> String {
+    use std::fmt::Write;
+    let mut text = String::from("@preset p | source: builtin\n");
+    for i in 0..count {
+        writeln!(
+            text,
+            "@clip c{i} | length: q\n  - d | preset: p\n    C4 1/129q\n    D4 2q"
+        )
+        .unwrap();
+    }
+    text
+}
+
+#[test]
+fn advisory_reports_account_for_both_warning_kinds_at_the_last_slot() {
+    use oc_dsl::ParseWarningKind::Omitted;
+    for n in [
+        MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS + 1,
+        MAX_DIAGNOSTICS - 1,
+        MAX_DIAGNOSTICS,
+    ] {
+        let text = short_clips(n);
+        let doc = parse_document(&text).unwrap();
+        assert_eq!(validate(&doc).len(), n);
+        assert_eq!(doc.project.validate().len(), n);
+        let Diagnostics {
+            hints, findings, ..
+        } = diagnostics(&doc);
+        assert_eq!(hints.len() + findings.len(), MAX_DIAGNOSTICS);
+        assert_eq!(findings.len(), n.min(MAX_DIAGNOSTICS - 1));
+        assert!(findings.iter().all(|f| f.kind == FindingKind::ShortLength));
+        let index = hints.len() - 1;
+        let count = n - index;
+        assert_eq!(hints[index].kind, Omitted { count });
+        assert_eq!(
+            hints[index].span.start(),
+            text.match_indices("1/129q").nth(index).unwrap().0
+        );
+        assert_eq!(
+            hints[index].hint.contains("1 semantic warning"),
+            n == MAX_DIAGNOSTICS
+        );
+        assert_eq!(doc.warnings.len(), MAX_AUTHORING_WARNINGS);
+    }
+    let text = short_clips(MAX_DIAGNOSTICS + 1);
+    let doc = parse_document(&text).unwrap();
+    let Diagnostics {
+        hints, findings, ..
+    } = diagnostics(&doc);
+    assert!(hints.len() + findings.len() <= MAX_DIAGNOSTICS);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, FindingKind::Limit);
+    assert_eq!(
+        findings[0].span.unwrap().start(),
+        text.rfind("length: q").unwrap() + "length: ".len()
+    );
+    assert_eq!(doc.project.validate()[0].kind, FindingKind::Limit);
+}
+
+#[test]
+fn warnings_never_hide_an_error_or_move_the_first_excess_site() {
+    let room = MAX_DIAGNOSTICS - MAX_AUTHORING_WARNINGS;
+    let missing = "@track row\n  clip: missing [0 - 1]";
+    for n in [room - 1, room, room + 1, MAX_DIAGNOSTICS] {
+        let mut text = short_clips(n);
+        if n < room {
+            // Fill the authoring budget while leaving one semantic slot free.
+            text.push_str("    C4 1/129q\n");
+        }
+        text.push_str(missing);
+        let doc = parse_document(&text).unwrap();
+        let Diagnostics {
+            hints, findings, ..
+        } = diagnostics(&doc);
+        assert!(hints.len() + findings.len() <= MAX_DIAGNOSTICS);
+        let error = findings.last().unwrap();
+        assert_eq!(error.severity(), Severity::Error);
+        if n < room {
+            assert_eq!(hints.len() + findings.len(), MAX_DIAGNOSTICS);
+            assert_eq!(error.code(), "authored.missing_clip");
+        } else {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(error.code(), "authored.limit");
+        }
+        let token = if n > room {
+            "q"
+        } else {
+            "clip: missing [0 - 1]"
+        };
+        assert_eq!(error.span.unwrap().text(&text), Some(token));
+        let detached = doc.project.validate();
+        if n == MAX_DIAGNOSTICS {
+            assert_eq!(detached[0].kind, FindingKind::Limit);
+        } else {
+            assert!(detached.iter().any(|f| f.code() == "authored.missing_clip"));
+        }
+    }
+}

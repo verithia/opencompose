@@ -143,32 +143,34 @@ impl Backend {
             cache,
             errors,
             warnings,
+            signatures,
         } = diagnostics::analyze_with_limits(source, limits);
         let uri = Url::parse(&lease.uri).ok();
         let mut protocol: Vec<Diagnostic> = errors
             .iter()
             .map(|info| protocol_diagnostic(info, uri.as_ref()))
             .collect();
-        if lease.is_change {
-            let mut previous: std::collections::HashMap<diagnostics::WarningSignature, usize> =
-                std::collections::HashMap::new();
+        if lease.is_change && !warnings.is_empty() {
+            let mut previous = HashMap::new();
             for signature in &lease.previous_warnings {
-                *previous.entry(signature.clone()).or_default() += 1;
+                *previous.entry(signature).or_insert(0usize) += 1;
             }
-            for warning in &warnings {
-                if let Some(count) = previous.get_mut(&warning.signature)
+            for (i, signature) in signatures.iter().enumerate() {
+                if let Some(count) = previous.get_mut(signature)
                     && *count > 0
                 {
                     *count -= 1;
                     continue;
                 }
-                protocol.push(protocol_diagnostic(&warning.info, uri.as_ref()));
+                // A shorter display prefix ends in one summary covering
+                // every remaining source hint. Publish it at most once.
+                let slot = i.min(warnings.len() - 1);
+                protocol.push(protocol_diagnostic(&warnings[slot], uri.as_ref()));
+                if slot + 1 == warnings.len() {
+                    break;
+                }
             }
         }
-        let new_signatures = warnings
-            .iter()
-            .map(|warning| warning.signature.clone())
-            .collect::<Vec<_>>();
         let parsed = matches!(
             &cache,
             diagnostics::CacheAdmission::Admitted {
@@ -183,7 +185,7 @@ impl Backend {
         if let Some(slot) = documents.slots.get_mut(&lease.uri) {
             slot.pending_parse_ok = parsed;
             if parsed {
-                slot.warnings = new_signatures;
+                slot.warnings = signatures;
                 if lease.is_change {
                     slot.unpublished_change = true;
                 } else {

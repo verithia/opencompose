@@ -233,8 +233,8 @@ pub fn authored_import_with_channels(
         row.id = TrackId(id());
         project.tracks.push(row);
     }
-    let text = serialize(&project);
-    let reopened = parse(&text).map_err(|e| e.to_string())?;
+    let (text, reopened) =
+        serialize_and_reopen(&project, Default::default()).map_err(|e| e.to_string())?;
     if project != reopened || serialize(&reopened) != text {
         return Err("MIDI import cannot round-trip in clip notation".into());
     }

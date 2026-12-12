@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    address::{CanonicalParameter, output_canonical, resolve_output_selector},
+    address::{CanonicalParameter, output_canonical},
     midi,
 };
 use FindingKind as F;
@@ -117,6 +117,9 @@ impl<'a> Context<'a> {
         let clock = Clock::new(&self.project.properties()).ok();
         for t in &self.project.tracks {
             for p in &t.placements {
+                if let Some(name) = &p.name {
+                    self.placements.entry(name).or_insert(p);
+                }
                 let site = r.site(p.id.0, &t.name);
                 let id = match &p.content {
                     PlacedContent::Inline(c) => c.id,
@@ -175,21 +178,17 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    pub(super) fn ports(&self, preset: PresetId) -> Option<&[OutputPortDeclaration]> {
-        self.caps
-            .outputs
-            .get(&preset)
-            .or_else(|| self.ports.get(&preset))
-            .map(Vec::as_slice)
-    }
     pub(super) fn output(
         &self,
         preset: PresetId,
-        s: &OutputSelector,
-    ) -> Result<CanonicalOutput, OutputSelectorError> {
-        match self.ports(preset) {
-            Some(ports) => resolve_output_selector(s, ports).map(CanonicalOutput::Port),
-            None => Ok(output_canonical(s)),
+        selector: &OutputSelector,
+    ) -> Result<CanonicalOutput, &PortIndex<'a>> {
+        match self.ports.get(&preset) {
+            Some(index) => index
+                .lookup(selector)
+                .map(CanonicalOutput::Port)
+                .ok_or(index),
+            None => Ok(output_canonical(selector)),
         }
     }
     fn selected(
@@ -201,7 +200,19 @@ impl<'a> Context<'a> {
     ) -> Check<Option<CanonicalOutput>> {
         match self.output(p.id, selector) {
             Ok(port) => Ok(Some(port)),
-            Err(cause) => {
+            Err(index) => {
+                // Only retained findings copy the available inventory.
+                // Charge before allocating a list for each failed selector.
+                let entries = index.entries();
+                if matches!(selector, OutputSelector::Port(_)) {
+                    r.expand::<String>(entries.len(), site)?;
+                    for (_, name) in entries {
+                        r.reserve(name.map_or(0, str::len), site)?;
+                    }
+                } else {
+                    r.expand::<u32>(entries.len(), site)?;
+                }
+                let cause = index.error(selector);
                 r.issue(
                     site,
                     F::InvalidOutput {
@@ -215,43 +226,55 @@ impl<'a> Context<'a> {
         }
     }
     fn preset(&mut self, p: &'a PresetDefinition, site: Site, r: &mut Report) -> Check {
-        let main = OutputPortDeclaration {
-            number: 1,
-            name: None,
-        };
+        let declared = self.caps.outputs.get(&p.id);
+        if let Some(ports) = declared {
+            r.charge(ports.len(), site)?;
+            self.ports.insert(p.id, PortIndex::new(ports));
+        }
         match &p.source {
             PresetSource::Kit { pads, layers, .. } => {
-                let mut names = HashSet::new();
-                let mut ports = vec![main];
+                let mut notes = HashMap::new();
+                let mut ports = PortIndex::default();
+                ports.add(1, None);
                 let lines = r.line(p.id.0).map_or(&[][..], |l| l.children.as_slice());
                 let mut rows = lines.iter().filter(|l| l.text.starts_with("pad "));
                 for pad in pads {
-                    duplicate(
-                        &mut names,
-                        site.at(rows.next().map(|l| l.span)),
-                        &pad.name,
-                        "pad",
-                        r,
-                    )?;
-                    ports.push(OutputPortDeclaration {
-                        number: ports.len() as u32 + 1,
-                        name: Some(pad.name.clone()),
-                    });
+                    let at = site.at(rows.next().map(|l| l.span));
+                    match notes.entry(pad.name.as_str()) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(&pad.note);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {
+                            r.issue(
+                                at,
+                                F::DuplicateName {
+                                    namespace: "pad",
+                                    name: pad.name.clone(),
+                                },
+                            )?;
+                        }
+                    }
+                    if declared.is_none() {
+                        ports.add(ports.entries().len() as u32 + 1, Some(&pad.name));
+                    }
                 }
                 let mut rows = lines.iter().filter(|l| l.text.starts_with("layer "));
                 for layer in layers {
                     let span = rows.next().map(|l| l.span);
-                    if !names.contains(layer.pad.as_str()) {
-                        r.issue(site.at(span), unknown_pad(p, pads, &layer.pad))?;
+                    if !notes.contains_key(layer.pad.as_str()) {
+                        unknown_pad(p, pads, &layer.pad, site.at(span), r)?;
                     }
                 }
-                self.ports.insert(p.id, ports);
+                self.pad_notes.insert(p.id, notes);
+                if declared.is_none() {
+                    self.ports.insert(p.id, ports);
+                }
             }
             PresetSource::Device {
                 kind: DeviceKind::Builtin | DeviceKind::Sample | DeviceKind::Soundfont,
                 ..
-            } => {
-                self.ports.insert(p.id, vec![main]);
+            } if declared.is_none() => {
+                self.ports.entry(p.id).or_default().add(1, None);
             }
             _ => {}
         }
@@ -399,7 +422,7 @@ impl<'a> Context<'a> {
                 )?;
                 continue;
             };
-            events(d, p, site, r)?;
+            events(d, p, self.pad_notes.get(&p.id), site, r)?;
             let aux = outputs.remove(&d.id).unwrap_or_default();
             if (d.main_mix.is_some() || aux.is_empty())
                 && let Some(port) = self.selected(p, &OutputSelector::Main, site, r)?
@@ -433,15 +456,28 @@ impl<'a> Context<'a> {
     }
 }
 
-fn unknown_pad(p: &PresetDefinition, pads: &[Pad], pad: &str) -> FindingKind {
-    F::UnknownPad {
-        preset: p.name.clone(),
-        pad: pad.into(),
-        available: pads.iter().map(|v| v.name.clone()).collect(),
+fn unknown_pad(p: &PresetDefinition, pads: &[Pad], pad: &str, site: Site, r: &mut Report) -> Check {
+    r.expand::<String>(pads.len(), site)?;
+    for available in pads {
+        r.reserve(available.name.len(), site)?;
     }
+    r.issue(
+        site,
+        F::UnknownPad {
+            preset: p.name.clone(),
+            pad: pad.into(),
+            available: pads.iter().map(|v| v.name.clone()).collect(),
+        },
+    )
 }
 
-fn events(d: &InstrumentDefinition, p: &PresetDefinition, site: Site, r: &mut Report) -> Check {
+fn events(
+    d: &InstrumentDefinition,
+    p: &PresetDefinition,
+    notes: Option<&HashMap<&str, &Pitch>>,
+    site: Site,
+    r: &mut Report,
+) -> Check {
     let pads = match &p.source {
         PresetSource::Kit { pads, .. } => pads.as_slice(),
         _ => &[],
@@ -469,10 +505,10 @@ fn events(d: &InstrumentDefinition, p: &PresetDefinition, site: Site, r: &mut Re
             EventKind::Hits { pads: targets, .. } => {
                 hits = Some(at);
                 for pad in targets {
-                    if let Some(mapped) = pads.iter().find(|v| v.name == *pad) {
-                        bad |= outside(&mapped.note);
+                    if let Some(note) = notes.and_then(|map| map.get(pad.as_str())) {
+                        bad |= outside(note);
                     } else {
-                        r.issue(at, unknown_pad(p, pads, pad))?;
+                        unknown_pad(p, pads, pad, at, r)?;
                     }
                 }
             }

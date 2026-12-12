@@ -701,10 +701,10 @@ mod resolve;
 pub use resolve::*;
 mod read;
 mod syntax;
-pub use read::{parse, parse_document, parse_with_limits};
+pub use read::{EditSession, parse, parse_bytes, parse_document, parse_with_limits};
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
-pub use write::serialize;
+pub use write::{serialize, serialize_and_reopen, serialize_checked};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -755,3 +755,10 @@ pub fn synth_receiver_key(key: &str) -> Option<String> {
 fn valid_pan(value: f64) -> bool {
     (-1.0..=1.0).contains(&value)
 }
+
+#[cfg(all(test, feature = "perf-tests"))]
+mod perf;
+
+pub use crate::warning::MAX_AUTHORING_WARNINGS;
+mod bounds;
+pub use bounds::{MAX_EDGES, MAX_GROUPS, MAX_LINE_BYTES};

@@ -33,16 +33,12 @@ pub(crate) struct WarningSignature {
     pub snippet: String,
 }
 
-#[derive(Clone)]
-pub(crate) struct AuthoringWarning {
-    pub info: DiagnosticInfo,
-    pub signature: WarningSignature,
-}
-
 pub(crate) struct DocumentAnalysis<'a> {
     pub cache: CacheAdmission<'a>,
     pub errors: Vec<DiagnosticInfo>,
-    pub warnings: Vec<AuthoringWarning>,
+    pub warnings: Vec<DiagnosticInfo>,
+    /// Reader hints before the display budget is shared with semantic findings.
+    pub signatures: Vec<WarningSignature>,
 }
 
 #[cfg(test)]
@@ -61,46 +57,46 @@ pub(crate) fn parse_with_limits(
         CacheAdmission::Rejected => None,
     };
     let mut diagnostics = analysis.errors;
-    diagnostics.extend(analysis.warnings.into_iter().map(|warning| warning.info));
+    diagnostics.extend(analysis.warnings);
     (project, diagnostics)
 }
 
 pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> DocumentAnalysis<'_> {
     match authored::parse_with_limits(source, limits) {
         Ok(document) => {
-            let errors = crate::validate::diagnostics(&document);
-            let warnings = document
+            let report = authored::validation::diagnostics(&document);
+            let mut errors = crate::validate::diagnostics(&document, report.findings);
+            let signatures = document
                 .warnings
+                .iter()
+                .map(|warning| WarningSignature {
+                    kind: warning.kind,
+                    hint: warning.hint.clone(),
+                    snippet: warning.span.text(source).unwrap_or_default().into(),
+                })
+                .collect();
+            let mut warnings: Vec<_> = report
+                .hints
                 .iter()
                 .map(|warning| {
                     let (range, location) = mapped_range(&document, warning.span);
-                    AuthoringWarning {
-                        info: DiagnosticInfo {
-                            range,
-                            location,
-                            code: match warning.kind {
-                                ParseWarningKind::UnitDenominator => "authored.unit_denominator",
-                                ParseWarningKind::DecimalCoefficient => {
-                                    "authored.decimal_coefficient"
-                                }
-                                ParseWarningKind::BareDecimal => "authored.bare_decimal",
-                            },
-                            details: serde_json::json!({}),
-                            category: authored::validation::Category::Timing,
-                            related: vec![],
-                            hint: warning.hint.clone(),
-                            message: warning.hint.clone(),
-                            severity: DiagnosticSeverity::WARNING,
-                            replacement: None,
-                        },
-                        signature: WarningSignature {
-                            kind: warning.kind,
-                            hint: warning.hint.clone(),
-                            snippet: warning.span.text(source).unwrap_or_default().into(),
-                        },
+                    DiagnosticInfo {
+                        range,
+                        location,
+                        code: warning.kind.authored_code(),
+                        details: serde_json::json!({}),
+                        category: authored::validation::Category::Timing,
+                        related: vec![],
+                        hint: warning.hint.clone(),
+                        message: warning.hint.clone(),
+                        severity: DiagnosticSeverity::WARNING,
+                        replacement: None,
                     }
                 })
                 .collect();
+            if report.mixed_summary {
+                errors.append(&mut warnings);
+            }
             DocumentAnalysis {
                 cache: CacheAdmission::Admitted {
                     source,
@@ -108,6 +104,7 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                 },
                 errors,
                 warnings,
+                signatures,
             }
         }
         Err(error) => {
@@ -160,6 +157,7 @@ pub(crate) fn analyze_with_limits(source: &str, limits: SourceLimits) -> Documen
                     replacement,
                 }],
                 warnings: vec![],
+                signatures: vec![],
             }
         }
     }

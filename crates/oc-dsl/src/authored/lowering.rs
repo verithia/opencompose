@@ -110,6 +110,11 @@ impl Project {
     pub fn schedule(&self) -> Result<Schedule<'_>> {
         self.check_session()
             .map_err(|_| LowerError::InvalidProject)?;
+        self.resolve_schedule()
+    }
+
+    /// Resolve a checked snapshot into timed instances and their presets.
+    pub(super) fn resolve_schedule(&self) -> Result<Schedule<'_>> {
         let clock = Clock::new(&self.properties())?;
         let limits = crate::source_map::SourceLimits::default();
         let mut plan = Schedule {

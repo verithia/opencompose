@@ -171,14 +171,15 @@ impl<'a> Context<'a> {
             let AuthoredRoutes::Explicit(routes) = &mix.routes else {
                 continue;
             };
-            let tokens = r
+            let mut tokens = r
                 .value(r.line(id), "routes")
                 .and_then(|v| syntax::list(v).ok())
-                .unwrap_or_default();
+                .into_iter()
+                .flatten();
             let mut named = HashSet::new();
             let mut unnamed = HashSet::new();
-            for (i, route) in routes.iter().enumerate() {
-                let at = site.at(tokens.get(i).and_then(|t| r.token(t)));
+            for route in routes {
+                let at = site.at(tokens.next().and_then(|t| r.token(t)));
                 let (to, aux) = match self.destination(route, &graph) {
                     Ok(dest) => dest,
                     Err(issue) => {
@@ -228,14 +229,7 @@ impl<'a> Context<'a> {
             })
         };
         let scoped = if let Some(RouteScope::Placement(n)) = &route.scope {
-            Some(
-                self.project
-                    .tracks
-                    .iter()
-                    .flat_map(|t| &t.placements)
-                    .find(|p| p.name.as_ref() == Some(n))
-                    .ok_or_else(bad)?,
-            )
+            Some(*self.placements.get(n.as_str()).ok_or_else(bad)?)
         } else {
             None
         };

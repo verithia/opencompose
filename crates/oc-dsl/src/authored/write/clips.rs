@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn placement(lengths: &LengthSpellings, out: &mut String, p: &Placement) {
+pub(super) fn placement(lengths: &LengthSpellings, out: &mut Output, p: &Placement) -> fmt::Result {
     match &p.content {
         PlacedContent::Shared(reference) => {
             writeln!(
@@ -8,11 +8,11 @@ pub(super) fn placement(lengths: &LengthSpellings, out: &mut String, p: &Placeme
                 "  clip: {}{}",
                 name(&reference.name),
                 placement_fields(lengths, p)
-            )
-            .unwrap();
+            )?;
         }
-        PlacedContent::Inline(c) => clip(lengths, out, c, Some(p)),
+        PlacedContent::Inline(c) => clip(lengths, out, c, Some(p))?,
     }
+    Ok(())
 }
 fn placement_fields(lengths: &LengthSpellings, p: &Placement) -> String {
     let mut f = Props::default();
@@ -41,13 +41,13 @@ fn placement_fields(lengths: &LengthSpellings, p: &Placement) -> String {
 
 pub(super) fn clip(
     lengths: &LengthSpellings,
-    out: &mut String,
+    out: &mut Output,
     c: &ClipDefinition,
     p: Option<&Placement>,
-) {
+) -> fmt::Result {
     let pad = if p.is_some() { "  " } else { "" };
     let placement = p.map(|v| placement_fields(lengths, v)).unwrap_or_default();
-    write!(out, "{pad}@clip {}{placement}", name(&c.name)).unwrap();
+    write!(out, "{pad}@clip {}{placement}", name(&c.name))?;
     let mut f = Props::default();
     match &c.content {
         ClipContent::Sample(s) => f.add("sample", quote(&s.sample)),
@@ -60,13 +60,13 @@ pub(super) fn clip(
     match &c.content {
         ClipContent::Instrument(i) => {
             step(lengths, &mut f, i.step);
-            writeln!(out, "{}", f.header()).unwrap();
-            instruments(lengths, out, pad, i);
+            f.finish_header(out)?;
+            instruments(lengths, out, pad, i)?;
         }
         ClipContent::Sample(s) => {
             mixer::mix(&mut f, &s.mix);
-            writeln!(out, "{}", f.header()).unwrap();
-            sample(lengths, out, pad, s);
+            f.finish_header(out)?;
+            sample(lengths, out, pad, s)?;
         }
         ClipContent::Automation(a) => {
             step(lengths, &mut f, a.step);
@@ -77,7 +77,7 @@ pub(super) fn clip(
             }
             f.opt("amount", a.amount.as_ref().map(|v| value(lengths, v)));
             f.flag("hold", a.hold);
-            writeln!(out, "{}", f.header()).unwrap();
+            f.finish_header(out)?;
             for point in &a.points {
                 let mut f = Props::default();
                 f.opt("curve", point.curve.map(|c| c.keyword()));
@@ -90,11 +90,11 @@ pub(super) fn clip(
                     position(&point.position),
                     value(lengths, &point.value),
                     f.attributes()
-                )
-                .unwrap();
+                )?;
             }
         }
     }
+    Ok(())
 }
 fn position(p: &Option<Position>) -> String {
     p.as_ref()
@@ -107,7 +107,12 @@ fn step(lengths: &LengthSpellings, f: &mut Props, mode: StepMode) {
     }
 }
 
-fn instruments(lengths: &LengthSpellings, out: &mut String, pad: &str, clip: &InstrumentClip) {
+fn instruments(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    pad: &str,
+    clip: &InstrumentClip,
+) -> fmt::Result {
     let mut outputs = clip.outputs.iter().peekable();
     let mut names = HashMap::new();
     for (index, instrument) in clip.instruments.iter().enumerate() {
@@ -119,15 +124,20 @@ fn instruments(lengths: &LengthSpellings, out: &mut String, pad: &str, clip: &In
         if let Some(mix) = &instrument.main_mix {
             mixer::mix(&mut f, mix)
         }
-        writeln!(out, "{pad}- {}{}", name(&instrument.name), f.header()).unwrap();
+        write!(out, "{pad}- {}", name(&instrument.name))?;
+        f.finish_header(out)?;
         for event in &instrument.events {
-            write!(out, "{pad}  {}", position(&event.position)).unwrap();
+            write!(out, "{pad}  {}", position(&event.position))?;
             match &event.kind {
-                EventKind::Controller(k) => serializer::write_controller(k, out),
+                EventKind::Controller(k) => {
+                    let mut message = String::new();
+                    serializer::write_controller(k, &mut message);
+                    out.write_str(&message)?;
+                }
                 EventKind::Rest { duration } => {
-                    out.push_str("rest");
+                    out.write_str("rest")?;
                     if let Some(q) = duration {
-                        write!(out, " {}", lengths.event(*q)).unwrap()
+                        write!(out, " {}", lengths.event(*q))?;
                     }
                 }
                 EventKind::Notes {
@@ -138,7 +148,7 @@ fn instruments(lengths: &LengthSpellings, out: &mut String, pad: &str, clip: &In
                     out,
                     pitches.iter().map(Pitch::to_text).collect(),
                     performance,
-                ),
+                )?,
                 EventKind::Hits { pads, performance } => play(
                     lengths,
                     out,
@@ -155,12 +165,12 @@ fn instruments(lengths: &LengthSpellings, out: &mut String, pad: &str, clip: &In
                         })
                         .collect(),
                     performance,
-                ),
+                )?,
             }
             if let Some(ch) = event.channel {
-                write!(out, " ch={}", ch.get()).unwrap()
+                write!(out, " ch={}", ch.get())?;
             }
-            out.push('\n');
+            out.write_char('\n')?;
         }
         // Retain interleaved port declarations across a standalone reopen.
         let next = clip.instruments.get(index + 1);
@@ -169,28 +179,33 @@ fn instruments(lengths: &LengthSpellings, out: &mut String, pad: &str, clip: &In
         {
             let mut f = Props::default();
             mixer::mix(&mut f, &output.mix);
-            writeln!(
+            write!(
                 out,
-                "{pad}- {}.{}{}",
+                "{pad}- {}.{}",
                 names[&output.instrument],
-                output.selector.canonical_selector(),
-                f.header()
-            )
-            .unwrap();
+                output.selector.canonical_selector()
+            )?;
+            f.finish_header(out)?;
         }
     }
+    Ok(())
 }
-fn play(lengths: &LengthSpellings, out: &mut String, targets: Vec<String>, p: &Performance) {
+fn play(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    targets: Vec<String>,
+    p: &Performance,
+) -> fmt::Result {
     if let [only] = targets.as_slice() {
-        out.push_str(only)
+        out.write_str(only)?;
     } else {
-        write!(out, "[{}]", targets.join(" ")).unwrap()
+        write!(out, "[{}]", targets.join(" "))?;
     }
     if let Some(q) = p.duration {
-        write!(out, " {}", lengths.event(q)).unwrap()
+        write!(out, " {}", lengths.event(q))?;
     }
     if let Some(d) = &p.dynamics {
-        write!(out, " {}", serializer::format_dynamics(d)).unwrap()
+        write!(out, " {}", serializer::format_dynamics(d))?;
     }
     let mut f = Props::default();
     f.opt("v", p.velocity);
@@ -211,10 +226,11 @@ fn play(lengths: &LengthSpellings, out: &mut String, targets: Vec<String>, p: &P
             .join(", ");
         f.add("expression", format!("{{{expr}}}"));
     }
-    out.push_str(&f.attributes())
+    out.write_str(&f.attributes())?;
+    Ok(())
 }
 
-fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip) {
+fn sample(lengths: &LengthSpellings, out: &mut Output, pad: &str, s: &SampleClip) -> fmt::Result {
     let mut f = Props::default();
     if let Some(r) = &s.source_range {
         f.add(
@@ -239,7 +255,7 @@ fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip
     f.opt("preserve_formants", s.preserve_formants);
     f.opt("bypass_processing", s.bypass_processing);
     for field in f.0 {
-        writeln!(out, "{pad}{field}").unwrap()
+        writeln!(out, "{pad}{field}")?;
     }
     for w in &s.warp {
         writeln!(
@@ -247,19 +263,17 @@ fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip
             "{pad}warp: {} -> {}",
             lengths.seconds(w.source),
             lengths.seconds(w.destination)
-        )
-        .unwrap()
+        )?;
     }
     if !s.gain_envelope.is_empty() {
-        writeln!(out, "{pad}gain_envelope:").unwrap();
+        writeln!(out, "{pad}gain_envelope:")?;
         for point in &s.gain_envelope {
             writeln!(
                 out,
                 "{pad}  @{} {}",
                 lengths.seconds(point.at),
                 level(point.level)
-            )
-            .unwrap()
+            )?;
         }
     }
     if let Some(t) = &s.tune {
@@ -277,7 +291,8 @@ fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip
         f.opt("window", t.window.map(|n| format!("{n}ct")));
         f.opt("max_move", t.max_move.map(|v| lengths.seconds(v)));
         settings(lengths, &mut f, &t.settings);
-        writeln!(out, "{pad}tune:{}", f.header()).unwrap();
+        write!(out, "{pad}tune:")?;
+        f.finish_header(out)?;
         for note in &t.notes {
             let mut f = Props::default();
             settings(lengths, &mut f, &note.settings);
@@ -294,8 +309,7 @@ fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip
                 "{pad}  @{}{target}{}",
                 lengths.seconds(note.at),
                 f.attributes()
-            )
-            .unwrap();
+            )?;
         }
     }
     for h in &s.harmonies {
@@ -303,8 +317,10 @@ fn sample(lengths: &LengthSpellings, out: &mut String, pad: &str, s: &SampleClip
         f.add("interval", h.interval);
         f.opt("vol", h.vol.map(level));
         f.opt("pan", h.pan);
-        writeln!(out, "{pad}harmony:{}", f.header()).unwrap();
+        write!(out, "{pad}harmony:")?;
+        f.finish_header(out)?;
     }
+    Ok(())
 }
 fn settings(lengths: &LengthSpellings, f: &mut Props, s: &TuneSettings) {
     f.opt("amount", s.amount.map(|v| format!("{v}%")));

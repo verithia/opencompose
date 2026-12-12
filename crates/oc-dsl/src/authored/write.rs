@@ -1,20 +1,102 @@
 use super::*;
-use crate::serializer;
+use crate::{serializer, source_map::SourceLimits};
 use std::{
     collections::HashMap,
-    fmt::{Display, Write},
+    fmt::{self, Display, Write},
 };
 
 mod clips;
 mod mixer;
 
+/// Format a session-checked project and verify that the generated document
+/// can be reopened. Failure spans refer to the generated text. Semantic
+/// validation remains the caller's responsibility.
+pub fn serialize_checked(project: &Project) -> Result<String, Diagnostic> {
+    serialize_and_reopen(project, SourceLimits::default()).map(|(text, _)| text)
+}
+
+/// Apply source limits as the canonical document is written. Return the
+/// reopened project so publishers can also compare identities and spelling.
+pub fn serialize_and_reopen(
+    project: &Project,
+    limits: SourceLimits,
+) -> Result<(String, Project), Diagnostic> {
+    let mut out = Output::new(limits.max_source_bytes());
+    render(project, &mut out).map_err(|_| out.limit_error())?;
+    let reopened = parse_with_limits(&out.text, limits)?.project;
+    Ok((out.text, reopened))
+}
+
+struct Output {
+    text: String,
+    limit: usize,
+    line_bytes: usize,
+}
+
+impl Output {
+    fn new(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            limit,
+            line_bytes: 0,
+        }
+    }
+
+    fn limit_error(&self) -> Diagnostic {
+        let (at, _) = self
+            .text
+            .char_indices()
+            .next_back()
+            .expect("first excess scalar");
+        syntax::Issue(&self.text[at..], DiagnosticKind::Limit).locate(&self.text, &[])
+    }
+}
+
+impl Write for Output {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if self.limit == usize::MAX {
+            self.text.push_str(text);
+            return Ok(());
+        }
+        for part in text.split_inclusive('\n') {
+            let remaining = self.limit - self.text.len();
+            let body = part.strip_suffix('\n').unwrap_or(part);
+            let room = MAX_LINE_BYTES - self.line_bytes;
+            let excess = if body.len() > room {
+                remaining.min(room)
+            } else {
+                remaining
+            };
+            if part.len() > excess {
+                // Keep just enough UTF-8 to identify the same scalar as the reader.
+                self.text
+                    .push_str(&part[..part.ceil_char_boundary(excess + 1)]);
+                return Err(fmt::Error);
+            }
+            self.text.push_str(part);
+            self.line_bytes = if body.len() < part.len() {
+                0
+            } else {
+                self.line_bytes + part.len()
+            };
+        }
+        Ok(())
+    }
+}
+
 /// Canonical text always comes from the authored values, including explicit
 /// empty routes and the placement's normalized total playback length.
+/// Use [`serialize_checked`] before publication when no other readback runs.
 pub fn serialize(p: &Project) -> String {
-    let mut out = String::new();
+    let mut out = Output::new(usize::MAX);
+    render(p, &mut out).expect("unlimited string");
+    out.text
+}
+
+fn render(p: &Project, out: &mut Output) -> fmt::Result {
     let lengths = &p.length_spellings;
     if let Some(version) = &p.version {
-        writeln!(out, "@ocp {}\n", quote(version)).unwrap()
+        writeln!(out, "@ocp {}\n", quote(version))?;
     }
     let mut f = Props::default();
     let clock = &p.clock;
@@ -26,20 +108,16 @@ pub fn serialize(p: &Project) -> String {
             SwingSubdivision::Sixteenth => "16th",
         }),
     );
-    let title = p
-        .name
-        .as_ref()
-        .map(|n| format!(" {}", quote(n)))
-        .unwrap_or_default();
-    writeln!(out, "@project{title}{}", f.header()).unwrap();
+    title(out, "@project", p.name.as_deref())?;
+    f.finish_header(out)?;
     if let Some(n) = clock.tempo {
-        writeln!(out, "  tempo: {n}").unwrap()
+        writeln!(out, "  tempo: {n}")?;
     }
     for row in &clock.tempo_map {
-        writeln!(out, "    @{} {}", project_time(&row.position), row.bpm).unwrap()
+        writeln!(out, "    @{} {}", project_time(&row.position), row.bpm)?;
     }
     if let Some(ts) = clock.time_signature {
-        writeln!(out, "  time_signature: {}/{}", ts.numerator, ts.denominator).unwrap()
+        writeln!(out, "  time_signature: {}/{}", ts.numerator, ts.denominator)?;
     }
     for row in &clock.time_sig_map {
         writeln!(
@@ -48,13 +126,12 @@ pub fn serialize(p: &Project) -> String {
             project_time(&row.position),
             row.numerator,
             row.denominator
-        )
-        .unwrap()
+        )?;
     }
     if let Some(k) = &clock.key {
-        writeln!(out, "  key: {}", serializer::format_key(k)).unwrap()
+        writeln!(out, "  key: {}", serializer::format_key(k))?;
     } else if !clock.key_map.is_empty() {
-        out.push_str("  key:\n")
+        out.write_str("  key:\n")?;
     }
     for row in &clock.key_map {
         writeln!(
@@ -62,26 +139,26 @@ pub fn serialize(p: &Project) -> String {
             "    @{} {}",
             project_time(&row.position),
             serializer::format_key(&row.key)
-        )
-        .unwrap()
+        )?;
     }
     if let Some(export) = &p.export {
-        serializer::write_export(export, &mut out)
+        let mut line = String::new();
+        serializer::write_export(export, &mut line);
+        out.write_str(&line)?;
     }
     for preset in &p.presets {
-        mixer::preset(lengths, &mut out, preset)
+        mixer::preset(lengths, out, preset)?;
     }
     for section in &p.sections {
         let mut f = Props::default();
         f.opt("label", section.label.as_deref().map(quote));
-        writeln!(
+        write!(
             out,
-            "\n@section {} {}{}",
+            "\n@section {} {}",
             name(&section.name),
-            range(&section.pass),
-            f.header()
-        )
-        .unwrap();
+            range(&section.pass)
+        )?;
+        f.finish_header(out)?;
     }
     for marker in &p.markers {
         writeln!(
@@ -89,34 +166,29 @@ pub fn serialize(p: &Project) -> String {
             "\n@marker {} @{}",
             name(&marker.name),
             project_time(&marker.position)
-        )
-        .unwrap()
+        )?;
     }
     for c in &p.clips {
-        out.push('\n');
-        clips::clip(lengths, &mut out, c, None)
+        out.write_char('\n')?;
+        clips::clip(lengths, out, c, None)?;
     }
-    mixer::controls(lengths, &mut out, &p.controls);
+    mixer::controls(lengths, out, &p.controls)?;
     let mut names = HashMap::new();
     for t in &p.tracks {
         let mut f = Props::default();
         f.opt("color", t.color.as_deref().map(quote));
         f.flag("mute", t.muted);
-        writeln!(out, "\n@track {}{}", quote(&t.name), f.header()).unwrap();
+        out.write_char('\n')?;
+        title(out, "@track", Some(&t.name))?;
+        f.finish_header(out)?;
         for placement in &t.placements {
             if let Some(n) = &placement.name {
                 names.insert(placement.id, name(n));
             }
-            clips::placement(lengths, &mut out, placement);
+            clips::placement(lengths, out, placement)?;
         }
     }
     for group in &p.placement_groups {
-        let members = group
-            .members
-            .iter()
-            .map(|id| names[id].as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
         let ops = group
             .linked_operations
             .iter()
@@ -128,28 +200,47 @@ pub fn serialize(p: &Project) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        writeln!(
-            out,
-            "\n@group {} | members: [{members}], link: [{ops}]",
-            name(&group.name)
-        )
-        .unwrap();
+        // A single placement title can appear across many groups. Write
+        // borrowed names in order so no joined list can outrun the sink.
+        let header = format!("@group {}", name(&group.name));
+        let head = "members: [";
+        let tail = format!("link: [{ops}]");
+        let mut width = header.len() + " | ".len() + head.len() + "], ".len() + tail.len();
+        for id in &group.members {
+            width = width.saturating_add(names[id].len());
+        }
+        width = width.saturating_add(group.members.len().saturating_sub(1) * 2);
+        let (sep, end) = if width <= MAX_LINE_BYTES {
+            (" | ", ", ")
+        } else {
+            ("\n  ", "\n  ")
+        };
+        write!(out, "\n{header}{sep}{head}")?;
+        for (i, id) in group.members.iter().enumerate() {
+            if i != 0 {
+                out.write_str(", ")?;
+            }
+            out.write_str(&names[id])?;
+        }
+        writeln!(out, "]{end}{tail}")?;
     }
     for bus in &p.buses {
         let mut f = Props::default();
         mixer::mix(&mut f, &bus.mix);
         f.flag("mute", bus.muted);
-        writeln!(out, "\n@bus {}{}", name(&bus.name), f.header()).unwrap();
-        mixer::inserts(lengths, &mut out, &bus.effects)
+        write!(out, "\n@bus {}", name(&bus.name))?;
+        f.finish_header(out)?;
+        mixer::inserts(lengths, out, &bus.effects)?;
     }
     if let Some(master) = &p.master {
         let mut f = Props::default();
         f.opt("vol", master.gain.map(level));
         f.opt("loudness", master.loudness.map(|n| format!("{n}LUFS")));
-        writeln!(out, "\n@master{}", f.header()).unwrap();
-        mixer::inserts(lengths, &mut out, &master.effects)
+        out.write_str("\n@master")?;
+        f.finish_header(out)?;
+        mixer::inserts(lengths, out, &master.effects)?;
     }
-    out
+    Ok(())
 }
 
 #[derive(Default)]
@@ -171,13 +262,25 @@ impl Props {
     fn join(&self) -> String {
         self.0.join(", ")
     }
-    fn header(&self) -> String {
-        if self.0.is_empty() {
-            String::new()
-        } else {
-            format!(" | {}", self.join())
+    /// Keep ordinary headers compact. A legal set of child properties
+    /// can exceed the line budget when folded into the declaration.
+    fn finish_header(&self, out: &mut Output) -> fmt::Result {
+        if !self.0.is_empty() {
+            let line = out.text.rsplit('\n').next().unwrap();
+            let fields = self.join();
+            if line.len() + 3 + fields.len() <= MAX_LINE_BYTES {
+                out.write_str(" | ")?;
+                out.write_str(&fields)?;
+            } else {
+                let indent = line.len() - line.trim_start().len() + 2;
+                for field in &self.0 {
+                    write!(out, "\n{:indent$}{field}", "")?;
+                }
+            }
         }
+        out.write_char('\n')
     }
+
     fn attributes(&self) -> String {
         self.0
             .iter()
@@ -187,6 +290,20 @@ impl Props {
 }
 
 use crate::address::format_address_name as name;
+fn title(out: &mut Output, keyword: &str, title: Option<&str>) -> fmt::Result {
+    out.write_str(keyword)?;
+    if let Some(title) = title {
+        out.write_char(' ')?;
+        let quoted = quote(title);
+        if keyword.len() + 1 + quoted.len() > MAX_LINE_BYTES {
+            out.write_str(&name(title))?;
+        } else {
+            out.write_str(&quoted)?;
+        }
+    }
+    Ok(())
+}
+
 fn quote(s: &str) -> String {
     serde_json::to_string(s).expect("string")
 }
@@ -252,4 +369,34 @@ fn value(lengths: &LengthSpellings, v: &Value) -> String {
             format!("{}@{}", level(*gain), value(lengths, &freq))
         }
     }
+}
+
+#[test]
+fn repeated_group_titles_stop_at_the_first_excess_scalar() {
+    let mut text = String::from("@clip c | length: q\n@track row\n  clip: c [0 - 1], name: p\n");
+    for n in 0..16 {
+        writeln!(text, "@group g{n} | members: [p]").unwrap();
+    }
+    let mut project = parse(&text).unwrap();
+    project
+        .rename_placement(project.tracks[0].placements[0].id, &"🎵".repeat(32))
+        .unwrap();
+    let full = serialize(&project);
+    let start = full.match_indices("🎵").nth(64).unwrap().0;
+    let mut limits = SourceLimits::default();
+    for cap in start..start + 4 {
+        limits.document.max_encoded_bytes = cap;
+        let mut buffer = Output::new(cap);
+        assert!(render(&project, &mut buffer).is_err());
+        assert_eq!(buffer.text, full[..start + 4]);
+        let err = serialize_and_reopen(&project, limits).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Limit);
+        assert_eq!(err.span.start(), start);
+        assert_eq!(err.span.text(&full), Some("🎵"));
+        assert_eq!(err, parse_with_limits(&full, limits).unwrap_err());
+    }
+    limits.document.max_encoded_bytes = full.len();
+    let (rendered, reopened) = serialize_and_reopen(&project, limits).unwrap();
+    assert_eq!(rendered, full);
+    assert_eq!(serialize(&reopened), full);
 }

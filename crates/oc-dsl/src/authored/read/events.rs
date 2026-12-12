@@ -1,5 +1,10 @@
 use super::*;
 
+enum Targets {
+    Notes(Vec<Pitch>),
+    Hits(Vec<String>),
+}
+
 impl Reader {
     fn content<'a>(
         &mut self,
@@ -43,9 +48,11 @@ impl Reader {
                 && Dynamics::from_token(token).is_none()
             {
                 parts = tail;
-                let length = self.timed(token, |_, hits| {
-                    position::parse_event_duration_inner(token, hits)
-                })?;
+                let base = token.as_ptr() as usize - self.base;
+                let length = position::parse_duration_recording(token, |hit| {
+                    self.warnings.record(base, hit)
+                })
+                .map_err(|err| Issue(token, D::Position(err.message)))?;
                 self.lengths
                     .remember_event(length.quarters, length.authored.as_deref().unwrap_or(token));
                 Some(length.quarters)
@@ -58,6 +65,17 @@ impl Reader {
                 }
                 (None, EventKind::Rest { duration })
             } else {
+                // Charge a chord before processing attributes but defer
+                // pitch and pad diagnostics until the channel is checked.
+                let chord = if head.starts_with('[') {
+                    let body = wrapped(head, '[', ']')?;
+                    for member in split_tokens(body, ' ') {
+                        self.budget.item(member)?;
+                    }
+                    Some(body)
+                } else {
+                    None
+                };
                 let dynamics = parts.first().and_then(|v| Dynamics::from_token(v));
                 if dynamics.is_some() {
                     parts = &parts[1..]
@@ -79,32 +97,22 @@ impl Reader {
                     articulation: attrs.get("articulation", name)?,
                     bend: attrs.get("bend", |s| bend(&mut self.lengths, s))?,
                     expression: attrs
-                        .get("expression", |s| expression(&mut self.lengths, s))?
+                        .get("expression", |s| {
+                            expression(&mut self.lengths, &mut self.budget, s)
+                        })?
                         .unwrap_or_default(),
                 };
                 attrs.finish()?;
-                let members = if head.starts_with('[') {
-                    split(wrapped(head, '[', ']')?, ' ')
-                } else {
-                    vec![head]
+                let targets = match chord {
+                    Some(body) => Self::targets(head, split_tokens(body, ' '))?,
+                    None => Self::targets(head, std::iter::once(head))?,
                 };
-                let first = members
-                    .first()
-                    .ok_or_else(|| expected(head, "a note or pad"))?;
-                let kind = if Pitch::from_text(first).is_some() {
-                    EventKind::Notes {
-                        pitches: members.into_iter().map(pitch).collect::<Read<_>>()?,
+                let kind = match targets {
+                    Targets::Notes(pitches) => EventKind::Notes {
+                        pitches,
                         performance,
-                    }
-                } else {
-                    let mut pads = vec![];
-                    for pad in members {
-                        if Pitch::from_text(pad).is_some() || pad == "rest" {
-                            return Err(expected(pad, "a pad name"));
-                        }
-                        pads.push(name(pad)?)
-                    }
-                    EventKind::Hits { pads, performance }
+                    },
+                    Targets::Hits(pads) => EventKind::Hits { pads, performance },
                 };
                 (ch, kind)
             }
@@ -115,6 +123,29 @@ impl Reader {
             channel,
             kind,
         })
+    }
+
+    fn targets<'s>(head: &'s str, members: impl Iterator<Item = &'s str>) -> Read<'s, Targets> {
+        let mut targets = None;
+        for member in members {
+            let list = targets.get_or_insert_with(|| {
+                if Pitch::from_text(member).is_some() {
+                    Targets::Notes(Vec::new())
+                } else {
+                    Targets::Hits(Vec::new())
+                }
+            });
+            match list {
+                Targets::Notes(pitches) => pitches.push(pitch(member)?),
+                Targets::Hits(pads) => {
+                    if Pitch::from_text(member).is_some() || member == "rest" {
+                        return Err(expected(member, "a pad name"));
+                    }
+                    pads.push(name(member)?);
+                }
+            }
+        }
+        targets.ok_or_else(|| expected(head, "a note or pad"))
     }
 
     pub(super) fn automation<'s>(
@@ -263,9 +294,14 @@ pub(super) fn numeric_value<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Re
         n => Ok(n),
     }
 }
-fn expression<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, Vec<Expression>> {
+fn expression<'s>(
+    lengths: &mut LengthSpellings,
+    budget: &mut bounds::Budget,
+    s: &'s str,
+) -> Read<'s, Vec<Expression>> {
     let mut result = vec![];
-    for item in split(wrapped(s, '{', '}')?, ',') {
+    for item in split_tokens(wrapped(s, '{', '}')?, ',') {
+        budget.item(item)?;
         let (k, v) = item
             .split_once(':')
             .ok_or_else(|| expected(item, "an expression curve"))?;

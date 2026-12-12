@@ -154,6 +154,7 @@ fn authoring_warning_key(source: &str, warning: &crate::warning::ParseWarning) -
         crate::warning::ParseWarningKind::UnitDenominator => "unit-denominator",
         crate::warning::ParseWarningKind::DecimalCoefficient => "decimal-coefficient",
         crate::warning::ParseWarningKind::BareDecimal => "bare-decimal",
+        crate::warning::ParseWarningKind::Omitted { .. } => "omitted-warnings",
     };
     let snippet = warning.span.text(source).unwrap_or("");
     format!("{kind}\u{1f}{}\u{1f}{snippet}", warning.hint)

@@ -3,7 +3,7 @@
 use super::{authored, bytes, validate_playback};
 use anyhow::{Result, bail};
 use authored::validation::{Finding, Severity};
-use oc_dsl::{ParseWarningKind, source_map::ByteSpan};
+use oc_dsl::source_map::ByteSpan;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -61,14 +61,7 @@ fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result
             "message":e.to_string()
         }));
     })?;
-    let source = std::str::from_utf8(&data).inspect_err(|e| {
-        let start = e.valid_up_to();
-        diagnostics.push(json!({
-            "code":"authored.invalid_utf8", "category":"syntax", "severity":"error",
-            "message":e.to_string(), "start":start, "end":start
-        }));
-    })?;
-    let doc = authored::parse_document(source).inspect_err(|error| {
+    let doc = authored::parse_bytes(&data, Default::default()).inspect_err(|error| {
         diagnostics.push(json!({
             "code":error.code(), "category":category(error.category()), "severity":severity(error.severity()),
             "message":error.kind.to_string(), "hint":error.hint(),
@@ -76,21 +69,16 @@ fn collect(input: &Path, playback: bool, diagnostics: &mut Vec<Value>) -> Result
             "start":error.span.start(), "end":error.span.end()
         }));
     })?;
-    for warning in &doc.warnings {
-        let code = match warning.kind {
-            ParseWarningKind::UnitDenominator => "authored.unit_denominator",
-            ParseWarningKind::DecimalCoefficient => "authored.decimal_coefficient",
-            ParseWarningKind::BareDecimal => "authored.bare_decimal",
-        };
+    let report = authored::validation::diagnostics(&doc);
+    for warning in report.hints.iter() {
         diagnostics.push(json!({
-            "code":code, "category":"timing", "severity":"warning",
+            "code":warning.kind.authored_code(), "category":"timing", "severity":"warning",
             "message":warning.hint, "hint":warning.hint,
             "start":warning.span.start(), "end":warning.span.end()
         }));
     }
-    let findings = authored::validate(&doc);
-    diagnostics.extend(findings.iter().map(finding));
-    require_valid(&findings)?;
+    diagnostics.extend(report.findings.iter().map(finding));
+    require_valid(&report.findings)?;
     if playback {
         validate_playback(&doc.project, input).inspect_err(|error| {
             diagnostics.push(json!({

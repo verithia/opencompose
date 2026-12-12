@@ -1,13 +1,18 @@
 use super::*;
 
-pub(super) fn mix<'a>(f: &mut Fields<'a>) -> Read<'a, OutputMix> {
+pub(super) fn mix<'a>(budget: &mut bounds::Budget, f: &mut Fields<'a>) -> Read<'a, OutputMix> {
     Ok(OutputMix {
         gain: f.aliases(&["vol", "volume"], level)?,
         pan: f.get("pan", pan)?,
         routes: match f.get("routes", list)? {
             None => AuthoredRoutes::Omitted,
             Some(items) => {
-                AuthoredRoutes::Explicit(items.into_iter().map(route).collect::<Read<_>>()?)
+                let mut routes = Vec::new();
+                for item in items {
+                    budget.edge(item)?;
+                    routes.push(route(item)?);
+                }
+                AuthoredRoutes::Explicit(routes)
             }
         },
     })
@@ -148,7 +153,12 @@ impl Reader {
             })?,
             params: f
                 .get("params", |s| {
-                    attributes(&mut self.lengths, wrapped(s, '{', '}')?, ':')
+                    attributes(
+                        &mut self.lengths,
+                        &mut self.budget,
+                        wrapped(s, '{', '}')?,
+                        ':',
+                    )
                 })?
                 .unwrap_or_default(),
             effects: effects.unwrap_or_default(),
@@ -253,7 +263,7 @@ impl Reader {
                 id: EffectId(self.id(row)),
                 label,
                 device,
-                attributes: attributes(&mut self.lengths, attrs.trim(), '=')?,
+                attributes: attributes(&mut self.lengths, &mut self.budget, attrs.trim(), '=')?,
             });
         }
         Ok(result)
@@ -280,7 +290,7 @@ impl Reader {
             id: BusId(self.id(line)),
             name,
             muted: f.flag("mute")?,
-            mix: mix(&mut f)?,
+            mix: mix(&mut self.budget, &mut f)?,
             effects,
         };
         f.finish()?;
@@ -318,18 +328,23 @@ pub(super) fn source<'s>(
     f.finish()?;
     Ok(source)
 }
-pub(super) fn link<'s>(lengths: &mut LengthSpellings, line: &Line<'s>) -> Read<'s, ControlLink> {
+pub(super) fn link<'s>(
+    lengths: &mut LengthSpellings,
+    budget: &mut bounds::Budget,
+    line: &Line<'s>,
+) -> Read<'s, ControlLink> {
     let (n, props) = named(line.text)?;
     let mut f = Fields::new(props)?;
     let mut targets = vec![];
     for child in &line.children {
         if let Some(body) = child.text.strip_prefix("->") {
+            budget.edge(child.text)?;
             let mut row = Fields::new(Some(body.trim()))?;
             for item in &child.children {
                 row.add(leaf(item)?)?
             }
             targets.push(LinkTarget {
-                target: address(row.required("target", body)?)?,
+                target: address(budget, row.required("target", body)?)?,
                 formula: row
                     .get("formula", |s| s.parse().map_err(|_| reject(s)))?
                     .ok_or_else(|| expected(body, "formula"))?,

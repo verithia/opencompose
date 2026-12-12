@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) fn sample<'s>(
     lengths: &mut LengthSpellings,
+    budget: &mut bounds::Budget,
     sample: String,
     f: &mut Fields<'s>,
     rows: Vec<&Line<'s>>,
@@ -87,7 +88,7 @@ pub(super) fn sample<'s>(
     }
     Ok(SampleClip {
         sample,
-        mix: mixer::mix(f)?,
+        mix: mixer::mix(budget, f)?,
         source_range: f.get("source_range", |s| source_range(lengths, s))?,
         gain: f.get("gain", level)?,
         gain_envelope,

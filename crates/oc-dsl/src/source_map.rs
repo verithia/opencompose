@@ -163,6 +163,20 @@ pub struct SourceLimits {
     pub max_map_entries: usize,
     pub max_index_entries: usize,
 }
+impl SourceLimits {
+    pub(crate) fn excess_scalar(self, source: &str) -> Option<&str> {
+        let cap = self.max_source_bytes();
+        (source.len() > cap)
+            .then(|| &source[source.floor_char_boundary(cap)..source.ceil_char_boundary(cap + 1)])
+    }
+
+    pub(crate) fn max_source_bytes(self) -> usize {
+        self.document
+            .max_encoded_bytes
+            .min(self.document.max_decoded_bytes)
+    }
+}
+
 impl Default for SourceLimits {
     fn default() -> Self {
         Self {
@@ -196,7 +210,9 @@ pub enum DocumentParseError {
     Source(#[from] SourceMapError),
 }
 
-#[derive(Debug)]
+mod edit;
+
+#[derive(Clone, Copy, Debug)]
 struct Checkpoint {
     byte: usize,
     position: Utf16Position,
@@ -252,13 +268,26 @@ fn advance_position(
     Ok(newline)
 }
 
+pub(crate) struct IndexFailure<'a> {
+    pub token: &'a str,
+    cause: SourceMapError,
+}
+
 impl SourceMap {
     /// Build a map and its sparse position checkpoints.
     pub(crate) fn new(source: &str, limits: SourceLimits) -> Result<Self, SourceMapError> {
-        if source.len() > limits.document.max_encoded_bytes
-            || source.len() > limits.document.max_decoded_bytes
-        {
-            return Err(SourceMapError::SourceLimit);
+        Self::new_located(source, limits).map_err(|err| err.cause)
+    }
+
+    pub(crate) fn new_located(
+        source: &str,
+        limits: SourceLimits,
+    ) -> Result<Self, IndexFailure<'_>> {
+        if let Some(token) = limits.excess_scalar(source) {
+            return Err(IndexFailure {
+                token,
+                cause: SourceMapError::SourceLimit,
+            });
         }
         let mut checkpoints = Vec::new();
         let mut position = Utf16Position {
@@ -270,12 +299,28 @@ impl SourceMap {
             Checkpoint { byte: 0, position },
             limits.max_index_entries,
             "UTF-16 index",
-        )?;
+        )
+        .map_err(|cause| IndexFailure {
+            token: &source[..0],
+            cause,
+        })?;
         let mut distance = 0;
         for (byte, ch) in source.char_indices() {
-            let newline = advance_position(&mut position, source, byte, ch)?;
+            let failure = |cause| {
+                let start = if ch == '\n' && source[..byte].ends_with('\r') {
+                    byte - 1
+                } else {
+                    byte
+                };
+                IndexFailure {
+                    token: &source[start..byte + ch.len_utf8()],
+                    cause,
+                }
+            };
+            let newline = advance_position(&mut position, source, byte, ch).map_err(failure)?;
             distance += 1;
-            if distance == 64 || newline {
+            // CRLF has no addressable position between its two bytes.
+            if newline || (distance == 64 && ch != '\r') {
                 bounded_push(
                     &mut checkpoints,
                     Checkpoint {
@@ -284,7 +329,8 @@ impl SourceMap {
                     },
                     limits.max_index_entries,
                     "UTF-16 index",
-                )?;
+                )
+                .map_err(failure)?;
                 distance = 0;
             }
         }

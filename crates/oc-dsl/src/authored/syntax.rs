@@ -45,6 +45,10 @@ pub enum DiagnosticKind {
     },
     #[error("source limit exceeded")]
     Limit,
+    #[error("invalid UTF-8 text")]
+    InvalidUtf8,
+    #[error("invalid UTF-16 edit range")]
+    InvalidUtf16,
     #[error("invalid indentation")]
     Indentation,
     #[error("unbalanced delimiters or quote")]
@@ -163,14 +167,21 @@ pub(super) fn reject(token: &str) -> Issue<'_> {
 }
 
 pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_>> {
-    let map = SourceMap::new(source, limits).map_err(|_| Issue(&source[..0], D::Limit))?;
+    if let Some(excess) = limits.excess_scalar(source) {
+        return Err(Issue(excess, D::Limit));
+    }
+    let entries = limits.max_map_entries.min(limits.max_parse_nodes);
     let mut comments = vec![];
     let mut lines = vec![];
-    for raw in source.lines() {
-        if raw.len() > 65536
-            || lines.len() + comments.len() >= limits.max_map_entries.min(limits.max_parse_nodes)
-        {
-            return Err(Issue(raw, D::Limit));
+    // CRLF contributes one empty fragment. Blank fragments have no
+    // entries, and the source index owns logical line numbering.
+    for raw in source.split(['\r', '\n']) {
+        if raw.len() > super::MAX_LINE_BYTES {
+            let limit = super::MAX_LINE_BYTES;
+            return Err(Issue(
+                &raw[raw.floor_char_boundary(limit)..raw.ceil_char_boundary(limit + 1)],
+                D::Limit,
+            ));
         }
         let mut end = raw.len();
         let mut quote = false;
@@ -194,10 +205,12 @@ pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_
             }
             if raw[i..].starts_with("//") {
                 end = i;
-                comments.push(span(source, &raw[i..]));
                 break;
             }
             match ch {
+                '(' | '[' | '{' if stack.len() >= limits.max_parse_depth => {
+                    return Err(Issue(&raw[i..i + 1], D::Limit));
+                }
                 '(' => stack.push(')'),
                 '[' => stack.push(']'),
                 '{' => stack.push('}'),
@@ -206,18 +219,25 @@ pub(super) fn scan(source: &str, limits: SourceLimits) -> Read<'_, SourceTree<'_
                 }
                 _ => {}
             }
-            if stack.len() > limits.max_parse_depth {
-                return Err(Issue(raw, D::Limit));
-            }
         }
         let text = raw[..end].trim();
         if quote || !stack.is_empty() {
             return Err(Issue(text, D::Delimiter));
         }
         if !text.is_empty() {
+            if lines.len() + comments.len() >= entries {
+                return Err(Issue(text, D::Limit));
+            }
             lines.push((raw.len() - raw.trim_start().len(), text));
         }
+        if end < raw.len() {
+            if lines.len() + comments.len() >= entries {
+                return Err(Issue(&raw[end..], D::Limit));
+            }
+            comments.push(span(source, &raw[end..]));
+        }
     }
+    let map = SourceMap::new_located(source, limits).map_err(|err| Issue(err.token, D::Limit))?;
     let mut input = lines.as_slice();
     let blocks = level(source, &mut input, 0, limits.max_parse_depth.min(64))?;
     Ok(SourceTree {
@@ -262,10 +282,14 @@ fn level<'s>(
 /// The scanner has already checked pairs. Delimiters inside quotes and
 /// nested maps, chords and selectors never split an enclosing property list.
 pub(super) fn split(s: &str, sep: char) -> Vec<&str> {
+    split_tokens(s, sep).collect()
+}
+
+pub(super) fn split_tokens(s: &str, sep: char) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut escape = false;
     let mut depth = 0i32;
-    s.split(|c: char| {
+    s.split(move |c: char| {
         if escape {
             escape = false;
             return false;
@@ -289,8 +313,7 @@ pub(super) fn split(s: &str, sep: char) -> Vec<&str> {
         depth == 0 && (c == sep || (sep == ' ' && c == '\t'))
     })
     .map(str::trim)
-    .filter(|part| sep != ' ' || !part.is_empty())
-    .collect()
+    .filter(move |part| sep != ' ' || !part.is_empty())
 }
 
 pub(super) fn header(s: &str) -> Read<'_, (&str, Option<&str>)> {
@@ -307,13 +330,9 @@ pub(super) fn wrapped(s: &str, open: char, close: char) -> Read<'_, &str> {
         .map(str::trim)
         .ok_or_else(|| expected(s, "a delimited list"))
 }
-pub(super) fn list(s: &str) -> Read<'_, Vec<&str>> {
+pub(super) fn list(s: &str) -> Read<'_, impl Iterator<Item = &str>> {
     let body = wrapped(s, '[', ']')?;
-    Ok(if body.is_empty() {
-        vec![]
-    } else {
-        split(body, ',')
-    })
+    Ok(split_tokens(body, ',').filter(move |_| !body.is_empty()))
 }
 
 pub(super) fn name(s: &str) -> Read<'_, String> {
@@ -341,6 +360,10 @@ pub(super) fn leaf<'s>(line: &Line<'s>) -> Read<'s, &'s str> {
     Ok(line.text)
 }
 
+// Fixed vocabulary per owner. Even sample declarations have fewer than
+// 32 properties. Parameter and expression maps use separate item budgets.
+const MAX_FIELDS: usize = 32;
+
 #[derive(Default)]
 pub(super) struct Fields<'a>(BTreeMap<&'a str, Option<&'a str>>);
 impl<'a> Fields<'a> {
@@ -352,7 +375,7 @@ impl<'a> Fields<'a> {
         Ok(fields)
     }
     pub fn add(&mut self, props: &'a str) -> Read<'a, ()> {
-        for item in split(props, ',') {
+        for item in split_tokens(props, ',') {
             if let Some((k, v)) = item.split_once(':') {
                 self.insert(k.trim(), Some(v.trim()))?;
             } else {
@@ -373,10 +396,16 @@ impl<'a> Fields<'a> {
         if k.is_empty() || v == Some("") {
             return Err(reject(k));
         }
-        if self.0.insert(k, v).is_some() {
-            return Err(duplicate(k));
+        use std::collections::btree_map::Entry;
+        let full = self.0.len() >= MAX_FIELDS;
+        match self.0.entry(k) {
+            Entry::Occupied(_) => Err(duplicate(k)),
+            Entry::Vacant(_) if full => Err(Issue(k, D::Limit)),
+            Entry::Vacant(slot) => {
+                slot.insert(v);
+                Ok(())
+            }
         }
-        Ok(())
     }
     pub fn take(&mut self, k: &str) -> Read<'a, Option<&'a str>> {
         if let Some((token, _)) = self.0.get_key_value(k)
