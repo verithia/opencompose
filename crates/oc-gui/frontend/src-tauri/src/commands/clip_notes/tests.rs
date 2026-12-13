@@ -315,6 +315,9 @@ fn fixed_step_uses_the_old_step_not_the_gate_and_clock_dependent_edits_refuse() 
 
 #[test]
 fn a_local_note_edit_keeps_external_detectors_and_control_links() {
+    use oc_dsl::address::{RouteDestination, SidechainOwner};
+    use oc_dsl::authored::{AuthoredRoutes, PlacedContent};
+
     let source = r#"@preset p | source: builtin
   effects:
     - compression: ratio=2:1
@@ -324,10 +327,13 @@ fn a_local_note_edit_keeps_external_detectors_and_control_links() {
 @track row
   clip: line [0 - 8], name: a // first
   clip: line [8 - 10], name: b // second
+@group pair | members: [a, b], link: [move, duplicate] // both
 @control_link ctl | from: cc(1, 1)
   -> target: clip(line).x.mix.pan, formula: linear // target
 @bus b | routes: [clip(line).x.out(main).fx1.sidechain1] // all"#;
     let doc = authored::parse(source).unwrap();
+    let groups = doc.placement_groups.clone();
+    let placements = doc.tracks[0].placements.clone();
     let event = first(&doc).events[0].id;
     let next = run(
         doc,
@@ -339,6 +345,12 @@ fn a_local_note_edit_keeps_external_detectors_and_control_links() {
     )
     .unwrap()
     .unwrap();
+    assert_eq!(next.document.project.placement_groups, groups);
+    assert_eq!(
+        next.document.project.tracks[0].placements[0].id,
+        placements[0].id
+    );
+    assert_eq!(next.document.project.tracks[0].placements[1], placements[1]);
     assert_eq!(next.document.project.controls.links[0].targets.len(), 2);
     assert_eq!(
         next.source.matches(".x.out(main).fx1.sidechain1").count(),
@@ -346,5 +358,38 @@ fn a_local_note_edit_keeps_external_detectors_and_control_links() {
     );
     assert!(next.source.contains("name: a // first"));
     assert!(next.source.contains("A4 w // note"));
-    Candidate::parse(next.source).unwrap();
+    assert!(next.source.contains("link: [move, duplicate] // both"));
+    assert!(next.source.contains("formula: linear // target"));
+    let reopened = Candidate::parse(next.source).unwrap().document.project;
+    let uses = &reopened.tracks[0].placements;
+    assert_eq!(
+        reopened.placement_groups[0].members,
+        [uses[0].id, uses[1].id]
+    );
+    assert_eq!(reopened.clips.len(), 2);
+    let AuthoredRoutes::Explicit(keys) = &reopened.buses[0].mix.routes else {
+        panic!("expected explicit detector sends")
+    };
+    let targets = &reopened.controls.links[0].targets;
+    assert_eq!(keys.len(), 2);
+    assert_eq!(targets.len(), 2);
+    for (index, clip) in reopened.clips.iter().enumerate() {
+        let PlacedContent::Shared(reference) = &uses[1 - index].content else {
+            panic!("expected a named clip reference")
+        };
+        assert_eq!(reference.id, Some(clip.id));
+        assert_eq!(targets[index].target.clip_name(), Some(clip.name.as_str()));
+        assert!(
+            matches!(&keys[index].destination, RouteDestination::Sidechain {
+            owner: SidechainOwner::Clip { clip: name, .. }, ..
+        } if name == &clip.name)
+        );
+        let ClipContent::Instrument(part) = &clip.content else {
+            panic!("expected instrument")
+        };
+        let EventKind::Notes { pitches, .. } = &part.instruments[0].events[0].kind else {
+            panic!("expected notes")
+        };
+        assert_eq!(pitches[0].to_midi(), [69, 75][index]);
+    }
 }
