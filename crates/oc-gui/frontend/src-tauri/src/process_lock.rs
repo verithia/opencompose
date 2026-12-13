@@ -52,6 +52,7 @@ fn held() -> &'static Mutex<HashMap<PathBuf, Held>> {
 /// One process's hold on a lock file. The last guard to drop releases it.
 pub struct ProcessLock {
     path: PathBuf,
+    generation: u64,
     // A project also participates in the machine's profile-independent lock.
     _shared: Option<Box<ProcessLock>>,
 }
@@ -88,13 +89,22 @@ impl ProcessLock {
         ))
     }
 
+    /// Distinguish closing and reopening the same project or conversation.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn acquire_in(path: &Path, private: bool) -> Result<Self, LockError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = path.to_path_buf();
         let mut held = held().lock().unwrap_or_else(|error| error.into_inner());
         if let Some(entry) = held.get_mut(&path) {
             entry.holders += 1;
             return Ok(Self {
                 path,
+                generation,
                 _shared: None,
             });
         }
@@ -116,6 +126,7 @@ impl ProcessLock {
         );
         Ok(Self {
             path,
+            generation,
             _shared: None,
         })
     }
@@ -177,4 +188,17 @@ mod tests {
         drop(foreign);
         assert!(ProcessLock::acquire(&path).is_ok());
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn project_lock_never_follows_a_redirected_shared_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("Unique.ocp");
+    std::fs::write(&project, b"fixture").unwrap();
+    let shared = ProcessLock::shared_project_path(&project);
+    std::os::unix::fs::symlink(&project, &shared).unwrap();
+    let result = ProcessLock::project(&project);
+    std::fs::remove_file(shared).unwrap();
+    assert!(matches!(result, Err(LockError::Io(_))));
 }

@@ -35,6 +35,7 @@ use crate::tool_registry::{ToolId, is_mutation_tool, mcp_tools};
 
 mod access_token;
 mod saved_completion;
+pub(crate) mod session;
 use access_token::make_token;
 mod audition_media;
 mod dispatch_policy;
@@ -66,7 +67,30 @@ pub(crate) fn audition_render_url(path: &std::path::Path) -> Result<String, Stri
 }
 
 /// Start the loopback agent server. Safe to call once from Tauri setup.
-pub fn spawn(app: AppHandle) {
+pub fn spawn(app: AppHandle, launch: Option<session::Launch>) {
+    let standalone = launch.is_some();
+    let root = crate::private_fs::config_dir();
+    let Ok(guard) = crate::private_fs::ensure_dir(&root).and_then(|_| {
+        crate::private_fs::lock(
+            &root.join("agent.lock"),
+            crate::private_fs::LockMode::Exclusive,
+            crate::private_fs::LockWait::NoWait,
+        )
+    }) else {
+        if standalone {
+            oc_host::exit_process(3);
+        }
+        log::warn!("Agent discovery is already in use or unavailable");
+        return;
+    };
+    if standalone
+        || (app.state::<crate::startup::RunMode>().is_desktop()
+            && std::env::var_os("OPENCOMPOSE_SESSION_ATTACH").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+    {
+        session::Host::install(&app, launch);
+    }
+
     let token = match make_token() {
         Ok(token) => token,
         Err(access_token::TokenError::EntropyUnavailable) => {
@@ -93,6 +117,7 @@ pub fn spawn(app: AppHandle) {
     let _ = std::thread::Builder::new()
         .name("opencompose-agent".into())
         .spawn(move || {
+            let _guard = guard;
             for stream in listener.incoming() {
                 match stream {
                     Ok(mut stream) => {
@@ -280,7 +305,22 @@ impl From<std::io::Error> for RequestError {
 }
 
 fn handle_connection(stream: &mut TcpStream, app: &AppHandle, token: &str) -> std::io::Result<()> {
-    handle_connection_with(stream, |request| route(app, request, token))
+    let mut stop = false;
+    let result = handle_connection_with(stream, |request| {
+        let reply = route(app, request, token);
+        if request.path.split('?').next() == Some("/session")
+            && app
+                .try_state::<session::Host>()
+                .is_some_and(|host| host.stopping())
+        {
+            stop = true;
+        }
+        reply
+    });
+    if stop {
+        app.exit(0);
+    }
+    result
 }
 
 /// The connection path with the router passed in, so the body bound and the
@@ -388,6 +428,7 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::R
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         411 => "Length Required",
@@ -415,6 +456,39 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::R
 
 fn route(app: &AppHandle, request: &Request, token: &str) -> (u16, String) {
     let path = request.path.split('?').next().unwrap_or(&request.path);
+    if request.method == "GET"
+        && let Some(challenge) = path.strip_prefix("/session-proof/")
+        && crate::project_data::is_sha256(challenge)
+    {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes());
+        return (
+            200,
+            json!(oc_market::verify::hex(
+                ring::hmac::sign(&key, challenge.as_bytes()).as_ref()
+            ))
+            .to_string(),
+        );
+    }
+    if request.method == "POST" && path == "/session" {
+        if !authorized(&request.headers, token) {
+            return (401, error_body("unauthorized"));
+        }
+        let reply = session::route(app, &request.body);
+        let body = reply.to_string();
+        if body.contains(token) {
+            return (200, json!({"ok":false,"code":"indeterminate"}).to_string());
+        }
+        return (200, body);
+    }
+    if app
+        .try_state::<session::Host>()
+        .is_some_and(|host| host.standalone())
+        && request.method == "POST"
+    {
+        // This launch explicitly pins its project and its permissions. Raw
+        // clients retain their own authority on ordinary agent listeners.
+        return (403, error_body("This host accepts only session actions"));
+    }
     if request.method == "POST" && path == "/ai/steer" {
         if !authorized(&request.headers, token) {
             return (401, error_body("unauthorized"));
@@ -2949,6 +3023,55 @@ fn open_clip(
     ))?)
 }
 
+fn dispatch_audition(
+    state: &AppState,
+    args: &Value,
+    caller: &str,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Value, ToolError> {
+    use crate::tool_registry::arguments::ToolArguments;
+    let request = crate::agent_tools::render::AuditionRangeArgs::decode(args)
+        .map_err(|error| error.to_string())?;
+    let range = commands::RangeRequest {
+        start_s: request.start,
+        end_s: request.end,
+        start_bar: request.start_bar,
+        end_bar: request.end_bar,
+        tracks: request.tracks,
+        stems: false,
+        pre_roll: None,
+        float_wav: request.float_wav.unwrap_or(false),
+    };
+    let channel =
+        commands::AuditionChannel::parse(&request.channel.unwrap_or_else(|| "mono".into()))?;
+    // The clip is shaped for the active model's audio input: a provider
+    // that documents mono at a fixed rate gets exactly that, and the
+    // full-rate render stays on disk for the session archive.
+    let target_rate = request
+        .clip_sample_rate
+        .unwrap_or(commands::AUDITION_SAMPLE_RATE);
+    let handoff = crate::state::caller_conversation(caller).is_some();
+    if let Some(cancel) = cancel {
+        return to_value(commands::audition_cancellable(
+            request.path,
+            range,
+            channel,
+            target_rate.clamp(8_000, 48_000),
+            state,
+            handoff,
+            Some(cancel),
+        )?);
+    }
+    to_value(commands::audition_range_for_agent(
+        request.path,
+        range,
+        channel,
+        target_rate.clamp(8_000, 48_000),
+        state,
+        handoff,
+    )?)
+}
+
 fn dispatch_tool(
     app: &AppHandle,
     tool: &str,
@@ -3927,38 +4050,7 @@ fn dispatch_tool(
         ToolId::RenderStems => {
             block_on(render_stems(state(app).inner(), args)).map_err(ToolError::from)
         }
-        ToolId::AuditionRange => {
-            use crate::tool_registry::arguments::ToolArguments;
-            let request = crate::agent_tools::render::AuditionRangeArgs::decode(args)
-                .map_err(|error| error.to_string())?;
-            let range = commands::RangeRequest {
-                start_s: request.start,
-                end_s: request.end,
-                start_bar: request.start_bar,
-                end_bar: request.end_bar,
-                tracks: request.tracks,
-                stems: false,
-                pre_roll: None,
-                float_wav: request.float_wav.unwrap_or(false),
-            };
-            let channel = commands::AuditionChannel::parse(
-                &request.channel.unwrap_or_else(|| "mono".into()),
-            )?;
-            // The clip is shaped for the active model's audio input: a provider
-            // that documents mono at a fixed rate gets exactly that, and the
-            // full-rate render stays on disk for the session archive.
-            let target_rate = request
-                .clip_sample_rate
-                .unwrap_or(commands::AUDITION_SAMPLE_RATE);
-            to_value(commands::audition_range_for_agent(
-                request.path,
-                range,
-                channel,
-                target_rate.clamp(8_000, 48_000),
-                &state(app),
-                crate::state::caller_conversation(caller).is_some(),
-            )?)
-        }
+        ToolId::AuditionRange => dispatch_audition(&state(app), args, caller, None),
         ToolId::AudioAnalyze => audio_analyze_tool(args).map_err(ToolError::from),
         ToolId::AnalyzeNotes => analyze_notes_tool(args).map_err(ToolError::from),
         ToolId::SeparateStems => separate_stems_tool(args).map_err(ToolError::from),
@@ -5392,7 +5484,9 @@ providers:
             "X-OpenCompose-Token: secret".to_string(),
             "Content-Length: 0\r\n".to_string(),
             "Content-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
-            format!("X-Test: {}\r\n\r\n", "a".repeat(65536)),
+            // Stop exactly at the bound. Remaining unread socket data can
+            // reset the connection before a refusal reaches a remote client.
+            "a".repeat(65536 - "POST /session HTTP/1.1\r\n".len()),
         ] {
             let (answer, called) =
                 connection_answer(&format!("POST /session HTTP/1.1\r\n{headers}"));

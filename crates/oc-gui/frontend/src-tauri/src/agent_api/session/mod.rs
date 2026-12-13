@@ -1,0 +1,520 @@
+//! A capability-scoped adapter on the existing listener. A terminal operation
+//! never starts a provider turn or adopts a transaction it found open.
+use super::{AppHandle, AppState, Emitter, Manager, VERSION, Value, json, make_token};
+use crate::{
+    ai::sessions::{BoundProject, SessionMeta, Store},
+    ai_service::Requests,
+    commands,
+    state::{AppStateInner, OpenSessionLock, WorkspaceChoice},
+};
+use serde::{Deserialize, Serialize};
+use std::{io::Read, path::PathBuf, sync::Mutex};
+
+mod execution;
+mod policy;
+mod receipt;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Error {
+    Arguments,
+    Binding,
+    Stale,
+    Busy,
+    Unavailable,
+    ApprovalRequired,
+    InvalidArgs,
+    RevisionRequired,
+    NotOwner,
+    NotAttached,
+    WrongHost,
+    SessionStore,
+    NotFound,
+    RequestConflict,
+    ResultExpired,
+    Indeterminate,
+    Cancelled,
+    TooLate,
+    ToolFailed,
+    TooLarge,
+    PendingDraft,
+    Project,
+    SaveFailed,
+    Archive,
+}
+
+impl Error {
+    fn reply(self) -> Value {
+        json!({"ok":false,"code":self})
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Launch {
+    workspace: PathBuf,
+    project: PathBuf,
+    title: Option<String>,
+    session: Option<String>,
+    clips: bool,
+    allow_edits: bool,
+    proof: String,
+}
+
+pub(crate) fn launch() -> Option<Launch> {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--session-host")) {
+        return None;
+    }
+    let mut input = Vec::new();
+    if std::io::stdin()
+        .take(32769)
+        .read_to_end(&mut input)
+        .is_err()
+        || input.len() > 32768
+    {
+        oc_host::exit_process(2);
+    }
+    Some(serde_json::from_slice(&input).unwrap_or_else(|_| oc_host::exit_process(2)))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    host: String,
+    workspace: PathBuf,
+    project: PathBuf,
+    session: String,
+}
+
+impl Binding {
+    fn current(host: &str, inner: &AppStateInner) -> Result<Self> {
+        let canonical = |path: PathBuf| path.canonicalize().map_err(|_| Error::Binding);
+        use sha2::{Digest, Sha256};
+        let lock = inner.session_lock.as_ref().ok_or(Error::Binding)?;
+        let project_lock = inner.project_lock.as_ref().ok_or(Error::Binding)?;
+        let host = Sha256::new()
+            .chain_update(host)
+            .chain_update(lock._guard.generation().to_le_bytes())
+            .chain_update(project_lock.generation().to_le_bytes())
+            .finalize();
+        let session = lock.id.clone();
+        let workspace = canonical(commands::scoped_workspace(inner, None).ok_or(Error::Binding)?)?;
+        let project = canonical(inner.file_path.clone().ok_or(Error::Binding)?)?;
+        if !project.is_file() || !project.starts_with(&workspace) {
+            return Err(Error::Binding);
+        }
+        Ok(Self {
+            host: format!("{host:x}"),
+            session,
+            project,
+            workspace,
+        })
+    }
+
+    fn check(&self, host: &str, inner: &AppStateInner, store: &Store) -> Result<SessionMeta> {
+        let current = Self::current(host, inner)?;
+        if self.host != current.host {
+            return Err(Error::WrongHost);
+        }
+        if current != *self {
+            return Err(Error::Binding);
+        }
+        let (_, meta) = store.find(&self.session).map_err(|_| Error::Binding)?;
+        if meta.id != self.session
+            || meta.workspace_key != store.workspace_key(Some(&self.workspace))
+            || meta.workspace.as_deref().map(PathBuf::from).as_ref() != Some(&self.workspace)
+            || meta.project_path != Some(BoundProject::of(&self.project))
+        {
+            return Err(Error::Binding);
+        }
+        Ok(meta)
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    attached: Option<Binding>,
+    running: Option<execution::Job>,
+    stopping: bool,
+}
+
+pub(super) struct Host {
+    id: String,
+    proof: Option<String>,
+    edits: bool,
+    store: Store,
+    control: Mutex<Control>,
+}
+
+impl Host {
+    pub(super) fn install(app: &AppHandle, launch: Option<Launch>) {
+        let host =
+            Self::open(&app.state::<AppState>(), Store::config(), launch).unwrap_or_else(|error| {
+                oc_host::exit_process(match error {
+                    Error::Busy => 3,
+                    Error::Binding => 4,
+                    Error::Project => 5,
+                    _ => 2,
+                })
+            });
+        app.manage(host);
+    }
+
+    fn open(state: &AppState, store: Store, launch: Option<Launch>) -> Result<Self> {
+        let mut host = Self {
+            id: make_token().map_err(|_| Error::Unavailable)?,
+            proof: None,
+            edits: true,
+            store,
+            control: Mutex::default(),
+        };
+        if let Some(Launch {
+            workspace,
+            project,
+            title,
+            session,
+            clips,
+            allow_edits,
+            proof,
+        }) = launch
+        {
+            if !crate::project_data::is_sha256(&proof)
+                || !workspace.is_absolute()
+                || workspace.canonicalize().ok().as_ref() != Some(&workspace)
+                || project.canonicalize().ok().as_ref() != Some(&project)
+                || !project.starts_with(&workspace)
+                || !project.is_file()
+                || !project
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ocp"))
+                || title.is_some() == session.is_some()
+                || title
+                    .as_ref()
+                    .is_some_and(|s| s.trim().is_empty() || s.len() > 200)
+            {
+                return Err(Error::Arguments);
+            }
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            commands::open_terminal_project(&mut inner, &project, clips).map_err(|error| {
+                match error {
+                    commands::ProjectError::ProjectInUse { .. } => Error::Busy,
+                    _ => Error::Project,
+                }
+            })?;
+            inner.workspace = Some(WorkspaceChoice::Folder(workspace));
+            let session = match session {
+                Some(id) => id,
+                None => {
+                    host.store
+                        .create(
+                            commands::scoped_workspace(&inner, None).as_deref(),
+                            Some(&project),
+                            title.as_deref(),
+                            None,
+                        )
+                        .map_err(|_| Error::SessionStore)?
+                        .id
+                }
+            };
+            let guard = host.store.acquire_lock(&session).map_err(|_| Error::Busy)?;
+            inner.session_lock = Some(OpenSessionLock {
+                id: session,
+                _guard: guard,
+            });
+            let binding = Binding::current(&host.id, &inner)?;
+            binding.check(&host.id, &inner, &host.store)?;
+            host.control.get_mut().map_err(|_| Error::Busy)?.attached = Some(binding);
+            host.edits = allow_edits;
+            host.proof = Some(proof);
+        }
+        Ok(host)
+    }
+
+    pub(super) fn stopping(&self) -> bool {
+        self.control.lock().is_ok_and(|control| control.stopping)
+    }
+    pub(super) fn standalone(&self) -> bool {
+        self.proof.is_some()
+    }
+
+    fn status(&self, binding: &Binding, inner: &AppStateInner, meta: &SessionMeta) -> Value {
+        let mut status = json!(binding);
+        let mode = if self.standalone() {
+            "standalone"
+        } else {
+            "desktop"
+        };
+        status.as_object_mut().unwrap().extend(json!({"ok":true,"version":VERSION,"protocol":1,
+            "mode":mode,"revision":inner.revision,"content_epoch":inner.content_epoch,"dirty":inner.dirty,
+            "clips":inner.authored.is_some(),"permission":meta.permission,"allow_edits":self.edits})
+            .as_object().unwrap().clone());
+        status
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Discover,
+    Ready {
+        proof: String,
+    },
+    Attach {
+        binding: Binding,
+    },
+    Detach {
+        binding: Binding,
+    },
+    Status {
+        binding: Binding,
+    },
+    Tools {
+        binding: Binding,
+    },
+    Schema {
+        binding: Binding,
+        tool: String,
+    },
+    Invoke {
+        binding: Binding,
+        id: String,
+        calls: Vec<policy::Call>,
+    },
+    Progress {
+        binding: Binding,
+        id: String,
+    },
+    Cancel {
+        binding: Binding,
+        id: String,
+    },
+    Artifact {
+        binding: Binding,
+        id: String,
+    },
+    Shutdown {
+        binding: Binding,
+        proof: String,
+    },
+}
+
+struct Client<'a> {
+    host: &'a Host,
+    state: &'a AppState,
+    requests: &'a Requests,
+    dispatch: &'a dyn Fn(crate::tool_registry::ToolId, &Value, &str) -> Result<Value>,
+    ready: &'a dyn Fn(u64) -> bool,
+    notify: &'a dyn Fn(Value) -> bool,
+}
+
+impl Client<'_> {
+    fn check(&self, binding: &Binding, inner: &AppStateInner) -> Result<SessionMeta> {
+        binding.check(&self.host.id, inner, &self.host.store)
+    }
+
+    fn handle(&self, body: &[u8]) -> Value {
+        let reply = if body.len() > 4 * 1024 * 1024 + 65536 {
+            Err(Error::TooLarge)
+        } else {
+            serde_json::from_slice(body)
+                .map_err(|_| Error::Arguments)
+                .and_then(|action| self.route(action))
+        };
+        reply.unwrap_or_else(Error::reply)
+    }
+
+    fn route(&self, action: Action) -> Result<Value> {
+        let mut control = self.host.control.lock().map_err(|_| Error::Busy)?;
+        if control.stopping {
+            return Err(Error::Busy);
+        }
+        if let Some(job) = &mut control.running {
+            return job.poll(&action);
+        }
+        let inner = self.state.lock_inner();
+        let binding = match &action {
+            Action::Ready { proof } if Some(proof) != self.host.proof.as_ref() => {
+                return Err(Error::NotOwner);
+            }
+            Action::Discover | Action::Ready { .. } => Binding::current(&self.host.id, &inner)?,
+            Action::Attach { binding }
+            | Action::Detach { binding }
+            | Action::Status { binding }
+            | Action::Tools { binding }
+            | Action::Schema { binding, .. }
+            | Action::Invoke { binding, .. }
+            | Action::Progress { binding, .. }
+            | Action::Cancel { binding, .. }
+            | Action::Artifact { binding, .. }
+            | Action::Shutdown { binding, .. } => binding.clone(),
+        };
+        let meta = self.check(&binding, &inner)?;
+        if !matches!(
+            action,
+            Action::Discover
+                | Action::Ready { .. }
+                | Action::Attach { .. }
+                | Action::Shutdown { .. }
+        ) && control.attached.as_ref() != Some(&binding)
+        {
+            return Err(Error::NotAttached);
+        }
+        match action {
+            Action::Discover | Action::Status { .. } | Action::Ready { .. } => {
+                let mut status = self.host.status(&binding, &inner, &meta);
+                status["attached"] = json!(control.attached.as_ref() == Some(&binding));
+                Ok(status)
+            }
+            Action::Attach { .. } => {
+                if self.host.standalone() {
+                    return Err(Error::Unavailable);
+                }
+                control.attached = Some(binding.clone());
+                let mut status = self.host.status(&binding, &inner, &meta);
+                status["attached"] = json!(true);
+                Ok(status)
+            }
+            Action::Detach { .. } => {
+                if self.host.standalone() {
+                    return Err(Error::Unavailable);
+                }
+                control.attached = None;
+                Ok(json!({"ok":true,"detached":true}))
+            }
+            Action::Shutdown { proof, .. } => {
+                if self.host.proof.as_ref() != Some(&proof) {
+                    return Err(Error::NotOwner);
+                }
+                drop(inner);
+                let _claim = self.claim(&binding)?;
+                let mut inner = self.state.lock_inner();
+                self.check(&binding, &inner)?;
+                execution::idle(&inner)?;
+                inner.sync_history();
+                crate::project_persist::flush(&mut inner).map_err(|_| Error::SaveFailed)?;
+                control.stopping = true;
+                Ok(json!({"ok":true,"shutdown":true}))
+            }
+            Action::Tools { .. } | Action::Schema { .. } => {
+                let name = if let Action::Schema { tool, .. } = action {
+                    Some(tool.replace('.', "_"))
+                } else {
+                    None
+                };
+                policy::catalog(
+                    &meta,
+                    inner.authored.is_some(),
+                    self.host.edits,
+                    name.as_deref(),
+                )
+            }
+            Action::Progress { ref id, .. } | Action::Artifact { ref id, .. } => {
+                let receipt = receipt::read(&self.host.store, &binding, id, |tool| {
+                    policy::access(tool, &meta, inner.authored.is_some(), self.host.edits)
+                })?;
+                if matches!(action, Action::Artifact { .. }) {
+                    return self
+                        .host
+                        .store
+                        .terminal_artifact(&binding.session, &receipt["result"])
+                        .map_err(|_| Error::Archive);
+                }
+                Ok(receipt)
+            }
+            Action::Cancel { .. } => Err(Error::TooLate),
+            Action::Invoke { id, calls, .. } => {
+                execution::idle(&inner)?;
+                let revision = inner.revision;
+                let clips = inner.authored.is_some();
+                drop(inner);
+                let _claim = self.claim(&binding)?;
+                let _session = self
+                    .host
+                    .store
+                    .acquire_lock(&binding.session)
+                    .map_err(|_| Error::Busy)?;
+                let receipt =
+                    receipt::Receipt::reserve(&self.host.store, &binding, &id, &calls, |tool| {
+                        policy::access(tool, &meta, clips, self.host.edits)
+                    })?;
+                if let Some(value) = receipt.completed {
+                    return Ok(value);
+                }
+                control.running = Some(execution::Job::new(&binding, &id, calls.len()));
+                drop(control);
+                self.execute_and_record(&binding, revision, clips, meta, calls, receipt)
+            }
+        }
+    }
+
+    fn claim(&self, binding: &Binding) -> Result<crate::ai::agent_loop::host::Release<'_>> {
+        let claim = self
+            .requests
+            .claim_terminal(&binding.session)
+            .map_err(|_| Error::Busy)?
+            .ok_or(Error::Busy)?;
+        Ok(crate::ai::agent_loop::host::scopeguard(
+            self.requests,
+            "terminal",
+            &claim.identity,
+        ))
+    }
+}
+
+fn webview_ready(app: &AppHandle, revision: u64) -> bool {
+    use tauri::Listener;
+    let Ok(nonce) = make_token() else {
+        return false;
+    };
+    let event = format!("terminal-ready-{nonce}");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let listener = app.once(event.clone(), move |reply| {
+        let _ = tx.send(reply.payload() == "true");
+    });
+    let ready = app
+        .emit(
+            "terminal_edit_check",
+            json!({"revision":revision,"reply":event}),
+        )
+        .is_ok()
+        && rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap_or(false);
+    app.unlisten(listener);
+    ready
+}
+
+pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
+    let Some(host) = app.try_state::<Host>() else {
+        return Error::Unavailable.reply();
+    };
+    let state = app.state::<AppState>();
+    let client = Client {
+        host: &host,
+        state: &state,
+        requests: &app.state::<Requests>(),
+        dispatch: &|id, args, owner| {
+            super::dispatch_tool(
+                app,
+                id.name(),
+                args,
+                owner,
+                super::InstallPolicy::Panel,
+                super::ReplyProjection::AgentReceipt,
+            )
+            .map_err(|_| Error::ToolFailed)
+        },
+        ready: &|revision| host.standalone() || webview_ready(app, revision),
+        notify: &|payload| host.standalone() || app.emit("agent_project_changed", payload).is_ok(),
+    };
+    let reply = client.handle(body);
+    if !host.standalone() && (reply["attached"] == true || reply["detached"] == true) {
+        let _ = app.emit("terminal_attachment", reply["attached"] == true);
+    }
+    reply
+}

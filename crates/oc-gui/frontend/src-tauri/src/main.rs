@@ -69,6 +69,10 @@ fn main() {
         };
         oc_host::exit_process(code);
     }
+    if args.get(1).is_some_and(|arg| arg == "--session-host") {
+        oc_gui_lib::run();
+        oc_host::exit_process(0);
+    }
     let diag = oc_gui_lib::parse_diag_options(&args[1..]).0;
     let log_directory = oc_gui_lib::profile_log_dir();
     if diag.any()

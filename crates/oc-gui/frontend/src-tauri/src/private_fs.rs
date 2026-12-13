@@ -38,9 +38,14 @@ pub(crate) fn lock(path: &Path, mode: LockMode, wait: LockWait) -> io::Result<st
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     lock_file(&file, mode, wait)?;
     Ok(file)
 }

@@ -636,6 +636,41 @@ pub(crate) fn replace_project(
     replace_project_with(inner, project, path, true, None, false).map_err(String::from)
 }
 
+/// Open a bounded file on the windowless host's startup thread. Hold the
+/// project lock across the initial read, installation and history attachment.
+pub(crate) fn open_terminal_project(
+    inner: &mut AppStateInner,
+    path: &Path,
+    clips: bool,
+) -> Result<(), ProjectError> {
+    let _lock = acquire_project_lock(path)?;
+    let bytes = oc_audio::bounded_file::read_regular_state_file(
+        path,
+        oc_dsl::source_map::SourceLimits::default()
+            .document
+            .max_encoded_bytes,
+    )
+    .map_err(ProjectError::other)?;
+    let source =
+        String::from_utf8(bytes).map_err(|_| ProjectError::other("Invalid project encoding"))?;
+    if clips {
+        let candidate = crate::state::clip_document::Candidate::parse(source)
+            .map_err(|issue| ProjectError::other(issue.message))?;
+        install_clip_project(inner, path.to_owned(), candidate, false)?;
+    } else {
+        let (project, text) = parse_project_source(source).map_err(ProjectError::other)?;
+        replace_project_with(
+            inner,
+            project,
+            Some(path.to_owned()),
+            false,
+            Some(text),
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 /// Install a project file through the open path, without the app handle.
 ///
 /// The command reads and parses off the main thread and dispatches the install;

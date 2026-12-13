@@ -1432,7 +1432,7 @@ pub fn render_range(
     request: RangeRequest,
     state: &AppState,
 ) -> Result<RangeRenderResult, String> {
-    Ok(stage_window(Some(output_path), request, None, state)?
+    Ok(stage_window(Some(output_path), request, None, state, None)?
         .publish(false)?
         .rendered)
 }
@@ -1454,9 +1454,11 @@ pub fn render_range_for_agent(
     state.window_guard().admit(revision, window_s, bar_s)?;
     match bus.as_deref() {
         None => render_range(output_path, request, state),
-        Some(bus) => Ok(stage_window(Some(output_path), request, Some(bus), state)?
-            .publish(false)?
-            .rendered),
+        Some(bus) => Ok(
+            stage_window(Some(output_path), request, Some(bus), state, None)?
+                .publish(false)?
+                .rendered,
+        ),
     }
 }
 
@@ -1552,6 +1554,7 @@ fn stage_window<'a>(
     request: RangeRequest,
     bus: Option<&str>,
     state: &'a AppState,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<StagedWindow<'a>, String> {
     if let (Some(start), Some(end)) = (request.start_s, request.end_s)
         && (!start.is_finite() || !end.is_finite() || start < 0.0)
@@ -1578,7 +1581,10 @@ fn stage_window<'a>(
         ));
     }
 
-    let plugins = fork_offline_plugin_instances(state)?;
+    let plugins = match cancellation {
+        Some(cancel) => fork_offline_plugin_instances_with_cancel(state, cancel)?,
+        None => fork_offline_plugin_instances(state)?,
+    };
     let cancel = plugins.native_job.cancel_token();
     let (
         project,
@@ -1859,7 +1865,15 @@ pub fn audition_range(
     target_rate: u32,
     state: &AppState,
 ) -> Result<AuditionRangeResult, String> {
-    audition_range_with_handoff(output_path, request, channel, target_rate, state, false)
+    audition_range_with_handoff(
+        output_path,
+        request,
+        channel,
+        target_rate,
+        state,
+        false,
+        None,
+    )
 }
 
 fn audition_range_with_handoff(
@@ -1869,9 +1883,10 @@ fn audition_range_with_handoff(
     target_rate: u32,
     state: &AppState,
     archive_handoff: bool,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<AuditionRangeResult, String> {
     request.stems = false;
-    let staged = stage_window(output_path, request, None, state)?;
+    let staged = stage_window(output_path, request, None, state, cancellation)?;
     // A provider that takes one channel cannot hear a stereo clip, so the
     // request is narrowed to what the surface accepts and the result says so.
     let (clip, channels, truncated) = audition_clip(
@@ -2176,6 +2191,26 @@ pub fn audition_range_for_agent(
     state: &AppState,
     archive_handoff: bool,
 ) -> Result<AuditionRangeResult, String> {
+    audition_cancellable(
+        output_path,
+        request,
+        channel,
+        target_rate,
+        state,
+        archive_handoff,
+        None,
+    )
+}
+
+pub(crate) fn audition_cancellable(
+    output_path: Option<String>,
+    request: RangeRequest,
+    channel: AuditionChannel,
+    target_rate: u32,
+    state: &AppState,
+    archive_handoff: bool,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<AuditionRangeResult, String> {
     let result = audition_range_with_handoff(
         output_path,
         request,
@@ -2183,6 +2218,7 @@ pub fn audition_range_for_agent(
         target_rate,
         state,
         archive_handoff,
+        cancellation,
     )?;
     let revision = state.lock_inner().revision;
     state.window_guard().listened(revision);

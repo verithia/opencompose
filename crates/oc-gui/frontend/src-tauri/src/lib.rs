@@ -104,7 +104,12 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
     // Framework logging can be configured by the operator's inherited
     // QT_LOGGING_RULES. A public library entry point cannot assume it is safe
     // to mutate the process environment, even before loading a plugin.
-    let mode = startup::RunMode::from_environment();
+    let launch = agent_api::session::launch();
+    let mode = if launch.is_some() {
+        startup::RunMode::Headless
+    } else {
+        startup::RunMode::from_environment()
+    };
     let mut context = tauri::generate_context!();
     mode.configure(context.config_mut());
     let builder = tauri::Builder::default();
@@ -233,7 +238,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             // Serve the stored plugin inventory before the first panel asks;
             // a moved key refreshes it off the UI thread.
             plugin_inventory::start(app.handle().clone(), mode);
-            agent_api::spawn(app.handle().clone());
+            agent_api::spawn(app.handle().clone(),launch);
             autosave::spawn(app.handle().clone());
             project_data::stale::spawn(app.handle().clone());
             // Desktop windows stay hidden until setup; headless hosts must not

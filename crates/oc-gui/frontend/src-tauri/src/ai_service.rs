@@ -121,6 +121,10 @@ impl Requests {
         self.claim_as(slot, true, None)
     }
 
+    pub(crate) fn claim_terminal(&self, session: &str) -> Result<Option<RequestClaim>, String> {
+        self.claim_as("terminal", true, Some(session))
+    }
+
     fn claim_as(
         &self,
         request_id: &str,

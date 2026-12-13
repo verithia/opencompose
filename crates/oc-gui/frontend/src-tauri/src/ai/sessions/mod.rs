@@ -36,6 +36,7 @@
 //! bounds the bytes it loads.
 mod artifacts;
 mod summary;
+mod terminal;
 pub(crate) use summary::SUMMARY_OUTPUT_TOKENS;
 use summary::{
     PlanInputs, plan_compaction, plan_compaction_request, planned_messages, should_compact,
