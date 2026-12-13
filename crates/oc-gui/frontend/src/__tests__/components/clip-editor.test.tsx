@@ -189,3 +189,14 @@ it("keeps a single output read-only and drops recycled picks after a source repa
   fireEvent.click(button(/^Theme$/));
   expect(button(/^Upper/)).toHaveAttribute("aria-pressed", "true");
 });
+
+it("does not reuse a selected event ID across document replacements", async () => {
+  render(() => <ClipEditor />);
+  const generation = store.documentIdentity().generation;
+  fireEvent.keyDown(button(/^C4 ·/), { key: "End" });
+  expect(button(/^D4 ·/)).toHaveFocus();
+  await store.initProject();
+  expect(store.documentIdentity().generation).not.toBe(generation);
+  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "false");
+});

@@ -1,3 +1,4 @@
+import { store } from "../stores/project";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { i18n } from "../stores/i18n";
 import { pitchToMidi, pitchToString } from "../types/project";
@@ -57,10 +58,13 @@ function description(note: Note) {
 // The roll follows the instrument, independently of which audio port is inspected.
 export function ClipRoll(props: Props) {
   const roll = createMemo(() => performance(props));
-  const [pick, select] = createSignal<Pick<Note, "event" | "member">>();
+  type NotePick = Pick<Note, "event" | "member">;
+  const [pick, setPick] = createSignal<NotePick & { generation: number }>();
+  const select = ({ event, member }: NotePick) => setPick({ event, member, generation: store.documentIdentity().generation });
   const selected = createMemo(() => {
     const current = pick();
-    return roll().notes.find(note => current && note.event === current.event && note.member === current.member) ?? roll().notes[0];
+    if (!current || current.generation !== store.documentIdentity().generation) return roll().notes[0];
+    return roll().notes.find(note => note.event === current.event && note.member === current.member) ?? roll().notes[0];
   });
   const title = () => t(props.preset?.source.Kit ? "clipEditor.drums" : "clipEditor.roll");
   let viewport!: HTMLDivElement;
