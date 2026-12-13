@@ -630,9 +630,11 @@ fn resolve_explicit_bundle(
     select_plugin(&receipt, query, format, &path, true)
 }
 
-/// Refresh one explicitly selected bundle without visiting other quarantines.
-pub fn rescan_bundle(path: &Path) -> Result<PluginScanReceipt, String> {
-    if !path.is_absolute() || !path.exists() {
+fn explicit_bundle_format(
+    path: &Path,
+    inspect: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<PluginFormat, String> {
+    if !path.is_absolute() {
         return Err("Pass the absolute path of an installed plugin bundle".into());
     }
     let format = match path
@@ -646,6 +648,17 @@ pub fn rescan_bundle(path: &Path) -> Result<PluginScanReceipt, String> {
         Some("clap") => PluginFormat::Clap,
         _ => return Err("Expected a VST2, VST3 or CLAP plugin bundle".into()),
     };
+    inspect(path).map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied => "Access to the plugin bundle was denied. Check folder permissions for this terminal or app, then retry ocp scan --bundle with the same path.".to_string(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => "Plugin bundle not found. Check the path and that the drive is connected, then retry ocp scan --bundle.".to_string(),
+        _ => format!("Could not inspect the plugin bundle ({error}). Check the storage location and retry ocp scan --bundle."),
+    })?;
+    Ok(format)
+}
+
+/// Refresh one explicitly selected bundle without visiting other quarantines.
+pub fn rescan_bundle(path: &Path) -> Result<PluginScanReceipt, String> {
+    let format = explicit_bundle_format(path, |path| fs::metadata(path).map(drop))?;
     let receipt = scan_bundle_isolated(path, format, scan_timeout());
     if receipt_is_cacheable(&receipt)
         && let Some(cache) = receipts_path()
@@ -1269,6 +1282,36 @@ mod tests {
     use crate::PluginCategory;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn explicit_bundle_preflight_distinguishes_denied_missing_and_transient() {
+        let path = Path::new(if cfg!(windows) {
+            r"C:\synthetic\Keys.VST3"
+        } else {
+            "/synthetic/Keys.VST3"
+        });
+        for (kind, reason) in [
+            (io::ErrorKind::PermissionDenied, "Check folder permissions"),
+            (io::ErrorKind::NotFound, "not found"),
+            (io::ErrorKind::NotADirectory, "not found"),
+            (io::ErrorKind::TimedOut, "Could not inspect"),
+        ] {
+            let error = explicit_bundle_format(path, |chosen| {
+                assert_eq!(chosen, path);
+                Err(kind.into())
+            })
+            .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(error.contains("ocp scan --bundle"), "{error}");
+        }
+        assert_eq!(
+            explicit_bundle_format(path, |_| Ok(())).unwrap(),
+            PluginFormat::Vst3
+        );
+        for invalid in [PathBuf::from("Keys.vst3"), path.with_extension("txt")] {
+            assert!(explicit_bundle_format(&invalid, |_| panic!("invalid input probed")).is_err());
+        }
+    }
 
     /// A bundle with a real binary, plus helper scripts that record each run.
     #[cfg(unix)]
