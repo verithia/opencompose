@@ -16,6 +16,7 @@ mod midi_project;
 mod play;
 mod plugin_migration;
 mod project;
+mod render_output;
 mod sample;
 mod samples;
 mod session;
@@ -1317,7 +1318,11 @@ fn run() -> Result<()> {
                 .unwrap_or_default();
             let output = resolve_output_path(output, container)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            println!("Rendering: {} → {}", input.display(), output.display());
+            println!(
+                "Rendering: {} → {}",
+                render_output::path(&input),
+                render_output::path(&output)
+            );
             // The project may remember the rate it was exported at; an explicit
             // flag still wins, so a one-off render can leave the file alone.
             let sample_rate = effective_sample_rate(sample_rate, &project);
@@ -1342,7 +1347,7 @@ fn run() -> Result<()> {
             }
             println!(
                 "  Parsed: \"{}\" — {} tracks",
-                project.name.as_deref().unwrap_or("untitled"),
+                render_output::single_line(project.name.as_deref().unwrap_or("untitled")),
                 project.tracks.len()
             );
             let spec = resolve_encode_spec(
@@ -1463,9 +1468,7 @@ fn run() -> Result<()> {
                     )
                 };
                 let export = rendered.map_err(|e| anyhow::anyhow!("Render error: {}", e))?;
-                for warning in oc_engine::render_warnings::take() {
-                    eprintln!("warning: {warning}");
-                }
+                render_output::print_warnings();
                 let song = project
                     .name
                     .clone()
@@ -1490,15 +1493,13 @@ fn run() -> Result<()> {
                     },
                 )
                 .map_err(|e| anyhow::anyhow!("Stems export error: {}", e))?;
-                for warning in oc_engine::render_warnings::take() {
-                    eprintln!("warning: {warning}");
-                }
+                render_output::print_warnings();
                 println!(
                     "  Stems: mix + {} stem(s) at {} Hz, {} frames; manifest {}",
                     export.stems.len(),
                     sample_rate,
                     export.mix.len() / 2,
-                    publication.manifest.display()
+                    render_output::path(&publication.manifest)
                 );
                 exported = Some(publication.mix_report);
             } else {
@@ -1538,9 +1539,7 @@ fn run() -> Result<()> {
                 let render_run =
                     |target: &std::path::Path| -> Result<oc_engine::encode::EncodeReport, String> {
                         let rendered = render_once(target);
-                        for warning in oc_engine::render_warnings::take() {
-                            eprintln!("warning: {warning}");
-                        }
+                        render_output::print_warnings();
                         rendered
                     };
 
@@ -1618,7 +1617,7 @@ fn run() -> Result<()> {
             if collect_stages {
                 log_stage_table(&oc_engine::stage_log::take());
             } else {
-                println!("  Wrote {}", output.display());
+                println!("  Wrote {}", render_output::path(&output));
             }
         }
         Commands::Bounce {
@@ -1696,9 +1695,7 @@ fn run() -> Result<()> {
                 to_beat,
             )
             .map_err(|e| anyhow::anyhow!("Bounce error: {}", e))?;
-            for warning in oc_engine::render_warnings::take() {
-                eprintln!("warning: {warning}");
-            }
+            render_output::print_warnings();
             oc_engine::wav::write_stereo_f32_wav(&output, &samples, sample_rate)
                 .map_err(|e| anyhow::anyhow!("Bounce error: {}", e))?;
             let frames = samples.len() / 2;
@@ -1707,7 +1704,7 @@ fn run() -> Result<()> {
                 .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
             println!(
                 "  Bounced track '{}': {} frames ({:.3}s) at {} Hz, 32-bit float",
-                track,
+                render_output::single_line(&track),
                 frames,
                 frames as f64 / f64::from(sample_rate),
                 sample_rate
@@ -1715,7 +1712,7 @@ fn run() -> Result<()> {
             if peak > 0.0 {
                 println!("  Peak: {:+.2} dBFS", 20.0 * (peak as f64).log10());
             }
-            println!("  Output: {}", output.display());
+            println!("  Output: {}", render_output::path(&output));
         }
         Commands::Randomize {
             input,
@@ -2789,7 +2786,7 @@ fn filename_slug(name: &str) -> String {
 
 fn print_legacy_effect_warnings(project: &oc_dsl::ast::Project) {
     for warning in oc_engine::dsp::legacy_warnings(project) {
-        eprintln!("warning: {warning}");
+        render_output::print_warning(&warning);
     }
 }
 

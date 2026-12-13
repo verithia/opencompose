@@ -29,5 +29,8 @@ mod project_snapshots;
 #[path = "suite/render_stages.rs"]
 mod render_stages;
 
+#[path = "suite/render_warnings.rs"]
+mod render_warnings;
+
 #[path = "suite/simd_identity.rs"]
 mod simd_identity;
