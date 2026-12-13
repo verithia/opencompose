@@ -371,6 +371,37 @@ it.each(["move", "error"])("ignores a delayed %s when a replacement reuses the I
   expect(position).not.toHaveFocus();
 });
 
+it.each(["move", "rewrite"])("restores only the surviving placement edit after Open fails (%s)", async change => {
+  const { position, select, revision, finish } = pendingMove();
+  const moved = { ...twoUses(revision + 1), dsl_source: "Second moved" };
+  const live = change === "move" ? { ...moved } : { ...twoUses(revision + 2), dsl_source: "Rewritten" };
+  let finishOpen!: () => void;
+  const waiting = new Promise<void>(resolve => { finishOpen = resolve; });
+  invokeMock.mockImplementation(async command => {
+    if (command === "get_project") return live;
+    if (command !== "clip_project") return makeSnapshot();
+    await waiting;
+    throw new Error("Open failed");
+  });
+  const opening = store.openClipFile("/next.ocp");
+  try {
+    await vi.waitFor(() => expectInvoked("clip_project"));
+    finish(moved);
+    await vi.waitFor(() => expect(position).toBeEnabled());
+    expect(store.documentRevision()).toBe(revision);
+  } finally {
+    finishOpen();
+    await opening;
+  }
+  expect(store.documentRevision()).toBe(live.revision);
+  expect(store.dslSource()).toBe(live.dsl_source);
+  expect(select).toHaveValue(change === "move" ? "33" : "");
+  expect(position.disabled).toBe(change === "rewrite");
+  expect(position).toHaveValue("");
+  expect(position).not.toHaveFocus();
+  expect(moves()).toHaveLength(1);
+});
+
 it("ignores a move failure while Open owns the next document", async () => {
   const { position, view, revision, fail } = pendingMove();
   let finishOpen!: () => void;
