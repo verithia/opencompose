@@ -65,7 +65,8 @@ export function ClipTimeline() {
     for (const row of rows()) for (const p of row.placements) counts.set(p.clipId, (counts.get(p.clipId) ?? 0) + 1);
     return counts;
   });
-  const focus = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]')?.focus({ preventScroll: true });
+  const button = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]');
+  const focus = (id: number) => button(id)?.focus({ preventScroll: true });
   function reveal(row: ClipRow, p: ClipRowPlacement) {
     store.setSelectedPlacementId(p.id);
     const x = p.start * scale();
@@ -145,13 +146,31 @@ export function ClipTimeline() {
     if (x < 0 || x > available()) viewport.scrollLeft += x - available() / 6;
   });
   const blocked = () => store.documentLoadPending || !!store.dslDraft() || pending();
-  async function edit(run: () => Promise<boolean>) {
+  async function edit(id: number, run: () => Promise<boolean>) {
     if (blocked()) return;
     const generation = store.documentIdentity().generation;
+    const opener = button(id);
+    let restore = opener === document.activeElement;
+    // A different focused placement can also disappear in the same snapshot.
+    const moved = (event: FocusEvent) => { if (event.relatedTarget) restore = false; };
+    opener?.addEventListener("focusout", moved);
     setPending(true);
-    try { await run(); }
+    try {
+      if (!await run() || !restore || opener?.isConnected || !viewport.isConnected ||
+        document.activeElement !== document.body || generation !== store.documentIdentity().generation ||
+        store.documentLoadPending || store.selectedPlacementId() !== id) return;
+      // A move can land outside the mounted range. Reveal the replacement
+      // using its committed position, never the stale prompt coordinates.
+      for (const row of rows()) {
+        const placement = row.placements.find(p => p.id === id);
+        if (placement) { reveal(row, placement); break; }
+      }
+    }
     catch (err) { if (generation === store.documentIdentity().generation) store.setError(String(err)); }
-    finally { setPending(false); }
+    finally {
+      opener?.removeEventListener("focusout", moved);
+      setPending(false);
+    }
   }
   const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());
   let cancel: (() => void) | undefined;
@@ -196,7 +215,7 @@ export function ClipTimeline() {
         if (!p || !end || (row?.id === end.row && p.start === end.start)) return;
         // Vertical motion must preserve the source expression, including exact time.
         const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
-        if (text) void edit(() => store.movePlacement(p.id, end.row, text, revision));
+        if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));
       },
     });
   }
@@ -227,7 +246,7 @@ export function ClipTimeline() {
       type: "group", label: t("arrangement.moveTo"), disabled: blocked(),
       items: rows().filter(other => other !== row).map(other => ({
         label: other.name, onSelect: () => {
-          if (current()) void edit(() => store.movePlacement(p.id, other.id, p.startExpression!, revision));
+          if (current()) void edit(p.id, () => store.movePlacement(p.id, other.id, p.startExpression!, revision));
         },
       })),
     });
@@ -374,7 +393,7 @@ export function ClipTimeline() {
         onConfirm={value => {
           if (prompt() !== item) return;
           close();
-          void edit(() => item.unique ? store.makePlacementUnique(p.id, value, revision)
+          void edit(p.id, () => item.unique ? store.makePlacementUnique(p.id, value, revision)
             : store.movePlacement(p.id, item.track, value, revision));
         }} />;
     }}</Show>

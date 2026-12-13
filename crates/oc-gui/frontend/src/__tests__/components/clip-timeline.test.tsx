@@ -136,14 +136,73 @@ it("keeps a draft or a same-ID replacement safe from a pending move", async () =
 
 it("makes only the selected shared placement unique through the domain operation", async () => {
   render(() => <><ClipTimeline /><ContextMenuLayer /></>);
-  fireEvent.contextMenu(placement(6));
+  const original = placement(6);
+  fireEvent.keyDown(original, { key: "F10", shiftKey: true });
   fireEvent.click(await screen.findByText(i18n.t("arrangement.unique")));
   const field = screen.getByRole("textbox");
   fireEvent.input(field, { target: { value: "Variant" } });
+  const committed = fixture(2);
+  const project = committed.authored.project;
+  project.clips.push({ ...project.clips[0], name: "Variant", id: 9 });
+  project.tracks[0].placements[1].content.Shared = { name: "Variant", id: 9 };
+  invokeMock.mockResolvedValueOnce(committed);
   fireEvent.submit(field.closest("form")!);
   expect(edits()).toEqual([{ action: "make_unique", name: "Variant", placement_id: 6, expected_revision: 1 }]);
   await waitFor(() => expect(store.documentRevision()).toBe(2));
   expect(store.selectedPlacementId()).toBe(6);
+  expect(original.isConnected).toBe(false);
+  expect(store.authoredRows()[0].placements[1].clipId).toBe(9);
+  expect(placement(6)).toHaveFocus();
+});
+
+async function submitMove() {
+  const original = placement(4);
+  fireEvent.keyDown(original, { key: "F10", shiftKey: true });
+  fireEvent.click(await screen.findByText(i18n.t("dsl.move")));
+  const field = screen.getByRole("textbox");
+  fireEvent.input(field, { target: { value: "101:1" } });
+  const committed = fixture(2);
+  committed.authored.project.tracks[0].placements[0].pass = {
+    start: { bar: 101, beat: 1, subdivision: 0, authored: "101:1" },
+    end: { bar: 103, beat: 1, subdivision: 0, authored: "103:1" },
+  };
+  let finish!: () => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(committed); }));
+  fireEvent.submit(field.closest("form")!);
+  expect(edits()).toEqual([{ action: "move", placement_id: 4, track_id: 5, start: "101:1", expected_revision: 1 }]);
+  expect(original).toHaveFocus();
+  return { original, finish };
+}
+
+it("reveals and refocuses a keyboard move beyond the mounted range after commit", async () => {
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.click(root.getByLabelText("Zoom in"));
+  const { original, finish } = await submitMove();
+  finish();
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(original.isConnected).toBe(false);
+  expect(store.authoredRows()[0].placements.find(p => p.id === 4)?.start).toBe(400);
+  expect(root.container.querySelector(".clip-scroll")!.scrollLeft).toBeGreaterThan(0);
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(4)).toHaveFocus();
+});
+
+it.each(["toolbar", "other placement", "new document"])("leaves focus with %s during a delayed move", async target => {
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const move = vi.spyOn(store, "movePlacement");
+  const { finish, original } = await submitMove();
+  const toolbar = root.getByLabelText("Zoom in");
+  if (target === "new document") {
+    snapshot = fixture();
+    await store.initProject();
+  } else if (target === "toolbar") toolbar.focus();
+  else placement(6).focus();
+  finish();
+  await move.mock.results[0].value;
+  expect(store.documentRevision()).toBe(target === "new document" ? 1 : 2);
+  expect(original.isConnected).toBe(false);
+  expect(placement(4)).not.toHaveFocus();
+  if (target === "toolbar") expect(toolbar).toHaveFocus();
 });
 
 it("bounds overscan, keeps zoom anchored and remounts the whole arrangement on fit", async () => {
