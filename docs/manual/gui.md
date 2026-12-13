@@ -655,6 +655,27 @@ Choose **Inspect clip** to keep the view open in the **Inspector**. A note clip
 shows a piano roll beside its source details. An audio clip shows the file,
 trim, gain, fades, stretch and pitch, without a note editor.
 
+### Add an instrument to a clip
+
+In a clip project, focus a selected note placement and press **Tab**, or
+right-click it and choose **Add instrument**. The **+** in the clip editor's
+instrument list opens the same picker. Type to filter, use the arrow keys to
+move through matches and press **Enter** to add the selected sound. **Page Up**
+and **Page Down** jump between sections. **Escape** returns to the opener.
+After closing the picker with Escape, press **Tab** again to leave the block.
+
+- **Create from…** adds an Instrument Preset and its first instrument together.
+  Choose OpenSynth, a seven-pad synthesized drum kit, a program in the current
+  SoundFont or an installed instrument plugin's initial sound. The plugin list
+  uses the published inventory. Actual playback still requires the plugin to load.
+- **Reuse…** adds an instrument that shares a preset and its effects with other
+  users of that preset in this project. The picker shows the project name.
+
+For repeated placements, check the scope before adding. **This occurrence**
+isolates the placement. Select **Add to all** to edit every use of the clip.
+Undo reverses the addition and any isolation together. Only successful choices
+move to the top of their section.
+
 ## First launch and appearance
 
 Until you choose otherwise, OpenCompose follows the system light or dark
