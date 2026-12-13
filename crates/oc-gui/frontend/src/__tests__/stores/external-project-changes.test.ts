@@ -458,6 +458,34 @@ describe("playback across external document replacement", () => {
     expect(calls("stop_audition")).toHaveLength(0);
   });
 
+  it("retires Play loading after a preset preview has parked the transport", async () => {
+    hold = "transport_play";
+    const pending = store.play();
+    expect(store.loading()).toBe(true);
+    await store.previewPreset("Old");
+    expect(calls("transport_pause")).toHaveLength(1);
+    expect(store.transport().playing).toBe(false);
+    replace();
+    release(playing);
+    await pending;
+    expectReset();
+  });
+
+  it("keeps an unrelated render busy while retiring Play", async () => {
+    hold = "transport_play";
+    const pending = store.play();
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const render = store.renderAudio({ scope: "mix", options: {} });
+    replace();
+    release(playing);
+    await pending;
+    expect(store.loading()).toBe(true);
+    finish();
+    await render;
+    expectReset();
+  });
+
   it("does not finish an old Stop against the replacement after releasing a preview", async () => {
     await store.previewPreset("Old");
     hold = "stop_audition";

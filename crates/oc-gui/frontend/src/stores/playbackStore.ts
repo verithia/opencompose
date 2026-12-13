@@ -46,11 +46,11 @@ export function onTransportSnapshot(
 export function createPlaybackStore(
   project: Project,
   applyWithUndo: (snapshot: ProjectSnapshot) => void,
-  setLoading: (loading: boolean) => void,
   setError: (message: string) => void,
   loop: () => LoopState,
   documentGeneration: () => number,
 ) {
+  const [playbackLoading, setLoading] = createSignal(false);
   const [audition, setAudition] = createSignal<AuditionSnapshot | null>(null);
   /** Last level-matched A/B pair; the readout keeps its measured numbers. */
   const [abPair, setAbPair] = createSignal<AbSnapshot | null>(null);
@@ -1256,6 +1256,7 @@ export function createPlaybackStore(
 
   function retirePlayback() {
     ++playbackEpoch;
+    setLoading(false);
     stopTransportPoll();
     playPending = false;
     pendingSeek = null;
@@ -1272,7 +1273,6 @@ export function createPlaybackStore(
   function resetExternalPlayback() {
     pauseWebAudio();
     batch(() => {
-      if (playPending || transport().starting || transport().warming) setLoading(false);
       retirePlayback();
       renditionBehind = true;
       setScrubPosition(null);
@@ -1336,6 +1336,7 @@ export function createPlaybackStore(
     transport,
     scrubPosition,
     setScrubPosition,
+    playbackLoading,
     takeSolo,
     clearTakeSolo: () => setTakeSolo(null),
     smoothPositionBeats,
