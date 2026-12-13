@@ -637,11 +637,13 @@ impl PendingKeyReads {
         let jobs = self.clone();
         std::thread::spawn(move || {
             let result = read();
-            sender.send_replace(Some(result));
+            // A waiter can request fresh status as soon as it wakes. Retire
+            // this read and release the registry before notifying anyone.
             jobs.0
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .remove(&account);
+            sender.send_replace(Some(result));
         });
         receiver
     }
@@ -1924,6 +1926,55 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn status_refresh_on_wake_starts_a_fresh_read() {
+        use std::sync::{Arc, mpsc};
+        use std::task::{Context, Wake, Waker};
+
+        // Run the refresh synchronously inside notification. The worker
+        // cannot finish any subsequent cleanup before this caller runs.
+        struct Refresh {
+            reads: PendingKeyReads,
+            reply: mpsc::Sender<Option<KeyReadReceiver>>,
+        }
+        impl Wake for Refresh {
+            fn wake(self: Arc<Self>) {
+                let unlocked = self.reads.0.try_lock().is_ok();
+                let next = unlocked.then(|| self.reads.start("fixture".into(), || Ok(None)));
+                self.reply.send(next).unwrap();
+            }
+        }
+
+        let reads = PendingKeyReads::default();
+        let (release, blocked) = mpsc::channel();
+        let mut first = reads.start("fixture".into(), move || {
+            blocked.recv().unwrap();
+            Ok(Some(Secret::new("fixture")))
+        });
+        let shared = reads.start("fixture".into(), || panic!("a pending read must be shared"));
+        assert!(first.same_channel(&shared));
+        let (reply, refreshed) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Refresh { reads, reply }));
+        let timeout = Duration::from_secs(5);
+        let next = {
+            let mut changed = std::pin::pin!(first.changed());
+            assert!(
+                changed
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            release.send(()).unwrap();
+            refreshed
+                .recv_timeout(timeout)
+                .unwrap()
+                .expect("notification must release the registry")
+        };
+        assert!(!first.same_channel(&next));
+        assert!(wait_for_key(shared, timeout).await.unwrap().is_some());
+        assert!(wait_for_key(next, timeout).await.unwrap().is_none());
     }
 
     #[tokio::test]
