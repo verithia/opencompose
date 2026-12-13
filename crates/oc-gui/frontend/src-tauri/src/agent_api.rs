@@ -6004,7 +6004,27 @@ providers:
         for entry in tools() {
             let name = entry["name"].as_str().unwrap();
             let property = &entry["inputSchema"]["properties"]["expected_revision"];
-            if is_mutation_tool(name) || guarded_exports.contains(&name) || name == "project_save" {
+            if name == "project_get" {
+                // Summary starts a read. Only subsequent pages require the pair.
+                assert!(!is_mutation_tool(name));
+                assert_eq!(property["type"], "integer");
+                assert_eq!(
+                    entry["inputSchema"]["properties"]["expected_content_epoch"]["type"],
+                    "integer"
+                );
+                assert!(
+                    entry["inputSchema"]["required"]
+                        .as_array()
+                        .is_none_or(|fields| {
+                            !fields.iter().any(|field| {
+                                field == "expected_revision" || field == "expected_content_epoch"
+                            })
+                        })
+                );
+            } else if is_mutation_tool(name)
+                || guarded_exports.contains(&name)
+                || name == "project_save"
+            {
                 assert_eq!(property["type"], "integer", "{name}");
             } else {
                 assert!(

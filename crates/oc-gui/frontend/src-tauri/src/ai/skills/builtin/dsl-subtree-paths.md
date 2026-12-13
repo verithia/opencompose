@@ -11,9 +11,7 @@ In a clip workspace request `{"view":"targets","expected_revision":7,"expected_c
 Pass each `next_offset` as `offset` until it is null. Refresh the summary on a stale page.
 Filter `placements` by track ID, `instruments` and `points` by clip ID, or `events` by instrument ID using `owner_id`.
 Read `automation` for point owners. Inspect `outputs` and `routes` by instrument, sample clip or bus ID.
-Match extra instrument outputs to their routes by `output_id`. Labels can be
-abbreviated. Extract `clip:<clip_id>` for the exact output declaration, since
-the instrument's own subtree excludes its sibling declarations.
+Join extra ports to routes by `output_id`. Extract `clip:<clip_id>` for exact sibling output declarations. Labels may be shortened.
 Labels may be shortened. For an oversized row, extract the exact owner. An empty request returns the full snapshot and can be very large.
 In a score project, use exact names or zero-based track indices, for example
 `track:bass`, `track:0.mix`, `bus:room` or `project.properties`. Validate the score text at that path.
