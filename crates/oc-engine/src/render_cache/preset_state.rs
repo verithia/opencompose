@@ -238,14 +238,23 @@ pub fn apply_vst3_preset_state_at(
     context: &oc_host::PluginStateContext<'_>,
     resource_root: Option<&Path>,
 ) -> Result<(), String> {
+    let Some(bytes) = materialize_vst3_preset_state_at(params, context, resource_root)? else {
+        return Ok(());
+    };
+    apply_materialized_vst3_state(instance, params, &bytes)
+}
+
+/// File access and decoding finish before native control begins.
+pub(crate) fn apply_materialized_vst3_state(
+    instance: &mut Vst3Instance,
+    params: &[(String, ParamValue)],
+    bytes: &[u8],
+) -> Result<(), String> {
     let imported = params.iter().any(|(name, value)| {
         oc_host::preset_parameters::host_parameter_key(name) == "serumfile"
             && matches!(value, ParamValue::String(_))
     });
-    let Some(bytes) = materialize_vst3_preset_state_at(params, context, resource_root)? else {
-        return Ok(());
-    };
-    instance.set_state_bytes(&bytes).map_err(|error| {
+    instance.set_state_bytes(bytes).map_err(|error| {
         if imported {
             format!("failed to apply imported preset: {error}")
         } else {

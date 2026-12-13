@@ -4,6 +4,7 @@ use crate::idle_gate;
 use crate::interpret::MidiMessage;
 use crate::soundfont::SoundFontRenderer;
 use oc_dsl::ast::{ParamValue, PresetDef, Project, ProjectProperties, Track};
+use oc_host::vst3_instance::{PreparedVst3Instance, Vst3Instance};
 use oc_synth::synth::OpenSynth;
 use std::path::Path;
 
@@ -222,7 +223,7 @@ pub enum BlockSource {
     DrumKit(Box<oc_synth::drumkit::DrumKit>),
     SoundFont(Box<SoundFontRenderer>),
     Clap(Box<oc_host::clap_instance::ClapInstance>),
-    Vst3(Box<oc_host::vst3_instance::Vst3Instance>),
+    Vst3(PreparedVst3Instance),
     #[cfg(target_os = "macos")]
     TranslatedVst3(Box<oc_host::vst2_bridge::BridgedVst3>),
     Lv2(Box<oc_host::lv2::Lv2Instance>),
@@ -513,7 +514,7 @@ impl BlockSource {
                     oc_host::PluginStateContext::new(PluginFormat::Vst3, Some(id), &p.name);
                 apply_vst3_preset_state_at(&mut instance, params, &context, root)?;
                 apply_vst3_preset_params(&mut instance, params)?;
-                return Ok(Self::Vst3(Box::new(instance)));
+                return Ok(Self::Vst3(PreparedVst3Instance::from_fixture(instance)));
             }
             let profile = std::env::var_os("OCP_PROFILE_PLUGIN_LOAD").is_some();
             let lookup_start = std::time::Instant::now();
@@ -559,39 +560,40 @@ impl BlockSource {
                     crate::render_cache::load_streamed_vst3(&info, p, params, sample_rate, root)?;
                 return Ok(Self::TranslatedVst3(Box::new(instance)));
             }
-            let load_start = std::time::Instant::now();
-            let mut plugin = oc_host::vst3_instance::Vst3Instance::load_class(
-                Path::new(&info.path),
-                &info.name,
-                sample_rate,
-                4096,
-            )?;
-            if profile {
-                eprintln!(
-                    "plugin_instance_ms={:.3}",
-                    load_start.elapsed().as_secs_f64() * 1000.0
-                );
-            }
-            let state_start = std::time::Instant::now();
-            if p.source.as_deref() == Some("sample") {
-                plugin.set_state_bytes(&sfizz_vst3_state_bytes(p, root)?)?;
+            let state = if p.source.as_deref() == Some("sample") {
+                Some(std::sync::Arc::new(sfizz_vst3_state_bytes(p, root)?))
             } else {
                 let context = oc_host::PluginStateContext::new(
                     PluginFormat::Vst3,
                     Some(info.id.as_str()),
                     &p.name,
                 );
-                apply_vst3_preset_state_at(&mut plugin, params, &context, root)?;
-            }
-            apply_vst3_preset_params(&mut plugin, params)?;
-            plugin.bind_preset_edits(&p.name);
+                materialize_vst3_preset_state_at(params, &context, root)?
+            };
+            let params = params.to_vec();
+            let preset_name = p.name.clone();
+            let load_start = std::time::Instant::now();
+            let plugin = PreparedVst3Instance::load(
+                Path::new(&info.path),
+                &info.name,
+                sample_rate,
+                4096,
+                move |plugin| {
+                    if let Some(state) = state {
+                        apply_materialized_vst3_state(plugin, &params, &state)?;
+                    }
+                    apply_vst3_preset_params(plugin, &params)?;
+                    plugin.bind_preset_edits(&preset_name);
+                    Ok(())
+                },
+            )?;
             if profile {
                 eprintln!(
-                    "plugin_state_ms={:.3}",
-                    state_start.elapsed().as_secs_f64() * 1000.0
+                    "plugin_instance_and_state_ms={:.3}",
+                    load_start.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            return Ok(Self::Vst3(Box::new(plugin)));
+            return Ok(Self::Vst3(plugin));
         }
         match preset.and_then(|p| p.plugin.as_deref()) {
             Some("builtin.test_tone") => {
@@ -737,7 +739,7 @@ impl BlockSource {
             Self::Clap(plugin) => plugin.reset(),
             Self::Vst3(plugin) => match transport {
                 Some(transport) => plugin.reset_at_transport(transport),
-                None => plugin.reset(),
+                None => Vst3Instance::reset(plugin),
             },
             #[cfg(target_os = "macos")]
             Self::TranslatedVst3(_) => false,
@@ -1560,7 +1562,11 @@ mod tests {
         fn gated_source(control: &Arc<FakeControl>, smart_disable: bool) -> SmartSource {
             control.note_gated.store(true, Ordering::Relaxed);
             let instance = fake_instance(control, 2, 512);
-            SmartSource::new(BlockSource::Vst3(Box::new(instance)), RATE, smart_disable)
+            SmartSource::new(
+                BlockSource::Vst3(super::super::PreparedVst3Instance::from_fixture(instance)),
+                RATE,
+                smart_disable,
+            )
         }
 
         fn calls(control: &FakeControl) -> usize {
