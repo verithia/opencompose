@@ -84,10 +84,7 @@ export function PluginStore() {
       : i18n.t("store.plugins.sourceNone");
   });
 
-  const cooldownMinutes = () => {
-    const remaining = indexStatus()?.next_refresh_in_seconds ?? 0;
-    return remaining > 0 ? Math.ceil(remaining / 60) : 0;
-  };
+  const cooldownMinutes = pluginStore.useCooldownMinutes();
   const refreshDisabled = () => pluginStore.refreshing() || cooldownMinutes() > 0;
   const refreshTitle = () =>
     cooldownMinutes() > 0
@@ -268,35 +265,29 @@ export function PluginStore() {
       </Show>
 
       <div class="plugin-store-scroll">
-        <Show
-          when={pluginStore.catalog()}
-          fallback={
-            <Show
-              when={pluginStore.error()}
-              fallback={
-                <div class="plugin-store-skeleton" role="status" aria-busy="true">
-                  <div class="empty-state-text">{i18n.t("store.plugins.loading")}</div>
-                  <For each={SKELETON_ROWS}>
-                    {() => (
-                      <div class="plugin-row plugin-row-skeleton" aria-hidden="true">
-                        <span class="skeleton-line skeleton-line-title" />
-                        <span class="skeleton-line skeleton-line-meta" />
-                      </div>
-                    )}
-                  </For>
+        <Show when={pluginStore.error()}>
+          <div class="plugin-store-empty" role="alert">
+            <div class="empty-state-text">{i18n.t("store.plugins.error")}</div>
+            <div class="empty-state-hint selectable">{pluginStore.error()}</div>
+            <button class="plugin-action" onClick={() => void pluginStore.load(true)}>
+              {i18n.t("store.plugins.retry")}
+            </button>
+          </div>
+        </Show>
+        <Show when={!pluginStore.catalog() && !pluginStore.error()}>
+          <div class="plugin-store-skeleton" role="status" aria-busy="true">
+            <div class="empty-state-text">{i18n.t("store.plugins.loading")}</div>
+            <For each={SKELETON_ROWS}>
+              {() => (
+                <div class="plugin-row plugin-row-skeleton" aria-hidden="true">
+                  <span class="skeleton-line skeleton-line-title" />
+                  <span class="skeleton-line skeleton-line-meta" />
                 </div>
-              }
-            >
-              <div class="plugin-store-empty" role="alert">
-                <div class="empty-state-text">{i18n.t("store.plugins.error")}</div>
-                <div class="empty-state-hint selectable">{pluginStore.error()}</div>
-                <button class="plugin-action" onClick={() => void pluginStore.load(true)}>
-                  {i18n.t("store.plugins.retry")}
-                </button>
-              </div>
-            </Show>
-          }
-        >
+              )}
+            </For>
+          </div>
+        </Show>
+        <Show when={pluginStore.catalog()}>
           <For each={filtered()}>
             {(entry) => {
               const downloadUrl = () => entryDownloadUrl(entry, platform());

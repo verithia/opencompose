@@ -510,13 +510,16 @@ async function saveForUnsavedPrompt(): Promise<void> {
   if (saved && !dirty() && prompt === unsavedPrompt()) answerUnsavedPrompt("save");
 }
 
-async function initStartupProject() {
+async function initStartupProject(): Promise<boolean> {
+  let supplied = false;
   await initProject();
   try {
     const path = await api.takeStartupProject();
+    supplied = !!path;
     if (path) await openFile(path);
   } catch (e) { setError(String(e)); }
   await recoveryStore.checkOnStartup();
+  return supplied;
 }
 
 let projectLoadEpoch = 0;

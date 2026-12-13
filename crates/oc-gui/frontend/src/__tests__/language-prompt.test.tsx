@@ -3,13 +3,26 @@
  * the shell is used, and remember it so the dialog never returns.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { fireEvent, render } from "@solidjs/testing-library";
+import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { LanguagePrompt } from "../components/LanguagePrompt";
 import { i18n } from "../stores/i18n";
 
 afterEach(() => i18n.setLocale("en"));
 
 describe("the first-run language prompt", () => {
+  it("focuses the selected radio and moves by keyboard within the language list", async () => {
+    i18n.setLocale("es");
+    const view = render(() => <LanguagePrompt onDone={() => {}} />);
+    const active = view.getByRole("radio", { checked: true });
+    await waitFor(() => expect(active).toHaveFocus());
+    fireEvent.keyDown(active, { key: "ArrowDown" });
+    expect(i18n.locale()).toBe("en");
+    expect(view.getByRole("radio", { checked: true })).toHaveFocus();
+    expect(active).toHaveAttribute("tabindex", "-1");
+    fireEvent.keyDown(view.getByRole("radio", { checked: true }), { key: "Tab", shiftKey: true });
+    expect(view.container.querySelector(".language-prompt-confirm")).toHaveFocus();
+  });
+
   it("offers every locale and applies the confirmed one", () => {
     let done = 0;
     const view = render(() => <LanguagePrompt onDone={() => { done += 1; }} />);

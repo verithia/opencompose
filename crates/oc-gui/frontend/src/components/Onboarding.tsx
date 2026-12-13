@@ -1,16 +1,12 @@
-/**
- * First-run splash and guide. The splash is painted before the workspace so a
- * new install never flashes the empty DAW. The guide opens on a scan of this
- * computer's plugins and sounds; when it finds few, the next page suggests
- * free plugins and starter sounds. Then it explains the three bottom panels
- * and offers the AI settings page.
- */
+/** First-run configuration and resumable, read-only lessons. */
+import { guidePages, guideSections, onboardingStore, type GuidePage } from "../stores/onboarding";
+import { guideInstall } from "../stores/onboardingInstall";
+import { OnboardingLessons } from "./OnboardingLessons";
 import { aiConfig } from "../ai/config";
 import { preferencesUi } from "../stores/preferencesUi";
 import { useDialogFocus } from "./dialogFocus";
 import { useTopmostEscape } from "./modalEscape";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import { listen } from "@tauri-apps/api/event";
+import { For, Show, createMemo, createSignal } from "solid-js";
 import { LOGO_MARK } from "../stores/branding";
 import { i18n } from "../stores/i18n";
 import {
@@ -21,27 +17,40 @@ import {
   pluginStore,
 } from "../stores/pluginStore";
 import * as api from "../stores/api";
-import type { PluginCatalogEntry, SoundPackItem, SoundPackPhase, SoundfontItem, SoundfontProgress } from "../stores/api";
+import type { PluginCatalogEntry, SoundPackItem, SoundPackPhase } from "../stores/api";
 import { pickRecommendations } from "../stores/onboardingPicks";
 import { localScan } from "../stores/localScan";
 import { soundPacks } from "../stores/soundPacks";
 import { needsPluginPicks, needsSoundPicks, pickStarterSounds } from "../stores/starterSounds";
 import { FolderIcon, KeyboardIcon, PlugIcon, WaveIcon } from "./icons";
 import { OnboardingScan } from "./OnboardingScan";
-import { chooseFolder, folderErrorText } from "./LocalFolders";
+import { useFolderEditing } from "./LocalFolders";
 import { ConnectionHelp } from "./ConnectionHelp";
 
-type Step = "scan" | "picks" | "basics" | "ai";
-
-const WORKSPACES = [
-  { key: "C", shot: "clips", title: "onboarding.basics.clips", body: "onboarding.basics.clipsBody" },
-  { key: "R", shot: "piano", title: "onboarding.basics.piano", body: "onboarding.basics.pianoBody" },
-  { key: "P", shot: "presets", title: "onboarding.basics.presets", body: "onboarding.basics.presetsBody" },
-] as const;
-
-/** Captures exist in English and Chinese; other locales fall back to English. */
-function shot(name: string): string {
-  return `/onboarding/${i18n.locale().startsWith("zh") ? "zh" : "en"}/${name}.png`;
+export function SetupInstallNotice() {
+  const active = guideInstall.active;
+  const result = guideInstall.notice;
+  return (
+    <Show when={active() || result()}>
+      <aside class="guide-install-notice">
+        <Show when={active()}>{job => <>
+          <span role="status">{job().name} · {i18n.t("onboarding.plugins.installing")}</span>
+          <button class="onboarding-secondary" type="button" onClick={() => void guideInstall.cancel()}>
+            {i18n.t("onboarding.starters.cancel")}
+          </button>
+          <Show when={guideInstall.cancelError()}>{error =>
+            <span role="alert">{i18n.t("onboarding.starters.cancelFailed", { error: error() })}</span>
+          }</Show>
+        </>}</Show>
+        <Show when={result()}>{message => <>
+          <span role={message().error ? "alert" : "status"}>{message().name} · {guideInstall.describe(message())}</span>
+          <button class="onboarding-secondary" type="button" onClick={guideInstall.dismiss}>
+            {i18n.t("guide.dismiss")}
+          </button>
+        </>}</Show>
+      </aside>
+    </Show>
+  );
 }
 
 export function Splash() {
@@ -66,9 +75,6 @@ export function Splash() {
 }
 
 
-/** Packs the guide offers at most; the Store lists the rest. */
-const MAX_PACK_PICKS = 2;
-
 const PHASES: readonly SoundPackPhase[] = ["download", "verify", "extract"];
 
 /** Sizes in binary units, with one decimal only where it carries information. */
@@ -87,13 +93,16 @@ export function formatBytes(bytes: number | undefined): string {
 
 export function Onboarding(props: { onDone: () => void }) {
   let dialog: HTMLDivElement | undefined;
-  const [step, setStep] = createSignal<Step>("scan");
-  const [busy, setBusy] = createSignal<string | null>(null);
+  let catalogButton: HTMLButtonElement | undefined;
+  let titleElement: HTMLHeadingElement | undefined;
+  let content: HTMLDivElement | undefined;
+  const current = onboardingStore.page;
+  const { busy, locked: installLocked, indexBusy, listFailed, attempted, hasEntries: hasCatalogEntries } = guideInstall;
   const [folderBusy, setFolderBusy] = createSignal(false);
-  const [indexRetrying, setIndexRetrying] = createSignal(false);
+  const folder = useFolderEditing({ busy: folderBusy, onBusy: setFolderBusy });
+
+  const [diagnose, setDiagnose] = createSignal(false);
   const [messages, setMessages] = createSignal<Record<string, { text: string; error: boolean }>>({});
-  /** Plugin installs whose cancel the user asked for, so the rejection reads as a cancel. */
-  const cancelling = new Set<string>();
 
   const isTopmost = useTopmostEscape(props.onDone, () => !busy());
   useDialogFocus(() => dialog, isTopmost);
@@ -111,18 +120,21 @@ export function Onboarding(props: { onDone: () => void }) {
     ),
   );
 
-  const [packs, setPacks] = createSignal<SoundfontItem[]>([]);
-  /** Download progress per index SoundFont; the event carries bytes, not phases. */
-  const [packProgress, setPackProgress] = createSignal<Record<string, SoundfontProgress>>({});
-
-  /** Until the scan answers, both suggestion lists stay available. */
+  // Keep a result arriving mid-install from removing the focused card or Cancel.
+  const [picksSeen, setPicksSeen] = createSignal(current() === "picks");
+  const counts = () => localScan.running() || localScan.summary()?.scanning ? null : localScan.summary();
+  const initial = counts();
+  const [picksSummary, setPicksSummary] = createSignal(
+    initial && (needsPluginPicks(initial) || needsSoundPicks(initial)) ? initial : null,
+  );
+  const summary = () => picksSeen() ? picksSummary() : counts();
   const showPluginPicks = () => {
-    const summary = localScan.summary();
-    return !summary || needsPluginPicks(summary);
+    const found = summary();
+    return !found || needsPluginPicks(found);
   };
   const showSoundPicks = () => {
-    const summary = localScan.summary();
-    return !summary || needsSoundPicks(summary);
+    const found = summary();
+    return !found || needsSoundPicks(found);
   };
   /**
    * Catalog packs for this machine, plus every pack the user acted on here:
@@ -131,105 +143,62 @@ export function Onboarding(props: { onDone: () => void }) {
    */
   const starters = createMemo<SoundPackItem[]>(() => {
     const all = soundPacks.items();
-    const picked = new Set(pickStarterSounds(localScan.summary(), all).map((item) => item.id));
+    const picked = new Set(pickStarterSounds(summary(), all).map((item) => item.id));
     return all.filter((item) => picked.has(item.id) || soundPacks.stateOf(item.id) !== undefined);
   });
   /** Index SoundFonts the sound-pack catalog does not already offer. */
   const extraPacks = createMemo(() => {
     const offered = new Set(soundPacks.items().map((item) => item.id));
-    return packs().filter((item) => !offered.has(item.id));
+    return guideInstall.fonts().filter((item) => !offered.has(item.id));
   });
 
   /** Once shown, the suggestions page stays, so a rescan never pulls it from under the user. */
-  const [picksSeen, setPicksSeen] = createSignal(false);
-  const steps = createMemo<Step[]>(() =>
-    picksSeen() || showPluginPicks() || showSoundPicks() ? ["scan", "picks", "basics", "ai"] : ["scan", "basics", "ai"],
-  );
-  /** A step that disappears while it is shown resolves to the next one. */
-  const position = () => {
-    const index = steps().indexOf(step());
-    return index >= 0 ? index : steps().indexOf("basics");
-  };
-  const current = () => steps()[position()];
+  const steps = createMemo(() => guidePages.filter(page =>
+    page !== "picks" || picksSeen() || showPluginPicks() || showSoundPicks()));
+  const position = () => steps().indexOf(current());
   const isLast = () => position() === steps().length - 1;
-  createEffect(() => {
-    if (current() === "picks") setPicksSeen(true);
-  });
-
-  const title = createMemo(() => {
-    switch (current()) {
-      case "scan":
-        return i18n.t(localScan.summary() && !localScan.running() ? "onboarding.scan.titleDone" : "onboarding.scan.title");
+  const pageLabel = (page: GuidePage) => {
+    switch (page) {
       case "picks": return i18n.t("onboarding.picks.title");
-      case "basics": return i18n.t("onboarding.basics.title");
-      default: return i18n.t("onboarding.ai.title");
-    }
-  });
-
-  const loadPacks = async () => {
-    try {
-      const listing = await api.soundfontsList();
-      setPacks(
-        (listing?.items ?? [])
-          .filter((item) => item.source === "index" && !item.installed)
-          .slice(0, MAX_PACK_PICKS),
-      );
-    } catch {
-      // Packs are an optional extra; the plugin picks stand on their own.
-      setPacks([]);
+      case "ai": return i18n.t("onboarding.ai.title");
+      default: return i18n.t(`guide.${page}.title`);
     }
   };
-
-  const addSoundFolder = async () => {
-    if (folderBusy()) return;
-    const chosen = await chooseFolder("sounds");
-    if (!chosen) return;
-    setFolderBusy(true);
-    try {
-      await localScan.addFolder("sounds", chosen);
-      setMessages((previous) => ({ ...previous, folder: { text: "", error: false } }));
-    } catch (cause) {
-      setMessages((previous) => ({
-        ...previous,
-        folder: { text: i18n.t("onboarding.local.failed", { error: folderErrorText(cause) }), error: true },
-      }));
-    } finally {
-      setFolderBusy(false);
+  const title = () => {
+    if (current() === "scan") {
+      if (localScan.running()) return i18n.t("onboarding.scan.title");
+      if (counts()) return i18n.t("onboarding.scan.titleDone");
     }
+    return pageLabel(current());
+  };
+  const go = (page: GuidePage | undefined, focus = true) => {
+    if (!page || busy()) return;
+    if (page === "picks" && !picksSeen()) {
+      setPicksSummary(counts());
+      setPicksSeen(true);
+    }
+    setDiagnose(false);
+    onboardingStore.bookmark(page);
+    if (content) content.scrollTop = 0;
+    if (focus) titleElement?.focus({ preventScroll: true });
   };
 
-  const hasCatalogEntries = () => (pluginStore.catalog()?.entries.length ?? 0) > 0;
-
-  /** The catalog has not answered yet; an error is an answer, not a pending one. */
-  const catalogPending = () =>
-    pluginStore.catalog() === null && !pluginStore.error() && !pluginStore.refreshError();
-
-  const indexBusy = () =>
-    pluginStore.loading() || pluginStore.refreshing() || indexRetrying();
-
-  /** Nothing to show yet: the first load or the index fetch is still running. */
-  const showIndexLoading = () => !hasCatalogEntries() && (indexBusy() || catalogPending());
-
-  /** No catalog and no operation left to wait for: offer the reason and Try again. */
-  const showOffline = () => !showIndexLoading() && !hasCatalogEntries();
-
-  /** Fetch the index again, then read the catalog and sound packs the page draws from. */
+  const remaining = pluginStore.useCooldownMinutes();
+  const cooldown = () => attempted() && !hasCatalogEntries() && !listFailed() ? remaining() : 0;
+  const showOffline = () => attempted() && !indexBusy() && !hasCatalogEntries() && !listFailed();
   const retryIndex = async () => {
-    if (indexRetrying() || pluginStore.refreshing()) return;
-    setIndexRetrying(true);
-    try {
-      const outcome = await pluginStore.refresh(true);
-      if (!outcome?.changed) await pluginStore.load(true);
-      await soundPacks.load();
-    } finally {
-      setIndexRetrying(false);
-    }
+    if (indexBusy() || folderBusy() || cooldown() > 0) return;
+    setDiagnose(false);
+    await guideInstall.loadCatalog();
   };
 
-  /** A first run with no cached catalog asks the index once, on the automatic path. */
-  const openCatalog = async () => {
-    await pluginStore.load();
-    if (!hasCatalogEntries()) await pluginStore.refresh(false);
+  const retryFromProxy = async () => {
+    if (!dialog?.isConnected || current() !== "picks") return;
+    setDiagnose(false);
+    // Applying a route removes its button. Keep focus on the stable retry
+    // action unless the user has already moved to another control.
+    if (isTopmost() && document.activeElement === document.body) catalogButton?.focus();
+    await retryIndex();
   };
 
   /** Opens a license or publisher page; a failure is reported on that card. */
@@ -245,166 +214,31 @@ export function Onboarding(props: { onDone: () => void }) {
     }
   };
 
-  /** One install at a time, whether it is a plugin or a pack. */
-  const installLocked = () => busy() !== null || soundPacks.active() !== null;
-
   const bytesOf = (entry: PluginCatalogEntry): number | undefined =>
     hostInstall(entry, platform())?.bytes;
 
-  const messageFor = (id: string) => messages()[id];
-
-  let disposed = false;
-  const stops: (() => void)[] = [];
-  const keep = (stop: () => void) => {
-    if (disposed) stop();
-    else stops.push(stop);
-  };
-  onMount(() => {
-    // Paint a cached catalog at once, then fetch the index on a first run that
-    // has none; the automatic refresh path leaves the manual floor untouched.
-    void openCatalog();
-    void loadPacks();
-    void soundPacks.load();
-    if (!localScan.running()) void localScan.start();
-    void listen<SoundfontProgress>(api.SOUNDFONT_PROGRESS_EVENT, (event) => {
-      const progress = event.payload;
-      setPackProgress((previous) => ({ ...previous, [progress.id]: progress }));
-    }).then(keep).catch(() => {});
-  });
-  onCleanup(() => {
-    disposed = true;
-    for (const stop of stops.splice(0)) stop();
-  });
-
-  const clearProgress = (id: string) =>
-    setPackProgress((previous) => {
-      const next = { ...previous };
-      delete next[id];
-      return next;
-    });
-
-  const installPack = async (item: SoundfontItem) => {
-    if (installLocked()) return;
-    cancelling.delete(item.id);
-    setBusy(item.id);
-    clearProgress(item.id);
-    setMessages((previous) => ({ ...previous, [item.id]: { text: "", error: false } }));
-    try {
-      await api.soundfontInstall(item.id);
-      await loadPacks();
-      // The installed font is searched from now on; a fresh count shows it.
-      void localScan.start();
-    } catch (cause) {
-      const cancelled = cancelling.has(item.id);
-      setMessages((previous) => ({
-        ...previous,
-        [item.id]: {
-          text: cancelled
-            ? i18n.t("onboarding.starters.cancelled")
-            : i18n.t("soundfont.installFailed", { error: String(cause) }),
-          error: !cancelled,
-        },
-      }));
-    } finally {
-      cancelling.delete(item.id);
-      clearProgress(item.id);
-      setBusy(null);
+  const messageFor = (id: string) => {
+    if (id === "folder" && folder.message()) return { text: folder.message()!, error: true };
+    if (busy() === id && guideInstall.cancelError()) {
+      return { text: i18n.t("onboarding.starters.cancelFailed", { error: guideInstall.cancelError()! }), error: true };
     }
-  };
-
-  const cancelPack = async (id: string) => {
-    if (busy() !== id) return;
-    cancelling.add(id);
-    try {
-      await api.cancelInstall(id);
-    } catch (cause) {
-      cancelling.delete(id);
-      setMessages((previous) => ({
-        ...previous,
-        [id]: {
-          text: i18n.t("onboarding.starters.cancelFailed", { error: String(cause) }),
-          error: true,
-        },
-      }));
+    const result = guideInstall.result(id);
+    if (result && result.key !== "onboarding.plugins.installed") {
+      return { text: guideInstall.describe(result), error: !!result.error };
     }
-  };
-
-  const cancelPlugin = async (id: string) => {
-    if (busy() !== id) return;
-    cancelling.add(id);
-    try {
-      await api.cancelInstall(id);
-    } catch (cause) {
-      cancelling.delete(id);
-      setMessages((previous) => ({
-        ...previous,
-        [id]: {
-          text: i18n.t("onboarding.starters.cancelFailed", { error: String(cause) }),
-          error: true,
-        },
-      }));
-    }
-  };
-
-  const install = async (entry: PluginCatalogEntry) => {
-    if (installLocked()) return;
-    cancelling.delete(entry.id);
-    setBusy(entry.id);
-    setMessages((previous) => ({ ...previous, [entry.id]: { text: "", error: false } }));
-    try {
-      const outcome = await pluginStore.install(entry);
-      if (outcome.status === "installed") {
-        await pluginStore.load(true);
-        // The installed bundle is searched from now on; a fresh count shows it.
-        void localScan.start();
-      } else {
-        setMessages((previous) => ({
-          ...previous,
-          [entry.id]: {
-            text: i18n.t(
-              outcome.status === "needs_confirmation"
-                ? "onboarding.plugins.needsConfirmation"
-                : "onboarding.plugins.opened",
-              { name: entry.name },
-            ),
-            error: false,
-          },
-        }));
-      }
-    } catch (cause) {
-      const cancelled = cancelling.has(entry.id);
-      setMessages((previous) => ({
-        ...previous,
-        [entry.id]: {
-          text: cancelled
-            ? i18n.t("onboarding.starters.cancelled")
-            : i18n.t("onboarding.plugins.failed", { error: String(cause) }),
-          error: !cancelled,
-        },
-      }));
-    } finally {
-      cancelling.delete(entry.id);
-      setBusy(null);
-    }
+    return messages()[id];
   };
 
   const next = () => {
     if (busy()) return;
     if (isLast()) props.onDone();
-    else setStep(steps()[position() + 1]);
-  };
-
-  const back = () => {
-    if (busy()) return;
-    if (position() > 0) setStep(steps()[position() - 1]);
+    else go(steps()[position() + 1]);
   };
 
   const primaryLabel = () => {
-    switch (current()) {
-      case "picks": return i18n.t("onboarding.plugins.defer");
-      case "ai": return i18n.t("onboarding.ai.defer");
-      default: return i18n.t("onboarding.next");
-    }
+    if (isLast()) return i18n.t("guide.finish");
+    if (current() === "picks") return i18n.t("onboarding.plugins.defer");
+    return i18n.t("onboarding.next");
   };
 
   /** Content labels for the kinds this build knows; anything else shows no label. */
@@ -442,7 +276,17 @@ export function Onboarding(props: { onDone: () => void }) {
         </header>
 
         <div class="onboarding-step-meta">
-          <span class="onboarding-kicker">{i18n.t("onboarding.step", { current: position() + 1, total: steps().length })}</span>
+          <select aria-label={i18n.t("guide.jump")} disabled={!!busy()}
+            onChange={event => go(steps().find(page => page === event.currentTarget.value), false)}>
+            <For each={guideSections}>{section =>
+              <optgroup label={i18n.t(section.label)}>
+                <For each={section.pages.filter(page => steps().includes(page))}>{page =>
+                  <option value={page} selected={current() === page}>{steps().indexOf(page) + 1} · {pageLabel(page)}</option>
+                }</For>
+              </optgroup>
+            }</For>
+          </select>
+          <span class="onboarding-kicker" role="status">{i18n.t("onboarding.step", { current: position() + 1, total: steps().length })}</span>
           <div class="onboarding-dots" aria-hidden="true">
             <For each={steps()}>
               {(_, index) => <span class="onboarding-dot" classList={{ active: index() === position(), done: index() < position() }} />}
@@ -450,57 +294,26 @@ export function Onboarding(props: { onDone: () => void }) {
           </div>
         </div>
 
-        <h1 class="onboarding-title" id="onboarding-title">{title()}</h1>
-
+        <div class="guide-content" ref={content} tabIndex={0} role="region" aria-labelledby="onboarding-title">
+        <h1 ref={titleElement} tabIndex={-1} class="onboarding-title" id="onboarding-title">{title()}</h1>
         <Show when={current() === "scan"}>
-          <p class="onboarding-body">{i18n.t("onboarding.scan.body")}</p>
-          <OnboardingScan busy={folderBusy() || busy() !== null} onBusy={setFolderBusy} />
+          <p class="onboarding-body">{i18n.t("guide.scan.body")}</p>
+          <OnboardingScan busy={folderBusy() || !!busy()} onBusy={setFolderBusy} />
         </Show>
-
-        <Show when={current() === "basics"}>
-          <div class="onboarding-map">
-            <div class="onboarding-timeline-block">
-              <div class="onboarding-shot">
-                <img src={shot("timeline")} alt={i18n.t("onboarding.basics.timeline")} />
-                <span class="onboarding-shot-badge" style={{ left: "30%", top: "5%" }}>1</span>
-                <span class="onboarding-shot-badge" style={{ left: "9%", top: "38%" }}>2</span>
-                <span class="onboarding-shot-badge" style={{ left: "30%", top: "82%" }}>3</span>
-              </div>
-              <ul class="onboarding-legend">
-                <li><b>1</b>{i18n.t("onboarding.basics.bar")}</li>
-                <li><b>2</b>{i18n.t("onboarding.basics.track")}</li>
-                <li><b>3</b>{i18n.t("onboarding.basics.clip")}</li>
-              </ul>
-            </div>
-            <div class="onboarding-map-panels">
-              <For each={WORKSPACES}>
-                {(workspace) => (
-                  <div class="onboarding-map-panel">
-                    <div class="onboarding-panel-head">
-                      <kbd>{workspace.key}</kbd>
-                      <h2>{i18n.t(workspace.title)}</h2>
-                    </div>
-                    <img class="onboarding-panel-shot" src={shot(workspace.shot)} alt={i18n.t(workspace.title)} />
-                    <p>{i18n.t(workspace.body)}</p>
-                  </div>
-                )}
-              </For>
-            </div>
-          </div>
-          <p class="onboarding-footnote">{i18n.t("onboarding.basics.space")}</p>
+        <Show when={current() !== "scan" && current() !== "picks" && current() !== "ai"}>
+          <OnboardingLessons page={current()} />
         </Show>
 
         <Show when={current() === "ai"}>
-          <p class="onboarding-body">{i18n.t("onboarding.ai.body")}</p>
-          <div class="onboarding-providers" role="listbox" aria-label={i18n.t("onboarding.ai.title")}>
+          <p class="onboarding-body">{i18n.t("guide.ai.body")}</p>
+          <div class="onboarding-providers" role="group" aria-label={i18n.t("onboarding.ai.title")}>
             <For each={aiConfig.config.providers}>
               {(provider) => {
                 const active = () => aiConfig.getActiveProvider().id === provider.id;
                 return (
                   <button
                     type="button"
-                    role="option"
-                    aria-selected={active()}
+                    aria-pressed={active()}
                     class="onboarding-provider"
                     classList={{ active: active() }}
                     onClick={() => aiConfig.setActiveProvider(provider.id)}
@@ -530,9 +343,31 @@ export function Onboarding(props: { onDone: () => void }) {
 
         <Show when={current() === "picks"}>
           <p class="onboarding-body">
-            {i18n.t(localScan.summary() ? "onboarding.picks.bodyFew" : "onboarding.picks.body")}
+            {i18n.t(summary() ? "onboarding.picks.bodyFew" : "onboarding.picks.body")}
           </p>
-          <Show when={showIndexLoading()}>
+          <p class="onboarding-body">{i18n.t("guide.picks.body")}</p>
+          <Show when={guideInstall.reading() || !hasCatalogEntries() || !soundPacks.loaded() || listFailed()}>
+            <button ref={catalogButton} type="button" class="onboarding-secondary guide-load"
+              aria-describedby={cooldown() > 0 ? "guide-retry-time" : undefined}
+              aria-disabled={indexBusy() || folderBusy() || cooldown() > 0} onClick={() => void retryIndex()}>
+              {i18n.t(listFailed() || (attempted() && !hasCatalogEntries()) ? "onboarding.picks.tryAgain" : "guide.load")}
+            </button>
+          </Show>
+          <Show when={cooldown() > 0}>
+            <p id="guide-retry-time" role="status" class="onboarding-tools-loading">
+              {i18n.t("store.plugins.refreshCooldown", { minutes: cooldown() })}
+            </p>
+          </Show>
+          <Show when={!indexBusy() && pluginStore.error()}>{error =>
+            <p class="onboarding-tools-error" role="alert">{i18n.t("onboarding.plugins.error", { error: error() })}</p>
+          }</Show>
+          <Show when={!indexBusy() && guideInstall.fontError()}>{error =>
+            <p class="onboarding-tools-error" role="alert">{i18n.t("soundfont.listFailed", { error: error() })}</p>
+          }</Show>
+          <Show when={!indexBusy() && soundPacks.listError()}>{error =>
+            <p class="onboarding-tools-error" role="alert">{i18n.t("guide.packsFailed", { error: error() })}</p>
+          }</Show>
+          <Show when={indexBusy() && !hasCatalogEntries()}>
             <p class="onboarding-tools-loading" role="status">{i18n.t("onboarding.plugins.loading")}</p>
           </Show>
           <Show when={showOffline()}>
@@ -543,13 +378,6 @@ export function Onboarding(props: { onDone: () => void }) {
               <Show when={messageFor("folder")?.error}>
                 <p class="onboarding-tools-error" role="alert">{messageFor("folder")!.text}</p>
               </Show>
-              <Show when={pluginStore.error()}>
-                {(error) => (
-                  <p class="onboarding-tools-error" role="alert">
-                    {i18n.t("onboarding.plugins.error", { error: error() })}
-                  </p>
-                )}
-              </Show>
               <Show when={pluginStore.refreshError()}>
                 {(error) => (
                   <p class="onboarding-tools-error" role="alert">
@@ -557,23 +385,21 @@ export function Onboarding(props: { onDone: () => void }) {
                   </p>
                 )}
               </Show>
-              <Show when={pluginStore.refreshError() || pluginStore.error()}>
-                <ConnectionHelp onRetry={retryIndex} />
+              <Show when={pluginStore.refreshError()}>
+                <Show when={diagnose()} fallback={
+                  <button type="button" class="onboarding-secondary" onClick={() => setDiagnose(true)}>
+                    {i18n.t("network.findProxy")}
+                  </button>
+                }>
+                  <ConnectionHelp onRetry={retryFromProxy} />
+                </Show>
               </Show>
               <div class="onboarding-scan-actions">
                 <button
                   type="button"
                   class="onboarding-secondary"
-                  disabled={indexRetrying() || pluginStore.refreshing() || folderBusy()}
-                  onClick={() => void retryIndex()}
-                >
-                  {i18n.t("onboarding.picks.tryAgain")}
-                </button>
-                <button
-                  type="button"
-                  class="onboarding-secondary"
                   disabled={folderBusy()}
-                  onClick={() => void addSoundFolder()}
+                  onClick={() => void folder.add("sounds")}
                 >
                   <FolderIcon />
                   {i18n.t("onboarding.local.add.sounds")}
@@ -582,21 +408,14 @@ export function Onboarding(props: { onDone: () => void }) {
             </section>
           </Show>
           <Show when={hasCatalogEntries()}>
-          <Show when={showPluginPicks()}>
+          <Show when={showPluginPicks() || guideInstall.active()?.kind === "plugin"}>
           <section class="onboarding-picks" aria-labelledby="onboarding-picks-title">
             <h2 class="onboarding-section-title" id="onboarding-picks-title">{i18n.t("onboarding.picks.plugins")}</h2>
             <div class="onboarding-tools">
               <Show when={pluginStore.loading()}>
                 <p class="onboarding-tools-loading">{i18n.t("onboarding.plugins.loading")}</p>
               </Show>
-              <Show when={pluginStore.error()}>
-                {(error) => (
-                  <p class="onboarding-tools-error" role="alert">
-                    {i18n.t("onboarding.plugins.error", { error: error() })}
-                  </p>
-                )}
-              </Show>
-              <Show when={!pluginStore.loading() && !pluginStore.error() && recommended().length === 0 && packs().length === 0}>
+              <Show when={!pluginStore.loading() && !pluginStore.error() && recommended().length === 0 && guideInstall.fonts().length === 0}>
                 <p class="onboarding-tools-loading">
                   {i18n.t("onboarding.plugins.empty")} {i18n.t("onboarding.plugins.emptyHint")}
                 </p>
@@ -604,7 +423,7 @@ export function Onboarding(props: { onDone: () => void }) {
               <For each={recommended()}>
                 {({ role, entry }) => {
                   const running = () => busy() === entry.id;
-                  const installed = () => isInstalled(entry);
+                  const installed = () => isInstalled(entry) || guideInstall.installedPlugin(entry.id);
                   return (
                     <article class="onboarding-tool" classList={{ installed: installed() }}>
                       <span class="onboarding-tool-icon" aria-hidden="true"><PlugIcon /></span>
@@ -645,7 +464,7 @@ export function Onboarding(props: { onDone: () => void }) {
                                 type="button"
                                 class="onboarding-secondary onboarding-install"
                                 disabled={installLocked()}
-                                onClick={() => void install(entry)}
+                                onClick={() => void guideInstall.install(entry)}
                               >
                                 {i18n.t("onboarding.plugins.install")}
                               </button>
@@ -654,7 +473,7 @@ export function Onboarding(props: { onDone: () => void }) {
                             <button
                               type="button"
                               class="onboarding-secondary"
-                              onClick={() => void cancelPlugin(entry.id)}
+                              onClick={() => void guideInstall.cancel()}
                             >
                               {i18n.t("onboarding.starters.cancel")}
                             </button>
@@ -673,7 +492,7 @@ export function Onboarding(props: { onDone: () => void }) {
           <section class="onboarding-picks" aria-labelledby="onboarding-starters-title">
             <div class="onboarding-section-head">
               <h2 class="onboarding-section-title" id="onboarding-starters-title">{i18n.t("onboarding.starters.title")}</h2>
-              <button type="button" class="onboarding-secondary onboarding-local-add" disabled={folderBusy()} onClick={() => void addSoundFolder()}>
+              <button type="button" class="onboarding-secondary onboarding-local-add" disabled={folderBusy()} onClick={() => void folder.add("sounds")}>
                 <FolderIcon />
                 {i18n.t("onboarding.local.add.sounds")}
               </button>
@@ -809,7 +628,7 @@ export function Onboarding(props: { onDone: () => void }) {
                                 type="button"
                                 class="onboarding-secondary onboarding-install"
                                 disabled={installLocked()}
-                                onClick={() => void soundPacks.install(item.id)}
+                                onClick={() => void guideInstall.installStarter(item)}
                               >
                                 {i18n.t("onboarding.plugins.install")}
                               </button>
@@ -818,7 +637,7 @@ export function Onboarding(props: { onDone: () => void }) {
                             <button
                               type="button"
                               class="onboarding-secondary"
-                              onClick={() => void soundPacks.cancel(item.id)}
+                              onClick={() => void guideInstall.cancel()}
                             >
                               {i18n.t("onboarding.starters.cancel")}
                             </button>
@@ -832,7 +651,7 @@ export function Onboarding(props: { onDone: () => void }) {
               <For each={extraPacks()}>
                 {(item) => {
                   const running = () => busy() === item.id;
-                  const progress = () => packProgress()[item.id];
+                  const progress = guideInstall.fontProgress;
                   const phase = (): "download" | "verify" => {
                     const current = progress();
                     return current && current.total > 0 && current.received >= current.total ? "verify" : "download";
@@ -844,7 +663,7 @@ export function Onboarding(props: { onDone: () => void }) {
                   };
                   const phaseLabel = () => i18n.t(`onboarding.starters.phase.${phase()}`);
                   return (
-                    <article class="onboarding-tool">
+                    <article class="onboarding-tool" classList={{ installed: item.installed }}>
                       <span class="onboarding-tool-icon" aria-hidden="true"><WaveIcon /></span>
                       <div class="onboarding-tool-copy">
                         <div class="onboarding-tool-head">
@@ -885,26 +704,30 @@ export function Onboarding(props: { onDone: () => void }) {
                         </Show>
                       </div>
                       <div class="onboarding-tool-action">
-                        <Show
-                          when={running()}
-                          fallback={
+                        <Show when={!item.installed} fallback={
+                          <span class="onboarding-badge">{i18n.t("onboarding.plugins.installed")}</span>
+                        }>
+                          <Show
+                            when={running()}
+                            fallback={
+                              <button
+                                type="button"
+                                class="onboarding-secondary onboarding-install"
+                                disabled={installLocked()}
+                                onClick={() => void guideInstall.installFont(item)}
+                              >
+                                {i18n.t("onboarding.plugins.install")}
+                              </button>
+                            }
+                          >
                             <button
                               type="button"
-                              class="onboarding-secondary onboarding-install"
-                              disabled={installLocked()}
-                              onClick={() => void installPack(item)}
+                              class="onboarding-secondary"
+                              onClick={() => void guideInstall.cancel()}
                             >
-                              {i18n.t("onboarding.plugins.install")}
+                              {i18n.t("onboarding.starters.cancel")}
                             </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="onboarding-secondary"
-                            onClick={() => void cancelPack(item.id)}
-                          >
-                            {i18n.t("onboarding.starters.cancel")}
-                          </button>
+                          </Show>
                         </Show>
                       </div>
                     </article>
@@ -918,15 +741,17 @@ export function Onboarding(props: { onDone: () => void }) {
           </Show>
         </Show>
 
+        </div>
         <footer class="onboarding-actions">
           <button
             type="button"
             class="onboarding-ghost"
             disabled={position() === 0 || busy() !== null}
-            onClick={back}
+            onClick={() => go(steps()[position() - 1])}
           >
             {i18n.t("onboarding.back")}
           </button>
+          <span class="guide-resume">{i18n.t("preferences.title")} › {i18n.t("preferences.page.help")} › {i18n.t("preferences.help.gettingStarted")}</span>
           <div class="onboarding-actions-right">
             <button
               type="button"

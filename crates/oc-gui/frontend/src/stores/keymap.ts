@@ -251,7 +251,7 @@ export function keyContext(): KeyContext {
  * Dispatch one document key press through the registry. Returns true when a
  * command owns the key, so the caller keeps the browser default away from it.
  */
-export function dispatchKeydown(event: KeyboardEvent): boolean {
+export function dispatchKeydown(event: KeyboardEvent, allowed?: ReadonlySet<string>): boolean {
   if (event.defaultPrevented) return false;
   const binding = bindingFromEvent(event);
   if (!binding) return false;
@@ -296,7 +296,8 @@ export function dispatchKeydown(event: KeyboardEvent): boolean {
   }
   const context = keyContext();
   const command = resolveBinding(binding);
-  if (!command || !commandAllowsContext(command, context) || !commandEnabled(command)) return false;
+  if (!command || (allowed && !allowed.has(command.id))) return false;
+  if (!commandAllowsContext(command, context) || !commandEnabled(command)) return false;
   setDispatchContext(context, event);
   if (event.repeat && command.ignoreRepeat) {
     event.preventDefault();

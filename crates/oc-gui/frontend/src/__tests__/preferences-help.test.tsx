@@ -57,11 +57,13 @@ describe("the Help & About page", () => {
   });
 
   it("reopens setup without clearing the current project", async () => {
+    onboardingStore.bookmark("move");
     onboardingStore.complete();
     preferencesUi.openOn("help");
     render(() => <HelpPage />);
     fireEvent.click(screen.getByRole("button", { name: "Getting started" }));
     await vi.waitFor(() => expect(onboardingStore.pending()).toBe(true));
+    expect(onboardingStore.page()).toBe("move");
     expect(preferencesUi.open()).toBe(false);
     expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("new_project");
   });

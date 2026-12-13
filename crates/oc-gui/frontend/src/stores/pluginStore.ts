@@ -4,7 +4,7 @@
  * The catalog comes from the signed index cache; an absent copy yields an empty
  * catalog. The UI only exposes a rate-limited refresh action.
  */
-import { createSignal } from "solid-js";
+import { createEffect, createSignal, onCleanup } from "solid-js";
 import * as api from "./api";
 import type {
   InstalledPluginInfo,
@@ -44,9 +44,48 @@ export type PluginInstallKind =
 const [catalog, setCatalog] = createSignal<PluginCatalog | null>(null);
 const [loading, setLoading] = createSignal(false);
 const [error, setError] = createSignal<string | null>(null);
-const [status, setStatus] = createSignal<PluginIndexStatus | null>(null);
+const [status, setStatusValue] = createSignal<PluginIndexStatus | null>(null);
+const [refreshAfter, setRefreshAfter] = createSignal(0);
 const [refreshing, setRefreshing] = createSignal(false);
 const [refreshError, setRefreshError] = createSignal<string | null>(null);
+
+/** The backend reports a duration. Remember its deadline across panel changes
+ * and advance the display without polling the index or starting a download. */
+function setStatus(next: PluginIndexStatus | null) {
+  const seconds = next?.next_refresh_in_seconds ?? 0;
+  setRefreshAfter(seconds > 0 ? Date.now() + seconds * 1000 : 0);
+  setStatusValue(next);
+}
+
+const refreshBlocked = () => Date.now() < refreshAfter();
+
+function useCooldownMinutes() {
+  const [minutes, setMinutes] = createSignal(0);
+  createEffect(() => {
+    const deadline = refreshAfter();
+    const remaining = () => Math.max(0, Math.ceil((deadline - Date.now()) / 60_000));
+    setMinutes(remaining());
+    if (deadline <= Date.now()) return;
+    const timer = window.setInterval(() => {
+      const next = remaining();
+      setMinutes(next);
+      if (next === 0) window.clearInterval(timer);
+    }, 1000);
+    onCleanup(() => window.clearInterval(timer));
+  });
+  return minutes;
+}
+
+/** A successful index update can still be followed by a failed local read.
+ * Keep cached rows and retry that read independently of the network policy. */
+async function readCatalog() {
+  setError(null);
+  try {
+    setCatalog(await api.pluginCatalog());
+  } catch (cause) {
+    setError(String(cause));
+  }
+}
 
 async function load(force = false) {
   if (loading()) return;
@@ -55,16 +94,8 @@ async function load(force = false) {
     return;
   }
   setLoading(true);
-  setError(null);
   try {
-    const [next, nextStatus] = await Promise.all([
-      api.pluginCatalog(),
-      api.pluginIndexStatus().catch(() => null),
-    ]);
-    setCatalog(next);
-    if (nextStatus) setStatus(nextStatus);
-  } catch (cause) {
-    setError(String(cause));
+    await Promise.all([readCatalog(), loadStatus()]);
   } finally {
     setLoading(false);
   }
@@ -89,7 +120,7 @@ function formatError(cause: unknown): string {
 
 /** Manual refresh; the backend enforces the 5-minute floor. */
 async function refresh(force = true) {
-  if (refreshing()) return null;
+  if (refreshing() || (force && refreshBlocked())) return null;
   setRefreshing(true);
   setRefreshError(null);
   try {
@@ -97,7 +128,7 @@ async function refresh(force = true) {
     // A backend that answers nothing leaves the painted catalog as it is.
     if (!outcome) return null;
     setStatus(outcome.status);
-    if (outcome.changed) setCatalog(await api.pluginCatalog());
+    if (outcome.changed) await readCatalog();
     return outcome;
   } catch (cause) {
     setRefreshError(formatError(cause));
@@ -159,6 +190,8 @@ export const pluginStore = {
   status,
   refreshing,
   refreshError,
+  refreshBlocked,
+  useCooldownMinutes,
   load,
   loadStatus,
   open,

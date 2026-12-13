@@ -14,6 +14,20 @@ function request(value: unknown): ProjectOpenRequest | null {
     ? candidate as ProjectOpenRequest : null;
 }
 
+async function peek() {
+  return request(await invoke<unknown>("peek_project_open_request"));
+}
+
+/** Check for a launch document without consuming it ahead of the normal guards. */
+export async function hasQueuedProject(): Promise<boolean> {
+  try {
+    return !!await peek();
+  } catch {
+    // The regular delivery path reports bridge errors.
+    return false;
+  }
+}
+
 /** Register before startup completes; consume only afterward, with acknowledgment. */
 export function mountOsProjectOpen(startupReady: Promise<unknown>, blocked: () => boolean = () => false): () => void {
   const [ready, setReady] = createSignal(false);
@@ -27,7 +41,7 @@ export function mountOsProjectOpen(startupReady: Promise<unknown>, blocked: () =
       do {
         rerun = false;
         while (alive && !blocked()) {
-          const pending = request(await invoke<unknown>("peek_project_open_request"));
+          const pending = await peek();
           if (!pending || !alive || blocked()) break;
           try {
             // Duplicate delivery of the current document is only a focus request.

@@ -15,6 +15,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-li
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
+import { guidePages, onboardingStore, type GuidePage } from "../../stores/onboarding";
+import { LOGO_MARK } from "../../stores/branding";
+import markSvg from "../../assets/logo/mark.svg?raw";
+import { guideInstall } from "../../stores/onboardingInstall";
 import { Onboarding } from "../../components/Onboarding";
 import { i18n } from "../../stores/i18n";
 import { localScan } from "../../stores/localScan";
@@ -223,12 +227,26 @@ afterAll(async () => { await browser?.close(); });
 afterEach(() => {
   cleanup();
   pluginStore.reset();
+  onboardingStore.reset();
+  guideInstall.reset();
   localScan.reset();
   networkStore.reset();
   soundPacks.reset();
   listenMock.mockImplementation(async () => () => {});
   i18n.setLocale("en");
 });
+
+function scanPage() {
+  const fixture = render(() => <Onboarding onDone={() => {}} />);
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "scan" } });
+  fireEvent.click(screen.getByRole("button", { name: i18n.t("guide.scanNow") }));
+  return fixture;
+}
+
+function loadSuggestions() {
+  fireEvent.click(screen.getByRole("button", { name: i18n.t("onboarding.next") }));
+  fireEvent.click(screen.getByRole("button", { name: i18n.t("guide.load") }));
+}
 
 function answer(platform: string, summary: LocalContentSummary | Promise<LocalContentSummary>) {
   invokeMock.mockImplementation(async (command: string) => {
@@ -242,13 +260,55 @@ function answer(platform: string, summary: LocalContentSummary | Promise<LocalCo
   });
 }
 
+const markUrl = "data:image/svg+xml;base64," + btoa(String.fromCharCode(...new TextEncoder().encode(markSvg)));
+
+/** innerHTML loses the live selection. The standalone document also has no
+ * server for the relative URL of the alpha mask. Preserve both in the copy. */
+function captureMarkup(container: HTMLElement, expected: GuidePage) {
+  const live = container.querySelector("select")!;
+  expect(live.value).toBe(expected);
+  const copy = container.cloneNode(true) as HTMLElement;
+  const options = copy.querySelector("select")!.options;
+  for (const option of options) option.defaultSelected = option.index === live.selectedIndex;
+  const mark = copy.querySelector<HTMLElement>(".onboarding-brand-mark")!;
+  expect(mark.style.maskImage).toContain(LOGO_MARK);
+  const mask = `url("${markUrl}")`;
+  mark.style.setProperty("mask-image", mask);
+  mark.style.setProperty("-webkit-mask-image", mask);
+  return copy.innerHTML;
+}
+
+async function renderCapture(page: import("@playwright/test").Page, container: HTMLElement, expected: GuidePage) {
+  const captured = await page.evaluate(async ({ html, url }) => {
+    document.body.innerHTML = html;
+    const mark = document.querySelector<HTMLElement>(".onboarding-brand-mark")!;
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const select = document.querySelector("select")!;
+    return {
+      page: select.value,
+      position: select.selectedIndex,
+      heading: document.querySelector(".onboarding-title")!.textContent,
+      logo: getComputedStyle(mark).maskImage.includes(url) && mark.offsetWidth > 0 && mark.offsetHeight > 0,
+    };
+  }, { html: captureMarkup(container, expected), url: markUrl });
+  expect(captured).toEqual({
+    page: expected,
+    position: container.querySelector("select")!.selectedIndex,
+    heading: container.querySelector(".onboarding-title")!.textContent,
+    logo: true,
+  });
+}
+
 async function shoot(container: HTMLElement, theme: string, name: string, checks: (page: import("@playwright/test").Page) => Promise<string[]>) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 1600 } });
   try {
     await page.setContent(`<!doctype html><html data-theme="${theme}"><head>
       <meta charset="utf-8"><style>${stylesheet} html,body{margin:0}
       *,*::before,*::after{animation:none!important;transition:none!important}</style></head>
-      <body>${container.innerHTML}</body></html>`);
+      <body></body></html>`);
+    await renderCapture(page, container, container.querySelector(".onboarding-scan") ? "scan" : "picks");
     expect(await checks(page)).toEqual([]);
     await page.screenshot({ path: path.join(SHOT_DIR, `onboarding-${name}.png`), fullPage: true });
   } finally {
@@ -267,9 +327,28 @@ const fitsCard = (page: import("@playwright/test").Page, selectors: string) =>
         found.push(`overflows: ${element.className} ${element.textContent?.slice(0, 40)}`);
       }
     }
-    for (const list of document.querySelectorAll(".onboarding-found-list, .onboarding-folder-list")) {
-      const box = list.getBoundingClientRect();
-      if (box.height > 200) found.push(`list does not scroll: ${list.className}`);
+    const content = document.querySelector<HTMLElement>(".guide-content")!;
+    const checkScroll = (element: HTMLElement) => {
+      if (element.scrollHeight <= element.clientHeight + 1) return;
+      if (element.tabIndex !== 0 || !["auto", "scroll"].includes(getComputedStyle(element).overflowY)) {
+        found.push(`cannot scroll: ${element.className}`);
+      }
+    };
+    checkScroll(content);
+    for (const list of document.querySelectorAll<HTMLElement>(".onboarding-found-list, .onboarding-folder-list")) {
+      if (!list.closest("details[open]")) continue;
+      if (list.clientHeight > 200) found.push(`list does not scroll: ${list.className}`);
+      checkScroll(list);
+      const last = list.lastElementChild!;
+      last.scrollIntoView({ block: "end", behavior: "instant" });
+      const row = last.getBoundingClientRect();
+      const middle = row.left + row.width / 2;
+      const visible = (y: number) => last.contains(document.elementFromPoint(middle, y));
+      if (row.height < 1 || !visible(row.top + 1) || !visible(row.bottom - 1)) {
+        found.push(`last row inaccessible: ${list.className}`);
+      }
+      list.scrollTop = 0;
+      content.scrollTop = 0;
     }
     return found;
   }, selectors);
@@ -307,7 +386,7 @@ describe("first-run scan page layout", () => {
         return () => {};
       });
       answer("macos-aarch64", new Promise<LocalContentSummary>(() => {}));
-      const fixture = render(() => <Onboarding onDone={() => {}} />);
+      const fixture = scanPage();
       await new Promise((resolve) => setTimeout(resolve, 0));
       await screen.findByRole("progressbar", { name: i18n.t("onboarding.scan.plugins") });
       emit({ phase: "plugins", done: 17, total: 41, current: "Wavetable Synth.vst3" });
@@ -328,7 +407,7 @@ describe("first-run scan page layout", () => {
         return () => {};
       });
       answer("macos-aarch64", new Promise<LocalContentSummary>(() => {}));
-      const fixture = render(() => <Onboarding onDone={() => {}} />);
+      const fixture = scanPage();
       await new Promise((resolve) => setTimeout(resolve, 0));
       await screen.findByRole("progressbar", { name: i18n.t("onboarding.scan.plugins") });
       emit({ phase: "plugins", done: 41, total: 41, current: null });
@@ -348,13 +427,35 @@ describe("first-run scan page layout", () => {
     });
   }
 
+  it("detects hidden overflow on either the results or their parent", async () => {
+    answer("macos-aarch64", summaryFor("macos-aarch64", false));
+    const fixture = scanPage();
+    await screen.findByText(i18n.t("onboarding.scan.titleDone"));
+    for (const fold of fixture.container.querySelectorAll("details")) fold.setAttribute("open", "");
+    await shoot(fixture.container, "graphite", "scan-scroll", async page => {
+      await page.setViewportSize({ width: 640, height: 400 });
+      const selector = ".onboarding-folder-list";
+      const list = page.locator(selector);
+      await list.focus();
+      await page.keyboard.press("End");
+      await expect.poll(() => list.evaluate(element =>
+        element.scrollHeight - element.scrollTop - element.clientHeight)).toBeLessThanOrEqual(1);
+      const hidden = await page.addStyleTag({ content: ".onboarding-folder-list, .guide-content { overflow-y: hidden !important }" });
+      const issues = await fitsCard(page, selector);
+      expect(issues).toContain("cannot scroll: onboarding-folder-list");
+      expect(issues).toContain("cannot scroll: guide-content");
+      await hidden.evaluate(style => { style.parentNode?.removeChild(style); });
+      return fitsCard(page, selector);
+    });
+  });
+
   for (const platform of Object.keys(FOLDERS)) {
-    for (const locale of ["en", "zh-Hans"] as const) {
+    for (const locale of i18n.locales) {
       for (const theme of ["graphite", "ivory"]) {
         it(`${platform} ${locale} ${theme}: results and folders fit the card`, async () => {
           i18n.setLocale(locale);
           answer(platform, summaryFor(platform, false));
-          const fixture = render(() => <Onboarding onDone={() => {}} />);
+          const fixture = scanPage();
           await screen.findByText(i18n.t("onboarding.scan.titleDone"));
           for (const fold of fixture.container.querySelectorAll("details")) fold.setAttribute("open", "");
           await shoot(fixture.container, theme, `scan-${platform}-${locale}-${theme}`, (page) =>
@@ -364,10 +465,11 @@ describe("first-run scan page layout", () => {
         it(`${platform} ${locale} ${theme}: suggestions fit the card`, async () => {
           i18n.setLocale(locale);
           answer(platform, summaryFor(platform, true));
-          const fixture = render(() => <Onboarding onDone={() => {}} />);
+          const fixture = scanPage();
           await screen.findByText(i18n.t("onboarding.scan.titleDone"));
-          fireEvent.click(screen.getByRole("button", { name: i18n.t("onboarding.next") }));
+          loadSuggestions();
           await screen.findAllByRole("button", { name: i18n.t("onboarding.plugins.install") });
+          await waitFor(() => expect(guideInstall.indexBusy()).toBe(false));
           await shoot(fixture.container, theme, `picks-${platform}-${locale}-${theme}`, async (page) => {
             const found = await fitsCard(page, ".onboarding-tool");
             const tools = await page.evaluate(() => document.querySelectorAll(".onboarding-tool").length);
@@ -380,6 +482,24 @@ describe("first-run scan page layout", () => {
   }
 
   for (const locale of ["en", "zh-Hans"] as const) {
+    it(`${locale}: a long inaccessible path wraps above the results`, async () => {
+      i18n.setLocale(locale);
+      const summary = summaryFor("macos-aarch64", true);
+      for (const kind of [summary.instruments, summary.samples]) {
+        kind.folders.push({
+          path: "/Volumes/" + "SampleLibrary".repeat(10), origin: "user", exists: true,
+          count: 0, refused: 1, refused_area: "volume",
+        });
+      }
+      answer("macos-aarch64", summary);
+      const fixture = scanPage();
+      await screen.findByText(i18n.t("folders.details.refusedGuardedOne"));
+      await shoot(fixture.container, "graphite", `partial-${locale}`, async page => {
+        await page.setViewportSize({ width: 640, height: 400 });
+        return fitsCard(page, ".guide-folder-warnings, .guide-folder-warnings code, .guide-folder-warnings span");
+      });
+    });
+
     it(`${locale}: offline suggestions fit the card`, async () => {
       i18n.setLocale(locale);
       answer("macos-aarch64", summaryFor("macos-aarch64", true));
@@ -410,9 +530,9 @@ describe("first-run scan page layout", () => {
         if (command === "sound_packs_list") return { dir: "/sounds", items: [] };
         return original(command, ...args);
       });
-      const fixture = render(() => <Onboarding onDone={() => {}} />);
+      const fixture = scanPage();
       await screen.findByText(i18n.t("onboarding.scan.titleDone"));
-      fireEvent.click(screen.getByRole("button", { name: i18n.t("onboarding.next") }));
+      loadSuggestions();
       await screen.findByText(i18n.t("onboarding.picks.offline"));
       await screen.findByRole("alert");
       await shoot(fixture.container, "graphite", `picks-offline-${locale}`, (page) =>
@@ -455,9 +575,10 @@ describe("first-run scan page layout", () => {
         if (command === "sound_packs_list") return { dir: "/sounds", items: [] };
         return original(command, ...args);
       });
-      const fixture = render(() => <Onboarding onDone={() => {}} />);
+      const fixture = scanPage();
       await screen.findByText(i18n.t("onboarding.scan.titleDone"));
-      fireEvent.click(screen.getByRole("button", { name: i18n.t("onboarding.next") }));
+      loadSuggestions();
+      fireEvent.click(await screen.findByRole("button", { name: i18n.t("network.findProxy") }));
       await screen.findByText(i18n.t("network.proxyWorks", { url: "http://127.0.0.1:7897" }));
       await screen.findByRole("button", { name: i18n.t("network.useThisProxy") });
       await shoot(fixture.container, "graphite", `picks-offline-offer-${locale}`, (page) =>
@@ -466,6 +587,8 @@ describe("first-run scan page layout", () => {
 
     it(`${locale}: a pending first index fetch fits the card`, async () => {
       i18n.setLocale(locale);
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
       answer("macos-aarch64", summaryFor("macos-aarch64", true));
       const original = invokeMock.getMockImplementation()!;
       invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
@@ -485,16 +608,27 @@ describe("first-run scan page layout", () => {
             next_refresh_in_seconds: 0,
           };
         }
-        if (command === "plugin_index_refresh") return new Promise(() => {});
+        if (command === "plugin_index_refresh") {
+          await pending;
+          throw { stage: "network", message: "offline" };
+        }
         if (command === "sound_packs_list") return { dir: "/sounds", items: [] };
         return original(command, ...args);
       });
-      const fixture = render(() => <Onboarding onDone={() => {}} />);
+      const fixture = scanPage();
       await screen.findByText(i18n.t("onboarding.scan.titleDone"));
-      fireEvent.click(screen.getByRole("button", { name: i18n.t("onboarding.next") }));
-      await screen.findByText(i18n.t("onboarding.plugins.loading"));
-      await shoot(fixture.container, "graphite", `picks-loading-${locale}`, (page) =>
-        fitsCard(page, ".onboarding-tools-loading"));
+      loadSuggestions();
+      try {
+        await screen.findByText(i18n.t("onboarding.plugins.loading"));
+        await waitFor(() => expect(pluginStore.refreshing()).toBe(true));
+        await shoot(fixture.container, "graphite", `picks-loading-${locale}`, (page) =>
+          fitsCard(page, ".onboarding-tools-loading"));
+      } finally {
+        // Requests survive the guide closing, so settle the fixture before the next case.
+        finish();
+        await waitFor(() => expect(guideInstall.indexBusy()).toBe(false));
+      }
+      await screen.findByText(i18n.t("onboarding.picks.offline"));
     });
   }
 
@@ -510,11 +644,12 @@ describe("first-run scan page layout", () => {
       });
       answer("macos-aarch64", summaryFor("macos-aarch64", true));
       const original = invokeMock.getMockImplementation()!;
+      let finish!: () => void;
       invokeMock.mockImplementation((command: string, ...args: unknown[]) =>
-        command === "sound_pack_install" ? new Promise(() => {}) : original(command, ...args));
-      const fixture = render(() => <Onboarding onDone={() => {}} />);
+        command === "sound_pack_install" ? new Promise<void>(resolve => { finish = resolve; }) : original(command, ...args));
+      const fixture = scanPage();
       await screen.findByText(i18n.t("onboarding.scan.titleDone"));
-      fireEvent.click(screen.getByRole("button", { name: i18n.t("onboarding.next") }));
+      loadSuggestions();
 
       const card = (await screen.findByText("GeneralUser GS")).closest("article")!;
       fireEvent.click(card.querySelector(".onboarding-tool-action button")!);
@@ -523,8 +658,58 @@ describe("first-run scan page layout", () => {
       await waitFor(() => expect(card.querySelector('[role="progressbar"]')).toHaveAttribute("aria-valuenow", "58"));
       await screen.findByText(i18n.t("onboarding.starters.phase.extract"));
 
-      await shoot(fixture.container, "graphite", `install-${locale}`, (page) =>
-        fitsCard(page, ".onboarding-tool, .onboarding-progress, .onboarding-tool-attribution, .onboarding-tool-action"));
+      try {
+        await shoot(fixture.container, "graphite", `install-${locale}`, (page) =>
+          fitsCard(page, ".onboarding-tool, .onboarding-progress, .onboarding-tool-attribution, .onboarding-tool-action"));
+      } finally {
+        finish();
+        await waitFor(() => expect(soundPacks.active()).toBeNull());
+        await waitFor(() => expect(guideInstall.active()).toBeNull());
+      }
     });
+  }
+});
+
+describe("localized lessons at high interface scale", () => {
+  for (const locale of i18n.locales) {
+    for (const theme of ["graphite", "ivory"]) {
+      it(`${locale} ${theme}: content scrolls between visible navigation controls`, async () => {
+        i18n.setLocale(locale);
+        const fixture = render(() => <Onboarding onDone={() => {}} />);
+        const page = await browser.newPage({ viewport: { width: 640, height: 400 }, reducedMotion: "reduce" });
+        try {
+          await page.setContent(`<!doctype html><html lang="${locale}" data-theme="${theme}"><head>
+            <style>${stylesheet}</style></head><body></body></html>`);
+          const select = screen.getByRole("combobox", { name: i18n.t("guide.jump") });
+          for (const value of guidePages) {
+            fireEvent.change(select, { target: { value } });
+            await renderCapture(page, fixture.container, value);
+            const errors = await page.evaluate(() => {
+              const issue: string[] = [];
+              const root = document.querySelector<HTMLElement>(".onboarding-backdrop")!;
+              const content = root.querySelector<HTMLElement>(".guide-content")!;
+              if (getComputedStyle(root).animationName !== "none") issue.push("motion");
+              for (const item of root.querySelectorAll<HTMLElement>(".onboarding-card, .guide-content, pre, button, .onboarding-title")) {
+                if (item.scrollWidth > item.clientWidth + 1) issue.push(item.className);
+              }
+              if (content.scrollHeight > content.clientHeight + 1 &&
+                (content.tabIndex !== 0 || !["auto", "scroll"].includes(getComputedStyle(content).overflowY))) {
+                issue.push("lesson cannot scroll");
+              }
+              content.scrollTop = content.scrollHeight;
+              if (content.scrollTop + content.clientHeight < content.scrollHeight - 1) issue.push("unreachable text");
+              for (const selector of [".onboarding-skip", ".onboarding-step-meta", ".onboarding-actions"]) {
+                const bounds = root.querySelector(selector)!.getBoundingClientRect();
+                if (bounds.top < 0 || bounds.bottom > innerHeight) issue.push(selector);
+              }
+              return issue;
+            });
+            expect(errors, value).toEqual([]);
+          }
+        } finally {
+          await page.close();
+        }
+      });
+    }
   }
 });

@@ -234,9 +234,10 @@ chosen route and shows the time and HTTP status, or the error.
 local proxy ports against the plugin index. It lists each route with its result
 and time, and **Use** saves a route that works. A local port counts as a proxy
 only if it accepts a CONNECT tunnel to the index host, so a web server on that
-port, or a proxy that cannot reach the index, is not offered. The same check
-runs when the first-run guide or the Store cannot fetch the index, and you can
-apply a working route there before the fetch is retried.
+port, or a proxy that cannot reach the index, is not offered. The Store runs
+this check when it cannot fetch the index. In the first-run guide, choose
+**Find a proxy** after a failed fetch to start the check. You can apply a
+working route and retry there.
 
 ## External Sources
 

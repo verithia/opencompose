@@ -1,106 +1,135 @@
 # First run
 
-On a new installation, OpenCompose shows a short splash while it prepares the
-window. On that first launch the theme follows the system: `prefers-color-scheme`
-selects the light or dark default. From then on, only a choice you make in
-Preferences changes it.
+You can write and play a piano phrase with the sounds that come with
+OpenCompose. You can try the whole example offline, without an AI provider.
 
-A setup guide then opens. It scans the computer, may suggest free plugins and
-sounds, and ends with one step about the editor and one about the AI settings.
+Confirm the language after the splash. OpenCompose follows the system language
+and theme until you choose your own. A project supplied at launch takes
+priority over setup. Opening the guide leaves your project and settings in
+place.
 
-## 1. Plugins and sounds on this computer
+Use **Jump to a page** to choose a lesson, or move through the guide with
+**Continue** and **Back**. **Skip setup** and **Finish** stop the guide from
+opening automatically. Return to your last page from
+**Preferences → Help & About → Getting started**. The guide saves your place
+on this device, separately from the first-run marker.
 
-The first page brings the plugin inventory up to date and then searches the
-sound folders. Each of the two jobs has its own progress bar. The plugin bar
-names the bundle being read and counts a bundle when its helper process
-finishes. A bundle whose earlier scan result still applies counts as done from
-the start, so a repeat scan finishes almost at once. If the inventory scan that
-starts with the app is already running, the page follows that scan and does not
-start a second one.
+## Play the same clip twice
 
-The sound bar names the folder being searched. On macOS, a folder in Documents,
-on the Desktop, in Downloads or on another drive asks for your permission the
-first time; the bar says it is waiting for your answer to the system prompt
-and goes on once you answer. See [Preferences › Folders](preferences.md#folders)
-for a folder you denied.
+Choose **Copy example** on **Put a clip on a track** or copy the text below.
+Leave setup, choose **New clip project** on the start screen or under
+**More file actions**, and choose a new file. Open **DSL**, replace the
+blank project's text and choose **Apply**.
 
-When the scan ends, the page shows three counts:
+```ocp
+@project "Two phrases"
+  tempo: 96
+@preset piano | source: soundfont, program: 0
+@clip line
+  - keys | preset: piano
+    D4 q
+    F4 q
+    A4 h
+@track Piano
+  clip: line [1:1 - 2:1], name: first
+  clip: line [2:1 - 3:1], name: reply
+```
 
-- **Plugins**, by format. A bundle the scan could not read is listed with that
-  note and does not count as usable.
-- **Instruments**: SoundFont files (`.sf2`, `.sf3`, recognised by their file
-  header), SFZ files and sampler-asset files.
-- **Samples**: WAV, AIFF, FLAC, OGG and MP3 files in sound folders. They are
-  counted but not listed.
+The preset `piano` uses program 0 of the bundled SoundFont. The instrument
+`keys` uses that preset for three notes in the clip `line`. The track
+`Piano` places the clip twice. The text and timeline describe one document.
 
-The plugins and the instruments each have a folded, scrolling list, and a third
-list shows the folders that were searched. A usual location that does not exist
-on this computer is left out of that list, and one line says how many were
-skipped. A folder is labelled when it came from another app's settings, from an
-environment variable or from a sound pack that OpenCompose installed.
+1. Change `F4` to `G4` in the clip and choose **Apply**. Both plays change.
+2. In **Placement**, select **Piano / reply**. Enter `3:1` in **New position**
+   and choose **Move**. The first placement stays at bar 1. Bar 2 is silent.
+3. Play from the start and save the file. Use **Open clip project** to
+   reopen it. A pending text edit must be applied or reverted before a move.
 
-**Add plugin folder…** and **Add sound folder…** add a folder and scan again.
-**Scan again** reads every plugin again, including plugins an earlier scan
-quarantined. [Plugins](manual/plugins.md#where-plugins-are-found) lists the
-folders that are searched.
+Ordinary **New project** and **Open project file** use the score editor.
+There you can open **Clips**, **Piano Roll**, **Presets** and **Mixer** in
+the bottom panel. The guide shows your current shortcuts. In a clip project,
+use **DSL** and its placement controls for these edits.
 
-## 2. Recommended (only when little is found)
+## Keep the piano dry and share the room
 
-This page appears when the scan finds fewer than 10 readable plugins, fewer
-than 3 instruments or fewer than 100 samples. It shows what is missing.
+Try the two [mixer routing examples](mixer-routing.md) in separate blank clip
+projects. The first sends the piano directly to master and feeds the room bus
+at 25%. Add the same bus to another instrument's routes to share one reverb.
+Omit `routes` for direct output. An empty `routes: []` disconnects it.
 
-The suggestions and their install steps come from the signed plugin index. The
-application carries only the ids on the recommendation list. Neither the app
-nor `ocp` embeds the catalog: the index supplies the names, builds, addresses,
-sizes, checksums and install scripts. If no verified copy of the index is
-cached when the guide opens, the guide fetches it once, by the same automatic
-route the Store uses. After that, the cached copy lets the suggestions work
-offline. If no index can be downloaded, the page says so, shows the reason and
-offers **Try again**.
+In the second example, the kick goes to master and separately to the bass
+compressor's sidechain. Listen for the bass to dip on each kick. The sidechain
+controls the compressor without mixing the kick into the bass.
 
-When a fetch fails, the page tests the saved route, a direct connection and the
-usual local proxy ports against the plugin index. It offers a route only after
-that route has answered the index. One click applies the route and retries the
-fetch. A local proxy that is running but cannot reach the index is reported as
-such and is not offered.
+## Find local sounds
 
-**Free plugins** lists one entry for each role: synth, sampler, reverb,
-character and mixing. The entries come from the plugin index the Store uses. For
-each role the page first picks an entry that is already installed, then one
-that installs without a vendor installer, then any installable one. An entry
-already shown for an earlier role is skipped. **Install** uses the same verified
-`plugin_store_install` path as the Store. **Cancel** stops the install, and
-**Skip setup** leaves it running.
+The desktop can refresh a missing or stale plugin inventory at launch.
+Browsing lessons starts no scan. **Scan this computer** waits for any
+inventory refresh and searches sound folders. If the inventory was still
+updating when the counts were taken, choose **Update counts**.
 
-**Starter sounds** lists free SoundFonts, SFZ libraries and sample packs that
-the index recommends. Instrument packs appear when you have few instruments,
-and sample packs when you have few samples. Each card shows the publisher, the
-content kind, the download and unpacked sizes and the licence. The licence name
-opens the licence text, and the small print carries any attribution the licence
-requires. **Install** downloads the archive from the publisher, checks its size
-and SHA-256 against the signed catalog, and unpacks it into the OpenCompose
-sounds folder, where the next scan finds it. While it runs, the card shows the
-download, verify and unpack progress and a **Cancel** action. For sounds kept
-somewhere else, **Add sound folder…** is still available.
+If the scan reports a timeout or denied access in a sound folder, the
+guide shows that folder above the counts. A zero can mean your files were
+unreachable. Plugin folders can have inaccessible subfolders without a
+warning. Restore access and choose **Scan again**. On macOS, answer any
+folder access prompt. For access you denied, see
+[Preferences → Folders](preferences.md#folders).
 
-## 3. The bottom panel
+Expand a list and scroll within it to see plugins, instruments or folders.
+Unreadable plugins carry a warning. Instruments include SoundFonts, SFZ and
+sampler files. Samples have a count only. If a resource is missing, reconnect
+its drive or use **Add plugin folder…** or **Add sound folder…**. Adding a
+folder starts a scan. **Scan again** checks every plugin, including those
+quarantined by an earlier scan.
 
-`C`, `R` and `P` open the **Clips**, **Piano Roll** and **Presets** views in
-the bottom panel. The panel follows the selection, and each key switches the
-view inside the panel; no separate window opens. The step also points at the
-AI assistant in the toolbar, and at Space, which auditions whatever the status
-bar names.
+## Choose optional downloads
 
-## 4. A model
+**Recommended** offers free plugins and starter sounds before a scan or
+when you have fewer than 10 readable plugins, 3 instruments or 100 samples.
+Choose **Load catalog** to check local files and fetch the signed index if
+needed. If a local list fails, **Try again** reloads the failed list without
+reinstalling anything. A successful install stays marked **Installed** even
+when the next list cannot be read.
 
-**Open AI settings** opens Preferences on the AI page. The provider, model and
-credential controls there are the ones the AI panel uses. You can skip this
-step: the editor, the GM instruments and the effects work without an AI
-provider.
+You may have to wait up to five minutes to refresh the index, even after
+a failed download. **Find a proxy** tests connection routes. Applying a
+working route retries the download unless the guide shows a wait time.
+When the countdown ends, choose **Try again** to start the download.
+Choose **Install later** to continue offline.
 
-## Dismissal
+Inspect the size, licence and publisher before choosing **Install**. Some
+plugins open a vendor installer. Sound packs show download, verification and
+extraction progress. A successful local installation starts another scan.
+**Skip setup** leaves a download running. Use **Cancel** on its card or in the
+editor notice and check the outcome.
 
-**Skip setup**, or finishing the last step, records a marker in localStorage.
-The guide does not come back while that marker exists. To open it again, choose
-**Preferences > Help & About > Getting started**. The splash uses the
-same first-run marker, so a normal later launch goes straight to the workspace.
+## Ask for one change
+
+**Open AI settings** leads to the provider and model controls in Preferences.
+If you want to try the assistant, reopen the piano project, select **Ask**
+for project edits in the AI panel and send this request.
+
+> In the clip line, change only the last note from A4 to B4. Keep its length
+> and both placements.
+
+Inspect the proposed edit. Choose **Approve** only if the last note is the
+only change. Once the turn ends, play both phrases. Use **Undo** to hear the
+original ending again.
+
+## Work from a terminal
+
+A terminal client can run project tools without a model. Follow
+[Run session tools from a terminal](terminal-sessions.md) to prepare matching
+builds and an isolated profile. Use `ocp session start` with `--clips` for a
+saved clip project. Leave off `--allow-edits` for read-only access. With edit
+access, the windowless host saves permitted edits to that project.
+
+To use the open document instead, launch the desktop with
+`OPENCOMPOSE_SESSION_ATTACH=1` and open a saved project in its workspace.
+In the AI panel, select its conversation or choose **+ (New conversation)**
+to create one without a provider. Run `ocp session discover` in the same
+profile. Verify desktop mode and the exact host, workspace, project and
+conversation. Supply those four values
+to `attach` and `detach`. The desktop retains control of saving. Both modes
+use the saved permissions and tool selection. A call that needs human
+approval is refused in the terminal.

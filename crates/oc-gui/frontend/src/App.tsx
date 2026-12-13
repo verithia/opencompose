@@ -1,5 +1,5 @@
 import { mountExternalProjectChanges, terminalAttached } from "./stores/externalProjectChanges";
-import { mountOsProjectOpen } from "./stores/osProjectOpen";
+import { hasQueuedProject, mountOsProjectOpen } from "./stores/osProjectOpen";
 import { mountNativeMenu } from "./stores/nativeMenu";
 import { ClipDetailView } from "./components/ClipDetailView";
 import { onMount, onCleanup, Show, Switch, Match, For, createEffect, createSignal, createMemo, on, ErrorBoundary, type JSX } from "solid-js";
@@ -47,7 +47,7 @@ import { bytesText } from "./utils/bytesText";
 import { historyStorage } from "./stores/historyStorage";
 import { WorkspaceChooser, WorkspaceChooserDialog } from "./components/WorkspaceChooser";
 import { LanguagePrompt } from "./components/LanguagePrompt";
-import { Onboarding, Splash } from "./components/Onboarding";
+import { Onboarding, SetupInstallNotice, Splash } from "./components/Onboarding";
 import { TooltipLayer, useTooltip } from "./components/Tooltip";
 import { ContextMenuLayer } from "./components/ContextMenu";
 import { GainEnvelopeWindow } from "./components/GainEnvelopeWindow";
@@ -73,9 +73,13 @@ import { projectClock } from "./utils/projectClock";
 import { beginPointerDrag } from "./utils/pointerDrag";
 import type { MidiImportResult } from "./stores/midi";
 
+// Scale the prompts with the user's bindings while the editor is behind them.
+const setupCommands = new Set(["view.uiScaleUp", "view.uiScaleDown", "view.uiScaleReset"]);
+
 export default function App() {
   // Asked once per machine; the stored choice is what later launches read.
   const [languageChosen, setLanguageChosen] = createSignal(i18n.hasStoredLocale());
+  const [startupChecked, setStartupChecked] = createSignal(false);
   const [splashDone, setSplashDone] = createSignal(!onboardingStore.pending());
   const [quitPrompt, setQuitPrompt] = createSignal(false);
   const [quitRecording, setQuitRecording] = createSignal(false);
@@ -214,7 +218,21 @@ export default function App() {
     }
     // The workspace is read after the startup project: a file passed on the
     // command line already scopes the conversations to its directory.
-    const startupReady = store.initStartupProject().then(() => workspaceStore.init());
+    let disposed = false;
+    const startupReady = store.initStartupProject().then(async supplied => {
+      const direct = supplied || !!store.filePath()
+        || ((onboardingStore.pending() || !languageChosen()) && await hasQueuedProject());
+      if (!disposed) {
+        // A document opened at launch takes priority for this window only.
+        if (direct) {
+          onboardingStore.defer();
+          setLanguageChosen(true);
+          setSplashDone(true);
+        }
+        setStartupChecked(true);
+      }
+      return workspaceStore.init();
+    });
     onCleanup(mountExternalProjectChanges(startupReady));
     onCleanup(mountOsProjectOpen(startupReady,
       () => dialogOpen() || onboardingStore.pending() || !languageChosen() || quitPrompt()));
@@ -226,7 +244,6 @@ export default function App() {
 
     // Close ends the document window (and the app when it is the last one).
     // The OS must not destroy it before the asynchronous Save/Discard decision.
-    let disposed = false;
     const listeners: (() => void)[] = [];
     const ownListener = (release: () => void) => {
       if (disposed) release();
@@ -392,6 +409,10 @@ export default function App() {
   // Every shortcut is a command; Escape stays here because it belongs to the
   // surface that is open (a take, a dialog, the bottom panel), not to a command.
   const handleKeyDown = (e: KeyboardEvent) => {
+    if (onboardingStore.pending() || !languageChosen()) {
+      dispatchKeydown(e, setupCommands);
+      return;
+    }
     const isMod = e.metaKey || e.ctrlKey;
     const active = document.activeElement as HTMLElement | null;
     const tag = active?.tagName?.toLowerCase();
@@ -696,13 +717,15 @@ export default function App() {
 
 
       {/* The chooser, reopened from the File menu or the AI panel's scope line */}
-      <Show when={!languageChosen()}>
+      <Show when={startupChecked() && splashDone() && !languageChosen()}>
         <LanguagePrompt onDone={() => setLanguageChosen(true)} />
       </Show>
 
-      <Show when={splashDone() && languageChosen() && onboardingStore.pending()}>
+      <Show when={startupChecked() && splashDone() && languageChosen() && onboardingStore.pending()}>
         <Onboarding onDone={() => onboardingStore.complete()} />
       </Show>
+
+      <Show when={!onboardingStore.pending()}><SetupInstallNotice /></Show>
 
       <Show when={!splashDone()}>
         <Splash />
