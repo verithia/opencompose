@@ -794,6 +794,17 @@ fn progressive_clip_playback_reports_a_missing_file_at_its_range() {
         handle.playback.play_cursor_frames.load(Ordering::Acquire),
         missing_start
     );
+    // A repair before the first transport poll must not hide the interrupted run.
+    handle.send(RenderCommand::ProjectChanged {
+        project: Box::new(tone_project()),
+        soundfont_path: PathBuf::new(),
+        root: None,
+        warm: false,
+    });
+    handle.wait_project_loaded(timeout).unwrap();
+    assert!(handle.load_error().is_none());
+    assert_eq!(handle.poll_transport_error(None), Some(error));
+    assert_eq!(handle.poll_transport_error(None), None);
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }

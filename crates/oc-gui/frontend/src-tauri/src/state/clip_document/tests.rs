@@ -694,3 +694,116 @@ fn clip_workspace_save_as_reopens_with_only_the_copied_assets() {
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), path);
     }
 }
+
+#[test]
+fn idle_clip_edits_and_undo_leave_audio_preparation_for_play() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    inner.audio.enable_simulated_output();
+    inner.audio.set_automatic_preload(true);
+    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties).unwrap();
+    inner.audio.seek(0.5, &clock).unwrap();
+    let cursor = inner.audio.timeline_cursor_frame();
+    assert!(cursor > 0);
+    let revision = inner.revision;
+    inner
+        .commit_clip(
+            Candidate::parse(SONG.replace("C4 q", "D4 q")).unwrap(),
+            edit(),
+            revision,
+            None,
+        )
+        .unwrap();
+    assert_eq!(inner.audio.timeline_cursor_frame(), cursor);
+    assert!(inner.audio.render_thread.is_none());
+    inner.undo_step().unwrap();
+    assert_eq!(inner.audio.timeline_cursor_frame(), cursor);
+    assert!(inner.audio.render_thread.is_none());
+    assert!(inner.audio.render_dirty);
+}
+
+#[test]
+fn clip_edit_reuses_the_worker_and_rollback_preserves_a_paused_seek() {
+    use crate::audio::PlaybackState;
+    use std::sync::Arc;
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    inner.audio.enable_simulated_output();
+    inner.audio.set_automatic_preload(true);
+    let project = inner.project.clone();
+    inner.audio.play(&project, &mut Default::default()).unwrap();
+    let worker = Arc::clone(&inner.audio.render_thread.as_ref().unwrap().playback);
+    let revision = inner.revision;
+    inner
+        .commit_clip(
+            Candidate::parse(SONG.replace("C4 q", "D4 q")).unwrap(),
+            edit(),
+            revision,
+            None,
+        )
+        .unwrap();
+    assert_eq!(inner.audio.playback_state, PlaybackState::Playing);
+    assert!(Arc::ptr_eq(
+        &worker,
+        &inner.audio.render_thread.as_ref().unwrap().playback
+    ));
+    assert!(!inner.audio.render_dirty);
+    inner.audio.pause();
+    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties).unwrap();
+    inner.audio.seek(0.5, &clock).unwrap();
+    let cursor = inner.audio.timeline_cursor_frame();
+    inner
+        .begin_transaction("Notes".into(), "editor".into())
+        .unwrap();
+    let revision = inner.revision;
+    inner
+        .commit_clip(
+            Candidate::parse(SONG.replace("C4 q", "E4 q")).unwrap(),
+            edit(),
+            revision,
+            Some("editor"),
+        )
+        .unwrap();
+    inner.rollback_transaction().unwrap();
+    assert!(inner.dsl_source.contains("D4 q"));
+    assert!(inner.audio.render_dirty);
+    assert_eq!(inner.audio.playback_state, PlaybackState::Paused);
+    assert_eq!(inner.audio.timeline_cursor_frame(), cursor);
+    assert!(Arc::ptr_eq(
+        &worker,
+        &inner.audio.render_thread.as_ref().unwrap().playback
+    ));
+    let project = inner.project.clone();
+    inner.audio.play(&project, &mut Default::default()).unwrap();
+    assert!(!inner.audio.render_dirty);
+}
+
+#[test]
+fn a_late_warm_up_cannot_give_a_deferred_clip_edit_an_old_duration() {
+    use std::sync::atomic::Ordering;
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    inner.audio.enable_simulated_output();
+    inner.audio.set_automatic_preload(true);
+    let project = inner.project.clone();
+    inner.audio.preload_project(&project);
+    let revision = inner.revision;
+    inner
+        .commit_clip(
+            Candidate::parse(SONG.replace("[1 - 2]", "[1 - 8]")).unwrap(),
+            edit(),
+            revision,
+            None,
+        )
+        .unwrap();
+    let old = &inner.audio.render_thread.as_ref().unwrap().playback;
+    old.warm_state
+        .store(crate::render_thread::WARM_READY, Ordering::Release);
+    let _late = crate::build_progress::scope(42);
+    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties).unwrap();
+    let expected = crate::project_extent::arrangement_seconds(&inner.project).unwrap();
+    let status = inner.audio.transport_snapshot(&clock).unwrap();
+    assert!(!status.warming && !status.prepared);
+    assert!(status.build.is_none());
+    assert!((status.duration_seconds - expected).abs() < 0.0001);
+}

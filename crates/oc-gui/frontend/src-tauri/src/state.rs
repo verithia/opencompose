@@ -1706,15 +1706,23 @@ impl AppStateInner {
         if self.authored.is_none() {
             oc_dsl::instruments::apply_defaults(&mut self.project);
             self.dsl_source = oc_dsl::serialize(&self.project);
-        } else {
-            self.audio.reset_project();
         }
         self.dirty = true;
-        self.audio.mark_dirty();
-        if self.require_playback().is_ok() {
+        self.refresh_history_audio();
+        self.bump_revision();
+    }
+
+    fn refresh_history_audio(&mut self) {
+        if self.require_playback().is_err() {
+            // An edit outside the playback subset must never leave the old
+            // arrangement audible or resumable.
+            self.audio.reset_project();
+        } else if self.authored.is_some() {
+            self.audio.refresh_clip_graph(&self.project);
+        } else {
+            self.audio.mark_dirty();
             self.audio.preload_project(&self.project);
         }
-        self.bump_revision();
     }
 
     /// Undo the newest edit, whether the open batch made it or it predates the
@@ -1878,9 +1886,6 @@ impl AppStateInner {
             .ok_or_else(|| "no active project transaction".to_string())?;
         self.audio.retire_owned_effect_touches();
         self.authored = transaction.authored;
-        if self.authored.is_some() {
-            self.audio.reset_project();
-        }
         self.project = transaction.project;
         self.dsl_source = transaction.dsl_source;
         self.dirty = transaction.dirty;
@@ -1901,10 +1906,7 @@ impl AppStateInner {
             .as_deref()
             .and_then(std::path::Path::parent)
             .map(std::path::Path::to_path_buf);
-        self.audio.mark_dirty();
-        if self.require_playback().is_ok() {
-            self.audio.preload_project(&self.project);
-        }
+        self.refresh_history_audio();
         if transaction.changed {
             self.bump_revision();
             // The restored project is the pre-batch state, so its render fits again.

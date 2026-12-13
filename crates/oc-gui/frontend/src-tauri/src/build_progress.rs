@@ -133,6 +133,10 @@ pub struct BuildScope {
 }
 
 impl BuildScope {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn begin(report: &Arc<Mutex<BuildProgress>>, total: usize) -> Self {
         let mut state = report.lock().unwrap_or_else(|poison| poison.into_inner());
         let generation = state.generation.wrapping_add(1);

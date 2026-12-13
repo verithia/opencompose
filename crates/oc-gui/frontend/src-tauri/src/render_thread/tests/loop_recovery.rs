@@ -502,3 +502,88 @@ fn repeated_edits_keep_the_interrupted_run_until_transport_polls() {
         assert!(playing.playing && !playing.starting && playing.status.is_none());
     }
 }
+
+#[test]
+fn a_repaired_project_does_not_hide_a_failed_live_reload() {
+    let handle = RenderThreadHandle::spawn(8000);
+    handle.send(load(tone_project()));
+    handle.wait_project_loaded(TIMEOUT).unwrap();
+    handle.send(play(0));
+    consume_first_audible(&handle);
+    let mut invalid = tone_project();
+    invalid.properties.tempo = 0.0;
+    let expected = ProjectClock::new(&invalid.properties).unwrap_err();
+    handle.send(load(invalid));
+    assert_eq!(handle.wait_project_loaded(TIMEOUT), Err(expected.clone()));
+    handle.send(load(tone_project()));
+    handle.wait_project_loaded(TIMEOUT).unwrap();
+    assert_eq!(handle.load_error(), None);
+    assert_eq!(handle.poll_transport_error(None), Some(expected));
+    assert_eq!(handle.poll_transport_error(None), None);
+}
+
+#[test]
+fn a_repaired_project_does_not_hide_a_failed_background_source() {
+    let handle = RenderThreadHandle::spawn(8000);
+    handle.send(load(tone_project()));
+    handle.wait_project_loaded(TIMEOUT).unwrap();
+    handle.send(play(0));
+    consume_first_audible(&handle);
+    let (held, resume) = barrier(&handle);
+    held.recv_timeout(TIMEOUT).unwrap();
+    handle.send(RenderCommand::SourceBuildFailed {
+        epoch: 1,
+        error: "background source failed".into(),
+    });
+    handle.send(load(tone_project()));
+    resume.send(()).unwrap();
+    handle.wait_project_loaded(TIMEOUT).unwrap();
+    assert!(handle.load_error().is_none());
+    assert!(!handle.playback.active.load(Ordering::Acquire));
+    assert_eq!(
+        handle.poll_transport_error(None).as_deref(),
+        Some("background source failed")
+    );
+    assert_eq!(handle.poll_transport_error(None), None);
+}
+
+#[test]
+fn only_the_newest_queued_load_can_claim_build_progress() {
+    let handle = RenderThreadHandle::spawn(8000);
+    let (start, release) = barrier(&handle);
+    start.recv_timeout(TIMEOUT).unwrap();
+    handle.send(load(tone_project()));
+    let (between, advance) = barrier(&handle);
+    handle.send(load(tone_project()));
+    release.send(()).unwrap();
+    between.recv_timeout(TIMEOUT).unwrap();
+    {
+        let report = handle.playback.worker_report.lock().unwrap();
+        assert_eq!(report.queued, 1);
+        assert_eq!(report.build_generation, None);
+    }
+    advance.send(()).unwrap();
+    handle.wait_project_loaded(TIMEOUT).unwrap();
+    assert!(
+        handle
+            .playback
+            .worker_report
+            .lock()
+            .unwrap()
+            .build_generation
+            .is_some()
+    );
+    let (held, resume) = barrier(&handle);
+    held.recv_timeout(TIMEOUT).unwrap();
+    handle.send(load(tone_project()));
+    assert_eq!(
+        handle
+            .playback
+            .worker_report
+            .lock()
+            .unwrap()
+            .build_generation,
+        None
+    );
+    resume.send(()).unwrap();
+}

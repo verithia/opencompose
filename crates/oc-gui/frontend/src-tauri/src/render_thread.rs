@@ -524,12 +524,13 @@ fn fade_closed_loop_pass(
 #[derive(Default)]
 struct WorkerReport {
     queued: usize,
+    build_generation: Option<u64>,
     error: Option<WorkerFailure>,
     interrupted: Option<InterruptedRun>,
 }
 
 enum WorkerFailure {
-    LoopRewind(String),
+    Interrupted(String),
     Other(String),
 }
 
@@ -539,12 +540,31 @@ struct InterruptedRun {
 }
 
 impl WorkerReport {
+    /// A load that starts after another document was queued cannot claim
+    /// progress for that newer document, even if its scope is newer.
+    fn begin_build(&mut self, generation: u64) {
+        self.build_generation = (self.queued == 0).then_some(generation);
+    }
+
+    fn fail(&mut self, error: String, interrupted_run: Option<u64>) {
+        self.error = Some(if let Some(run) = interrupted_run {
+            self.interrupted = Some(InterruptedRun {
+                run,
+                reason: error.clone(),
+            });
+            WorkerFailure::Interrupted(error)
+        } else {
+            // A later load diagnostic must not erase an interrupted run.
+            WorkerFailure::Other(error)
+        });
+    }
+
     fn load_error(&self) -> Option<String> {
         if self.queued != 0 {
             return None;
         }
         match self.error.as_ref()? {
-            WorkerFailure::LoopRewind(reason) | WorkerFailure::Other(reason) => {
+            WorkerFailure::Interrupted(reason) | WorkerFailure::Other(reason) => {
                 Some(reason.clone())
             }
         }
@@ -606,7 +626,7 @@ pub struct StreamingPlayback {
     #[cfg(test)]
     pub sounding_voices: Arc<AtomicU64>,
     /// Main/render-thread diagnostic only; the audio callback never locks this.
-    worker_report: Mutex<WorkerReport>,
+    worker_report: Arc<Mutex<WorkerReport>>,
     /// Incremented on seek. Audio callback discards stale buffer data when this
     /// changes. Render thread writes this value after flushing and re-rendering.
     pub seek_generation: AtomicU64,
@@ -905,7 +925,7 @@ fn streaming_playback(consumer: rtrb::Consumer<f32>) -> StreamingPlayback {
         chain_patches: AtomicU64::new(0),
         #[cfg(test)]
         sounding_voices: Arc::new(AtomicU64::new(0)),
-        worker_report: Mutex::default(),
+        worker_report: Arc::default(),
         seek_generation: AtomicU64::new(0),
         callback_generation: AtomicU64::new(0),
         muted: AtomicBool::new(false),
@@ -1038,6 +1058,7 @@ impl RenderThreadHandle {
         ) {
             let mut report = self.playback.worker_report.lock().unwrap();
             report.queued += 1;
+            report.build_generation = None;
             self.playback.project_loaded.store(false, Ordering::Release);
         }
         self.cmd_tx
@@ -1076,6 +1097,16 @@ impl RenderThreadHandle {
         Ok(())
     }
 
+    pub(crate) fn current_build(&self) -> Option<crate::build_progress::BuildSnapshot> {
+        let generation = self
+            .playback
+            .worker_report
+            .lock()
+            .unwrap()
+            .build_generation?;
+        crate::build_progress::snapshot().filter(|snapshot| snapshot.generation == generation)
+    }
+
     /// Reason the last project load failed, if it did.
     pub fn load_error(&self) -> Option<String> {
         self.playback.worker_report.lock().unwrap().load_error()
@@ -1089,7 +1120,7 @@ impl RenderThreadHandle {
             // A queued edit may recover the graph before the worker reaches
             // this Play. A rejected Play still reports the fault after its ack.
             if let Some(request) = pending_play
-                && matches!(report.error, Some(WorkerFailure::LoopRewind(_)))
+                && matches!(report.error, Some(WorkerFailure::Interrupted(_)))
                 && self.playback.position_applied.load(Ordering::Acquire) < request
             {
                 return None;
@@ -1255,6 +1286,7 @@ fn source_signature(project: &Project, soundfont_path: &Path, resource_root: Opt
 
 struct RenderState {
     project: Option<Project>,
+    worker_report: Option<Arc<Mutex<WorkerReport>>>,
     worker_options: oc_engine::render_parallel::RenderWorkerOptions,
     /// Directory the loaded project's relative media paths resolve against.
     root: Option<PathBuf>,
@@ -1416,6 +1448,7 @@ impl RenderState {
     fn new(sample_rate: u32) -> Self {
         Self {
             project: None,
+            worker_report: None,
             worker_options: oc_engine::render_parallel::RenderWorkerOptions::machine(),
             root: None,
             seek_target: None,
@@ -1553,6 +1586,7 @@ impl RenderState {
 
     /// These bindings belong to the worker and outlive any one graph.
     fn bind_worker_controls(&mut self, playback: &StreamingPlayback) {
+        self.worker_report = Some(Arc::clone(&playback.worker_report));
         self.touch = Some(Arc::clone(&playback.touch));
         self.midi_cc.clone_from(&playback.midi_cc);
         self.preset_macros.clone_from(&playback.preset_macros);
@@ -1613,6 +1647,7 @@ impl RenderState {
             replacement.deferred = self.deferred.take();
         }
         replacement.source_epoch = self.source_epoch.wrapping_add(1);
+        replacement.worker_report.clone_from(&self.worker_report);
         replacement.lane_generation = self.lane_generation.wrapping_add(1);
         replacement.defer_lanes = self.defer_lanes;
         replacement.lane_latencies = Arc::clone(&self.lane_latencies);
@@ -1676,6 +1711,9 @@ impl RenderState {
         // runs: the panel has nothing else to show for a multi-second load.
         // The scope publishes progress only while this build owns the report.
         let progress = crate::build_progress::scope(project.tracks.len());
+        if let Some(report) = &self.worker_report {
+            report.lock().unwrap().begin_build(progress.generation());
+        }
         // A reused lane set is still the signature this build describes.
         self.source_signature = source_signature(project, &soundfont_path, self.root.as_deref());
         #[cfg(test)]
@@ -3547,7 +3585,10 @@ fn seek_or_fail(state: &mut RenderState, playback: &StreamingPlayback, frame: u6
 
 /// Drop all playable state after a load failure and publish the reason.
 fn fail_playback(state: &mut RenderState, playback: &StreamingPlayback, error: String) {
-    discard_failed_graph(state, playback, error, None);
+    let run = state
+        .playing
+        .then(|| playback.play_applied.load(Ordering::Acquire));
+    discard_failed_graph(state, playback, error, run);
 }
 
 fn discard_failed_graph(
@@ -3583,18 +3624,11 @@ fn discard_failed_graph(
     playback.meters.clear();
     playback.meters.set_unavailable(error.clone());
     // A transport poll must see the failure and its run identity together.
-    let mut report = playback.worker_report.lock().unwrap();
-    report.error = Some(if let Some(run) = interrupted_run {
-        report.interrupted = Some(InterruptedRun {
-            run,
-            reason: error.clone(),
-        });
-        WorkerFailure::LoopRewind(error)
-    } else {
-        // Further edits replace the load diagnostic. Only the transport
-        // consumes the interruption of the run that lost its graph.
-        WorkerFailure::Other(error)
-    });
+    playback
+        .worker_report
+        .lock()
+        .unwrap()
+        .fail(error, interrupted_run);
     invalidate_playback_buffer(playback);
 }
 
@@ -3737,12 +3771,15 @@ fn render_loop(
         }
         if let Some(error) = state.render_error.take() {
             log::error!("[render_thread] Render failed: {error}");
+            let run = state
+                .playing
+                .then(|| playback.play_applied.load(Ordering::Acquire));
             state.playing = false;
             state.seek_target = None;
             state.warm_fill = false;
             playback.warm_state.store(WARM_IDLE, Ordering::Release);
             playback.active.store(false, Ordering::Release);
-            playback.worker_report.lock().unwrap().error = Some(WorkerFailure::Other(error));
+            playback.worker_report.lock().unwrap().fail(error, run);
         }
         // Check for commands (non-blocking when playing, blocking when idle)
         let cmd = if state.playing
@@ -4061,7 +4098,11 @@ fn render_loop(
                         state.load_project_from(&project, soundfont_path, root, prepare_from);
                     if let Err(error) = loaded {
                         log::error!("[render_thread] Project load failed: {error}");
-                        fail_playback(&mut state, &playback, error);
+                        // A subsequent reload may succeed before the next poll.
+                        // That recovers the graph, but not the interrupted run.
+                        let run =
+                            was_playing.then(|| playback.play_applied.load(Ordering::Acquire));
+                        discard_failed_graph(&mut state, &playback, error, run);
                         continue;
                     }
                     state.playing = was_playing;
