@@ -164,6 +164,35 @@ fn cli_align_writes_a_shift_and_the_render_matches_the_reference() {
 }
 
 #[test]
+fn cli_align_refuses_transformed_authored_samples_before_reading_raw_media() {
+    let dir = temp_dir("source-transform");
+    let project = dir.join("project.ocp");
+    for (name, transform) in [
+        ("ref", "source_range: [1s - 2s]"),
+        ("take", "reverse: true"),
+        ("take", "speed: 2, stretch: 2"),
+        ("take", "keep_pitch: false"),
+    ] {
+        let file = format!("\"{name}.wav\"");
+        let source = project_text().replace(&file, &format!("{file}, {transform}"));
+        std::fs::write(&project, &source).unwrap();
+        let result = run(&["clip", "align", project.to_str().unwrap(), "ref", "take"]);
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains(&format!("Cannot align sample '{name}'")),
+            "{error}"
+        );
+        assert!(
+            error.contains("alignment measures the original file"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), source);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_align_refuses_an_out_of_range_correction_and_leaves_the_project_alone() {
     let dir = temp_dir("range");
     let times = reference_times();

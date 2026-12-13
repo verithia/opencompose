@@ -522,6 +522,10 @@ impl ClipLanes {
         cancellation: ClipCancellation<'_>,
     ) -> Result<Vec<ClipLane>, ClipPreparationError> {
         let quality = crate::resample::live_quality(project);
+        struct Pinned {
+            samples: ClipPcm,
+            pin: Option<Arc<PlaybackPin>>,
+        }
         enum Prepared {
             Muted {
                 track: usize,
@@ -529,11 +533,22 @@ impl ClipLanes {
             Loaded {
                 track: usize,
                 media: MediaKey,
-                samples: ClipPcm,
                 plan: stretch::StretchPlan,
-                source_pin: Option<Arc<PlaybackPin>>,
+                source: Option<Pinned>,
             },
         }
+        let inspect = |clip: &AudioClip| {
+            let path = crate::audio_clip::media_path(clip, root)?;
+            cache
+                .playback_source(&path, sample_rate, clip.source_slice, cancellation)
+                .map_err(|error| {
+                    error.context(format!(
+                        "audio clip '{}': cannot decode {}",
+                        clip.name,
+                        path.display()
+                    ))
+                })
+        };
         let mut prepared = Vec::with_capacity(clips.len());
         let mut required = 0_usize;
         let mut requires_disk = 0_usize;
@@ -541,46 +556,53 @@ impl ClipLanes {
         for clip in clips {
             cancellation.check()?;
             let track = Self::destination(project, clip)?;
-            // A muted clip is skipped exactly like an absent one: no decode, no
-            // bake and no memory reservation.
             if clip.muted {
                 prepared.push(Prepared::Muted { track });
                 continue;
             }
-            let (media, samples) = crate::audio_clip::project_rate_pcm(
-                cache,
-                clip,
+            let source = inspect(clip)?;
+            let plan = stretch::resolve(project, clip, sample_rate, source.frames)?;
+            if plan.is_bypass() {
+                let (media, samples) = cache
+                    .convert_source(source, quality, cancellation)
+                    .map_err(|error| error.context(format!("Audio clip '{}'", clip.name)))?;
+                let pin = cache
+                    .pin_playback(&samples, cancellation)
+                    .map_err(|error| error.context(format!("Audio clip '{}'", clip.name)))?;
+                prepared.push(Prepared::Loaded {
+                    track,
+                    media,
+                    plan,
+                    source: Some(Pinned {
+                        samples: samples.pinned(pin.as_deref()),
+                        pin,
+                    }),
+                });
+                continue;
+            }
+            // Only the source identity and plan survive preflight. Holding
+            // every converted input here would defeat the source cache limits.
+            let media = source.key().clone();
+            if unique_variants.insert(StretchKey::for_clip(
+                &media,
                 sample_rate,
+                &plan,
                 quality,
-                root,
-                cancellation,
-            )?;
-            let plan = stretch::resolve(project, clip, sample_rate, samples.frames())?;
-            if !plan.is_bypass()
-                && unique_variants.insert(StretchKey::for_plan(&media, sample_rate, &plan, quality))
-            {
-                let frames = plan.output_frames(samples.frames(), sample_rate);
+                clip,
+            )) {
+                let frames = plan.output_frames(source.frames, sample_rate);
                 let bytes = frames.saturating_mul(2 * size_of::<f32>());
-                if matches!(samples, ClipPcm::Spooled(_)) {
-                    requires_disk = requires_disk.saturating_add(bytes);
-                } else {
+                if source.resident {
                     required = required.saturating_add(bytes);
+                } else {
+                    requires_disk = requires_disk.saturating_add(bytes);
                 }
             }
-            let source_pin = if plan.is_bypass() {
-                cache
-                    .pin_playback(&samples, cancellation)
-                    .map_err(|error| error.context(format!("Audio clip '{}'", clip.name)))?
-            } else {
-                None
-            };
-            let samples = source_pin.as_ref().map_or(samples, |pin| pin.pcm.clone());
             prepared.push(Prepared::Loaded {
                 track,
                 media,
-                samples,
                 plan,
-                source_pin,
+                source: None,
             });
         }
         let spill_resident = required > derived.memory_cap();
@@ -599,78 +621,79 @@ impl ClipLanes {
         for (index, entry) in prepared.into_iter().enumerate() {
             cancellation.check()?;
             let clip = &clips[index];
-            match entry {
-                Prepared::Muted { track } => lanes.push(ClipLane::muted(clip, track)),
+            let (track, media, plan, source) = match entry {
+                Prepared::Muted { track } => {
+                    lanes.push(ClipLane::muted(clip, track));
+                    continue;
+                }
                 Prepared::Loaded {
                     track,
                     media,
-                    samples,
                     plan,
-                    source_pin,
-                } => {
-                    let bypass = plan.is_bypass();
-                    let samples = if bypass {
-                        samples
-                    } else {
-                        match samples {
-                            ClipPcm::Resident(source) if !spill_resident => {
-                                ClipPcm::Resident(derived.stretch_cancellable(
-                                    &media,
-                                    source,
-                                    sample_rate,
+                    source,
+                } => (track, media, plan, source),
+            };
+            let Pinned { samples, pin } = if let Some(input) = source {
+                input
+            } else {
+                let source = inspect(clip)?;
+                if source.key() != &media {
+                    return Err(format!(
+                        "Audio clip '{}': media changed during preparation",
+                        clip.name
+                    )
+                    .into());
+                }
+                let key = StretchKey::for_clip(&media, sample_rate, &plan, quality, clip);
+                let resident = source.resident && !spill_resident;
+                let input = || {
+                    cache
+                        .convert_source(source, quality, cancellation)
+                        .map(|(_, pcm)| pcm)
+                        .map_err(|error| error.context(format!("Audio clip '{}'", clip.name)))
+                };
+                let samples = if resident {
+                    ClipPcm::Resident(derived.stretch_cancellable(
+                        key,
+                        &input()?,
+                        &plan,
+                        quality,
+                        cancellation,
+                    )?)
+                } else {
+                    let dir = spool_dir.ok_or("Missing clip spool directory")?;
+                    match spooled.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let (_, pcm) = derived
+                                .spool_stretch(
+                                    dir,
+                                    entry.key().clone(),
+                                    &input()?,
                                     &plan,
                                     quality,
                                     cancellation,
-                                )?)
-                            }
-                            _ => {
-                                let dir = spool_dir.ok_or("Missing clip spool directory")?;
-                                let key = StretchKey::for_plan(&media, sample_rate, &plan, quality);
-                                match spooled.entry(key) {
-                                    std::collections::hash_map::Entry::Occupied(entry) => {
-                                        entry.get().clone()
-                                    }
-                                    std::collections::hash_map::Entry::Vacant(entry) => {
-                                        let (_, pcm) = derived
-                                            .spool_stretch(
-                                                dir,
-                                                entry.key().clone(),
-                                                &samples,
-                                                &plan,
-                                                quality,
-                                                cancellation,
-                                            )
-                                            .map_err(|error| {
-                                                error.context(format!("Audio clip '{}'", clip.name))
-                                            })?;
-                                        entry.insert(pcm).clone()
-                                    }
-                                }
-                            }
+                                )
+                                .map_err(|error| {
+                                    error.context(format!("Audio clip '{}'", clip.name))
+                                })?;
+                            entry.insert(pcm).clone()
                         }
-                    };
-                    let pin = if bypass {
-                        source_pin
-                    } else {
-                        derived
-                            .pin_playback(&samples, cancellation)
-                            .map_err(|error| error.context(format!("Audio clip '{}'", clip.name)))?
-                    };
-                    let samples = pin.as_ref().map_or(samples, |pin| pin.pcm.clone());
-                    let clock = crate::audio_clip::SourceClock::from_plan(&plan, sample_rate);
-                    let mut lane = ClipLane::from_samples(
-                        project,
-                        clip,
-                        track,
-                        sample_rate,
-                        media,
-                        samples,
-                        clock,
-                    )?;
-                    lane.playback_pin = pin;
-                    lanes.push(lane);
+                    }
+                };
+                let pin = derived
+                    .pin_playback(&samples, cancellation)
+                    .map_err(|error| error.context(format!("Audio clip '{}'", clip.name)))?;
+                Pinned {
+                    samples: samples.pinned(pin.as_deref()),
+                    pin,
                 }
-            }
+            };
+            let clock = crate::audio_clip::SourceClock::from_plan(&plan, sample_rate);
+            let mut lane =
+                ClipLane::from_samples(project, clip, track, sample_rate, media, samples, clock)?;
+            lane.playback_pin = pin;
+            lanes.push(lane);
         }
         Ok(lanes)
     }

@@ -13,6 +13,56 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 pub(crate) enum ClipPcm {
     Resident(Arc<Vec<f32>>),
     Spooled(Arc<Spool>),
+    /// An immutable view of a shared native-rate buffer or spool.
+    Selected(Arc<ClipPcm>, SourceWindow),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SourceWindow {
+    start: usize,
+    frames: usize,
+    reverse: bool,
+}
+
+impl SourceWindow {
+    pub(crate) fn resolve(
+        slice: oc_dsl::ast::AudioSourceSlice,
+        rate: u32,
+        frames: usize,
+    ) -> Result<Self, String> {
+        // [a, b) contains exactly the frames whose timestamps satisfy a <= t < b.
+        // Ceil both boundaries in the native clock, before any rate conversion.
+        let boundary = |seconds: oc_dsl::units::ExactDecimal| {
+            let value = seconds
+                .to_rational()
+                .and_then(|s| s.checked_mul(oc_dsl::units::Rational::from_i128(rate.into())))
+                .map_err(|error| error.to_string())?;
+            let (n, d) = (value.numerator(), value.denominator());
+            if n < 0 {
+                return Err("source_range must not be negative".to_string());
+            }
+            usize::try_from(n / d + i128::from(n % d != 0))
+                .map_err(|_| "source_range exceeds the supported frame count".to_string())
+        };
+        let (start, end) = match slice.range {
+            Some(range) => (boundary(range.start)?, boundary(range.end)?),
+            None => (0, frames),
+        };
+        if start >= end || end > frames {
+            return Err(format!(
+                "source_range [{start}, {end}) is empty or outside {frames} media frames"
+            ));
+        }
+        Ok(Self {
+            start,
+            frames: end - start,
+            reverse: slice.reverse,
+        })
+    }
+
+    pub(crate) fn frames(self) -> usize {
+        self.frames
+    }
 }
 
 /// The source interval one clip reads, and the direction it reads it.
@@ -762,10 +812,14 @@ impl PlaybackPins {
         scratch: &ScratchDisk,
         cancellation: ClipCancellation<'_>,
     ) -> Result<Option<Arc<PlaybackPin>>, ClipPreparationError> {
+        // Pin the backing allocation once, even for several different views.
         let disk_cap = scratch.cap;
-        let key = match pcm {
-            ClipPcm::Resident(samples) => Arc::as_ptr(samples) as usize,
-            ClipPcm::Spooled(spool) => Arc::as_ptr(spool) as usize,
+        let (key, resident_samples) = match pcm {
+            ClipPcm::Resident(samples) => (Arc::as_ptr(samples) as usize, Some(samples)),
+            ClipPcm::Spooled(spool) => (Arc::as_ptr(spool) as usize, None),
+            ClipPcm::Selected(base, _) => {
+                return self.pin(base, memory_cap, dir, scratch, cancellation);
+            }
         };
         let mut pins = cancellation.lock(&self.0)?;
         if let Some(pin) = pins.get(&key).and_then(Weak::upgrade) {
@@ -777,16 +831,17 @@ impl PlaybackPins {
             let Some(pin) = weak.upgrade() else {
                 return false;
             };
-            match &pin.pcm {
-                ClipPcm::Resident(_) => resident = resident.saturating_add(pin.bytes),
-                ClipPcm::Spooled(_) => disk = disk.saturating_add(pin.bytes as u64),
+            if pin.pcm.is_resident() {
+                resident = resident.saturating_add(pin.bytes);
+            } else {
+                disk = disk.saturating_add(pin.bytes as u64);
             }
             true
         });
 
         let bytes = pcm.frames().saturating_mul(8);
-        let (pcm, source) = match pcm {
-            ClipPcm::Spooled(_) => {
+        let (pcm, source) = match resident_samples {
+            None => {
                 if disk.saturating_add(bytes as u64) > disk_cap {
                     return Err(format!(
                         "Live clip PCM exceeds the shared disk budget of {disk_cap} bytes"
@@ -795,7 +850,7 @@ impl PlaybackPins {
                 }
                 (pcm.clone(), None)
             }
-            ClipPcm::Resident(samples) => {
+            Some(samples) => {
                 let stored = if resident.saturating_add(bytes) <= memory_cap {
                     pcm.clone()
                 } else {
@@ -887,6 +942,8 @@ fn spool_error(error: std::io::Error) -> String {
     format!("Cannot spool clip audio: {error}")
 }
 
+type BlockVisitor<'a> = dyn FnMut(usize, &[f32]) -> Result<(), String> + 'a;
+
 impl ClipPcm {
     pub(crate) fn temporary_file(
         file: File,
@@ -904,8 +961,12 @@ impl ClipPcm {
         scratch: Option<ScratchLease>,
         named_pin: Option<File>,
     ) -> Self {
+        // Some targets allocate their native mutex on the first lock.
+        // Initialize it during preparation, before the first playback read.
+        let file = Mutex::new(file);
+        drop(file.lock());
         Self::Spooled(Arc::new(Spool {
-            file: Mutex::new(file),
+            file,
             frames,
             byte_offset,
             scratch,
@@ -913,10 +974,33 @@ impl ClipPcm {
         }))
     }
 
+    pub(crate) fn pinned(self, pin: Option<&PlaybackPin>) -> Self {
+        let Some(pin) = pin else { return self };
+        match self {
+            Self::Selected(_, window) => Self::Selected(Arc::new(pin.pcm.clone()), window),
+            _ => pin.pcm.clone(),
+        }
+    }
+
+    pub(crate) fn is_resident(&self) -> bool {
+        match self {
+            Self::Resident(_) => true,
+            Self::Spooled(_) => false,
+            Self::Selected(base, _) => base.is_resident(),
+        }
+    }
+
+    pub(crate) fn spooled_bytes(&self) -> u64 {
+        match self {
+            Self::Spooled(spool) => (spool.frames as u64).saturating_mul(8),
+            Self::Resident(_) | Self::Selected(..) => 0,
+        }
+    }
+
     pub(crate) fn resident_bytes(&self) -> usize {
         match self {
             Self::Resident(samples) => samples.len() * size_of::<f32>(),
-            Self::Spooled(_) => 0,
+            Self::Spooled(_) | Self::Selected(..) => 0,
         }
     }
 
@@ -928,10 +1012,32 @@ impl ClipPcm {
         Ok(output)
     }
 
+    /// Only a resident, uncached stretch needs a contiguous copy of a view.
+    /// Spooled sources always use the bounded block stretcher.
+    pub(crate) fn bake_input(
+        &self,
+        cancellation: ClipCancellation<'_>,
+    ) -> Result<Arc<Vec<f32>>, String> {
+        if let Self::Resident(samples) = self {
+            return Ok(Arc::clone(samples));
+        }
+        if !self.is_resident() {
+            return Err("Spooled audio requires block processing".into());
+        }
+        let mut samples = Vec::with_capacity(self.frames() * 2);
+        for start in (0..self.frames()).step_by(8192) {
+            cancellation.check()?;
+            self.visit(start, (self.frames() - start).min(8192), |_, block| {
+                samples.extend_from_slice(block)
+            })?;
+        }
+        Ok(Arc::new(samples))
+    }
+
     pub(crate) fn materialize(&self) -> Result<Arc<Vec<f32>>, String> {
         match self {
             Self::Resident(samples) => Ok(Arc::clone(samples)),
-            Self::Spooled(_) => Ok(Arc::new(self.window(0..self.frames())?)),
+            Self::Spooled(_) | Self::Selected(..) => Ok(Arc::new(self.window(0..self.frames())?)),
         }
     }
 
@@ -939,6 +1045,7 @@ impl ClipPcm {
         match self {
             Self::Resident(samples) => samples.len() / 2,
             Self::Spooled(spool) => spool.frames,
+            Self::Selected(_, window) => window.frames,
         }
     }
 
@@ -960,10 +1067,40 @@ impl ClipPcm {
         frames: usize,
         mut visit: impl FnMut(usize, &[f32]) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.read_blocks(source, frames, &mut visit)
+    }
+
+    fn read_blocks(
+        &self,
+        source: usize,
+        frames: usize,
+        visit: &mut BlockVisitor<'_>,
+    ) -> Result<(), String> {
         if frames == 0 {
             return Ok(());
         }
         match self {
+            Self::Selected(base, window) => {
+                if frames > window.frames.saturating_sub(source) {
+                    return Err("Read past the selected source_range".into());
+                }
+                if !window.reverse {
+                    return base.read_blocks(window.start + source, frames, visit);
+                }
+                // Deliver forward logical blocks, reversing stereo frames as pairs.
+                let end = window.start + window.frames - source;
+                let mut scratch = [[0.0_f32; 2]; 2048];
+                for offset in (0..frames).step_by(scratch.len()) {
+                    let count = (frames - offset).min(scratch.len());
+                    base.read_blocks(end - offset - count, count, &mut |at, block| {
+                        for (i, frame) in block.as_chunks::<2>().0.iter().enumerate() {
+                            scratch[count - 1 - at - i] = *frame;
+                        }
+                        Ok(())
+                    })?;
+                    visit(offset, scratch[..count].as_flattened())?;
+                }
+            }
             Self::Resident(samples) => visit(0, &samples[source * 2..(source + frames) * 2])?,
             Self::Spooled(spool) => {
                 let mut file = spool

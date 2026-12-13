@@ -41,6 +41,8 @@ const ACCESS_OFFSET: u64 = 6;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StretchKey {
     pub media: MediaKey,
+    /// Independent of placement trim, which is applied to the baked buffer.
+    pub source_slice: Option<oc_dsl::ast::AudioSourceSlice>,
     pub target_rate: u32,
     /// Ratio as raw bits, so equal plans share and any change misses.
     pub ratio_bits: u64,
@@ -67,6 +69,7 @@ impl StretchKey {
     ) -> Self {
         Self {
             media,
+            source_slice: None,
             target_rate,
             ratio_bits: ratio.to_bits(),
             mode,
@@ -97,6 +100,18 @@ impl StretchKey {
         .with_preserve_formants(plan.preserve_formants)
         .with_warp(&plan.warp);
         key.resample_step = quality.step();
+        key
+    }
+
+    pub(crate) fn for_clip(
+        media: &MediaKey,
+        target_rate: u32,
+        plan: &StretchPlan,
+        quality: ResampleQuality,
+        clip: &oc_dsl::ast::AudioClip,
+    ) -> Self {
+        let mut key = Self::for_plan(media, target_rate, plan, quality);
+        key.source_slice = clip.source_slice;
         key
     }
 
@@ -135,6 +150,20 @@ impl StretchKey {
             self.mode.as_str()
         );
         let mut stamp = base;
+        if let Some(slice) = self.source_slice {
+            stamp.push_str(if slice.reverse {
+                "|source-rev"
+            } else {
+                "|source"
+            });
+            if let Some(range) = slice.range {
+                stamp.push_str(&format!(
+                    ":{}-{}",
+                    range.start.to_plain_string(),
+                    range.end.to_plain_string()
+                ));
+            }
+        }
         if self.pitch_rate != 0 {
             stamp.push_str(&format!("|p{}", self.pitch_rate));
         }
@@ -354,9 +383,8 @@ impl DerivedCache {
         quality: ResampleQuality,
     ) -> Result<Arc<Vec<f32>>, String> {
         self.stretch_cancellable(
-            media,
-            source,
-            target_rate,
+            StretchKey::for_plan(media, target_rate, plan, quality),
+            &ClipPcm::Resident(source),
             plan,
             quality,
             ClipCancellation::default(),
@@ -365,19 +393,19 @@ impl DerivedCache {
 
     pub(crate) fn stretch_cancellable(
         &self,
-        media: &MediaKey,
-        source: Arc<Vec<f32>>,
-        target_rate: u32,
+        key: StretchKey,
+        source: &ClipPcm,
         plan: &StretchPlan,
         quality: ResampleQuality,
         cancellation: ClipCancellation<'_>,
     ) -> Result<Arc<Vec<f32>>, String> {
-        let key = StretchKey::for_plan(media, target_rate, plan, quality);
+        let target_rate = key.target_rate;
         let expected = plan
-            .output_frames(source.len() / 2, target_rate)
+            .output_frames(source.frames(), target_rate)
             .saturating_mul(8);
         self.get_or_bake_cancellable(key, expected, cancellation, || {
-            plan.bake_cancellable(&source, target_rate, quality, cancellation)
+            let samples = source.bake_input(cancellation)?;
+            plan.bake_cancellable(&samples, target_rate, quality, cancellation)
         })
     }
 
@@ -403,8 +431,7 @@ impl DerivedCache {
         use crate::clip_pcm::ClipPcm;
         let generation = self.generation.current();
         let frames = plan.output_frames(source.frames(), key.target_rate);
-        let continuous =
-            matches!(source, ClipPcm::Resident(_)) && frames.saturating_mul(8) <= self.memory_cap;
+        let continuous = source.is_resident() && frames.saturating_mul(8) <= self.memory_cap;
         if !continuous {
             key.algo_version |= 1 << 31;
         }
@@ -450,11 +477,11 @@ impl DerivedCache {
             written += block.len() / 2;
             Ok(())
         };
-        match source {
-            ClipPcm::Resident(samples) if continuous => {
-                emit(&plan.bake_cancellable(samples, key.target_rate, quality, cancellation)?)?
-            }
-            _ => plan.bake_blocks(source, key.target_rate, quality, cancellation, emit)?,
+        if continuous {
+            let samples = source.bake_input(cancellation)?;
+            emit(&plan.bake_cancellable(&samples, key.target_rate, quality, cancellation)?)?;
+        } else {
+            plan.bake_blocks(source, key.target_rate, quality, cancellation, emit)?;
         }
         cancellation.check()?;
         if written != frames {

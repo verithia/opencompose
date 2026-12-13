@@ -295,7 +295,8 @@ fn repeated_audio_uses_the_integrated_media_offset_and_only_outer_fades() {
         (0.0, 0.0)
     );
     assert_eq!(clips[1].gain_db, -3.0);
-    let transformed = parse("@track row\n  @clip a [0 - 2] | sample: \"a.wav\", speed: 2").unwrap();
+    let transformed =
+        parse("@track row\n  @clip a [0 - 2] | sample: \"a.wav\", tempo_follow: true").unwrap();
     assert!(matches!(
         transformed.lower(),
         Err(LowerError::NotYetPlayable {
@@ -304,6 +305,39 @@ fn repeated_audio_uses_the_integrated_media_offset_and_only_outer_fades() {
         })
     ));
 }
+
+#[test]
+fn authored_sample_crop_and_direction_precede_processed_offsets() {
+    use oc_dsl::ast::StretchMode;
+    let source = r#"@project
+  tempo: 120
+@clip a | sample: "a.wav", source_range: [1s - 5s], reverse: true, speed: 2, gain: -3dB, invert: true
+@track row
+  clip: a [1q - 2q], offset: 250ms, trim: -2dB, x2"#;
+    let doc = parse(source).unwrap();
+    assert_eq!(doc.clips[0].extent().unwrap(), Extent::Seconds(q(2)));
+    let score = doc.lower().unwrap();
+    assert_eq!(score.audio_clips().len(), 2);
+    for clip in score.audio_clips() {
+        let slice = clip.source_slice.unwrap();
+        assert!(slice.reverse && !clip.reverse);
+        let range = slice.range.unwrap();
+        assert_eq!((range.start.to_f64(), range.end.to_f64()), (1.0, 5.0));
+        assert_eq!((clip.offset_seconds, clip.stretch), (0.25, 0.5));
+        assert_eq!(clip.stretch_mode, StretchMode::Musical);
+        assert!(clip.invert);
+        assert_eq!(clip.gain_db, -5.0);
+    }
+    let bypass = parse(&source.replace("speed: 2", "speed: 2, bypass_processing: true")).unwrap();
+    assert_eq!(bypass.clips[0].extent().unwrap(), Extent::Seconds(q(4)));
+    let score = bypass.lower().unwrap();
+    let clip = score.audio_clip(0).unwrap();
+    let slice = clip.source_slice.unwrap();
+    assert!(slice.range.is_some() && !slice.reverse);
+    assert!(!clip.invert && clip.bypass_processing);
+    assert_eq!((clip.offset_seconds, clip.gain_db), (0.25, -2.0));
+}
+
 #[test]
 fn a_pitch_ramp_cannot_become_a_held_wheel_event() {
     let text = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip tone\n  - x | preset: p\n    C4 w\n@clip a | automation: clip(tone).x.pitch_bend\n  @0 1st\n  @1 2st\n@track t\n  clip: tone [0 - 4]\n  clip: a [1 - 2]";

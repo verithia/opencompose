@@ -75,3 +75,39 @@ fn a_long_clip_mixes_without_allocating() {
     assert!(output.iter().any(|sample| sample.abs() > 0.001));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn authored_sample_seek_reads_reversed_native_windows_without_allocating() {
+    let root = tempfile::tempdir().unwrap();
+    write_long_wav(&root.path().join("long.wav"));
+    let project = oc_dsl::authored::parse(
+        r#"@project "Source window"
+  tempo: 60
+@clip long | sample: "long.wav", source_range: [1s - 119s], reverse: true
+@track tape
+  clip: long [1q - 11q], offset: 250ms
+"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let derived = DerivedCache::new(None, 1 << 20, 0);
+    for memory in [32 << 20, 64 << 10] {
+        let cache = MediaCache::new(Some(root.path().join("cache")), memory, 32 << 20);
+        let lanes =
+            ClipLanes::load_with_caches(&cache, &derived, &project, RATE, Some(root.path()))
+                .unwrap();
+        let lane = lanes.get(0).unwrap();
+        let mut output = vec![0.0_f32; CHUNK * 2];
+        for offset in [4096, 0, 16_381] {
+            let allocations = operations(|| {
+                output.fill(0.0);
+                lane.mix_into(u64::from(RATE) + offset, &mut output)
+                    .unwrap();
+            });
+            assert_eq!(allocations, 0, "memory={memory}, seek={offset}");
+            let frame = 119 * u64::from(RATE) - 1 - u64::from(RATE) / 4 - offset;
+            assert_eq!(output[0], (frame as f32 * 0.001).sin() * 0.25);
+        }
+    }
+}

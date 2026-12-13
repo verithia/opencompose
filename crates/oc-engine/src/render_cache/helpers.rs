@@ -560,6 +560,17 @@ fn hash_audio_clip(hash: &mut u64, clip: &oc_dsl::ast::AudioClip, root: Option<&
         }
     }
     hash_u64(hash, u64::from(clip.invert));
+    if let Some(slice) = clip.source_slice {
+        hash_bytes(hash, b"audio-source-slice");
+        hash_u64(hash, u64::from(slice.reverse));
+        hash_u64(hash, u64::from(slice.range.is_some()));
+        if let Some(range) = slice.range {
+            for bound in [range.start, range.end] {
+                hash_bytes(hash, &bound.mantissa().to_le_bytes());
+                hash_u64(hash, bound.scale().into());
+            }
+        }
+    }
     if clip.reverse {
         hash_bytes(hash, b"reverse-clip-playback");
     }
@@ -635,6 +646,18 @@ mod tests {
 
     fn fingerprint(project: &Project, root: Option<&std::path::Path>) -> u64 {
         track_clip_fingerprint(project, &project.tracks[0], 48_000, root)
+    }
+
+    #[test]
+    fn authored_sample_bounds_and_direction_invalidate_rendered_tracks() {
+        let identity = |start: u32, reverse: bool| {
+            let score = oc_dsl::authored::parse(&format!(
+                "@track t\n  @clip a [0q - 1q] | sample: \"lead.wav\", source_range: [{start}s - 4s], reverse: {reverse}"
+            )).unwrap().lower().unwrap();
+            fingerprint(&score, None)
+        };
+        assert_ne!(identity(0, false), identity(1, false));
+        assert_ne!(identity(1, false), identity(1, true));
     }
 
     #[test]

@@ -511,6 +511,7 @@ fn take_clip(project: &ast::Project, take: &FinishedTake) -> Result<ast::AudioCl
         }
     };
     Ok(ast::AudioClip {
+        source_slice: None,
         name: unique_clip_name(project, &take.track),
         track: take.track.clone(),
         playlist_lane: None,

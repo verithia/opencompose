@@ -45,7 +45,11 @@ Gain points are relative to `gain:`. Their positions stay in the original file e
 
 Use `stretch:` for a duration ratio, `pitch:` for a pitch shift and `invert: true` for polarity inversion. A placement can have separate fades and curves, crossfade, trim, stereo offset and take metadata. A sample's `vol:`, `pan:` and `routes:` belong to its output.
 
-**Playback limits.** The first example uses the basic playback path. The second shows editable source data. The CLI supports [vocal tuning](vocal-tune.md) for a single untrimmed, unwarped take. Playback preparation rejects source ranges, gain envelopes, speed, reverse playback, warp anchors, tempo following, source tempo, explicit pitch preservation and harmony. Render unsupported processing into a separate media file before adding it to the arrangement.
+Playback reads the original file from the start of `source_range:` up to, but excluding, its end. With `reverse: true` the last selected frame plays first. A speed of `2` halves the duration. Pitch stays constant by default. Use `keep_pitch: false` for tape-style speed changes. An explicit `pitch:` shifts either result.
+
+For example, `source_range: [1s - 6s]`, `reverse: true` and `speed: 2` give 2.5 seconds of playback. A placement with `offset: 250ms` skips the first quarter-second of this result on every pass. A shortened final pass plays from the same point. With `bypass_processing: true`, the crop and placement still apply, while source gain, polarity, reversal, speed, stretch and pitch processing are bypassed.
+
+**Playback limits.** The second example shows editable source data. The CLI supports [vocal tuning](vocal-tune.md) for a single untrimmed, unwarped take. Playback preparation rejects gain envelopes, warp anchors, tempo following, source tempo and harmony. Render unsupported processing into a separate media file before adding it to the arrangement.
 
 ## Import aligned stems
 
@@ -75,7 +79,7 @@ For aligned import use an empty destination without sections. Every stem starts 
 |---|---|
 | Missing file or waveform | Verify the resolved path and filename next to the saved project. Restore the file and reload |
 | Decode failure | Try a complete WAV, AIFF, FLAC, MP3 or Ogg Vorbis file. Split takes longer than 30 minutes. Convert Opus and AAC first |
-| A shift works alone but fails with stretch | Keep pitch within ±24st and `stretch × 2^(semitones/12)` between 0.25 and 4 |
+| A shift works alone but fails with stretch | Keep pitch within ±24st. With pitch preservation, keep `(stretch / speed) × 2^(semitones/12)` between 0.25 and 4. With `keep_pitch: false`, that limit applies to `stretch / speed` alone. Omitted ratios default to 1 |
 | Repeated material clicks | Keep fades inside the first and last passes. Align boundaries with a quiet point. The adapter rejects `crossfade:` |
 
 In the score editor, **Preview clip** isolates one clip through its channel while keeping the arrangement cursor parked. Space pauses or resumes. Drag the centre gain line or use Alt+Up and Alt+Down in 0.5dB steps. Alt+0 resets gain. The editor allows −60 to +24dB. Drag a top corner for fades. Use zero to clear or at least 20ms in this editor. The clip menu opens the envelope window. Double-click a line to add a point or a point to remove it. Escape closes the window. A completed drag commits one undo entry. Resolve missing media before editing.

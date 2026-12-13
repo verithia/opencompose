@@ -2731,6 +2731,7 @@ fn parse_audio_clip(pair: Pair, env: &ParseEnv) -> Result<AudioClip, ParseError>
     }
 
     Ok(AudioClip {
+        source_slice: None,
         name: draft.name,
         track: draft.track,
         playlist_lane: draft.playlist_lane,

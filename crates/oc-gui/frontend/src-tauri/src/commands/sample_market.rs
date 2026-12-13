@@ -557,6 +557,7 @@ pub(super) fn plain_audio_clip(
     time_range: TimeRange,
 ) -> AudioClip {
     AudioClip {
+        source_slice: None,
         name,
         track,
         playlist_lane: None,
@@ -881,6 +882,7 @@ mod tests {
         assert_eq!(unique_track_name(&project), "Samples 3");
         project
             .add_audio_clip(AudioClip {
+                source_slice: None,
                 name: "Snare".into(),
                 track: "Samples".into(),
                 playlist_lane: None,

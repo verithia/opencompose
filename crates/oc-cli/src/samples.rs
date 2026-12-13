@@ -123,7 +123,24 @@ fn sample_mut<'a>(
 /// Alignment analyzes raw media. A new take correction replaces its
 /// absolute trim and stretch. A reference must play at
 /// the source clock and polarity being measured.
-pub fn check_alignment_source(clip: &ast::AudioClip, reference: bool) -> Result<()> {
+pub fn check_alignment_source(
+    project: &Project,
+    clip: &ast::AudioClip,
+    reference: bool,
+) -> Result<()> {
+    // Lowering combines stretch and speed. Writing that effective ratio
+    // back as stretch would apply the authored speed a second time.
+    let has_speed = project.definitions().any(|definition| {
+        definition.name == clip.name
+            && matches!(&definition.content, ClipContent::Sample(s) if s.speed.unwrap_or(1.0) != 1.0)
+    });
+    if clip.source_slice.is_some() || clip.stretch_mode == ast::StretchMode::Varispeed || has_speed
+    {
+        bail!(
+            "Cannot align sample '{}': alignment measures the original file. Remove source_range, reverse playback, speed changes and keep_pitch: false before aligning.",
+            clip.name
+        );
+    }
     if (reference && (clip.offset_seconds != 0.0 || clip.stretch != 1.0 || clip.invert))
         || clip.stereo_offset_seconds != 0.0
         || clip.reverse

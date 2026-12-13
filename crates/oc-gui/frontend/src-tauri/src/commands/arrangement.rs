@@ -1465,6 +1465,7 @@ fn split_audio_clip_at(
     }
     let name = unique_audio_clip_name(project, &clip.name);
     let second = ast::AudioClip {
+        source_slice: clip.source_slice,
         name,
         track: clip.track.clone(),
         playlist_lane: clip.playlist_lane,

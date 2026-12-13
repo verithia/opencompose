@@ -88,13 +88,32 @@ pub fn media_key(path: &Path) -> Result<MediaKey, String> {
     })
 }
 
+mod variants;
+use variants::Variants;
+
+/// Native source inspected during budget preflight. Keep this handle only
+/// until the current clip has been planned or its playback PCM pinned.
+pub(crate) struct PlaybackSource {
+    entry: Arc<MediaEntry>,
+    window: Option<crate::clip_pcm::SourceWindow>,
+    rate: u32,
+    pub(crate) frames: usize,
+    pub(crate) resident: bool,
+}
+
+impl PlaybackSource {
+    pub(crate) fn key(&self) -> &MediaKey {
+        &self.entry.key
+    }
+}
+
 /// One cached file: decoded samples plus lazily built peaks and resamplers.
 pub struct MediaEntry {
     pub key: MediaKey,
     sample_rate: u32,
     pcm: ClipPcm,
     peaks: SharedPyramid,
-    resampled: Mutex<HashMap<(u32, ResampleQuality), ClipPcm>>,
+    resampled: Mutex<Variants>,
 }
 
 impl MediaEntry {
@@ -104,7 +123,7 @@ impl MediaEntry {
             sample_rate,
             pcm,
             peaks: Arc::new(peaks),
-            resampled: Mutex::new(HashMap::new()),
+            resampled: Mutex::default(),
         }
     }
 
@@ -131,26 +150,24 @@ impl MediaEntry {
         self.peaks.clone()
     }
 
+    fn native_bytes(&self) -> usize {
+        self.pcm
+            .resident_bytes()
+            .saturating_add(self.peaks.encoded_len())
+    }
+
     fn memory_bytes(&self) -> usize {
-        let resampled = self
-            .resampled
-            .lock()
-            .map(|map| map.values().map(ClipPcm::resident_bytes).sum::<usize>())
-            .unwrap_or(0);
-        self.pcm.resident_bytes() + resampled + self.peaks.encoded_len()
+        self.native_bytes()
+            .saturating_add(self.resampled.lock().map(|v| v.memory_bytes()).unwrap_or(0))
     }
 
     fn spooled_bytes(&self) -> u64 {
-        let bytes = |pcm: &ClipPcm| match pcm {
-            ClipPcm::Resident(_) => 0,
-            ClipPcm::Spooled(_) => pcm.frames() as u64 * 8,
-        };
-        let resampled = self
-            .resampled
-            .lock()
-            .map(|map| map.values().map(bytes).sum::<u64>())
-            .unwrap_or(0);
-        bytes(&self.pcm) + resampled
+        self.pcm.spooled_bytes().saturating_add(
+            self.resampled
+                .lock()
+                .map(|v| v.spooled_bytes())
+                .unwrap_or(0),
+        )
     }
 }
 
@@ -358,7 +375,7 @@ impl MediaCache {
         quality: ResampleQuality,
     ) -> Result<(MediaKey, Arc<Vec<f32>>), String> {
         let (key, pcm) =
-            self.playback_with_key(path, rate, quality, ClipCancellation::default())?;
+            self.playback_with_key(path, rate, quality, None, ClipCancellation::default())?;
         Ok((key, pcm.materialize()?))
     }
 
@@ -376,24 +393,79 @@ impl MediaCache {
         path: &Path,
         rate: u32,
         quality: ResampleQuality,
+        slice: Option<oc_dsl::ast::AudioSourceSlice>,
         cancellation: ClipCancellation<'_>,
     ) -> Result<(MediaKey, ClipPcm), ClipPreparationError> {
+        let source = self.playback_source(path, rate, slice, cancellation)?;
+        self.convert_source(source, quality, cancellation)
+    }
+
+    pub(crate) fn playback_source(
+        &self,
+        path: &Path,
+        rate: u32,
+        slice: Option<oc_dsl::ast::AudioSourceSlice>,
+        cancellation: ClipCancellation<'_>,
+    ) -> Result<PlaybackSource, ClipPreparationError> {
         if rate == 0 {
             return Err("resample rates must be positive".into());
         }
         let entry = self.decode_at_generation(path, self.generation.current(), cancellation)?;
+        let window = slice
+            .map(|s| crate::clip_pcm::SourceWindow::resolve(s, entry.sample_rate, entry.frames()))
+            .transpose()?;
+        let native_frames = window.map_or_else(|| entry.frames(), |w| w.frames());
+        let frames = crate::resample::converted_frames(native_frames, entry.sample_rate, rate);
+        let resident = if rate == entry.sample_rate {
+            entry.pcm.is_resident()
+        } else {
+            self.source_spill()
+                .is_none_or(|(_, limit, _)| frames.saturating_mul(8) <= limit)
+        };
+        Ok(PlaybackSource {
+            entry,
+            window,
+            rate,
+            frames,
+            resident,
+        })
+    }
+
+    pub(crate) fn convert_source(
+        &self,
+        source: PlaybackSource,
+        quality: ResampleQuality,
+        cancellation: ClipCancellation<'_>,
+    ) -> Result<(MediaKey, ClipPcm), ClipPreparationError> {
+        let PlaybackSource {
+            entry,
+            window,
+            rate,
+            frames,
+            resident,
+        } = source;
+        let pcm = match window {
+            Some(window) => ClipPcm::Selected(Arc::new(entry.pcm.clone()), window),
+            None => entry.pcm.clone(),
+        };
         if rate == entry.sample_rate {
-            return Ok((entry.key.clone(), entry.pcm.clone()));
+            return Ok((entry.key.clone(), pcm));
         }
         // Keep simultaneous seeks or renders from converting the same media twice.
         let mut variants = cancellation.lock(&entry.resampled)?;
-        if let Some(samples) = variants.get(&(rate, quality)) {
-            return Ok((entry.key.clone(), samples.clone()));
+        let key = (rate, quality, window);
+        if let Some(samples) = variants.get(key) {
+            return Ok((entry.key.clone(), samples));
         }
-        let frames = crate::resample::converted_frames(entry.frames(), entry.sample_rate, rate);
+        let retain = variants.reserve(
+            frames,
+            resident,
+            self.memory_cap.saturating_sub(entry.native_bytes()),
+            self.disk_cap.saturating_sub(entry.pcm.spooled_bytes()),
+        );
         let source_spill = self.source_spill();
-        let samples = if let ClipPcm::Resident(source) = &entry.pcm
-            && source_spill.is_none_or(|(_, limit, _)| frames.saturating_mul(8) <= limit)
+        let samples = if let ClipPcm::Resident(source) = &pcm
+            && resident
         {
             ClipPcm::Resident(Arc::new(crate::resample::resample_cancellable(
                 source,
@@ -408,7 +480,7 @@ impl MediaCache {
                 cancellation.check()?;
                 let end = (start + RESAMPLE_BLOCK_FRAMES).min(frames);
                 output.append(&crate::resample::resample_pcm_window(
-                    &entry.pcm,
+                    &pcm,
                     entry.sample_rate,
                     rate,
                     quality,
@@ -419,7 +491,7 @@ impl MediaCache {
             output.finish()?
         };
         cancellation.check()?;
-        variants.insert((rate, quality), samples.clone());
+        variants.insert(key, samples.clone(), retain);
         drop(variants);
         let mut inner = self.lock_inner();
         inner.stats.resamples += 1;
@@ -1099,6 +1171,152 @@ mod tests {
     }
 
     #[test]
+    fn authored_sample_uncached_windows_reuse_a_live_pin_until_the_last_reader_drops() {
+        use crate::{clip_lane::ClipLanes, derived_cache::DerivedCache};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.wav");
+        write_wav_at(&path, 44_100, 8192);
+        let project = oc_dsl::authored::parse(
+            "@clip sample | sample: \"same.wav\", source_range: [1ms - 101ms]\n@track t\n  clip: sample [0q - 1q], x2",
+        ).unwrap().lower().unwrap();
+        let cache = MediaCache::new(None, 70 << 10, 0);
+        let derived = DerivedCache::new(None, 1 << 20, 0);
+        let load = || {
+            ClipLanes::load_with_caches(&cache, &derived, &project, 48_000, Some(dir.path()))
+                .unwrap()
+        };
+        let first = load();
+        let second = load();
+        assert_eq!(cache.stats().resamples, 1);
+        assert!(cache.decoded(&path).unwrap().memory_bytes() <= 70 << 10);
+        drop((first, second));
+        let _next = load();
+        assert_eq!(cache.stats().resamples, 2);
+    }
+
+    #[test]
+    fn authored_sample_windows_share_a_bounded_single_file_cache() {
+        use oc_dsl::{ast::AudioSourceSlice, authored::SourceRange, units::ExactDecimal};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.wav");
+        write_wav_at(&path, 44_100, 8192);
+        // The source and one converted window fit. Two windows do not.
+        for (memory, disk) in [(120 << 10, 0), (16 << 10, 128 << 10)] {
+            let cache = MediaCache::new((disk > 0).then(|| dir.path().join("cache")), memory, disk);
+            let entry = cache.decoded(&path).unwrap();
+            let read = |ms| {
+                let slice = AudioSourceSlice {
+                    range: Some(SourceRange {
+                        start: ExactDecimal::new(ms, 3).unwrap(),
+                        end: ExactDecimal::new(ms + 100, 3).unwrap(),
+                    }),
+                    reverse: true,
+                };
+                cache
+                    .playback_with_key(
+                        &path,
+                        48_000,
+                        ResampleQuality::FASTEST,
+                        Some(slice),
+                        Default::default(),
+                    )
+                    .unwrap()
+                    .1
+            };
+            for ms in 0..24 {
+                let samples = read(ms);
+                assert_eq!(samples.frames(), 4800);
+                assert_eq!(samples.is_resident(), disk == 0);
+                assert!(entry.memory_bytes() <= memory);
+                assert!(entry.spooled_bytes() <= disk);
+            }
+            let _recent = read(23);
+            assert_eq!(cache.stats().resamples, 24);
+            let _evicted = read(0);
+            assert_eq!(cache.stats().resamples, 25);
+            assert_eq!(cache.stats().decodes, 1);
+        }
+    }
+
+    #[test]
+    fn authored_sample_stretch_preflight_does_not_materialize_all_windows() {
+        use crate::{clip_lane::ClipLanes, derived_cache::DerivedCache};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.wav");
+        write_wav_at(&path, 44_100, 8192);
+        let mut text = String::from("@track samples\n");
+        for start in 0..16 {
+            text.push_str(&format!(
+                "  @clip take{start} [{start}q - {}q] | sample: \"same.wav\", source_range: [{start}ms - {}ms], speed: 2, keep_pitch: false\n",
+                start + 1, start + 100,
+            ));
+        }
+        let project = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
+        // One input at a time can spill. Retaining the input of every planned
+        // stretch across preflight would exceed the scratch budget.
+        let cache = MediaCache::new(Some(dir.path().join("cache")), 16 << 10, 128 << 10);
+        let load = |derived| {
+            ClipLanes::load_with_caches(&cache, derived, &project, 48_000, Some(dir.path()))
+        };
+        let too_small = DerivedCache::new(None, 1024, 0);
+        assert!(
+            load(&too_small)
+                .err()
+                .unwrap()
+                .contains("derived-media budget")
+        );
+        assert_eq!(cache.stats().resamples, 0);
+        assert_eq!(too_small.stats().bakes, 0);
+        let derived = DerivedCache::new(Some(dir.path().join("derived")), 16 << 10, 4 << 20);
+        let lanes = load(&derived).unwrap();
+        assert_eq!(lanes.len(), 16);
+        assert_eq!(cache.stats().resamples, 16);
+        assert_eq!(derived.stats().bakes, 16);
+        assert!(cache.decoded(&path).unwrap().spooled_bytes() <= 128 << 10);
+    }
+
+    #[test]
+    fn authored_sample_spooled_selection_and_reverse_precede_rate_conversion() {
+        use oc_dsl::{ast::AudioSourceSlice, authored::SourceRange, units::ExactDecimal};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        write_wav_at(&path, 44_100, 34_567);
+        let cache = MediaCache::new(Some(dir.path().join("cache")), 32 << 10, 8 << 20);
+        let entry = cache.decoded(&path).unwrap();
+        assert!(matches!(entry.pcm, ClipPcm::Spooled(_)));
+        let quality = ResampleQuality::PRESERVED;
+        for (ms, reverse) in [(1, true), (1, false), (2, true), (1, true)] {
+            let slice = AudioSourceSlice {
+                range: Some(SourceRange {
+                    start: ExactDecimal::new(ms, 3).unwrap(),
+                    end: ExactDecimal::new(701, 3).unwrap(),
+                }),
+                reverse,
+            };
+            // A sample whose timestamp is just before the exclusive end belongs
+            // to the source. A sample just before the start does not.
+            let start = if ms == 1 { 45 } else { 89 };
+            let mut raw = entry.read_window(start..30_915).unwrap();
+            if reverse {
+                raw.as_chunks_mut::<2>().0.reverse();
+            }
+            let read = |rate| {
+                cache
+                    .playback_with_key(&path, rate, quality, Some(slice), Default::default())
+                    .unwrap()
+                    .1
+            };
+            let native = read(44_100);
+            assert!(!native.is_resident());
+            assert!(native.window(1999..8096).unwrap() == raw[1999 * 2..8096 * 2]);
+            let output = read(48_000);
+            let reference = crate::resample::resample(&raw, 44_100, 48_000, quality).unwrap();
+            assert!(output.window(0..output.frames()).unwrap() == reference);
+        }
+        assert_eq!(cache.stats().resamples, 3);
+    }
+
+    #[test]
     fn spooled_decode_peaks_and_mixed_rate_windows_match_resident_media() {
         let dir = tempfile::tempdir().unwrap();
         let media = dir.path().join("source.wav");
@@ -1118,6 +1336,7 @@ mod tests {
                 &media,
                 48_000,
                 ResampleQuality::PRESERVED,
+                None,
                 ClipCancellation::default(),
             )
             .unwrap();

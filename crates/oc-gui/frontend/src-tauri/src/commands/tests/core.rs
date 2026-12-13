@@ -1162,6 +1162,7 @@ fn audio_clip_project() -> crate::state::AppStateInner {
     inner
         .project
         .add_audio_clip(ast::AudioClip {
+            source_slice: None,
             name: "hit".into(),
             track: "tape".into(),
             playlist_lane: None,
