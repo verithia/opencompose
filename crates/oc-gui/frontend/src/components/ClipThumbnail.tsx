@@ -1,7 +1,8 @@
 import { createEffect, createMemo, createUniqueId, onCleanup, For, Show } from "solid-js";
 import { loadPeaks, peakGeneration, peaksFor, peaksMissing } from "../stores/audioPeaks";
-import { pitchToMidi, type AutomationPoint, type BarBeat, type Pitch } from "../types/project";
+import { pitchToMidi, type AutomationPoint, type BarBeat } from "../types/project";
 import { lanePolyline, valueToY } from "../utils/automationRow";
+import { fixedStep, timedSounds, type Score, type Step } from "../utils/clipMusic";
 import type { Sample } from "../utils/clipInfo";
 import { clipPosition, clipSeconds, seconds, type ClipRowPlacement, type Decimal } from "../utils/clipRows";
 import type { ProjectClock } from "../utils/projectClock";
@@ -21,42 +22,22 @@ interface Props {
   clock: ProjectClock;
 }
 
-type Fraction = { num: number; den: number };
-type Step = "Follow" | { Fixed: Fraction };
-type Event = {
-  position?: unknown;
-  kind: {
-    Notes?: { pitches: Pitch[]; performance: { duration?: Fraction } };
-    Hits?: { pads: string[]; performance: { duration?: Fraction } };
-    Rest?: { duration?: Fraction };
-  };
-};
-type Instrument = { step?: Step; instruments?: { events: Event[]; transpose?: { semitones: number } }[] };
 type Point = Omit<AutomationPoint, "value"> & { value: { Level?: { Db?: number; Percent?: number }; [key: string]: unknown } };
 type Automation = { step?: Step; points?: Point[] };
 const width = 192;
 const height = 32;
-const quarters = (q?: Fraction) => q?.den ? q.num / q.den : 1;
-const fixedStep = (step?: Step) => step && step !== "Follow" ? quarters(step.Fixed) : undefined;
-
 type Mark = { x: number; end: number; pitch?: number; pad?: number };
 type Stroke = { d: string; color: string };
 
-function notePaths(data: Instrument, props: Props, span: number): Stroke[] {
-  const step = fixedStep(data.step);
+function notePaths(data: Score, props: Props, span: number): Stroke[] {
   let low = Infinity, high = -Infinity, padCount = 0;
   const parts = (data.instruments ?? []).map((instrument, index) => {
     const notes: Mark[] = [];
     const pads = new Map<string, number>();
-    let cursor = 0;
-    for (const { position, kind } of instrument.events) {
-      const sound = kind.Notes ?? kind.Hits;
-      const start = position == null ? cursor : clipPosition(position, props.clock, props.start - props.offset);
-      const duration = sound || kind.Rest ? quarters(sound?.performance.duration ?? kind.Rest?.duration) : 0;
-      cursor = start + (step ?? duration);
+    for (const { sound, start, duration } of timedSounds(instrument, data.step, props.clock, props.start - props.offset)) {
       const x = Math.max(0, start - props.offset);
       const end = Math.min(span, start + duration - props.offset);
-      if (!sound || end <= x) continue;
+      if (end <= x) continue;
       if ("pitches" in sound) {
         for (const p of sound.pitches) {
           const pitch = pitchToMidi(p) + (instrument.transpose?.semitones ?? 0);
@@ -230,7 +211,7 @@ export function ClipThumbnail(props: Props) {
     const { placement, clock } = props;
     const cached = placement && paths.get(placement);
     if (cached?.clock === clock) return cached.strokes;
-    const strokes = props.kind === "notes" ? notePaths(props.data as Instrument, props, span)
+    const strokes = props.kind === "notes" ? notePaths(props.data as Score, props, span)
       : [{ d: automationPath(props.data as Automation, props, span), color: "currentColor" }].filter(s => s.d);
     if (placement) paths.set(placement, { clock, strokes });
     return strokes;

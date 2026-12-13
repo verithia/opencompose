@@ -1,3 +1,4 @@
+import { clipEditorCopy } from "./clipEditorCopy";
 import { guideCopy } from "./guideCopy";
 import {
  presetCopy } from "./presetCopy";
@@ -86,6 +87,7 @@ export const en = {
   ...presetCopy.en,
   ...synthCopyEn,
   ...toolResultCopy.en,
+  ...clipEditorCopy.en,
   ...guideCopy.en,
   "mixer.channel": "Channel",
   "mixer.outputPortsUnreadable": "The plugin's output list could not be read.",

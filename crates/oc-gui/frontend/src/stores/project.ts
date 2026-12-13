@@ -204,6 +204,11 @@ let patchLoadSeq = 0;
 let trackPresetSeq = 0;
 
 const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
+// A dock change can unmount the editor. Keep only the local identities,
+// never a reference to its old document or to a rendered track.
+const [selectedClipPart, setSelectedClipPart] = createSignal<{
+  clip: number; placement: number; part: number; name: string; output?: string;
+}>();
 const [selectedTrackIndex, setSelectedTrackIndex] = createSignal<number | null>(null);
 const [selectedPresetNameValue, setSelectedPresetName] = createSignal<string | null>(null);
 const selectedPresetName = () => {
@@ -452,10 +457,13 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     const tracks = snap.authored?.project.tracks ?? [];
     const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
     if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
+      setSelectedClipPart(undefined);
       setSelectedPlacementId(firstPlacement);
     } else if (origin !== "placementEdit" && snap.dsl_source !== dslSource()) {
+      setSelectedClipPart(undefined);
       setSelectedPlacementId(null);
     } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
+      setSelectedClipPart(undefined);
       setSelectedPlacementId(firstPlacement);
     }
     if (replacing || snap.file_path !== filePath()) resetPeaks();
@@ -2057,6 +2065,7 @@ export const store = {
   selectedTrack,
   selectedPresetName,
   selectedPlacementId,
+  selectedClipPart,
   selectedPatternName,
   selectedPattern,
   editorSelection,
@@ -2248,6 +2257,7 @@ export const store = {
   restoreFromRecovery,
   setSelectedTrackIndex,
   setSelectedPlacementId,
+  setSelectedClipPart,
   setSelectedPresetName,
   setSelectedPatternName,
   setEditorSelection,

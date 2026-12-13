@@ -1,0 +1,217 @@
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { pluginFormatLabel } from "../devices/labels";
+import { i18n } from "../stores/i18n";
+import { store } from "../stores/project";
+import { clipInfo, destination, level, port, positionLabel, routes } from "../utils/clipInfo";
+import { outputs, outputEffects, portKey, type Mix, type Output, type Part, type Preset, type Score, type Send } from "../utils/clipMusic";
+import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
+import { projectClock } from "../utils/projectClock";
+import { ClipRoll } from "./ClipRoll";
+import { showClipSource } from "./ClipTimeline";
+import { useTooltip } from "./Tooltip";
+import "./ClipEditor.css";
+
+const t = i18n.t;
+type Use = { row: ClipRow; item: ClipRowPlacement; color: string };
+
+function sourceName(preset?: Preset) {
+  if (preset?.source.Kit) return t("preset.drumkit");
+  const device = preset?.source.Device;
+  if (!device) return "";
+  const format = device.kind === "Builtin" ? t("preset.builtin") : device.kind === "Sample" ? t("preset.sample")
+    : device.kind === "Soundfont" ? "SoundFont" : pluginFormatLabel(device.kind);
+  const source = device.plugin ?? device.file;
+  const name = source === "builtin.open_synth" ? "OpenSynth" : source === "builtin.drumkit" ? t("preset.drumkit") : source;
+  return [format, name, device.program == null ? "" : "#" + device.program].filter(Boolean).join(" · ");
+}
+
+const portName = (output: Output) => portKey(output.selector) === "out1" ? t("clipEditor.main") : port(output.selector);
+const sends = (mix: Mix): Send[] => !mix.routes || mix.routes === "Omitted" ? [{ destination: "Master" }] : mix.routes.Explicit;
+const pan = (value: number) => t("routing.pan") + " " + Number(value.toFixed(3));
+function sendText(send: Send) {
+  const tap = t(send.tap === "pre" ? "routing.pre" : send.tap === "pre_fx" ? "clipEditor.preFx" : "routing.post");
+  return [send.name, destination(send.destination), send.scope?.kind === "placement" ? send.scope.name : "",
+    level(send.level), send.pan != null ? pan(send.pan) : "", tap].filter(Boolean).join(" · ");
+}
+
+function navigate(event: KeyboardEvent & { currentTarget: HTMLElement }) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button"));
+  const index = buttons.indexOf(event.target as HTMLButtonElement);
+  const next = event.key === "ArrowDown" ? index + 1 : event.key === "ArrowUp" ? index - 1
+    : event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : undefined;
+  if (index < 0 || next == null) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const target = buttons[(next + buttons.length) % buttons.length];
+  target.focus();
+  target.click();
+}
+
+function OutputMix(props: { output: Output; preset?: Preset }) {
+  const chain = createMemo(() => outputEffects(props.preset, props.output.selector));
+  return <div class="ce-mix">
+    <Show when={props.output.mix.pan != null}><div>{pan(props.output.mix.pan!)}</div></Show>
+    <strong>{t("clip.info.effects")}</strong>
+    <div>{chain().join(" → ") || t("effects.empty")}</div>
+    <strong>{t("clipEditor.routes")}</strong>
+    <For each={sends(props.output.mix)} fallback={<div>{t("clipEditor.disconnected")}</div>}>
+      {send => <div>{sendText(send)}</div>}
+    </For>
+  </div>;
+}
+
+export function ClipEditor() {
+  const clock = createMemo(() => projectClock(store.project.properties));
+  const project = () => store.authored()?.project as { presets?: Preset[]; clips?: { id: number }[] } | undefined;
+  const presets = createMemo(() => new Map(project()?.presets?.map(preset => [preset.name, preset])));
+  const catalogue = createMemo(() => {
+    const clips = new Map<number, Use[]>(), placements = new Map<number, Use>();
+    store.authoredRows().forEach((row, i) => {
+      for (const item of row.placements) {
+        const use = { row, item, color: item.color ?? row.color ?? "var(--track-color-" + i % 8 + ")" };
+        placements.set(item.id, use);
+        if (!clips.has(item.clipId)) clips.set(item.clipId, []);
+        clips.get(item.clipId)!.push(use);
+      }
+    });
+    const ordered = new Set([...(project()?.clips ?? []).map(c => c.id), ...clips.keys()]);
+    return { clips, placements, ids: [...ordered].filter(id => clips.has(id)) };
+  });
+  const current = createMemo(() => catalogue().placements.get(store.selectedPlacementId()!));
+  const item = () => current()?.item;
+  const uses = () => catalogue().clips.get(item()?.clipId!) ?? [];
+  const score = createMemo(() => item()?.kind === "notes" ? item()!.data as Score : undefined);
+  const instruments = createMemo(() => (score()?.instruments ?? []).map(part => ({
+    part, preset: presets().get(part.preset), ports: outputs(score()!, part),
+  })));
+  const saved = store.selectedClipPart;
+  const selected = createMemo(() => {
+    const pick = saved(), parts = instruments();
+    if (!pick) return parts[0];
+    if (pick.clip === item()?.clipId) return parts.find(p => p.part.id === pick.part) ?? parts[0];
+    // Make unique preserves the placement and local instrument names but allocates new IDs.
+    if (pick.placement === item()?.id) return parts.find(p => p.part.name === pick.name) ?? parts[0];
+    return parts[0];
+  });
+  const output = createMemo(() => {
+    const pick = saved(), voice = selected();
+    if (!voice) return;
+    const same = (pick?.clip === item()?.clipId && pick?.part === voice.part.id) ||
+      (pick?.placement === item()?.id && pick?.name === voice.part.name);
+    return (same && voice.ports.find(p => portKey(p.selector) === pick?.output)) || voice.ports[0];
+  });
+  const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
+  let editor!: HTMLDivElement;
+  function selectPart(part: Part, output?: Output) {
+    store.setSelectedClipPart({ clip: item()!.clipId, placement: item()!.id,
+      part: part.id, name: part.name, output: output && portKey(output.selector) });
+  }
+  function show(id: number) {
+    store.setSelectedPlacementId(id);
+    window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id } }));
+  }
+  const useLabel = (use: Use) => [use.row.name, use.item.label, positionLabel(clock(), use.item.start)].join(" · ");
+  createEffect(() => {
+    const pick = saved(), voice = selected(), out = output();
+    if (voice && out && (pick?.placement !== item()?.id || pick?.clip !== item()?.clipId ||
+      pick?.part !== voice.part.id || pick?.name !== voice.part.name || pick?.output !== portKey(out.selector)))
+      selectPart(voice.part, out);
+  });
+  createEffect(() => {
+    if (!item()) setColumn("clips");
+    else if (!score() && column() !== "clips") setColumn("roll");
+    column();
+    selected();
+    output();
+    // Only scroll the list itself. Scrolling the window can hide the timeline.
+    for (const button of editor.querySelectorAll<HTMLElement>(".ce-list button[aria-pressed=true]")) {
+      const list = button.closest<HTMLElement>(".ce-list")!;
+      const y = button.getBoundingClientRect().top - list.getBoundingClientRect().top;
+      if (y < 0 || y + button.offsetHeight > list.clientHeight) list.scrollTop += y - list.clientHeight / 2;
+    }
+  });
+
+  return <div ref={editor} class="clip-editor" data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}
+    onFocus={event => { if (event.target === editor && item()) setColumn("roll"); }}>
+    <div class="ce-heading">
+      <Show when={item()} fallback={<span>{t("clipEditor.empty")}</span>}>{p => <>
+        <strong title={p().clipName}>{p().clipName}</strong>
+        <span>{p().shared ? t("clipEditor.shared") + " · " + t("clipEditor.uses", { n: uses().length }) : t("clipEditor.single")}</span>
+        <Show when={uses().length > 1} fallback={<span>{useLabel(current()!)}</span>}>
+          <select aria-label={t("dsl.placement")} value={p().id} onChange={e => show(Number(e.currentTarget.value))}>
+            <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
+          </select>
+        </Show>
+        <Show when={selected()}>{voice => <span class="ce-active">{voice().part.name} · {portName(output()!)}</span>}</Show>
+      </>}</Show>
+      <button type="button" onClick={showClipSource}>{t("arrangement.editSource")}</button>
+    </div>
+    <div class="ce-switch">
+      <button aria-pressed={column() === "clips"} onClick={() => setColumn("clips")}>{t("panel.clips")}</button>
+      <Show when={score()}>
+        <button aria-pressed={column() === "parts"} onClick={() => setColumn("parts")}>{t("clipEditor.instrument")}</button>
+        <button aria-pressed={column() === "outputs"} onClick={() => setColumn("outputs")}>{t("clipEditor.output")}</button>
+      </Show>
+      <Show when={item()}><button aria-pressed={column() === "roll"} onClick={() => setColumn("roll")}>{t("clipEditor.source")}</button></Show>
+    </div>
+    <div class="ce-body" classList={{ "ce-media": !score() }}>
+      <section class="ce-clips" aria-label={t("clipEditor.placed")}>
+        <header>{t("clipEditor.placed")} · {catalogue().ids.length}</header>
+        <div class="ce-list" onKeyDown={navigate}>
+          <For each={catalogue().ids}>{(id, index) => {
+            const use = () => catalogue().clips.get(id)![0];
+            const active = () => item()?.clipId === id;
+            return <button type="button" aria-pressed={active()} tabIndex={active() || (!item() && index() === 0) ? 0 : -1}
+              style={{ "--ce-ink": use().color }} onClick={() => show(active() ? item()!.id : use().item.id)}
+              title={use().item.clipName + " · " + useLabel(use())}>{use().item.clipName}</button>;
+          }}</For>
+        </div>
+      </section>
+      <Show when={score()} fallback={
+        <div class="ce-details">
+          <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length) : []}>{detail =>
+            <div><strong>{detail.label}</strong> {detail.value}</div>
+          }</For>
+        </div>
+      }>
+        <section class="ce-parts" aria-label={t("clipEditor.instrument")}>
+          <header>{t("clipEditor.instrumentCount", { n: instruments().length })}</header>
+          <div class="ce-list" onKeyDown={navigate}>
+            <For each={instruments()}>{voice => {
+              const active = () => selected() === voice;
+              const source = () => sourceName(voice.preset);
+              return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
+                onClick={() => { if (!active()) selectPart(voice.part); }}
+                {...useTooltip(() => ({ title: voice.part.name, subtitle: voice.part.preset + " · " + source(),
+                  rows: voice.ports.map(out => ({ label: portName(out), value: [level(out.mix.gain),
+                    outputEffects(voice.preset, out.selector).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) }))}>
+                <strong>{voice.part.name}</strong>
+                <span>{[voice.part.preset, source()].filter(Boolean).join(" · ")}</span>
+                <Show when={voice.ports.length > 1}><small>{t("clipEditor.outputs", { n: voice.ports.length })}</small></Show>
+              </button>;
+            }}</For>
+          </div>
+        </section>
+        <section class="ce-outputs" aria-label={t("clipEditor.output")}>
+          <header>{t("clipEditor.output")}</header>
+          <Show when={(selected()?.ports.length ?? 0) > 1} fallback={
+            <Show when={output()}>{out => <div class="ce-single">{portName(out())} · {level(out().mix.gain)}</div>}</Show>
+          }>
+            <div class="ce-list" onKeyDown={navigate}>
+              <For each={selected()?.ports}>{out =>
+                <button type="button" aria-pressed={output() === out} tabIndex={output() === out ? 0 : -1}
+                  title={portName(out)} onClick={() => selectPart(selected()!.part, out)}>
+                  <span>{portName(out)}</span><span>{level(out.mix.gain)}</span>
+                </button>
+              }</For>
+            </div>
+          </Show>
+          <Show when={output()}>{out => <OutputMix output={out()} preset={selected()?.preset} />}</Show>
+        </section>
+        <Show when={selected()}>{voice => <ClipRoll part={voice().part} preset={voice().preset} step={score()?.step}
+          clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
+      </Show>
+    </div>
+  </div>;
+}

@@ -26,6 +26,7 @@ import { WindowResizeEdges } from "./components/WindowControls";
 import { BuildProgressChip } from "./components/BuildProgressChip";
 import { Toolbar } from "./components/Toolbar";
 import { ClipTimeline, showClipSource } from "./components/ClipTimeline";
+import { ClipEditor } from "./components/ClipEditor";
 import { Timeline } from "./components/Timeline";
 import { Mixer } from "./components/Mixer";
 import { DslEditor } from "./components/DslEditor";
@@ -157,7 +158,8 @@ export default function App() {
     return i18n.t("transport.stop");
   });
 
-  const panelLabel = (id: PanelId) => i18n.t(`panel.${id}` as Parameters<typeof i18n.t>[0]);
+  const panelLabel = (id: PanelId) => store.authored() && id === "clips" ? i18n.t("clipEditor.title")
+    : i18n.t(`panel.${id}` as Parameters<typeof i18n.t>[0]);
 
   // Keep the Space target visible: the status bar names what the next press hits.
   const spaceTarget = createMemo(() => {
@@ -526,7 +528,8 @@ export default function App() {
             >
               {/* Tab strip header */}
               <div class="bottom-panel-tabs">
-                <For each={store.authored() ? BOTTOM_MODES.filter(id => id === "history" || id === panelStore.bottomMode()) : BOTTOM_MODES}>
+                <For each={store.authored() ? BOTTOM_MODES.filter(id => id === "history" ||
+                  (id === "clips" && !panelStore.getFloating(id)) || id === panelStore.bottomMode()) : BOTTOM_MODES}>
                   {(mode) => {
                     // Don't show "detail" in the tab strip — it's opened by interaction only
                     if (mode === "detail") return null;
@@ -722,7 +725,7 @@ export default function App() {
         <For each={panelStore.floatingPanels}>
           {(fp) => (
             <FloatingPanel panel={{
-              id: fp.id, mode: "floating",
+              id: fp.id, mode: "floating", label: panelLabel(fp.id),
               x: fp.x, y: fp.y, width: fp.width, height: fp.height,
               minimized: fp.minimized, zIndex: fp.zIndex,
             }}>
@@ -834,6 +837,7 @@ export default function App() {
 function BottomPanelContent(props: { mode: BottomMode }) {
   return (
     <Switch>
+      <Match when={store.authored() && props.mode === "clips"}><ClipEditor /></Match>
       <Match when={store.authored() && props.mode !== "history"}>
         <div class="clip-empty">
           {i18n.t("arrangement.scoreOnly")}

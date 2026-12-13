@@ -207,3 +207,43 @@ it("uses authored counts and keeps playback limitations visible beside an editab
   expect(root.container.querySelector(".dsl-textarea")).toBeVisible();
   panelStore.closeSidebar();
 });
+
+it("opens one authored clip editor from the timeline and restores a minimized floating editor", async () => {
+  const snapshot = {
+    ...makeSnapshot(), authored: {
+      project: {
+        tracks: [{ id: 12, name: "Keyboard", placements: [{
+          id: 7, pass: { start: { bar: 1, beat: 1, subdivision: 0 }, end: { bar: 2, beat: 1, subdivision: 0 } },
+          content: { Inline: { id: 14, name: "Solo", content: { Instrument: { instruments: [{
+            id: 5, name: "Upper", preset: "Bells", events: [],
+          }] } } } },
+        }] }],
+        buses: [],
+      },
+      playback_gap: null,
+    },
+  };
+  invokeMock.mockImplementation(async cmd => {
+    if (cmd === "take_startup_project") return null;
+    if (cmd === "scan_plugins") return [];
+    return snapshot;
+  });
+  const root = render(() => <App />);
+  try {
+    const placement = await root.findByRole("button", { name: "Solo" });
+    fireEvent.dblClick(placement);
+    const editor = root.getByRole("region", { name: i18n.t("clipEditor.title") });
+    expect(editor.closest(".split-bottom")).not.toBeNull();
+    expect(editor).toHaveFocus();
+    expect(editor).toHaveTextContent("Upper");
+    panelStore.detachPanel("clips");
+    panelStore.toggleMinimize("clips");
+    fireEvent.keyDown(placement, { key: "Enter" });
+    expect(root.getAllByRole("region", { name: i18n.t("clipEditor.title") })).toHaveLength(1);
+    expect(root.container.querySelector(".floating-panel-content .clip-editor")).toHaveFocus();
+    expect(panelStore.bottomMode()).toBeNull();
+  } finally {
+    panelStore.closePanel("clips");
+    panelStore.closeBottom();
+  }
+});

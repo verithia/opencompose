@@ -102,7 +102,7 @@ export function ClipTimeline() {
   });
   const button = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]');
   const focus = (id: number) => button(id)?.focus({ preventScroll: true });
-  function reveal(row: ClipRow, p: ClipRowPlacement) {
+  function reveal(row: ClipRow, p: ClipRowPlacement, takeFocus = true) {
     store.setSelectedPlacementId(p.id);
     const x = p.start * scale();
     if (x < viewport.scrollLeft || x >= viewport.scrollLeft + available())
@@ -114,7 +114,7 @@ export function ClipTimeline() {
         viewport.scrollTop = Math.max(0, top - band.offsetHeight);
     }
     measure();
-    focus(p.id);
+    if (takeFocus) focus(p.id);
   }
   // The bottom editor animates open. A result visible before the split
   // can slide underneath it. Only follow a row that was already visible,
@@ -293,6 +293,7 @@ export function ClipTimeline() {
       : v.start <= at(x) && v.end > at(x));
     const items: ContextMenuItem[] = [
       { type: "heading", label: p.label },
+      { label: t("clipEditor.open"), onSelect: () => { if (current()) showClipEditor(p.id); } },
       { label: t("arrangement.seek"), onSelect: () => { if (current()) void store.seek(p.start); } },
       { label: t("dsl.move"), disabled: blocked(), onSelect: () => {
         if (current()) setPrompt({ placement: p, track: row.id, unique: false });
@@ -325,15 +326,30 @@ export function ClipTimeline() {
     // Register after the shared observer so both read scrollLeft before any writes.
     const scrolled = () => scroll();
     viewport.addEventListener("scroll", scrolled, { passive: true });
+    const fromEditor = (event: Event) => {
+      const id = (event as CustomEvent<{id: number}>).detail?.id;
+      if (id !== store.selectedPlacementId()) return;
+      for (const row of rows()) {
+        const p = row.placements.find(p => p.id === id);
+        if (p) { reveal(row, p, false); break; }
+      }
+    };
+    window.addEventListener("oc:reveal-placement", fromEditor);
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resizeViewport) : null;
     observer?.observe(viewport);
     const commands = [
+      registerCommand("view.toggleClips", () => {
+        if (!panelStore.getFloating("clips")) return false;
+        panelStore.toggleMinimize("clips");
+        panelStore.bringToFront("clips");
+      }),
       registerCommand("view.zoomIn", () => zoom(1.5)),
       registerCommand("view.zoomOut", () => zoom(1/1.5)),
       registerCommand("view.zoomToFit", fit),
       registerCommand("view.followPlayhead", () => { setFollow(v => !v); }),
     ];
     onCleanup(() => {
+      window.removeEventListener("oc:reveal-placement", fromEditor);
       cancel?.();
       viewport.removeEventListener("scroll", scrolled);
       observer?.disconnect();
@@ -414,8 +430,13 @@ export function ClipTimeline() {
                   onFocus={() => setFocused(p)}
                   onPointerDown={e => gesture(e, row, p)}
                   onClick={() => store.setSelectedPlacementId(p.id)}
-                  onDblClick={() => { store.setSelectedPlacementId(p.id); showClipSource(); }}
+                  onDblClick={() => showClipEditor(p.id)}
                   onKeyDown={e => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      showClipEditor(p.id);
+                    }
                     if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row, p);
                   }}
                   onContextMenu={e => context(e, row, p)}
@@ -473,6 +494,17 @@ export function ClipTimeline() {
         }} />;
     }}</Show>
   </div>;
+}
+
+function showClipEditor(id: number) {
+  store.setSelectedPlacementId(id);
+  const floating = panelStore.getFloating("clips");
+  if (floating) {
+    if (floating.minimized) panelStore.toggleMinimize("clips");
+    panelStore.bringToFront("clips");
+  } else panelStore.openBottom("clips");
+  const editor = document.querySelector<HTMLElement>(".clip-editor");
+  editor?.focus({ preventScroll: true });
 }
 
 export function showClipSource() {
