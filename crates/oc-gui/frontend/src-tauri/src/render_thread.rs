@@ -524,8 +524,13 @@ fn fade_closed_loop_pass(
 #[derive(Default)]
 struct WorkerReport {
     queued: usize,
-    error: Option<String>,
+    error: Option<WorkerFailure>,
     interrupted: Option<InterruptedRun>,
+}
+
+enum WorkerFailure {
+    LoopRewind(String),
+    Other(String),
 }
 
 struct InterruptedRun {
@@ -538,7 +543,11 @@ impl WorkerReport {
         if self.queued != 0 {
             return None;
         }
-        self.error.clone()
+        match self.error.as_ref()? {
+            WorkerFailure::LoopRewind(reason) | WorkerFailure::Other(reason) => {
+                Some(reason.clone())
+            }
+        }
     }
 }
 
@@ -1080,7 +1089,7 @@ impl RenderThreadHandle {
             // A queued edit may recover the graph before the worker reaches
             // this Play. A rejected Play still reports the fault after its ack.
             if let Some(request) = pending_play
-                && report.interrupted.is_some()
+                && matches!(report.error, Some(WorkerFailure::LoopRewind(_)))
                 && self.playback.position_applied.load(Ordering::Acquire) < request
             {
                 return None;
@@ -3575,11 +3584,17 @@ fn discard_failed_graph(
     playback.meters.set_unavailable(error.clone());
     // A transport poll must see the failure and its run identity together.
     let mut report = playback.worker_report.lock().unwrap();
-    report.interrupted = interrupted_run.map(|run| InterruptedRun {
-        run,
-        reason: error.clone(),
+    report.error = Some(if let Some(run) = interrupted_run {
+        report.interrupted = Some(InterruptedRun {
+            run,
+            reason: error.clone(),
+        });
+        WorkerFailure::LoopRewind(error)
+    } else {
+        // Further edits replace the load diagnostic. Only the transport
+        // consumes the interruption of the run that lost its graph.
+        WorkerFailure::Other(error)
     });
-    report.error = Some(error);
     invalidate_playback_buffer(playback);
 }
 
@@ -3727,7 +3742,7 @@ fn render_loop(
             state.warm_fill = false;
             playback.warm_state.store(WARM_IDLE, Ordering::Release);
             playback.active.store(false, Ordering::Release);
-            playback.worker_report.lock().unwrap().error = Some(error);
+            playback.worker_report.lock().unwrap().error = Some(WorkerFailure::Other(error));
         }
         // Check for commands (non-blocking when playing, blocking when idle)
         let cmd = if state.playing

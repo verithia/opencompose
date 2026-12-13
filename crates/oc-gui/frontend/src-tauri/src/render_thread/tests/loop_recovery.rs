@@ -445,3 +445,60 @@ fn failed_fallback_reports_its_own_error_even_with_play_pending() {
     assert_eq!(handle.poll_transport_error(Some(pending)), Some(expected));
     dispatch.send(()).unwrap();
 }
+
+#[test]
+fn repeated_edits_keep_the_interrupted_run_until_transport_polls() {
+    fn mixer(project: Project) -> RenderCommand {
+        RenderCommand::MixerChanged {
+            project: Box::new(project),
+            soundfont_path: PathBuf::new(),
+            requested_ns: crate::first_block::now_ns(),
+        }
+    }
+
+    fn chain(project: Project) -> RenderCommand {
+        RenderCommand::ChainChanged {
+            project: Box::new(project),
+            soundfont_path: PathBuf::new(),
+        }
+    }
+
+    let edits: [fn(Project) -> RenderCommand; 3] = [load, mixer, chain];
+    for edit in edits {
+        let (mut audio, resume) = live_audio_at_rewind();
+        let handle = audio.render_thread.as_ref().unwrap();
+        let mut invalid = tone_project();
+        invalid.properties.tempo = 0.0;
+        let error = ProjectClock::new(&invalid.properties).unwrap_err();
+        handle.send(edit(invalid));
+        let (failed, retry) = barrier(handle);
+        resume.send(()).unwrap();
+        failed.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(handle.load_error(), Some(error));
+        assert!(!handle.playback.project_loaded.load(Ordering::Acquire));
+
+        // The edit recovers the graph before the next transport poll.
+        let project = seek_callback_fixture();
+        let clock = ProjectClock::new(&project.properties).unwrap();
+        handle.send(edit(project.clone()));
+        let (loaded, finish) = barrier(handle);
+        retry.send(()).unwrap();
+        loaded.recv_timeout(TIMEOUT).unwrap();
+        assert!(handle.playback.project_loaded.load(Ordering::Acquire));
+        assert!(handle.load_error().is_none());
+        assert!(!handle.playback.active.load(Ordering::Acquire));
+        let frame = handle.playback.timeline_frames();
+        exact_seek_preroll(handle);
+        let stopped = audio.transport_snapshot(&clock).unwrap();
+        assert!(!stopped.playing && !stopped.starting && stopped.status.is_some());
+
+        audio.play(&project, &mut Default::default()).unwrap();
+        finish.send(()).unwrap();
+        assert_eq!(
+            consume_first_audible(audio.render_thread.as_ref().unwrap()),
+            expected_seek_block(frame)
+        );
+        let playing = audio.transport_snapshot(&clock).unwrap();
+        assert!(playing.playing && !playing.starting && playing.status.is_none());
+    }
+}
