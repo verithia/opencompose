@@ -363,23 +363,71 @@ fn restore_backup(parked: tempfile::TempPath, path: &Path) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(unix)]
+fn backup_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    (meta.ino() != 0).then_some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn backup_identity(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: The borrowed file keeps its handle live for this synchronous
+    // call. FileIdInfo writes to an aligned FILE_ID_INFO of the supplied size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    (ok != 0 && info.VolumeSerialNumber != 0 && info.FileId.Identifier != [0; 16])
+        .then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn backup_identity(_: &std::fs::File) -> Option<()> {
+    None
+}
+
 fn withdraw_backup(path: &Path, installed: &std::fs::File, bytes: &[u8]) -> Result<(), String> {
-    let original = installed.metadata().map_err(|error| error.to_string())?;
+    use std::io::Read;
+    let identity = backup_identity(installed).ok_or("could not identify the installed backup")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let ours = |candidate: &Path| {
-        let Ok(meta) = candidate.symlink_metadata() else {
+        let Ok(file) = options.open(candidate) else {
             return false;
         };
-        if !meta.is_file() || meta.len() != original.len() || meta.len() != bytes.len() as u64 {
+        if backup_identity(&file) != Some(identity)
+            || !file
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        {
             return false;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (meta.dev(), meta.ino()) != (original.dev(), original.ino()) {
-                return false;
-            }
-        }
-        std::fs::read(candidate).is_ok_and(|current| current == bytes)
+        let mut current = Vec::with_capacity(bytes.len());
+        file.take(bytes.len() as u64 + 1)
+            .read_to_end(&mut current)
+            .is_ok()
+            && current == bytes
     };
     // Recheck the entry after moving it aside. A replacement between the
     // first check and the rename belongs to its writer and must survive.
@@ -470,24 +518,32 @@ fn record(_line: String) {}
 mod backup_tests {
     #[test]
     fn backup_rollback_preserves_an_unrelated_writers_replacement() {
-        for replace in [false, true] {
+        for (replace, contents) in [
+            (false, b"External"),
+            (true, b"External"),
+            (true, b"Original"),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("song.ocp.bak");
+            let moved = root.path().join("moved.bak");
             std::fs::write(&path, b"Previous recovery point").unwrap();
             let result = super::with_backup(&path, b"Original", || {
                 assert_eq!(std::fs::read(&path).unwrap(), b"Original");
                 if replace {
-                    std::fs::remove_file(&path).unwrap();
+                    std::fs::rename(&path, &moved).unwrap();
                 }
-                std::fs::write(&path, b"External").unwrap();
+                std::fs::write(&path, contents).unwrap();
                 Err("failed project publication".into())
             });
             assert!(result.is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), b"External");
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+            if replace {
+                assert_eq!(std::fs::read(&moved).unwrap(), b"Original");
+            }
             let other = std::fs::read_dir(root.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
-                .find(|entry| *entry != path)
+                .find(|entry| *entry != path && *entry != moved)
                 .unwrap();
             assert_eq!(std::fs::read(other).unwrap(), b"Previous recovery point");
         }
