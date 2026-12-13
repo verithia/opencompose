@@ -667,6 +667,7 @@ fn clip_command(name: &str) -> bool {
                 | "update_clip_source"
                 | "clip_operation"
                 | "clip_clock"
+                | "clip_notes"
                 | "new_project_at"
                 | "open_file"
                 | "save_file"

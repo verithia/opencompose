@@ -1,0 +1,314 @@
+use super::*;
+use crate::state::clip_document::Candidate;
+use oc_dsl::authored::{self, ClipContent, InstrumentDefinition};
+use serde_json::{Value, json};
+
+const SONG: &str = r#"// Étude
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - x | preset: p
+    [C4 E4] q v=80 // chord
+    cc1 32 // controller
+    rest q
+    D4 q
+@track row
+  clip: line [0 - 3], name: a // first
+  clip: line [3 - 6], name: b
+"#;
+
+fn first(project: &Project) -> &InstrumentDefinition {
+    let ClipContent::Instrument(clip) = &project.definitions().next().unwrap().content else {
+        panic!()
+    };
+    &clip.instruments[0]
+}
+
+fn run(
+    project: Project,
+    source: &str,
+    scope: Scope,
+    change: Value,
+) -> Result<Option<Candidate>, Issue> {
+    let request = NoteRequest {
+        placement_id: project.tracks[0].placements[0].id,
+        instrument_id: first(&project).id,
+        scope,
+        change: serde_json::from_value(change).unwrap(),
+    };
+    clip_scoped::stage(
+        project,
+        source,
+        request.placement_id,
+        scope,
+        move |doc, id, ids| request.apply(doc, id, ids),
+    )
+}
+
+#[test]
+fn linked_member_keeps_expression_and_sequential_controller_at_its_old_onset() {
+    let source = SONG
+        .replace(
+            "v=80",
+            "mf v=80 articulation=legato expression={dynamics: mf->p} ch=7",
+        )
+        .replace('\n', "\r\n");
+    let doc = authored::parse(&source).unwrap();
+    let old = first(&doc).events.clone();
+    let updated = run(
+        doc,
+        &source,
+        Scope::Linked,
+        json!({
+            "action":"update", "member":1, "event_id":old[0].id, "pitch":65,
+            "velocity":101, "start":"1/3q", "duration":"1/3q"
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(updated.document.project.clips.len(), 1);
+    let new = &first(&updated.document.project).events;
+    assert_eq!(new[0].id, old[0].id);
+    assert_eq!(new[0].channel, old[0].channel);
+    assert_eq!(new[0].position, Some(position("1/3q").unwrap()));
+    assert_eq!(new[1].kind, old[1].kind);
+    assert_eq!(
+        new[1].position,
+        Some(Position::from_quarters(Rational::from_i128(1)))
+    );
+    assert_eq!(new[2..], old[2..]);
+    let EventKind::Notes {
+        pitches,
+        performance,
+    } = &new[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(
+        pitches.iter().map(Pitch::to_midi).collect::<Vec<_>>(),
+        [60, 65]
+    );
+    let EventKind::Notes {
+        performance: mut expected,
+        ..
+    } = old[0].kind.clone()
+    else {
+        panic!()
+    };
+    expected.velocity = Some(101);
+    expected.duration = Some(gate("1/3q").unwrap());
+    assert_eq!(performance, &expected);
+    assert!(updated.source.contains("// chord\r\n"));
+    assert!(
+        updated
+            .source
+            .contains("cc1 32 // controller\r\n    rest q\r\n    D4 q\r\n")
+    );
+}
+
+#[test]
+fn one_occurrence_is_one_undo_and_stale_snapshots_cannot_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let song = SONG.replace("    cc1 32 // controller\n", "");
+    let snap = crate::commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Song.ocp"),
+        Candidate::parse(song.clone()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let base = |epoch| {
+        serde_json::from_value::<Base>(json!({
+            "document_start":snap.document_start, "revision":snap.revision,
+            "content_epoch":epoch, "save_epoch":snap.save_epoch
+        }))
+        .unwrap()
+    };
+    let doc = snap.authored.unwrap().project;
+    let event = first(&doc).events[0].id;
+    let edit = |v| {
+        run(
+            doc.clone(),
+            &song,
+            Scope::Occurrence,
+            json!({
+                "action":"update", "event_id":event, "member":1, "velocity":v
+            }),
+        )
+        .unwrap()
+    };
+    assert!(edit(80).is_none());
+    let next = edit(100).unwrap();
+    assert_eq!(next.document.project.clips.len(), 2);
+    assert_eq!(next.document.project.clips[0], doc.clips[0]);
+    assert_eq!(
+        next.document.project.tracks[0].placements[1],
+        doc.tracks[0].placements[1]
+    );
+    assert!(next.source.contains("[C4 E4] q v=80 // chord"));
+    assert!(next.source.contains("// first"));
+    assert!(
+        base(snap.content_epoch + 1)
+            .publish(&mut inner, edit(99), "Stale")
+            .is_err()
+    );
+    assert_eq!(inner.undo.applied_level(), 0);
+    base(snap.content_epoch)
+        .publish(&mut inner, Some(next), "Note")
+        .unwrap();
+    assert!(
+        base(snap.content_epoch)
+            .publish(&mut inner, edit(99), "Stale")
+            .is_err()
+    );
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, song);
+}
+
+#[test]
+fn inline_kit_edits_only_the_selected_pad_and_deletes_a_whole_chord() {
+    let source = r#"@kit k
+  pad tap | note: A3
+  layer tap | low: 1, high: 127, sample: "tap.wav"
+  pad hat | note: C4
+  layer hat | low: 1, high: 127, sample: "hat.wav"
+@track drums
+  @clip fill [0 - 2] | length: 2q
+    - hand | preset: k
+      [tap hat] q // pulse
+      tap q
+"#;
+    let doc = authored::parse(source).unwrap();
+    let id = first(&doc).events[0].id;
+    let updated = run(
+        doc,
+        source,
+        Scope::Occurrence,
+        json!({
+            "action":"update", "event_id":id, "member":0, "pad":"hat"
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(updated.document.project.clips.is_empty());
+    let EventKind::Hits { pads, .. } = &first(&updated.document.project).events[0].kind else {
+        panic!()
+    };
+    assert_eq!(pads, &["hat", "hat"]);
+    let deleted = run(
+        updated.document.project,
+        &updated.source,
+        Scope::Occurrence,
+        json!({"action":"delete", "event_id":id}),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(deleted.source.contains("rest 1q // pulse"));
+    let inserted = run(
+        deleted.document.project,
+        &deleted.source,
+        Scope::Occurrence,
+        json!({
+            "action":"insert", "start":"1/3q", "duration":"1/3q", "pad":"tap", "velocity":90
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    let events = &first(&inserted.document.project).events;
+    assert_eq!(events.len(), 3);
+    let added = events[2].id;
+    let removed = run(
+        inserted.document.project,
+        &inserted.source,
+        Scope::Occurrence,
+        json!({"action":"delete","event_id":added}),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(first(&removed.document.project).events.len(), 2);
+    let changed = run(
+        removed.document.project,
+        &removed.source,
+        Scope::Occurrence,
+        json!({"action":"channel", "channel":16}),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        first(&changed.document.project).midi_channel.unwrap().get(),
+        16
+    );
+}
+
+#[test]
+fn refuses_incompatible_targets_and_invalid_values() {
+    let project = authored::parse(SONG).unwrap();
+    let ids = &first(&project).events;
+    for patch in [
+        json!({"velocity":128}),
+        json!({"pitch":255}),
+        json!({"member":2}),
+        json!({"event_id":ids[1].id}),
+        json!({"event_id":ids[2].id}),
+        json!({"pad":"wrong"}),
+        json!({"start":"bad"}),
+        json!({"duration":"0q"}),
+    ] {
+        let mut change =
+            json!({"action":"update", "event_id":ids[0].id, "member":0, "velocity":90});
+        change
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(run(project.clone(), SONG, Scope::Occurrence, change).is_err());
+    }
+    assert!(serde_json::from_value::<Change>(json!({"action":"channel", "channel":17})).is_err());
+    assert!(serde_json::from_value::<Change>(json!({"action":"channel"})).is_err());
+}
+
+#[test]
+fn fixed_step_uses_the_old_step_not_the_gate_and_clock_dependent_edits_refuse() {
+    let fixed = SONG.replace("@clip line", "@clip line | step: 1/3q");
+    let project = authored::parse(&fixed).unwrap();
+    let id = first(&project).events[0].id;
+    let changed = run(
+        project,
+        &fixed,
+        Scope::Linked,
+        json!({"action":"update", "event_id":id, "member":0, "duration":"2q"}),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        first(&changed.document.project).events[1]
+            .position
+            .is_none()
+    );
+    let moved = run(
+        changed.document.project,
+        &changed.source,
+        Scope::Linked,
+        json!({"action":"update", "event_id":id, "member":0, "start":"1/3q"}),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        first(&moved.document.project).events[1].position,
+        Some(position("1/3q").unwrap())
+    );
+
+    let elapsed = SONG.replace("[C4 E4]", "@0.25s [C4 E4]");
+    let project = authored::parse(&elapsed).unwrap();
+    let event = first(&project).events[0].id;
+    let issue = run(
+        project,
+        &elapsed,
+        Scope::Linked,
+        json!({"action":"update", "event_id":event, "member":0, "duration":"2q"}),
+    )
+    .unwrap_err();
+    assert_eq!(issue.code, "clip.cursor");
+}

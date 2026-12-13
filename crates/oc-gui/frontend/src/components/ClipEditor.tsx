@@ -1,6 +1,7 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
+import type { ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
 import { clipInfo, destination, level, port, positionLabel, routes } from "../utils/clipInfo";
 import { outputs, outputEffects, portKey, type Mix, type Output, type Part, type Preset, type Score, type Send } from "../utils/clipMusic";
@@ -101,6 +102,9 @@ export function ClipEditor() {
       (pick?.placement === item()?.id && pick?.name === voice.part.name);
     return (same && voice.ports.find(p => portKey(p.selector) === pick?.output)) || voice.ports[0];
   });
+  const [scope, setScope] = createSignal<ClipScope>("occurrence");
+  createEffect(on(createMemo(() => [item()?.id, item()?.clipId, store.documentIdentity().generation].join("/")),
+    () => setScope("occurrence")));
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   let editor!: HTMLDivElement;
   function selectPart(part: Part, output?: Output) {
@@ -141,6 +145,13 @@ export function ClipEditor() {
         <Show when={uses().length > 1} fallback={<span>{useLabel(current()!)}</span>}>
           <select aria-label={t("dsl.placement")} value={p().id} onChange={e => show(Number(e.currentTarget.value))}>
             <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
+          </select>
+        </Show>
+        <Show when={uses().length > 1 && selected()}>
+          <select aria-label={t("clipEditor.scope")} value={scope()}
+            onChange={e => setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence")}>
+            <option value="occurrence">{t("clipEditor.single")}</option>
+            <option value="linked">{t("clipEditor.linked", { n: uses().length })}</option>
           </select>
         </Show>
         <Show when={selected()}>{voice => <span class="ce-active">{voice().part.name} · {portName(output()!)}</span>}</Show>
@@ -209,7 +220,7 @@ export function ClipEditor() {
           </Show>
           <Show when={output()}>{out => <OutputMix output={out()} preset={selected()?.preset} />}</Show>
         </section>
-        <Show when={selected()}>{voice => <ClipRoll part={voice().part} preset={voice().preset} step={score()?.step}
+        <Show when={selected()}>{voice => <ClipRoll placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
       </Show>
     </div>

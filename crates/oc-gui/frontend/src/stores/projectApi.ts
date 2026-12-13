@@ -126,6 +126,18 @@ export const clipClock = (request: {
   document_start: number; revision: number; content_epoch: number; save_epoch: number; edit: ClockEdit;
 }) => invoke<ProjectSnapshot>("clip_clock", { request });
 
+type ClipNoteKey = { pitch: number } | { pad: string };
+export type ClipNoteUpdate = { pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number };
+export type ClipNoteChange =
+  | { action: "channel"; channel: number | null }
+  | { action: "delete"; event_id: number }
+  | ({ action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey)
+  | ({ action: "update"; event_id: number; member: number } & ClipNoteUpdate);
+
+export const editClipNote = (base: ClipBase, request: {
+  placement_id: number; instrument_id: number; scope: ClipScope; change: ClipNoteChange;
+}) => invoke<ProjectSnapshot>("clip_notes", { base, request });
+
 export const movePlacement = (placement: number, track: number, start: string, expectedRevision: number) =>
   invoke<ProjectSnapshot>("clip_operation", {
     request: { action: "move", placement_id: placement, track_id: track, start, expected_revision: expectedRevision },

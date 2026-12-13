@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { TooltipLayer } from "../../components/Tooltip";
 import { i18n, LOCALES } from "../../stores/i18n";
 import { panelStore } from "../../stores/panels";
+import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
 import { invokeMock, makeSnapshot } from "../setup";
 
@@ -52,7 +53,7 @@ function fixture(revision = 1, clone = false) {
       { id: 1002, name: "Kit", source: { Kit: { pads: [{ name: "Rim", note: pitch("D") }, { name: "Hat", note: pitch("F") }] } }, effects: [] },
     ],
   };
-  return { ...makeSnapshot(), revision, content_epoch: revision, authored: { project, playback_gap: null } };
+  return { ...makeSnapshot(), document_start: 3, save_epoch: 5, revision, content_epoch: revision, authored: { project, playback_gap: null } };
 }
 
 beforeEach(async () => {
@@ -60,6 +61,7 @@ beforeEach(async () => {
   invokeMock.mockReset();
   invokeMock.mockImplementation(async cmd => {
     if (cmd === "get_project") return fixture();
+    if (cmd === "clip_notes") return fixture(store.documentRevision() + 1);
     if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
     throw new Error("Unexpected command " + cmd);
   });
@@ -67,6 +69,7 @@ beforeEach(async () => {
 });
 afterEach(() => {
   cleanup();
+  setGridDivision(4);
   panelStore.closeSidebar();
   i18n.setLocale("en");
 });
@@ -75,8 +78,8 @@ const button = (name: RegExp) => screen.getByRole("button", { name });
 it("keeps one local performance and its note selection across audio outputs", () => {
   render(() => <><ClipEditor /><TooltipLayer /></>);
   const roll = screen.getByRole("group", { name: "Piano roll" });
-  expect(roll).toHaveTextContent("MIDI channel 6");
-  expect(within(roll).getAllByRole("button")).toHaveLength(3);
+  expect(within(roll).getByLabelText("MIDI channel")).toHaveValue("6");
+  expect(within(roll).getAllByRole("button", { name: / · Clip position / })).toHaveLength(3);
   expect(button(/^D4 · Clip position 1q · 0.5q · MIDI channel 7/)).toBeVisible();
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
   const key = button(/^E4 ·/);
@@ -89,7 +92,7 @@ it("keeps one local performance and its note selection across audio outputs", ()
   expect(output).toHaveTextContent("Reverb → Trim");
   expect(output).toHaveTextContent("Room · 80% · PRE FX");
   expect(output).toHaveTextContent("Pan 0.25");
-  expect(roll).toHaveTextContent("MIDI channel 6");
+  expect(within(roll).getByLabelText("MIDI channel")).toHaveValue("6");
   expect(key).toHaveAttribute("aria-pressed", "true");
   expect(screen.getAllByRole("group")).toHaveLength(1);
 });
@@ -171,7 +174,7 @@ it("shows the selected shared occurrence on first open and separates identical o
   store.setSelectedPlacementId(4);
   render(() => <ClipEditor />);
   expect(screen.getByLabelText("Placement")).toHaveValue("4");
-  const labels = screen.getAllByRole("option").map(option => option.textContent);
+  const labels = within(screen.getByLabelText("Placement")).getAllByRole("option").map(option => option.textContent);
   expect(new Set(labels).size).toBe(2);
 });
 
@@ -190,13 +193,180 @@ it("keeps a single output read-only and drops recycled picks after a source repa
   expect(button(/^Upper/)).toHaveAttribute("aria-pressed", "true");
 });
 
-it("does not reuse a selected event ID across document replacements", async () => {
+const edits = () => invokeMock.mock.calls.filter(([command]) => command === "clip_notes").map(([, args]) => args);
+const enter = (name: string, value: string) => fireEvent.input(screen.getByLabelText(name), { target: { value } });
+
+it("publishes one scoped chord edit and restores the selected member after isolation", async () => {
   render(() => <ClipEditor />);
-  const generation = store.documentIdentity().generation;
-  fireEvent.keyDown(button(/^C4 ·/), { key: "End" });
-  expect(button(/^D4 ·/)).toHaveFocus();
-  await store.initProject();
-  expect(store.documentIdentity().generation).not.toBe(generation);
-  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
-  expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "false");
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
+  expect(screen.getByText(/deletion affect all 2/)).toBeVisible();
+  expect(screen.getByLabelText("Edit scope")).toHaveValue("occurrence");
+  enter("MIDI pitch", "65");
+  enter("Velocity", "100");
+  enter("Clip position", "1/3");
+  enter("Gate", "2/3q");
+  const next = fixture(2, true);
+  const target = next.authored.project.tracks[0].placements[0].content;
+  if (!("Inline" in target && "Instrument" in target.Inline.content)) throw new Error("Expected instrument fixture");
+  const event = target.Inline.content.Instrument.instruments[0].events[0];
+  if (!("Notes" in event.kind) || !event.kind.Notes) throw new Error("Expected chord");
+  event.kind.Notes.pitches[1] = pitch("F");
+  invokeMock.mockResolvedValueOnce(next);
+  fireEvent.click(button(/^Apply$/));
+  expect(edits()).toEqual([{
+    base: { document_start: 3, revision: 1, content_epoch: 1, save_epoch: 5 },
+    request: { placement_id: 3, instrument_id: 10, scope: "occurrence",
+      change: { action: "update", event_id: 20, member: 1, pitch: 65, velocity: 100, start: "1/3q", duration: "2/3q" } },
+  }]);
+  await waitFor(() => expect(button(/^F4 ·/)).toHaveAttribute("aria-pressed", "true"));
+  expect(screen.queryByLabelText("Edit scope")).toBeNull();
+  fireEvent.keyDown(button(/^F4 ·/), { key: "Delete" });
+  expect(edits()[1].request).toEqual({ placement_id: 3, instrument_id: 110, scope: "occurrence",
+    change: { action: "delete", event_id: 120 } });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it("keeps linked edits explicit and separates a drum hit from its instrument channel", async () => {
+  render(() => <ClipEditor />);
+  fireEvent.click(button(/^Groove/));
+  fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "linked" } });
+  fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(screen.getByLabelText("MIDI channel")).toBeEnabled());
+  expect(edits()[0].request).toEqual({ placement_id: 3, instrument_id: 11, scope: "linked",
+    change: { action: "update", event_id: 23, member: 0, pad: "Hat" } });
+  expect(screen.getByLabelText("Edit scope")).toHaveValue("linked");
+  fireEvent.change(screen.getByLabelText("MIDI channel"), { target: { value: "16" } });
+  expect(edits()[1].request.change).toEqual({ action: "channel", channel: 16 });
+  await waitFor(() => expect(screen.getByLabelText("MIDI channel")).toBeEnabled());
+  fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
+  expect(screen.getByLabelText("Edit scope")).toHaveValue("occurrence");
+  fireEvent.keyDown(button(/^Rim ·/), { key: "Insert" });
+  fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
+  fireEvent.click(button(/^Insert note$/));
+  expect(edits()[2].request).toEqual({ placement_id: 4, instrument_id: 11, scope: "occurrence",
+    change: { action: "insert", pad: "Hat", start: "2/4q", duration: "1/4q", velocity: 96 } });
+  await waitFor(() => expect(store.documentRevision()).toBe(4));
+});
+
+it("keeps triplet grid timing exact and keyboard edits local to the intended field", async () => {
+  setGridDivision(3);
+  render(() => <ClipEditor />);
+  button(/^C4 ·/).focus();
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight", shiftKey: true });
+  await waitFor(() => {
+    expect(store.documentRevision()).toBe(2);
+    expect(button(/^C4 ·/)).toHaveFocus();
+  });
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  await waitFor(() => {
+    expect(store.documentRevision()).toBe(3);
+    expect(button(/^C4 ·/)).toHaveFocus();
+  });
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowDown", shiftKey: true });
+  await waitFor(() => expect(store.documentRevision()).toBe(4));
+  const target = { action: "update", event_id: 20, member: 0 };
+  expect(edits().map(args => args.request.change)).toEqual([
+    { ...target, start: "1/3q" }, { ...target, pitch: 61 }, { ...target, velocity: 74 },
+  ]);
+});
+
+it("cancels inserts and unsent fields when the edit target, scope, draft or revision changes", () => {
+  render(() => <ClipEditor />);
+  enter("Velocity", "99");
+  fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "linked" } });
+  expect(screen.getByLabelText("Velocity")).toHaveValue(75);
+  fireEvent.click(button(/^Insert note$/));
+  enter("MIDI pitch", "81");
+  fireEvent.keyDown(screen.getByLabelText("MIDI pitch"), { key: "Escape" });
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(60);
+  enter("Gate", "1/3q");
+  store.applyPreviewSnapshot(fixture(2));
+  expect(screen.getByLabelText("Gate")).toHaveValue("1/2q");
+  fireEvent.click(button(/^Insert note$/));
+  fireEvent.click(button(/^Groove/));
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  store.editDraft("work in progress");
+  expect(button(/^Delete event$/)).toBeDisabled();
+  fireEvent.keyDown(button(/^Rim ·/), { key: "Backspace" });
+  store.editDraft(store.dslSource());
+  expect(edits()).toEqual([]);
+});
+
+function drumsBoard() {
+  fireEvent.click(button(/^Groove/));
+  const key = button(/^Rim ·/);
+  const grid = key.closest<HTMLElement>(".ce-grid")!;
+  const roll = grid.closest<HTMLElement>(".ce-roll")!;
+  const lane = roll.querySelector<HTMLElement>(".ce-lanes > div")!;
+  grid.getBoundingClientRect = () => new DOMRect(0, 0, 400, 40);
+  roll.getBoundingClientRect = () => new DOMRect(0, 0, 400, 40);
+  lane.getBoundingClientRect = () => new DOMRect(0, 0, 96, 20);
+  return { grid, key };
+}
+
+it("previews a pad drag and commits only the final release, or nothing outside the roll", async () => {
+  render(() => <ClipEditor />);
+  const { key, grid } = drumsBoard();
+  const down = { button: 0, pointerId: 7, clientX: 10, clientY: 10 };
+  const move = { pointerId: 7, clientX: 110, clientY: 30 };
+  fireEvent.pointerDown(key, down);
+  fireEvent.pointerMove(window, move);
+  expect(grid.querySelector(".ce-ghost")).toBeTruthy();
+  expect(edits()).toEqual([]);
+  fireEvent.pointerUp(window, { ...move, clientX: 410 });
+  expect(grid.querySelector(".ce-ghost")).toBeNull();
+  fireEvent.pointerDown(key, down);
+  fireEvent.pointerMove(window, move);
+  fireEvent.keyDown(window, { key: "Escape" });
+  fireEvent.pointerUp(window, move);
+  expect(edits()).toEqual([]);
+  fireEvent.pointerDown(key, down);
+  fireEvent.pointerMove(window, move);
+  fireEvent.pointerUp(window, { ...move, clientX: 210 });
+  expect(edits()[0].request.change).toEqual({ action: "update", event_id: 23, member: 0, pad: "Hat", start: "2q" });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
+
+it("discards stale drags and resizes the gate without changing onset or pitch", async () => {
+  render(() => <ClipEditor />);
+  const { key } = drumsBoard();
+  const down = { pointerId: 1, button: 0, clientX: 46, clientY: 10 };
+  const release = { pointerId: 1, clientX: 96, clientY: 10 };
+  fireEvent.pointerDown(key, down);
+  fireEvent.pointerMove(window, release);
+  store.applyPreviewSnapshot(fixture(2));
+  fireEvent.pointerUp(window, release);
+  expect(edits()).toEqual([]);
+  const current = drumsBoard();
+  fireEvent.pointerDown(current.key.querySelector(".ce-resize")!, down);
+  fireEvent.pointerMove(window, release);
+  fireEvent.pointerUp(window, release);
+  expect(edits()[0].request.change).toEqual({ action: "update", event_id: 23, member: 0, duration: "1q" });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it("inserts mapped kit notes as pitches and keeps pad names on the grid", async () => {
+  const snap = fixture(2);
+  const drums = snap.authored.project.clips[0].content.Instrument.instruments[1];
+  Object.assign(drums.events[0], { kind: { Notes: { pitches: [pitch("D")], performance } } });
+  store.applyPreviewSnapshot(snap);
+  render(() => <ClipEditor />);
+  const { grid } = drumsBoard();
+  fireEvent.dblClick(grid, { clientX: 100, clientY: 30 });
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(65);
+  expect(screen.getByLabelText("Clip position")).toHaveValue("1q");
+  expect(screen.queryByLabelText("Pad")).toBeNull();
+  fireEvent.click(button(/^Insert note$/));
+  expect(edits()[0].request.change).toEqual({ action: "insert", pitch: 65, start: "1q", duration: "1/4q", velocity: 96 });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it("does not display an uncommitted channel when validation refuses an edit", async () => {
+  render(() => <ClipEditor />);
+  invokeMock.mockRejectedValueOnce({ code: "clip.playback", message: "Unsupported routing" });
+  fireEvent.change(screen.getByLabelText("MIDI channel"), { target: { value: "15" } });
+  await waitFor(() => expect(store.error()).toBe("Unsupported routing"));
+  expect(screen.getByLabelText("MIDI channel")).toHaveValue("6");
+  expect(store.documentRevision()).toBe(1);
 });
