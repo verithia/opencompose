@@ -113,6 +113,18 @@ impl Candidate {
         Ok(Self::prepare(project, source, warnings))
     }
 
+    /// Restore identities when the copy exactly matches a typed predecessor.
+    /// The recovery worker owns the bytes. Ordinary edits never decode history.
+    pub(crate) fn recover(source: String, predecessor: Option<&[u8]>) -> Result<Self, Issue> {
+        if let Some(bytes) = predecessor
+            && let Ok(saved) = decode(bytes)
+            && saved.source == source
+        {
+            return Ok(saved);
+        }
+        Self::parse(source)
+    }
+
     fn read(source: &str) -> Result<(authored::Project, Vec<Issue>), Issue> {
         let input = authored::parse_bytes(source.as_bytes(), Default::default())
             .map_err(|error| Issue::from(error).located(source))?;
@@ -381,6 +393,10 @@ impl UndoStack {
         self.drop_redo();
     }
 
+    pub(crate) fn clip_predecessor(&self) -> Option<Vec<u8>> {
+        self.undo.last().map(|entry| entry.inverse.clone())
+    }
+
     pub(super) fn clip_head(&self) -> Result<Option<Candidate>, String> {
         self.undo
             .last()
@@ -440,6 +456,14 @@ impl AppStateInner {
         }
         Ok(())
     }
+    /// Returning to the base cancels publication, but a previous preparation
+    /// is still stale even though the source and revision match again.
+    pub(crate) fn clip_batch_edited(&self) -> bool {
+        self.transaction
+            .as_ref()
+            .is_some_and(|batch| batch.base_epoch != self.content_epoch)
+    }
+
     pub(crate) fn commit_clip(
         &mut self,
         mut next: Candidate,
@@ -461,15 +485,9 @@ impl AppStateInner {
             return Ok(());
         }
         // Comments and formatting never replace the established identities.
-        // A restored recovery can also match the typed journal predecessor.
         if authored::serialize(&current.project) == authored::serialize(&next.document.project) {
             next.document = current.clone();
             next.score = self.project.clone();
-        } else if let Some(previous) = self.undo.undo.last()
-            && let Ok(saved) = decode(&previous.inverse)
-            && saved.source == next.source
-        {
-            next = saved;
         }
         let before = match &self.transaction {
             Some(batch) => (
@@ -521,22 +539,33 @@ impl AppStateInner {
         if batch.clip_steps.pop().is_none() {
             batch.clip_undos += 1;
         }
-        let unchanged = candidate.source == batch.dsl_source;
-        batch.clip_entry = (!unchanged).then_some(entry);
+        batch.clip_entry = Some(entry);
         let label = batch.label.clone();
         self.install_clip(candidate);
-        if unchanged && let Some(batch) = self.transaction.as_mut() {
-            batch.changed = false;
-            self.dirty = batch.dirty;
-        }
         Ok(label)
     }
 
     pub(super) fn install_clip(&mut self, next: Candidate) {
-        self.authored = Some(next.document);
-        self.project = next.score;
+        // An inverse proposal and an undo can both return to the base. Preserve
+        // its identities and leave earlier provisional steps available to undo.
+        if let Some(batch) = &mut self.transaction
+            && next.source == batch.dsl_source
+        {
+            self.authored = batch.authored.clone();
+            self.project = batch.project.clone();
+            batch.clip_entry = None;
+        } else {
+            self.authored = Some(next.document);
+            self.project = next.score;
+        }
         self.dsl_source = next.source;
         self.resync_after_history();
+        if let Some(batch) = &mut self.transaction
+            && batch.clip_entry.is_none()
+        {
+            batch.changed = false;
+            self.dirty = batch.dirty;
+        }
     }
     pub(super) fn restore_clip_level(&mut self, level: usize) -> Result<(), String> {
         if self.transaction.is_some() {

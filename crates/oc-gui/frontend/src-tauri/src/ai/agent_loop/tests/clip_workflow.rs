@@ -150,6 +150,91 @@ fn explicit_transaction_begin_admits_the_next_clip_proposal() {
 }
 
 #[test]
+fn a_delivered_clip_read_uses_the_turns_current_batch() {
+    for steer in [false, true] {
+        let fake = Fake::clip_fixture();
+        let user = SOURCE.replace("C4 q", "D4 q");
+        fake.world().clip_edit_during_send = Some(user.clone());
+        let read = ("read", "project_dsl");
+        let begin = ("begin", "transaction_begin");
+        let calls = if steer {
+            fake.world().steer_on_send = Some(1);
+            [begin, read]
+        } else {
+            [read, begin]
+        };
+        fake.world().replies.push_back(Ok(round(&calls)));
+        let fresh = user.replace("tempo: 110", "tempo: 108");
+        assert_ne!(fresh, user);
+        fake.edit_clip("fresh", &fresh);
+        block_on(fake.run(SessionPermission::Write));
+        let results = fake.results();
+        assert_eq!(results[usize::from(steer)].1["dsl"], user);
+        assert_eq!(results[2].1["applied"], true, "{results:?}");
+        assert_eq!(fake.world().committed, if steer { 2 } else { 1 });
+        let mut inner = fake.clips.as_ref().unwrap().lock_inner();
+        assert_eq!(inner.dsl_source, fresh);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, user);
+    }
+}
+
+#[test]
+fn a_reversed_clip_proposal_keeps_user_edits_and_redo_at_close_or_recovery() {
+    for stranded in [false, true] {
+        let fake = Fake::clip_fixture();
+        let state = fake.clips.as_ref().unwrap();
+        let user = SOURCE.replace("C4 q", "D4 q");
+        let later = SOURCE.replace("C4 q", "F4 q");
+        let proposal = SOURCE.replace("C4 q", "G4 q");
+        fake.edit_during_send(user.clone());
+        fake.edit_during_send(later.clone());
+        let base = {
+            let mut inner = state.lock_inner();
+            inner.undo_step().unwrap();
+            assert!(inner.dirty);
+            Document::capture(&inner)
+        };
+        if stranded {
+            let owner = fake.owner();
+            state
+                .begin_transaction("interrupted".into(), owner.clone())
+                .unwrap();
+            for text in [&proposal, &user] {
+                let expected = Document::capture(&state.lock_inner());
+                clips::apply_proposal(state, "project", text, &expected, &owner).unwrap();
+            }
+            let recovery = commands::recover_panel_batch(state).unwrap().unwrap();
+            assert!(recovery.unsaved.is_none());
+        } else {
+            fake.edit_clip("change", &proposal);
+            fake.edit_clip("reverse", &user);
+            block_on(fake.run(SessionPermission::Write));
+            let results = fake.results();
+            assert_eq!(results[0].1["applied"], true);
+            assert_eq!(results[1].1["applied"], true);
+            assert_eq!(fake.world().committed, 1);
+        }
+        let mut inner = state.lock_inner();
+        assert!(inner.transaction.is_none());
+        assert_eq!(inner.dsl_source, user);
+        assert!(inner.dirty);
+        assert_eq!(inner.revision, base.revision);
+        assert_ne!(Some(inner.content_epoch), base.epoch);
+        assert_eq!(inner.undo.applied_level(), 1);
+        assert_eq!(
+            fs::read_to_string(inner.file_path.as_ref().unwrap()).unwrap(),
+            SOURCE
+        );
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, later);
+        inner.undo_step().unwrap();
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, SOURCE);
+    }
+}
+
+#[test]
 fn same_reply_reads_cannot_authorize_a_stale_replacement() {
     for read in ["project_get", "project_validate"] {
         let fake = Fake::clip_fixture();

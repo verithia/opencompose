@@ -65,7 +65,7 @@ impl ClipOperation {
         self.check(
             inner.revision,
             inner.content_epoch,
-            inner.transaction.as_ref().is_some_and(|tx| tx.changed),
+            inner.clip_batch_edited(),
         )?;
         Ok(project.clone())
     }
@@ -368,7 +368,7 @@ fn execute(
         }
         _ => {}
     };
-    let provisional_edit = inner.transaction.as_ref().is_some_and(|tx| tx.changed);
+    let provisional_edit = inner.clip_batch_edited();
     let mut input = ClipInput::capture(&inner).unwrap();
     drop(inner);
     let next = match id {

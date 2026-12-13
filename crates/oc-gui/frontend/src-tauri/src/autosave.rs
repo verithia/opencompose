@@ -1051,13 +1051,19 @@ pub async fn restore_recovery(
         let inner = state.lock_inner();
         (
             restore_request(&inner, &app_root(), Path::new(&path))?,
-            inner.authored.is_some(),
+            inner
+                .authored
+                .as_ref()
+                .map(|_| inner.undo.clip_predecessor()),
         )
     };
-    if clips {
+    if let Some(predecessor) = clips {
         let (request, next) = crate::commands::shared::run_blocking(move || {
-            let next = crate::state::clip_document::Candidate::parse(restore_source(&request)?)
-                .map_err(|e| e.message)?;
+            let next = crate::state::clip_document::Candidate::recover(
+                restore_source(&request)?,
+                predecessor.as_deref(),
+            )
+            .map_err(|e| e.message)?;
             Ok((request, next))
         })
         .await?;

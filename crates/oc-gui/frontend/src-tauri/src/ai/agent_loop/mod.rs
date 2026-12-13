@@ -642,9 +642,15 @@ impl<H: Host> Turn<'_, H> {
             // A native reply can contain several calls. Its author has not
             // seen the reads from that reply until this next request, and
             // compaction may have removed the observation altogether.
-            if let Some((row, document)) = observation.take()
+            if let Some((row, mut document)) = observation.take()
                 && self.wire.contains(&row)
             {
+                // A read proves content, never ownership. Our own batch may
+                // have opened or closed since that read. Keep its current stamp
+                // and require the observed source, revision and epoch at edit.
+                if document.epoch.is_some() {
+                    document.transaction_id = self.expected.transaction_id.filter(|_| self.batch);
+                }
                 self.expected = document;
             }
             let reply = tokio::select! {

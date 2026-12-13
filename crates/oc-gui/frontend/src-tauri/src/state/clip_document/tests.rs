@@ -419,6 +419,77 @@ fn an_isolated_placement_keeps_ids_across_source_edits_history_trim_and_reopen()
 }
 
 #[test]
+fn returning_to_the_clip_base_restores_ids_but_retains_provisional_undo() {
+    use serde_json::json;
+    let (_dir, state) = opened();
+    let (placement, revision) = {
+        let inner = state.lock_inner();
+        (
+            inner.authored.as_ref().unwrap().project.tracks[0].placements[1].id,
+            inner.revision,
+        )
+    };
+    let unique = clip_tool(
+        &state,
+        "clip_operation",
+        json!({"action":"make_unique","placement_id":placement.0,"expected_revision":revision,"name":"solo"}),
+    );
+    assert_eq!(unique["ok"], true);
+    let mut inner = state.lock_inner();
+    let base = inner.dsl_source.clone();
+    let typed = inner.authored.as_ref().unwrap().project.clone();
+    let parsed = Candidate::parse(base.clone()).unwrap();
+    assert_ne!(
+        parsed.document.project.tracks[0].placements[1].id,
+        placement
+    );
+    let rev = inner
+        .begin_transaction("turn".into(), "agent".into())
+        .unwrap();
+    // Distinguish provisional undo from the published step back to SONG.
+    let provisional = SONG.replace("C4", "G4");
+    inner
+        .commit_clip(
+            Candidate::parse(provisional.clone()).unwrap(),
+            edit(),
+            rev,
+            Some("agent"),
+        )
+        .unwrap();
+    inner
+        .commit_clip(parsed, edit(), rev, Some("agent"))
+        .unwrap();
+    assert_eq!(inner.authored.as_ref().unwrap().project, typed);
+    assert!(!inner.transaction.as_ref().unwrap().changed);
+    drop(inner);
+    let stale = clip_tool(
+        &state,
+        "clip_operation",
+        json!({"action":"move","track_id":typed.tracks[0].id.0,"placement_id":placement.0,"expected_revision":rev,"start":"3:1"}),
+    );
+    assert_eq!(stale["code"], "clip.stale");
+    let mut inner = state.lock_inner();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, provisional);
+    inner.commit_transaction().unwrap();
+    assert_eq!(inner.revision, rev + 1);
+    assert_eq!(inner.undo.applied_level(), 2);
+    let predecessor = inner.undo.clip_predecessor().unwrap();
+    drop(inner);
+    let recovered = Candidate::recover(base.clone(), Some(&predecessor)).unwrap();
+    assert_eq!(recovered.document.project, typed);
+    let unrelated = Candidate::recover(SONG.into(), Some(&predecessor)).unwrap();
+    assert_eq!(unrelated.source, SONG);
+    let mut inner = state.lock_inner();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, base);
+    assert_eq!(
+        inner.authored.as_ref().unwrap().project.tracks[0].placements[1].id,
+        placement
+    );
+}
+
+#[test]
 fn a_staged_agent_edit_refuses_a_reopened_batch_or_intervening_provisional_change() {
     use crate::agent_tools::clips::ClipInput;
     for reopen in [true, false] {
