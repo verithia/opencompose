@@ -498,13 +498,18 @@ without a result. See `docs/agent-loop.md`, section "Retry and continue after a 
 
 The panel starts a conversation with the first message of a turn and uses that
 message as the title, so the conversation it saves into is the one it shows.
-`sessions_new` and `sessions_load` also mark a conversation as the target for the
-open project, and the first turn of a fresh process starts a new one. An external
-agent creates a named conversation with `sessions_new` before its first turn.
-The `/ai/complete` endpoint saves into that conversation when every request
-names its session and the open project file, as described in
-[Headless agent host](agent-loop.md#headless-agent-host). Requests that omit
-that binding remain ephemeral.
+
+An external client creates a conversation with `sessions_new`. To fork an
+existing conversation, pass its exact ID from `sessions_list` as `parent`.
+If the supplied ID is invalid or unknown, the request fails without
+creating a conversation. Omit `parent` to start fresh.
+
+For HTTP `/call`, take the new ID from `result.id`. When you read a saved
+conversation with `sessions_load`, its ID is in `result.meta.id`. Neither
+tool selects a conversation for subsequent requests. Include `session_id`
+and the absolute `project_path` together on each saved `/call` or
+`/ai/complete` request, outside the tool arguments. Omitting both keeps
+that request ephemeral. See [Headless agent host](agent-loop.md#headless-agent-host).
 
 ## The conversation switcher
 
@@ -995,7 +1000,7 @@ compaction checkpoint.
 
 | command | argument | result |
 | --- | --- | --- |
-| `sessions_list` | `workspace?`, `all?` | newest first: id, title, turns, tokens, model, provider, workspace, bound project file, updated |
+| `sessions_list` | `project?`, `all?` | newest first: id, title, turns, tokens, model, provider, workspace, bound project file, updated |
 | `sessions_new` | `project?`, `title?`, `parent?` | the new session; `parent` forks that conversation |
 | `sessions_bind` | `id` | binds the conversation to the open project; the next turn records the notice |
 | `sessions_binding` | `id` | `bound`, `open` and `matches`, compared canonically |

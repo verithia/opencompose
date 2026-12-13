@@ -633,15 +633,11 @@ impl Store {
         fork: Option<Fork<'_>>,
     ) -> Result<SessionMeta, String> {
         let _lock = self.mutation_lock()?;
-        let at = now();
-        let key = self.workspace_key(workspace);
-        self.ensure_workspace(&key, workspace, &at)?;
-        // A fork copies the parent's saved conversation; the parent stays read-only.
-        let (inherited, parent) = match fork.filter(|fork| is_valid_id(fork.parent)) {
+        // Resolve the requested parent before registering a destination.
+        // A failed lookup must never turn a fork into a fresh conversation.
+        let (inherited, parent) = match fork {
             Some(fork) => {
-                let (_, parent_meta) = self
-                    .find(fork.parent)
-                    .map_err(|_| format!("no session '{}' to fork", fork.parent))?;
+                let (_, parent_meta) = self.find(fork.parent)?;
                 let mut messages = self.view(fork.parent)?;
                 if let Some(through) = fork.through {
                     // A cut that names no message is refused: an empty fork or
@@ -667,6 +663,9 @@ impl Store {
             }
             None => (None, None),
         };
+        let at = now();
+        let key = self.workspace_key(workspace);
+        self.ensure_workspace(&key, workspace, &at)?;
         let forked_title = parent
             .as_ref()
             .map(|parent| format!("{} (fork)", parent.title));

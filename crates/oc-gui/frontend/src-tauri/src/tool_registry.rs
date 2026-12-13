@@ -621,13 +621,13 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
         // saved conversations: one directory per project under ~/.opencompose
         arguments::tool::<crate::agent_tools::session::SessionsListArgs>(
-            "List saved AI conversations newest first, with title, turns, tokens and update time. Omit project to use the open project; all lists every project.",
+            "List saved conversations newest first. Omit project for the current workspace. Use all to list every workspace.",
         ),
         arguments::tool::<crate::agent_tools::session::SessionsNewArgs>(
-            "Start a saved AI conversation and make it the one this session autosaves into. parent forks that conversation.",
+            "Create a saved conversation and return its id. Supply parent to fork an existing conversation. Each saved HTTP call still needs session_id and project_path.",
         ),
         arguments::tool::<crate::agent_tools::session::SessionsLoadArgs>(
-            "Return a saved conversation's metadata and its wire messages, ready to replay. Loading makes it the autosave target.",
+            "Read a saved conversation's metadata and messages. Loading does not select a conversation for later requests.",
         ),
         arguments::tool::<crate::agent_tools::session::SessionsRenameArgs>(
             "Rename a saved AI conversation.",
