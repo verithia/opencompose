@@ -1,4 +1,4 @@
-import { chromium, expect } from "@playwright/test";
+import { chromium, expect, webkit } from "@playwright/test";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { assertNoUnexpectedInvokes, baseUrl, createSmokeSnapshot, installTauriMock, invokeCommands, lastInvoke } from "./ui-fixture.mjs";
@@ -7,12 +7,20 @@ const outDir = path.resolve("tmp/ui-interactions");
 
 await mkdir(outDir, { recursive: true });
 
-const browser = await chromium.launch({ headless: true });
-const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, deviceScaleFactor: 1 });
+const engine = process.env.OCP_UI_BROWSER ?? "chromium";
+if (!["chromium", "webkit"].includes(engine)) throw new Error(`Unsupported browser: ${engine}`);
+const browser = await (engine === "webkit" ? webkit : chromium).launch({ headless: true });
 const pageErrors = [];
-page.setDefaultTimeout(5_000);
-page.on("pageerror", (error) => pageErrors.push(error.message));
-await installTauriMock(page, undefined, { profile: "returning" });
+
+async function openProfile(profile, snapshot) {
+  const target = await browser.newPage({ locale: "en-US", viewport: { width: 1440, height: 960 } });
+  target.setDefaultTimeout(5_000);
+  target.on("pageerror", (error) => pageErrors.push(error.message));
+  await installTauriMock(target, snapshot, { profile });
+  return target;
+}
+
+const page = await openProfile("returning");
 
 async function screenshotOnFailure(name, action, target = page) {
   try {
@@ -76,6 +84,23 @@ async function checkFirstRun(fresh) {
 
   const skip = dialog.getByRole("button", { name: "Skip setup" });
   await expect(skip).toBeFocused();
+  const jump = dialog.getByRole("combobox", { name: "Jump to a page" });
+  const next = dialog.getByRole("button", { name: "Continue" });
+  await expect(jump).toHaveValue("welcome");
+  await fresh.keyboard.press("Shift+Tab");
+  await expect(next).toBeFocused();
+  await fresh.keyboard.press("Enter");
+  await expect(jump).toHaveValue("preset");
+
+  const discoveryCalls = async () => (await invokeCommands(fresh)).filter((cmd) => [
+    "local_content_scan", "local_content_summary", "scan_plugins", "plugin_catalog",
+    "plugin_index_status", "plugin_index_refresh", "soundfonts_list", "sound_packs_list", "network_diagnose",
+  ].includes(cmd));
+  await jump.selectOption("scan");
+  const startScan = dialog.getByRole("button", { name: "Scan this computer" });
+  await expect(startScan).toBeVisible();
+  expect(await discoveryCalls()).toEqual([]);
+  await startScan.click();
   await expect(dialog.getByRole("button", { name: "Scan again" })).toBeVisible();
   await expect.poll(() => lastInvoke(fresh, "local_content_scan")).toMatchObject({ args: { rescan: false } });
   const scan = dialog.locator(".onboarding-scan");
@@ -85,32 +110,59 @@ async function checkFirstRun(fresh) {
     await expect(total).toHaveText("0");
   }
   await expect(scan.getByRole("alert")).toHaveCount(0);
-  await fresh.keyboard.press("Shift+Tab");
-  await expect(dialog.getByRole("button", { name: "Continue" })).toBeFocused();
-  await fresh.keyboard.press("Enter");
-
+  await next.click();
+  await expect(jump).toHaveValue("picks");
+  const load = dialog.getByRole("button", { name: "Load catalog" });
+  await expect(load).toBeVisible();
+  expect(await discoveryCalls()).toEqual(["local_content_scan"]);
+  await load.click();
   const retry = dialog.getByRole("button", { name: "Try again" });
-  await retry.click();
+  await expect(retry).toBeEnabled();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  expect(await discoveryCalls()).toContain("plugin_catalog");
+  expect(await lastInvoke(fresh, "plugin_index_refresh")).toMatchObject({ args: { force: false } });
+
+  await retry.press("Enter");
   await expect.poll(async () => (await lastInvoke(fresh, "plugin_index_refresh"))?.args.force).toBe(true);
   await expect(retry).toBeEnabled();
   await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(retry).toBeFocused();
+  expect((await discoveryCalls()).filter((cmd) => cmd !== "plugin_index_status")).toEqual([
+    "local_content_scan", "plugin_catalog", "plugin_index_refresh", "plugin_index_refresh",
+  ]);
   await skip.click();
+  const workspace = fresh.getByRole("region", { name: "Workspace", exact: true });
   await expect(dialog).toHaveCount(0);
-  await expect(fresh.locator(".clip-block")).toHaveCount(2);
+  await expect(workspace).toBeVisible();
+  await expect(fresh.locator(".workspace-error, .status-error")).toHaveCount(0);
   await assertNoUnexpectedInvokes(fresh);
 
-  // Reload in the same unseeded profile. The app must remember both choices.
+  // Completion prevents an automatic reopen. Help resumes the bookmarked page
+  // without repeating the scan or catalog request.
   await fresh.reload();
-  await expect(fresh.locator(".clip-block")).toHaveCount(2);
+  await expect(workspace).toBeVisible();
   await expect(fresh.locator(".onboarding-splash")).toHaveCount(0);
   await expect(dialog).toHaveCount(0);
+  await fresh.getByRole("button", { name: "Preferences", exact: true }).click();
+  await dialog.getByRole("button", { name: "Help & About" }).click();
+  await dialog.getByRole("button", { name: "Getting started" }).click();
+  await expect(jump).toHaveValue("picks");
+  await expect(load).toBeVisible();
+  expect(await discoveryCalls()).toEqual([]);
+  await skip.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(workspace).toBeVisible();
+  await expect(fresh.locator(".workspace-error, .status-error")).toHaveCount(0);
+  await assertNoUnexpectedInvokes(fresh);
+}
+
+async function checkNarrowWorkspace(fresh, projectName) {
+  await fresh.goto(baseUrl);
+  await expect(fresh.locator(".clip-block")).toHaveCount(2);
   await expect(fresh.locator(".timeline-marker-status, .status-error")).toHaveCount(0);
   expect(await lastInvoke(fresh, "set_loop_region")).toMatchObject({
     args: { startBeats: null, endBeats: null, enabled: false },
   });
-}
-
-async function checkNarrowWorkspace(fresh, projectName) {
   await fresh.setViewportSize({ width: 855, height: 585 });
   const assistant = fresh.getByRole("button", { name: "AI Assistant" });
   await assistant.click();
@@ -159,15 +211,15 @@ async function checkNarrowWorkspace(fresh, projectName) {
 }
 
 try {
-  const fresh = await browser.newPage({ locale: "en-US" });
-  fresh.setDefaultTimeout(5_000);
-  fresh.on("pageerror", (error) => pageErrors.push(error.message));
+  const fresh = await openProfile("first-run");
+  await screenshotOnFailure("first-run", () => checkFirstRun(fresh), fresh);
+  await fresh.close();
+
   const snapshot = createSmokeSnapshot();
   snapshot.project.name = "Nocturne — " + "Extended variation ".repeat(12) + "Finale";
-  await installTauriMock(fresh, snapshot, { profile: "first-run" });
-  await screenshotOnFailure("first-run", () => checkFirstRun(fresh), fresh);
-  await screenshotOnFailure("narrow-workspace", () => checkNarrowWorkspace(fresh, snapshot.project.name), fresh);
-  await fresh.close();
+  const narrow = await openProfile("returning", snapshot);
+  await screenshotOnFailure("narrow-workspace", () => checkNarrowWorkspace(narrow, snapshot.project.name), narrow);
+  await narrow.close();
 
   await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
   await expect(page.locator(".daw-root")).toBeVisible();
@@ -488,9 +540,9 @@ try {
     await drag(page.locator(".mixer-fader-container").first(), 0, -32);
     await expectInvoke("update_track_mix");
 
-    await page.locator("svg text", { hasText: "Master" }).first().click();
+    await page.locator(".bus-graph-node", { hasText: "Master" }).click();
     await expect(page.locator(".node-mixer")).toContainText("Master");
-    await page.locator("svg text", { hasText: "Piano Lead" }).first().click();
+    await page.locator(".bus-graph-node", { hasText: "Piano Lead" }).click();
     await expect(page.locator(".node-mixer")).toContainText("Piano Lead");
 
     await page.locator(".effects-rack-add-btn").first().click();
@@ -559,7 +611,7 @@ try {
   await expect(page.locator(".status-error, .dsl-editor-error")).toHaveCount(0);
   expect(pageErrors).toEqual([]);
   await page.screenshot({ path: path.join(outDir, "success.png"), fullPage: true });
-  console.log(`UI interaction smoke passed. Artifacts: ${outDir}`);
+  console.info(`UI interaction smoke passed in ${engine}. Artifacts: ${outDir}`);
 } finally {
   await browser.close();
 }

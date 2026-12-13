@@ -361,11 +361,22 @@ export function createFullFeaturedSnapshot(dslSource = "") {
   };
 }
 
-export async function installTauriMock(page, initialSnapshot = createSmokeSnapshot(), {
+// A document supplied at launch takes priority over the guide.
+function emptyStartupSnapshot() {
+  const snapshot = createSmokeSnapshot();
+  return {
+    ...snapshot,
+    file_path: null, dsl_source: "", duration_seconds: 0, track_count: 0,
+    project: { ...snapshot.project, name: null, presets: [], patterns: [], tracks: [] },
+  };
+}
+
+export async function installTauriMock(page, initialSnapshot, {
   profile = "returning",
   presetLoad = null,
 } = {}) {
   if (!["first-run", "returning"].includes(profile)) throw new Error(`Unknown profile: ${profile}`);
+  initialSnapshot ??= profile === "first-run" ? emptyStartupSnapshot() : createSmokeSnapshot();
   await page.addInitScript(({ initialSnapshot, profile, presetLoad, deviceCatalog }) => {
     // A fresh context owns first-run persistence, including across reloads.
     if (profile === "returning") {
@@ -374,7 +385,7 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
     }
     const clone = (value) => JSON.parse(JSON.stringify(value));
     let snapshot = clone(initialSnapshot);
-    let transport = { playing: false, position_beats: 0, position_seconds: 0, duration_seconds: 96 };
+    let transport = { playing: false, position_beats: 0, position_seconds: 0, duration_seconds: snapshot.duration_seconds };
     let audition = null;
     let auditionActive = false;
     const stopAudition = () => {
@@ -468,6 +479,12 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
 
         if (cmd === "plugin:webview|set_webview_zoom" || cmd === "plugin:window|set_title") return;
         if (cmd === "get_project") return clone(snapshot);
+        if (cmd === "app_info") {
+          return {
+            version: "0.1.0", dsl_version: "0.1.0", source_revision: "fixture",
+            build_profile: "debug", os: "macos", arch: "aarch64",
+          };
+        }
         if (cmd === "take_startup_project" || cmd === "peek_project_open_request" || cmd === "project_build_progress") return null;
         if (cmd === "list_recoveries" || cmd === "workspaces_list") return [];
         if (cmd === "workspace_current") {
