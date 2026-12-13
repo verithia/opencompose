@@ -197,5 +197,10 @@ preserve the original host and revision and require current access.
   binding. A standalone host reports `project_available: false`. Pass the
   original paths and identifiers to `shutdown`. The owner can stop a clean
   host without recreating the file. If work remains unsaved, restore the
-  original file and contents before retrying. The host refuses to overwrite
-  a different file at the same path.
+  original file and contents before retrying.
+
+OpenCompose instances share a project lock. Before saving, the standalone
+host checks that the file still matches the contents it opened or last
+saved. Keep the project closed in other editors while the host is running.
+An external program can still change the file between that check and the
+write.
