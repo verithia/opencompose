@@ -39,7 +39,7 @@ impl ClipDocument {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PlaybackGap {
     pub code: String,
     pub owner: Option<String>,

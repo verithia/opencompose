@@ -936,6 +936,13 @@ function makePlacementUnique(placement: number, name: string, expected: number) 
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
 }
 
+async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>) {
+  if (documentStart === undefined) return false;
+  const base = { document_start: documentStart, revision: expected,
+    content_epoch: appliedContentEpoch, save_epoch: appliedSaveEpoch };
+  return placementEdit(expected, () => submit(base));
+}
+
 async function placementEdit(expected: number, submit: () => Promise<ProjectSnapshot>) {
   if (dslDraft()) return false;
   if (documentLoadPending !== null || expected !== documentRevision()) return false;
@@ -2149,6 +2156,7 @@ export const store = {
   newProjectAt,
   movePlacement,
   makePlacementUnique,
+  scopedEdit,
   moveProject,
   setProjectName,
   openFile,

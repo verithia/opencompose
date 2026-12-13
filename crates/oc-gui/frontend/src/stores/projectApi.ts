@@ -51,6 +51,9 @@ export const endOwnedUndoGesture = (token: UndoGestureToken) =>
 // Project / DSL
 // ============================================================================
 
+export type ClipBase = { document_start: number; revision: number; content_epoch: number; save_epoch: number };
+export type ClipScope = "linked" | "occurrence";
+
 /** Create, name and write a project in one command. */
 export const newProjectAt = (path: string, template?: "starter") =>
   invoke<ProjectSnapshot>("new_project_at", template ? { path, template } : { path });

@@ -10,6 +10,7 @@ mod automation;
 mod automation_clips;
 mod bounce;
 mod clip_clock;
+mod clip_scoped;
 mod control_links;
 pub(crate) mod freesound_oauth;
 mod fx;
