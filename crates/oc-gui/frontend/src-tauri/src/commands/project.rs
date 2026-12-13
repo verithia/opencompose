@@ -767,6 +767,9 @@ fn replace_project_unchecked(
         instance.retire_deferred();
     }
     inner.audio.reset_project();
+    // A graph reset can also happen within a document. Only a replacement
+    // retires the solo, even if the incoming track and take names match.
+    inner.audio.take_solo = None;
     inner.vst3_plugin_instances.clear();
     inner.vst2_plugin_instances.clear();
     inner.lv2_plugin_instances.clear();

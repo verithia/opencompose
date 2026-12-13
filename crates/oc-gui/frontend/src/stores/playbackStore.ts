@@ -566,12 +566,16 @@ export function createPlaybackStore(
 
   /** Audition a take. The DSL is never written; `null` clears the audition. */
   async function auditionTake(track: string | null, take: number | null) {
+    const generation = documentGeneration();
     try {
       const next = await api.setTakeSolo(track, take);
+      if (generation !== documentGeneration()) return;
       setTakeSolo(next.track !== null && next.take !== null
         ? { track: next.track, take: next.take }
         : null);
-    } catch (e) { setError(String(e)); }
+    } catch (e) {
+      if (generation === documentGeneration()) setError(String(e));
+    }
   }
 
   function stopAuditionPoll() {
@@ -1333,6 +1337,7 @@ export function createPlaybackStore(
     scrubPosition,
     setScrubPosition,
     takeSolo,
+    clearTakeSolo: () => setTakeSolo(null),
     smoothPositionBeats,
     cursorActive,
     previewCursorBeats,

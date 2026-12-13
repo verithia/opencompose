@@ -373,6 +373,7 @@ describe("playback across external document replacement", () => {
         return new Promise<TransportSnapshot>((resolve, reject) => { release = resolve; fail = reject; });
       }
       if (command === "get_project") return current;
+      if (command === "set_take_solo") return args;
       if (command === "get_undo_state") return { can_undo: true, can_redo: false };
       if (command === "transport_stop" || command === "transport_pause") return TRANSPORT_STOPPED();
       if (command === "transport_seek") return { ...resumed, playing: false, position_beats: args.beat };
@@ -505,6 +506,47 @@ describe("playback across external document replacement", () => {
     expect(store.cursorActive()).toBe(true);
     await vi.advanceTimersByTimeAsync(32);
     expect(store.smoothPositionBeats()).toBeGreaterThan(4);
+  });
+
+  it.each(["local", "external"])("clears take solo only on an accepted %s replacement", async origin => {
+    await store.auditionTake("vox", 2);
+    const solo = { track: "vox", take: 2 };
+    await store.stop();
+    expect(store.takeSolo()).toEqual(solo);
+    emit({ snapshot: { ...current, revision: 11 }, replaces_document: false });
+    expect(store.takeSolo()).toEqual(solo);
+    invokeMock.mockImplementation(async command => {
+      if (command === "open_file") throw new Error("refused");
+      if (command === "get_project") return { ...current, revision: 11 };
+      if (command === "transport_stop") return TRANSPORT_STOPPED();
+    });
+    await store.openFile("/music/refused.ocp");
+    expect(store.takeSolo()).toEqual(solo);
+    if (origin === "external") replace();
+    else {
+      invokeMock.mockImplementation(async command => {
+        if (command === "open_file") return replacement;
+        if (command === "transport_stop") return TRANSPORT_STOPPED();
+      });
+      await store.openFile(replacement.file_path!);
+    }
+    expect(store.project.name).toBe("Opened");
+    expect(store.takeSolo()).toBeNull();
+    expect(calls("set_take_solo")).toHaveLength(1);
+  });
+
+  it.each(["success", "failure"])("ignores an old take solo %s after a new solo", async outcome => {
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === "success" ? resolve({ track: "vox", take: 2 }) : reject(new Error("old"));
+    }));
+    const pending = store.auditionTake("vox", 2);
+    replace();
+    await store.auditionTake("vox", 3);
+    finish();
+    await pending;
+    expect(store.takeSolo()).toEqual({ track: "vox", take: 3 });
+    expect(store.error()).toBeNull();
   });
 
   it("keeps a pending poll through ordinary edits, Save As and rejected replacement events", async () => {

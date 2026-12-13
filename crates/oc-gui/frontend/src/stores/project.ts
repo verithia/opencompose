@@ -133,6 +133,7 @@ const {
   scrubPosition,
   setScrubPosition,
   takeSolo,
+  clearTakeSolo,
   smoothPositionBeats,
   cursorActive,
   previewCursorBeats,
@@ -357,6 +358,7 @@ function noteDocument(snap: ProjectSnapshot): void {
     path: snap.file_path,
     generation: documentIdentity().generation + 1,
   });
+  clearTakeSolo();
   setBlockSelection([]);
   setEditorSelection(null);
   setClipClipboard(null);
