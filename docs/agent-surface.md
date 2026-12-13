@@ -66,9 +66,9 @@ into `sections`.
 
 ## Clip projects
 
-Both readers use `.ocp`. Select **New clip project** or **Open clip project**
-for the clip workspace. Ordinary New and Open use the score reader. A parser
-failure never retries under the other reader. In an external client set
+Both readers use `.ocp`. Desktop New and Open use the clip reader. Choose
+**New score project** or **Open score project** for a score. A parser failure
+never retries under the other reader. In an external client set
 `clips: true` on `project_new` or `project_open`, with an absolute path and
 the current revision. A new clip project starts empty. The panel edits the
 open document.

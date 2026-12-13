@@ -240,11 +240,11 @@ export function Toolbar() {
               <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); workspaceStore.openChooser(); }}>
                 {i18n.t("workspace.switch")}
               </button>
-              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void newProjectDialog("clip"); }}>
-                {i18n.t("workspace.newClipProject")}
+              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void newProjectDialog("score"); }}>
+                {i18n.t("workspace.newScoreProject")}
               </button>
-              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void openFileDialog("clip"); }}>
-                {i18n.t("workspace.openClipProject")}
+              <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void openFileDialog("score"); }}>
+                {i18n.t("workspace.openScoreProject")}
               </button>
               <div class="preferences-divider" />
               <button class="toolbar-menu-item" role="menuitem" onClick={() => { setFileMenuOpen(false); void saveAsFileDialog(); }}>

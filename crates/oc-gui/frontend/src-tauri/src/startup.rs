@@ -68,6 +68,9 @@ pub fn parse_path(args: &[String], cwd: &Path) -> Result<Option<String>, String>
     };
     match args {
         [] => Ok(None),
+        [flag, path] if flag == "--clip" => {
+            crate::open_events::project_path(Path::new(path)).map(Some)
+        }
         [path] if !path.starts_with('-') => {
             // Linux desktop launchers may supply a file URI rather than a path.
             if path.starts_with("file:") {
@@ -76,12 +79,12 @@ pub fn parse_path(args: &[String], cwd: &Path) -> Result<Option<String>, String>
                     .map_err(|error| error.to_string())?;
                 return crate::open_events::path_from_url(&url).map(Some);
             }
-            let path = cwd.join(path);
-            path.to_str()
-                .map(|s| Some(s.to_owned()))
-                .ok_or_else(|| "Project path is not valid UTF-8".to_owned())
+            crate::open_events::project_path(&cwd.join(path)).map(Some)
         }
-        _ => Err("Usage: opencompose-gui [--debug] [--perf] [PROJECT.ocp]".to_owned()),
+        _ => Err(
+            "Usage: opencompose-gui [--debug] [--perf] [PROJECT.ocp | --clip ABSOLUTE.ocp]"
+                .to_owned(),
+        ),
     }
 }
 
@@ -134,22 +137,28 @@ mod tests {
 
     #[test]
     fn startup_paths() {
-        let cwd = Path::new("/work");
+        let cwd = &std::env::temp_dir();
+        let absolute = cwd.join("song.ocp").to_str().unwrap().to_owned();
         assert_eq!(parse_path(&[], cwd).unwrap(), None);
         assert_eq!(
             parse_path(&["my song.ocp".into()], cwd).unwrap(),
-            Some("/work/my song.ocp".into())
+            Some(cwd.join("my song.ocp").to_str().unwrap().to_owned())
         );
-        assert_eq!(
-            parse_path(&["/tmp/song.ocp".into()], cwd).unwrap(),
-            Some("/tmp/song.ocp".into())
-        );
+        for args in [
+            vec![absolute.clone()],
+            vec!["--clip".into(), absolute.clone()],
+            vec!["--".into(), "song.ocp".into()],
+        ] {
+            assert_eq!(parse_path(&args, cwd).unwrap(), Some(absolute.clone()));
+        }
+        assert!(parse_path(&["--clip".into(), "relative.ocp".into()], cwd).is_err());
+        assert!(parse_path(&["invalid.wav".into()], cwd).is_err());
         assert!(parse_path(&["a.ocp".into(), "b.ocp".into()], cwd).is_err());
         assert!(parse_path(&["--bad".into()], cwd).is_err());
         // Diagnostics flags are stripped before the path is parsed.
         assert_eq!(
             parse_path(&["--debug".into(), "--perf".into(), "x.ocp".into()], cwd).unwrap(),
-            Some("/work/x.ocp".into())
+            Some(cwd.join("x.ocp").to_str().unwrap().to_owned())
         );
         let (diag, rest) = parse_diag_options(&["--perf".into(), "x.ocp".into(), "--debug".into()]);
         assert!(diag.debug && diag.perf && diag.any());

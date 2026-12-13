@@ -31,27 +31,28 @@ describe("initProject", () => {
   it("opens the startup path after initialization", async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "take_startup_project") return "/music/my song.ocp";
-      return makeSnapshot({ name: cmd === "open_file" ? "Startup song" : "Empty" });
+      return makeSnapshot({ name: cmd === "clip_project" ? "Startup song" : "Empty" });
     });
     await store.initStartupProject();
-    expectInvoked("open_file", { path: "/music/my song.ocp" });
+    expectInvoked("clip_project", { path: "/music/my song.ocp", create: false });
     expect(store.project.name).toBe("Startup song");
   });
 
   it("keeps the default project without a startup path", async () => {
     invokeMock.mockImplementation(async (cmd: string) => cmd === "take_startup_project" ? null : makeSnapshot());
     await store.initStartupProject();
-    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "open_file")).toBe(false);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "clip_project" || cmd === "open_file")).toBe(false);
   });
 
   it("surfaces a failed startup open", async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "take_startup_project") return "/missing.ocp";
-      if (cmd === "open_file") throw new Error("Failed to read file");
+      if (cmd === "clip_project") throw new Error("Failed to read file");
       return makeSnapshot();
     });
     await store.initStartupProject();
     expect(store.error()).toContain("Failed to read file");
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "open_file")).toBe(false);
     expect(store.loading()).toBe(false);
   });
   it("loads project from backend", async () => {
@@ -302,7 +303,7 @@ describe("saveFile", () => {
     }));
     const saving = store.saveFile("/other.ocp");
     invokeMock.mockResolvedValueOnce({ ...opened, dsl_source: "replacement" });
-    await store.openFile(opened.file_path);
+    await store.openFile(opened.file_path, "score");
     finish();
     expect(await saving).toBe(false);
     expect(store.dslSource()).toBe("replacement");
@@ -323,7 +324,7 @@ describe("saveFile", () => {
     invokeMock.mockImplementationOnce(() => new Promise((_, reject) => {
       fail = () => reject({ kind: "project_in_use" });
     }));
-    const opening = store.openFile("/busy.ocp");
+    const opening = store.openFile("/busy.ocp", "score");
     await vi.waitFor(() => expect(fail).toBeDefined());
     if (order === "before") {
       publish();
@@ -354,7 +355,7 @@ describe("saveFile", () => {
     invokeMock.mockImplementationOnce(() => new Promise((_, reject) => {
       fail = () => reject({ kind: "project_in_use" });
     }));
-    const opening = store.openFile("/busy.ocp");
+    const opening = store.openFile("/busy.ocp", "score");
     await vi.waitFor(() => expect(fail).toBeDefined());
     if (order === "before") publish();
     expect(store.applyAiSnapshot(edited)).toBe(false);
@@ -387,7 +388,7 @@ describe("saveFile", () => {
     invokeMock.mockImplementationOnce(() => new Promise(resolve => {
       finish = () => resolve({ ...makeSnapshot(), file_path: "/next.ocp" });
     }));
-    const opening = store.openFile("/next.ocp");
+    const opening = store.openFile("/next.ocp", "score");
     await vi.waitFor(() => expect(finish).toBeDefined());
     fail();
     expect(await saving).toBe(false);
@@ -451,7 +452,7 @@ describe("document identity", () => {
       return TRANSPORT_STOPPED();
     });
 
-    await store.openFile("/a.ocp");
+    await store.openFile("/a.ocp", "score");
     const generation = store.documentIdentity().generation;
     selectPicks();
 
@@ -481,11 +482,11 @@ describe("document identity", () => {
       return TRANSPORT_STOPPED();
     });
 
-    await store.openFile("/a.ocp");
+    await store.openFile("/a.ocp", "score");
     const generation = store.documentIdentity().generation;
     selectPicks();
 
-    await store.openFile("/missing.ocp");
+    await store.openFile("/missing.ocp", "score");
     expect(store.error()).toContain("Failed to read file");
 
     await store.updateTrackMix(1, -6);
@@ -512,10 +513,10 @@ describe("document identity", () => {
       return TRANSPORT_STOPPED();
     });
 
-    await store.openFile("/a.ocp");
-    const slow = store.openFile("/slow.ocp");
+    await store.openFile("/a.ocp", "score");
+    const slow = store.openFile("/slow.ocp", "score");
     for (let i = 0; i < 4 && !failSlow; i++) await Promise.resolve();
-    await store.openFile("/b.ocp");
+    await store.openFile("/b.ocp", "score");
     const generation = store.documentIdentity().generation;
 
     failSlow(new Error("late failure"));
@@ -538,11 +539,11 @@ describe("document identity", () => {
       return TRANSPORT_STOPPED();
     });
 
-    await store.openFile("/a.ocp");
+    await store.openFile("/a.ocp", "score");
     const generation = store.documentIdentity().generation;
     selectPicks();
 
-    await store.openFile("/b.ocp");
+    await store.openFile("/b.ocp", "score");
 
     expect(store.documentIdentity().generation).toBe(generation + 1);
     expect(store.documentIdentity().path).toBe("/b.ocp");
@@ -563,7 +564,7 @@ describe("document identity", () => {
       if (cmd === "save_file") return makeSavedFile("/b.ocp", snapshot);
       return TRANSPORT_STOPPED();
     });
-    await store.openFile("/a.ocp");
+    await store.openFile("/a.ocp", "score");
     const generation = store.documentIdentity().generation;
     selectPicks();
     expect(await store.saveFile("/b.ocp")).toBe(true);
@@ -584,7 +585,7 @@ describe("document identity", () => {
       return TRANSPORT_STOPPED();
     });
 
-    await store.openFile("/a.ocp");
+    await store.openFile("/a.ocp", "score");
     const generation = store.documentIdentity().generation;
     const saving = store.saveFile("/b.ocp");
 
@@ -610,7 +611,7 @@ describe("newProjectAt", () => {
   it("creates the project at its file and clears undo", async () => {
     const snap = { ...makeSnapshot({ name: "New" }), file_path: "/songs/New.ocp" };
     invokeMock.mockResolvedValueOnce(snap);
-    await store.newProjectAt("/songs/New.ocp");
+    await store.newProjectAt("/songs/New.ocp", "score");
     expect(store.project.name).toBe("New");
     expect(store.filePath()).toBe("/songs/New.ocp");
     expect(store.selectedTrackIndex()).toBe(null);
@@ -1504,7 +1505,7 @@ describe("project duration", () => {
   it("updates when a project file opens", async () => {
     invokeMock.mockImplementation(async (cmd: string) =>
       cmd === "open_file" ? withDuration(12.5, "/tmp/song.ocp") : makeSnapshot());
-    await store.openFile("/tmp/song.ocp");
+    await store.openFile("/tmp/song.ocp", "score");
     expect(store.transport().duration_seconds).toBe(12.5);
   });
 });
@@ -1975,7 +1976,7 @@ describe("snapshot revisions", () => {
       if (cmd === "get_transport_state") return TRANSPORT_STOPPED();
       return makeSnapshot();
     });
-    await store.openFile("/b.ocp");
+    await store.openFile("/b.ocp", "score");
     log.clear();
 
     // The load bumped the revision, so the replaced document's replies are older.
@@ -1998,7 +1999,7 @@ describe("snapshot revisions", () => {
       if (cmd === "get_transport_state") return Promise.resolve(TRANSPORT_STOPPED());
       return Promise.resolve(makeSnapshot());
     });
-    const opening = store.openFile("/reset.ocp");
+    const opening = store.openFile("/reset.ocp", "score");
     for (let i = 0; i < 8 && !finishOpen; i++) await Promise.resolve();
     expect(finishOpen).toBeTypeOf("function");
 
