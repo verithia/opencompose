@@ -468,6 +468,10 @@
       "additionalProperties": false,
       "description": "Save the project. Omit path to save to the current file.",
       "properties": {
+        "expected_revision": {
+          "description": "Project revision guard; the call fails if the project moved to another revision",
+          "type": "integer"
+        },
         "path": {
           "description": "Optional .ocp path",
           "type": "string"

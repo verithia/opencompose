@@ -280,17 +280,23 @@ function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): 
 // A published save still belongs to this document if an overlapping Open
 // fails. Hold the reply until the load either replaces the document or fails.
 const pendingSaveReplies: Array<() => void> = [];
+// Only the newest edit can own the surviving document after a failed load.
+let editDuringLoad: ProjectSnapshot | null = null;
 
 function finishDocumentLoad(): void {
   documentLoadPending = null;
+  editDuringLoad = null;
   for (const resume of pendingSaveReplies.splice(0)) resume();
 }
 
 /** Withdraw a load that failed or was superseded before it applied a snapshot. */
 function cancelDocumentLoad(loadEpoch: number): void {
   if (documentLoadPending === loadEpoch) {
+    const edit = editDuringLoad;
     finishDocumentLoad();
     discardOnLoad = null;
+    // Restore the revision before any deferred save resumes and clears dirty.
+    if (edit) applyWithUndo(edit);
   }
 }
 
@@ -340,14 +346,18 @@ const [activePanel, setActivePanel] = createSignal<
  * load may install a document whose revision is lower than the one it replaced,
  * so its snapshot replaces the floor instead of being compared with it. While a
  * load is in flight every other reply describes the document being replaced and
- * is refused, whatever its revision.
+ * is refused. Keep the newest edit only in case the load fails.
  *
  * Returns whether the snapshot was adopted.
  */
 function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
   const replacing = documentLoadPending !== null;
   if (replacing && loadEpoch !== documentLoadPending) {
-    log.warn("project", `Ignored snapshot revision ${snap.revision}: a document load owns the next document`);
+    if (loadEpoch === undefined && Number.isFinite(snap.revision)
+        && snap.revision > (editDuringLoad?.revision ?? appliedRevision)) {
+      editDuringLoad = snap;
+    }
+    log.warn("project", `Snapshot revision ${snap.revision} could not apply during a document load`);
     return false;
   }
   // A reply without a revision (an old command, a stub) cannot move the floor.
@@ -698,7 +708,7 @@ async function saveFile(path?: string): Promise<boolean> {
     const previousPath = filePath();
     const epochAtStart = snapshotEpoch;
     const revision = appliedRevision;
-    const saved = await api.saveFile(target, revision);
+    const saved = await api.saveFile(target, revision, previousPath);
     if (!saved.published) {
       if (current() && sequence === saveSequence) setError(i18n.t("project.saveCopyOnly"));
       return false;

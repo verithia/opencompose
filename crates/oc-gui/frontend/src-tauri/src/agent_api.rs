@@ -3131,6 +3131,18 @@ fn dispatch_audition(
     )?)
 }
 
+fn project_save_source(state: &AppState, args: &Value) -> Result<commands::SaveSource, ToolError> {
+    let expected =
+        crate::tool_registry::arguments::RevisionGuard::decode(ToolId::ProjectSave, args)
+            .map_err(|error| error.to_string())?
+            .expected();
+    let inner = state.lock_inner();
+    Ok(commands::SaveSource {
+        revision: expected.unwrap_or(inner.revision),
+        path: inner.file_path.clone(),
+    })
+}
+
 fn project_save_result(saved: commands::SavedFile) -> Result<Value, ToolError> {
     if !saved.published {
         return Err(ToolError::new(
@@ -3401,10 +3413,11 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::project_mutation::ProjectSaveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            let revision = state(app).lock_inner().revision;
+            let source = project_save_source(&state(app), args)?;
             project_save_result(block_on(commands::save_file(
                 request.path,
-                revision,
+                source.revision,
+                source.path,
                 app.clone(),
             ))?)
         }
@@ -4283,6 +4296,34 @@ fn dispatch_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_save_honors_the_optional_callers_revision_at_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.ocp");
+        let state = AppState::new();
+        let revision = state.lock_inner().revision;
+        let args = json!({"expected_revision": revision});
+        state.lock_inner().bump_revision();
+        let source = project_save_source(&state, &args).unwrap();
+        let refused =
+            commands::save_document(Some(path.display().to_string()), &state, Some(source));
+        assert!(matches!(
+            refused,
+            Err(commands::ProjectError::SaveChanged { .. })
+        ));
+        assert!(!path.exists());
+        assert!(project_save_source(&state, &json!({"expected_revision": -1})).is_err());
+
+        for args in [json!({}), json!({"expected_revision": null})] {
+            let source = project_save_source(&state, &args).unwrap();
+            assert_eq!(source.revision, revision + 1);
+            let saved =
+                commands::save_document(Some(path.display().to_string()), &state, Some(source))
+                    .unwrap();
+            assert!(saved.published);
+        }
+    }
 
     #[test]
     fn project_save_reports_only_published_paths_as_success() {
@@ -5951,7 +5992,7 @@ providers:
         for entry in tools() {
             let name = entry["name"].as_str().unwrap();
             let property = &entry["inputSchema"]["properties"]["expected_revision"];
-            if is_mutation_tool(name) || guarded_exports.contains(&name) {
+            if is_mutation_tool(name) || guarded_exports.contains(&name) || name == "project_save" {
                 assert_eq!(property["type"], "integer", "{name}");
             } else {
                 assert!(

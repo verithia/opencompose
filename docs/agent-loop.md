@@ -743,7 +743,11 @@ drops the batch's undo/redo entries and moves the revision forward so stale
   revision and leaves no undo entry.
 * **No partial persistence.** `project_save` and `redo` refuse while a batch is
   open, so a crash cannot leave a half-applied edit on disk or replay a redo
-  under the batch. `project_open` / `project_new` cancel the batch because they
+  under the batch. When you call `project_save`, you can pass the
+  `expected_revision` from `project_get` to refuse a save if the project has
+  changed. If an edit lands during the write, `save_copy_only` means the file
+  contains the earlier revision and the open project keeps its changes.
+  `project_open` / `project_new` cancel the batch because they
   replace the whole session. `project_new` creates the file at the absolute
   `.ocp` path it is given, optionally from `starter`, and refuses an existing
   file.

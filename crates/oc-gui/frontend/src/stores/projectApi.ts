@@ -86,8 +86,8 @@ export interface SavedFile {
   revision: number;
   snapshot: ProjectSnapshot | null;
 }
-export const saveFile = (path: string | undefined, expectedRevision: number) =>
-  invoke<SavedFile>("save_file", { path: path ?? null, expectedRevision });
+export const saveFile = (path: string | undefined, expectedRevision: number, expectedPath: string | null) =>
+  invoke<SavedFile>("save_file", { path: path ?? null, expectedRevision, expectedPath });
 /** The operator answered Don't Save: the document must not reach the file. */
 export const discardUnsaved = () => invoke<ProjectSnapshot>("discard_unsaved");
 /** Check whether quitting needs a save decision or an active take. */

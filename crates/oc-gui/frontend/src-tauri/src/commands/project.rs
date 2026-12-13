@@ -839,6 +839,14 @@ pub(crate) fn install_document_with(
     log::info!("gui: preload_project {:?}", started.elapsed());
 }
 
+/// Renaming a project can keep its revision, so both values identify the
+/// document a queued save is allowed to capture. An untitled path is explicit.
+#[derive(Clone)]
+pub(crate) struct SaveSource {
+    pub(crate) revision: u64,
+    pub(crate) path: Option<PathBuf>,
+}
+
 /// Save the document: capture it under the lock, write without the lock, then
 /// publish the result.
 ///
@@ -849,12 +857,20 @@ pub(crate) fn install_document_with(
 pub async fn save_file(
     path: Option<String>,
     expected_revision: u64,
+    expected_path: Option<PathBuf>,
     app: tauri::AppHandle,
 ) -> Result<SavedFile, ProjectError> {
     let handle = app.clone();
     let saved = tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
-        save_document(path, &state, Some(expected_revision))
+        save_document(
+            path,
+            &state,
+            Some(SaveSource {
+                revision: expected_revision,
+                path: expected_path,
+            }),
+        )
     })
     .await
     .map_err(|error| ProjectError::other(format!("Background task failed: {error}")))??;
@@ -928,10 +944,12 @@ pub(crate) fn snapshot_for_save(
 fn snapshot_for_save_at(
     path: Option<String>,
     state: &AppState,
-    expected_revision: Option<u64>,
+    source: Option<SaveSource>,
 ) -> Result<SaveRequest, ProjectError> {
     let mut inner = state.lock_inner();
-    if expected_revision.is_some_and(|revision| revision != inner.revision) {
+    if source
+        .is_some_and(|source| source.revision != inner.revision || source.path != inner.file_path)
+    {
         return Err(ProjectError::save_changed());
     }
     // A preview is not the document: never write either side to disk.
@@ -1089,10 +1107,10 @@ pub(crate) fn needs_repoint(old_root: Option<&Path>, new_root: Option<&Path>) ->
 pub(crate) fn save_document(
     path: Option<String>,
     state: &AppState,
-    expected_revision: Option<u64>,
+    source: Option<SaveSource>,
 ) -> Result<SavedFile, ProjectError> {
     let _timer = oc_diag::perf_counter("cmd.save_file.ms").map(oc_diag::Timer::start);
-    save_captured(snapshot_for_save_at(path, state, expected_revision)?, state)
+    save_captured(snapshot_for_save_at(path, state, source)?, state)
 }
 
 pub(crate) fn save_captured(

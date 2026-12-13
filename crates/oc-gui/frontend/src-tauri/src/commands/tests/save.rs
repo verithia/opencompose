@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use super::support::{TempDir, state_with_project};
 
 use crate::commands::project::{
-    needs_repoint, publish_save, save_captured, save_document, save_file_inner, snapshot_for_save,
-    warm_preload_if_current, write_save, write_save_with_library,
+    SaveSource, needs_repoint, publish_save, save_captured, save_document, save_file_inner,
+    snapshot_for_save, warm_preload_if_current, write_save, write_save_with_library,
 };
 
 const SONG: &str = "@project \"Save\"\n  tempo: 120\n";
@@ -136,10 +136,12 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
 fn save_as_checks_the_callers_revision_before_writing() {
     let (dir, state) = saved_state("save-as-stale");
     let target = dir.path().join("stale.ocp");
-    let revision = state.lock_inner().revision;
+    let source = SaveSource {
+        revision: state.lock_inner().revision,
+        path: Some(dir.path().join("song.ocp")),
+    };
     state.lock_inner().bump_revision();
-    let Err(error) = save_document(Some(target.display().to_string()), &state, Some(revision))
-    else {
+    let Err(error) = save_document(Some(target.display().to_string()), &state, Some(source)) else {
         panic!("a stale request cannot write the current document");
     };
     assert_eq!(serde_json::to_value(error).unwrap()["kind"], "save_changed");
@@ -152,7 +154,11 @@ fn save_as_publishes_a_new_name_without_repointing_playback() {
     save_document(None, &state, None).unwrap();
     let target = dir.path().join("Étude.ocp");
     let revision = state.lock_inner().revision;
-    let saved = save_document(Some(target.display().to_string()), &state, Some(revision)).unwrap();
+    let source = SaveSource {
+        revision,
+        path: Some(dir.path().join("song.ocp")),
+    };
+    let saved = save_document(Some(target.display().to_string()), &state, Some(source)).unwrap();
     assert!(!saved.repointed);
     assert_eq!(state.lock_inner().file_path.as_ref(), Some(&target));
     assert_eq!(
@@ -165,6 +171,42 @@ fn save_as_publishes_a_new_name_without_repointing_playback() {
             "path": target, "published": true, "revision": revision, "snapshot": null
         })
     );
+}
+
+#[test]
+fn save_as_rejects_a_worker_admitted_after_a_newer_rename_at_the_same_revision() {
+    for untitled in [false, true] {
+        let (dir, state) = saved_state("save-as-admission");
+        let source = {
+            let mut inner = state.lock_inner();
+            if untitled {
+                inner.file_path = None;
+            }
+            SaveSource {
+                revision: inner.revision,
+                path: inner.file_path.clone(),
+            }
+        };
+        let older = dir.path().join("older.ocp");
+        let newer = dir.path().join("newer.ocp");
+        let saved = save_document(
+            Some(newer.display().to_string()),
+            &state,
+            Some(source.clone()),
+        )
+        .unwrap();
+        assert!(saved.published);
+        assert_eq!(saved.revision, source.revision);
+        let delayed = save_document(Some(older.display().to_string()), &state, Some(source));
+        assert!(matches!(
+            delayed,
+            Err(crate::commands::ProjectError::SaveChanged { .. })
+        ));
+        assert!(!older.exists());
+        let inner = state.lock_inner();
+        assert_eq!(inner.file_path.as_ref(), Some(&newer));
+        assert!(!inner.dirty);
+    }
 }
 
 #[test]
