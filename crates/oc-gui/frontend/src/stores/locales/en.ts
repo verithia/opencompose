@@ -386,6 +386,7 @@ export const en = {
   "folders.originHint.environment": "Named by variables such as CLAP_PATH or VST3_PATH. Change the variable to change these.",
   "folders.originHint.hostSettings": "Set in another music app's plugin settings. Change them in that app.",
   "folders.originHint.managed": "Sound packs installed from OpenCompose are kept here.",
+  "folders.error.accessDenied": "Access was denied. Check the folder permissions, then add the folder again.",
   "folders.error.notADirectory": "That folder does not exist.",
   "folders.error.alreadySearched": "That folder is already searched.",
   "folders.error.notListed": "That folder is no longer in your list.",

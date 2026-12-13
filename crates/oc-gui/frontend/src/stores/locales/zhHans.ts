@@ -424,6 +424,7 @@ export const zhHans = {
   "folders.originHint.environment": "由 CLAP_PATH 或 VST3_PATH 等变量指定。要更改，请修改相应变量。",
   "folders.originHint.hostSettings": "在其他音乐软件的插件设置中指定。请在该软件中更改。",
   "folders.originHint.managed": "从 OpenCompose 安装的音色包保存在这里。",
+  "folders.error.accessDenied": "访问被拒绝。请检查文件夹权限，然后重新添加该文件夹。",
   "folders.error.notADirectory": "该文件夹不存在。",
   "folders.error.alreadySearched": "该文件夹已在搜索范围内。",
   "folders.error.notListed": "该文件夹已不在你的列表中。",
