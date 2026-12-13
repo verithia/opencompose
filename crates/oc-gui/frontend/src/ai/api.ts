@@ -329,6 +329,7 @@ export function startConversation(selection: {
   workspace: string | null;
   revision: number;
   previous: string | null;
+  restoring?: string;
   turnActive: boolean;
 }) {
   return invoke<SessionMeta | null>("sessions_start", { selection });

@@ -996,6 +996,7 @@ fn selection(rig: &Rig) -> DesktopSelection {
         workspace: Some(rig.binding.workspace.clone()),
         revision: rig.revision(),
         previous: Some(rig.binding.session.clone()),
+        restoring: None,
         turn_active: false,
     }
 }
@@ -1144,5 +1145,76 @@ fn refused_new_conversations_leave_the_selected_lock_and_active_turn_alone() {
             .view(&rig.binding.session)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn a_workspace_round_trip_requires_a_new_attachment_even_when_the_panel_restores_the_same_session()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let _registry = crate::workspaces::test_root(dir.path().join("state"));
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let original = rig.binding.workspace.to_str().unwrap();
+    let other = dir.path().join("empty");
+    fs::create_dir(&other).unwrap();
+
+    // Choosing the open file's own directory or falling back to that directory
+    // does not change the effective scope.
+    commands::detached_for(rig.state());
+    commands::open_for(rig.state(), original).unwrap();
+    assert!(!rig.host.clear_stale_attachment(rig.state()));
+    assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+
+    commands::open_for(rig.state(), other.to_str().unwrap()).unwrap();
+    assert_eq!(
+        rig.state().lock_inner().file_path.as_ref(),
+        Some(&rig.binding.project)
+    );
+    commands::open_for(rig.state(), original).unwrap();
+    commands::open_session_from(rig.state(), &rig.host.store, &rig.binding.session, None).unwrap();
+    // Even if both notifications arrive late, the old binding cannot revive.
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
+    let edit = edit(CLIPS, &CLIPS.replace("C4 q", "F4 q"), rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"old-workspace","calls":[edit]}))["code"],
+        "wrong_host"
+    );
+    assert_eq!(rig.source(), CLIPS);
+    assert!(rig.host.clear_stale_attachment(rig.state()));
+    let discovered = rig.send(json!({"action":"discover"}));
+    assert_ne!(discovered["host"], rig.binding.host);
+    assert_eq!(discovered["attached"], false);
+}
+
+#[test]
+fn a_blank_panel_cannot_replace_an_unexpected_selected_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let requests = rig.app.state::<Requests>();
+    let mut blank = selection(&rig);
+    blank.previous = None;
+    assert!(rig.host.start_panel(rig.state(), &requests, blank).is_err());
+    assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+
+    let mut unrelated = selection(&rig);
+    unrelated.previous = None;
+    unrelated.restoring = Some("different".into());
+    assert!(
+        rig.host
+            .start_panel(rig.state(), &requests, unrelated)
+            .is_err()
+    );
+    let mut restoring = selection(&rig);
+    restoring.restoring = restoring.previous.take();
+    let created = rig
+        .host
+        .start_panel(rig.state(), &requests, restoring)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rig.send(json!({"action":"discover"}))["session"],
+        created.id
     );
 }

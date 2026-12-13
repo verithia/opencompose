@@ -468,6 +468,40 @@ describe("Explicit desktop conversations", () => {
     expect(openTitle()).toBe("New session");
   });
 
+  it.each(["restore", "new"])("keeps New when the remembered conversation and New overlap, %s finishes first", async first => {
+    backend.projectPath = empty().project_path!;
+    const scope = "/music\n/music/song.ocp";
+    aiSession.rememberOpen(scope, "s1");
+    const restore = held();
+    const start = held();
+    const original = invokeMock.getMockImplementation()!;
+    const page = await original("sessions_open", { id: "s1" });
+    invokeMock.mockImplementation((command: string, args?: unknown) =>
+      command === "sessions_open" ? restore.promise : original(command, args));
+    interceptStart(() => start.promise);
+    await mountPanel();
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_open", { id: "s1" }));
+    expect(aiSession.open()).toBeNull();
+    fireEvent.click(fresh());
+    expect(invokeMock).toHaveBeenCalledWith("sessions_start", {
+      selection: expect.objectContaining({ previous: null, restoring: "s1" }),
+    });
+    if (first === "restore") {
+      restore.resolve(page);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      start.resolve(empty());
+    } else {
+      start.resolve(empty());
+      await waitFor(() => expect(aiSession.open()).toBe("empty"));
+      restore.resolve(page);
+    }
+    await waitFor(() => expect(fresh().disabled).toBe(false));
+    expect(aiSession.open()).toBe("empty");
+    expect(aiSession.rememberedOpen(scope)).toBe("empty");
+    expect(openTitle()).toBe("New session");
+    expect(messageRows()).toHaveLength(0);
+  });
+
   it("leaves the selected transcript and draft alone when the host refuses", async () => {
     aiSession.setOpen("s1");
     interceptStart(() => Promise.reject({ kind: "conflict", message: "Check the open project." }));

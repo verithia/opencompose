@@ -151,8 +151,9 @@ The status bar shows `[ocp]` while attached. Apply or discard pending source
 text in the editor before an edit. The desktop keeps its own save decision.
 Run `session detach` to release the attachment. The desktop stays open.
 Returning to the same conversation after viewing the DSL keeps the
-attachment. Starting or selecting another conversation, reopening the
-project or using Save As to change its path revokes the previous
+attachment. Switching workspaces revokes it, even if you return to the
+same conversation. Starting or selecting another conversation, reopening
+the project or using Save As to change its path also revokes the previous
 attachment. Discover, verify and attach again. If the desktop is busy,
 wait for the current operation to finish before switching.
 Restart without the environment variable to disable attachment for

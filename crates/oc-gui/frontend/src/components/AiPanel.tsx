@@ -645,6 +645,7 @@ export function AiPanel(props: { onClose?: () => void }) {
   let scopeEpoch = 0;
   let listRequest = 0;
   let paintRequest = 0;
+  let restoring: { request: number; id: string } | null = null;
   const bindingFollower = createBindingFollower({
     status: aiApi.sessionBinding,
     bind: aiApi.bindSession,
@@ -841,6 +842,7 @@ export function AiPanel(props: { onClose?: () => void }) {
       return;
     }
     const request = paintRequest + 1;
+    restoring = { request, id: candidate };
     const current = () => !disposed && epoch === scopeEpoch && request === paintRequest;
     try {
       if (!(await paintSession(candidate)) && current()) {
@@ -853,6 +855,8 @@ export function AiPanel(props: { onClose?: () => void }) {
       aiSession.forgetOpen(scope);
       aiSession.setOpenScoped(scope, null);
       setOpenId(null);
+    } finally {
+      if (restoring?.request === request) restoring = null;
     }
   }
 
@@ -1389,10 +1393,14 @@ export function AiPanel(props: { onClose?: () => void }) {
     const epoch = scopeEpoch;
     const scope = sessionScope();
     const previous = openId();
+    // A remembered conversation can finish opening after this click. Its
+    // reply belongs to the earlier selection even if it paints before New.
+    const restore = restoring?.request === paintRequest ? restoring : null;
     const generation = store.documentIdentity().generation;
     const token = turnToken;
     const current = () => !disposed && epoch === scopeEpoch && scope === sessionScope()
-      && previous === openId() && generation === store.documentIdentity().generation && token === turnToken;
+      && generation === store.documentIdentity().generation && token === turnToken
+      && (previous === openId() || (restore?.request === paintRequest && restore.id === openId()));
     setSessionBusy(true);
     setSessionError(null);
     try {
@@ -1401,6 +1409,7 @@ export function AiPanel(props: { onClose?: () => void }) {
         workspace: workspaceStore.scopePath(),
         revision: store.documentRevision(),
         previous,
+        ...(restore && { restoring: restore.id }),
         turnActive: loading() || !!pendingSend() || flushing,
       });
       if (!current()) return;

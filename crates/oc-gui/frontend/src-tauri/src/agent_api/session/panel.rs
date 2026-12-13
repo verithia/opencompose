@@ -13,6 +13,7 @@ pub(crate) struct DesktopSelection {
     pub(super) workspace: Option<PathBuf>,
     pub(super) revision: u64,
     pub(super) previous: Option<String>,
+    pub(super) restoring: Option<String>,
     pub(super) turn_active: bool,
 }
 
@@ -75,14 +76,16 @@ impl Host {
         let _claim = crate::ai::agent_loop::host::scopeguard(requests, slot, &claim.identity);
         let mut inner = state.lock_inner();
         execution::idle(&inner).map_err(|_| busy())?;
+        // An automatic restore can acquire its lock before its reply reaches
+        // the panel. A blank view alone grants no right to replace another id.
+        let selected = inner.session_lock.as_ref().map(|lock| &lock.id);
+        let restored = selection
+            .restoring
+            .as_ref()
+            .is_some_and(|id| selected == Some(id));
         if inner.file_path != selection.project
             || inner.revision != selection.revision
-            || selection.previous.as_ref().is_some_and(|previous| {
-                inner
-                    .session_lock
-                    .as_ref()
-                    .is_none_or(|lock| lock.id != *previous)
-            })
+            || (selected != selection.previous.as_ref() && !restored)
         {
             return Err(conflict());
         }
