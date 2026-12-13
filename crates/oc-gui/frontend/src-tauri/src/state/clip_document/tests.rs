@@ -29,23 +29,6 @@ fn edit() -> UndoEdit {
 }
 
 #[test]
-fn waveform_requests_use_only_current_clip_sample_references() {
-    assert!(clip_command("audio_clip_peaks"));
-    let source = r#"@clip loop1 | sample: "assets/loop.wav"
-@track row
-  clip: loop1 [0 - 1]
-  @clip hit [1 - 2] | sample: "assets/hit.wav"
-"#;
-    let doc = Candidate::parse(source.into()).unwrap().document;
-    assert!(doc.references_sample("assets/loop.wav"));
-    assert!(doc.references_sample("assets/hit.wav"));
-    assert!(!doc.references_sample("assets/other.wav"));
-    assert!(!doc.references_sample("assets/../assets/loop.wav"));
-    let replacement = Candidate::parse(SONG.into()).unwrap().document;
-    assert!(!replacement.references_sample("assets/loop.wav"));
-}
-
-#[test]
 fn stale_clip_save_as_refuses_before_writing() {
     let (dir, state) = opened();
     let target = dir.path().join("copy.ocp");
@@ -280,6 +263,23 @@ fn clip_workspace_batch_stages_one_entry_checks_owner_and_preserves_redo_on_roll
     assert_eq!(inner.dsl_source, SONG);
     inner.redo_step().unwrap();
     assert_eq!(inner.dsl_source, SONG.replace("C4", "F4"));
+}
+
+#[test]
+fn waveform_requests_use_only_current_clip_sample_references() {
+    assert!(clip_command("audio_clip_peaks"));
+    let source = r#"@clip loop1 | sample: "assets/loop.wav"
+@track row
+  clip: loop1 [0 - 1]
+  @clip hit [1 - 2] | sample: "assets/hit.wav"
+"#;
+    let doc = Candidate::parse(source.into()).unwrap().document;
+    assert!(doc.references_sample("assets/loop.wav"));
+    assert!(doc.references_sample("assets/hit.wav"));
+    assert!(!doc.references_sample("assets/other.wav"));
+    assert!(!doc.references_sample("assets/../assets/loop.wav"));
+    let replacement = Candidate::parse(SONG.into()).unwrap().document;
+    assert!(!replacement.references_sample("assets/loop.wav"));
 }
 
 #[test]
