@@ -148,6 +148,16 @@ pub fn list_for(
     }
 }
 
+/// Explicit New conversation in the desktop panel. Without terminal opt-in
+/// the first message still creates the conversation.
+#[tauri::command]
+pub fn sessions_start(
+    app: tauri::AppHandle,
+    selection: crate::agent_api::session::DesktopSelection,
+) -> Result<Option<SessionMeta>, SessionError> {
+    crate::agent_api::session::start_conversation(&app, selection)
+}
+
 /// Starts a session and makes it the one the next turn saves into. `parent`
 /// forks: the new session begins with a copy of that conversation, and
 /// `through` copies only the first that many saved messages so the fork can
@@ -294,13 +304,48 @@ pub(crate) fn open_session_for(
     turns: Option<usize>,
 ) -> Result<LoadedPage, SessionError> {
     let store = store();
+    open_session_from(state, &store, id, turns)
+}
+
+pub(crate) fn open_session_from(
+    state: &AppState,
+    store: &Store,
+    id: &str,
+    turns: Option<usize>,
+) -> Result<LoadedPage, SessionError> {
+    let previous = state
+        .lock_inner()
+        .session_lock
+        .as_ref()
+        .map(|lock| lock._guard.generation());
     // The panel opens one conversation at a time. Taking the new lock first
     // keeps the current conversation open when another process holds this one.
-    let guard = acquire_session_lock(&store, id)?;
+    let guard = acquire_session_lock(store, id)?;
     let page = store
         .open_page(id, turns.unwrap_or(MAX_PAGE_TURNS))
         .map_err(SessionError::from)?;
-    state.lock_inner().session_lock = Some(OpenSessionLock {
+    let mut inner = state.lock_inner();
+    // Returning to the same panel repaints its transcript without replacing
+    // the lock that identifies the open conversation to attached editors.
+    if inner
+        .session_lock
+        .as_ref()
+        .is_some_and(|lock| lock.id == id)
+    {
+        return Ok(page);
+    }
+    if inner
+        .session_lock
+        .as_ref()
+        .map(|lock| lock._guard.generation())
+        != previous
+    {
+        return Err(SessionError::new(
+            SessionErrorKind::Conflict,
+            "The open conversation changed while loading.",
+        ));
+    }
+    inner.session_lock = Some(OpenSessionLock {
         id: id.to_owned(),
         _guard: guard,
     });

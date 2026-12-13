@@ -606,7 +606,7 @@ fn registered_content_does_not_grant_path_or_scan_authority() {
 }
 
 #[test]
-fn reopening_the_same_conversation_invalidates_the_desktop_attachment() {
+fn closing_and_reopening_the_same_conversation_invalidates_the_desktop_attachment() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::new(dir.path(), true, None);
     rig.as_desktop();
@@ -988,4 +988,161 @@ fn later_edits_and_clean_shutdown_leave_a_replacement_file_alone() {
         true
     );
     assert_eq!(fs::read(original).unwrap(), b"Another score");
+}
+
+fn selection(rig: &Rig) -> DesktopSelection {
+    DesktopSelection {
+        project: Some(rig.binding.project.clone()),
+        workspace: Some(rig.binding.workspace.clone()),
+        revision: rig.revision(),
+        previous: Some(rig.binding.session.clone()),
+        turn_active: false,
+    }
+}
+
+#[test]
+fn an_explicit_new_conversation_revokes_the_old_terminal_and_needs_no_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let requests = rig.app.state::<Requests>();
+    let previous = rig.binding.clone();
+    let previous_selection = selection(&rig);
+    let created = rig
+        .host
+        .start_panel(rig.state(), &requests, selection(&rig))
+        .unwrap()
+        .unwrap();
+    assert_ne!(created.id, previous.session);
+    assert_eq!(created.turns, 0);
+    assert!(created.model.is_empty() && created.provider.is_empty());
+    assert!(rig.host.store.view(&created.id).unwrap().is_empty());
+    assert_eq!(
+        created.project_path,
+        Some(BoundProject::of(&previous.project))
+    );
+    assert!(requests.active().unwrap().is_none());
+    assert!(rig.host.control.lock().unwrap().attached.is_none());
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
+    assert_eq!(
+        rig.call("old", "project_get", json!({}))["code"],
+        "wrong_host"
+    );
+    let edit = edit(CLIPS, &CLIPS.replace("C4 q", "B4 q"), rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"old-write","calls":[edit]}))["code"],
+        "wrong_host"
+    );
+    assert_eq!(rig.source(), CLIPS);
+    assert!(
+        rig.host
+            .start_panel(rig.state(), &requests, previous_selection)
+            .is_err()
+    );
+    let discovered = rig.send(json!({"action":"discover"}));
+    assert_eq!(discovered["session"], created.id);
+    assert_eq!(discovered["attached"], false);
+    let current = Binding::current(&rig.host.id, &rig.state().lock_inner()).unwrap();
+    rig.binding = current;
+    assert_eq!(rig.send(json!({"action":"attach"}))["attached"], true);
+    assert_eq!(
+        rig.call("read", "project_dsl", json!({}))["result"]["dsl"],
+        CLIPS
+    );
+}
+
+#[test]
+fn a_saved_project_can_start_without_a_previous_conversation_but_an_untitled_one_stays_lazy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let requests = rig.app.state::<Requests>();
+    let mut untitled = selection(&rig);
+    untitled.project = None;
+    rig.state().lock_inner().file_path = None;
+    assert!(
+        rig.host
+            .start_panel(rig.state(), &requests, untitled)
+            .unwrap()
+            .is_none()
+    );
+    assert!(rig.state().lock_inner().session_lock.is_none());
+    assert!(rig.host.control.lock().unwrap().attached.is_none());
+    rig.state().lock_inner().file_path = Some(rig.binding.project.clone());
+    let mut fresh = selection(&rig);
+    fresh.previous = None;
+    let created = rig
+        .host
+        .start_panel(rig.state(), &requests, fresh)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rig.send(json!({"action":"discover"}))["session"],
+        created.id
+    );
+    assert!(rig.host.store.view(&created.id).unwrap().is_empty());
+}
+
+#[test]
+fn panel_remount_keeps_the_selected_lock_and_a_real_switch_invalidates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let open = |id: &str| commands::open_session_from(rig.state(), &rig.host.store, id, None);
+    for _ in 0..2 {
+        open(&rig.binding.session).unwrap();
+        assert!(!rig.host.clear_stale_attachment(rig.state()));
+        assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+    }
+    let other = rig
+        .host
+        .store
+        .create(
+            Some(&rig.binding.workspace),
+            Some(&rig.binding.project),
+            None,
+            None,
+        )
+        .unwrap();
+    open(&other.id).unwrap();
+    assert!(rig.host.clear_stale_attachment(rig.state()));
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
+    open(&rig.binding.session).unwrap();
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
+}
+
+#[test]
+fn refused_new_conversations_leave_the_selected_lock_and_active_turn_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let requests = rig.app.state::<Requests>();
+    let start = |selection| rig.host.start_panel(rig.state(), &requests, selection);
+    let turn = requests
+        .claim_for("panel", Some(&rig.binding.session))
+        .unwrap()
+        .unwrap();
+    assert!(start(selection(&rig)).is_err());
+    assert!(requests.session_is("panel", &rig.binding.session).unwrap());
+    requests.release_owned("panel", &turn.identity).unwrap();
+    let mut active = selection(&rig);
+    active.turn_active = true;
+    assert!(start(active).is_err());
+    let mut stale = selection(&rig);
+    stale.revision += 1;
+    assert!(start(stale).is_err());
+    let mut wrong = selection(&rig);
+    wrong.project = Some(dir.path().join("other.ocp"));
+    assert!(start(wrong).is_err());
+    let mut wrong = selection(&rig);
+    wrong.workspace = Some(dir.path().join("elsewhere"));
+    assert!(start(wrong).is_err());
+    assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+    assert!(
+        rig.host
+            .store
+            .view(&rig.binding.session)
+            .unwrap()
+            .is_empty()
+    );
 }

@@ -103,11 +103,7 @@ pub fn spawn(app: AppHandle, launch: Option<session::Launch>) {
             return;
         }
     };
-    if standalone
-        || (app.state::<crate::startup::RunMode>().is_desktop()
-            && std::env::var_os("OPENCOMPOSE_SESSION_ATTACH").as_deref()
-                == Some(std::ffi::OsStr::new("1")))
-    {
+    if standalone || session::desktop_requested(&app) {
         session::Host::install(&app, launch);
     }
 

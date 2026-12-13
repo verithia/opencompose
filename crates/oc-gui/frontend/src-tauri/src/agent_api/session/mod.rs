@@ -11,10 +11,13 @@ use serde::{Deserialize, Serialize};
 use std::{io::Read, path::PathBuf, sync::Mutex};
 
 mod execution;
+mod panel;
 mod policy;
 mod receipt;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use panel::{DesktopSelection, desktop_requested, start_conversation};
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -271,15 +274,23 @@ impl Host {
     }
 
     fn clear_stale_attachment(&self, state: &AppState) -> bool {
-        let current = Binding::current(&self.id, &state.lock_inner()).ok();
         let Ok(mut control) = self.control.lock() else {
             return false;
         };
+        let current = Binding::current(&self.id, &state.lock_inner()).ok();
         if control.attached.is_some() && control.attached != current {
             control.attached = None;
             return true;
         }
         false
+    }
+
+    // A terminal can attach again between a switch and its notification.
+    // Serialize the indicator with the current selection, including late replies.
+    fn publish_attachment(&self, app: &AppHandle) {
+        if let Ok(control) = self.control.lock() {
+            let _ = app.emit("terminal_attachment", control.attached.is_some());
+        }
     }
 
     pub(super) fn stopping(&self) -> bool {
@@ -574,14 +585,14 @@ impl Client<'_> {
     }
 }
 
-/// A panel reopen replaces the session lock even if the conversation id
-/// stays the same. Drop the previous attachment and its indicator together.
+/// A project or conversation switch invalidates the previous attachment.
+/// Repainting the selected conversation preserves its lock and indicator.
 pub(crate) fn conversation_changed(app: &AppHandle) {
     if let Some(host) = app.try_state::<Host>()
         && !host.standalone()
         && host.clear_stale_attachment(&app.state::<AppState>())
     {
-        let _ = app.emit("terminal_attachment", false);
+        host.publish_attachment(app);
     }
 }
 
@@ -633,7 +644,7 @@ pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
     };
     let reply = client.handle(body);
     if !host.standalone() && (reply["attached"] == true || reply["detached"] == true) {
-        let _ = app.emit("terminal_attachment", reply["attached"] == true);
+        host.publish_attachment(app);
     }
     reply
 }
