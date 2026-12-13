@@ -371,6 +371,28 @@ it.each(["move", "error"])("ignores a delayed %s when a replacement reuses the I
   expect(position).not.toHaveFocus();
 });
 
+it("ignores a move failure while Open owns the next document", async () => {
+  const { position, view, revision, fail } = pendingMove();
+  let finishOpen!: () => void;
+  const waiting = new Promise<void>(resolve => { finishOpen = resolve; });
+  invokeMock.mockImplementation(async command => {
+    if (command !== "clip_project") return makeSnapshot();
+    await waiting;
+    return twoUses(revision);
+  });
+  const opening = store.openClipFile("/next.ocp");
+  try {
+    await vi.waitFor(() => expectInvoked("clip_project"));
+    fail();
+    await vi.waitFor(() => expect(position).toBeEnabled());
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(position).not.toHaveFocus();
+  } finally {
+    finishOpen();
+    await opening;
+  }
+});
+
 it("keeps a newer revision in control when a move reply is stale", async () => {
   const { position, revision, finish } = pendingMove();
   store.applyPreviewSnapshot(twoUses(revision + 2));

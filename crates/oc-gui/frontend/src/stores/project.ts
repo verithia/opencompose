@@ -889,7 +889,13 @@ async function restoreFromRecovery(path: string): Promise<boolean> {
 async function movePlacement(placement: number, track: number, start: string, expected: number) {
   if (documentLoadPending !== null || expected !== documentRevision()) return false;
   const generation = documentIdentity().generation;
-  const snapshot = await api.movePlacement(placement, track, start, expected);
+  let snapshot: ProjectSnapshot;
+  try {
+    snapshot = await api.movePlacement(placement, track, start, expected);
+  } catch (error) {
+    if (documentLoadPending !== null || generation !== documentIdentity().generation) return false;
+    throw error;
+  }
   return generation === documentIdentity().generation && applyWithUndo(snapshot, "movePlacement");
 }
 
