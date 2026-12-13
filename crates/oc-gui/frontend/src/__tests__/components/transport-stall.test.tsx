@@ -64,6 +64,11 @@ describe("arrangement display clock", () => {
   const at = (seconds: number) => ({
     ...TRANSPORT_PLAYING(), position_seconds: seconds, position_beats: seconds * 2,
   });
+  const trace = (since_start_ms: number, seq = 1, path = "play") => ({
+    path, seq, since_start_ms, delivered: true, latency_ms: 2,
+    block_frames: 512, frames_computed: 1024, blocks_computed: 2,
+    queued_frames: 512, splice_ms: null,
+  });
   let sample: TransportSnapshot;
   let read: () => Promise<typeof sample>;
   let container: HTMLElement;
@@ -214,6 +219,33 @@ describe("arrangement display clock", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(display().beats).toBe(2.06);
     expect(display().time).toBe("0:01.0");
+    await store.clearLoopRegion();
+  });
+
+  it.each([
+    { replyAt: 950, captured: false },
+    { replyAt: 950, captured: true },
+    { replyAt: 1100, captured: true },
+  ])("follows the wrap after a delayed pre-wrap sample at $replyAt ms (capture clock $captured)", async ({ replyAt, captured }) => {
+    await store.setLoopRegion(0, 2);
+    await store.toggleLoop();
+    const snapshot = (seconds: number, capturedAt: number) => ({
+      ...at(seconds), first_block: captured ? trace(100 + capturedAt) : undefined,
+    });
+    sample = snapshot(0.1, 0);
+    await store.play();
+    let answer!: (value: TransportSnapshot) => void;
+    read = () => new Promise(resolve => { answer = resolve; });
+    await vi.advanceTimersByTimeAsync(replyAt);
+    expect(display().beats).toBe(2);
+    answer(snapshot(0.15, 50));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(display().beats).toBe(2);
+    const next = (replyAt + 50 - 900) / 1000;
+    read = async () => snapshot(next, replyAt + 50);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(display().beats).toBeCloseTo(next * 2);
+    expect(display().pixels).toBeCloseTo(next * 48);
     await store.clearLoopRegion();
   });
 

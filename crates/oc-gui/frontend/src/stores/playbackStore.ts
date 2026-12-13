@@ -115,7 +115,7 @@ export function createPlaybackStore(
     return state.playing && !previewAnchor && !state.starting && !state.count_in_remaining_frames;
   }
 
-  function continuesPlayback(state: TransportSnapshot, elapsed: number) {
+  function continuesPlayback(state: TransportSnapshot, maxSampleGapMs: number) {
     const previous = transport();
     const clock = transportClock();
     if (!clock || !running(previous) || !running(state)) return false;
@@ -132,7 +132,14 @@ export function createPlaybackStore(
       const end = Math.min(clock.secondsAt(region.end_beats), state.duration_seconds);
       const sinceStart = state.position_seconds - clock.secondsAt(region.start_beats);
       const toEnd = Math.max(0, end - previous.position_seconds);
-      if (sinceStart >= -jitter && toEnd + sinceStart <= elapsed + jitter) return false;
+      // Only captures from the same start share a time origin. Otherwise
+      // the previous request and this reply bound the possible sample gap.
+      const from = previous.first_block;
+      const to = state.first_block;
+      const sameStart = from && to && from.seq > 0 && from.seq === to.seq && from.path === to.path
+        && Number.isFinite(to.since_start_ms) && from.since_start_ms >= 0 && to.since_start_ms > from.since_start_ms;
+      const gapMs = sameStart ? to.since_start_ms - from.since_start_ms : maxSampleGapMs;
+      if (sinceStart >= -jitter && toEnd + sinceStart <= gapMs / 1000 + jitter) return false;
     }
     return true;
   }
@@ -227,10 +234,12 @@ export function createPlaybackStore(
     // thread, requests cannot be answered, and a queue of them would only be
     // answered all at once afterwards.
     let requesting = false;
+    let previousRequest = performance.now();
     transportPollId = setInterval(async () => {
       if (requesting) return;
       requesting = true;
       try {
+        const requested = performance.now();
         const raw = await api.getTransportState();
         if (raw.project) applyWithUndo(raw.project);
         if (epoch !== playbackEpoch) return;
@@ -240,8 +249,9 @@ export function createPlaybackStore(
           setPreviewCursorBeats(raw.playing || raw.track_preview_rebuild ? raw.position_beats : null);
         }
         const now = performance.now();
-        const beat = continuesPlayback(state, (now - lastPollTime) / 1000)
+        const beat = continuesPlayback(state, now - previousRequest)
           ? advanceCursor(state, 0) : state.position_beats;
+        previousRequest = requested;
         lastPollTime = now;
         batch(() => {
           setTransport(state);
