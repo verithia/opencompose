@@ -302,7 +302,7 @@ export function ClipTimeline() {
         if (current()) setPrompt({ placement: p, track: row.id, unique: false });
       } },
     ];
-    if (p.kind === "notes") items.splice(2, 0, {
+    if (p.kind === "notes") items.splice(items.length - 2, 0, {
       label: t("clipEditor.addInstrument"), disabled: blocked() || picker.blocked(),
       onSelect: () => { if (current() && !blocked() && picker.open(p.id)) tabOpener = opener; },
     });
