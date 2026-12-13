@@ -55,6 +55,29 @@ impl Shared {
             }
         }
     }
+
+    /// Retire one worker. Only the last one retains a wake handle, and it
+    /// stays counted until it owns that handle. Publishing zero lets the
+    /// dispatching thread immediately move the pool or start another block.
+    fn finish_worker(&self, retain: impl FnOnce(&Thread) -> Thread) -> Option<Thread> {
+        let Err(1) = self
+            .running
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count > 1).then(|| count - 1)
+            })
+        else {
+            return None;
+        };
+        // The failed update acquires the preceding workers' releases. Only
+        // this worker remains, so nobody else can publish completion.
+        let caller = self.caller.load(Ordering::Acquire);
+        // SAFETY: dispatch publishes its Thread before the generation and
+        // waits for zero before it can move or replace that Thread. The
+        // borrowed handle is used only during retain, before the release.
+        let wake = retain(unsafe { &*caller });
+        self.running.store(0, Ordering::Release);
+        Some(wake)
+    }
 }
 
 /// Why a dispatch did not complete normally.
@@ -205,12 +228,8 @@ fn worker_loop(shared: &Shared) {
             }
         }
         shared.drain();
-        if shared.running.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let caller = shared.caller.load(Ordering::Acquire);
-            // SAFETY: the caller stores a pointer to its own `Thread` handle
-            // before publishing the generation and waits for `running` to
-            // reach zero before it can move or drop the pool.
-            unsafe { (*caller).unpark() };
+        if let Some(caller) = shared.finish_worker(Thread::clone) {
+            caller.unpark();
         }
     }
 }
@@ -336,6 +355,58 @@ mod tests {
             })
             .unwrap();
         assert!(ids.lock().unwrap().len() > 1, "all jobs ran on one thread");
+    }
+
+    #[test]
+    fn last_worker_retains_the_wake_before_the_next_dispatch_changes_callers() {
+        let mut workers = BlockWorkers::new(2, "test-wake", || {}).unwrap();
+        let shared = Arc::clone(&workers.shared);
+        // Stage the completion of a block without publishing a generation
+        // to the background worker. The first caller stays live throughout.
+        let first = std::thread::current();
+        shared
+            .caller
+            .store(std::ptr::from_ref(&first).cast_mut(), Ordering::Release);
+        shared.running.store(2, Ordering::Release);
+        assert!(shared.finish_worker(|_| panic!("early wake")).is_none());
+        let wake = shared
+            .finish_worker(|caller| {
+                // A spinning dispatcher can leave as soon as it observes zero.
+                assert_eq!(shared.running.load(Ordering::Acquire), 1);
+                caller.clone()
+            })
+            .unwrap();
+        assert_eq!(shared.running.load(Ordering::Acquire), 0);
+
+        // Delay the wake until a different thread completes the next block.
+        // No sleep or scheduling assumption separates the two generations.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| workers.dispatch(2, &|_| {}).unwrap())
+                .join()
+                .unwrap();
+        });
+        assert_ne!(workers.caller.id(), first.id());
+        assert_eq!(wake.id(), first.id());
+        wake.unpark();
+    }
+
+    #[test]
+    fn worker_completion_and_repeated_dispatch_do_no_heap_work() {
+        let mut workers = BlockWorkers::new(3, "test-wake-alloc", || {}).unwrap();
+        let first = std::thread::current();
+        let shared = Arc::clone(&workers.shared);
+        shared
+            .caller
+            .store(std::ptr::from_ref(&first).cast_mut(), Ordering::Release);
+        shared.running.store(1, Ordering::Release);
+        let operations = crate::test_alloc::operations(|| {
+            shared.finish_worker(Thread::clone).unwrap().unpark();
+            for _ in 0..64 {
+                workers.dispatch(8, &|_| {}).unwrap();
+            }
+        });
+        assert_eq!(operations, 0);
     }
 
     #[test]
