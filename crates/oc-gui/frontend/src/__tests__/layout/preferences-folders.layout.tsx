@@ -11,6 +11,7 @@
  * `tmp/layout-check/shots/preferences-folders-<locale>-<theme>.png`.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { capture } from "./capture";
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -223,7 +224,7 @@ describe("Folders preferences page layout", () => {
             return problems;
           });
           expect(found).toEqual([]);
-          await page.screenshot({ path: path.join(SHOT_DIR, `preferences-folders-${locale}-${theme}.png`) });
+          await capture(page, path.join(SHOT_DIR, `preferences-folders-${locale}-${theme}.png`));
           // Scrolled to the end, the last row clears the strip instead of hiding under it.
           const hidden = await page.evaluate(() => {
             const scroller = document.querySelector(".preferences-page")!;
@@ -234,7 +235,7 @@ describe("Folders preferences page layout", () => {
             return last.bottom > strip.top + 1 ? `last row under the details by ${last.bottom - strip.top}px` : null;
           });
           expect(hidden).toBeNull();
-          await page.screenshot({ path: path.join(SHOT_DIR, `preferences-folders-${locale}-${theme}-end.png`) });
+          await capture(page, path.join(SHOT_DIR, `preferences-folders-${locale}-${theme}-end.png`));
         } finally {
           await page.close();
         }
