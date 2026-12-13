@@ -1,0 +1,97 @@
+import { describe, expect, it } from "vitest";
+import { clipPosition, clipRows } from "../../utils/clipRows";
+import { createProjectClock } from "../../utils/projectClock";
+
+const at = (bar: number, beat: number, subdivision = 0) => ({ bar, beat, subdivision });
+const clock = createProjectClock({
+  tempo: 120, time_signature: { numerator: 4, denominator: 4 },
+  tempo_map: [{ position: at(2, 1), bpm: 60 }],
+  time_sig_map: [{ position: at(3, 1), numerator: 7, denominator: 8 }],
+  key: null, key_map: [], swing: null,
+});
+const point = (num: number, den: number, millis = 0, anchor?: ReturnType<typeof at>) => ({
+  ...(anchor ?? at(1, 1)),
+  exact: {
+    anchored: !!anchor, musical: { num, den }, has_musical: true,
+    time: { mantissa: millis, scale: 3 }, has_time: millis !== 0,
+  },
+});
+
+describe("authored timeline rows", () => {
+  it("resolves shared clips once per placement, keeping source rows and instrument groups", () => {
+    const notes = { instruments: [{ name: "Upper" }, { name: "Lower" }] };
+    const clip = { id: 4, name: "Duet", color: "#abcdef", content: { Instrument: notes } };
+    const placement = {
+      id: 5, name: "Theme", content: { Shared: { id: 4, name: "Duet" } }, muted: false,
+      pass: { start: point(1, 96), end: point(385, 96) },
+      offset: { Quarters: { num: 1, den: 8 } }, loop_length: { Quarters: { num: 17, den: 2 } },
+    };
+    const again = {
+      ...placement, id: 6, name: null, muted: true, content: { Shared: { id: null, name: "Duet" } },
+      pass: { start: at(3, 2, 1), end: at(4, 1) }, offset: null, loop_length: null,
+    };
+    const project = {
+      buses: [], clips: [clip], tracks: [
+        { id: 1, name: "Keys", color: "#123456", muted: true, placements: [placement, again] },
+        { id: 2, name: "Spare", muted: false, placements: [] },
+      ],
+    };
+    const rows = clipRows(project, clock);
+    expect(rows.map(row => row.name)).toEqual(["Keys", "Spare"]);
+    expect(rows[0]).toMatchObject({ id: 1, color: "#123456", muted: true });
+    expect(rows[1].placements).toEqual([]);
+    const [first, second] = rows[0].placements;
+    expect(rows[0].placements).toHaveLength(2);
+    expect(first).toMatchObject({
+      id: 5, label: "Theme", clipName: "Duet", kind: "notes", color: "#abcdef", muted: false,
+      start: 1 / 96, end: 1 / 96 + 8.5, offset: 0.125,
+    });
+    expect(first.pass).toBeCloseTo(4);
+    expect(second).toMatchObject({ id: 6, label: "Duet", start: 8.625, end: 11.5, offset: 0, muted: true });
+    expect(first.data).toBe(notes);
+    expect(second.data).toBe(notes);
+  });
+
+  it("projects inline sample offsets backwards and total loop time forwards across tempo changes", () => {
+    const sample = { sample: "media/hit.wav" };
+    const placement = {
+      id: 2, content: { Inline: { id: 3, name: "Pickup", content: { Sample: sample } } },
+      pass: { start: point(-1, 2, 125, at(2, 1)), end: at(3, 1) },
+      offset: { Seconds: { mantissa: 25, scale: 2 } },
+      loop_length: { Seconds: { mantissa: 5125, scale: 3 } },
+    };
+    const next = { ...placement, id: 4, pass: { start: point(4, 1, 125), end: at(3, 1) } };
+    const project = { buses: [], tracks: [{ id: 1, name: "Audio", placements: [placement, next] }] };
+    const [a, b] = clipRows(project, clock)[0].placements;
+    expect(a).toMatchObject({
+      start: 3.75, end: 9, pass: 4.25, offset: 0.5, kind: "sample", file: "media/hit.wav", label: "Pickup",
+    });
+    expect(a.data).toBe(sample);
+    expect(b.start).toBe(4.125);
+    expect(b.offset).toBe(0.375);
+    expect(b.end).toBe(9.25);
+  });
+
+  it("resolves elapsed event time after musical time, including before the project origin", () => {
+    expect(clipPosition(point(1, 2, 750), clock, 3)).toBe(1.5);
+    expect(clipPosition(point(0, 1, 250), clock, -1)).toBe(0.5);
+    expect(clipPosition(point(1, 2, -500, at(2, 1)), clock)).toBe(4);
+    expect(clipPosition(point(0, 1, 2250), clock)).toBe(4.25);
+  });
+
+  it.each([
+    [{ BusMix: { bus: "room", control: "Vol" } }, "bus(room).vol"],
+    [{ PresetParameter: { preset: "keys", parameter: { Hosted: { label: "Cutoff", id: 7 } } } }, 'preset(keys)."Cutoff"#7'],
+    [{ BusEffect: { bus: "Side bus", effect: { Label: "tone" }, parameter: { SchemaPath: ["eq", "gain"] } } },
+      'bus("Side bus").fx(tone).eq.gain'],
+    [{ ClipMix: { clip: "kit", instrument: "kick", output: "Main", control: "Pan" } }, "clip(kit).kick.out(main).mix.pan"],
+  ] as const)("identifies automation targets without flattening their point data (%s)", (target, address) => {
+    const automation = { target, points: [{ position: point(1, 3) }] };
+    const inline = { id: 1, name: "Sweep", content: { Automation: automation } };
+    const placement = { id: 2, content: { Inline: inline }, pass: { start: at(1, 1), end: at(2, 1) } };
+    const project = { buses: [], tracks: [{ id: 3, name: "Control", placements: [placement] }] };
+    const [item] = clipRows(project, clock)[0].placements;
+    expect(item).toMatchObject({ label: "Sweep", kind: "automation", target: address });
+    expect(item.data).toBe(automation);
+  });
+});

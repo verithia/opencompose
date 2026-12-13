@@ -947,6 +947,11 @@ pub fn move_inline_pattern_to_track(
 pub async fn audio_clip_peaks(file: String, state: State<'_, AppState>) -> Result<String, String> {
     let root = {
         let inner = state.lock_inner();
+        if let Some(doc) = &inner.authored
+            && !doc.references_sample(&file)
+        {
+            return Err("The sample is not part of the open clip project.".into());
+        }
         inner
             .file_path
             .as_deref()

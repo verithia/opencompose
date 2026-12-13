@@ -181,3 +181,29 @@ describe("project rename", () => {
     });
   });
 });
+
+it("uses authored counts and keeps playback limitations visible beside an editable source", async () => {
+  const document = {
+    ...makeSnapshot(), authored: {
+      project: {
+        tracks: [{ id: 5, name: "Author row", placements: [] }],
+        buses: [{ id: 7, name: "Room" }],
+      },
+      playback_gap: { code: "unsupported", message: "Unavailable sample processing" },
+    },
+  };
+  invokeMock.mockImplementation(async cmd => {
+    if (cmd === "take_startup_project") return null;
+    if (cmd === "scan_plugins") return [];
+    return document;
+  });
+  const root = render(() => <App />);
+  expect(await root.findByText("Author row")).toBeVisible();
+  expect(root.getByText("1 tracks")).toBeVisible();
+  expect(root.getByText("1 buses")).toBeVisible();
+  const gap = root.container.querySelector(".clip-warning")!;
+  expect(gap).toHaveTextContent("Unavailable sample processing");
+  fireEvent.click(gap.querySelector("button")!);
+  expect(root.container.querySelector(".dsl-textarea")).toBeVisible();
+  panelStore.closeSidebar();
+});

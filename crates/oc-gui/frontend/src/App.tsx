@@ -25,6 +25,7 @@ import { Brand } from "./components/Brand";
 import { WindowResizeEdges } from "./components/WindowControls";
 import { BuildProgressChip } from "./components/BuildProgressChip";
 import { Toolbar } from "./components/Toolbar";
+import { ClipTimeline, showClipSource } from "./components/ClipTimeline";
 import { Timeline } from "./components/Timeline";
 import { Mixer } from "./components/Mixer";
 import { DslEditor } from "./components/DslEditor";
@@ -106,7 +107,17 @@ export default function App() {
   let dividerRef: HTMLDivElement | undefined;
   let splitContainerRef: HTMLDivElement | undefined;
 
+  const statusProject = () => store.authored()?.project ?? store.project;
   const statusSelection = createMemo(() => {
+    const doc = store.authored();
+    if (doc) {
+      const selected = store.selectedPlacementId();
+      for (const row of store.authoredRows()) {
+        const placement = row.placements.find(p => p.id === selected);
+        if (placement) return row.name + " / " + placement.label;
+      }
+      return i18n.t("status.noSelection");
+    }
     const track = store.selectedTrack();
     const pattern = store.selectedPattern();
     if (pattern && track) return `${track.name} / ${pattern.name}`;
@@ -491,7 +502,9 @@ export default function App() {
               when={!workspaceStore.startSurface()}
               fallback={<div class="workspace-start"><WorkspaceChooser /></div>}
             >
-              <Timeline />
+              <Show when={store.authored()} fallback={<Timeline />}>
+                <ClipTimeline />
+              </Show>
             </Show>
           </div>
 
@@ -513,7 +526,7 @@ export default function App() {
             >
               {/* Tab strip header */}
               <div class="bottom-panel-tabs">
-                <For each={BOTTOM_MODES}>
+                <For each={store.authored() ? BOTTOM_MODES.filter(id => id === "history" || id === panelStore.bottomMode()) : BOTTOM_MODES}>
                   {(mode) => {
                     // Don't show "detail" in the tab strip — it's opened by interaction only
                     if (mode === "detail") return null;
@@ -564,8 +577,8 @@ export default function App() {
                 <span class="status-error selectable">{store.error()}</span>
               </Show>
               <Show when={!store.error()}>
-                <span class="status-chip">{store.project.tracks.length} {i18n.t("status.tracks")}</span>
-                <span class="status-chip">{store.project.buses.length} {i18n.t("status.buses")}</span>
+                <span class="status-chip">{statusProject().tracks.length} {i18n.t("status.tracks")}</span>
+                <span class="status-chip">{statusProject().buses.length} {i18n.t("status.buses")}</span>
                 <span class="status-chip">{statusKey()}</span>
                 <span class="status-chip selected">{i18n.t("status.selection", { selection: statusSelection() })}</span>
                 <span class="status-chip space-target" data-space-target={spaceTarget()}>
@@ -616,8 +629,8 @@ export default function App() {
             </div>
             <div
               class="status-project"
-              title={i18n.t("status.renameProjectHint")}
-              onDblClick={() => setRenameProject(store.project.name ?? "")}
+              title={store.authored() ? undefined : i18n.t("status.renameProjectHint")}
+              onDblClick={() => { if (!store.authored()) setRenameProject(store.project.name ?? ""); }}
             >
               <Show when={terminalAttached()}>
                 <span title={i18n.t("history.author.client", { owner: "ocp" })}>[ocp] </span>
@@ -821,6 +834,12 @@ export default function App() {
 function BottomPanelContent(props: { mode: BottomMode }) {
   return (
     <Switch>
+      <Match when={store.authored() && props.mode !== "history"}>
+        <div class="clip-empty">
+          {i18n.t("arrangement.scoreOnly")}
+          <button class="toolbar-btn text-btn" onClick={showClipSource}>{i18n.t("arrangement.editSource")}</button>
+        </div>
+      </Match>
       <Match when={props.mode === "clips"}><PatternPanel /></Match>
       <Match when={props.mode === "pianoroll"}><PianoRoll /></Match>
       <Match when={props.mode === "presets"}><PresetEditor /></Match>
@@ -852,14 +871,9 @@ function SidebarPanelContent(props: { id: SidebarPanelId }) {
 function AnyPanelContent(props: { id: PanelId }) {
   return (
     <Switch>
-      <Match when={props.id === "clips"}><PatternPanel /></Match>
-      <Match when={props.id === "pianoroll"}><PianoRoll /></Match>
-      <Match when={props.id === "presets"}><PresetEditor /></Match>
-      <Match when={props.id === "mixer"}><Mixer /></Match>
-      <Match when={props.id === "drumpads"}><DrumKitPanel /></Match>
-      <Match when={props.id === "samples"}><SampleMarketPanel /></Match>
-      <Match when={props.id === "history"}><HistoryPanel /></Match>
-      <Match when={props.id === "detail"}><DetailView /></Match>
+      <Match when={BOTTOM_MODES.includes(props.id as BottomMode)}>
+        <BottomPanelContent mode={props.id as BottomMode} />
+      </Match>
       <Match when={props.id === "dsl"}><DslEditor /></Match>
       <Match when={props.id === "plugins"}><PluginBrowser /></Match>
       <Match when={props.id === "store"}><StoreBrowser /></Match>

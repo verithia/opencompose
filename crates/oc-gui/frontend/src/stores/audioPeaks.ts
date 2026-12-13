@@ -10,6 +10,7 @@ const pyramids = new Map<string, PeakPyramid>();
 const pending = new Map<string, Promise<PeakPyramid | null>>();
 const fileVersions = new Map<string, [Accessor<number>, Setter<number>]>();
 let generation = 0;
+export const peakGeneration = () => generation;
 /// Files that produced no payload: the media is absent or unreadable.
 const missing = new Set<string>();
 const [version, setVersion] = createSignal(0);

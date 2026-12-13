@@ -1,0 +1,389 @@
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
+import { peaksMissing } from "../stores/audioPeaks";
+import { store } from "../stores/project";
+import { panelStore } from "../stores/panels";
+import { registerCommand } from "../stores/commands";
+import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
+import { gridDivision, GRID_OPTIONS, gridOptionLabel, setGridDivision, snapQuarterToGrid } from "../stores/grid";
+import { i18n } from "../stores/i18n";
+import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
+import { projectClock } from "../utils/projectClock";
+import { beginPointerDrag } from "../utils/pointerDrag";
+import { createTimelineViewport } from "../utils/timelineViewport";
+import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
+import { TextPromptDialog } from "./TextPromptDialog";
+import { ClipThumbnail } from "./ClipThumbnail";
+import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { useTooltip } from "./Tooltip";
+import "./ClipTimeline.css";
+
+const t = i18n.t;
+const px = (n: number) => n + "px";
+const caption = (p: ClipRowPlacement, width: number) => {
+  if (p.kind !== "automation" || !p.target) {
+    // Preserve the distinguishing number when adjacent numbered clips have
+    // only enough room for the same truncated prefix.
+    const name = p.label;
+    if (width >= name.length * 6 + 8) return name;
+    const sequence = name.match(/^(.+?)\s+(#?\d+)(?:\s+·\s+.+)?$/u);
+    if (!sequence) return name;
+    const [, prefix, number] = sequence;
+    const short = prefix + " " + number;
+    return width >= short.length * 6 + 8 ? short : Array.from(prefix)[0] + " " + number;
+  }
+  const path = p.target.split(".");
+  const parameter = path.pop()!.replace(/^"(.+)"#\d+$/, "$1");
+  const effect = path.at(-1)?.match(/^fx\(([^)]+)\)$/)?.[1];
+  return effect ? effect + " · " + parameter : parameter;
+};
+const rank = (p: ClipRowPlacement) => p.muted ? -1 : p.kind === "automation" ? 0 : 1;
+
+/** The editable timeline only takes identities and grouping from the authored
+ * document. A change in synth allocation must never add a UI row. */
+export function ClipTimeline() {
+  let viewport!: HTMLDivElement;
+  let gutter!: HTMLDivElement;
+  let ruler!: HTMLDivElement;
+  const visibility = createTimelineViewport(() => viewport);
+  const clock = createMemo(() => projectClock(store.project.properties));
+  const rows = store.authoredRows;
+  const total = createMemo(() => rows().reduce((end, row) =>
+    row.placements.reduce((v, p) => Math.max(v, p.end), end), 16));
+  const [available, setAvailable] = createSignal(1024);
+  const [customZoom, setCustomZoom] = createSignal<number>();
+  const scale = () => customZoom() ?? Math.min(28, Math.max(1, available() - 6) / total());
+  const width = () => Math.max(available(), Math.ceil(total() * scale()) + 4);
+  const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
+  const [follow, setFollow] = createSignal(true);
+  const [pending, setPending] = createSignal(false);
+  const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
+  const [ghost, setGhost] = createSignal<{ row: number; start: number; duration: number }>();
+  const [seeking, setSeeking] = createSignal<number>();
+  const cursor = () => store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats;
+  const uses = createMemo(() => {
+    const counts = new Map<number, number>();
+    for (const row of rows()) for (const p of row.placements) counts.set(p.clipId, (counts.get(p.clipId) ?? 0) + 1);
+    return counts;
+  });
+  const focus = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]')?.focus({ preventScroll: true });
+  function reveal(row: ClipRow, p: ClipRowPlacement) {
+    store.setSelectedPlacementId(p.id);
+    const x = p.start * scale();
+    if (x < viewport.scrollLeft || x >= viewport.scrollLeft + available())
+      viewport.scrollLeft = Math.max(0, x - available() / 4);
+    const band = viewport.querySelector<HTMLElement>('[data-clip-row="' + row.id + '"]');
+    if (band) {
+      const top = band.offsetTop - gutter.offsetHeight;
+      if (top < viewport.scrollTop || band.offsetTop + band.offsetHeight > viewport.scrollTop + viewport.clientHeight)
+        viewport.scrollTop = Math.max(0, top - band.offsetHeight);
+    }
+    measure();
+    focus(p.id);
+  }
+  // The bottom editor animates open. A result visible before the split
+  // can slide underneath it. Only follow a row that was already visible,
+  // so resizing never jumps back to an earlier selection after scrolling.
+  let previousHeight = 0;
+  function resizeViewport() {
+    const height = viewport.clientHeight;
+    const selected = store.selectedPlacementId();
+    if (selected != null && height && height < previousHeight) {
+      const band = viewport.querySelector<HTMLElement>('[data-placement="' + selected + '"]')
+        ?.closest<HTMLElement>("[data-clip-row]");
+      if (band) {
+        const top = band.offsetTop - viewport.scrollTop;
+        const bottom = top + band.offsetHeight;
+        if (top >= gutter.offsetHeight && top < previousHeight && bottom > height)
+          viewport.scrollTop += Math.min(top - gutter.offsetHeight, bottom - height);
+      }
+    }
+    previousHeight = height;
+    measure();
+  }
+  function measure() {
+    const size = viewport.clientWidth - gutter.offsetWidth;
+    const widthChanged = size > 0 && size !== available();
+    if (widthChanged) setAvailable(size);
+    const left = viewport.scrollLeft;
+    if (widthChanged || left < bounds().left + available() / 3 || left + available() * 1.33 > bounds().right)
+      setBounds({ left: left - available(), right: left + 2 * available() });
+  }
+  function zoom(factor: number, anchor = available() / 2) {
+    const beat = (viewport.scrollLeft + anchor) / scale();
+    setCustomZoom(Math.min(160, Math.max(Math.min(4, Math.max(1, available() - 6) / total()), scale() * factor)));
+    viewport.scrollLeft = Math.max(0, beat * scale() - anchor);
+    measure();
+  }
+  function fit() {
+    setCustomZoom(undefined);
+    viewport.scrollLeft = 0;
+    measure();
+  }
+  const marks = createMemo(() => {
+    const result: { bar: number; x: number; show: boolean }[] = [];
+    const c = clock();
+    const from = c.barBeatAt(Math.max(0, bounds().left / scale())).bar;
+    const last = c.barBeatAt(Math.min(width(), bounds().right) / scale()).bar;
+    let lastLabel = -Infinity;
+    const step = Math.max(1, Math.ceil((last - from) / 1200));
+    for (let bar = from; bar <= last; bar += step) {
+      const x = c.barStartQuarter(bar) * scale();
+      const show = x - lastLabel >= 37;
+      if (show) lastLabel = x;
+      result.push({ bar, x, show });
+    }
+    return result;
+  });
+  createEffect(on(() => store.documentIdentity().generation, () => {
+    cancel?.();
+    setPrompt(undefined);
+    if (viewport) { viewport.scrollTop = 0; fit(); }
+  }, { defer: true }));
+  createEffect(() => {
+    if (!viewport || !follow() || !store.transport().playing) return;
+    const x = cursor() * scale() - viewport.scrollLeft;
+    if (x < 0 || x > available()) viewport.scrollLeft += x - available() / 6;
+  });
+  const blocked = () => store.documentLoadPending || !!store.dslDraft() || pending();
+  async function edit(run: () => Promise<boolean>) {
+    if (blocked()) return;
+    const generation = store.documentIdentity().generation;
+    setPending(true);
+    try { await run(); }
+    catch (err) { if (generation === store.documentIdentity().generation) store.setError(String(err)); }
+    finally { setPending(false); }
+  }
+  const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());
+  let cancel: (() => void) | undefined;
+  createEffect(on(rows, () => {
+    cancel?.();
+    setPrompt(undefined);
+  }, { defer: true }));
+  function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
+    if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
+    if (p) store.setSelectedPlacementId(p.id);
+    if (p && blocked()) return;
+    const revision = store.documentRevision();
+    const generation = store.documentIdentity().generation;
+    const start = at(e.clientX);
+    const zoom = scale();
+    const division = gridDivision();
+    const current = () => generation === store.documentIdentity().generation &&
+      revision === store.documentRevision() && zoom === scale() && division === gridDivision() && !store.documentLoadPending;
+    let owner: number | undefined;
+    cancel?.();
+    if (!p) setSeeking(start);
+    cancel = beginPointerDrag({
+      element: e.currentTarget, pointerId: e.pointerId,
+      onMove(x, y) {
+        if (!current()) { cancel?.(); return; }
+        if (!p) { setSeeking(at(x)); return; }
+        if (!owner && Math.hypot(x - e.clientX, y - e.clientY) < 5) return;
+        owner ??= beginBlockGesture("move");
+        const band = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-clip-row]");
+        if (!band) { setGhost(undefined); return; }
+        const snapped = Math.abs(x - e.clientX) < 3 ? p.start : snapQuarterToGrid(p.start + at(x) - start, division);
+        setGhost({ row: Number(band.dataset.clipRow), start: snapped, duration: p.end - p.start });
+      },
+      onEnd(committed) {
+        if (owner !== undefined) endBlockGesture(owner);
+        const end = ghost();
+        const destination = seeking();
+        setGhost(undefined);
+        setSeeking(undefined);
+        if (!committed || !current()) return;
+        if (!p && destination != null) void store.seek(destination);
+        if (!p || !end || (row?.id === end.row && p.start === end.start)) return;
+        // Vertical motion must preserve the source expression, including exact time.
+        const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
+        if (text) void edit(() => store.movePlacement(p.id, end.row, text, revision));
+      },
+    });
+  }
+
+  function context(e: MouseEvent | KeyboardEvent, row: ClipRow, p: ClipRowPlacement) {
+    e.preventDefault();
+    const opener = e.currentTarget as HTMLElement;
+    opener.focus({ preventScroll: true });
+    store.setSelectedPlacementId(p.id);
+    const revision = store.documentRevision();
+    const generation = store.documentIdentity().generation;
+    const current = () => generation === store.documentIdentity().generation &&
+      store.documentRevision() === revision && rows().includes(row);
+    const keyboard = !("clientX" in e) || (!e.clientX && !e.clientY);
+    const rect = opener.getBoundingClientRect();
+    const x = keyboard ? rect.left : e.clientX;
+    const y = keyboard ? rect.bottom : e.clientY;
+    const sameTime = row.placements.filter(v => keyboard ? v.start < p.end && v.end > p.start
+      : v.start <= at(x) && v.end > at(x));
+    const items: ContextMenuItem[] = [
+      { type: "heading", label: p.label },
+      { label: t("arrangement.seek"), onSelect: () => { if (current()) void store.seek(p.start); } },
+      { label: t("dsl.move"), disabled: blocked(), onSelect: () => {
+        if (current()) setPrompt({ placement: p, track: row.id, unique: false });
+      } },
+    ];
+    if (p.startExpression && rows().length > 1) items.push({
+      type: "group", label: t("arrangement.moveTo"), disabled: blocked(),
+      items: rows().filter(other => other !== row).map(other => ({
+        label: other.name, onSelect: () => {
+          if (current()) void edit(() => store.movePlacement(p.id, other.id, p.startExpression!, revision));
+        },
+      })),
+    });
+    if (p.shared) items.push({ label: t("arrangement.unique"), disabled: blocked(), onSelect: () => {
+      if (current()) setPrompt({ placement: p, track: row.id, unique: true });
+    } });
+    items.push({ label: t("arrangement.editSource"), onSelect: () => { if (current()) showClipSource(); } });
+    if (sameTime.length > 1) items.push({ type: "separator" }, ...sameTime.map(v => ({
+      label: v.label + " · " + positionLabel(clock(), v.start) + " · #" + v.id,
+      checked: v === p, onSelect: () => { if (current()) reveal(row, v); },
+    })));
+    items.push({ type: "separator" }, { type: "info", rows: details(row, p) });
+    openContextMenu({ x, y, items });
+  }
+
+  const details = (row: ClipRow, p: ClipRowPlacement) => clipInfo(row, p, clock(), uses().get(p.clipId)!);
+  onMount(() => {
+    resizeViewport();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resizeViewport) : null;
+    observer?.observe(viewport);
+    const commands = [
+      registerCommand("view.zoomIn", () => zoom(1.5)),
+      registerCommand("view.zoomOut", () => zoom(1/1.5)),
+      registerCommand("view.zoomToFit", fit),
+      registerCommand("view.followPlayhead", () => { setFollow(v => !v); }),
+    ];
+    onCleanup(() => {
+      cancel?.();
+      observer?.disconnect();
+      commands.forEach(dispose => dispose());
+    });
+  });
+  return <div class="timeline-panel clip-arrangement" onPointerDown={() => panelStore.setActiveRegion("timeline")}>
+    <Show when={store.authored()?.playback_gap}>{gap =>
+      <div class="clip-warning" role="status">
+        <span class="selectable">{t("dsl.unavailable")} {gap().message}</span>
+        <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>
+      </div>
+    }</Show>
+    <div class="clip-scroll" ref={viewport} onScroll={measure} onWheel={e => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, Math.max(0, e.clientX - gutter.getBoundingClientRect().right));
+    }}>
+      <div class="clip-sheet" style={{ "--sheet-width": px(width()) }}>
+        <div class="clip-axis">
+          <div ref={gutter} class="clip-gutter"><span>{t("panel.clips")}</span>
+            <button aria-label={t("command.view.followPlayhead")} aria-pressed={follow()}
+              title={t("command.view.followPlayhead")} onClick={() => setFollow(v => !v)}>⤳</button>
+          </div>
+          <div ref={ruler} class="clip-bars" role="slider" tabIndex={0}
+            aria-label={t("arrangement.seek")} aria-valuemin={0} aria-valuemax={Math.max(total(), cursor())}
+            aria-valuenow={seeking() ?? cursor()} aria-valuetext={positionLabel(clock(), seeking() ?? cursor())}
+            onPointerDown={e => gesture(e)}
+            onKeyDown={e => {
+              const step = 1 / gridDivision();
+              const next = e.key === "ArrowLeft" ? Math.max(0, cursor() - step)
+                : e.key === "ArrowRight" ? Math.min(total(), cursor() + step)
+                : e.key === "Home" ? 0 : e.key === "End" ? total() : null;
+              if (next != null) { e.preventDefault(); e.stopPropagation(); void store.seek(next); }
+            }}>
+            <For each={marks()}>{mark => <span style={{ left: px(mark.x) }}>{mark.show ? mark.bar : ""}</span>}</For>
+          </div>
+        </div>
+        <div class="clip-lines">
+          <For each={marks()}>{mark => <i style={{ left: px(mark.x) }} />}</For>
+          <b style={{ left: px((seeking() ?? cursor()) * scale()) }} />
+        </div>
+        <For each={rows()}>{(row, index) => {
+          const [nearby, setNearby] = createSignal(false);
+          const visible = createMemo(() => row.placements.filter(p => p.end * scale() >= bounds().left &&
+            p.start * scale() <= bounds().right).sort((a, b) => rank(a) - rank(b) || (b.end - b.start) - (a.end - a.start)));
+          return <div class="clip-row" data-clip-row={row.id} ref={el => visibility.observe(el, setNearby)}
+            style={{ "--row-ink": row.color || "var(--track-color-" + (index() % 8) + ")" }}>
+            <div class="clip-gutter">
+              <small>{String(index() + 1).padStart(2, "0")}</small>
+              <span title={row.name}>{row.name}</span>
+              <Show when={row.muted}><small>{t("tooltip.muted")}</small></Show>
+            </div>
+            <div class="clip-band" onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
+              <For each={visible()}>{p => {
+                const w = () => (p.end - p.start) * scale();
+                const count = instrumentCount(p);
+                const title = () => count > 1 ? t("timeline.playlistNoteGroup", { name: p.label, count }) : p.label;
+                const missing = () => !!p.file && peaksMissing(p.file);
+                return <button class="clip-use" classList={{ inactive: row.muted || p.muted }}
+                  data-placement={p.id} data-kind={p.kind} aria-haspopup="menu"
+                  aria-label={title() + (p.muted || row.muted ? " · " + t("tooltip.muted") : "")}
+                  aria-pressed={store.selectedPlacementId() === p.id}
+                  style={{ left: px(p.start * scale()), width: px(Math.max(1, w())), "--clip-ink": p.color || "var(--row-ink)" }}
+                  onPointerDown={e => gesture(e, row, p)}
+                  onClick={() => store.setSelectedPlacementId(p.id)}
+                  onDblClick={() => { store.setSelectedPlacementId(p.id); showClipSource(); }}
+                  onKeyDown={e => {
+                    if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row, p);
+                  }}
+                  onContextMenu={e => context(e, row, p)}
+                  {...useTooltip(() => ({ title: title(), subtitle: missing() ? t("arrangement.noWave") : undefined,
+                    rows: details(row, p) }))}>
+                  <Show when={w() >= 24}>
+                    <span>{caption(p, w() - (w() > 105 && count > 1 ? 29 : 0))}</span>
+                    <Show when={w() > 105 && count > 1}><small>♪ {count}</small></Show>
+                  </Show>
+                  <Show when={nearby() && w() >= 8}>
+                    <div class="clip-picture" classList={{ "no-media": missing() }}>
+                      <ClipThumbnail kind={p.kind} file={p.file} data={p.data} start={p.start}
+                        stereoOffset={p.stereoOffset} duration={p.end - p.start} pass={p.pass} offset={p.offset} clock={clock()} />
+                    </div>
+                  </Show>
+                </button>;
+              }}</For>
+              <Show when={ghost()?.row === row.id}>
+                <div class="clip-drop" style={{ left: px(ghost()!.start * scale()), width: px(ghost()!.duration * scale()) }} />
+              </Show>
+            </div>
+          </div>;
+        }}</For>
+        <Show when={!uses().size}>
+          <div class="clip-empty">{t("arrangement.empty")}
+            <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>
+          </div>
+        </Show>
+      </div>
+    </div>
+    <div class="clip-footer">
+      <div class="timeline-zoom-center">
+        <button class="zoom-step" aria-label={t("timeline.zoomOut")} onClick={() => zoom(1 / 1.5)}>−</button>
+        <span class="zoom-label">{t("arrangement.scale", { px: Number(scale().toPrecision(2)) })}</span>
+        <button class="zoom-step" aria-label={t("timeline.zoomIn")} onClick={() => zoom(1.5)}>+</button>
+        <button class="zoom-step" aria-label={t("command.view.zoomToFit")} onClick={fit}>↔</button>
+      </div>
+      <div class="timeline-zoom-bar"><label class="timeline-grid-label">{t("menu.grid.grid")}
+        <select class="timeline-grid-select" value={gridDivision()} onChange={e => setGridDivision(Number(e.currentTarget.value))}>
+          <For each={GRID_OPTIONS}>{option => <option value={option.value}>{gridOptionLabel(option)}</option>}</For>
+        </select>
+      </label></div>
+    </div>
+    <Show when={prompt()} keyed>{item => {
+      const p = item.placement;
+      const revision = store.documentRevision();
+      const close = () => { setPrompt(undefined); focus(p.id); };
+      return <TextPromptDialog title={t(item.unique ? "arrangement.copyName" : "dsl.start")}
+        initial={item.unique ? p.clipName : p.startExpression ?? ""} onCancel={close}
+        onConfirm={value => {
+          if (prompt() !== item) return;
+          close();
+          void edit(() => item.unique ? store.makePlacementUnique(p.id, value, revision)
+            : store.movePlacement(p.id, item.track, value, revision));
+        }} />;
+    }}</Show>
+  </div>;
+}
+
+export function showClipSource() {
+  const floating = panelStore.getFloating("dsl");
+  if (!floating) return panelStore.openSidebar("dsl");
+  if (floating.minimized) panelStore.toggleMinimize("dsl");
+  panelStore.bringToFront("dsl");
+}

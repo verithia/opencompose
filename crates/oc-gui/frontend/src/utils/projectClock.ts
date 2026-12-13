@@ -90,8 +90,10 @@ export function createProjectClock(properties: ProjectProperties) {
     nonnegative(quarter);
     return lastAtOrBefore(tempos, (t) => t.quarter, quarter).bpm;
   };
+  const tempoChangesBetween = (start: number, end: number) =>
+    tempos.some((segment, i) => i > 0 && segment.quarter > start && segment.quarter < end);
   builds += 1;
-  return { quarterAt, barBeatAt, secondsAt, quarterAtSeconds, meterAtBar, barStartQuarter, tempoAt };
+  return { quarterAt, barBeatAt, secondsAt, quarterAtSeconds, meterAtBar, barStartQuarter, tempoAt, tempoChangesBetween };
 }
 
 /** The clock for one document revision. Callers share it until the store
