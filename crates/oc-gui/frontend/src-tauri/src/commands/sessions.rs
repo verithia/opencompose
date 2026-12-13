@@ -148,12 +148,23 @@ pub fn list_for(
     }
 }
 
+/// Explicit New conversation in the desktop panel. Without terminal opt-in
+/// the first message still creates the conversation.
+#[tauri::command]
+pub fn sessions_start(
+    app: tauri::AppHandle,
+    selection: crate::agent_api::session::DesktopSelection,
+) -> Result<Option<SessionMeta>, SessionError> {
+    crate::agent_api::session::start_conversation(&app, selection)
+}
+
 /// Starts a session and makes it the one the next turn saves into. `parent`
 /// forks: the new session begins with a copy of that conversation, and
 /// `through` copies only the first that many saved messages so the fork can
 /// stop at a completed turn.
 #[tauri::command]
 pub fn sessions_new(
+    app: tauri::AppHandle,
     project: Option<String>,
     title: Option<String>,
     parent: Option<String>,
@@ -170,6 +181,7 @@ pub fn sessions_new(
     .map_err(SessionError::from)?;
     let store = store();
     hold_open_session(&state, &store, &meta.id)?;
+    crate::agent_api::session::conversation_changed(&app);
     Ok(meta)
 }
 
@@ -275,11 +287,14 @@ pub fn sessions_load(id: String) -> Result<Loaded, String> {
 /// The conversation at its newest turns, for the panel to open.
 #[tauri::command]
 pub fn sessions_open(
+    app: tauri::AppHandle,
     id: String,
     turns: Option<usize>,
     state: State<AppState>,
 ) -> Result<LoadedPage, SessionError> {
-    open_session_for(&state, &id, turns)
+    let page = open_session_for(&state, &id, turns)?;
+    crate::agent_api::session::conversation_changed(&app);
+    Ok(page)
 }
 
 /// Open a conversation for the panel and keep its lock until another one opens.
@@ -289,13 +304,48 @@ pub(crate) fn open_session_for(
     turns: Option<usize>,
 ) -> Result<LoadedPage, SessionError> {
     let store = store();
+    open_session_from(state, &store, id, turns)
+}
+
+pub(crate) fn open_session_from(
+    state: &AppState,
+    store: &Store,
+    id: &str,
+    turns: Option<usize>,
+) -> Result<LoadedPage, SessionError> {
+    let previous = state
+        .lock_inner()
+        .session_lock
+        .as_ref()
+        .map(|lock| lock._guard.generation());
     // The panel opens one conversation at a time. Taking the new lock first
     // keeps the current conversation open when another process holds this one.
-    let guard = acquire_session_lock(&store, id)?;
+    let guard = acquire_session_lock(store, id)?;
     let page = store
         .open_page(id, turns.unwrap_or(MAX_PAGE_TURNS))
         .map_err(SessionError::from)?;
-    state.lock_inner().session_lock = Some(OpenSessionLock {
+    let mut inner = state.lock_inner();
+    // Returning to the same panel repaints its transcript without replacing
+    // the lock that identifies the open conversation to attached editors.
+    if inner
+        .session_lock
+        .as_ref()
+        .is_some_and(|lock| lock.id == id)
+    {
+        return Ok(page);
+    }
+    if inner
+        .session_lock
+        .as_ref()
+        .map(|lock| lock._guard.generation())
+        != previous
+    {
+        return Err(SessionError::new(
+            SessionErrorKind::Conflict,
+            "The open conversation changed while loading.",
+        ));
+    }
+    inner.session_lock = Some(OpenSessionLock {
         id: id.to_owned(),
         _guard: guard,
     });
@@ -395,8 +445,19 @@ pub fn sessions_rename(id: String, title: String) -> Result<SessionMeta, String>
 pub fn sessions_set_permission(
     id: String,
     permission: sessions::SessionPermission,
+    requests: State<crate::ai_service::Requests>,
 ) -> Result<SessionMeta, String> {
-    store().set_permission(&id, permission)
+    set_permission_for(&store(), &requests, &id, permission)
+}
+
+pub(crate) fn set_permission_for(
+    store: &Store,
+    requests: &crate::ai_service::Requests,
+    id: &str,
+    permission: sessions::SessionPermission,
+) -> Result<SessionMeta, String> {
+    let _change = requests.begin_permission_change(id)?;
+    store.set_permission(id, permission)
 }
 
 /// Sets or clears this conversation's goal. `None` clears it. The change is
@@ -416,11 +477,14 @@ pub fn sessions_set_goal(
 /// Delete one saved session. The conversation's lock is required, so another
 /// process cannot delete a conversation the panel has open.
 pub fn sessions_delete(
+    app: tauri::AppHandle,
     id: String,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<(), SessionError> {
-    delete_session_for(&state, &requests, &id)
+    delete_session_for(&state, &requests, &id)?;
+    crate::agent_api::session::conversation_changed(&app);
+    Ok(())
 }
 
 /// Delete a conversation after taking its lock; also releases the panel's hold

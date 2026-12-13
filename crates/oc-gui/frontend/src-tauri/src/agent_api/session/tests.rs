@@ -1,0 +1,1220 @@
+//! A loopback connection exercises production policy, document commands,
+//! receipt persistence and cancellation. Only webview ownership is simulated.
+use super::*;
+use crate::state;
+use crate::{
+    ai::sessions::{MessageKind, SessionPermission, message_kind},
+    edit_history::Author,
+    tool_registry::ToolId,
+};
+use std::{
+    fs,
+    io::Write,
+    net::{TcpListener, TcpStream},
+    sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
+
+const CLIPS: &str = include_str!("../../../../src/ai/clip-example.ocp");
+const SCORE: &str = "@project \"Score\"\n  tempo: 120\n";
+struct Rig {
+    host: Host,
+    app: tauri::AppHandle<MockRuntime>,
+    binding: Binding,
+    events: AtomicUsize,
+}
+
+impl Rig {
+    fn new(dir: &std::path::Path, clips: bool, session: Option<String>) -> Self {
+        let workspace = dir.canonicalize().unwrap();
+        let project = workspace.join("Two voices Ω.ocp");
+        if !project.exists() {
+            fs::write(&project, if clips { CLIPS } else { SCORE }).unwrap();
+        }
+        let app = mock_builder()
+            .manage(AppState::new())
+            .manage(Requests::default())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        let launch = Launch {
+            workspace,
+            project,
+            title: session.is_none().then(|| "Sketch".to_string()),
+            session,
+            clips,
+            allow_edits: true,
+            proof: make_token().unwrap(),
+        };
+        let host = Host::open(&state, Store::new(dir.join("sessions")), Some(launch)).unwrap();
+        let binding = Binding::current(&host.id, &state.lock_inner()).unwrap();
+        Self {
+            host,
+            app: app.handle().clone(),
+            binding,
+            events: AtomicUsize::new(0),
+        }
+    }
+
+    fn as_desktop(&mut self) {
+        self.host.proof = None;
+        self.host.control.get_mut().unwrap().attached = None;
+        self.send(json!({"action":"attach"}));
+    }
+
+    fn state(&self) -> &AppState {
+        self.app.state::<AppState>().inner()
+    }
+    fn source(&self) -> String {
+        self.state().lock_inner().dsl_source.clone()
+    }
+    fn revision(&self) -> u64 {
+        self.state().lock_inner().revision
+    }
+
+    fn send(&self, body: Value) -> Value {
+        self.with_check(body, &|_| true)
+    }
+
+    fn with_check(&self, mut body: Value, ready: &dyn Fn(u64) -> bool) -> Value {
+        if body.get("binding").is_none()
+            && !matches!(body["action"].as_str(), Some("discover" | "ready"))
+        {
+            body["binding"] = json!(self.binding);
+        }
+        self.client(
+            &|id, args, owner| self.dispatch(id, args, owner),
+            ready,
+            &|event| {
+                assert_eq!(event["snapshot"]["revision"], self.revision());
+                assert_eq!(event["replaces_document"], false);
+                self.events.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        )
+        .handle(body.to_string().as_bytes())
+    }
+
+    fn dispatch(&self, id: ToolId, args: &Value, owner: &str) -> Result<Value> {
+        let state = self.state();
+        if let Some(reply) = crate::agent_tools::clips::dispatch(state, id, args, owner) {
+            return Ok(reply);
+        }
+        if let Some(reply) = super::super::dispatch_skill(id, args) {
+            return reply.map_err(|_| Error::ToolFailed);
+        }
+        use crate::agent_tools::project_mutation::{Request, execute};
+        let request = Request::decode(id, args).map_err(|_| Error::InvalidArgs)?;
+        execute(self.app.state(), request).map_err(|_| Error::ToolFailed)
+    }
+
+    fn client<'a>(
+        &'a self,
+        dispatch: &'a dyn Fn(ToolId, &Value, &str) -> Result<Value>,
+        ready: &'a dyn Fn(u64) -> bool,
+        notify: &'a dyn Fn(Value) -> bool,
+    ) -> Client<'a> {
+        Client {
+            host: &self.host,
+            state: self.state(),
+            requests: self.app.state::<Requests>().inner(),
+            dispatch,
+            ready,
+            notify,
+        }
+    }
+
+    fn call(&self, id: &str, tool: &str, args: Value) -> Value {
+        self.send(json!({"action":"invoke","id":id,"calls":[{"tool":tool,"args":args}]}))
+    }
+}
+
+fn edit(source: &str, target: &str, revision: u64) -> Value {
+    json!({"tool":"project.edit","args":{"path":"project","expected_revision":revision,"expected_dsl":source,"dsl":target}})
+}
+
+#[test]
+fn standalone_owns_history_and_persisted_audio_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let start = rig.send(json!({"action":"discover"}));
+    assert_eq!(start["mode"], "standalone");
+    assert_eq!(start["session"], rig.binding.session);
+    assert!(start.get("proof").is_none());
+    assert_eq!(
+        rig.send(json!({"action":"ready","proof":"wrong"}))["code"],
+        "not_owner"
+    );
+    let tools = rig.send(json!({"action":"tools"}));
+    assert_eq!(
+        tools["tools"].as_array().unwrap().len(),
+        crate::tool_registry::catalog().len()
+    );
+    let schema = rig.send(json!({"action":"schema","tool":"project.edit"}));
+    assert_eq!(schema["tool"]["available"], true);
+    assert!(
+        schema["tool"]["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("expected_revision"))
+    );
+    assert!(rig.call("skills", "list_skills", json!({}))["ok"] == true);
+    let project = rig.call("inspect", "project_get", json!({}));
+    assert_eq!(project["result"]["workspace"], "clips");
+    let rev = rig.revision();
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let call = json!({"action":"invoke","id":"change","calls":[edit(CLIPS,&next,rev)]});
+    let change = rig.send(call.clone());
+    assert_eq!(change["ok"], true, "{change}");
+    assert_eq!(rig.revision(), rev + 1);
+    assert_eq!(rig.source(), next);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), next);
+    assert_eq!(rig.send(call.clone()), change);
+    assert_eq!(
+        rig.call("change", "project_get", json!({}))["code"],
+        "request_conflict"
+    );
+    assert_eq!(
+        rig.call("stale", "undo", json!({"expected_revision":rev}))["code"],
+        "stale"
+    );
+    assert_eq!(
+        rig.call("undo", "undo", json!({"expected_revision":rev+1}))["ok"],
+        true
+    );
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), CLIPS);
+    assert_eq!(
+        rig.call("redo", "redo", json!({"expected_revision":rev+2}))["ok"],
+        true
+    );
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), next);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 3);
+    let audio = rig.call("listen", "audition_range", json!({"start":0.0,"end":0.5}));
+    assert_eq!(audio["ok"], true, "{audio}");
+    let path = audio["result"]["source_render"].as_str().unwrap();
+    assert!(std::path::Path::new(path).is_file());
+    assert!(audio["result"]["audio"].get("base64").is_none());
+    let view = rig.host.store.view(&rig.binding.session).unwrap();
+    assert!(view.iter().all(|row| matches!(
+        message_kind(row),
+        Some(MessageKind::HostNotice | MessageKind::Audition)
+    )));
+    let row = view.last().unwrap();
+    assert_eq!(row["source_render"], path);
+    assert_eq!(row["media"][0], audio["result"]["clip"]);
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Rig::new(other_dir.path(), true, None);
+    assert!(
+        other
+            .host
+            .store
+            .terminal_artifact(&other.binding.session, &audio["result"])
+            .is_err()
+    );
+    assert_eq!(
+        other.call("cross", "audio_analyze", json!({"path":path}))["code"],
+        "archive"
+    );
+    let old = rig.binding.clone();
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":"not-the-owner"}))["code"],
+        "not_owner"
+    );
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":rig.host.proof}))["shutdown"],
+        true
+    );
+    drop(rig);
+    let reopened = Rig::new(dir.path(), true, Some(old.session.clone()));
+    assert_eq!(reopened.source(), next);
+    assert_eq!(
+        reopened.send(json!({"action":"status","binding":old}))["code"],
+        "wrong_host"
+    );
+    let revision = reopened.revision();
+    assert_eq!(reopened.send(call), change);
+    assert_eq!(reopened.revision(), revision);
+    let artifact = reopened.send(json!({"action":"artifact","id":"listen"}));
+    assert_eq!(
+        artifact["source_render"],
+        json!(std::path::Path::new(path).canonicalize().unwrap())
+    );
+    for tool in ["audio_analyze", "analyze_notes", "audio_compare"] {
+        let args = if tool == "audio_compare" {
+            json!({"reference":path,"candidate":artifact["source_render"]})
+        } else {
+            json!({"path":artifact["source_render"]})
+        };
+        let reply = reopened.call(tool, tool, args);
+        assert_eq!(reply["ok"], true, "{tool}: {reply}");
+    }
+    assert_eq!(artifact["audio"]["mime"], "audio/wav");
+    assert!(
+        artifact["audio"]["base64"]
+            .as_str()
+            .unwrap()
+            .starts_with("UklG")
+    );
+    assert_eq!(
+        reopened.call("rewind", "undo", json!({"expected_revision":revision}))["ok"],
+        true
+    );
+    assert_eq!(reopened.source(), CLIPS);
+}
+
+#[test]
+fn desktop_binding_preserves_unsaved_music_and_refuses_unapproved_or_stale_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let unsaved = CLIPS.replace("C4 q", "B4 q");
+    let rev = rig.revision();
+    rig.state()
+        .lock_inner()
+        .commit_clip(
+            state::clip_document::Candidate::parse(unsaved.clone()).unwrap(),
+            state::UndoEdit::new("User", state::UndoScope::Project),
+            rev,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        rig.call("inspect", "project_dsl", json!({}))["result"]["dsl"],
+        unsaved
+    );
+    let current = rig.revision();
+    let changed = unsaved.replace("B4 q", "G4 q");
+    let request =
+        |id: &str| json!({"action":"invoke","id":id,"calls":[edit(&unsaved,&changed,current)]});
+    assert_eq!(
+        rig.with_check(request("draft"), &|_| false)["code"],
+        "pending_draft"
+    );
+    for mode in [
+        SessionPermission::RequireApproval,
+        SessionPermission::Autoreview,
+    ] {
+        rig.host
+            .store
+            .set_permission(&rig.binding.session, mode)
+            .unwrap();
+        assert_eq!(
+            rig.send(request(&format!("{mode:?}")))["code"],
+            "approval_required"
+        );
+    }
+    rig.host
+        .store
+        .set_permission(&rig.binding.session, SessionPermission::Write)
+        .unwrap();
+    assert_eq!(rig.source(), unsaved);
+    let mut wrong = rig.binding.clone();
+    wrong.session = rig.state().lock_inner().session_id.clone();
+    assert_eq!(
+        rig.send(json!({"action":"attach","binding":wrong}))["code"],
+        "binding"
+    );
+    assert_eq!(rig.send(request("modify"))["ok"], true);
+    assert_eq!(rig.source(), changed);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    let inner = rig.state().lock_inner();
+    let history = inner.undo.history(&inner.project.properties);
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].author, Author::Person);
+    assert_eq!(
+        history[1].author,
+        Author::Client {
+            owner: state::terminal_owner(&rig.binding.session)
+        }
+    );
+    drop(inner);
+    assert_eq!(
+        rig.call("undo", "undo", json!({"expected_revision":current+1}))["ok"],
+        true
+    );
+    assert_eq!(rig.source(), unsaved);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), CLIPS);
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":"invalid"}))["code"],
+        "not_owner"
+    );
+    assert_eq!(rig.send(json!({"action":"detach"}))["detached"], true);
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "not_attached");
+    assert_eq!(rig.source(), unsaved);
+    assert!(!rig.host.stopping());
+}
+
+#[test]
+fn batch_rolls_back_failed_edits_and_redo_and_notifies_once_on_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), false, None);
+    let source = rig.source();
+    let rev = rig.revision();
+    let name = |text: &str, revision| json!({"tool":"project_set_name","args":{"name":text,"expected_revision":revision}});
+    let calls = json!([name("First", rev), name("Last", rev)]);
+    let reply = rig.send(json!({"action":"invoke","calls":calls,"id":"pair"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(rig.revision(), rev + 1);
+    assert_eq!(rig.state().lock_inner().undo.undo_entries().len(), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.call("back", "undo", json!({"expected_revision":rev+1}))["ok"],
+        true
+    );
+    let restored = rig.source();
+    let revision = rig.revision();
+    let failed = rig.send(json!({"action":"invoke","id":"invalid","calls":[
+        name("Not committed",revision),edit(&restored,"invalid",revision)]}));
+    assert_eq!(failed["ok"], false);
+    assert_eq!(rig.source(), restored);
+    assert_eq!(rig.revision(), revision);
+    assert!(rig.state().lock_inner().undo.can_redo());
+    assert_eq!(rig.events.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        rig.call("forward", "redo", json!({"expected_revision":revision}))["ok"],
+        true
+    );
+    assert_ne!(rig.source(), source);
+    assert_eq!(
+        rig.state().lock_inner().project.name.as_deref(),
+        Some("Last")
+    );
+}
+
+#[test]
+fn cancellation_excludes_conflicts_and_checks_binding_again_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let requests = rig.app.state::<Requests>();
+    let panel = requests
+        .claim_for("panel", Some(&rig.binding.session))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rig.call("inspect", "project_get", json!({}))["code"],
+        "busy"
+    );
+    requests.release_owned("panel", &panel.identity).unwrap();
+    let rev = rig.revision();
+    let next = CLIPS.replace("C4 q", "G4 q");
+    let job = json!({"action":"invoke","id":"work","binding":rig.binding,"calls":[edit(CLIPS,&next,rev)]});
+    let barrier = Barrier::new(2);
+    std::thread::scope(|threads| {
+        let worker = threads.spawn(|| {
+            rig.client(
+                &|id, args, owner| {
+                    let result = rig.dispatch(id, args, owner);
+                    barrier.wait();
+                    barrier.wait();
+                    result
+                },
+                &|_| true,
+                &|_| false,
+            )
+            .handle(job.to_string().as_bytes())
+        });
+        barrier.wait();
+        let progress = rig.send(json!({"action":"progress","id":"work"}));
+        let cancel = rig.send(json!({"action":"cancel","id":"work"}));
+        let busy = rig.send(job.clone());
+        let panel = requests.claim_for("competing", None).unwrap();
+        let hidden = rig.state().try_lock_inner().is_none();
+        barrier.wait();
+        assert_eq!(progress["state"], "running");
+        assert_eq!(cancel["cancel_requested"], true);
+        assert_eq!(busy["code"], "busy");
+        assert!(panel.is_none() && hidden);
+        assert_eq!(worker.join().unwrap()["code"], "cancelled");
+    });
+    assert_eq!(rig.send(job.clone())["code"], "cancelled");
+    assert_eq!(rig.source(), CLIPS);
+    assert_eq!(rig.revision(), rev);
+    let mut second = job;
+    second["id"] = json!("switch");
+    let reply = rig
+        .client(
+            &|id, args, owner| {
+                let result = rig.dispatch(id, args, owner);
+                rig.state().lock_inner().session_lock = None;
+                result
+            },
+            &|_| true,
+            &|_| false,
+        )
+        .handle(second.to_string().as_bytes());
+    assert_eq!(reply["code"], "binding");
+    assert_eq!(rig.source(), CLIPS);
+    assert!(!rig.state().lock_inner().undo.can_undo());
+}
+
+#[test]
+fn no_alternate_spelling_can_escape_authority_or_schema_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), false, None);
+    rig.host.edits = false;
+    for tool in [
+        "transport.play",
+        "project.save",
+        "project_set_name",
+        "plugins.load",
+        "plugin_pull",
+        "sessions.new",
+        "transaction.commit",
+        "render.offline",
+        "sample.pull",
+    ] {
+        assert_eq!(rig.call(tool, tool, json!({}))["code"], "unavailable");
+    }
+    assert_eq!(
+        rig.call("approve", "tracks.remove", json!({}))["code"],
+        "approval_required"
+    );
+    assert_eq!(
+        rig.call("extra", "project.get", json!({"unexpected":true}))["code"],
+        "invalid_args"
+    );
+    assert_eq!(
+        rig.call("write", "audition.range", json!({"path":"elsewhere.wav"}))["code"],
+        "unavailable"
+    );
+    rig.host.edits = true;
+    assert_eq!(
+        rig.call("missing", "project.set.name", json!({"name":"Proposed"}))["code"],
+        "revision_required"
+    );
+    assert_eq!(
+        rig.call(&"x".repeat(97), "project_get", json!({}))["code"],
+        "arguments"
+    );
+    let client = rig.client(&|_, _, _| unreachable!(), &|_| true, &|_| false);
+    assert_eq!(client.handle(b"{")["code"], "arguments");
+    assert_eq!(
+        client.handle(&vec![0; 5 * 1024 * 1024])["code"],
+        "too_large"
+    );
+    rig.state()
+        .begin_transaction("Raw client".into(), "http".into())
+        .unwrap();
+    assert_eq!(
+        rig.call("blocked", "project_get", json!({}))["code"],
+        "busy"
+    );
+    assert_eq!(rig.state().batch_owner().as_deref(), Some("http"));
+}
+
+#[test]
+fn lost_loopback_response_has_a_durable_result_and_does_not_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let rev = rig.revision();
+    let next = CLIPS.replace("C4 q", "G4 q");
+    let body = json!({"action":"invoke","id":"once","binding":rig.binding,"calls":[edit(CLIPS,&next,rev)]});
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let token = make_token().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    write!(client,"POST /session HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",body.to_string().len()).unwrap();
+    drop(client);
+    let (mut stream, _) = listener.accept().unwrap();
+    let _ = super::super::handle_connection_with(&mut stream, |request| {
+        assert!(super::super::authorized(&request.headers, &token));
+        let value = rig.send(serde_json::from_slice(&request.body).unwrap());
+        (200, value.to_string())
+    });
+    assert_eq!(rig.source(), next);
+    let receipt = rig.send(json!({"action":"progress","id":"once"}));
+    assert_eq!(rig.send(body), receipt);
+    assert_eq!(rig.revision(), rev + 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert!(!receipt.to_string().contains(&token));
+}
+
+#[test]
+fn replay_uses_current_permission_and_reservations_survive_an_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let body =
+        json!({"action":"invoke","id":"approved","calls":[edit(CLIPS,&next,rig.revision())]});
+    assert_eq!(rig.send(body.clone())["ok"], true);
+    rig.host
+        .store
+        .set_permission(&rig.binding.session, SessionPermission::RequireApproval)
+        .unwrap();
+    assert_eq!(rig.send(body)["code"], "approval_required");
+    assert_eq!(
+        rig.send(json!({"action":"progress","id":"approved"}))["code"],
+        "approval_required"
+    );
+    let calls = json!([{"tool":"project_get","args":{}}]);
+    let prepared: Vec<policy::Call> = serde_json::from_value(calls.clone()).unwrap();
+    drop(
+        receipt::Receipt::reserve(
+            &rig.host.store,
+            &rig.binding,
+            "unfinished",
+            &prepared,
+            |_| Ok(()),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"unfinished","calls":calls}))["code"],
+        "indeterminate"
+    );
+}
+
+#[test]
+fn registered_content_does_not_grant_path_or_scan_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    for (tool, field, bad) in [
+        ("content_libraries", "discovered_soundfonts", "catalogue"),
+        ("soundfonts_list", "discovered", "path"),
+    ] {
+        let result = rig.call(tool, tool, json!({}));
+        assert_eq!(result["result"][field], json!([]), "{result}");
+        assert_eq!(
+            rig.call(&format!("{tool}-outside"), tool, json!({(bad):"elsewhere"}))["code"],
+            "unavailable"
+        );
+    }
+    assert_eq!(
+        rig.call(
+            "external",
+            "analyze_notes",
+            json!({"path":"elsewhere.wav","project":"elsewhere.ocp"})
+        )["code"],
+        "unavailable"
+    );
+    assert_eq!(
+        rig.call("audio", "audio_analyze", json!({"path":"elsewhere.wav"}))["code"],
+        "archive"
+    );
+    assert_eq!(
+        rig.call(
+            "compare",
+            "audio_compare",
+            json!({"reference":"left.wav","candidate":"right.wav","listen":true})
+        )["code"],
+        "unavailable"
+    );
+}
+
+#[test]
+fn closing_and_reopening_the_same_conversation_invalidates_the_desktop_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let id = rig.binding.session.clone();
+    let guard = rig.host.store.acquire_lock(&id).unwrap();
+    assert!(!rig.host.clear_stale_attachment(rig.state()));
+    rig.state().lock_inner().session_lock = Some(OpenSessionLock { id, _guard: guard });
+    assert!(rig.host.clear_stale_attachment(rig.state()));
+    assert!(rig.host.control.lock().unwrap().attached.is_none());
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
+    let discovery = rig.send(json!({"action":"discover"}));
+    assert_ne!(discovery["host"], rig.binding.host);
+    assert_eq!(discovery["attached"], false);
+    rig.binding.host = discovery["host"].as_str().unwrap().to_owned();
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "not_attached");
+    assert_eq!(rig.send(json!({"action":"attach"}))["attached"], true);
+}
+
+#[test]
+fn an_interrupted_launch_can_be_discovered_and_stopped_without_a_ready_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rig = Rig::new(root, true, None);
+    let endpoint = root.join("agent.json");
+    let owner = root.join("session-owner.json");
+    let token = make_token().unwrap();
+    let publish = || super::super::publish_endpoint(root, 32123, &token, Some(&rig.host));
+    fs::create_dir(&owner).unwrap();
+    assert!(publish().is_err());
+    assert!(!endpoint.exists());
+    fs::remove_dir(&owner).unwrap();
+    fs::create_dir(&endpoint).unwrap();
+    assert!(publish().is_err());
+    assert!(!owner.exists());
+    fs::remove_dir(&endpoint).unwrap();
+
+    publish().unwrap();
+    let bytes = oc_audio::private_fs::read_private(&owner, 4096).unwrap();
+    let owner: Value = serde_json::from_slice(&bytes).unwrap();
+    let discovery = rig.send(json!({"action":"discover"}));
+    let proof = owner["proof"].as_str().unwrap();
+    assert_eq!(owner["pid"], std::process::id());
+    assert_eq!(owner["host"], discovery["host"]);
+    assert!(!discovery.to_string().contains(proof));
+    assert!(!fs::read_to_string(endpoint).unwrap().contains(proof));
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":proof}))["shutdown"],
+        true
+    );
+}
+
+#[test]
+fn read_does_not_publish_an_older_document_with_a_new_stamp_or_a_provisional_edit() {
+    for branch in ["published", "provisional", "epoch"] {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::new(dir.path(), true, None);
+        let revision = rig.revision();
+        let next = CLIPS.replace("C4 q", "B4 q");
+        let request = json!({"action":"invoke","id":"read","binding":rig.binding,"calls":[{"tool":"project_dsl","args":{}}]});
+        let reply = rig
+            .client(
+                &|id, args, owner| {
+                    if branch == "epoch" {
+                        let result = rig.dispatch(id, args, owner);
+                        rig.state().lock_inner().content_epoch += 1;
+                        return result;
+                    }
+                    if branch == "provisional" {
+                        rig.state()
+                            .begin_transaction("External".into(), "http".into())
+                            .unwrap();
+                    }
+                    let before = rig.dispatch(id, args, owner);
+                    let edit = edit(CLIPS, &next, revision);
+                    let result = rig.dispatch(ToolId::ProjectEdit, &edit["args"], "http")?;
+                    assert_ne!(result["ok"], false, "{result}");
+                    assert_eq!(rig.source(), next);
+                    if branch == "provisional" {
+                        rig.dispatch(id, args, owner)
+                    } else {
+                        before
+                    }
+                },
+                &|_| true,
+                &|_| false,
+            )
+            .handle(request.to_string().as_bytes());
+        assert_eq!(
+            reply["code"],
+            if branch == "provisional" {
+                "busy"
+            } else {
+                "stale"
+            },
+            "{reply}"
+        );
+        assert!(reply.get("result").is_none());
+        if branch == "provisional" {
+            assert_eq!(rig.revision(), revision);
+            rig.state()
+                .rollback_owned_transaction(Some("http"))
+                .unwrap();
+            assert_eq!(rig.source(), CLIPS);
+        }
+    }
+}
+
+#[test]
+fn terminal_activity_closes_interrupted_calls_before_appending() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let store = &rig.host.store;
+    let session = &rig.binding.session;
+    let calls = ["started", "pending"].map(
+        |id| json!({"id":id,"type":"function","function":{"name":"tracks_add","arguments":"{}"}}),
+    );
+    store
+        .append_turn(
+            session,
+            &[
+                json!({"role":"user","content":"Add a melody"}),
+                json!({"role":"assistant","content":null,"tool_calls":calls}),
+            ],
+            None,
+        )
+        .unwrap();
+    store.mark_started(session, "started").unwrap();
+    let next = CLIPS.replace("C4 q", "G4 q");
+    let call = edit(CLIPS, &next, rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"change","calls":[call]}))["ok"],
+        true
+    );
+    let (rows, _) = store.original(session).unwrap();
+    assert_eq!(rows.len(), 5);
+    for (i, (id, field)) in [("started", "outcome_unknown"), ("pending", "not_run")]
+        .iter()
+        .enumerate()
+    {
+        let row = &rows[i + 2];
+        assert_eq!(row["tool_call_id"], *id);
+        let content: Value = serde_json::from_str(row["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content[*field], true);
+    }
+    assert_eq!(message_kind(&rows[4]), Some(MessageKind::HostNotice));
+    assert!(store.close_round(session).unwrap().is_empty());
+}
+
+#[test]
+fn session_challenge_accepts_one_post_on_the_verified_connection() {
+    use std::io::{BufRead, BufReader, Read};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let token = make_token().unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut count = 0;
+            super::super::handle_connection_with(&mut stream, |request| {
+                count += 1;
+                match count {
+                    1 => {
+                        assert_eq!(request.method, "GET");
+                        assert!(!super::super::authorized(&request.headers, &token));
+                        (200, "true".into())
+                    }
+                    _ => {
+                        assert_eq!(request.method, "POST");
+                        assert_eq!(request.path, "/session");
+                        assert!(super::super::authorized(&request.headers, &token));
+                        assert_eq!(request.body, b"{}");
+                        (200, "{}".into())
+                    }
+                }
+            })
+            .unwrap();
+            assert_eq!(count, 2);
+        });
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            socket,
+            "GET /session-proof/{} HTTP/1.1\r\nConnection: keep-alive\r\n\r\n",
+            make_token().unwrap()
+        )
+        .unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut headers).unwrap() > 0);
+        }
+        assert!(headers.contains("Connection: keep-alive"));
+        let mut proof = [0u8; 4];
+        reader.read_exact(&mut proof).unwrap();
+        assert_eq!(&proof, b"true");
+        write!(socket,"POST /session HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.ends_with("{}") && reply.contains("Connection: close"));
+        server.join().unwrap();
+    });
+}
+
+#[test]
+fn permission_updates_and_history_publication_exclude_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let edit = edit(CLIPS, &next, rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"first","calls":[edit]}))["ok"],
+        true
+    );
+    let requests = rig.app.state::<Requests>();
+    let session = &rig.binding.session;
+    let change = |mode| commands::set_permission_for(&rig.host.store, &requests, session, mode);
+    for tool in ["undo", "redo"] {
+        let revision = rig.revision();
+        let request = |id: &str| {
+            json!({"action":"invoke","id":id,"binding":rig.binding,
+            "calls":[{"tool":tool,"args":{"expected_revision":revision}}]})
+        };
+        // A permission writer was admitted first. The tool must wait until
+        // the new setting is durable and then use it on its next attempt.
+        {
+            let _change = requests.begin_permission_change(session).unwrap();
+            assert_eq!(rig.send(request(tool))["code"], "busy");
+            rig.host
+                .store
+                .set_permission(session, SessionPermission::RequireApproval)
+                .unwrap();
+        }
+        assert_eq!(
+            rig.send(request(&format!("{tool}-denied")))["code"],
+            "approval_required"
+        );
+        assert_eq!(rig.revision(), revision);
+        change(SessionPermission::Write).unwrap();
+        // Once the history tool passed preflight, a downgrade cannot slip
+        // between its last check and the irreversible step.
+        let result = rig
+            .client(
+                &|id, args, owner| {
+                    assert!(change(SessionPermission::RequireApproval).is_err());
+                    assert!(requests.begin_permission_change("unrelated").is_ok());
+                    rig.dispatch(id, args, owner)
+                },
+                &|_| true,
+                &|_| true,
+            )
+            .handle(request(tool).to_string().as_bytes());
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(rig.source(), if tool == "undo" { CLIPS } else { &next });
+    }
+    // A panel request can itself be named terminal. It retains its original
+    // ability to change permissions while the panel is running.
+    let panel = requests
+        .claim_for("terminal", Some(session))
+        .unwrap()
+        .unwrap();
+    assert!(change(SessionPermission::Autoreview).is_ok());
+    requests.release_owned("terminal", &panel.identity).unwrap();
+}
+
+#[test]
+fn owner_can_discover_and_stop_a_clean_standalone_after_the_project_moves() {
+    for saved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::new(dir.path(), true, None);
+        let original = &rig.binding.project;
+        let moved = dir.path().join("moved.ocp");
+        if saved {
+            let next = CLIPS.replace("C4 q", "F4 q");
+            let edit = edit(CLIPS, &next, rig.revision());
+            assert_eq!(
+                rig.send(json!({"action":"invoke","id":"change","calls":[edit]}))["ok"],
+                true
+            );
+        }
+        let before = fs::read(original).unwrap();
+        fs::rename(original, &moved).unwrap();
+        let discovery = rig.send(json!({"action":"discover"}));
+        assert_eq!(discovery["project_available"], false, "{discovery}");
+        assert_eq!(discovery["dirty"], false);
+        assert_eq!(discovery["project"], json!(original));
+        assert_eq!(discovery["host"], rig.binding.host);
+        assert_eq!(
+            rig.call("blocked", "project_get", json!({}))["code"],
+            "binding"
+        );
+        assert_eq!(
+            rig.send(json!({"action":"shutdown","proof":"wrong"}))["code"],
+            "not_owner"
+        );
+        let mut other = rig.binding.clone();
+        other.project = moved.clone();
+        assert_eq!(
+            rig.send(json!({"action":"shutdown","binding":other,"proof":rig.host.proof}))["code"],
+            "binding"
+        );
+        assert!(!rig.host.stopping());
+        assert_eq!(
+            rig.send(json!({"action":"shutdown","proof":rig.host.proof}))["shutdown"],
+            true
+        );
+        assert!(!original.exists());
+        assert_eq!(fs::read(&moved).unwrap(), before);
+    }
+}
+
+#[test]
+fn unsaved_history_cannot_recreate_or_overwrite_a_replaced_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let original = &rig.binding.project;
+    let moved = dir.path().join("moved.ocp");
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let edit = edit(CLIPS, &next, rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"change","calls":[edit]}))["ok"],
+        true
+    );
+    let request = json!({"action":"invoke","id":"history","binding":rig.binding,
+        "calls":[{"tool":"undo","args":{"expected_revision":rig.revision()}}]});
+    let result = rig
+        .client(
+            &|id, args, owner| {
+                let result = rig.dispatch(id, args, owner);
+                fs::rename(original, &moved).unwrap();
+                result
+            },
+            &|_| true,
+            &|_| true,
+        )
+        .handle(request.to_string().as_bytes());
+    assert_eq!(result["code"], "save_failed", "{result}");
+    assert_eq!(result["changed"], true);
+    assert_eq!(rig.source(), CLIPS);
+    assert_eq!(rig.send(json!({"action":"discover"}))["dirty"], true);
+    let shutdown = || rig.send(json!({"action":"shutdown","proof":rig.host.proof}));
+    assert_eq!(shutdown()["code"], "save_failed");
+    assert!(!original.exists());
+    fs::write(original, "Different document").unwrap();
+    assert_eq!(shutdown()["code"], "save_failed");
+    assert_eq!(fs::read_to_string(original).unwrap(), "Different document");
+    assert!(!rig.host.stopping());
+    fs::remove_file(original).unwrap();
+    fs::rename(&moved, original).unwrap();
+    assert_eq!(shutdown()["shutdown"], true);
+    assert_eq!(fs::read_to_string(original).unwrap(), CLIPS);
+}
+
+#[test]
+fn later_edits_and_clean_shutdown_leave_a_replacement_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let original = &rig.binding.project;
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let edit = edit(CLIPS, &next, rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"change","calls":[edit]}))["ok"],
+        true
+    );
+    assert!(!rig.state().lock_inner().dirty);
+    let revision = rig.revision();
+    let undo = |id| rig.call(id, "undo", json!({"expected_revision":revision}));
+    fs::remove_file(original).unwrap();
+    assert_eq!(undo("missing")["code"], "binding");
+    assert!(!original.exists());
+    fs::write(original, b"Another score").unwrap();
+    assert_eq!(undo("replaced")["code"], "save_failed");
+    assert_eq!(rig.source(), next);
+    assert_eq!(rig.revision(), revision);
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":rig.host.proof}))["shutdown"],
+        true
+    );
+    assert_eq!(fs::read(original).unwrap(), b"Another score");
+}
+
+fn selection(rig: &Rig) -> DesktopSelection {
+    DesktopSelection {
+        project: Some(rig.binding.project.clone()),
+        workspace: Some(rig.binding.workspace.clone()),
+        revision: rig.revision(),
+        previous: Some(rig.binding.session.clone()),
+        restoring: None,
+        turn_active: false,
+    }
+}
+
+#[test]
+fn an_explicit_new_conversation_revokes_the_old_terminal_and_needs_no_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let requests = rig.app.state::<Requests>();
+    let previous = rig.binding.clone();
+    let previous_selection = selection(&rig);
+    let created = rig
+        .host
+        .start_panel(rig.state(), &requests, selection(&rig))
+        .unwrap()
+        .unwrap();
+    assert_ne!(created.id, previous.session);
+    assert_eq!(created.turns, 0);
+    assert!(created.model.is_empty() && created.provider.is_empty());
+    assert!(rig.host.store.view(&created.id).unwrap().is_empty());
+    assert_eq!(
+        created.project_path,
+        Some(BoundProject::of(&previous.project))
+    );
+    assert!(requests.active().unwrap().is_none());
+    assert!(rig.host.control.lock().unwrap().attached.is_none());
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
+    assert_eq!(
+        rig.call("old", "project_get", json!({}))["code"],
+        "wrong_host"
+    );
+    let edit = edit(CLIPS, &CLIPS.replace("C4 q", "B4 q"), rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"old-write","calls":[edit]}))["code"],
+        "wrong_host"
+    );
+    assert_eq!(rig.source(), CLIPS);
+    assert!(
+        rig.host
+            .start_panel(rig.state(), &requests, previous_selection)
+            .is_err()
+    );
+    let discovered = rig.send(json!({"action":"discover"}));
+    assert_eq!(discovered["session"], created.id);
+    assert_eq!(discovered["attached"], false);
+    let current = Binding::current(&rig.host.id, &rig.state().lock_inner()).unwrap();
+    rig.binding = current;
+    assert_eq!(rig.send(json!({"action":"attach"}))["attached"], true);
+    assert_eq!(
+        rig.call("read", "project_dsl", json!({}))["result"]["dsl"],
+        CLIPS
+    );
+}
+
+#[test]
+fn a_saved_project_can_start_without_a_previous_conversation_but_an_untitled_one_stays_lazy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let requests = rig.app.state::<Requests>();
+    let mut untitled = selection(&rig);
+    untitled.project = None;
+    rig.state().lock_inner().file_path = None;
+    assert!(
+        rig.host
+            .start_panel(rig.state(), &requests, untitled)
+            .unwrap()
+            .is_none()
+    );
+    assert!(rig.state().lock_inner().session_lock.is_none());
+    assert!(rig.host.control.lock().unwrap().attached.is_none());
+    rig.state().lock_inner().file_path = Some(rig.binding.project.clone());
+    let mut fresh = selection(&rig);
+    fresh.previous = None;
+    let created = rig
+        .host
+        .start_panel(rig.state(), &requests, fresh)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rig.send(json!({"action":"discover"}))["session"],
+        created.id
+    );
+    assert!(rig.host.store.view(&created.id).unwrap().is_empty());
+}
+
+#[test]
+fn panel_remount_keeps_the_selected_lock_and_a_real_switch_invalidates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let open = |id: &str| commands::open_session_from(rig.state(), &rig.host.store, id, None);
+    for _ in 0..2 {
+        open(&rig.binding.session).unwrap();
+        assert!(!rig.host.clear_stale_attachment(rig.state()));
+        assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+    }
+    let other = rig
+        .host
+        .store
+        .create(
+            Some(&rig.binding.workspace),
+            Some(&rig.binding.project),
+            None,
+            None,
+        )
+        .unwrap();
+    open(&other.id).unwrap();
+    assert!(rig.host.clear_stale_attachment(rig.state()));
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
+    open(&rig.binding.session).unwrap();
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
+}
+
+#[test]
+fn refused_new_conversations_leave_the_selected_lock_and_active_turn_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let requests = rig.app.state::<Requests>();
+    let start = |selection| rig.host.start_panel(rig.state(), &requests, selection);
+    let turn = requests
+        .claim_for("panel", Some(&rig.binding.session))
+        .unwrap()
+        .unwrap();
+    assert!(start(selection(&rig)).is_err());
+    assert!(requests.session_is("panel", &rig.binding.session).unwrap());
+    requests.release_owned("panel", &turn.identity).unwrap();
+    let mut active = selection(&rig);
+    active.turn_active = true;
+    assert!(start(active).is_err());
+    let mut stale = selection(&rig);
+    stale.revision += 1;
+    assert!(start(stale).is_err());
+    let mut wrong = selection(&rig);
+    wrong.project = Some(dir.path().join("other.ocp"));
+    assert!(start(wrong).is_err());
+    let mut wrong = selection(&rig);
+    wrong.workspace = Some(dir.path().join("elsewhere"));
+    assert!(start(wrong).is_err());
+    assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+    assert!(
+        rig.host
+            .store
+            .view(&rig.binding.session)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_workspace_round_trip_requires_a_new_attachment_even_when_the_panel_restores_the_same_session()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let _registry = crate::workspaces::test_root(dir.path().join("state"));
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let original = rig.binding.workspace.to_str().unwrap();
+    let other = dir.path().join("empty");
+    fs::create_dir(&other).unwrap();
+
+    // Choosing the open file's own directory or falling back to that directory
+    // does not change the effective scope.
+    commands::detached_for(rig.state());
+    commands::open_for(rig.state(), original).unwrap();
+    assert!(!rig.host.clear_stale_attachment(rig.state()));
+    assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+
+    commands::open_for(rig.state(), other.to_str().unwrap()).unwrap();
+    assert_eq!(
+        rig.state().lock_inner().file_path.as_ref(),
+        Some(&rig.binding.project)
+    );
+    commands::open_for(rig.state(), original).unwrap();
+    commands::open_session_from(rig.state(), &rig.host.store, &rig.binding.session, None).unwrap();
+    // Even if both notifications arrive late, the old binding cannot revive.
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
+    let edit = edit(CLIPS, &CLIPS.replace("C4 q", "F4 q"), rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"old-workspace","calls":[edit]}))["code"],
+        "wrong_host"
+    );
+    assert_eq!(rig.source(), CLIPS);
+    assert!(rig.host.clear_stale_attachment(rig.state()));
+    let discovered = rig.send(json!({"action":"discover"}));
+    assert_ne!(discovered["host"], rig.binding.host);
+    assert_eq!(discovered["attached"], false);
+}
+
+#[test]
+fn a_blank_panel_cannot_replace_an_unexpected_selected_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let requests = rig.app.state::<Requests>();
+    let mut blank = selection(&rig);
+    blank.previous = None;
+    assert!(rig.host.start_panel(rig.state(), &requests, blank).is_err());
+    assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+
+    let mut unrelated = selection(&rig);
+    unrelated.previous = None;
+    unrelated.restoring = Some("different".into());
+    assert!(
+        rig.host
+            .start_panel(rig.state(), &requests, unrelated)
+            .is_err()
+    );
+    let mut restoring = selection(&rig);
+    restoring.restoring = restoring.previous.take();
+    let created = rig
+        .host
+        .start_panel(rig.state(), &requests, restoring)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rig.send(json!({"action":"discover"}))["session"],
+        created.id
+    );
+}

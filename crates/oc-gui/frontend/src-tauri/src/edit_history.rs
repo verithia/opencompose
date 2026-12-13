@@ -38,6 +38,11 @@ pub enum Author {
 impl Author {
     /// The author a caller identity (a batch owner) stands for.
     pub fn from_caller(caller: &str) -> Self {
+        if crate::state::terminal_caller(caller) {
+            return Self::Client {
+                owner: caller.to_owned(),
+            };
+        }
         if let Some(session) = crate::state::caller_conversation(caller) {
             return Author::Agent {
                 session: Some(session.to_owned()),

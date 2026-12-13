@@ -88,6 +88,7 @@ function installBackend() {
       case "ai_build_context": return { dsl_context: '@project "Test Project"\n  tempo: 128\n' };
       case "ai_batch_recover": return null;
       case "get_project": return makeSnapshot();
+      case "sessions_start": return null;
       case "sessions_list": return backend.sessions.map((entry) => ({ ...entry }));
       case "sessions_load": {
         const meta = backend.sessions.find((entry) => entry.id === typed.id);

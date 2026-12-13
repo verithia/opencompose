@@ -57,15 +57,23 @@ pub fn workspace_current(state: State<AppState>) -> WorkspaceView {
 /// Adopts a directory, or the directory of a project file, as the workspace and
 /// remembers it. The caller lists the answer's `projects` to open one.
 #[tauri::command]
-pub fn workspace_open(path: String, state: State<AppState>) -> Result<WorkspaceView, String> {
-    open_for(&state, &path)
+pub fn workspace_open(
+    app: tauri::AppHandle,
+    path: String,
+    state: State<AppState>,
+) -> Result<WorkspaceView, String> {
+    let view = open_for(&state, &path)?;
+    crate::agent_api::session::conversation_changed(&app);
+    Ok(view)
 }
 
 /// Continues without a workspace: conversations live under `detached` until a
 /// project is opened, which scopes them to its directory as before.
 #[tauri::command]
-pub fn workspace_detached(state: State<AppState>) -> WorkspaceView {
-    detached_for(&state)
+pub fn workspace_detached(app: tauri::AppHandle, state: State<AppState>) -> WorkspaceView {
+    let view = detached_for(&state);
+    crate::agent_api::session::conversation_changed(&app);
+    view
 }
 
 /// Drops one directory from the recents and answers with the new list.
@@ -109,15 +117,27 @@ pub fn open_for(state: &AppState, path: &str) -> Result<WorkspaceView, String> {
     if let Err(error) = Registry::config().remember(&dir, &crate::ai::sessions::now()) {
         log::warn!("[workspace] recents not updated: {error}");
     }
-    let mut inner = state.lock_inner();
-    inner.workspace = Some(WorkspaceChoice::Folder(dir));
-    Ok(view(&inner))
+    Ok(select_workspace(state, WorkspaceChoice::Folder(dir)))
 }
 
 /// Detached workspace for a project.
 pub fn detached_for(state: &AppState) -> WorkspaceView {
+    select_workspace(state, WorkspaceChoice::Detached)
+}
+
+fn effective_workspace(inner: &AppStateInner) -> Option<PathBuf> {
+    scoped_workspace(inner, None).map(|path| workspaces::canonical_dir(&path).unwrap_or(path))
+}
+
+fn select_workspace(state: &AppState, choice: WorkspaceChoice) -> WorkspaceView {
     let mut inner = state.lock_inner();
-    inner.workspace = Some(WorkspaceChoice::Detached);
+    let previous = effective_workspace(&inner);
+    inner.workspace = Some(choice);
+    // Leaving a scope closes its conversation even when the next workspace
+    // has no sessions. Returning to it must acquire a fresh lock.
+    if effective_workspace(&inner) != previous {
+        inner.session_lock = None;
+    }
     view(&inner)
 }
 
@@ -142,8 +162,7 @@ fn adopt(path: &str) -> Result<PathBuf, String> {
 fn view(inner: &AppStateInner) -> WorkspaceView {
     // The view is the workspace, not the open file: a chosen directory wins, and
     // only an unchosen one falls back to the project's, canonicalised so it compares.
-    let path =
-        scoped_workspace(inner, None).map(|path| workspaces::canonical_dir(&path).unwrap_or(path));
+    let path = effective_workspace(inner);
     let name = path.as_deref().map(workspaces::display_name);
     let (projects, total_projects) = path.as_deref().map(list_projects).unwrap_or_default();
     let exists = path.as_deref().is_some_and(Path::is_dir);

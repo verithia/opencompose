@@ -323,6 +323,18 @@ export function sessionBinding(id: string) {
   return invoke<unknown>("sessions_binding", { id });
 }
 
+/** A null result keeps creation deferred until the first send. */
+export function startConversation(selection: {
+  project: string | null;
+  workspace: string | null;
+  revision: number;
+  previous: string | null;
+  restoring?: string;
+  turnActive: boolean;
+}) {
+  return invoke<SessionMeta | null>("sessions_start", { selection });
+}
+
 export function newSession(title?: string, parent?: string, through?: number) {
   return invoke<SessionMeta>("sessions_new", {
     ...(title ? { title } : {}),

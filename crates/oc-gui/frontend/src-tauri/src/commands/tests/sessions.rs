@@ -8,7 +8,7 @@ use crate::ai::sessions;
 use crate::ai_service::Requests;
 use crate::commands::{
     compact_for, current_for, delete_session_for, facts, list_for, new_for, new_fork, open_for,
-    open_session_for, sessions_load, sessions_page, sessions_rename, sessions_set_permission,
+    open_session_for, sessions_load, sessions_page, sessions_rename, set_permission_for,
 };
 use crate::state::AppState;
 use crate::workspaces;
@@ -196,7 +196,13 @@ fn a_session_permission_is_set_through_the_command_and_lists_back() {
     let state = state_with_project(&fixture.dir, PROJECT);
     let session = new_for(&state, None, Some("permission"), None).unwrap();
 
-    let saved = sessions_set_permission(session.id.clone(), SessionPermission::Autoreview).unwrap();
+    let saved = set_permission_for(
+        &sessions::Store::config(),
+        &Requests::default(),
+        &session.id,
+        SessionPermission::Autoreview,
+    )
+    .unwrap();
     assert_eq!(saved.permission, SessionPermission::Autoreview);
     let listed = list_for(&state, None, false).unwrap();
     assert_eq!(listed[0].permission, SessionPermission::Autoreview);

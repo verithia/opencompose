@@ -163,6 +163,14 @@ pub fn http_session_owner(conversation: &str) -> String {
     format!("{HTTP_SESSION_OWNER_PREFIX}{conversation}")
 }
 
+pub(crate) fn terminal_owner(session: &str) -> String {
+    format!("terminal:{session}")
+}
+
+pub(crate) fn terminal_caller(caller: &str) -> bool {
+    caller.starts_with("terminal:")
+}
+
 /// The saved conversation a caller acts for, on either surface. The panel's
 /// placeholder for a turn that has no conversation yet names none.
 pub fn caller_conversation(caller: &str) -> Option<&str> {
@@ -170,6 +178,7 @@ pub fn caller_conversation(caller: &str) -> Option<&str> {
         .strip_prefix(PANEL_BATCH_OWNER_PREFIX)
         .filter(|id| *id != "unsaved")
         .or_else(|| caller.strip_prefix(HTTP_SESSION_OWNER_PREFIX))
+        .or_else(|| caller.strip_prefix("terminal:"))
         .or_else(|| {
             caller
                 .strip_prefix(TURN_BATCH_OWNER_PREFIX)
@@ -182,7 +191,9 @@ pub fn caller_conversation(caller: &str) -> Option<&str> {
 /// A caller outside the panel, whose edits the panel learns about only through
 /// a published project snapshot.
 pub fn is_external_caller(caller: &str) -> bool {
-    caller == HTTP_BATCH_OWNER || caller.starts_with(HTTP_SESSION_OWNER_PREFIX)
+    caller == HTTP_BATCH_OWNER
+        || caller.starts_with(HTTP_SESSION_OWNER_PREFIX)
+        || terminal_caller(caller)
 }
 
 /// One aspect of the project an edit can touch. Closed on purpose: a new
@@ -1053,6 +1064,7 @@ pub struct AppState {
     pub(crate) transport_pause_intent: Arc<AtomicBool>,
     pub(crate) audition_pause_intent: Arc<AtomicBool>,
     pub inner: Mutex<AppStateInner>,
+    published: std::sync::Condvar,
     /// Coalesces rapid patch clicks so only the newest one mutates the project.
     pub patch_load: PatchLoadGate,
     /// Off-thread preset audition, its instance cache and readiness status.
@@ -1076,6 +1088,26 @@ pub struct AppState {
     export_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// Receipts remain owned by actual native workers, independently of awaiters.
     pub(crate) native_jobs: Arc<crate::native_jobs::NativeJobs>,
+}
+
+pub(crate) struct DocumentEdit<'a>(&'a AppState);
+
+impl Drop for DocumentEdit<'_> {
+    fn drop(&mut self) {
+        self.0
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal_writer = None;
+        self.0.published.notify_all();
+    }
+}
+
+impl AppStateInner {
+    fn foreign_writer(&self) -> bool {
+        self.terminal_writer
+            .is_some_and(|id| id != std::thread::current().id())
+    }
 }
 
 pub struct RangeCacheEntry {
@@ -1113,10 +1145,23 @@ impl AppStateInner {
 impl AppState {
     /// Lock the inner state, recovering from mutex poisoning.
     pub fn lock_inner(&self) -> MutexGuard<'_, AppStateInner> {
-        self.inner.lock().unwrap_or_else(|e| {
+        let inner = self.inner.lock().unwrap_or_else(|e| {
             log::warn!("Recovering from poisoned mutex (a previous command panicked)");
             e.into_inner()
-        })
+        });
+        self.published
+            .wait_while(inner, |inner| inner.foreign_writer())
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reversible, synchronous edits use several existing command handlers.
+    /// Keep their provisional changes invisible to the GUI and other clients
+    /// between those handlers. Never hold this guard across queued work,
+    /// rendering or a request to the webview.
+    pub(crate) fn terminal_edit(&self) -> DocumentEdit<'_> {
+        let mut inner = self.lock_inner();
+        inner.terminal_writer = Some(std::thread::current().id());
+        DocumentEdit(self)
     }
 
     /// Lock the inner state only if no command holds it.
@@ -1126,7 +1171,10 @@ impl AppState {
     /// keeps the values it already has.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn try_lock_inner(&self) -> Option<MutexGuard<'_, AppStateInner>> {
-        self.inner.try_lock().ok()
+        self.inner
+            .try_lock()
+            .ok()
+            .filter(|inner| !inner.foreign_writer())
     }
 
     #[cfg(test)]
@@ -1322,6 +1370,7 @@ pub enum WorkspaceChoice {
 }
 
 pub struct AppStateInner {
+    terminal_writer: Option<std::thread::ThreadId>,
     pub authored: Option<clip_document::ClipDocument>,
     pub project: Project,
     pub dsl_source: String,
@@ -1517,7 +1566,9 @@ impl AppState {
             native_jobs: Arc::new(crate::native_jobs::NativeJobs::default()),
             audition,
             ab: crate::ab_audition::AbController::new(),
+            published: std::sync::Condvar::new(),
             inner: Mutex::new(AppStateInner {
+                terminal_writer: None,
                 authored: None,
                 project,
                 dsl_source,

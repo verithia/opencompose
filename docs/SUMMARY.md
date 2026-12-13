@@ -35,6 +35,7 @@
   - [Drawing from an agent](manual/agents.md)
   - [AI and plugins](ai-and-plugins.md)
   - [Saved conversations](ai-sessions.md)
+  - [Run session tools from a terminal](terminal-sessions.md)
   - [Agent feedback loop](agent-loop.md)
 - [Component reference](components/index.md)
   - [oc-build-parity](components/oc-build-parity.md)

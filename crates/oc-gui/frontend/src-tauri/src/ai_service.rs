@@ -13,7 +13,7 @@ use crate::commands::{AiProviderConfig, AiProviderEntry, AuthKind, AuthProvider,
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -30,7 +30,28 @@ pub(crate) use compaction::compaction_summary_with_credential;
 /// in once that is known, so a window that reloaded mid-turn can ask whether the
 /// turn it started still exists.
 #[derive(Clone, Default)]
-pub struct Requests(Arc<Mutex<HashMap<String, ActiveRequest>>>);
+pub struct Requests {
+    pending: Arc<Mutex<HashMap<String, ActiveRequest>>>,
+    permission_changes: Arc<Mutex<HashSet<String>>>,
+}
+
+/// A permission update must not race the terminal commit, including undo and
+/// redo. Keep only a reservation during store I/O so a store operation can
+/// still consult the request slot without reversing the lock order.
+pub(crate) struct PermissionChange<'a> {
+    requests: &'a Requests,
+    session: &'a str,
+}
+
+impl Drop for PermissionChange<'_> {
+    fn drop(&mut self) {
+        self.requests
+            .permission_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.session);
+    }
+}
 
 pub(crate) struct RequestClaim {
     pub(crate) cancel: crate::ai::agent_loop::Cancel,
@@ -121,13 +142,45 @@ impl Requests {
         self.claim_as(slot, true, None)
     }
 
+    pub(crate) fn claim_terminal(&self, session: &str) -> Result<Option<RequestClaim>, String> {
+        let changes = self
+            .permission_changes
+            .lock()
+            .map_err(|_| "Request lock failed")?;
+        if changes.contains(session) {
+            return Ok(None);
+        }
+        self.claim_as("terminal", true, Some(session))
+    }
+
+    pub(crate) fn begin_permission_change<'a>(
+        &'a self,
+        session: &'a str,
+    ) -> Result<PermissionChange<'a>, String> {
+        let mut changes = self
+            .permission_changes
+            .lock()
+            .map_err(|_| "Request lock failed")?;
+        let pending = self.pending.lock().map_err(|_| "Request lock failed")?;
+        if pending.get("terminal").is_some_and(|request| {
+            request.internal && request.session_id.as_deref() == Some(session)
+        }) || !changes.insert(session.to_owned())
+        {
+            return Err("This conversation is busy. Retry the permission change after the current operation.".into());
+        }
+        Ok(PermissionChange {
+            requests: self,
+            session,
+        })
+    }
+
     fn claim_as(
         &self,
         request_id: &str,
         internal: bool,
         session: Option<&str>,
     ) -> Result<Option<RequestClaim>, String> {
-        let mut pending = self.0.lock().map_err(|_| "Request lock failed")?;
+        let mut pending = self.pending.lock().map_err(|_| "Request lock failed")?;
         if !pending.is_empty() {
             return Ok(None);
         }
@@ -149,7 +202,7 @@ impl Requests {
         id: &str,
         owner: &Arc<()>,
     ) -> Result<Option<crate::ai::agent_loop::Cancel>, String> {
-        let mut pending = self.0.lock().map_err(|_| "Request lock failed")?;
+        let mut pending = self.pending.lock().map_err(|_| "Request lock failed")?;
         if pending
             .get(id)
             .is_some_and(|request| Arc::ptr_eq(&request.identity, owner))
@@ -161,7 +214,7 @@ impl Requests {
     }
     #[cfg(test)]
     pub(crate) fn set_session_owned(&self, id: &str, owner: &Arc<()>, session: &str) {
-        if let Ok(mut pending) = self.0.lock()
+        if let Ok(mut pending) = self.pending.lock()
             && let Some(request) = pending.get_mut(id)
             && Arc::ptr_eq(&request.identity, owner)
         {
@@ -172,7 +225,7 @@ impl Requests {
     /// Whether a turn is writing this conversation. It owns the question for
     /// every surface: the panel turn, the headless turn and a saved completion.
     pub(crate) fn session_busy(&self, session: &str) -> Result<bool, String> {
-        let pending = self.0.lock().map_err(|_| "Request lock failed")?;
+        let pending = self.pending.lock().map_err(|_| "Request lock failed")?;
         Ok(pending
             .values()
             .any(|request| request.session_id.as_deref() == Some(session)))
@@ -180,7 +233,7 @@ impl Requests {
 
     /// Whether `request_id` is the turn writing `session`.
     pub(crate) fn session_is(&self, request_id: &str, session: &str) -> Result<bool, String> {
-        let pending = self.0.lock().map_err(|_| "Request lock failed")?;
+        let pending = self.pending.lock().map_err(|_| "Request lock failed")?;
         Ok(pending
             .get(request_id)
             .is_some_and(|request| request.session_id.as_deref() == Some(session)))
@@ -194,7 +247,7 @@ impl Requests {
         session: &str,
         bind: impl FnOnce() -> T,
     ) -> Result<Option<T>, String> {
-        let pending = self.0.lock().map_err(|_| "Request lock failed")?;
+        let pending = self.pending.lock().map_err(|_| "Request lock failed")?;
         if pending
             .values()
             .any(|request| request.session_id.as_deref() == Some(session))
@@ -206,7 +259,7 @@ impl Requests {
 
     /// The request in flight; the slot holds at most one.
     pub(crate) fn active(&self) -> Result<Option<ActiveTurn>, String> {
-        let pending = self.0.lock().map_err(|_| "Request lock failed")?;
+        let pending = self.pending.lock().map_err(|_| "Request lock failed")?;
         Ok(pending
             .iter()
             .find(|(_, request)| !request.internal)
@@ -218,7 +271,7 @@ impl Requests {
 
     /// Stops a running turn. `false` for an unknown or host-owned slot.
     pub(crate) fn cancel(&self, request_id: &str) -> Result<bool, String> {
-        let pending = self.0.lock().map_err(|_| "Request lock failed")?;
+        let pending = self.pending.lock().map_err(|_| "Request lock failed")?;
         match pending.get(request_id) {
             Some(request) if !request.internal => {
                 request.cancel.cancel();
@@ -231,7 +284,7 @@ impl Requests {
     /// Ends a request, returning its cancel handle so the caller can stop it.
     /// A host operation's slot is released only by its owner.
     fn release(&self, request_id: &str) -> Result<Option<crate::ai::agent_loop::Cancel>, String> {
-        let mut pending = self.0.lock().map_err(|_| "Request lock failed")?;
+        let mut pending = self.pending.lock().map_err(|_| "Request lock failed")?;
         if pending
             .get(request_id)
             .is_some_and(|request| request.internal)

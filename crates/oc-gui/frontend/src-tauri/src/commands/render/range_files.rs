@@ -197,7 +197,7 @@ mod tests {
                 ..excerpt()
             };
             let staged =
-                stage_window(Some(mix.display().to_string()), request, None, &state).unwrap();
+                stage_window(Some(mix.display().to_string()), request, None, &state, None).unwrap();
             let RangeOutput::Files(files) = &staged.output else {
                 panic!("missing explicit output")
             };
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn range_publication_cancellation_drops_scratch_audio_grid_and_handoff() {
         let state = clip_state();
-        let staged = stage_window(None, excerpt(), None, &state).unwrap();
+        let staged = stage_window(None, excerpt(), None, &state, None).unwrap();
         let path = PathBuf::from(&staged.rendered.path);
         let published = path.with_extension("");
         assert!(path.is_file() && sidecar_path(&path).is_file());

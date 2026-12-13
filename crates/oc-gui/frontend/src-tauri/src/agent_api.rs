@@ -35,6 +35,7 @@ use crate::tool_registry::{ToolId, is_mutation_tool, mcp_tools};
 
 mod access_token;
 mod saved_completion;
+pub(crate) mod session;
 use access_token::make_token;
 mod audition_media;
 mod dispatch_policy;
@@ -66,10 +67,28 @@ pub(crate) fn audition_render_url(path: &std::path::Path) -> Result<String, Stri
 }
 
 /// Start the loopback agent server. Safe to call once from Tauri setup.
-pub fn spawn(app: AppHandle) {
+pub fn spawn(app: AppHandle, launch: Option<session::Launch>) {
+    let standalone = launch.is_some();
+    let root = crate::private_fs::config_dir();
+    let Ok(guard) = crate::private_fs::ensure_dir(&root).and_then(|_| {
+        crate::private_fs::lock(
+            &root.join("agent.lock"),
+            crate::private_fs::LockMode::Exclusive,
+            crate::private_fs::LockWait::NoWait,
+        )
+    }) else {
+        if standalone {
+            oc_host::exit_process(3);
+        }
+        log::warn!("Agent discovery is already in use or unavailable");
+        return;
+    };
     let token = match make_token() {
         Ok(token) => token,
         Err(access_token::TokenError::EntropyUnavailable) => {
+            if standalone {
+                oc_host::exit_process(2);
+            }
             log::error!("[agent] could not generate an access token; server not started");
             return;
         }
@@ -77,22 +96,38 @@ pub fn spawn(app: AppHandle) {
     let (listener, port) = match bind_listener() {
         Ok(value) => value,
         Err(error) => {
+            if standalone {
+                oc_host::exit_process(2);
+            }
             log::error!("[agent] could not bind loopback server: {error}");
             return;
         }
     };
-    ENDPOINT_PORT.store(port, Ordering::Relaxed);
-    if let Err(error) = write_endpoint_file(port, &token) {
+    if standalone || session::desktop_requested(&app) {
+        session::Host::install(&app, launch);
+    }
+
+    if let Err(error) = publish_endpoint(
+        &root,
+        port,
+        &token,
+        app.try_state::<session::Host>().as_deref(),
+    ) {
+        if standalone {
+            oc_host::exit_process(2);
+        }
         log::warn!("[agent] could not write ~/.opencompose/agent.json: {error}");
     }
+    ENDPOINT_PORT.store(port, Ordering::Relaxed);
     log::info!("[agent] listening on http://127.0.0.1:{port}");
     eprintln!("[opencompose-agent] http://127.0.0.1:{port}");
 
     let token = Arc::new(token);
     let connections = Arc::new(AtomicUsize::new(0));
-    let _ = std::thread::Builder::new()
+    let server = std::thread::Builder::new()
         .name("opencompose-agent".into())
         .spawn(move || {
+            let _guard = guard;
             for stream in listener.incoming() {
                 match stream {
                     Ok(mut stream) => {
@@ -123,6 +158,13 @@ pub fn spawn(app: AppHandle) {
                 }
             }
         });
+    if server.is_err() {
+        shutdown();
+        if standalone {
+            oc_host::exit_process(2);
+        }
+        log::error!("[agent] could not start the listener thread");
+    }
 }
 
 /// One connection's place under [`MAX_CONNECTIONS`], released on drop.
@@ -194,8 +236,18 @@ fn endpoint_path() -> std::path::PathBuf {
     crate::private_fs::config_dir().join("agent.json")
 }
 
-fn write_endpoint_file(port: u16, token: &str) -> std::io::Result<()> {
-    let path = endpoint_path();
+/// Hold the discovery lock until both files are published. If the launching
+/// client disappears, a discoverable host already has a private shutdown proof.
+fn publish_endpoint(
+    root: &std::path::Path,
+    port: u16,
+    token: &str,
+    host: Option<&session::Host>,
+) -> std::io::Result<()> {
+    if let Some(host) = host {
+        host.publish_owner(root)?;
+    }
+    let path = root.join("agent.json");
     let endpoint = Endpoint {
         port,
         token: token.to_string(),
@@ -203,7 +255,11 @@ fn write_endpoint_file(port: u16, token: &str) -> std::io::Result<()> {
         version: VERSION.to_string(),
     };
     let body = serde_json::to_string_pretty(&endpoint).map_err(std::io::Error::other)?;
-    crate::private_fs::write_atomic(&path, body.as_bytes())
+    let result = crate::private_fs::write_atomic(&path, body.as_bytes());
+    if result.is_err() && host.is_some_and(session::Host::standalone) {
+        let _ = std::fs::remove_file(root.join("session-owner.json"));
+    }
+    result
 }
 
 /// Remove the endpoint file at exit, so a later client does not connect to a
@@ -280,14 +336,29 @@ impl From<std::io::Error> for RequestError {
 }
 
 fn handle_connection(stream: &mut TcpStream, app: &AppHandle, token: &str) -> std::io::Result<()> {
-    handle_connection_with(stream, |request| route(app, request, token))
+    let mut stop = false;
+    let result = handle_connection_with(stream, |request| {
+        let reply = route(app, request, token);
+        if request.path.split('?').next() == Some("/session")
+            && app
+                .try_state::<session::Host>()
+                .is_some_and(|host| host.stopping())
+        {
+            stop = true;
+        }
+        reply
+    });
+    if stop {
+        app.exit(0);
+    }
+    result
 }
 
 /// The connection path with the router passed in, so the body bound and the
 /// status each refusal answers are exercisable without a Tauri app.
-fn handle_connection_with<F>(stream: &mut TcpStream, respond: F) -> std::io::Result<()>
+fn handle_connection_with<F>(stream: &mut TcpStream, mut respond: F) -> std::io::Result<()>
 where
-    F: FnOnce(&Request) -> (u16, String),
+    F: FnMut(&Request) -> (u16, String),
 {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -305,14 +376,31 @@ where
         return audition_media::serve(stream, store.root(), &request.method, &request.path, range);
     }
     let (status, body) = respond(&request);
+    if status == 200 && request.method == "GET" && request.path.starts_with("/session-proof/") {
+        // Only the verified connection gets a second frame. Never redirect
+        // credentials to whoever happens to own this port on a new connection.
+        write_frame(stream, status, &body, "keep-alive")?;
+        let next = match read_request(stream) {
+            Ok(request) if request.method == "POST" && request.path == "/session" => request,
+            Ok(_) => {
+                return write_response(stream, 400, &error_body("expected one session action"));
+            }
+            Err(error) => {
+                return write_response(stream, error.status(), &error_body(error.message()));
+            }
+        };
+        let (status, body) = respond(&next);
+        return write_response(stream, status, &body);
+    }
     write_response(stream, status, &body)
 }
 
 fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // Bound even an unterminated first line and the aggregate header block.
+    let mut reader = BufReader::new(stream.try_clone()?).take(64 * 1024);
     let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Err(RequestError::BadRequest("empty request".into()));
+    if reader.read_line(&mut line)? == 0 || !line.ends_with('\n') {
+        return Err(RequestError::BadRequest("invalid request line".into()));
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
@@ -326,8 +414,10 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
     let mut chunked = false;
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+        if reader.read_line(&mut line)? == 0 || !line.ends_with('\n') {
+            return Err(RequestError::BadRequest(
+                "incomplete request headers".into(),
+            ));
         }
         let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
         if trimmed.is_empty() {
@@ -338,9 +428,14 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
             if name.eq_ignore_ascii_case("content-length") {
                 // A length that does not parse is not zero: refuse instead of
                 // running the handler on a body the client never saw arrive.
-                content_length = Some(value.parse().map_err(|_| {
-                    RequestError::BadRequest(format!("invalid Content-Length: {value}"))
-                })?);
+                if content_length.is_some() {
+                    return Err(RequestError::BadRequest("duplicate Content-Length".into()));
+                }
+                content_length = Some(
+                    value
+                        .parse()
+                        .map_err(|_| RequestError::BadRequest("invalid Content-Length".into()))?,
+                );
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 chunked = true;
             }
@@ -363,7 +458,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
-        reader.read_exact(&mut body)?;
+        reader.into_inner().read_exact(&mut body)?;
     }
     Ok(Request {
         method,
@@ -374,12 +469,22 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
 }
 
 fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+    write_frame(stream, status, body, "close")
+}
+
+fn write_frame(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    connection: &str,
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         411 => "Length Required",
@@ -394,7 +499,7 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::R
         format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     } else {
         format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: {connection}\r\nCache-Control: no-store\r\n\r\n",
             body.len()
         )
     };
@@ -407,6 +512,39 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::R
 
 fn route(app: &AppHandle, request: &Request, token: &str) -> (u16, String) {
     let path = request.path.split('?').next().unwrap_or(&request.path);
+    if request.method == "GET"
+        && let Some(challenge) = path.strip_prefix("/session-proof/")
+        && crate::project_data::is_sha256(challenge)
+    {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes());
+        return (
+            200,
+            json!(oc_market::verify::hex(
+                ring::hmac::sign(&key, challenge.as_bytes()).as_ref()
+            ))
+            .to_string(),
+        );
+    }
+    if request.method == "POST" && path == "/session" {
+        if !authorized(&request.headers, token) {
+            return (401, error_body("unauthorized"));
+        }
+        let reply = session::route(app, &request.body);
+        let body = reply.to_string();
+        if body.contains(token) {
+            return (200, json!({"ok":false,"code":"indeterminate"}).to_string());
+        }
+        return (200, body);
+    }
+    if app
+        .try_state::<session::Host>()
+        .is_some_and(|host| host.standalone())
+        && request.method == "POST"
+    {
+        // This launch explicitly pins its project and its permissions. Raw
+        // clients retain their own authority on ordinary agent listeners.
+        return (403, error_body("This host accepts only session actions"));
+    }
     if request.method == "POST" && path == "/ai/steer" {
         if !authorized(&request.headers, token) {
             return (401, error_body("unauthorized"));
@@ -2941,6 +3079,55 @@ fn open_clip(
     ))?)
 }
 
+fn dispatch_audition(
+    state: &AppState,
+    args: &Value,
+    caller: &str,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Value, ToolError> {
+    use crate::tool_registry::arguments::ToolArguments;
+    let request = crate::agent_tools::render::AuditionRangeArgs::decode(args)
+        .map_err(|error| error.to_string())?;
+    let range = commands::RangeRequest {
+        start_s: request.start,
+        end_s: request.end,
+        start_bar: request.start_bar,
+        end_bar: request.end_bar,
+        tracks: request.tracks,
+        stems: false,
+        pre_roll: None,
+        float_wav: request.float_wav.unwrap_or(false),
+    };
+    let channel =
+        commands::AuditionChannel::parse(&request.channel.unwrap_or_else(|| "mono".into()))?;
+    // The clip is shaped for the active model's audio input: a provider
+    // that documents mono at a fixed rate gets exactly that, and the
+    // full-rate render stays on disk for the session archive.
+    let target_rate = request
+        .clip_sample_rate
+        .unwrap_or(commands::AUDITION_SAMPLE_RATE);
+    let handoff = crate::state::caller_conversation(caller).is_some();
+    if let Some(cancel) = cancel {
+        return to_value(commands::audition_cancellable(
+            request.path,
+            range,
+            channel,
+            target_rate.clamp(8_000, 48_000),
+            state,
+            handoff,
+            Some(cancel),
+        )?);
+    }
+    to_value(commands::audition_range_for_agent(
+        request.path,
+        range,
+        channel,
+        target_rate.clamp(8_000, 48_000),
+        state,
+        handoff,
+    )?)
+}
+
 fn dispatch_tool(
     app: &AppHandle,
     tool: &str,
@@ -3014,6 +3201,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?;
             let requests = app.state::<crate::ai_service::Requests>();
             crate::commands::delete_session_for(&state(app), &requests, &request.id)?;
+            session::conversation_changed(app);
             Ok(json!({ "deleted": true }))
         }
         ToolId::SessionsCompact => {
@@ -3919,38 +4107,7 @@ fn dispatch_tool(
         ToolId::RenderStems => {
             block_on(render_stems(state(app).inner(), args)).map_err(ToolError::from)
         }
-        ToolId::AuditionRange => {
-            use crate::tool_registry::arguments::ToolArguments;
-            let request = crate::agent_tools::render::AuditionRangeArgs::decode(args)
-                .map_err(|error| error.to_string())?;
-            let range = commands::RangeRequest {
-                start_s: request.start,
-                end_s: request.end,
-                start_bar: request.start_bar,
-                end_bar: request.end_bar,
-                tracks: request.tracks,
-                stems: false,
-                pre_roll: None,
-                float_wav: request.float_wav.unwrap_or(false),
-            };
-            let channel = commands::AuditionChannel::parse(
-                &request.channel.unwrap_or_else(|| "mono".into()),
-            )?;
-            // The clip is shaped for the active model's audio input: a provider
-            // that documents mono at a fixed rate gets exactly that, and the
-            // full-rate render stays on disk for the session archive.
-            let target_rate = request
-                .clip_sample_rate
-                .unwrap_or(commands::AUDITION_SAMPLE_RATE);
-            to_value(commands::audition_range_for_agent(
-                request.path,
-                range,
-                channel,
-                target_rate.clamp(8_000, 48_000),
-                &state(app),
-                crate::state::caller_conversation(caller).is_some(),
-            )?)
-        }
+        ToolId::AuditionRange => dispatch_audition(&state(app), args, caller, None),
         ToolId::AudioAnalyze => audio_analyze_tool(args).map_err(ToolError::from),
         ToolId::AnalyzeNotes => analyze_notes_tool(args).map_err(ToolError::from),
         ToolId::SeparateStems => separate_stems_tool(args).map_err(ToolError::from),
@@ -5372,10 +5529,28 @@ providers:
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         client.write_all(request.as_bytes()).unwrap();
-        client.flush().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         (response, server.join().unwrap())
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_headers_never_dispatch() {
+        for headers in [
+            "X-OpenCompose-Token: secret".to_string(),
+            "Content-Length: 0\r\n".to_string(),
+            "Content-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
+            // Stop exactly at the bound. Remaining unread socket data can
+            // reset the connection before a refusal reaches a remote client.
+            "a".repeat(65536 - "POST /session HTTP/1.1\r\n".len()),
+        ] {
+            let (answer, called) =
+                connection_answer(&format!("POST /session HTTP/1.1\r\n{headers}"));
+            assert!(!called);
+            assert!(answer.starts_with("HTTP/1.1 400"));
+            assert!(!answer.contains("secret"));
+        }
     }
 
     #[test]

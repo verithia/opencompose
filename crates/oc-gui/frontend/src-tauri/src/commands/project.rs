@@ -90,8 +90,7 @@ impl From<ProjectError> for String {
 
 /// Take the lock a project file is opened under.
 fn acquire_project_lock(path: &Path) -> Result<ProcessLock, ProjectError> {
-    ProcessLock::acquire(crate::project_data::project_lock_path(path))
-        .map_err(ProjectError::from_lock)
+    ProcessLock::project(path).map_err(ProjectError::from_lock)
 }
 
 /// File ▸ New at a chosen path: one command creates the document, names it after
@@ -635,6 +634,43 @@ pub(crate) fn replace_project(
     path: Option<PathBuf>,
 ) -> Result<ProjectSnapshot, String> {
     replace_project_with(inner, project, path, true, None, false).map_err(String::from)
+}
+
+/// Open a bounded file on the windowless host's startup thread. Hold the
+/// project lock across the initial read, installation and history attachment.
+pub(crate) fn open_terminal_project(
+    inner: &mut AppStateInner,
+    path: &Path,
+    clips: bool,
+) -> Result<String, ProjectError> {
+    let _lock = acquire_project_lock(path)?;
+    let bytes = oc_audio::bounded_file::read_regular_state_file(
+        path,
+        oc_dsl::source_map::SourceLimits::default()
+            .document
+            .max_encoded_bytes,
+    )
+    .map_err(ProjectError::other)?;
+    let digest = crate::project_data::content_sha256_bytes(&bytes)
+        .ok_or_else(|| ProjectError::other("Cannot fingerprint this project"))?;
+    let source =
+        String::from_utf8(bytes).map_err(|_| ProjectError::other("Invalid project encoding"))?;
+    if clips {
+        let candidate = crate::state::clip_document::Candidate::parse(source)
+            .map_err(|issue| ProjectError::other(issue.message))?;
+        install_clip_project(inner, path.to_owned(), candidate, false)?;
+    } else {
+        let (project, text) = parse_project_source(source).map_err(ProjectError::other)?;
+        replace_project_with(
+            inner,
+            project,
+            Some(path.to_owned()),
+            false,
+            Some(text),
+            false,
+        )?;
+    }
+    Ok(digest)
 }
 
 /// Install a project file through the open path, without the app handle.

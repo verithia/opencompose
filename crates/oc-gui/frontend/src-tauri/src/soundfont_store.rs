@@ -142,6 +142,16 @@ pub fn installed(dir: &Path) -> Result<Vec<InstalledPack>, String> {
 
 /// Everything the index offers, joined with what is installed locally.
 pub fn listing(dir: &Path, packs: &[PackEntry]) -> Result<SoundfontListing, String> {
+    let mut listing = registered_listing(dir, packs)?;
+    listing.discovered = discover(dir);
+    Ok(listing)
+}
+
+/// List only registered packs, without scanning any instrument directories.
+pub(crate) fn registered_listing(
+    dir: &Path,
+    packs: &[PackEntry],
+) -> Result<SoundfontListing, String> {
     let on_disk = installed(dir)?;
     let mut items: Vec<SoundfontItem> = Vec::new();
     for pack in packs {
@@ -181,7 +191,7 @@ pub fn listing(dir: &Path, packs: &[PackEntry]) -> Result<SoundfontListing, Stri
     Ok(SoundfontListing {
         dir: dir.display().to_string(),
         items,
-        discovered: discover(dir),
+        discovered: Vec::new(),
     })
 }
 

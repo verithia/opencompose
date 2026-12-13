@@ -1,4 +1,4 @@
-import { mountExternalProjectChanges } from "./stores/externalProjectChanges";
+import { mountExternalProjectChanges, terminalAttached } from "./stores/externalProjectChanges";
 import { mountOsProjectOpen } from "./stores/osProjectOpen";
 import { mountNativeMenu } from "./stores/nativeMenu";
 import { ClipDetailView } from "./components/ClipDetailView";
@@ -594,6 +594,9 @@ export default function App() {
               title={i18n.t("status.renameProjectHint")}
               onDblClick={() => setRenameProject(store.project.name ?? "")}
             >
+              <Show when={terminalAttached()}>
+                <span title={i18n.t("history.author.client", { owner: "ocp" })}>[ocp] </span>
+              </Show>
               {store.project.name ?? i18n.t("status.untitled")}
               <Show when={store.dirty()}>
                 <span class="dirty-indicator">*</span>

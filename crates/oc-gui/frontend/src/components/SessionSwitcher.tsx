@@ -97,7 +97,7 @@ export function SessionSwitcher(props: {
         aria-label={i18n.t("ai.sessions.new")}
         disabled={props.newBlocked !== null}
         title={props.newBlocked ?? undefined}
-        onClick={props.onNew}
+        onClick={event => { if (event.detail < 2) props.onNew(); }}
         {...useTooltip(() => props.newBlocked ?? i18n.t("ai.sessions.new"))}
       >{"+"}</button>
       <button
