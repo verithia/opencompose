@@ -8,7 +8,8 @@ use ring::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -137,6 +138,62 @@ fn nonce() -> Result<String> {
     Ok(oc_market::verify::hex(&bytes))
 }
 
+/// Only the two fixed-size-header, bounded Content-Length responses issued
+/// by this loopback protocol are accepted. No proxies, redirects or retries.
+fn response(socket: &mut TcpStream, cap: usize, challenge: bool) -> Result<Vec<u8>> {
+    let failure = if challenge {
+        "unauthorized"
+    } else {
+        "indeterminate"
+    };
+    let mut headers = BufReader::new(socket).take(16384);
+    let mut line = String::new();
+    headers.read_line(&mut line).map_err(|_| failure)?;
+    if !line.starts_with("HTTP/1.1 ") {
+        return Err(failure);
+    }
+    match line.split_ascii_whitespace().nth(1) {
+        Some("200") => {}
+        Some("503") => return Err("busy"),
+        Some("401") => return Err("unauthorized"),
+        Some("413") => return Err("too_large"),
+        _ => return Err(failure),
+    }
+    let mut length = None;
+    let mut keep_alive = false;
+    loop {
+        line.clear();
+        headers.read_line(&mut line).map_err(|_| failure)?;
+        if line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.trim_end().split_once(':').ok_or(failure)?;
+        if name.eq_ignore_ascii_case("Content-Length") {
+            if length.is_some() {
+                return Err(failure);
+            }
+            length = value.trim().parse::<usize>().ok();
+            if length.is_none() {
+                return Err(failure);
+            }
+        } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
+            return Err(failure);
+        } else if name.eq_ignore_ascii_case("Connection") {
+            keep_alive = value.trim().eq_ignore_ascii_case("keep-alive");
+        }
+    }
+    if challenge && !keep_alive {
+        return Err(failure);
+    }
+    let length = length.filter(|n| *n <= cap).ok_or(failure)?;
+    let mut body = vec![0; length];
+    headers
+        .into_inner()
+        .read_exact(&mut body)
+        .map_err(|_| failure)?;
+    Ok(body)
+}
+
 impl Endpoint {
     fn read() -> Result<Self> {
         let endpoint: Self =
@@ -153,27 +210,21 @@ impl Endpoint {
     }
 
     fn post(&self, request: &Value) -> Result<Value> {
-        let http = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|_| "transport")?;
-        let base = format!("http://127.0.0.1:{}", self.port);
-        // A stale port can belong to someone else. Verify a fresh challenge
-        // before sending the credential, launch proof or any project text.
-        let challenge = nonce()?;
-        let proof = http
-            .get(format!("{base}/session-proof/{challenge}"))
-            .timeout(Duration::from_secs(3))
-            .send()
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port);
+        let mut socket = TcpStream::connect_timeout(&address.into(), Duration::from_secs(2))
             .map_err(|_| "unreachable")?;
-        if proof.status() != reqwest::StatusCode::OK {
-            return Err("unauthorized");
-        }
-        let signature: String =
-            serde_json::from_slice(&bounded(proof, 128)?).map_err(|_| "unauthorized")?;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .map_err(|_| "transport")?;
+        socket
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| "transport")?;
+        // Hold this exact socket until the response. A fresh connection
+        // could point at a replacement listener after server verification.
+        let challenge = nonce()?;
+        write!(socket,"GET /session-proof/{challenge} HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n\r\n").map_err(|_|"unreachable")?;
+        let signature: String = serde_json::from_slice(&response(&mut socket, 128, true)?)
+            .map_err(|_| "unauthorized")?;
         let key = hmac::Key::new(hmac::HMAC_SHA256, self.token.as_bytes());
         let tag = oc_market::index::hex_decode(&signature).map_err(|_| "unauthorized")?;
         hmac::verify(&key, challenge.as_bytes(), &tag).map_err(|_| "unauthorized")?;
@@ -182,22 +233,12 @@ impl Endpoint {
         if body.len() > MAX_INPUT + 65536 {
             return Err("too_large");
         }
-        let reply = http
-            .post(format!("{base}/session"))
-            .bearer_auth(&self.token)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .map_err(|_| "indeterminate")?;
-        if reply.status() != reqwest::StatusCode::OK {
-            return Err(match reply.status().as_u16() {
-                401 => "unauthorized",
-                413 => "too_large",
-                503 => "busy",
-                _ => "transport",
-            });
-        }
-        let bytes = bounded(reply, MAX_RESPONSE).map_err(|_| "indeterminate")?;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .map_err(|_| "transport")?;
+        write!(socket,"POST /session HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",self.token,body.len())
+            .and_then(|()|socket.write_all(&body)).map_err(|_|"indeterminate")?;
+        let bytes = response(&mut socket, MAX_RESPONSE, false)?;
         let result: Value = serde_json::from_slice(&bytes).map_err(|_| "indeterminate")?;
         let text = result.to_string();
         if !result["ok"].is_boolean()
@@ -274,14 +315,8 @@ impl Session {
             Action::Artifact { id } => json!({"action":"artifact","id":id}),
             Action::Detach => json!({"action":"detach"}),
             Action::Shutdown => {
-                let owner: Value = serde_json::from_slice(
-                    &private("session-owner.json").map_err(|_| "not_owner")?,
-                )
-                .map_err(|_| "not_owner")?;
-                if owner["host"] != host || owner["pid"] != endpoint.pid {
-                    return Err("not_owner");
-                }
-                json!({"action":"shutdown","proof":owner["proof"]})
+                let proof = owner_proof(&host, endpoint.pid)?;
+                json!({"action":"shutdown","proof":proof})
             }
         };
         request["binding"] = binding;
@@ -307,6 +342,30 @@ impl Session {
         println!("{value}");
         value["ok"] == true
     }
+}
+
+fn owner_proof(host: &str, pid: u32) -> Result<String> {
+    let bytes = private("session-owner.json").map_err(|_| "not_owner")?;
+    parse_owner(&bytes, host, pid)
+}
+
+fn parse_owner(bytes: &[u8], host: &str, pid: u32) -> Result<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Owner {
+        host: String,
+        pid: u32,
+        proof: String,
+    }
+    let owner: Owner = serde_json::from_slice(bytes).map_err(|_| "not_owner")?;
+    if owner.host != host
+        || owner.pid != pid
+        || owner.proof.len() != 64
+        || !owner.proof.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("not_owner");
+    }
+    Ok(owner.proof)
 }
 
 fn start(host_bin: Option<PathBuf>, mut launch: Value) -> Result<Value> {
@@ -357,12 +416,10 @@ fn start(host_bin: Option<PathBuf>, mut launch: Value) -> Result<Value> {
                 && ready["workspace"] == launch["workspace"]
                 && (launch["session"].is_null() || launch["session"] == ready["session"])
             {
-                let owner = json!({"host":ready["host"],"pid":child.id(),"proof":proof});
-                private_fs::write_atomic(
-                    &private_fs::config_dir().join("session-owner.json"),
-                    owner.to_string().as_bytes(),
-                )
-                .map_err(|_| "owner_write")?;
+                let host = ready["host"].as_str().ok_or("start_failed")?;
+                if owner_proof(host, child.id())? != proof {
+                    return Err("not_owner");
+                }
                 return Ok(ready);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -380,10 +437,17 @@ fn start(host_bin: Option<PathBuf>, mut launch: Value) -> Result<Value> {
 mod tests {
     use super::*;
     use clap::Parser;
-    use std::{
-        io::{BufRead, BufReader},
-        net::{TcpListener, TcpStream},
-    };
+    use std::net::TcpListener;
+
+    #[test]
+    fn shutdown_proof_is_bound_to_a_single_host_and_process() {
+        let proof = nonce().unwrap();
+        let bytes = json!({"host":"test","pid":42,"proof":proof}).to_string();
+        assert!(parse_owner(bytes.as_bytes(), "test", 42).is_ok_and(|stored| stored == proof));
+        assert!(parse_owner(bytes.as_bytes(), "other", 42).is_err());
+        assert!(parse_owner(bytes.as_bytes(), "test", 41).is_err());
+        assert!(parse_owner(br#"{"host":"test","pid":42,"proof":""}"#, "test", 42).is_err());
+    }
 
     fn headers(socket: &TcpStream) -> String {
         let mut reader = BufReader::new(socket);
@@ -395,6 +459,13 @@ mod tests {
             if line == "\r\n" {
                 break;
             }
+        }
+        if let Some(length) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+        {
+            let mut body = vec![0; length.parse().unwrap()];
+            reader.read_exact(&mut body).unwrap();
         }
         text
     }
@@ -425,6 +496,50 @@ mod tests {
     }
 
     #[test]
+    fn a_disconnected_challenge_never_sends_credentials_on_a_replacement_connection() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = Endpoint {
+            port: listener.local_addr().unwrap().port(),
+            pid: 1,
+            token: nonce().unwrap(),
+            version: String::new(),
+        };
+        std::thread::scope(|threads| {
+            let server=threads.spawn(||{
+                let(mut stream,_)=listener.accept().unwrap();
+                let request=headers(&stream);
+                let challenge=request.split_whitespace().nth(1).unwrap().strip_prefix("/session-proof/").unwrap();
+                let key=hmac::Key::new(hmac::HMAC_SHA256,endpoint.token.as_bytes());
+                let signature=json!(oc_market::verify::hex(hmac::sign(&key,challenge.as_bytes()).as_ref())).to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{signature}",signature.len()).unwrap();
+                drop(stream);
+            });
+            let result = endpoint.post(&json!({"action":"discover"}));
+            server.join().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err());
+            assert!(result.is_err());
+        });
+    }
+
+    #[test]
+    fn ambiguous_or_unbounded_responses_are_rejected() {
+        for headers in [
+            "Transfer-Encoding: chunked\r\nContent-Length: 2".to_owned(),
+            "Content-Length: 2\r\nContent-Length: 2".to_owned(),
+            "Content-Length: 1025".to_owned(),
+            format!("Extra: {}\r\nContent-Length: 2", "x".repeat(16384)),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            write!(server, "HTTP/1.1 200 OK\r\n{headers}\r\n\r\n{{}}").unwrap();
+            drop(server);
+            assert!(response(&mut client, 1024, false).is_err());
+        }
+    }
+
+    #[test]
     fn authenticated_replies_do_not_echo_endpoint_or_launch_secrets() {
         for launch in [false, true] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -442,9 +557,7 @@ mod tests {
                     let challenge=request.split_whitespace().nth(1).unwrap().strip_prefix("/session-proof/").unwrap();
                     let key=hmac::Key::new(hmac::HMAC_SHA256,endpoint.token.as_bytes());
                     let signature=json!(oc_market::verify::hex(hmac::sign(&key,challenge.as_bytes()).as_ref())).to_string();
-                    write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{signature}",signature.len()).unwrap();
-                    drop(socket);
-                    let (mut socket,_)=listener.accept().unwrap();
+                    write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{signature}",signature.len()).unwrap();
                     let request=headers(&socket);
                     assert!(request.contains(&endpoint.token));
                     let secret=if launch{&proof}else{&endpoint.token};

@@ -17,7 +17,12 @@ impl Store {
     ) -> Result<(), String> {
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(session)?;
-        let mut rows = Vec::new();
+        let (mut view, _) = read_view(&dir)?;
+        // Resolve a panel round interrupted before the terminal took its
+        // claim. Only dispatched calls can have an unknown outcome.
+        let mut rows = super::close_unanswered_round(&dir, &mut view, &[]);
+        let closed = !rows.is_empty();
+        super::turns::check_pairing(&view).map_err(|error| format!("sessions: {error}"))?;
         let text = format!("External terminal activity at revision {revision}: {tools}.");
         let mut row = json!({"role":"user","message_meta":message_meta(MessageKind::HostNotice),"content":text});
         if let Some(result) = audition {
@@ -45,11 +50,15 @@ impl Store {
             result["source_render"] = row["source_render"].clone();
             result["source_render_unavailable"] = json!(!row["source_render"].is_string());
         }
-        rows.push(saved_message(&row).ok_or("Invalid activity")?);
-        let (mut view, _) = read_view(&dir)?;
-        view.extend_from_slice(&rows);
+        let saved = saved_message(&row).ok_or("Invalid activity")?;
+        view.push(saved.clone());
+        rows.push(saved);
+        super::turns::check_pairing(&view).map_err(|error| format!("sessions: {error}"))?;
         let stamp = now();
         let written = self.append(&dir, &[turn_record(&stamp, rows)])?;
+        if closed {
+            super::turns::spend_started(&dir, &Default::default());
+        }
         meta.tokens = written.kept_tokens(&view);
         meta.updated = stamp;
         write_meta(&dir, &meta)

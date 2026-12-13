@@ -235,6 +235,34 @@ impl Host {
         Ok(host)
     }
 
+    pub(super) fn publish_owner(&self, root: &std::path::Path) -> std::io::Result<()> {
+        let Some(proof) = &self.proof else {
+            return Ok(());
+        };
+        let control = self.control.lock().map_err(|_| std::io::ErrorKind::Other)?;
+        let binding = control
+            .attached
+            .as_ref()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        let owner = json!({"host":binding.host,"pid":std::process::id(),"proof":proof});
+        crate::private_fs::write_atomic(
+            &root.join("session-owner.json"),
+            owner.to_string().as_bytes(),
+        )
+    }
+
+    fn clear_stale_attachment(&self, state: &AppState) -> bool {
+        let current = Binding::current(&self.id, &state.lock_inner()).ok();
+        let Ok(mut control) = self.control.lock() else {
+            return false;
+        };
+        if control.attached.is_some() && control.attached != current {
+            control.attached = None;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn stopping(&self) -> bool {
         self.control.lock().is_ok_and(|control| control.stopping)
     }
@@ -429,7 +457,7 @@ impl Client<'_> {
             Action::Cancel { .. } => Err(Error::TooLate),
             Action::Invoke { id, calls, .. } => {
                 execution::idle(&inner)?;
-                let revision = inner.revision;
+                let version = execution::Version::of(&inner);
                 let clips = inner.authored.is_some();
                 drop(inner);
                 let _claim = self.claim(&binding)?;
@@ -447,7 +475,7 @@ impl Client<'_> {
                 }
                 control.running = Some(execution::Job::new(&binding, &id, calls.len()));
                 drop(control);
-                self.execute_and_record(&binding, revision, clips, meta, calls, receipt)
+                self.execute_and_record(&binding, version, clips, meta, calls, receipt)
             }
         }
     }
@@ -463,6 +491,17 @@ impl Client<'_> {
             "terminal",
             &claim.identity,
         ))
+    }
+}
+
+/// A panel reopen replaces the session lock even if the conversation id
+/// stays the same. Drop the previous attachment and its indicator together.
+pub(crate) fn conversation_changed(app: &AppHandle) {
+    if let Some(host) = app.try_state::<Host>()
+        && !host.standalone()
+        && host.clear_stale_attachment(&app.state::<AppState>())
+    {
+        let _ = app.emit("terminal_attachment", false);
     }
 }
 

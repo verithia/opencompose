@@ -612,7 +612,10 @@ fn reopening_the_same_conversation_invalidates_the_desktop_attachment() {
     rig.as_desktop();
     let id = rig.binding.session.clone();
     let guard = rig.host.store.acquire_lock(&id).unwrap();
+    assert!(!rig.host.clear_stale_attachment(rig.state()));
     rig.state().lock_inner().session_lock = Some(OpenSessionLock { id, _guard: guard });
+    assert!(rig.host.clear_stale_attachment(rig.state()));
+    assert!(rig.host.control.lock().unwrap().attached.is_none());
     assert_eq!(rig.send(json!({"action":"status"}))["code"], "wrong_host");
     let discovery = rig.send(json!({"action":"discover"}));
     assert_ne!(discovery["host"], rig.binding.host);
@@ -620,4 +623,191 @@ fn reopening_the_same_conversation_invalidates_the_desktop_attachment() {
     rig.binding.host = discovery["host"].as_str().unwrap().to_owned();
     assert_eq!(rig.send(json!({"action":"status"}))["code"], "not_attached");
     assert_eq!(rig.send(json!({"action":"attach"}))["attached"], true);
+}
+
+#[test]
+fn an_interrupted_launch_can_be_discovered_and_stopped_without_a_ready_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rig = Rig::new(root, true, None);
+    let endpoint = root.join("agent.json");
+    let owner = root.join("session-owner.json");
+    let token = make_token().unwrap();
+    let publish = || super::super::publish_endpoint(root, 32123, &token, Some(&rig.host));
+    fs::create_dir(&owner).unwrap();
+    assert!(publish().is_err());
+    assert!(!endpoint.exists());
+    fs::remove_dir(&owner).unwrap();
+    fs::create_dir(&endpoint).unwrap();
+    assert!(publish().is_err());
+    assert!(!owner.exists());
+    fs::remove_dir(&endpoint).unwrap();
+
+    publish().unwrap();
+    let bytes = oc_audio::private_fs::read_private(&owner, 4096).unwrap();
+    let owner: Value = serde_json::from_slice(&bytes).unwrap();
+    let discovery = rig.send(json!({"action":"discover"}));
+    let proof = owner["proof"].as_str().unwrap();
+    assert_eq!(owner["pid"], std::process::id());
+    assert_eq!(owner["host"], discovery["host"]);
+    assert!(!discovery.to_string().contains(proof));
+    assert!(!fs::read_to_string(endpoint).unwrap().contains(proof));
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":proof}))["shutdown"],
+        true
+    );
+}
+
+#[test]
+fn read_does_not_publish_an_older_document_with_a_new_stamp_or_a_provisional_edit() {
+    for branch in ["published", "provisional", "epoch"] {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::new(dir.path(), true, None);
+        let revision = rig.revision();
+        let next = CLIPS.replace("C4 q", "B4 q");
+        let request = json!({"action":"invoke","id":"read","binding":rig.binding,"calls":[{"tool":"project_dsl","args":{}}]});
+        let reply = rig
+            .client(
+                &|id, args, owner| {
+                    if branch == "epoch" {
+                        let result = rig.dispatch(id, args, owner);
+                        rig.state().lock_inner().content_epoch += 1;
+                        return result;
+                    }
+                    if branch == "provisional" {
+                        rig.state()
+                            .begin_transaction("External".into(), "http".into())
+                            .unwrap();
+                    }
+                    let before = rig.dispatch(id, args, owner);
+                    let edit = edit(CLIPS, &next, revision);
+                    let result = rig.dispatch(ToolId::ProjectEdit, &edit["args"], "http")?;
+                    assert_ne!(result["ok"], false, "{result}");
+                    assert_eq!(rig.source(), next);
+                    if branch == "provisional" {
+                        rig.dispatch(id, args, owner)
+                    } else {
+                        before
+                    }
+                },
+                &|_| true,
+                &|_| false,
+            )
+            .handle(request.to_string().as_bytes());
+        assert_eq!(
+            reply["code"],
+            if branch == "provisional" {
+                "busy"
+            } else {
+                "stale"
+            },
+            "{reply}"
+        );
+        assert!(reply.get("result").is_none());
+        if branch == "provisional" {
+            assert_eq!(rig.revision(), revision);
+            rig.state()
+                .rollback_owned_transaction(Some("http"))
+                .unwrap();
+            assert_eq!(rig.source(), CLIPS);
+        }
+    }
+}
+
+#[test]
+fn terminal_activity_closes_interrupted_calls_before_appending() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let store = &rig.host.store;
+    let session = &rig.binding.session;
+    let calls = ["started", "pending"].map(
+        |id| json!({"id":id,"type":"function","function":{"name":"tracks_add","arguments":"{}"}}),
+    );
+    store
+        .append_turn(
+            session,
+            &[
+                json!({"role":"user","content":"Add a melody"}),
+                json!({"role":"assistant","content":null,"tool_calls":calls}),
+            ],
+            None,
+        )
+        .unwrap();
+    store.mark_started(session, "started").unwrap();
+    let next = CLIPS.replace("C4 q", "G4 q");
+    let call = edit(CLIPS, &next, rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"change","calls":[call]}))["ok"],
+        true
+    );
+    let (rows, _) = store.original(session).unwrap();
+    assert_eq!(rows.len(), 5);
+    for (i, (id, field)) in [("started", "outcome_unknown"), ("pending", "not_run")]
+        .iter()
+        .enumerate()
+    {
+        let row = &rows[i + 2];
+        assert_eq!(row["tool_call_id"], *id);
+        let content: Value = serde_json::from_str(row["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content[*field], true);
+    }
+    assert_eq!(message_kind(&rows[4]), Some(MessageKind::HostNotice));
+    assert!(store.close_round(session).unwrap().is_empty());
+}
+
+#[test]
+fn session_challenge_accepts_one_post_on_the_verified_connection() {
+    use std::io::{BufRead, BufReader, Read};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let token = make_token().unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut count = 0;
+            super::super::handle_connection_with(&mut stream, |request| {
+                count += 1;
+                match count {
+                    1 => {
+                        assert_eq!(request.method, "GET");
+                        assert!(!super::super::authorized(&request.headers, &token));
+                        (200, "true".into())
+                    }
+                    _ => {
+                        assert_eq!(request.method, "POST");
+                        assert_eq!(request.path, "/session");
+                        assert!(super::super::authorized(&request.headers, &token));
+                        assert_eq!(request.body, b"{}");
+                        (200, "{}".into())
+                    }
+                }
+            })
+            .unwrap();
+            assert_eq!(count, 2);
+        });
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            socket,
+            "GET /session-proof/{} HTTP/1.1\r\nConnection: keep-alive\r\n\r\n",
+            make_token().unwrap()
+        )
+        .unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut headers).unwrap() > 0);
+        }
+        assert!(headers.contains("Connection: keep-alive"));
+        let mut proof = [0u8; 4];
+        reader.read_exact(&mut proof).unwrap();
+        assert_eq!(&proof, b"true");
+        write!(socket,"POST /session HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.ends_with("{}") && reply.contains("Connection: close"));
+        server.join().unwrap();
+    });
 }

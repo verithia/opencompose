@@ -10,6 +10,21 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Version {
+    revision: u64,
+    epoch: u64,
+}
+
+impl Version {
+    pub(super) fn of(inner: &AppStateInner) -> Self {
+        Self {
+            revision: inner.revision,
+            epoch: inner.content_epoch,
+        }
+    }
+}
+
 pub(super) struct Job {
     binding: Binding,
     id: String,
@@ -153,15 +168,15 @@ impl Client<'_> {
     pub(super) fn execute_and_record(
         &self,
         binding: &Binding,
-        revision: u64,
+        version: Version,
         clips: bool,
         meta: SessionMeta,
         calls: Vec<policy::Call>,
         receipt: receipt::Receipt,
     ) -> Result<Value> {
         let _running = Running(self.host);
-        let checked = policy::check(calls, &meta, clips, self.host.edits, revision);
-        let reply = checked.and_then(|calls| self.execute(binding, revision, &meta, calls));
+        let checked = policy::check(calls, &meta, clips, self.host.edits, version.revision);
+        let reply = checked.and_then(|calls| self.execute(binding, version, &meta, calls));
         let mut reply = reply.unwrap_or_else(Error::reply);
         reply["host"] = json!(binding.host);
         if !reply["revision"].is_u64() {
@@ -170,7 +185,13 @@ impl Client<'_> {
         receipt.finish(reply)
     }
 
-    fn recheck(&self, binding: &Binding, revision: u64, meta: &SessionMeta) -> Result<()> {
+    fn checked_document(
+        &self,
+        binding: &Binding,
+        version: Version,
+        meta: &SessionMeta,
+        own_batch: bool,
+    ) -> Result<std::sync::MutexGuard<'_, AppStateInner>> {
         let inner = self.state.lock_inner();
         let current = self.check(binding, &inner)?;
         if current.created != meta.created
@@ -179,10 +200,15 @@ impl Client<'_> {
         {
             return Err(Error::Binding);
         }
-        if inner.revision != revision {
+        if !own_batch {
+            idle(&inner)?;
+            if Version::of(&inner) != version {
+                return Err(Error::Stale);
+            }
+        } else if inner.revision != version.revision {
             return Err(Error::Stale);
         }
-        Ok(())
+        Ok(inner)
     }
 
     fn dispatch_scoped(
@@ -235,10 +261,11 @@ impl Client<'_> {
     fn execute(
         &self,
         binding: &Binding,
-        revision: u64,
+        version: Version,
         meta: &SessionMeta,
         calls: Vec<policy::Checked>,
     ) -> Result<Value> {
+        let revision = version.revision;
         let first = calls[0].id;
         let edit = first.metadata().mutation;
         let history = matches!(first, ToolId::Undo | ToolId::Redo);
@@ -248,8 +275,7 @@ impl Client<'_> {
             return Err(Error::PendingDraft);
         }
         let writing = edit.then(|| self.state.terminal_edit());
-        self.recheck(binding, revision, meta)?;
-        idle(&self.state.lock_inner())?;
+        drop(self.checked_document(binding, version, meta, false)?);
         let _acting = crate::edit_history::act_as(crate::edit_history::Author::from_caller(&owner));
         let batch = if edit && !history {
             Some(Batch::begin(self.state, &owner)?)
@@ -302,18 +328,23 @@ impl Client<'_> {
             results.push(result);
         }
         self.checkpoint(calls.len(), true)?;
-        if !history {
-            self.recheck(binding, revision, meta)?;
-        }
-        if let Some(batch) = batch {
+        // Writers still hold the document guard through publication. Reads
+        // keep the final validation lock until their revision and content
+        // epoch are captured, so a later edit cannot stamp an older result.
+        let mut inner = if let Some(batch) = batch {
+            drop(self.checked_document(binding, version, meta, true)?);
             batch.commit()?;
-        }
+            self.state.lock_inner()
+        } else if history {
+            self.state.lock_inner()
+        } else {
+            self.checked_document(binding, version, meta, false)?
+        };
         let mut result = if results.len() == 1 {
             results.pop().unwrap()
         } else {
             Value::Array(results)
         };
-        let mut inner = self.state.lock_inner();
         let changed = edit && inner.revision != revision;
         let current = inner.revision;
         let epoch = inner.content_epoch;

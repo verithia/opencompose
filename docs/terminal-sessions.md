@@ -51,11 +51,16 @@ capture the new host ID. Omit `--allow-edits` for read-only project access.
 Startup returns after the host opens the project, holds the conversation
 lock and answers an authenticated request. `discover` inspects the current
 profile without attaching. One listener owns discovery in each profile.
-Profiles sharing the system temporary directory use a common project
-lock. Keep the same temporary directory across processes. Discovery accepts
-a private local endpoint file, verifies a fresh challenge at the literal
-loopback address and refuses proxies and redirects. Keep the profile,
-including the separate shutdown proof, private.
+Profiles in one account use a shared project lock in the account data
+directory, even when they have different temporary folders.
+
+Discovery reads a private local endpoint file, verifies a fresh challenge
+at the literal loopback address and sends the request on that connection.
+It refuses proxies, redirects and automatic reconnects. Keep the profile,
+including the separate shutdown proof, private. The host saves that proof
+before it advertises the endpoint. If the launching terminal closes before
+you receive the result, run `ocp session discover` in the same profile and
+verify the project, conversation and host before resuming or shutting down.
 
 ## Edit, undo and retrieve an audition
 

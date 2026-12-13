@@ -83,6 +83,26 @@ pub fn spawn(app: AppHandle, launch: Option<session::Launch>) {
         log::warn!("Agent discovery is already in use or unavailable");
         return;
     };
+    let token = match make_token() {
+        Ok(token) => token,
+        Err(access_token::TokenError::EntropyUnavailable) => {
+            if standalone {
+                oc_host::exit_process(2);
+            }
+            log::error!("[agent] could not generate an access token; server not started");
+            return;
+        }
+    };
+    let (listener, port) = match bind_listener() {
+        Ok(value) => value,
+        Err(error) => {
+            if standalone {
+                oc_host::exit_process(2);
+            }
+            log::error!("[agent] could not bind loopback server: {error}");
+            return;
+        }
+    };
     if standalone
         || (app.state::<crate::startup::RunMode>().is_desktop()
             && std::env::var_os("OPENCOMPOSE_SESSION_ATTACH").as_deref()
@@ -91,30 +111,24 @@ pub fn spawn(app: AppHandle, launch: Option<session::Launch>) {
         session::Host::install(&app, launch);
     }
 
-    let token = match make_token() {
-        Ok(token) => token,
-        Err(access_token::TokenError::EntropyUnavailable) => {
-            log::error!("[agent] could not generate an access token; server not started");
-            return;
+    if let Err(error) = publish_endpoint(
+        &root,
+        port,
+        &token,
+        app.try_state::<session::Host>().as_deref(),
+    ) {
+        if standalone {
+            oc_host::exit_process(2);
         }
-    };
-    let (listener, port) = match bind_listener() {
-        Ok(value) => value,
-        Err(error) => {
-            log::error!("[agent] could not bind loopback server: {error}");
-            return;
-        }
-    };
-    ENDPOINT_PORT.store(port, Ordering::Relaxed);
-    if let Err(error) = write_endpoint_file(port, &token) {
         log::warn!("[agent] could not write ~/.opencompose/agent.json: {error}");
     }
+    ENDPOINT_PORT.store(port, Ordering::Relaxed);
     log::info!("[agent] listening on http://127.0.0.1:{port}");
     eprintln!("[opencompose-agent] http://127.0.0.1:{port}");
 
     let token = Arc::new(token);
     let connections = Arc::new(AtomicUsize::new(0));
-    let _ = std::thread::Builder::new()
+    let server = std::thread::Builder::new()
         .name("opencompose-agent".into())
         .spawn(move || {
             let _guard = guard;
@@ -148,6 +162,13 @@ pub fn spawn(app: AppHandle, launch: Option<session::Launch>) {
                 }
             }
         });
+    if server.is_err() {
+        shutdown();
+        if standalone {
+            oc_host::exit_process(2);
+        }
+        log::error!("[agent] could not start the listener thread");
+    }
 }
 
 /// One connection's place under [`MAX_CONNECTIONS`], released on drop.
@@ -219,8 +240,18 @@ fn endpoint_path() -> std::path::PathBuf {
     crate::private_fs::config_dir().join("agent.json")
 }
 
-fn write_endpoint_file(port: u16, token: &str) -> std::io::Result<()> {
-    let path = endpoint_path();
+/// Hold the discovery lock until both files are published. If the launching
+/// client disappears, a discoverable host already has a private shutdown proof.
+fn publish_endpoint(
+    root: &std::path::Path,
+    port: u16,
+    token: &str,
+    host: Option<&session::Host>,
+) -> std::io::Result<()> {
+    if let Some(host) = host {
+        host.publish_owner(root)?;
+    }
+    let path = root.join("agent.json");
     let endpoint = Endpoint {
         port,
         token: token.to_string(),
@@ -228,7 +259,11 @@ fn write_endpoint_file(port: u16, token: &str) -> std::io::Result<()> {
         version: VERSION.to_string(),
     };
     let body = serde_json::to_string_pretty(&endpoint).map_err(std::io::Error::other)?;
-    crate::private_fs::write_atomic(&path, body.as_bytes())
+    let result = crate::private_fs::write_atomic(&path, body.as_bytes());
+    if result.is_err() && host.is_some_and(session::Host::standalone) {
+        let _ = std::fs::remove_file(root.join("session-owner.json"));
+    }
+    result
 }
 
 /// Remove the endpoint file at exit, so a later client does not connect to a
@@ -325,9 +360,9 @@ fn handle_connection(stream: &mut TcpStream, app: &AppHandle, token: &str) -> st
 
 /// The connection path with the router passed in, so the body bound and the
 /// status each refusal answers are exercisable without a Tauri app.
-fn handle_connection_with<F>(stream: &mut TcpStream, respond: F) -> std::io::Result<()>
+fn handle_connection_with<F>(stream: &mut TcpStream, mut respond: F) -> std::io::Result<()>
 where
-    F: FnOnce(&Request) -> (u16, String),
+    F: FnMut(&Request) -> (u16, String),
 {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -345,6 +380,22 @@ where
         return audition_media::serve(stream, store.root(), &request.method, &request.path, range);
     }
     let (status, body) = respond(&request);
+    if status == 200 && request.method == "GET" && request.path.starts_with("/session-proof/") {
+        // Only the verified connection gets a second frame. Never redirect
+        // credentials to whoever happens to own this port on a new connection.
+        write_frame(stream, status, &body, "keep-alive")?;
+        let next = match read_request(stream) {
+            Ok(request) if request.method == "POST" && request.path == "/session" => request,
+            Ok(_) => {
+                return write_response(stream, 400, &error_body("expected one session action"));
+            }
+            Err(error) => {
+                return write_response(stream, error.status(), &error_body(error.message()));
+            }
+        };
+        let (status, body) = respond(&next);
+        return write_response(stream, status, &body);
+    }
     write_response(stream, status, &body)
 }
 
@@ -422,6 +473,15 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
 }
 
 fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+    write_frame(stream, status, body, "close")
+}
+
+fn write_frame(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    connection: &str,
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -443,7 +503,7 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::R
         format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     } else {
         format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: {connection}\r\nCache-Control: no-store\r\n\r\n",
             body.len()
         )
     };
@@ -3145,6 +3205,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?;
             let requests = app.state::<crate::ai_service::Requests>();
             crate::commands::delete_session_for(&state(app), &requests, &request.id)?;
+            session::conversation_changed(app);
             Ok(json!({ "deleted": true }))
         }
         ToolId::SessionsCompact => {

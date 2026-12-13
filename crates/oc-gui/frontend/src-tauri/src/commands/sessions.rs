@@ -154,6 +154,7 @@ pub fn list_for(
 /// stop at a completed turn.
 #[tauri::command]
 pub fn sessions_new(
+    app: tauri::AppHandle,
     project: Option<String>,
     title: Option<String>,
     parent: Option<String>,
@@ -170,6 +171,7 @@ pub fn sessions_new(
     .map_err(SessionError::from)?;
     let store = store();
     hold_open_session(&state, &store, &meta.id)?;
+    crate::agent_api::session::conversation_changed(&app);
     Ok(meta)
 }
 
@@ -275,11 +277,14 @@ pub fn sessions_load(id: String) -> Result<Loaded, String> {
 /// The conversation at its newest turns, for the panel to open.
 #[tauri::command]
 pub fn sessions_open(
+    app: tauri::AppHandle,
     id: String,
     turns: Option<usize>,
     state: State<AppState>,
 ) -> Result<LoadedPage, SessionError> {
-    open_session_for(&state, &id, turns)
+    let page = open_session_for(&state, &id, turns)?;
+    crate::agent_api::session::conversation_changed(&app);
+    Ok(page)
 }
 
 /// Open a conversation for the panel and keep its lock until another one opens.
@@ -416,11 +421,14 @@ pub fn sessions_set_goal(
 /// Delete one saved session. The conversation's lock is required, so another
 /// process cannot delete a conversation the panel has open.
 pub fn sessions_delete(
+    app: tauri::AppHandle,
     id: String,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<(), SessionError> {
-    delete_session_for(&state, &requests, &id)
+    delete_session_for(&state, &requests, &id)?;
+    crate::agent_api::session::conversation_changed(&app);
+    Ok(())
 }
 
 /// Delete a conversation after taking its lock; also releases the panel's hold
