@@ -1303,6 +1303,10 @@ impl AuInstance {
             .for_unit(&name));
         }
         let mut unit = ptr::null_mut();
+        // AudioComponentInstanceNew can load native code and register global
+        // destructors even when the constructor fails. Registry lookup alone
+        // does not instantiate a unit. Keep the usual per-instance retirement.
+        crate::mark_plugin_module_loaded();
         // SAFETY: output is initialized and unpublished until the native call completes.
         let status = unsafe {
             foreign.instance_new(au_guard::InstanceNew {

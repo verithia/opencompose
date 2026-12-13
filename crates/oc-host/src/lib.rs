@@ -147,9 +147,10 @@ fn discover_external_plugins() -> bool {
 static PLUGIN_MODULE_LOADED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Record that a plugin module (VST3, VST2, CLAP, or LV2 binary) is loaded.
+/// Record that a plugin module may have entered this process.
 ///
-/// Called by the format loaders after `dlopen` succeeds. The flag exists for
+/// Called after loading a library or before an Audio Unit constructor can
+/// load one internally. The flag exists for
 /// [`exit_process`]: a hosted module owns process-global state and C++
 /// destructors the host cannot reason about.
 pub(crate) fn mark_plugin_module_loaded() {
@@ -229,8 +230,7 @@ pub fn plugin_module_loaded() -> bool {
 /// teardown must not run.
 ///
 /// With no module loaded this is an ordinary exit, so plugin-free runs keep
-/// their usual shutdown (including an AudioUnit, which the system loads and
-/// whose teardown is safe).
+/// their usual shutdown. Audio Unit discovery does not set the flag.
 ///
 /// Call it as the last statement of `main`, after every `Drop` that matters.
 pub fn exit_process(code: i32) -> ! {
