@@ -1540,3 +1540,103 @@ fn a_blank_panel_cannot_replace_an_unexpected_selected_conversation() {
         created.id
     );
 }
+
+fn placement_comments_fixture(dir: &std::path::Path) -> String {
+    let source = format!(
+        "// opening\n{}",
+        CLIPS
+            .replace("@clip line", "@clip line // definition")
+            .replace("C4 q", "C4 q // voice")
+            .replace(", x2", ", x2 // arrangement")
+    );
+    fs::write(dir.join("Two voices Ω.ocp"), &source).unwrap();
+    source
+}
+
+fn placement_unique(rig: &Rig) -> Value {
+    let mut request = placement_move(rig, "1:1");
+    let args = request["args"].as_object_mut().unwrap();
+    args.remove("track_id");
+    args.remove("start");
+    args.insert("action".into(), json!("make_unique"));
+    args.insert("name".into(), json!("solo"));
+    request
+}
+
+#[test]
+fn placement_comments_survive_terminal_chain_replay_history_and_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = placement_comments_fixture(dir.path());
+    let rig = Rig::new(dir.path(), true, None);
+    let rev = rig.revision();
+    let first = placement_move(&rig, "2:1");
+    let request = json!({"action":"invoke","id":"arrange","calls":[first,first,placement_unique(&rig),placement_move(&rig,"4:1")]});
+    let reply = rig.send(request.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["revision"], rev + 1);
+    assert_eq!(rig.send(request), reply);
+    let edited = rig.source();
+    assert!(edited.starts_with(source.split("  clip:").next().unwrap()));
+    assert!(edited.contains("  clip: solo [4:1"));
+    assert!(edited.contains(", x2 // arrangement"));
+    assert_eq!(edited.matches("//").count(), 4);
+    assert_eq!(
+        rig.call("undo", "undo", json!({"expected_revision":rev+1}))["ok"],
+        true
+    );
+    assert_eq!(rig.source(), source);
+    assert_eq!(
+        rig.call("redo", "redo", json!({"expected_revision":rev+2}))["ok"],
+        true
+    );
+    assert_eq!(rig.source(), edited);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), edited);
+    let id = rig.binding.session.clone();
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":rig.host.proof}))["shutdown"],
+        true
+    );
+    drop(rig);
+    let reopened = Rig::new(dir.path(), true, Some(id));
+    assert_eq!(reopened.source(), edited);
+}
+
+#[test]
+fn placement_comments_on_desktop_and_direct_agent_edits_use_the_same_source() {
+    use crate::tool_registry::arguments::ToolArguments;
+    let dir = tempfile::tempdir().unwrap();
+    let source = placement_comments_fixture(dir.path());
+    let rig = Rig::new(dir.path(), true, None);
+    let run = |call: Value| {
+        let op = crate::agent_tools::clips::ClipOperation::decode(&call["args"]).unwrap();
+        tauri::async_runtime::block_on(crate::commands::clip_operation(
+            op,
+            rig.app.state::<AppState>(),
+        ))
+        .unwrap()
+    };
+    let moved = run(placement_move(&rig, "2:1"));
+    assert!(
+        moved
+            .dsl_source
+            .starts_with(source.split("  clip:").next().unwrap())
+    );
+    assert!(moved.dsl_source.contains(", x2 // arrangement"));
+    let isolated = run(placement_unique(&rig));
+    assert!(
+        isolated
+            .dsl_source
+            .starts_with(&moved.dsl_source.replace("clip: line", "clip: solo"))
+    );
+    let args = placement_move(&rig, "3:1");
+    let result = crate::agent_tools::clips::dispatch(
+        rig.state(),
+        ToolId::ClipOperation,
+        &args["args"],
+        "agent",
+    )
+    .unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(rig.source().contains("clip: solo [3:1"));
+    assert_eq!(rig.source().matches("//").count(), 4);
+}

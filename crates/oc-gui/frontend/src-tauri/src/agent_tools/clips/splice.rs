@@ -1,0 +1,252 @@
+//! Apply only the source changes selected by the typed placement operation.
+//! Session IDs survive moves and copies. Parser IDs index only their own text,
+//! so the bridge between snapshots is the placement's current ordinal.
+use super::Issue;
+use oc_dsl::authored::{ClipContent, Document, Line, OutputMix, Project, parse_document};
+use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) fn missing() -> Issue {
+    Issue::refusal(
+        "clip.source",
+        "Could not locate this edit in the current source.",
+    )
+}
+
+fn line<'a>(doc: &'a Document<'_>, id: u64) -> Result<&'a Line<'a>, Issue> {
+    let at = doc.lines.get(id as usize - 1).ok_or_else(missing)?.start();
+    let mut lines = &doc.source.blocks;
+    loop {
+        let n = lines.partition_point(|line| line.span.start() <= at);
+        let row = lines
+            .get(n.checked_sub(1).ok_or_else(missing)?)
+            .ok_or_else(missing)?;
+        if row.span.start() == at {
+            return Ok(row);
+        }
+        lines = &row.children;
+    }
+}
+
+fn selected<'a>(doc: &'a Document<'_>, mut index: usize) -> Result<(usize, &'a Line<'a>), Issue> {
+    for (row, track) in doc.project.tracks.iter().enumerate() {
+        if let Some(placement) = track.placements.get(index) {
+            return Ok((row, line(doc, placement.id.0)?));
+        }
+        index -= track.placements.len();
+    }
+    Err(missing())
+}
+
+type Patch = (Range<usize>, String);
+
+fn apply(source: &str, mut changes: Vec<Patch>) -> Result<String, Issue> {
+    changes.sort_by_key(|(bytes, _)| bytes.start);
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for (bytes, text) in changes {
+        out.push_str(source.get(cursor..bytes.start).ok_or_else(missing)?);
+        out.push_str(&text);
+        cursor = bytes.end;
+    }
+    out.push_str(source.get(cursor..).ok_or_else(missing)?);
+    Ok(out)
+}
+
+fn newline(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn end(line: &Line<'_>) -> usize {
+    line.children.last().map_or_else(|| line.span.end(), end)
+}
+fn margin<'a>(source: &'a str, line: &Line<'_>) -> &'a str {
+    source[..line.span.start()]
+        .rsplit(['\n', '\r'])
+        .next()
+        .unwrap_or_default()
+}
+fn after_line(source: &str, offset: usize) -> usize {
+    source[offset..]
+        .find('\n')
+        .map_or(source.len(), |n| offset + n + 1)
+}
+
+// Contiguous comments aligned to a placement introduce it. A comment at row
+// indentation belongs to the track. Deeper comments at the end of an inline
+// block travel with its notes. Blank lines stop either association.
+fn owned(source: &str, line: &Line<'_>) -> Range<usize> {
+    let prefix = margin(source, line);
+    let mut start = line.span.start() - prefix.len();
+    while start > 0 {
+        let previous = source[..start].strip_suffix('\n').unwrap_or("");
+        let text = previous.rsplit('\n').next().unwrap_or("");
+        if !text
+            .strip_prefix(prefix)
+            .is_some_and(|s| s.starts_with("//"))
+        {
+            break;
+        }
+        start = previous.len() - text.len();
+    }
+    let mut stop = after_line(source, end(line));
+    for row in source[stop..].split_inclusive('\n') {
+        let trimmed = row.trim_start();
+        if !trimmed.starts_with("//") || row.len() - trimmed.len() <= prefix.len() {
+            break;
+        }
+        stop += row.len();
+    }
+    start..stop
+}
+
+fn insert(source: &str, parent: &Line<'_>, block: &str, indent: usize) -> Result<Patch, Issue> {
+    // Keep the destination's last child's trailing comments on that child.
+    let at = parent.children.last().map_or_else(
+        || after_line(source, parent.span.end()),
+        |child| owned(source, child).end,
+    );
+    let prefix = parent
+        .children
+        .first()
+        .map_or("  ", |line| margin(source, line));
+    let nl = newline(source);
+    let mut text = String::new();
+    if !source[..at].ends_with('\n') {
+        text.push_str(nl);
+    }
+    for line in block.lines() {
+        // A standalone comment can be less indented than surrounding events.
+        if line.trim().is_empty()
+            || line.trim_start().starts_with("//") && line.len() - line.trim_start().len() < indent
+        {
+            text.push_str(line);
+        } else {
+            text.push_str(prefix);
+            text.push_str(line.get(indent..).ok_or_else(missing)?);
+        }
+        text.push_str(nl);
+    }
+    Ok((at..at, text))
+}
+
+pub(super) fn move_placement(
+    source: &str,
+    canonical: &str,
+    before: usize,
+    after: usize,
+) -> Result<String, Issue> {
+    let old = parse_document(source)?;
+    let new = parse_document(canonical)?;
+    let (from, original) = selected(&old, before)?;
+    let (to, updated) = selected(&new, after)?;
+    let (_, pass) = original.placement_tokens().ok_or_else(missing)?;
+    let (_, next_pass) = updated.placement_tokens().ok_or_else(missing)?;
+    let replacement = &canonical[next_pass];
+    if from == to {
+        return apply(source, vec![(pass, replacement.to_owned())]);
+    }
+    let bytes = owned(source, original);
+    let mut block = source[bytes.clone()].to_owned();
+    block.replace_range(
+        pass.start - bytes.start..pass.end - bytes.start,
+        replacement,
+    );
+    let destination = line(&old, old.project.tracks.get(to).ok_or_else(missing)?.id.0)?;
+    let append = insert(source, destination, &block, margin(source, original).len())?;
+    apply(source, vec![(bytes, String::new()), append])
+}
+
+// MakeClipUnique may add a detector route or retarget a scoped sidechain.
+// Compare only the owners that existed before the copy, in declaration order.
+fn outputs(project: &Project, shared: usize) -> Vec<(u64, &OutputMix)> {
+    let mut result = project
+        .buses
+        .iter()
+        .map(|b| (b.id.0, &b.mix))
+        .collect::<Vec<_>>();
+    for clip in project.definitions().filter(|c| {
+        project
+            .clips
+            .get(shared)
+            .is_none_or(|fresh| fresh.id != c.id)
+    }) {
+        match &clip.content {
+            ClipContent::Sample(sample) => result.push((clip.id.0, &sample.mix)),
+            ClipContent::Instrument(body) => {
+                result.extend(
+                    body.instruments
+                        .iter()
+                        .filter_map(|i| i.main_mix.as_ref().map(|mix| (i.id.0, mix))),
+                );
+                result.extend(body.outputs.iter().map(|o| (o.id.0, &o.mix)));
+            }
+            ClipContent::Automation(_) => {}
+        }
+    }
+    result
+}
+
+fn dependencies(
+    old: &Document<'_>,
+    new: &Document<'_>,
+    changes: &mut Vec<Patch>,
+) -> Result<(), Issue> {
+    let source = old.source.text;
+    let canonical = new.source.text;
+    let shared = old.project.clips.len();
+    for ((a, prior), (b, next)) in outputs(&old.project, shared)
+        .into_iter()
+        .zip(outputs(&new.project, shared))
+    {
+        if prior.routes == next.routes {
+            continue;
+        }
+        let from = line(old, a)?.property_range("routes").ok_or_else(missing)?;
+        let to = line(new, b)?.property_range("routes").ok_or_else(missing)?;
+        changes.push((from, canonical[to].to_owned()));
+    }
+
+    // Control links have no session IDs. The editor only appends targets
+    // within each existing declaration.
+    let links = |line: &&Line<'_>| line.text.split_whitespace().next() == Some("@control_link");
+    let original = old.source.blocks.iter().filter(links);
+    let written = new.source.blocks.iter().filter(links);
+    for ((a, b), link) in original.zip(written).zip(&old.project.controls.links) {
+        for target in b
+            .children
+            .iter()
+            .filter(|l| l.text.starts_with("->"))
+            .skip(link.targets.len())
+        {
+            let indent = margin(canonical, target).len();
+            let block = &canonical[target.span.start() - indent..end(target)];
+            changes.push(insert(source, a, block, indent)?);
+        }
+    }
+    Ok(())
+}
+
+/// Splice a private definition and the reassigned reference. Existing
+/// definition comments stay on the original and are never duplicated.
+pub(crate) fn isolate(source: &str, canonical: &str, index: usize) -> Result<String, Issue> {
+    let old = parse_document(source)?;
+    let new = parse_document(canonical)?;
+    let (_, original) = selected(&old, index)?;
+    let (_, updated) = selected(&new, index)?;
+    let (name, _) = original.placement_tokens().ok_or_else(missing)?;
+    let (replacement, _) = updated.placement_tokens().ok_or_else(missing)?;
+    let mut changes = vec![(name, canonical[replacement].to_owned())];
+    dependencies(&old, &new, &mut changes)?;
+    let mut output = apply(source, changes)?;
+    let clip = line(&new, new.project.clips.last().ok_or_else(missing)?.id.0)?;
+    let nl = newline(source);
+    if !output.ends_with('\n') {
+        output.push_str(nl);
+    }
+    output.push_str(&canonical[clip.span.start()..end(clip)].replace('\n', nl));
+    output.push_str(nl);
+    Ok(output)
+}

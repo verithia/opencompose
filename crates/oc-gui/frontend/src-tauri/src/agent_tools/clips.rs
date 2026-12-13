@@ -19,7 +19,9 @@ use oc_dsl::{
 };
 use serde_json::{Value, json};
 
+mod splice;
 mod targets;
+pub(crate) use splice::isolate;
 pub(crate) use targets::replacement;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -56,7 +58,10 @@ fn edit() -> UndoEdit {
 }
 
 impl ClipOperation {
-    pub(crate) fn capture(&self, inner: &AppStateInner) -> Result<authored::Project, Issue> {
+    pub(crate) fn capture(
+        &self,
+        inner: &AppStateInner,
+    ) -> Result<(authored::Project, String), Issue> {
         let project = &inner
             .authored
             .as_ref()
@@ -67,7 +72,7 @@ impl ClipOperation {
             inner.content_epoch,
             inner.clip_batch_edited(),
         )?;
-        Ok(project.clone())
+        Ok((project.clone(), inner.dsl_source.clone()))
     }
 
     fn check(
@@ -90,7 +95,11 @@ impl ClipOperation {
         Ok(())
     }
 
-    pub(crate) fn stage(&self, project: authored::Project) -> Result<Candidate, Issue> {
+    pub(crate) fn stage(
+        &self,
+        project: authored::Project,
+        source: &str,
+    ) -> Result<Candidate, Issue> {
         let id = authored::PlacementId(self.placement_id);
         let op = match (&self.action, self.track_id, &self.start, &self.name) {
             (Action::Move, Some(track), Some(start), None) => Edit::Move {
@@ -119,7 +128,20 @@ impl ClipOperation {
         let editor = Editor::new(project, 1).map_err(fail)?;
         let mut gesture = editor.begin();
         gesture.push(op).map_err(fail)?;
-        Candidate::from_project(editor.preview(&gesture).map_err(fail)?)
+        let next = editor.preview(&gesture).map_err(fail)?;
+        let index = |doc: &authored::Project| {
+            doc.tracks
+                .iter()
+                .flat_map(|row| &row.placements)
+                .position(|placement| placement.id == id)
+                .ok_or_else(splice::missing)
+        };
+        let before = index(editor.project())?;
+        let after = index(&next)?;
+        Candidate::from_edit(next, |canonical| match self.action {
+            Action::Move => splice::move_placement(source, &canonical, before, after),
+            Action::MakeUnique => isolate(source, &canonical, before),
+        })
     }
 }
 
@@ -408,7 +430,7 @@ fn execute(
         ToolId::ClipOperation => {
             let request = ClipOperation::decode(args).map_err(invalid)?;
             request.check(input.revision, input.epoch, provisional_edit)?;
-            request.stage(std::mem::take(&mut input.document.project))?
+            request.stage(std::mem::take(&mut input.document.project), &input.source)?
         }
         _ => unreachable!(),
     };

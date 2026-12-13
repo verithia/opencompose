@@ -392,7 +392,7 @@ pub async fn clip_operation(
     state: State<'_, AppState>,
 ) -> Result<ProjectSnapshot, String> {
     let revision = request.expected_revision.0;
-    let (project, epoch) = {
+    let ((project, source), epoch) = {
         let inner = state.lock_inner();
         inner.refuse_in_transaction()?;
         (
@@ -400,7 +400,12 @@ pub async fn clip_operation(
             inner.content_epoch,
         )
     };
-    let next = run_blocking(move || request.stage(project).map_err(|error| error.message)).await?;
+    let next = run_blocking(move || {
+        request
+            .stage(project, &source)
+            .map_err(|error| error.message)
+    })
+    .await?;
     let mut inner = state.lock_inner();
     if epoch != inner.content_epoch {
         return Err("The document changed. Reload before applying.".into());
