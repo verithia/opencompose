@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
-import { invokeMock, makeSnapshot, openDialogMock, saveDialogMock } from "./setup";
+import { invokeMock, makeSavedFile, makeSnapshot, openDialogMock, saveDialogMock } from "./setup";
 import { onboardingStore } from "../stores/onboarding";
 import { store } from "../stores/project";
 import { workspaceStore, type WorkspaceEntry, type WorkspaceProject } from "../stores/workspace";
@@ -87,7 +87,7 @@ function installBackend() {
         return { ...makeSnapshot(), project: { ...makeSnapshot().project, name: String(typed.name) }, dirty: true };
       case "save_file":
         backend.saved.push(String(typed.path));
-        return { path: String(typed.path), snapshot: null };
+        return makeSavedFile(String(typed.path));
       case "clip_project":
         return { ...makeSnapshot(), file_path: String(typed.path) };
       case "open_file":

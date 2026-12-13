@@ -105,6 +105,31 @@ describe("Toolbar", () => {
     expect(saveDialogMock).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath: "/old/project.ocp" }));
   });
 
+  it("ignores a Save As dialog that belongs to a replaced document", async () => {
+    let finish!: (path: string) => void;
+    saveDialogMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const picking = saveAsFileDialog();
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), file_path: "/new.ocp" });
+    await store.initProject();
+    finish("/wrong.ocp");
+    expect(await picking).toBe(false);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "save_file")).toBe(false);
+    expect(store.error()).toBeNull();
+  });
+
+  it("ignores an older picker even if a second Save As is cancelled", async () => {
+    let finish!: (path: string) => void;
+    saveDialogMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const picking = saveAsFileDialog();
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    saveDialogMock.mockResolvedValueOnce(null);
+    expect(await saveAsFileDialog()).toBe(false);
+    finish("/wrong.ocp");
+    expect(await picking).toBe(false);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "save_file")).toBe(false);
+  });
+
   it("cancelling Save As or failing its dialog does not write", async () => {
     saveDialogMock.mockResolvedValueOnce(null);
     expect(await saveAsFileDialog()).toBe(false);

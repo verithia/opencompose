@@ -1558,6 +1558,9 @@ impl From<crate::commands::ProjectError> for ToolError {
             crate::commands::ProjectError::ProjectInUse { message } => {
                 Self::new("project_in_use", message)
             }
+            crate::commands::ProjectError::SaveChanged { message } => {
+                Self::new("save_changed", message)
+            }
             crate::commands::ProjectError::Project { message } => message.into(),
         }
     }
@@ -3128,6 +3131,16 @@ fn dispatch_audition(
     )?)
 }
 
+fn project_save_result(saved: commands::SavedFile) -> Result<Value, ToolError> {
+    if !saved.published {
+        return Err(ToolError::new(
+            "save_copy_only",
+            "The file was written, but the open project could not adopt the save. Try saving again.",
+        ));
+    }
+    Ok(json!({ "path": saved }))
+}
+
 fn dispatch_tool(
     app: &AppHandle,
     tool: &str,
@@ -3388,9 +3401,12 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::project_mutation::ProjectSaveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            Ok(
-                json!({ "path": block_on(commands::save_file(request.path, app.clone())).map_err(ToolError::from)? }),
-            )
+            let revision = state(app).lock_inner().revision;
+            project_save_result(block_on(commands::save_file(
+                request.path,
+                revision,
+                app.clone(),
+            ))?)
         }
         ToolId::ProjectSetTempo
         | ToolId::ProjectSetName
@@ -4267,6 +4283,24 @@ fn dispatch_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_save_reports_only_published_paths_as_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        let path = dir.path().join("first.ocp").display().to_string();
+        let captured = commands::snapshot_for_save(Some(path), &state).unwrap();
+        state.lock_inner().bump_revision();
+        let copy = commands::save_captured(captured, &state).unwrap();
+        assert_eq!(
+            project_save_result(copy).unwrap_err().kind,
+            Some("save_copy_only")
+        );
+
+        let target = dir.path().join("second.ocp").display().to_string();
+        let saved = commands::save_document(Some(target.clone()), &state, None).unwrap();
+        assert_eq!(project_save_result(saved).unwrap()["path"]["path"], target);
+    }
 
     fn tools() -> Vec<Value> {
         mcp_tools()

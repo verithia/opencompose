@@ -229,7 +229,7 @@ it("applies a hidden draft at its captured revision before saving and allowing O
   editor.unmount();
   invokeMock.mockImplementation(async command => {
     if (command === "update_clip_source") return { ...snapshot, revision: snapshot.revision + 1, dsl_source: source, dirty: true };
-    if (command === "save_file") return makeSavedFile(snapshot.file_path);
+    if (command === "save_file") return { ...makeSavedFile(snapshot.file_path), revision: snapshot.revision + 1 };
     return makeSnapshot();
   });
   const proceed = store.confirmDiscardChanges();

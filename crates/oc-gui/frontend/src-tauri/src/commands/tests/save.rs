@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::support::{TempDir, state_with_project};
 
 use crate::commands::project::{
-    needs_repoint, publish_save, save_document, save_file_inner, snapshot_for_save,
+    needs_repoint, publish_save, save_captured, save_document, save_file_inner, snapshot_for_save,
     warm_preload_if_current, write_save, write_save_with_library,
 };
 
@@ -30,7 +30,7 @@ fn a_plain_save_leaves_playback_alone() {
     let (dir, state) = saved_state("save-in-place");
     let path = dir.path().join("song.ocp");
     // The first save establishes where the document and its resources live.
-    let first = save_document(None, &state).unwrap();
+    let first = save_document(None, &state, None).unwrap();
     assert_eq!(Path::new(&first.path), path);
     assert_eq!(
         state.lock_inner().audio.resource_root.as_deref(),
@@ -42,7 +42,7 @@ fn a_plain_save_leaves_playback_alone() {
         let mut inner = state.lock_inner();
         inner.audio.render_dirty = false;
     }
-    let saved = save_document(None, &state).unwrap();
+    let saved = save_document(None, &state, None).unwrap();
     assert!(!saved.repointed, "the resource directory did not move");
     let inner = state.lock_inner();
     assert!(
@@ -118,7 +118,7 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
     write_save_with_library(&mut request, library.path()).unwrap();
     assert_eq!(publish_save(&state, &mut request), Some(true));
     drop(library);
-    let save_again = save_document(None, &state).unwrap();
+    let save_again = save_document(None, &state, None).unwrap();
     assert_eq!(save_again.path, target.display().to_string());
     let saved = std::fs::read_to_string(&target).unwrap();
     assert!(saved.contains("tempo: 120 // Keep this comment"));
@@ -132,16 +132,70 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
     assert_eq!(state.lock_inner().dsl_source, saved);
 }
 
+#[test]
+fn save_as_checks_the_callers_revision_before_writing() {
+    let (dir, state) = saved_state("save-as-stale");
+    let target = dir.path().join("stale.ocp");
+    let revision = state.lock_inner().revision;
+    state.lock_inner().bump_revision();
+    let Err(error) = save_document(Some(target.display().to_string()), &state, Some(revision))
+    else {
+        panic!("a stale request cannot write the current document");
+    };
+    assert_eq!(serde_json::to_value(error).unwrap()["kind"], "save_changed");
+    assert!(!target.exists());
+}
+
+#[test]
+fn save_as_publishes_a_new_name_without_repointing_playback() {
+    let (dir, state) = saved_state("save-as-name");
+    save_document(None, &state, None).unwrap();
+    let target = dir.path().join("Étude.ocp");
+    let revision = state.lock_inner().revision;
+    let saved = save_document(Some(target.display().to_string()), &state, Some(revision)).unwrap();
+    assert!(!saved.repointed);
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&target));
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        state.lock_inner().dsl_source
+    );
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap(),
+        serde_json::json!({
+            "path": target, "published": true, "revision": revision, "snapshot": null
+        })
+    );
+}
+
+#[test]
+fn save_as_losing_the_path_race_only_writes_a_copy() {
+    let (dir, state) = saved_state("save-as-race");
+    let first = dir.path().join("first.ocp");
+    let second = dir.path().join("second.ocp");
+    let request = snapshot_for_save(Some(first.display().to_string()), &state).unwrap();
+    let revision = request.revision;
+    save_document(Some(second.display().to_string()), &state, None).unwrap();
+    let copy = save_captured(request, &state).unwrap();
+    assert!(first.is_file());
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&second));
+    assert_eq!(
+        serde_json::to_value(&copy).unwrap(),
+        serde_json::json!({
+            "path": first, "published": false, "revision": revision, "snapshot": null
+        })
+    );
+}
+
 /// Save As into another directory moves the resources playback reads.
 #[test]
 fn save_as_points_playback_at_the_copied_resources() {
     let (dir, state) = saved_state("save-as-root");
-    save_document(None, &state).unwrap();
+    save_document(None, &state, None).unwrap();
     let moved = dir.path().join("copy");
     std::fs::create_dir_all(&moved).unwrap();
     let target = moved.join("song.ocp");
 
-    let saved = save_document(Some(target.display().to_string()), &state).unwrap();
+    let saved = save_document(Some(target.display().to_string()), &state, None).unwrap();
 
     assert!(
         saved.repointed,
@@ -216,7 +270,7 @@ fn check_save_as_before_warm_up(edit: Option<GraphEdit>) {
         inner.audio.enable_simulated_output();
         inner.audio.sample_rate = 8000;
     }
-    let saved = save_document(None, &state).unwrap();
+    let saved = save_document(None, &state, None).unwrap();
     assert!(warm_preload_if_current(&state, saved.revision));
     let playback = {
         let inner = state.lock_inner();
@@ -227,7 +281,7 @@ fn check_save_as_before_warm_up(edit: Option<GraphEdit>) {
     assert_eq!(playback.project_loads.load(Ordering::Acquire), 1);
 
     let target = copy.join("song.ocp");
-    let saved = save_document(Some(target.display().to_string()), &state).unwrap();
+    let saved = save_document(Some(target.display().to_string()), &state, None).unwrap();
     assert!(saved.repointed);
     assert!(copy.join(media).is_file());
     std::fs::rename(&original, dir.path().join("removed-source")).unwrap();
@@ -286,7 +340,7 @@ fn an_edit_during_the_write_keeps_the_newer_document_dirty() {
     }
 
     // The save captures revision R and starts writing.
-    let mut request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
 
     // The user edits while the file is being written: revision R + 1.
     {
@@ -299,10 +353,13 @@ fn an_edit_during_the_write_keeps_the_newer_document_dirty() {
 
     // The write finishes with the content it captured; publishing it is refused
     // because the document it describes is no longer the live one.
-    write_save(&mut request).unwrap();
-    assert!(
-        publish_save(&state, &mut request).is_none(),
-        "a save that raced an edit must not publish"
+    let revision = request.revision;
+    let copy = save_captured(request, &state).unwrap();
+    assert_eq!(
+        serde_json::to_value(&copy).unwrap(),
+        serde_json::json!({
+            "path": target, "published": false, "revision": revision, "snapshot": null
+        })
     );
 
     let inner = state.lock_inner();
@@ -312,7 +369,7 @@ fn an_edit_during_the_write_keeps_the_newer_document_dirty() {
         inner.file_path, None,
         "the newer document keeps its own identity"
     );
-    assert_eq!(inner.revision, request.revision + 1);
+    assert_eq!(inner.revision, revision + 1);
 
     // The file on disk is the captured revision — the one the save reports —
     // and the edit is only in memory.
@@ -424,7 +481,7 @@ fn bus_route_edit_saves_and_reopens_with_derived_routes() {
         )
         .unwrap();
     }
-    let saved = save_document(None, &state).unwrap();
+    let saved = save_document(None, &state, None).unwrap();
     let text = std::fs::read_to_string(&saved.path).unwrap();
     assert!(text.contains("routes: [master, hall]"), "{text}");
     let reopened = oc_dsl::parse(&text).unwrap();

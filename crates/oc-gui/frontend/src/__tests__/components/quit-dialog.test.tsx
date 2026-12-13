@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
-import { invokeMock, makeSnapshot } from "../setup";
+import { invokeMock, makeSavedFile, makeSnapshot } from "../setup";
 import { store } from "../../stores/project";
 import { recordStore, adoptRecord } from "../../stores/record";
 import { panelStore } from "../../stores/panels";
@@ -24,7 +24,7 @@ function mockBackend(name = "Test Project") {
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === "scan_plugins") return [];
     if (cmd === "prepare_quit") return { dirty: true, recording: recordStore.recording() };
-    if (cmd === "save_file") return { path: "/old/song.ocp", snapshot: null };
+    if (cmd === "save_file") return makeSavedFile("/old/song.ocp");
     if (cmd === "discard_unsaved") {
       return { ...makeSnapshot({ name }), file_path: "/old/song.ocp", dirty: false };
     }

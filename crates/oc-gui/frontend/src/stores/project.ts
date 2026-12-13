@@ -78,10 +78,12 @@ const [loading, setLoading] = createSignal(false);
 const [error, setError] = createSignal<string | null>(null);
 const [buildFloor, setBuildFloor] = createSignal(0);
 
-/** A lock refusal is typed; every other failure keeps the backend's text. */
+/** Localize known refusals and keep the backend's explanation for other errors. */
 function projectError(value: unknown): string {
   if (value && typeof value === "object") {
-    if ((value as { kind?: unknown }).kind === "project_in_use") return i18n.t("project.inUse");
+    const kind = (value as { kind?: unknown }).kind;
+    if (kind === "project_in_use") return i18n.t("project.inUse");
+    if (kind === "save_changed") return i18n.t("project.saveChanged");
     const message = (value as { message?: unknown }).message;
     if (typeof message === "string") return message;
   }
@@ -275,10 +277,19 @@ function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): 
   documentLoadPending = loadEpoch;
 }
 
+// A published save still belongs to this document if an overlapping Open
+// fails. Hold the reply until the load either replaces the document or fails.
+const pendingSaveReplies: Array<() => void> = [];
+
+function finishDocumentLoad(): void {
+  documentLoadPending = null;
+  for (const resume of pendingSaveReplies.splice(0)) resume();
+}
+
 /** Withdraw a load that failed or was superseded before it applied a snapshot. */
 function cancelDocumentLoad(loadEpoch: number): void {
   if (documentLoadPending === loadEpoch) {
-    documentLoadPending = null;
+    finishDocumentLoad();
     discardOnLoad = null;
   }
 }
@@ -298,7 +309,7 @@ function noteDocument(snap: ProjectSnapshot): void {
     noteDocumentPath(snap.file_path);
     return;
   }
-  documentLoadPending = null;
+  finishDocumentLoad();
   if (discardOnLoad === dslDraft()) setDslDraft(null);
   discardOnLoad = null;
   setDocumentIdentity({
@@ -457,7 +468,7 @@ const [unsavedPrompt, setUnsavedPrompt] = createSignal<
  * Ask Save / Don't Save / Cancel before a load replaces a dirty document.
  *
  * True means the caller may replace the document: Don't Save, or a Save that
- * already wrote the file. Cancel answers false and writes nothing, so the file
+ * the document accepted. Cancel answers false and writes nothing, so the file
  * and the document stay as they were.
  */
 async function confirmDiscardChanges(): Promise<boolean> {
@@ -497,16 +508,7 @@ function answerUnsavedPrompt(answer: UnsavedAnswer) {
 async function saveForUnsavedPrompt(): Promise<void> {
   const prompt = unsavedPrompt();
   if (!prompt) return;
-  let saved = false;
-  if (filePath()) {
-    saved = await saveFile();
-  } else {
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const path = await save({
-      filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
-    });
-    if (typeof path === "string" && prompt === unsavedPrompt()) saved = await saveFile(path);
-  }
+  const saved = filePath() ? await saveFile() : await saveAsFile(() => prompt === unsavedPrompt());
   if (saved && !dirty() && prompt === unsavedPrompt()) answerUnsavedPrompt("save");
 }
 
@@ -652,37 +654,81 @@ async function openFile(path: string) {
   finally { if (loadEpoch === projectLoadEpoch) setLoading(false); }
 }
 
+let savePicker = 0;
+let saveSequence = 0;
+let publishedSave = 0;
+
+/** Save As, first save and both unsaved prompts share one native picker guard. */
+async function saveAsFile(stillOpen: () => boolean = () => true): Promise<boolean> {
+  if (documentLoadPending !== null) return false;
+  const picker = ++savePicker;
+  const ownsDocument = documentRequestOwner();
+  const revision = appliedRevision;
+  const draft = dslDraft();
+  const original = filePath();
+  const current = () => picker === savePicker && stillOpen() && ownsDocument()
+    && revision === appliedRevision && draft === dslDraft() && original === filePath();
+  try {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    if (!current()) return false;
+    const path = await save({
+      defaultPath: original ?? undefined,
+      filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
+    });
+    return path && current() ? saveFile(path) : false;
+  } catch (error) {
+    if (current()) setError(projectError(error));
+    return false;
+  }
+}
+
 async function saveFile(path?: string): Promise<boolean> {
+  if (documentLoadPending !== null) return false;
+  ++savePicker;
+  const sequence = ++saveSequence;
+  const current = documentRequestOwner();
   const generation = documentIdentity().generation;
   try {
     if (dslDraft()) {
       await applyDraft();
-      if (dslDraft() || generation !== documentIdentity().generation || documentLoadPending !== null) return false;
+      if (dslDraft() || !current() || sequence !== saveSequence) return false;
     }
     // The save dialog can return a bare filename; always persist a reopenable .ocp.
     const target = path && !/\.ocp$/i.test(path) ? `${path}.ocp` : path;
-    const epochAtStart = snapshotEpoch;
-    const saved = await api.saveFile(target);
-    if (generation !== documentIdentity().generation || documentLoadPending !== null) return false;
-    const savedPath = saved.path;
     const previousPath = filePath();
-    if (saved.snapshot && snapshotEpoch === epochAtStart) applySnapshot(saved.snapshot);
-    setFilePath(savedPath);
-    // A save keeps the document open, so its identity follows the path without
-    // advancing the generation or dropping the picks made in it.
-    noteDocumentPath(savedPath);
-    rekeyStoredLoop(previousPath, savedPath);
-    // The reply carries no dirty marker. An edit that landed during the write
-    // adopted its own snapshot, and that snapshot owns the flag from here on.
-    if (snapshotEpoch === epochAtStart) setDirty(false);
-    setError(null);
-    log.info("project", `Saved ${savedPath}`);
-    updateWindowTitle(project.name, savedPath, dirty());
-    // The save retires this project's recovery copies.
+    const epochAtStart = snapshotEpoch;
+    const revision = appliedRevision;
+    const saved = await api.saveFile(target, revision);
+    if (!saved.published) {
+      if (current() && sequence === saveSequence) setError(i18n.t("project.saveCopyOnly"));
+      return false;
+    }
+    while (documentLoadPending !== null && generation === documentIdentity().generation) {
+      await new Promise<void>(resolve => pendingSaveReplies.push(resolve));
+    }
+    if (generation !== documentIdentity().generation || sequence < publishedSave) return false;
+    // A newer request may fail, so only another publication supersedes an
+    // accepted path. A later edit owns its text and dirty flag independently.
+    if (saved.revision < revision) return false;
+    const currentPath = filePath();
+    if (snapshotEpoch !== epochAtStart && currentPath !== previousPath && currentPath !== saved.path) return false;
+    publishedSave = sequence;
+    const retainedError = current() && sequence === saveSequence ? null : error();
+    if (snapshotEpoch === epochAtStart) {
+      if (saved.snapshot) applySnapshot(saved.snapshot);
+      else if (saved.revision === appliedRevision) setDirty(false);
+    }
+    const from = currentPath === saved.path ? previousPath : currentPath;
+    setFilePath(saved.path);
+    noteDocumentPath(saved.path);
+    rekeyStoredLoop(from, saved.path);
+    setError(retainedError);
+    log.info("project", `Saved ${saved.path}`);
+    updateWindowTitle(project.name, saved.path, dirty());
     void recoveryStore.refresh();
     return true;
   } catch (e) {
-    if (generation === documentIdentity().generation) setError(projectError(e));
+    if (current() && sequence === saveSequence) setError(projectError(e));
     return false;
   }
 }
@@ -1151,7 +1197,7 @@ async function setPresetProgram(name: string, program: number) {
 }
 
 /** Admission and completion belong to one document, including pending loads. */
-function presetRequestOwner(): () => boolean {
+function documentRequestOwner(): () => boolean {
   const generation = documentIdentity().generation;
   const epoch = projectLoadEpoch;
   return () => documentLoadPending === null && projectLoadEpoch === epoch
@@ -1159,7 +1205,7 @@ function presetRequestOwner(): () => boolean {
 }
 
 function parameterRequestOwner(): ParameterRequestOwner {
-  const document = presetRequestOwner();
+  const document = documentRequestOwner();
   const stamp = parameterTargetStamp();
   return captureParameterAdmission(stamp, () => document() && parameterTargetStamp() === stamp);
 }
@@ -1250,7 +1296,7 @@ async function refreshLibrary(): Promise<string | null> {
 
 /** Rename the selected project patch; references follow in the same undo step. */
 async function renamePreset(name: string, newName: string): Promise<string | null> {
-  const ownsRequest = presetRequestOwner();
+  const ownsRequest = documentRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
   try {
     const snap = await api.renamePreset(name, newName);
@@ -1271,7 +1317,7 @@ async function duplicatePreset(
   newName: string,
   reassign = true,
 ): Promise<string | null> {
-  const ownsRequest = presetRequestOwner();
+  const ownsRequest = documentRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
   try {
     const snap = await api.duplicatePreset(name, newName, reassign);
@@ -1636,7 +1682,7 @@ async function setPictureClock(clock: Parameters<typeof api.setPictureClock>[0],
 async function setAudioClipPlayback(
   clipIndex: number, playback: api.AudioClipPlayback, expectedRevision = appliedRevision,
 ) {
-  const owner = presetRequestOwner();
+  const owner = documentRequestOwner();
   try {
     const snapshot = await api.setAudioClipPlayback(clipIndex, playback, expectedRevision);
     // A project opened while this edit was in flight owns the document now.
@@ -1900,6 +1946,7 @@ export const store = {
   setProjectName,
   openFile,
   saveFile,
+  saveAsFile,
   unsavedPrompt,
   confirmDiscardChanges,
   answerUnsavedPrompt,

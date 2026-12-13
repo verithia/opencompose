@@ -2466,6 +2466,8 @@ export const zhHans = {
   "ai.sessions.detached": "无工作区",
   "ai.sessions.inUse": "另一个 OpenCompose 进程已打开此对话。",
   "project.inUse": "另一个 OpenCompose 进程已打开此项目。当前项目保持不变。",
+  "project.saveChanged": "项目在保存前已更改，请重新保存。",
+  "project.saveCopyOnly": "文件已写入，但当前项目未能标记为已保存。请重新保存。",
   "ai.sessions.empty": "此工作区还没有保存的对话。",
   "ai.sessions.rename": "重命名",
   "ai.sessions.rowHint": "右键查看更多操作",

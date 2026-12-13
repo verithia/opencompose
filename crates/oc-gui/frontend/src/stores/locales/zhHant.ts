@@ -2466,6 +2466,8 @@ export const zhHant = {
   "ai.sessions.detached": "無工作目錄",
   "ai.sessions.inUse": "另一個 OpenCompose 程序已開啟此對話。",
   "project.inUse": "另一個 OpenCompose 程序已開啟此專案。目前專案保持不變。",
+  "project.saveChanged": "專案在儲存前已變更，請重新儲存。",
+  "project.saveCopyOnly": "檔案已寫入，但目前的專案未能標記為已儲存。請重新儲存。",
   "ai.sessions.empty": "此工作目錄尚無儲存的工作階段。",
   "ai.sessions.rename": "重新命名",
   "ai.sessions.rowHint": "右鍵查看更多操作",

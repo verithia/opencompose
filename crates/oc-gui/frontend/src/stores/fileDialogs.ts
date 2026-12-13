@@ -119,16 +119,6 @@ export async function saveFileDialog() {
   }
 }
 
-export async function saveAsFileDialog() {
-  try {
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const path = await save({
-      defaultPath: store.filePath() ?? undefined,
-      filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
-    });
-    return path ? await store.saveFile(path) : false;
-  } catch (error) {
-    store.setError(String(error));
-    return false;
-  }
+export function saveAsFileDialog() {
+  return store.saveAsFile();
 }

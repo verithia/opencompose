@@ -42,6 +42,8 @@ fn starter_template(template: Option<&str>) -> Result<bool, String> {
 pub enum ProjectError {
     /// Another process holds this project's lock.
     ProjectInUse { message: String },
+    /// The project changed before the requested save could write.
+    SaveChanged { message: String },
     /// Any other refusal or failure.
     Project { message: String },
 }
@@ -50,6 +52,12 @@ impl ProjectError {
     pub(crate) fn in_use() -> Self {
         Self::ProjectInUse {
             message: "Another OpenCompose process has this project open.".into(),
+        }
+    }
+
+    fn save_changed() -> Self {
+        Self::SaveChanged {
+            message: "The project changed before it could be saved. Try saving again.".into(),
         }
     }
 
@@ -69,7 +77,9 @@ impl ProjectError {
 
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::ProjectInUse { message } | Self::Project { message } => message,
+            Self::ProjectInUse { message }
+            | Self::SaveChanged { message }
+            | Self::Project { message } => message,
         }
     }
 }
@@ -838,12 +848,13 @@ pub(crate) fn install_document_with(
 #[tauri::command]
 pub async fn save_file(
     path: Option<String>,
+    expected_revision: u64,
     app: tauri::AppHandle,
 ) -> Result<SavedFile, ProjectError> {
     let handle = app.clone();
     let saved = tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
-        save_document(path, &state)
+        save_document(path, &state, Some(expected_revision))
     })
     .await
     .map_err(|error| ProjectError::other(format!("Background task failed: {error}")))??;
@@ -859,7 +870,7 @@ pub async fn save_file(
 /// command layer directly. The command itself is [`save_file`].
 #[cfg(test)]
 pub fn save_file_inner(path: Option<String>, state: &AppState) -> Result<String, String> {
-    save_document(path, state)
+    save_document(path, state, None)
         .map(|saved| saved.path)
         .map_err(String::from)
 }
@@ -894,14 +905,14 @@ impl SaveRequest {
     }
 }
 
-/// What a save wrote, and whether playback has to follow it.
+/// A written revision. Only a published save gives the open document its path.
 #[derive(Serialize)]
 pub struct SavedFile {
     pub(crate) path: String,
+    pub(crate) published: bool,
     /// The destination directory moved, so the graph needs re-pointing.
     #[serde(skip)]
     pub(crate) repointed: bool,
-    #[serde(skip)]
     pub(crate) revision: u64,
     snapshot: Option<ProjectSnapshot>,
 }
@@ -911,7 +922,18 @@ pub(crate) fn snapshot_for_save(
     path: Option<String>,
     state: &AppState,
 ) -> Result<SaveRequest, ProjectError> {
+    snapshot_for_save_at(path, state, None)
+}
+
+fn snapshot_for_save_at(
+    path: Option<String>,
+    state: &AppState,
+    expected_revision: Option<u64>,
+) -> Result<SaveRequest, ProjectError> {
     let mut inner = state.lock_inner();
+    if expected_revision.is_some_and(|revision| revision != inner.revision) {
+        return Err(ProjectError::save_changed());
+    }
     // A preview is not the document: never write either side to disk.
     inner.refuse_in_preview().map_err(ProjectError::other)?;
     // Never persist a half-applied agent batch.
@@ -1067,9 +1089,16 @@ pub(crate) fn needs_repoint(old_root: Option<&Path>, new_root: Option<&Path>) ->
 pub(crate) fn save_document(
     path: Option<String>,
     state: &AppState,
+    expected_revision: Option<u64>,
 ) -> Result<SavedFile, ProjectError> {
     let _timer = oc_diag::perf_counter("cmd.save_file.ms").map(oc_diag::Timer::start);
-    let mut request = snapshot_for_save(path, state)?;
+    save_captured(snapshot_for_save_at(path, state, expected_revision)?, state)
+}
+
+pub(crate) fn save_captured(
+    mut request: SaveRequest,
+    state: &AppState,
+) -> Result<SavedFile, ProjectError> {
     let published = {
         // Keep heavy score preparation outside the document lock. Clip saves
         // publish the exact authored bytes under the same lock as automatic
@@ -1084,7 +1113,7 @@ pub(crate) fn save_document(
                 || inner.transaction.is_some()
                 || inner.previewing()
             {
-                return Err(ProjectError::other("The clip project changed during save."));
+                return Err(ProjectError::save_changed());
             }
             write_save(&mut request).map_err(ProjectError::other)?;
         }
@@ -1112,7 +1141,8 @@ pub(crate) fn save_document(
         .saturating_add(u64::from(request.relocated && published.is_some()));
     let saved_snapshot = if request.relocated && published.is_some() {
         let inner = state.lock_inner();
-        (inner.revision == revision).then(|| snapshot(&inner))
+        (inner.revision == revision && inner.file_path.as_ref() == Some(&request.save_path))
+            .then(|| snapshot(&inner))
     } else {
         None
     };
@@ -1120,6 +1150,7 @@ pub(crate) fn save_document(
     // its own dirty flag, never a lower revision marked clean.
     Ok(SavedFile {
         path: request.save_path.display().to_string(),
+        published: published.is_some(),
         repointed: published.unwrap_or(false),
         revision,
         snapshot: saved_snapshot,

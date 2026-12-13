@@ -124,6 +124,11 @@ the project folder and the recovery copies to the new path, and leaves nothing
 at the old path. **Save As** copies the history and the AI note and leaves the
 conversations and recovery copies with the old file.
 
+If you edit while **Save As** writes the file, the copy may contain only your
+earlier edits. If OpenCompose reports that it wrote the file but could not mark
+your project as saved, choose **Save As** again. Once the project switches to
+the new file, choose **Save** to include any later edits.
+
 When a project file or workspace folder is gone, its data is kept for 30 days
 and then removed by a sweep that runs 60 seconds after the app starts. A file
 on a volume that is not mounted does not count as gone. The open project's data
