@@ -191,7 +191,7 @@ describe("external project synchronization", () => {
     expect(store.error()).toBeNull();
   });
 
-  it.each(["success", "edited", "failure", "different"])("matches a Save As received before the Open reply to its installation (%s)", async outcome => {
+  it.each(["success", "edit-first", "save-first", "failure", "different"])("matches a Save As received before the Open reply to its installation (%s)", async outcome => {
     await mount();
     const start = { ...snapshot(10), document_start: 8, save_epoch: 1 };
     const opened = { ...snapshot(11, "Opened", "/B.ocp"), document_start: 11, save_epoch: 1 };
@@ -216,8 +216,9 @@ describe("external project synchronization", () => {
     });
     const opening = store.openFile(outcome === "different" ? "/D.ocp" : "/B.ocp");
     await vi.waitFor(() => expect(finish).toBeDefined());
-    if (outcome === "edited") emit({ snapshot: edited, replaces_document: false });
+    if (outcome === "edit-first") emit({ snapshot: edited, replaces_document: false });
     emit({ snapshot: saved, replaces_document: false });
+    if (outcome === "save-first") emit({ snapshot: edited, replaces_document: false });
     expect(store.filePath()).toBe(start.file_path);
     const region = JSON.stringify({ start: 2, end: 4, enabled: true });
     const loops = new Map([["opencompose.loop:/B.ocp", region]]);
@@ -232,12 +233,12 @@ describe("external project synchronization", () => {
     } finally {
       vi.unstubAllGlobals();
     }
-    const adopted = outcome === "success" || outcome === "edited";
+    const adopted = outcome !== "failure" && outcome !== "different";
     expect(loops.get(adopted ? "opencompose.loop:/C.ocp" : "opencompose.loop:/B.ocp")).toBe(region);
     if (adopted) expect(invokeMock).toHaveBeenCalledWith("set_loop_region", {
       startBeats: 2, endBeats: 4, enabled: true,
     });
-    const expected = outcome === "failure" ? start : outcome === "different" ? other : outcome === "edited" ? edited : saved;
+    const expected = outcome === "failure" ? start : outcome === "different" ? other : outcome === "success" ? saved : edited;
     expect(store.documentIdentity()).toEqual({ generation: generation + Number(outcome !== "failure"), path: expected.file_path });
     expect(store.filePath()).toBe(expected.file_path);
     expect(store.projectRevision).toBe(expected.revision);

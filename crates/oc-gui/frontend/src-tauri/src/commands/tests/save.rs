@@ -333,9 +333,20 @@ fn stale_in_place_score_cannot_replace_a_newer_save() {
 
 #[test]
 fn overlapping_copy_only_writes_keep_the_newest_revision_per_destination() {
+    check_overlapping_copies("copy.ocp", "copy.ocp");
+}
+
+#[test]
+fn missing_case_variants_follow_the_destination_filesystem() {
+    check_overlapping_copies("copy.ocp", "Copy.ocp");
+    check_overlapping_copies("Copy.ocp", "copy.ocp");
+}
+
+fn check_overlapping_copies(older_name: &str, newer_name: &str) {
     for newest_first in [true, false] {
         let (dir, state) = saved_state("overlapping-copies");
-        let target = dir.path().join("copy.ocp");
+        let target = dir.path().join(older_name);
+        let newer_target = dir.path().join(newer_name);
         let separate = dir.path().join("other.ocp");
         let capture =
             |path: &Path| snapshot_for_save(Some(path.display().to_string()), &state).unwrap();
@@ -350,19 +361,25 @@ fn overlapping_copy_only_writes_keep_the_newest_revision_per_destination() {
         let independent = capture(&separate);
         let original = independent.dsl_source.clone();
         edit(141.0);
-        let newer = capture(&target);
+        let newer = capture(&newer_target);
         let expected = newer.dsl_source.clone();
         edit(155.0);
-        assert!(!target.exists());
+        assert!(!target.exists() && !newer_target.exists());
         let (first, last) = if newest_first {
             (newer, old)
         } else {
             (old, newer)
         };
         assert!(!save_captured(first, &state).unwrap().published);
+        // The first write is the only file created since capture. The volume
+        // decides whether both spellings now resolve to that file.
+        let same_file = last.save_path.exists();
         let result = save_captured(last, &state);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), expected);
-        if newest_first {
+        assert_eq!(std::fs::read_to_string(&newer_target).unwrap(), expected);
+        if !same_file {
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        }
+        if newest_first && same_file {
             assert!(matches!(
                 result,
                 Err(crate::commands::ProjectError::SaveChanged { .. })

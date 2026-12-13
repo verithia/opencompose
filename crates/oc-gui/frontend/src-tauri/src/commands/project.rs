@@ -1209,9 +1209,9 @@ pub(crate) fn save_captured(
         } else {
             write_save(&mut request).map_err(ProjectError::other)?;
         }
-        request
-            .written_revision
-            .store(request.revision, Ordering::Relaxed);
+        inner.record_target_write(&request.written_revision, request.revision, |path| {
+            request.targets(Some(path))
+        });
         let published = publish_locked(&mut inner, &mut request);
         if published.is_some()
             && let Err(error) = crate::autosave::clear_saved(

@@ -1637,6 +1637,29 @@ impl AppStateInner {
         revision
     }
 
+    /// A missing filename can have several spellings that only resolve to
+    /// the same file after the first rename. Update overlapping captures
+    /// while the document lock still protects that write.
+    pub(crate) fn record_target_write(
+        &self,
+        written: &AtomicU64,
+        revision: u64,
+        same_file: impl Fn(&std::path::Path) -> bool,
+    ) {
+        written.store(revision, Ordering::Relaxed);
+        if self.save_targets.len() <= 1 {
+            return;
+        }
+        for (path, target) in &self.save_targets {
+            if let Some(other) = target.upgrade()
+                && other.load(Ordering::Relaxed) < revision
+                && same_file(path)
+            {
+                other.store(revision, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Bump the project revision after a mutation or a rollback. Inside an
     /// agent batch the first edit marks the batch and the commit bumps once.
     ///
