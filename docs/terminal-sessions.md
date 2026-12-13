@@ -1,0 +1,187 @@
+# Run session tools from a terminal
+
+Use `ocp session` to give a script or external model one workspace, project
+and conversation. You control the reasoning loop. Tool calls need no model,
+provider key, microphone or playback device.
+
+Use matching builds of `ocp` and the native host. In a checkout, build them
+with `cargo build -p oc-cli -p oc-gui` and put the build directory on
+`PATH`. By default `ocp` looks for `oc-gui` beside it. With a packaged app,
+give `start` the path of its trusted executable with `--host-bin PATH`.
+The host uses the desktop runtime without creating a webview. On Linux it
+still needs a graphical session.
+
+## Start and inspect a clip project
+
+Run this example from a checkout with Bash, Python 3 and jq. Use a new
+profile directory so your regular settings and conversations stay separate.
+On Windows choose a new profile under `LOCALAPPDATA`. See
+[Headless agent host](agent-loop.md#headless-agent-host) for profile rules.
+
+```sh
+work=$(mktemp -d)
+export OPENCOMPOSE_CONFIG_DIR="$work/profile"
+cp crates/oc-gui/frontend/src/ai/clip-example.ocp "$work/song.ocp"
+ready=$(ocp session start --workspace "$work" --project "$work/song.ocp" \
+    --title Sketch --clips --allow-edits) || exit 1
+printf '%s\n' "$ready" | jq '{version,protocol,mode,session,revision}'
+ocp session discover
+
+# Pin all later requests to the selection you made.
+host=$(jq -r .host <<<"$ready")
+conversation=$(jq -r .session <<<"$ready")
+session() {
+    ocp session --host "$host" --session "$conversation" \
+        --workspace "$work" --project "$work/song.ocp" "$@"
+}
+session status
+session tools | jq '.tools[] | select(.available) | .name'
+session schema clip_operation | jq .tool.inputSchema
+echo '{}' | session call list_skills --id skills
+echo '{"id":"dsl-subtree-paths"}' | session call read_skill --id paths
+echo '{}' | session call project_get --id inspect
+```
+
+Supply an existing project inside the workspace. Use `--clips` for a clip
+document and omit it for a score. The host uses the selected reader only.
+Use `--title NAME` to create a conversation. To reopen one, replace
+`--title Sketch` with `--session "$conversation"` in the same profile and
+capture the new host ID. Omit `--allow-edits` for read-only project access.
+
+Startup returns after the host opens the project, holds the conversation
+lock and answers an authenticated request. `discover` inspects the current
+profile without attaching. One listener owns discovery in each profile.
+Profiles sharing the system temporary directory use a common project
+lock. Keep the same temporary directory across processes. Discovery accepts
+a private local endpoint file, verifies a fresh challenge at the literal
+loopback address and refuses proxies and redirects. Keep the profile,
+including the separate shutdown proof, private.
+
+## Edit, undo and retrieve an audition
+
+Continue in the same shell. This program uses the command's JSON output
+and submits the registry argument object on standard input. For a file use
+`call NAME --id ID --file args.json`. Use a fresh ID for each new operation.
+
+```sh
+export ready
+python3 - <<'PY'
+import base64, json, os, pathlib, subprocess, uuid
+
+bound = json.loads(os.environ["ready"])
+command = ["ocp", "session"]
+for key in ("host", "workspace", "project", "session"):
+    command.extend(["--" + key, bound[key]])
+
+def run(*args, body=None):
+    p = subprocess.run(command + list(args), input=json.dumps(body),
+                       capture_output=True, text=True)
+    reply = json.loads(p.stdout)
+    if not reply["ok"]:
+        raise RuntimeError(reply)
+    return reply
+
+def call(name, **args):
+    return run("call", name, "--id", uuid.uuid4().hex, body=args)
+
+current = call("project_dsl")
+source = current["result"]["dsl"]
+edit = call("project_edit", path="project", expected_revision=current["revision"],
+            expected_dsl=source, dsl=source.replace("C4 q", "F4 q"))
+print(edit["revision"], edit["changed"])
+audition_id = uuid.uuid4().hex
+run("call", "audition_range", "--id", audition_id, body={"start": 0, "end": 2})
+audio = run("artifact", audition_id)
+with (pathlib.Path(bound["workspace"]) / "excerpt.wav").open("xb") as out:
+    out.write(base64.b64decode(audio["audio"]["base64"]))
+print(audition_id, audio["source_render"])
+if audio["source_render"]:
+    print(call("audio_analyze", path=audio["source_render"])["result"])
+call("undo", expected_revision=edit["revision"])
+PY
+session shutdown
+```
+
+Pass `expected_revision` from a current read on every edit, undo or redo.
+For clip replacements pass the full exact `expected_dsl`. For placement
+edits pass the current `expected_content_epoch` and IDs from `project_get`.
+For one undo boundary use `batch --id ID` with up to 16 edit objects in a
+JSON array, each shaped like `{"tool":"project_set_name","args":{"name":"Sketch","expected_revision":1}}`.
+Use the same base revision throughout. Send reads, auditions, undo and redo
+as separate calls. A rejected member rolls back the batch.
+
+Omit the output path for `audition_range`. It uses the offline render
+service. The session stores the listening clip and an optional full render
+under its audio settings and archive budget. `artifact ID` returns the
+bounded WAV clip as base64, the original time range, the truncation flag
+and the full render path when available. You can repeat it after reopening
+the conversation. Copy material you need to keep outside the archive.
+Clearing the archive or exhausting its budget can make a file unavailable.
+
+Use `audio_analyze`, `analyze_notes` or `audio_compare` on retained
+`source_render` files from that conversation. Analysis refuses arbitrary
+paths, external project overrides and extra listening copies. Use WAV
+archive settings for note analysis. The `content_libraries` and
+`soundfonts_list` tools accept an empty object and return local registrations
+only. They skip directory scans, alternate catalogs, SoundFont inspection
+and index lookup. Use the desktop for those tasks.
+
+## Attach to an open desktop
+
+Launch the desktop with `OPENCOMPOSE_SESSION_ATTACH=1` in its environment.
+Open a saved project and its bound conversation. In a terminal using that
+profile, run `ocp session discover`. Verify `mode` is `desktop` and check all
+four identities yourself. With the same shell function above, set `work`,
+the project filename, `conversation` and `host` to the selected values.
+Run `session attach` to use that open document, including unsaved changes.
+The status bar shows `[ocp]` while attached. Apply or discard pending source
+text in the editor before an edit. The desktop keeps its own save decision.
+Run `session detach` to release the attachment. The desktop stays open.
+Reopening a project or conversation changes the host identifier. Discover,
+verify and attach again. Restart without the environment variable to
+disable attachment for that process.
+
+| Surface | Authority |
+|---|---|
+| Desktop panel | Offers workspace and tool set selections. Can ask for approval or review an edit. |
+| Attached terminal | Requires desktop opt-in, an exact open binding, and a ready editor for changes. The desktop receives one snapshot per changed commit. |
+| Standalone terminal | Pins one project until shutdown. Writes successful edits through the project save path when launched with edit access. |
+| Direct HTTP and MCP | Use the [agent surface](agent-surface.md) on an ordinary host. Their broader authority is unavailable on a terminal-only launch. |
+
+Both terminal modes use the saved permission and respect the last saved tool
+selection. A tool requiring a person returns `approval_required`. A terminal
+cannot authorize an installation, replace a project, save to another path,
+switch conversations, start playback or drive a provider. The catalog shows
+the current policy in `available` and `reason`. A skill gives guidance only.
+Successful edits and auditions appear as external activity in the saved
+conversation. History identifies the external client.
+
+## Recover from a failed request
+
+Commands emit one JSON object on stdout. Check `ok` and the exit status.
+Diagnostics use stderr. Protocol version 1 accepts up to 4 MiB of input.
+Request IDs contain 1 to 96 ASCII letters, digits, dots, underscores or
+hyphens. Each conversation holds up to 4096 durable request receipts
+within 128 MiB, reserving space for a 12 MiB result. A separate 64 MiB
+cache holds read-only results over 8 KiB. If a read returns `result_expired`,
+use a new ID to inspect the current document. Eviction keeps the original
+ID reserved. A full receipt store requires a new conversation. Receipts
+preserve the original host and revision and require current access.
+
+- Run `session progress ID` from another shell with the same binding.
+  It returns completed and total call counts while running, then the stored
+  reply. `session cancel ID` requests cancellation before finalization.
+  Check progress for the outcome. `too_late` leaves the result in place.
+- On `busy`, wait for the other request, gesture, preview or transaction.
+  On `pending_draft`, check the desktop editor. On `stale`, read the project
+  again and plan a fresh edit. On `binding` or `wrong_host`, verify the open
+  project and conversation again. There is no automatic fallback.
+- On interruption, check progress before doing anything else. An identical
+  request with the same ID returns the original receipt. Changed arguments
+  return `request_conflict`. A reservation left without a final receipt returns
+  `indeterminate`. Inspect the current project and history before deciding
+  whether to send a new request. Never replay a mutation automatically.
+- On `save_failed` or `session_store`, check `changed`. A committed edit can
+  remain in memory. Correct the storage problem and check status before
+  shutdown. Only the launching profile with the matching proof can stop a
+  standalone host, and shutdown refuses an active job or failed final save.
