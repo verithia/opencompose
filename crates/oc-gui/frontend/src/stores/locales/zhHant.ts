@@ -964,7 +964,7 @@ export const zhHant = {
   "preferences.storage.historyHint": "每個專案的編輯歷史儲存在應用程式的資料檔案夾中，其餘資料列在下方。可在「歷史」分頁清除較早條目。",
   "preferences.storage.historyNotice": "歷史超過此大小時提示（MB）",
   "preferences.storage.projectData": "專案資料",
-  "preferences.storage.projectDataHint": "編輯歷史、AI 備註、復原副本和對話，依所屬專案或檔案夾的路徑儲存在應用程式的資料檔案夾中。在應用程式外移動的檔案再次開啟時會取回其資料。檔案或檔案夾已不存在的資料會在 {days} 天後刪除。",
+  "preferences.storage.projectDataHint": "點選「掃描」檢查哪些專案檔案或工作區檔案夾已不存在。macOS 可能會要求檔案夾存取權。確認後可點選「刪除」清理對應的儲存資料。在其他系統上，這些資料連續 {days} 天未更新時，也會在啟動時自動清理。",
   "preferences.storage.dataKind.history": "歷史",
   "preferences.storage.dataKind.note": "AI 備註",
   "preferences.storage.dataKind.recovery": "復原副本",

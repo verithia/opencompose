@@ -943,7 +943,7 @@ export const en = {
   "preferences.storage.historyHint": "Each project's edit history is kept in the app's data folder, with the rest of its data below. Clear older entries in the History tab.",
   "preferences.storage.historyNotice": "Show a notice when a history passes (MB)",
   "preferences.storage.projectData": "Project data",
-  "preferences.storage.projectDataHint": "Edit histories, AI notes, recovery copies and conversations, kept in the app's data folder by the path of their project or folder. A file moved outside the app gets its data back when it is opened again. Data whose file or folder is gone is removed after {days} days.",
+  "preferences.storage.projectDataHint": "Scan checks which project files and workspace folders are missing. On macOS, this may ask for folder access. Use Remove to delete their stored data. On other systems, startup cleanup also removes that data after {days} days without changes.",
   "preferences.storage.dataKind.history": "History",
   "preferences.storage.dataKind.note": "AI note",
   "preferences.storage.dataKind.recovery": "Recovery copies",

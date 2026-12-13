@@ -964,7 +964,7 @@ export const zhHans = {
   "preferences.storage.historyHint": "每个项目的编辑历史保存在应用的数据文件夹中，其余数据列在下方。可在“历史”标签页清除较早条目。",
   "preferences.storage.historyNotice": "历史超过此大小时提示（MB）",
   "preferences.storage.projectData": "项目数据",
-  "preferences.storage.projectDataHint": "编辑历史、AI 备注、恢复副本和对话，按所属项目或文件夹的路径保存在应用的数据文件夹中。在应用外移动的文件再次打开时会取回其数据。文件或文件夹已不存在的数据会在 {days} 天后删除。",
+  "preferences.storage.projectDataHint": "点击“扫描”检查哪些项目文件或工作区文件夹已不存在。macOS 可能会请求文件夹访问权限。确认后可点击“删除”清理对应的已存数据。在其他系统上，这些数据连续 {days} 天未更新时，也会在启动时自动清理。",
   "preferences.storage.dataKind.history": "历史",
   "preferences.storage.dataKind.note": "AI 备注",
   "preferences.storage.dataKind.recovery": "恢复副本",

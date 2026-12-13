@@ -973,6 +973,37 @@ fn reopen(path: &Path) -> AppState {
 }
 
 #[test]
+fn reopening_recovers_retired_history_before_adopting_an_identical_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let _history = journal::test_root(dir.path().join("history"));
+    let state = opened(dir.path(), SOURCE);
+    set_tempo(&mut state.lock_inner(), 120.0);
+    crate::commands::save_file_inner(None, &state).unwrap();
+    drop(state);
+
+    let path = project_file(dir.path());
+    let history = journal::dir_for(&path);
+    let retired = history.with_extension("old");
+    std::fs::rename(&history, &retired).unwrap();
+    let other = dir.path().join("other.ocp");
+    std::fs::copy(&path, &other).unwrap();
+    let sha = crate::project_data::content_sha256(&other).unwrap();
+    let marker = journal::Marker::new(&other, Some(sha));
+    marker.write(&journal::dir_for(&other)).unwrap();
+
+    let state = reopen(&path);
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.undo.total_levels(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.project.properties.tempo, 100.0);
+    assert!(!retired.exists());
+    assert_eq!(
+        journal::read_marker(&journal::dir_for(&other)),
+        Some(marker)
+    );
+}
+
+#[test]
 fn a_file_moved_outside_the_app_finds_its_history_by_content() {
     let dir = tempfile::tempdir().unwrap();
     let state = opened(dir.path(), SOURCE);
@@ -988,7 +1019,11 @@ fn a_file_moved_outside_the_app_finds_its_history_by_content() {
     let state = reopen(&to);
     let mut inner = state.lock_inner();
     assert_eq!(inner.undo.total_levels(), 1, "the history came along");
-    assert!(!journal::dir_for(&from).exists(), "and left the old key");
+    assert_eq!(
+        journal::dir_for(&from).exists(),
+        cfg!(target_os = "macos"),
+        "an unverified previous owner keeps its history"
+    );
     inner.undo_step().unwrap();
     assert_eq!(inner.project.properties.tempo, 100.0);
 }
@@ -1009,13 +1044,14 @@ fn a_file_copied_outside_the_app_gets_a_copy_of_the_history() {
 }
 
 #[test]
-fn a_history_on_an_unmounted_volume_is_copied_not_moved() {
+fn a_history_at_an_unreachable_location_is_copied_not_moved() {
     let dir = tempfile::tempdir().unwrap();
     let copy = project_file(dir.path());
     std::fs::write(&copy, SOURCE).unwrap();
     let sha = crate::project_data::content_sha256(&copy).unwrap();
-    let unmounted = PathBuf::from("/Volumes/NotMounted-oc-history-test/song.ocp");
-    assert!(!unmounted.exists(), "the fixture volume is not mounted");
+    let unavailable = dir.path().join("offline");
+    std::fs::write(&unavailable, "not a directory").unwrap();
+    let unmounted = unavailable.join("song.ocp");
     let mut journal = Journal::open(&unmounted).unwrap();
     journal.append(&[entry(1)]).unwrap();
     journal.write_state(1, SOURCE).unwrap();
@@ -1028,8 +1064,42 @@ fn a_history_on_an_unmounted_volume_is_copied_not_moved() {
     assert_eq!(reopened.lock_inner().undo.total_levels(), 1);
     assert!(
         journal::dir_for(&unmounted).exists(),
-        "a file on an unmounted volume still owns its history"
+        "an unreachable file still owns its history"
     );
+}
+
+#[test]
+fn passive_fingerprint_copy_uses_only_the_recorded_key_and_preserves_both_histories() {
+    use crate::project_data::OwnerAccess;
+    let dir = tempfile::tempdir().unwrap();
+    let _history = journal::test_root(dir.path().join("history"));
+    let source = dir.path().join("old.ocp");
+    let target = dir.path().join("opened.ocp");
+    std::fs::write(&target, SOURCE).unwrap();
+    let sha = crate::project_data::content_sha256(&target).unwrap();
+    let marker = journal::Marker::new(&source, Some(sha.clone()));
+    let previous = journal::dir_for(&source);
+    marker.write(&previous).unwrap();
+    let destination = journal::dir_for(&target);
+    let access = OwnerAccess::StoredOnly;
+    let found = journal::find_by_fingerprint(&sha, &destination, access).unwrap();
+    let busy = crate::process_lock::ProcessLock::project(&source).unwrap();
+    assert!(found.copy_matching_history(&target).is_err());
+    assert!(!destination.exists());
+    drop(busy);
+    found.copy_matching_history(&target).unwrap();
+    assert_eq!(journal::read_marker(&previous), Some(marker.clone()));
+    assert_eq!(journal::read_marker(&destination), Some(marker));
+    let edited = journal::Marker::new(&target, None);
+    edited.write(&destination).unwrap();
+    assert!(found.copy_matching_history(&target).is_err());
+    assert_eq!(journal::read_marker(&destination), Some(edited));
+
+    let other = dir.path().join("other.ocp");
+    journal::Marker::new(&other, Some(sha.clone()))
+        .write(&journal::dir_for(&other))
+        .unwrap();
+    assert!(journal::find_by_fingerprint(&sha, &destination, access).is_none());
 }
 
 #[test]

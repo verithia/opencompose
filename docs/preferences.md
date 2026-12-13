@@ -160,9 +160,15 @@ button, so you can recount one block without waiting for the others.
 | Other app data | Helper runtimes, the plugin catalog, the preset library, sample providers, audition scratch, loudness trims and diagnostic logs. | **Open folder**. |
 | Settings file | The path of the settings file. | **Open folder**, **Export preferences…**, **Import preferences…**. |
 
-Project data whose file or folder is gone is removed by the startup sweep after
-30 days. You can remove it earlier with **Remove**. See
-[On-disk storage](storage-layout.md).
+On macOS, **Project data** initially shows the records and sizes stored by
+OpenCompose. Choose **Scan** in that block to check the recorded project and
+workspace locations. macOS may ask for folder access. **Remove** becomes
+available for each confirmed missing file or folder. If access is denied or a
+drive is offline, reconnect it or allow access and scan again.
+
+On macOS, startup leaves this data in place. On other systems, startup removes
+data for missing files and folders after 30 days without changes. You can
+remove it earlier with **Remove**. See [On-disk storage](storage-layout.md).
 
 **Clear** in the Sample cache block deletes every file in the open project's
 `media/samples` folder and keeps the folder. It does not touch the project

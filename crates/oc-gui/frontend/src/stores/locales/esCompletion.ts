@@ -559,7 +559,7 @@ export const esCompletion = {
   "preferences.storage.historyCleared": "Historial antiguo borrado.",
   "preferences.storage.historyEmpty": "Ninguna conversación tiene aún más de dos resúmenes.",
   "preferences.storage.projectData": "Datos de proyectos",
-  "preferences.storage.projectDataHint": "Historiales de edición, notas de IA, copias de recuperación y conversaciones, guardados en la carpeta de datos de la aplicación según la ruta de su proyecto o carpeta. Un archivo movido fuera de la aplicación recupera sus datos al abrirlo de nuevo. Los datos cuyo archivo o carpeta ya no existe se eliminan a los {days} días.",
+  "preferences.storage.projectDataHint": "Buscar comprueba qué archivos de proyecto y carpetas de trabajo ya no existen. macOS puede pedir permiso para acceder a las carpetas. Usa Eliminar para borrar los datos correspondientes. En otros sistemas, estos datos también se eliminan al iniciar la aplicación tras {days} días sin cambios.",
   "preferences.storage.dataKind.history": "Historial",
   "preferences.storage.dataKind.note": "Nota de IA",
   "preferences.storage.dataKind.recovery": "Copias de recuperación",
