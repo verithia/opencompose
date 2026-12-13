@@ -68,8 +68,24 @@ export interface AbSnapshot {
   window_seconds: number;
 }
 
+/** One start path's press-to-first-block numbers. */
+export interface FirstBlockSnapshot {
+  path: string;
+  seq: number;
+  delivered: boolean;
+  latency_ms: number | null;
+  since_start_ms: number;
+  block_frames: number;
+  frames_computed: number;
+  blocks_computed: number;
+  queued_frames: number;
+  splice_ms: number | null;
+}
+
 // TransportSnapshot matches the Rust struct
 export interface TransportSnapshot {
+  /** Timing measured from the current start, sampled with the transport. */
+  first_block?: FirstBlockSnapshot;
   playing: boolean;
   position_beats: number;
   position_seconds: number;

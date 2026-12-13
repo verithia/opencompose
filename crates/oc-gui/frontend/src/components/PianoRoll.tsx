@@ -3,6 +3,7 @@ import { store } from "../stores/project";
 import { recordStore } from "../stores/record";
 import { previewStore } from "../stores/preview";
 import { PerformanceEditor } from "./PerformanceEditor";
+import { cursorBeat } from "../utils/cursorPosition";
 import { createProjectClock } from "../utils/projectClock";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { patternKey } from "../stores/clipPool";
@@ -1475,29 +1476,50 @@ function NotePianoRoll() {
     const t = store.transport();
     // Hide only if never played
     if (!store.cursorActive() && !t.playing) return -1;
-    const localPos = t.position_beats - patternOffsetBeats();
+    const localPos = cursorBeat(t.playing, store.smoothPositionBeats(), t.position_beats) - patternOffsetBeats();
     if (localPos < originLocalBeat()) return -1; // cursor before the clip origin
     // Hide cursor if it's past the visible clip area
     if (localPos - originLocalBeat() >= viewSpanBeats()) return -1;
     return xForLocalBeat(localPos);
   });
 
-  // Auto-scroll to follow the cursor during playback and while scrubbing.
-  createEffect(() => {
+  // Reuse the viewport between polls so moving the playhead does not force
+  // a layout read on every animation frame. Scrubbing always measures live.
+  let followView: { state: ReturnType<typeof store.transport>; left: number; width: number } | undefined;
+  function followCursor() {
     const cx = cursorX();
     const t = store.transport();
     const scrubbing = store.scrubPosition() !== null;
-    if (!scrubbing && !t.playing) return;
-    if (cx < 0 || !gridRef) return;
+    if ((!scrubbing && !t.playing) || cx < 0 || !gridRef) {
+      followView = undefined;
+      return;
+    }
+    if (scrubbing || followView?.state !== t) {
+      followView = { state: t, left: gridRef.scrollLeft, width: gridRef.clientWidth };
+    }
     // Beat 0 sits after the sticky piano-key column in content coordinates.
     const contentX = keysWidth() + cx;
-    const viewLeft = gridRef.scrollLeft;
-    const viewRight = viewLeft + gridRef.clientWidth;
-    if (contentX > viewRight - 60) {
-      gridRef.scrollLeft = contentX - gridRef.clientWidth * 0.3;
-    } else if (contentX < viewLeft + keysWidth() + 20) {
-      gridRef.scrollLeft = Math.max(0, contentX - keysWidth() - 40);
+    const { left, width } = followView;
+    if (contentX > left + width - 60) {
+      gridRef.scrollLeft = contentX - width * 0.3;
+      followView = undefined;
+    } else if (left > 0 && cx < left + 20) {
+      gridRef.scrollLeft = Math.max(0, cx - 40);
+      followView = undefined;
     }
+  }
+
+  createEffect(followCursor);
+  onMount(() => {
+    if (!gridRef || typeof ResizeObserver !== "function") return;
+    // A hold can outlast interpolation, so a resize may be the only cue
+    // to bring the cursor back into view.
+    const observer = new ResizeObserver(() => {
+      followView = undefined;
+      followCursor();
+    });
+    observer.observe(gridRef);
+    onCleanup(() => observer.disconnect());
   });
 
   // Snap guide position — vertical alignment line during drag
@@ -3013,6 +3035,7 @@ function NotePianoRoll() {
           ref={gridRef}
           data-pianoroll-grid
           class="pianoroll-scroll"
+          onScroll={() => { followView = undefined; }}
           style={{ flex: "1", overflow: "auto", position: "relative", "overscroll-behavior": "none", "overflow-anchor": "none" }}
           onWheel={handleWheel}
           onKeyDown={handleGridKeyDown}

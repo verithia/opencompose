@@ -4,6 +4,8 @@
  * `api.ts` re-exports this module for existing callers.
  */
 import { invoke } from "@tauri-apps/api/core";
+import type { FirstBlockSnapshot } from "../types/transport";
+export type { FirstBlockSnapshot } from "../types/transport";
 
 // ============================================================================
 // Diagnostics
@@ -37,20 +39,6 @@ export interface AppInfo {
 }
 
 export const appInfo = () => invoke<AppInfo>("app_info");
-
-/** One start path's press-to-first-block numbers. */
-export interface FirstBlockSnapshot {
-  path: string;
-  seq: number;
-  delivered: boolean;
-  latency_ms: number | null;
-  since_start_ms: number;
-  block_frames: number;
-  frames_computed: number;
-  blocks_computed: number;
-  queued_frames: number;
-  splice_ms: number | null;
-}
 
 /** The render-performance setting, persisted in the private GUI settings file. */
 export interface PerformanceSettings {

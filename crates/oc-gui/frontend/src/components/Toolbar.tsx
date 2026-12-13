@@ -12,6 +12,7 @@ import { panelStore } from "../stores/panels";
 import { recoveryStore } from "../stores/recovery";
 import { workspaceStore } from "../stores/workspace";
 import { i18n } from "../stores/i18n";
+import { cursorBeat } from "../utils/cursorPosition";
 import { projectClock } from "../utils/projectClock";
 import { openMidiExportDialog, openMidiImportDialog } from "../stores/midiUi";
 import { openExportAudioDialog } from "../stores/exportAudio";
@@ -38,6 +39,15 @@ export { newProjectDialog, openFileDialog, saveAsFileDialog, saveFileDialog } fr
 
 /** Uses inline SVG icons for crisp rendering at all DPIs. */
 export function Toolbar() {
+  function positionBeats() {
+    const scrub = store.scrubPosition();
+    if (scrub !== null) return scrub;
+    const audition = store.auditionPositionSeconds();
+    if (audition !== null) return projectClock(store.project.properties).quarterAtSeconds(audition);
+    const state = store.transport();
+    return store.previewCursorBeats() ?? cursorBeat(state.playing, store.smoothPositionBeats(), state.position_beats);
+  }
+
   const [transportOptionsOpen, setTransportOptionsOpen] = createSignal(false);
   const [transportOptionsPos, setTransportOptionsPos] = createSignal({ left: 0, top: 0 });
   let transportOptionsRef: HTMLDivElement | undefined;
@@ -547,7 +557,7 @@ export function Toolbar() {
       {/* ── LCD readout: position, tempo, meter ── */}
       <div class="toolbar-lcd">
       <div class="position-display">
-        {formatBeats(store.scrubPosition() ?? (store.auditionPositionSeconds() !== null ? projectClock(store.project.properties).quarterAtSeconds(store.auditionPositionSeconds()!) : store.previewCursorBeats() ?? store.transport().position_beats), store.project.properties.time_signature.numerator)}
+        {formatBeats(positionBeats(), store.project.properties.time_signature.numerator)}
       </div>
 
       {/* ── Tempo + time sig ── */}
