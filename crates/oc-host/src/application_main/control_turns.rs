@@ -8,9 +8,9 @@
 //! previous one has finished and a short gap has passed, so the run loop
 //! answers the window between two plug-in starts.
 //!
-//! A request that finds no preparation running and none waiting is dispatched
-//! on the caller's thread exactly as before; only a burst is paced, by a lane
-//! thread that lives while requests wait. Callers never block here.
+//! An idle lane dispatches the first preparation immediately. Only the lane
+//! thread waits between preparations, including when a new request arrives
+//! just after its predecessor finishes.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -18,16 +18,22 @@ use std::time::{Duration, Instant};
 
 use super::{ApplicationMainExecutor, ApplicationMainTask, MAX_PENDING_TASKS};
 
-/// Long enough for the run loop to come round and deliver waiting window
-/// requests; short next to a hosted instrument's own start-up.
+/// Minimum pause between consecutive preparations on the GUI runtime.
 pub(super) const CONTROL_TURN_GAP: Duration = Duration::from_millis(8);
+
+/// Longer holds leave more window work to drain, including asynchronous
+/// replies. Budget five percent of the hold, limiting the extra latency
+/// after very slow preparations.
+fn turn_gap(minimum: Duration, elapsed: Duration) -> Duration {
+    minimum.max((elapsed / 20).min(Duration::from_millis(50)))
+}
 
 /// How often a lane waiting on a preparation checks for a failed runtime,
 /// whose undelivered preparation never reports that it finished.
 const FAILURE_CHECK: Duration = Duration::from_millis(50);
 
 pub(super) struct ControlTurns {
-    gap: Duration,
+    minimum_gap: Duration,
     state: Mutex<TurnState>,
     changed: Condvar,
 }
@@ -36,36 +42,52 @@ pub(super) struct ControlTurns {
 struct TurnState {
     in_flight: bool,
     finished_at: Option<Instant>,
+    gap: Duration,
     waiting: VecDeque<ApplicationMainTask>,
     lane_running: bool,
 }
 
+impl TurnState {
+    fn remaining_gap(&self, elapsed: &mut impl FnMut(Instant) -> Duration) -> Duration {
+        self.finished_at
+            .map_or(Duration::ZERO, |at| self.gap.saturating_sub(elapsed(at)))
+    }
+}
+
 /// Marks the preparation finished when it has run, or when its task is
 /// dropped without running (refused delivery, or a cancelled shutdown).
-struct Turn(Arc<ControlTurns>);
+struct Turn {
+    turns: Arc<ControlTurns>,
+    started_at: Option<Instant>,
+}
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
+        let finished = Instant::now();
+        let elapsed = self
+            .started_at
+            .map_or(Duration::ZERO, |at| finished.duration_since(at));
+        let mut state = self.turns.lock();
         state.in_flight = false;
-        state.finished_at = Some(Instant::now());
+        state.finished_at = Some(finished);
+        state.gap = turn_gap(self.turns.minimum_gap, elapsed);
         drop(state);
-        self.0.changed.notify_all();
+        self.turns.changed.notify_all();
     }
 }
 
 /// What `submit` did with a request.
 pub(super) enum Admission {
-    /// Nothing was running or waiting: dispatch now, on the caller's thread.
+    /// The lane is idle and rested. Dispatch on the caller's thread.
     Now(ApplicationMainTask),
-    /// Queued behind the preparation in progress.
+    /// Waiting for an earlier preparation or the pause after it.
     Queued,
 }
 
 impl ControlTurns {
-    pub(super) fn new(gap: Duration) -> Arc<Self> {
+    pub(super) fn new(minimum_gap: Duration) -> Arc<Self> {
         Arc::new(Self {
-            gap,
+            minimum_gap,
             state: Mutex::new(TurnState::default()),
             changed: Condvar::new(),
         })
@@ -81,11 +103,20 @@ impl ControlTurns {
         executor: &ApplicationMainExecutor,
         task: ApplicationMainTask,
     ) -> Result<Admission, (String, ApplicationMainTask)> {
+        self.submit_with_clock(executor, task, |at| at.elapsed())
+    }
+
+    fn submit_with_clock(
+        self: &Arc<Self>,
+        executor: &ApplicationMainExecutor,
+        task: ApplicationMainTask,
+        mut elapsed: impl FnMut(Instant) -> Duration + Send + 'static,
+    ) -> Result<Admission, (String, ApplicationMainTask)> {
         let mut state = self.lock();
-        let rested = state
-            .finished_at
-            .is_none_or(|finished| finished.elapsed() >= self.gap);
-        if !state.in_flight && state.waiting.is_empty() && rested {
+        if !state.in_flight
+            && state.waiting.is_empty()
+            && state.remaining_gap(&mut elapsed).is_zero()
+        {
             state.in_flight = true;
             drop(state);
             return Ok(Admission::Now(self.wrap(task)));
@@ -104,7 +135,7 @@ impl ControlTurns {
             let lane_executor = executor.clone();
             let spawned = std::thread::Builder::new()
                 .name("oc-main-control-lane".into())
-                .spawn(move || turns.run_lane(&lane_executor));
+                .spawn(move || turns.run_lane(&lane_executor, elapsed));
             if spawned.is_err() {
                 // Without a lane the burst goes to the main thread unpaced.
                 let waiting = {
@@ -126,14 +157,23 @@ impl ControlTurns {
     /// The task that runs on the main thread: it ends its turn when it has
     /// run or when it is dropped unrun.
     fn wrap(self: &Arc<Self>, task: ApplicationMainTask) -> ApplicationMainTask {
-        let turn = Turn(Arc::clone(self));
+        let mut turn = Turn {
+            turns: Arc::clone(self),
+            started_at: None,
+        };
         Box::new(move || {
+            // Time on the dispatch queue does not hold the main thread.
+            turn.started_at = Some(Instant::now());
             task();
             drop(turn);
         })
     }
 
-    fn run_lane(self: Arc<Self>, executor: &ApplicationMainExecutor) {
+    fn run_lane(
+        self: Arc<Self>,
+        executor: &ApplicationMainExecutor,
+        mut elapsed: impl FnMut(Instant) -> Duration,
+    ) {
         let mut state = self.lock();
         loop {
             if !executor.accepts_dispatch() {
@@ -156,11 +196,11 @@ impl ControlTurns {
                     .0;
                 continue;
             }
-            let since = state.finished_at.map_or(self.gap, |at| at.elapsed());
-            if since < self.gap {
+            let remaining = state.remaining_gap(&mut elapsed);
+            if !remaining.is_zero() {
                 state = self
                     .changed
-                    .wait_timeout(state, self.gap - since)
+                    .wait_timeout(state, remaining)
                     .unwrap_or_else(|error| error.into_inner())
                     .0;
                 continue;
@@ -194,6 +234,7 @@ mod tests {
     /// GUI event loop does, and counts its turns.
     struct BatchingMain {
         executor: ApplicationMainExecutor,
+        post: mpsc::Sender<ApplicationMainTask>,
         turn: Arc<AtomicU64>,
         stop: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<()>>,
@@ -206,6 +247,7 @@ mod tests {
             let (ready_tx, ready_rx) = mpsc::channel();
             let main_turn = Arc::clone(&turn);
             let main_stop = Arc::clone(&stop);
+            let (post, window) = mpsc::channel::<ApplicationMainTask>();
             let thread = thread::spawn(move || {
                 let (tx, rx) = mpsc::channel::<ApplicationMainTask>();
                 let registry = OnceLock::new();
@@ -222,11 +264,17 @@ mod tests {
                     while let Ok(task) = rx.try_recv() {
                         task();
                     }
+                    // Service a window event between batches. A reply it
+                    // posts can only reach the window on a later turn.
+                    if let Ok(event) = window.try_recv() {
+                        event();
+                    }
                     thread::sleep(Duration::from_millis(1));
                 }
             });
             Self {
                 executor: ready_rx.recv().unwrap(),
+                post,
                 turn,
                 stop,
                 thread: Some(thread),
@@ -241,6 +289,44 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    #[test]
+    fn gap_scales_with_execution_time_between_the_minimum_and_cap() {
+        let ms = Duration::from_millis;
+        assert_eq!(turn_gap(CONTROL_TURN_GAP, ms(0)), ms(8));
+        assert_eq!(turn_gap(CONTROL_TURN_GAP, ms(160)), ms(8));
+        assert_eq!(
+            turn_gap(CONTROL_TURN_GAP, ms(450)),
+            Duration::from_micros(22_500)
+        );
+        assert_eq!(turn_gap(CONTROL_TURN_GAP, ms(1000)), ms(50));
+        assert_eq!(turn_gap(CONTROL_TURN_GAP, Duration::MAX), ms(50));
+        assert_eq!(turn_gap(ms(70), Duration::MAX), ms(70));
+    }
+
+    #[test]
+    fn delivery_wait_and_dropped_tasks_do_not_inflate_the_gap() {
+        let main = BatchingMain::start();
+        let submit = |turns: &Arc<ControlTurns>, task| match turns.submit(&main.executor, task) {
+            Ok(Admission::Now(task)) => task,
+            _ => panic!("an idle lane must dispatch immediately"),
+        };
+        let turns = ControlTurns::new(CONTROL_TURN_GAP);
+        let refused = ControlTurns::new(CONTROL_TURN_GAP);
+        let task = submit(&turns, Box::new(|| {}));
+        let dropped = submit(&refused, Box::new(|| panic!("dropped work ran")));
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        task();
+        let end = Instant::now();
+        let gap = turns.lock().gap;
+        assert!(gap <= turn_gap(CONTROL_TURN_GAP, end.duration_since(start)));
+
+        drop(dropped);
+        let state = refused.lock();
+        assert!(!state.in_flight);
+        assert_eq!(state.gap, CONTROL_TURN_GAP);
     }
 
     #[test]
@@ -292,6 +378,96 @@ mod tests {
             );
             assert!(started[pair + 1].1.duration_since(finished[pair]) >= CONTROL_TURN_GAP);
         }
+    }
+
+    #[test]
+    fn slow_preparation_leaves_room_for_a_request_and_its_async_reply() {
+        let main = BatchingMain::start();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let first = main
+            .executor
+            .dispatch_control(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                thread::sleep(Duration::from_millis(600));
+                Ok(Instant::now())
+            })
+            .unwrap();
+
+        let replied = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&replied);
+        let (second_tx, second_rx) = mpsc::channel();
+        let task = Box::new(move || {
+            second_tx
+                .send((Instant::now(), observed.load(Ordering::Acquire)))
+                .unwrap();
+        });
+        // The reply takes longer than the minimum gap. Hold the simulated
+        // clock there even if the OS deschedules the loop between events.
+        let (tick_tx, tick_rx) = mpsc::channel();
+        let mut tick = Some(tick_tx);
+        let resume = Arc::clone(&replied);
+        let turns = main.executor.inner.turns.as_ref().unwrap();
+        let admission = turns.submit_with_clock(&main.executor, task, move |at| {
+            if resume.load(Ordering::Acquire) {
+                at.elapsed()
+            } else {
+                if let Some(tx) = tick.take() {
+                    tx.send(()).unwrap();
+                }
+                Duration::from_millis(12)
+            }
+        });
+        assert!(matches!(admission, Ok(Admission::Queued)));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let post = main.post.clone();
+        main.post
+            .send(Box::new(move || {
+                tick_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                post.send(Box::new(move || replied.store(true, Ordering::Release)))
+                    .unwrap();
+            }))
+            .unwrap();
+        release_tx.send(()).unwrap();
+
+        let finished = first.wait().unwrap();
+        let (started, saw_reply) = second_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(saw_reply);
+        assert!(started.duration_since(finished) >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_fresh_submission_honors_the_previous_slow_preparation() {
+        let main = BatchingMain::start();
+        let first = main
+            .executor
+            .dispatch_control(|| {
+                thread::sleep(Duration::from_millis(600));
+                Ok(Instant::now())
+            })
+            .unwrap();
+        // A job publishes its result before its turn ends. A subsequent
+        // callback confirms the lane is idle before the fresh submission.
+        let (tx, rx) = mpsc::channel();
+        main.executor
+            .dispatch(Box::new(move || tx.send(()).unwrap()))
+            .map_err(|(error, _)| error)
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Observe admission exactly at the minimum. The lane then waits
+        // on the real clock, so its actual dispatch must also honor the hold.
+        let turns = main.executor.inner.turns.as_ref().unwrap();
+        let mut admission_time = Some(CONTROL_TURN_GAP);
+        let (second_tx, second_rx) = mpsc::channel();
+        let task = Box::new(move || second_tx.send(Instant::now()).unwrap());
+        let admission = turns.submit_with_clock(&main.executor, task, move |at| {
+            admission_time.take().unwrap_or_else(|| at.elapsed())
+        });
+        assert!(matches!(admission, Ok(Admission::Queued)));
+        let finished = first.wait().unwrap();
+        let started = second_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(started.duration_since(finished) >= Duration::from_millis(30));
     }
 
     #[test]
