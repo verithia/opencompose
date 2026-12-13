@@ -49,6 +49,7 @@ export function createPlaybackStore(
   setLoading: (loading: boolean) => void,
   setError: (message: string) => void,
   loop: () => LoopState,
+  documentGeneration: () => number,
 ) {
   const [audition, setAudition] = createSignal<AuditionSnapshot | null>(null);
   /** Last level-matched A/B pair; the readout keeps its measured numbers. */
@@ -80,12 +81,13 @@ export function createPlaybackStore(
     return true;
   }
 
-  const [transport, setTransport] = createSignal<TransportSnapshot>({
+  const stopped: TransportSnapshot = {
     playing: false,
     position_beats: 0,
     position_seconds: 0,
     duration_seconds: 0,
-  });
+  };
+  const [transport, setTransport] = createSignal(stopped);
 
   /** Absolute beat painted while a ruler drag previews a seek. */
   const [scrubPosition, setScrubPosition] = createSignal<number | null>(null);
@@ -232,6 +234,7 @@ export function createPlaybackStore(
   function startTransportPoll() {
     if (transportPollId) return;
     const epoch = playbackEpoch;
+    const generation = documentGeneration();
     let consecutiveStoppedPolls = 0;
     // One request at a time: while a plug-in start holds the app's main
     // thread, requests cannot be answered, and a queue of them would only be
@@ -244,7 +247,8 @@ export function createPlaybackStore(
       try {
         const requested = performance.now();
         const raw = await api.getTransportState();
-        if (raw.project) applyWithUndo(raw.project);
+        // A take can still commit across a same-document Pause or Stop.
+        if (raw.project && generation === documentGeneration()) applyWithUndo(raw.project);
         if (epoch !== playbackEpoch) return;
         const state = holdPlayhead(raw);
         // The preview cursor follows the polled preview position, never the anchor.
@@ -644,12 +648,13 @@ export function createPlaybackStore(
   function startAuditionPoll() {
     if (auditionPollId) return;
     const epoch = playbackEpoch;
+    const generation = documentGeneration();
     let sawActive = false;
     let idlePolls = 0;
     auditionPollId = setInterval(async () => {
       try {
         const state = await api.getTransportState();
-        if (state.project) applyWithUndo(state.project);
+        if (state.project && generation === documentGeneration()) applyWithUndo(state.project);
         if (epoch !== playbackEpoch) return;
         const snapshot = state.audition;
         const audible = snapshot && (snapshot.status !== "idle" || snapshot.paused || state.audition_active);
@@ -949,7 +954,7 @@ export function createPlaybackStore(
     try {
       await api.stopAudition();
     } catch (e) {
-      setError(String(e));
+      if (epoch === playbackEpoch) setError(String(e));
     }
     if (epoch === playbackEpoch) await finishAudition(true);
   }
@@ -1086,7 +1091,7 @@ export function createPlaybackStore(
       if (epoch !== playbackEpoch) return;
       if (!requestedPaused && previewAnchor) await stopTrackPreview(previewAnchor, false);
       else if (requestedPaused) startTransportPoll();
-      setError(String(e));
+      if (epoch === playbackEpoch) setError(String(e));
     } finally {
       if (pendingTrack === pending) pendingTrack = null;
       if (epoch === playbackEpoch) playPending = false;
@@ -1157,9 +1162,11 @@ export function createPlaybackStore(
       if (anchor) {
         try {
           const state = await api.transportSeek(anchor.beats);
+          if (epoch !== playbackEpoch) return;
           setTransport(state);
           setSmoothPositionBeats(anchor.beats);
         } catch (_) {
+          if (epoch !== playbackEpoch) return;
           setCursorActive(false);
           stopCursorRaf();
         }
@@ -1240,15 +1247,37 @@ export function createPlaybackStore(
     if (auditionActive() || startingPreview() || abPair() || playPending || transport().playing) {
       return stop();
     }
+    retirePlayback();
+  }
+
+  function retirePlayback() {
     ++playbackEpoch;
     stopTransportPoll();
+    playPending = false;
+    pendingSeek = null;
+    pendingPreview = null;
+    dryKeyboardParking = undefined;
     auditionResume = false;
     clearAuditionState();
+    clearAbPair();
     releasePlayheadHold();
   }
 
-  function resetPosition() {
-    setTransport({ ...transport(), playing: false, position_beats: 0, position_seconds: 0 });
+  /** The backend has already stopped the outgoing document. Another Stop
+   * could interrupt playback started on the newly installed document. */
+  function resetExternalPlayback() {
+    pauseWebAudio();
+    batch(() => {
+      if (playPending || transport().starting || transport().warming) setLoading(false);
+      retirePlayback();
+      renditionBehind = true;
+      setScrubPosition(null);
+      resetPosition(stopped);
+    });
+  }
+
+  function resetPosition(state = transport()) {
+    setTransport({ ...state, playing: false, position_beats: 0, position_seconds: 0 });
     setSmoothPositionBeats(0);
     setCursorActive(false);
   }
@@ -1343,6 +1372,7 @@ export function createPlaybackStore(
     previewTrack,
     previewBlock,
     endPlaybackForProjectReplacement,
+    resetExternalPlayback,
     resetPosition,
     adoptArrangementDuration,
     adoptSettledTransport,

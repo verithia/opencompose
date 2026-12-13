@@ -172,10 +172,11 @@ const {
   previewTrack,
   previewBlock,
   endPlaybackForProjectReplacement,
+  resetExternalPlayback,
   resetPosition,
   adoptArrangementDuration,
   adoptSettledTransport,
-} = createPlaybackStore(project, applyWithUndo, setLoading, setError, loop);
+} = createPlaybackStore(project, applyWithUndo, setLoading, setError, loop, () => documentIdentity().generation);
 
 /** User library entries, refreshed after every save and on project load. */
 const [libraryPatches, setLibraryPatches] = createSignal<LibraryPatch[]>([]);
@@ -491,7 +492,7 @@ function applyExternalSnapshot(snap: ProjectSnapshot, replacesDocument = false):
     loadEpoch = ++projectLoadEpoch;
     beginDocumentLoad(loadEpoch);
     invalidatePluginPanelCache();
-    resetPosition();
+    resetExternalPlayback();
   }
   if (!applySnapshot(snap, loadEpoch)) return false;
   if (replacesDocument) void restoreLoopForProject(snap.file_path);

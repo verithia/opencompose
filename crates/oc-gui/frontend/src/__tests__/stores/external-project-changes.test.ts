@@ -1,6 +1,7 @@
 import { emit as emitReply } from "@tauri-apps/api/event";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
-import { invokeMock, listenMock, makeSavedFile, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
+import { invokeMock, listenMock, makeAuditionTransport, makeSavedFile, makeSnapshot, TRANSPORT_PLAYING, TRANSPORT_STOPPED } from "../setup";
+import type { TransportSnapshot } from "../../types/transport";
 import { store } from "../../stores/project";
 import { mountExternalProjectChanges, terminalAttached, type ExternalProjectChange } from "../../stores/externalProjectChanges";
 
@@ -348,6 +349,186 @@ describe("external project synchronization", () => {
     await mount();
     stop!(); register(release);
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+  });
+});
+
+describe("playback across external document replacement", () => {
+  const current = { ...snapshot(10), duration_seconds: 30, document_start: 8, save_epoch: 1 };
+  const replacement = { ...snapshot(12, "Opened", "/music/other.ocp"), duration_seconds: 9 };
+  const replace = () => emit({ snapshot: replacement, replaces_document: true });
+  const playing = { ...TRANSPORT_PLAYING(), position_beats: 8, position_seconds: 3.75 };
+  const resumed = { ...playing, position_beats: 4, position_seconds: 1.875, duration_seconds: 9 };
+  let hold: string;
+  let release: (value: TransportSnapshot) => void;
+  let fail: (error: Error) => void;
+  let live: TransportSnapshot;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    hold = "get_transport_state";
+    live = playing;
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === hold) {
+        hold = "";
+        return new Promise<TransportSnapshot>((resolve, reject) => { release = resolve; fail = reject; });
+      }
+      if (command === "get_project") return current;
+      if (command === "get_undo_state") return { can_undo: true, can_redo: false };
+      if (command === "transport_stop" || command === "transport_pause") return TRANSPORT_STOPPED();
+      if (command === "transport_seek") return { ...resumed, playing: false, position_beats: args.beat };
+      if (command === "resume_audition") return makeAuditionTransport("Old");
+      if (command === "preview_track" || command === "transport_play" || command === "get_transport_state") return live;
+      return undefined;
+    });
+    await store.initProject();
+    await mount();
+  });
+
+  afterEach(async () => {
+    hold = "";
+    await store.stop();
+    vi.useRealTimers();
+  });
+
+  function expectReset() {
+    expect(store.project.name).toBe("Opened");
+    expect(store.transport()).toEqual({ ...TRANSPORT_STOPPED(), duration_seconds: 9 });
+    expect(store.smoothPositionBeats()).toBe(0);
+    expect(store.cursorActive()).toBe(false);
+    expect(store.scrubPosition()).toBeNull();
+    expect(store.previewCursorBeats()).toBeNull();
+    expect(store.previewTrackIndex()).toBeNull();
+    expect(store.auditionActive()).toBe(false);
+    expect(store.audition()).toBeNull();
+    expect(store.playbackPlaying()).toBe(false);
+    expect(store.loading()).toBe(false);
+    expect(calls("transport_stop")).toHaveLength(0);
+    expect(calls("stop_audition")).toHaveLength(0);
+  }
+
+  it.each(["arrangement", "track", "preset"])("retires an outstanding %s poll without stopping the new project", async owner => {
+    if (owner === "track") await store.previewTrack(0);
+    else if (owner === "preset") await store.previewPreset("Old");
+    else await store.play();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(calls("get_transport_state")).toHaveLength(1);
+    replace();
+    release(owner === "preset" ? makeAuditionTransport("Old") : playing);
+    await vi.advanceTimersByTimeAsync(0);
+    expectReset();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(calls("get_transport_state")).toHaveLength(1);
+    expectReset();
+    live = resumed;
+    expect(await store.seek(4)).toBe(true);
+    await store.togglePlayPause();
+    expect(store.transport()).toEqual(resumed);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(calls("get_transport_state")).toHaveLength(2);
+  });
+
+  it.each(["arrangement", "preset"])("checks the document before adopting a recovered project from the %s poll", async owner => {
+    if (owner === "preset") await store.previewPreset("Old");
+    else await store.play();
+    await vi.advanceTimersByTimeAsync(50);
+    replace();
+    // An equal revision alone cannot identify a document.
+    release({ ...TRANSPORT_STOPPED(), project: snapshot(12, "Old take") });
+    await vi.advanceTimersByTimeAsync(0);
+    expectReset();
+  });
+
+  it.each(["transport_play", "transport_seek", "preview_track", "preview_preset"])("retires an outstanding %s command before the next Play", async command => {
+    hold = command;
+    const pending = command === "transport_play" ? store.play()
+      : command === "transport_seek" ? store.seek(8)
+      : command === "preview_track" ? store.previewTrack(0) : store.previewPreset("Old");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls(command)).toHaveLength(1);
+    store.setScrubPosition(8);
+    replace();
+    expectReset();
+    live = resumed;
+    await store.togglePlayPause();
+    release(playing);
+    await pending;
+    expect(store.transport()).toEqual(resumed);
+    expect(calls("transport_pause")).toHaveLength(0);
+    expect(calls("stop_audition")).toHaveLength(0);
+  });
+
+  it("does not finish an old Stop against the replacement after releasing a preview", async () => {
+    await store.previewPreset("Old");
+    hold = "stop_audition";
+    const pending = store.stop();
+    expect(calls("stop_audition")).toHaveLength(1);
+    replace();
+    release(TRANSPORT_STOPPED());
+    await pending;
+    expect(calls("transport_stop")).toHaveLength(0);
+    expect(store.transport().duration_seconds).toBe(9);
+  });
+
+  it.each(["track", "preset"])("ignores an old %s preview error after replacement", async owner => {
+    if (owner === "track") {
+      await store.previewTrack(0);
+      await store.togglePlayPause();
+      invokeMock.mockRejectedValueOnce(new Error("resume"));
+      hold = "transport_pause";
+    } else {
+      await store.previewPreset("Old");
+      hold = "stop_audition";
+    }
+    const pending = owner === "track" ? store.togglePlayPause() : store.stopAudition();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hold).toBe("");
+    replace();
+    fail(new Error("preview"));
+    await pending;
+    expect(store.error()).toBeNull();
+    expect(calls("transport_seek")).toHaveLength(0);
+  });
+
+  it.each(["success", "failure"])("ignores a late preview recovery seek on %s", async outcome => {
+    hold = "transport_seek";
+    invokeMock.mockRejectedValueOnce(new Error("preview"));
+    const pending = store.previewTrack(0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls("transport_seek")).toHaveLength(1);
+    replace();
+    live = resumed;
+    await store.play();
+    if (outcome === "failure") fail(new Error("recovery"));
+    else release(playing);
+    await pending;
+    expect(store.transport()).toEqual(resumed);
+    expect(store.cursorActive()).toBe(true);
+    await vi.advanceTimersByTimeAsync(32);
+    expect(store.smoothPositionBeats()).toBeGreaterThan(4);
+  });
+
+  it("keeps a pending poll through ordinary edits, Save As and rejected replacement events", async () => {
+    await store.play();
+    await vi.advanceTimersByTimeAsync(50);
+    const edited = { ...current, revision: 11 };
+    emit({ snapshot: edited, replaces_document: false });
+    emit({ snapshot: { ...edited, file_path: "/music/saved.ocp", save_epoch: 2 }, replaces_document: false });
+    emit({ snapshot: snapshot(10, "Outdated"), replaces_document: true });
+    expect(store.filePath()).toBe("/music/saved.ocp");
+    release({ ...playing, position_beats: 9 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.transport().position_beats).toBe(9);
+    expect(store.transport().playing).toBe(true);
+  });
+
+  it("still recovers a take after a same-document pause supersedes the poll", async () => {
+    await store.play();
+    await vi.advanceTimersByTimeAsync(50);
+    await store.pause();
+    release({ ...playing, project: { ...current, ...snapshot(11, "Recovered") } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.project.name).toBe("Recovered");
+    expect(store.transport().playing).toBe(false);
   });
 });
 
