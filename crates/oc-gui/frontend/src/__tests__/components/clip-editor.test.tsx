@@ -196,10 +196,50 @@ it("keeps a single output read-only and drops recycled picks after a source repa
 const edits = () => invokeMock.mock.calls.filter(([command]) => command === "clip_notes").map(([, args]) => args);
 const enter = (name: string, value: string) => fireEvent.input(screen.getByLabelText(name), { target: { value } });
 
+const localScope = () => fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "occurrence" } });
+
+it("starts shared editing linked and resets the local choice only when the owner changes", async () => {
+  render(() => <ClipEditor />);
+  const scope = () => screen.getByLabelText("Edit scope");
+  expect(scope()).toHaveDisplayValue("All 2 placements");
+  localScope();
+  fireEvent.click(button(/^out2/));
+  fireEvent.click(button(/^Groove/));
+  expect(scope()).toHaveValue("occurrence");
+  fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
+  expect(scope()).toHaveDisplayValue("All 2 placements");
+  localScope();
+  fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "3" } });
+  expect(scope()).toHaveValue("linked");
+  localScope();
+  await store.initProject();
+  expect(scope()).toHaveDisplayValue("All 2 placements");
+  expect(edits()).toEqual([]);
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  expect(edits()[0].request).toMatchObject({ placement_id: 3, instrument_id: 10, scope: "linked" });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
+
+it("keeps an inline placement local and a sole reference attached to its named definition", async () => {
+  store.applyExternalSnapshot(fixture(2, true), true);
+  render(() => <ClipEditor />);
+  expect(screen.queryByLabelText("Edit scope")).toBeNull();
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  expect(edits()[0].request).toMatchObject({ placement_id: 3, instrument_id: 110, scope: "occurrence" });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  store.applyExternalSnapshot(fixture(4, true), true);
+  store.setSelectedPlacementId(4);
+  expect(screen.queryByLabelText("Edit scope")).toBeNull();
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  expect(edits()[1].request).toMatchObject({ placement_id: 4, instrument_id: 10, scope: "linked" });
+  await waitFor(() => expect(store.documentRevision()).toBe(5));
+});
+
 it("publishes one scoped chord edit and restores the selected member after isolation", async () => {
   render(() => <ClipEditor />);
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
   expect(screen.getByText(/deletion affect all 2/)).toBeVisible();
+  localScope();
   expect(screen.getByLabelText("Edit scope")).toHaveValue("occurrence");
   enter("MIDI pitch", "65");
   enter("Velocity", "100");
@@ -274,7 +314,7 @@ it.each([false, true])("drops reused note IDs on direct project replacement (pen
 
 it.each([false, true])("keeps later note navigation and Delete on the focused event during a pending edit (copy=%s)", async copy => {
   render(() => <ClipEditor />);
-  if (!copy) fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "linked" } });
+  if (copy) localScope();
   const finish = pendingTranspose();
   fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
   expect(button(/^D4 ·/)).toHaveFocus();
@@ -289,6 +329,7 @@ it.each([false, true])("keeps later note navigation and Delete on the focused ev
 
 it.each([true, false])("keeps later navigation when a pending deletion retains a rest (%s)", async keepRest => {
   render(() => <ClipEditor />);
+  localScope();
   const key = button(/^C4 ·/);
   key.focus();
   const finish = delayNoteEdit();
@@ -310,6 +351,7 @@ it.each([true, false])("keeps later navigation when a pending deletion retains a
 
 it("keeps keyboard focus on a newly chosen instrument while an earlier note edit completes", async () => {
   render(() => <ClipEditor />);
+  localScope();
   const finish = pendingTranspose();
   fireEvent.keyDown(button(/^Upper/), { key: "ArrowDown" });
   expect(button(/^Groove/)).toHaveFocus();
@@ -321,6 +363,7 @@ it("keeps keyboard focus on a newly chosen instrument while an earlier note edit
 
 it("remaps a note chosen on a different instrument before the placement becomes independent", async () => {
   render(() => <ClipEditor />);
+  localScope();
   fireEvent.click(button(/^Groove/));
   const key = button(/^Rim ·/);
   key.focus();
@@ -339,6 +382,7 @@ it("remaps a note chosen on a different instrument before the placement becomes 
 
 it("leaves focus on the output chosen during a pending note edit", async () => {
   render(() => <ClipEditor />);
+  localScope();
   const finish = pendingTranspose();
   fireEvent.keyDown(button(/^Main/), { key: "ArrowDown" });
   expect(button(/^out2/)).toHaveFocus();
@@ -349,6 +393,7 @@ it("leaves focus on the output chosen during a pending note edit", async () => {
 
 it("does not reclaim external focus when a note edit resolves", async () => {
   render(() => <><ClipEditor /><input aria-label="Search" /></>);
+  localScope();
   const finish = pendingTranspose();
   const outside = screen.getByLabelText("Search");
   outside.focus();
@@ -356,10 +401,10 @@ it("does not reclaim external focus when a note edit resolves", async () => {
   expect(outside).toHaveFocus();
 });
 
-it("keeps linked edits explicit and separates a drum hit from its instrument channel", async () => {
+it("links drum edits by default and separates a drum hit from its instrument channel", async () => {
   render(() => <ClipEditor />);
   fireEvent.click(button(/^Groove/));
-  fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "linked" } });
+  expect(screen.getByLabelText("Edit scope")).toHaveValue("linked");
   fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
   fireEvent.click(button(/^Apply$/));
   await waitFor(() => expect(screen.getByLabelText("MIDI channel")).toBeEnabled());
@@ -370,7 +415,8 @@ it("keeps linked edits explicit and separates a drum hit from its instrument cha
   expect(edits()[1].request.change).toEqual({ action: "channel", channel: 16 });
   await waitFor(() => expect(screen.getByLabelText("MIDI channel")).toBeEnabled());
   fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
-  expect(screen.getByLabelText("Edit scope")).toHaveValue("occurrence");
+  expect(screen.getByLabelText("Edit scope")).toHaveValue("linked");
+  localScope();
   fireEvent.keyDown(button(/^Rim ·/), { key: "Insert" });
   fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
   fireEvent.click(button(/^Insert note$/));
@@ -404,7 +450,7 @@ it("keeps triplet grid timing exact and keyboard edits local to the intended fie
 it("cancels inserts and unsent fields when the edit target, scope, draft or revision changes", () => {
   render(() => <ClipEditor />);
   enter("Velocity", "99");
-  fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "linked" } });
+  localScope();
   expect(screen.getByLabelText("Velocity")).toHaveValue(75);
   fireEvent.click(button(/^Insert note$/));
   enter("MIDI pitch", "81");

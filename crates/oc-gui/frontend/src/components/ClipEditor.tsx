@@ -102,9 +102,13 @@ export function ClipEditor() {
       (pick?.placement === item()?.id && pick?.name === voice.part.name);
     return (same && voice.ports.find(p => portKey(p.selector) === pick?.output)) || voice.ports[0];
   });
-  const [scope, setScope] = createSignal<ClipScope>("occurrence");
-  createEffect(on(createMemo(() => [item()?.id, item()?.clipId, store.documentIdentity().generation].join("/")),
-    () => setScope("occurrence")));
+  // A named reference edits its definition by default. The local override
+  // belongs to one placement and survives inspection of other parts or ports.
+  const defaultScope = (): ClipScope => item()?.shared ? "linked" : "occurrence";
+  const [scope, setScope] = createSignal<ClipScope>(defaultScope());
+  createEffect(on(createMemo(() =>
+    [item()?.id, item()?.clipId, item()?.shared, store.documentIdentity().generation].join("/")),
+    () => setScope(defaultScope())));
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   let editor!: HTMLDivElement;
   function selectPart(part: Part, output?: Output) {
