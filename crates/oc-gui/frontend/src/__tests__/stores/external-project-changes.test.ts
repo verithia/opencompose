@@ -128,6 +128,26 @@ describe("terminal admission", () => {
     expect(terminalAttached()).toBe(false);
   });
 
+  it("clears the badge after Save As while keeping the same open document", async () => {
+    await mount();
+    const attached = listenMock.mock.calls.find(call => call[0] === "terminal_attachment")![1];
+    attached({ payload: true });
+    const generation = store.documentIdentity().generation;
+    const save = async (path: string) => {
+      invokeMock.mockImplementation(async (command: string) =>
+        command === "save_file" ? { path, snapshot: null } : undefined);
+      expect(await store.saveFile(path)).toBe(true);
+      expect(store.documentIdentity().generation).toBe(generation);
+      expect(store.filePath()).toBe(path);
+    };
+    await save("/music/current.ocp");
+    expect(terminalAttached()).toBe(true);
+    await save("/music/new.ocp");
+    expect(terminalAttached()).toBe(false);
+    await save("/music/current.ocp");
+    expect(terminalAttached()).toBe(false);
+  });
+
   it("shows attachment and refuses a stale revision, pending source draft or closed window", async () => {
     await mount();
     const attached = listenMock.mock.calls.find(call => call[0] === "terminal_attachment")![1];

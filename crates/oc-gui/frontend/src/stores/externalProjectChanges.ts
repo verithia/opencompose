@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { createComputed, createRoot, createSignal } from "solid-js";
 import { emit, listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
 import { store } from "./project";
@@ -16,6 +16,18 @@ export interface ExternalProjectChange {
 
 /** External tool edits already own their backend history entry. */
 export function mountExternalProjectChanges(startupReady: Promise<unknown>): () => void {
+  // Save As changes the backend project lock without replacing the open
+  // document. The attachment must stay cleared even if a later save returns
+  // to the previous path.
+  const stopWatchingPath = createRoot(dispose => {
+    let previous = store.filePath();
+    createComputed(() => {
+      const current = store.filePath();
+      if (current !== previous) setTerminalAttached(false);
+      previous = current;
+    });
+    return dispose;
+  });
   let alive = true;
   let ready = false;
   let pending: ExternalProjectChange | undefined;
@@ -53,6 +65,7 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
     pending = undefined;
   }).catch(error => { if (alive) log.warn("project", String(error)); });
   return () => {
+    stopWatchingPath();
     alive = false;
     pending = undefined;
     setTerminalAttached(false);
