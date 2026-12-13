@@ -59,7 +59,7 @@ beforeEach(() => {
   openDialogMock.mockReset();
   listenMock.mockImplementation(async () => () => {});
   invokeMock.mockImplementation(async (command: string) => {
-    if (command === "local_content_summary" || command === "local_content_scan") return current;
+    if (command === "local_content_listing" || command === "local_content_summary" || command === "local_content_scan") return current;
     throw new Error(`unexpected command ${command}`);
   });
 });
@@ -83,7 +83,11 @@ const details = () => document.querySelector<HTMLElement>(".preferences-folder-d
 describe("the Folders preferences page", () => {
   it("groups searched folders by origin and keeps the non-user ones read-only", async () => {
     await openFolders();
-    expect(invokeMock).toHaveBeenCalledWith("local_content_summary");
+    expect(invokeMock).toHaveBeenCalledWith("local_content_listing");
+    expect(invokeMock).not.toHaveBeenCalledWith("local_content_summary");
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "local_content_scan")).toBe(false);
+    expect(screen.getByText(/Scanning is optional/)).toBeVisible();
+    expect(localScan.summary()).toBeNull();
 
     const standard = group("plugins", "standard");
     expect(within(standard).getByText("Standard locations")).toBeInTheDocument();
@@ -109,13 +113,16 @@ describe("the Folders preferences page", () => {
     expect(within(group("sounds", "standard")).queryByRole("button", { name: /Stop searching/ })).toBeNull();
     expect(within(group("sounds", "user")).getByText("Instruments 2 · Samples 5")).toBeInTheDocument();
 
+    expect(document.querySelector(".preferences-folders-totals")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Scan again" }));
+    await waitFor(() => expect(localScan.summary()).toEqual(current));
     const totals = document.querySelector(".preferences-folders-totals")!;
     expect(totals.textContent).toContain("Plugins 7");
     expect(totals.textContent).toContain("Instruments 3");
     expect(totals.textContent).toContain("Samples 10");
   });
 
-  it("adds a plugin folder from the picker and scans for what it holds", async () => {
+  it("adds a chosen folder without starting a scan of the other locations", async () => {
     openDialogMock.mockResolvedValueOnce("/Volumes/More/Plugins");
     const added = summary({
       plugins: [...summary().plugins.folders, { path: "/Volumes/More/Plugins", origin: "user", exists: true, count: 3 }],
@@ -136,7 +143,9 @@ describe("the Folders preferences page", () => {
       expect(invokeMock).toHaveBeenCalledWith("plugin_folder_add", { path: "/Volumes/More/Plugins" }),
     );
     expect(await within(group("plugins", "user")).findByTitle("/Volumes/More/Plugins")).toBeInTheDocument();
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("local_content_scan", { rescan: false }));
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "local_content_scan")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Scan again" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("local_content_scan", { rescan: true }));
     await waitFor(() => expect(document.querySelector(".preferences-folders-totals")!.textContent).toContain("Plugins 10"));
   });
 
@@ -425,7 +434,7 @@ describe("the Folders preferences page", () => {
     fireEvent.click(remove);
     await waitFor(() => expect(within(block("sounds")).queryByTitle("/Volumes/Studio/Fonts")).toBeNull());
 
-    // Adding answers at once too; the follow-up scan runs in the background.
+    // Adding answers at once while the requested scan remains in progress.
     openDialogMock.mockResolvedValueOnce("/Volumes/More/Plugins");
     const add = within(block("plugins")).getByRole("button", { name: "Add plugin folder…" });
     fireEvent.click(add);

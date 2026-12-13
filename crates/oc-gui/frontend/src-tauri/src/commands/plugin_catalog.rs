@@ -311,8 +311,8 @@ pub fn project_compatibility_report_blocking(state: &AppState) -> ProjectCompati
 #[tauri::command]
 /// Audit project compatibility off the main thread.
 pub async fn project_compatibility_report(app: tauri::AppHandle) -> ProjectCompatibilityReport {
-    // The panel asks for this on mount; a cold inventory scan here froze the
-    // webview thread before it could paint the loading skeleton.
+    // Explicit compatibility checks can resolve a missing plugin in its
+    // bundle, so they run off the webview thread.
     tauri::async_runtime::spawn_blocking(move || {
         project_compatibility_report_blocking(&app.state::<AppState>())
     })

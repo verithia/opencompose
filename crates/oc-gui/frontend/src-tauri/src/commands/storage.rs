@@ -41,9 +41,10 @@ pub struct PluginFolder {
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 /// Plugin storage usage.
 pub struct PluginStorage {
+    pub measured: bool,
     pub by_format: Vec<FormatStorage>,
     pub folders: Vec<PluginFolder>,
     pub bytes: u64,
@@ -464,6 +465,9 @@ fn soundfonts_report() -> SoundfontStorage {
     }
 }
 
+// Opening Storage or clearing a project cache must not inspect plugin roots.
+static LAST_PLUGIN_REPORT: std::sync::Mutex<Option<PluginStorage>> = std::sync::Mutex::new(None);
+
 fn plugins_report() -> PluginStorage {
     let mut counts: Vec<FormatStorage> = Vec::new();
     for (path, format) in oc_host::discover_plugin_files() {
@@ -492,6 +496,7 @@ fn plugins_report() -> PluginStorage {
         })
         .collect();
     PluginStorage {
+        measured: true,
         by_format: counts,
         bytes: folders.iter().map(|folder| folder.bytes).sum(),
         folders,
@@ -505,7 +510,11 @@ fn report(state: &AppState) -> StorageReport {
 fn report_at(samples: Option<&Path>) -> StorageReport {
     StorageReport {
         soundfonts: soundfonts_report(),
-        plugins: { plugins_report() },
+        plugins: LAST_PLUGIN_REPORT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .unwrap_or_default(),
         samples: samples_report_at(samples),
         clip_pcm: clip_pcm_report(),
         sessions: sessions_report(),
@@ -533,6 +542,9 @@ pub async fn storage_scan(
             "plugins" => serde_json::to_value({
                 let mut plugins = plugins_report();
                 plugins.bytes = plugins.by_format.iter().map(|entry| entry.bytes).sum();
+                *LAST_PLUGIN_REPORT
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(plugins.clone());
                 plugins
             })
             .unwrap_or_default(),

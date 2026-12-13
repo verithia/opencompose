@@ -81,7 +81,10 @@ and the first-block budget.
 
 ## Folders
 
-The Folders page lists every folder OpenCompose searches, in two sections:
+Opening Folders shows configured locations and previous scan results.
+**Scan again** also looks for plugin locations in other applications’ settings
+and may request access to Documents, external drives or network locations.
+You can skip the scan. There are two sections:
 **Plugin folders**, and **Sound folders** for SoundFont, SFZ and sampler files
 and samples. The **All**, **Plugins** and **Sounds** tabs above the list show
 both sections or one, and each tab counts the folders it shows. Each section
@@ -109,9 +112,9 @@ folder's name, its full path, where it comes from and why, and what it holds.
 **Reveal in file manager** opens the folder's location; it is unavailable for a
 folder that no longer exists. Click the row again to clear the selection.
 
-When you add a plugin folder, the page saves it, recounts the folders and
-starts a plugin scan in the background, so the folder's plugins appear in the
-plugin browser. A sound folder you add may hold SoundFont, SFZ or sampler
+Adding a folder saves it for the next scan. If you have already scanned
+during this session, adding a folder refreshes the results. Removing a folder
+clears the counts until the next scan. A sound folder you add may hold SoundFont, SFZ or sampler
 files, audio samples (WAV, AIFF, FLAC, OGG or MP3), or both, so a folder of
 samples alone is accepted. That holds only for a folder you choose, here or in
 the first-run guide: when the assistant registers a content library, the

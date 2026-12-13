@@ -528,14 +528,52 @@ pub fn summary_with(progress: &dyn Fn(ScanProgressEvent)) -> LocalContentSummary
 /// The result of the last walk that finished, for [`listing`].
 static LAST_SUMMARY: Mutex<Option<LocalContentSummary>> = Mutex::new(None);
 
+/// Standard candidates and configured folders are just path strings. Other
+/// hosts' settings and conventional locations require discovery, so retain
+/// only the ones already seen by an explicit scan.
+fn listed_plugins(
+    last: Option<&LocalContentSummary>,
+    standard: Vec<String>,
+    user: Vec<PathBuf>,
+) -> Vec<oc_host::PluginFolder> {
+    use oc_host::{FolderOrigin as Origin, PluginFolder};
+    let mut folders: Vec<_> = standard
+        .into_iter()
+        .map(|path| PluginFolder {
+            path,
+            origin: Origin::Standard,
+        })
+        .collect();
+    if let Some(last) = last {
+        folders.extend(last.plugins.folders.iter().filter_map(|entry| {
+            let origin = match entry.origin {
+                FolderOrigin::HostSettings => Origin::HostSettings,
+                FolderOrigin::Convention => Origin::Convention,
+                FolderOrigin::Environment => Origin::Environment,
+                _ => return None,
+            };
+            Some(PluginFolder {
+                path: entry.path.clone(),
+                origin,
+            })
+        }));
+    }
+    folders.extend(user.into_iter().map(|path| PluginFolder {
+        path: path.display().to_string(),
+        origin: Origin::User,
+    }));
+    let mut seen = HashSet::new();
+    folders.retain(|folder| seen.insert(folder.path.clone()));
+    folders
+}
+
 /// The searched folders as the settings name them now, with what the last
 /// finished walk counted in each. No searched folder is opened.
 ///
 /// A walk can stall inside the operating system, on an unreachable volume or
 /// a folder the system is still asking permission for, and every walk stalls
 /// on the same folder. Adding or removing a folder, which is how the user
-/// gets out of that, therefore answers from the settings alone, and the page
-/// recounts in the background.
+/// gets out of that, therefore answers from the settings alone.
 pub fn listing() -> LocalContentSummary {
     let last = LAST_SUMMARY
         .lock()
@@ -543,7 +581,11 @@ pub fn listing() -> LocalContentSummary {
         .clone();
     listing_from(
         last.as_ref(),
-        &oc_host::plugin_search_folders(),
+        &listed_plugins(
+            last.as_ref(),
+            oc_host::standard_plugin_search_paths(),
+            oc_host::plugin_folders::folders(),
+        ),
         &sound_roots_by(
             soundfont_store::search_roots(&soundfont_store::dir()),
             sample_folders(),
@@ -559,8 +601,7 @@ fn listing_from(
     sound_roots: &[SoundRoot],
     scanning: bool,
 ) -> LocalContentSummary {
-    // A folder nobody has counted yet is shown as present and empty; the
-    // walk that follows the change fills it in.
+    // Keep unmeasured folders visible and removable without testing existence.
     let fresh = |path: String, origin: FolderOrigin, library_id: Option<String>| SearchedFolder {
         path,
         origin,
@@ -668,16 +709,9 @@ fn follow_plugin_scan(running: &dyn Fn() -> bool, progress: &dyn Fn(ScanProgress
 /// inspects every bundle again, including quarantined ones.
 fn scan_with(rescan: bool, progress: &dyn Fn(ScanProgressEvent)) -> LocalContentSummary {
     progress(plugin_progress(None));
-    if rescan {
-        // One pass at a time: a background refresh finishes first.
-        follow_plugin_scan(&crate::plugin_inventory::refreshing, progress);
-        let pass = std::thread::spawn(crate::plugin_inventory::rescan);
-        follow_plugin_scan(&|| !pass.is_finished(), progress);
-        let _ = pass.join();
-    } else {
-        crate::plugin_inventory::refresh_if_stale();
-        follow_plugin_scan(&crate::plugin_inventory::refreshing, progress);
-    }
+    let pass = std::thread::spawn(move || crate::plugin_inventory::discover(rescan));
+    follow_plugin_scan(&|| !pass.is_finished(), progress);
+    let _ = pass.join();
     summary_with(progress)
 }
 
@@ -781,7 +815,7 @@ impl From<content_library::LibraryError> for FolderChangeError {
 }
 
 /// Run one folder change off the main thread and answer with the folders it
-/// leaves; the caller recounts them. See [`listing`] for why it does not wait
+/// leaves. See [`listing`] for why it does not wait
 /// for a walk.
 async fn folder_change<E: Into<FolderChangeError>>(
     change: impl FnOnce() -> Result<(), E> + Send + 'static,
@@ -797,12 +831,11 @@ async fn folder_change<E: Into<FolderChangeError>>(
     })?
 }
 
-/// Search `path` for plugins from now on, then rescan in the background.
+/// Include `path` in the next plugin scan.
 #[tauri::command]
 pub async fn plugin_folder_add(path: String) -> Result<LocalContentSummary, FolderChangeError> {
     folder_change(move || {
         oc_host::plugin_folders::add(Path::new(&path))?;
-        crate::plugin_inventory::refresh_if_stale();
         Ok::<_, oc_host::plugin_folders::FolderError>(())
     })
     .await
@@ -813,7 +846,6 @@ pub async fn plugin_folder_add(path: String) -> Result<LocalContentSummary, Fold
 pub async fn plugin_folder_remove(path: String) -> Result<LocalContentSummary, FolderChangeError> {
     folder_change(move || {
         oc_host::plugin_folders::remove(Path::new(&path))?;
-        crate::plugin_inventory::refresh_if_stale();
         Ok::<_, oc_host::plugin_folders::FolderError>(())
     })
     .await
@@ -1209,6 +1241,29 @@ mod tests {
         assert_eq!(paths(&next.instruments), paths(&next.samples));
         // Totals are the last walk's until the recount.
         assert_eq!(next.instruments.total, 3);
+    }
+
+    #[test]
+    fn passive_plugin_folders_keep_previous_discoveries_and_current_user_settings() {
+        use oc_host::FolderOrigin as Origin;
+        let dirs = [
+            folder(Path::new("offline/host"), Origin::HostSettings),
+            folder(Path::new("offline/removed"), Origin::User),
+        ];
+        let previous = listing_from(None, &dirs, &[], false);
+        let current = listed_plugins(
+            Some(&previous),
+            vec!["standard".into()],
+            vec!["offline/new".into(), "standard".into()],
+        );
+        assert_eq!(
+            current,
+            vec![
+                folder(Path::new("standard"), Origin::Standard),
+                dirs[0].clone(),
+                folder(Path::new("offline/new"), Origin::User),
+            ]
+        );
     }
 
     #[test]

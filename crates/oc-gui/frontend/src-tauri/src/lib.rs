@@ -235,9 +235,8 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             }
             // A SoundFont preparation reports its stages into the build chip.
             build_progress::install_engine_reports();
-            // Serve the stored plugin inventory before the first panel asks;
-            // a moved key refreshes it off the UI thread.
-            plugin_inventory::start(app.handle().clone(), mode);
+            // Serve metadata before any panel or terminal session requests it.
+            plugin_inventory::start(app.handle().clone());
             agent_api::spawn(app.handle().clone(),launch);
             autosave::spawn(app.handle().clone());
             project_data::stale::spawn(app.handle().clone());

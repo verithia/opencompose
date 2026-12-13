@@ -67,7 +67,7 @@ async function install(id: string): Promise<void> {
     if (run !== generation) return;
     setState(id, { status: "installed" });
     // The pack's folder is searched from now on; a fresh count shows it.
-    void localScan.start();
+    if (localScan.summary()) void localScan.start();
   } catch (cause) {
     if (run !== generation) return;
     setState(id, cancelling.has(id) ? { status: "cancelled" } : { status: "failed", error: String(cause) });
