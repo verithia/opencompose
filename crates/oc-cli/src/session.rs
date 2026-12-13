@@ -253,11 +253,24 @@ impl Endpoint {
     }
 }
 
-fn canonical(path: Option<&Path>) -> Result<PathBuf> {
-    let path = path
-        .ok_or("binding_required")?
-        .canonicalize()
-        .map_err(|_| "path")?;
+fn canonical(path: Option<&Path>, shutdown: bool) -> Result<PathBuf> {
+    let path = path.ok_or("binding_required")?;
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if shutdown && error.kind() == std::io::ErrorKind::NotFound => {
+            // Use the original spelling from discovery if even the parent
+            // directory was renamed. The owner proof and binding still apply.
+            let original = std::path::absolute(path).map_err(|_| "path")?;
+            match (
+                original.parent().and_then(|dir| dir.canonicalize().ok()),
+                original.file_name(),
+            ) {
+                (Some(parent), Some(file)) => parent.join(file),
+                _ => original,
+            }
+        }
+        Err(_) => return Err("path"),
+    };
     path.to_str().ok_or("path")?;
     Ok(path)
 }
@@ -267,9 +280,12 @@ impl Session {
         if matches!(self.command, Action::Discover) {
             return Endpoint::read()?.post(&json!({"action":"discover"}));
         }
-        let workspace = canonical(self.workspace.as_deref())?;
-        let project = canonical(self.project.as_deref())?;
-        if !workspace.is_dir() || !project.is_file() || !project.starts_with(&workspace) {
+        let shutdown = matches!(self.command, Action::Shutdown);
+        let workspace = canonical(self.workspace.as_deref(), shutdown)?;
+        let project = canonical(self.project.as_deref(), shutdown)?;
+        if (!shutdown && (!workspace.is_dir() || !project.is_file()))
+            || !project.starts_with(&workspace)
+        {
             return Err("path");
         }
         if let Action::Start {
@@ -438,6 +454,18 @@ mod tests {
     use super::*;
     use clap::Parser;
     use std::net::TcpListener;
+
+    #[test]
+    fn only_shutdown_preserves_an_absent_original_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("project.ocp");
+        std::fs::write(&path, b"score").unwrap();
+        let expected = canonical(Some(&path), false).unwrap();
+        std::fs::rename(&path, root.path().join("moved.ocp")).unwrap();
+        assert_eq!(canonical(Some(&path), false), Err("path"));
+        assert_eq!(canonical(Some(&path), true), Ok(expected));
+        assert!(!path.exists());
+    }
 
     #[test]
     fn shutdown_proof_is_bound_to_a_single_host_and_process() {

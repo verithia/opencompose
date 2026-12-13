@@ -276,6 +276,9 @@ impl Client<'_> {
         }
         let writing = edit.then(|| self.state.terminal_edit());
         drop(self.checked_document(binding, version, meta, false)?);
+        if edit && self.host.standalone() {
+            drop(self.checked_destination(binding)?);
+        }
         let _acting = crate::edit_history::act_as(crate::edit_history::Author::from_caller(&owner));
         let batch = if edit && !history {
             Some(Batch::begin(self.state, &owner)?)
@@ -351,7 +354,7 @@ impl Client<'_> {
         let mut warning = None;
         if changed {
             inner.sync_history();
-            if self.host.standalone() && crate::project_persist::flush(&mut inner).is_err() {
+            if self.flush_standalone(binding, &mut inner).is_err() {
                 warning = Some(Error::SaveFailed);
             }
         }

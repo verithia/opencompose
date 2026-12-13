@@ -91,8 +91,7 @@ struct Binding {
 }
 
 impl Binding {
-    fn current(host: &str, inner: &AppStateInner) -> Result<Self> {
-        let canonical = |path: PathBuf| path.canonicalize().map_err(|_| Error::Binding);
+    fn installed(host: &str, inner: &AppStateInner) -> Result<Self> {
         use sha2::{Digest, Sha256};
         let lock = inner.session_lock.as_ref().ok_or(Error::Binding)?;
         let project_lock = inner.project_lock.as_ref().ok_or(Error::Binding)?;
@@ -102,11 +101,8 @@ impl Binding {
             .chain_update(project_lock.generation().to_le_bytes())
             .finalize();
         let session = lock.id.clone();
-        let workspace = canonical(commands::scoped_workspace(inner, None).ok_or(Error::Binding)?)?;
-        let project = canonical(inner.file_path.clone().ok_or(Error::Binding)?)?;
-        if !project.is_file() || !project.starts_with(&workspace) {
-            return Err(Error::Binding);
-        }
+        let workspace = commands::scoped_workspace(inner, None).ok_or(Error::Binding)?;
+        let project = inner.file_path.clone().ok_or(Error::Binding)?;
         Ok(Self {
             host: format!("{host:x}"),
             session,
@@ -115,8 +111,27 @@ impl Binding {
         })
     }
 
+    fn current(host: &str, inner: &AppStateInner) -> Result<Self> {
+        let mut selected = Self::installed(host, inner)?;
+        selected.workspace = selected
+            .workspace
+            .canonicalize()
+            .map_err(|_| Error::Binding)?;
+        selected.project = selected
+            .project
+            .canonicalize()
+            .map_err(|_| Error::Binding)?;
+        if !selected.project.is_file() || !selected.project.starts_with(&selected.workspace) {
+            return Err(Error::Binding);
+        }
+        Ok(selected)
+    }
+
     fn check(&self, host: &str, inner: &AppStateInner, store: &Store) -> Result<SessionMeta> {
-        let current = Self::current(host, inner)?;
+        self.verify(Self::current(host, inner)?, store)
+    }
+
+    fn verify(&self, current: Self, store: &Store) -> Result<SessionMeta> {
         if self.host != current.host {
             return Err(Error::WrongHost);
         }
@@ -148,6 +163,7 @@ pub(super) struct Host {
     edits: bool,
     store: Store,
     control: Mutex<Control>,
+    saved_digest: Mutex<Option<String>>,
 }
 
 impl Host {
@@ -171,6 +187,7 @@ impl Host {
             edits: true,
             store,
             control: Mutex::default(),
+            saved_digest: Mutex::default(),
         };
         if let Some(Launch {
             workspace,
@@ -200,12 +217,13 @@ impl Host {
             }
             let mut inner = state.lock_inner();
             inner.audio.set_automatic_preload(false);
-            commands::open_terminal_project(&mut inner, &project, clips).map_err(|error| {
-                match error {
-                    commands::ProjectError::ProjectInUse { .. } => Error::Busy,
-                    _ => Error::Project,
-                }
-            })?;
+            let digest =
+                commands::open_terminal_project(&mut inner, &project, clips).map_err(|error| {
+                    match error {
+                        commands::ProjectError::ProjectInUse { .. } => Error::Busy,
+                        _ => Error::Project,
+                    }
+                })?;
             inner.workspace = Some(WorkspaceChoice::Folder(workspace));
             let session = match session {
                 Some(id) => id,
@@ -229,6 +247,7 @@ impl Host {
             let binding = Binding::current(&host.id, &inner)?;
             binding.check(&host.id, &inner, &host.store)?;
             host.control.get_mut().map_err(|_| Error::Busy)?.attached = Some(binding);
+            host.saved_digest = Mutex::new(Some(digest));
             host.edits = allow_edits;
             host.proof = Some(proof);
         }
@@ -345,6 +364,38 @@ impl Client<'_> {
         binding.check(&self.host.id, inner, &self.host.store)
     }
 
+    fn checked_destination(
+        &self,
+        binding: &Binding,
+    ) -> Result<std::sync::MutexGuard<'_, Option<String>>> {
+        let saved = self
+            .host
+            .saved_digest
+            .lock()
+            .map_err(|_| Error::SaveFailed)?;
+        if saved.is_none() || *saved != crate::project_data::content_sha256(&binding.project) {
+            return Err(Error::SaveFailed);
+        }
+        Ok(saved)
+    }
+
+    /// Retry a failed save only at the original, unchanged destination.
+    /// A completed standalone publication is already durable and must not
+    /// be repeated on exit after a file was removed or externally replaced.
+    fn flush_standalone(&self, binding: &Binding, inner: &mut AppStateInner) -> Result<()> {
+        if !self.host.standalone() || !inner.dirty {
+            return Ok(());
+        }
+        self.check(binding, inner)?;
+        let mut saved = self.checked_destination(binding)?;
+        let next = crate::project_data::content_sha256_bytes(inner.dsl_source.as_bytes())
+            .ok_or(Error::SaveFailed)?;
+        crate::project_persist::flush(inner).map_err(|_| Error::SaveFailed)?;
+        *saved = Some(next);
+        inner.dirty = false;
+        Ok(())
+    }
+
     fn handle(&self, body: &[u8]) -> Value {
         let reply = if body.len() > 4 * 1024 * 1024 + 65536 {
             Err(Error::TooLarge)
@@ -365,10 +416,21 @@ impl Client<'_> {
             return job.poll(&action);
         }
         let inner = self.state.lock_inner();
+        // A moved file is never a target for a write. Allow only discovery
+        // and a clean owner shutdown using the immutable launch selection.
+        let missing = self.host.standalone()
+            && matches!(action, Action::Discover | Action::Shutdown { .. })
+            && control.attached.as_ref().is_some_and(|original| {
+                original
+                    .project
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            });
         let binding = match &action {
             Action::Ready { proof } if Some(proof) != self.host.proof.as_ref() => {
                 return Err(Error::NotOwner);
             }
+            Action::Discover if missing => control.attached.clone().ok_or(Error::Binding)?,
             Action::Discover | Action::Ready { .. } => Binding::current(&self.host.id, &inner)?,
             Action::Attach { binding }
             | Action::Detach { binding }
@@ -381,7 +443,17 @@ impl Client<'_> {
             | Action::Artifact { binding, .. }
             | Action::Shutdown { binding, .. } => binding.clone(),
         };
-        let meta = self.check(&binding, &inner)?;
+        let check_binding = |inner: &AppStateInner| {
+            if missing {
+                if control.attached.as_ref() != Some(&binding) {
+                    return Err(Error::Binding);
+                }
+                binding.verify(Binding::installed(&self.host.id, inner)?, &self.host.store)
+            } else {
+                self.check(&binding, inner)
+            }
+        };
+        let meta = check_binding(&inner)?;
         if !matches!(
             action,
             Action::Discover
@@ -396,6 +468,7 @@ impl Client<'_> {
             Action::Discover | Action::Status { .. } | Action::Ready { .. } => {
                 let mut status = self.host.status(&binding, &inner, &meta);
                 status["attached"] = json!(control.attached.as_ref() == Some(&binding));
+                status["project_available"] = json!(!missing);
                 Ok(status)
             }
             Action::Attach { .. } => {
@@ -421,10 +494,13 @@ impl Client<'_> {
                 drop(inner);
                 let _claim = self.claim(&binding)?;
                 let mut inner = self.state.lock_inner();
-                self.check(&binding, &inner)?;
+                check_binding(&inner)?;
                 execution::idle(&inner)?;
+                if missing && inner.dirty {
+                    return Err(Error::SaveFailed);
+                }
                 inner.sync_history();
-                crate::project_persist::flush(&mut inner).map_err(|_| Error::SaveFailed)?;
+                self.flush_standalone(&binding, &mut inner)?;
                 control.stopping = true;
                 Ok(json!({"ok":true,"shutdown":true}))
             }
@@ -466,6 +542,10 @@ impl Client<'_> {
                     .store
                     .acquire_lock(&binding.session)
                     .map_err(|_| Error::Busy)?;
+                // A permission update may have completed between inspecting
+                // the binding and claiming the slot. Check even a stored reply
+                // against the permission held through final publication.
+                let meta = self.check(&binding, &self.state.lock_inner())?;
                 let receipt =
                     receipt::Receipt::reserve(&self.host.store, &binding, &id, &calls, |tool| {
                         policy::access(tool, &meta, clips, self.host.edits)

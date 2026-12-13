@@ -811,3 +811,181 @@ fn session_challenge_accepts_one_post_on_the_verified_connection() {
         server.join().unwrap();
     });
 }
+
+#[test]
+fn permission_updates_and_history_publication_exclude_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let edit = edit(CLIPS, &next, rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"first","calls":[edit]}))["ok"],
+        true
+    );
+    let requests = rig.app.state::<Requests>();
+    let session = &rig.binding.session;
+    let change = |mode| commands::set_permission_for(&rig.host.store, &requests, session, mode);
+    for tool in ["undo", "redo"] {
+        let revision = rig.revision();
+        let request = |id: &str| {
+            json!({"action":"invoke","id":id,"binding":rig.binding,
+            "calls":[{"tool":tool,"args":{"expected_revision":revision}}]})
+        };
+        // A permission writer was admitted first. The tool must wait until
+        // the new setting is durable and then use it on its next attempt.
+        {
+            let _change = requests.begin_permission_change(session).unwrap();
+            assert_eq!(rig.send(request(tool))["code"], "busy");
+            rig.host
+                .store
+                .set_permission(session, SessionPermission::RequireApproval)
+                .unwrap();
+        }
+        assert_eq!(
+            rig.send(request(&format!("{tool}-denied")))["code"],
+            "approval_required"
+        );
+        assert_eq!(rig.revision(), revision);
+        change(SessionPermission::Write).unwrap();
+        // Once the history tool passed preflight, a downgrade cannot slip
+        // between its last check and the irreversible step.
+        let result = rig
+            .client(
+                &|id, args, owner| {
+                    assert!(change(SessionPermission::RequireApproval).is_err());
+                    assert!(requests.begin_permission_change("unrelated").is_ok());
+                    rig.dispatch(id, args, owner)
+                },
+                &|_| true,
+                &|_| true,
+            )
+            .handle(request(tool).to_string().as_bytes());
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(rig.source(), if tool == "undo" { CLIPS } else { &next });
+    }
+    // A panel request can itself be named terminal. It retains its original
+    // ability to change permissions while the panel is running.
+    let panel = requests
+        .claim_for("terminal", Some(session))
+        .unwrap()
+        .unwrap();
+    assert!(change(SessionPermission::Autoreview).is_ok());
+    requests.release_owned("terminal", &panel.identity).unwrap();
+}
+
+#[test]
+fn owner_can_discover_and_stop_a_clean_standalone_after_the_project_moves() {
+    for saved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::new(dir.path(), true, None);
+        let original = &rig.binding.project;
+        let moved = dir.path().join("moved.ocp");
+        if saved {
+            let next = CLIPS.replace("C4 q", "F4 q");
+            let edit = edit(CLIPS, &next, rig.revision());
+            assert_eq!(
+                rig.send(json!({"action":"invoke","id":"change","calls":[edit]}))["ok"],
+                true
+            );
+        }
+        let before = fs::read(original).unwrap();
+        fs::rename(original, &moved).unwrap();
+        let discovery = rig.send(json!({"action":"discover"}));
+        assert_eq!(discovery["project_available"], false, "{discovery}");
+        assert_eq!(discovery["dirty"], false);
+        assert_eq!(discovery["project"], json!(original));
+        assert_eq!(discovery["host"], rig.binding.host);
+        assert_eq!(
+            rig.call("blocked", "project_get", json!({}))["code"],
+            "binding"
+        );
+        assert_eq!(
+            rig.send(json!({"action":"shutdown","proof":"wrong"}))["code"],
+            "not_owner"
+        );
+        let mut other = rig.binding.clone();
+        other.project = moved.clone();
+        assert_eq!(
+            rig.send(json!({"action":"shutdown","binding":other,"proof":rig.host.proof}))["code"],
+            "binding"
+        );
+        assert!(!rig.host.stopping());
+        assert_eq!(
+            rig.send(json!({"action":"shutdown","proof":rig.host.proof}))["shutdown"],
+            true
+        );
+        assert!(!original.exists());
+        assert_eq!(fs::read(&moved).unwrap(), before);
+    }
+}
+
+#[test]
+fn unsaved_history_cannot_recreate_or_overwrite_a_replaced_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let original = &rig.binding.project;
+    let moved = dir.path().join("moved.ocp");
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let edit = edit(CLIPS, &next, rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"change","calls":[edit]}))["ok"],
+        true
+    );
+    let request = json!({"action":"invoke","id":"history","binding":rig.binding,
+        "calls":[{"tool":"undo","args":{"expected_revision":rig.revision()}}]});
+    let result = rig
+        .client(
+            &|id, args, owner| {
+                let result = rig.dispatch(id, args, owner);
+                fs::rename(original, &moved).unwrap();
+                result
+            },
+            &|_| true,
+            &|_| true,
+        )
+        .handle(request.to_string().as_bytes());
+    assert_eq!(result["code"], "save_failed", "{result}");
+    assert_eq!(result["changed"], true);
+    assert_eq!(rig.source(), CLIPS);
+    assert_eq!(rig.send(json!({"action":"discover"}))["dirty"], true);
+    let shutdown = || rig.send(json!({"action":"shutdown","proof":rig.host.proof}));
+    assert_eq!(shutdown()["code"], "save_failed");
+    assert!(!original.exists());
+    fs::write(original, "Different document").unwrap();
+    assert_eq!(shutdown()["code"], "save_failed");
+    assert_eq!(fs::read_to_string(original).unwrap(), "Different document");
+    assert!(!rig.host.stopping());
+    fs::remove_file(original).unwrap();
+    fs::rename(&moved, original).unwrap();
+    assert_eq!(shutdown()["shutdown"], true);
+    assert_eq!(fs::read_to_string(original).unwrap(), CLIPS);
+}
+
+#[test]
+fn later_edits_and_clean_shutdown_leave_a_replacement_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let original = &rig.binding.project;
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let edit = edit(CLIPS, &next, rig.revision());
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"change","calls":[edit]}))["ok"],
+        true
+    );
+    assert!(!rig.state().lock_inner().dirty);
+    let revision = rig.revision();
+    let undo = |id| rig.call(id, "undo", json!({"expected_revision":revision}));
+    fs::remove_file(original).unwrap();
+    assert_eq!(undo("missing")["code"], "binding");
+    assert!(!original.exists());
+    fs::write(original, b"Another score").unwrap();
+    assert_eq!(undo("replaced")["code"], "save_failed");
+    assert_eq!(rig.source(), next);
+    assert_eq!(rig.revision(), revision);
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":rig.host.proof}))["shutdown"],
+        true
+    );
+    assert_eq!(fs::read(original).unwrap(), b"Another score");
+}

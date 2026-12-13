@@ -642,7 +642,7 @@ pub(crate) fn open_terminal_project(
     inner: &mut AppStateInner,
     path: &Path,
     clips: bool,
-) -> Result<(), ProjectError> {
+) -> Result<String, ProjectError> {
     let _lock = acquire_project_lock(path)?;
     let bytes = oc_audio::bounded_file::read_regular_state_file(
         path,
@@ -651,6 +651,8 @@ pub(crate) fn open_terminal_project(
             .max_encoded_bytes,
     )
     .map_err(ProjectError::other)?;
+    let digest = crate::project_data::content_sha256_bytes(&bytes)
+        .ok_or_else(|| ProjectError::other("Cannot fingerprint this project"))?;
     let source =
         String::from_utf8(bytes).map_err(|_| ProjectError::other("Invalid project encoding"))?;
     if clips {
@@ -668,7 +670,7 @@ pub(crate) fn open_terminal_project(
             false,
         )?;
     }
-    Ok(())
+    Ok(digest)
 }
 
 /// Install a project file through the open path, without the app handle.

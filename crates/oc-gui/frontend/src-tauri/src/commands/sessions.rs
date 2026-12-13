@@ -400,8 +400,19 @@ pub fn sessions_rename(id: String, title: String) -> Result<SessionMeta, String>
 pub fn sessions_set_permission(
     id: String,
     permission: sessions::SessionPermission,
+    requests: State<crate::ai_service::Requests>,
 ) -> Result<SessionMeta, String> {
-    store().set_permission(&id, permission)
+    set_permission_for(&store(), &requests, &id, permission)
+}
+
+pub(crate) fn set_permission_for(
+    store: &Store,
+    requests: &crate::ai_service::Requests,
+    id: &str,
+    permission: sessions::SessionPermission,
+) -> Result<SessionMeta, String> {
+    let _change = requests.begin_permission_change(id)?;
+    store.set_permission(id, permission)
 }
 
 /// Sets or clears this conversation's goal. `None` clears it. The change is

@@ -142,9 +142,10 @@ Run `session attach` to use that open document, including unsaved changes.
 The status bar shows `[ocp]` while attached. Apply or discard pending source
 text in the editor before an edit. The desktop keeps its own save decision.
 Run `session detach` to release the attachment. The desktop stays open.
-Reopening a project or conversation changes the host identifier. Discover,
-verify and attach again. Restart without the environment variable to
-disable attachment for that process.
+The host identifier changes when you reopen a project or conversation,
+or use Save As to change the path. Discover, verify and attach again.
+Restart without the environment variable to disable attachment for
+that process.
 
 | Surface | Authority |
 |---|---|
@@ -154,8 +155,10 @@ disable attachment for that process.
 | Direct HTTP and MCP | Use the [agent surface](agent-surface.md) on an ordinary host. Their broader authority is unavailable on a terminal-only launch. |
 
 Both terminal modes use the saved permission and respect the last saved tool
-selection. A tool requiring a person returns `approval_required`. A terminal
-cannot authorize an installation, replace a project, save to another path,
+selection. If a terminal request holds the conversation, retry permission
+changes after the request finishes. A tool requiring a person returns
+`approval_required`. A terminal cannot authorize an installation,
+replace a project, save to another path,
 switch conversations, start playback or drive a provider. The catalog shows
 the current policy in `available` and `reason`. A skill gives guidance only.
 Successful edits and auditions appear as external activity in the saved
@@ -190,3 +193,9 @@ preserve the original host and revision and require current access.
   remain in memory. Correct the storage problem and check status before
   shutdown. Only the launching profile with the matching proof can stop a
   standalone host, and shutdown refuses an active job or failed final save.
+- If the project was moved or removed, use `discover` to recover the original
+  binding. A standalone host reports `project_available: false`. Pass the
+  original paths and identifiers to `shutdown`. The owner can stop a clean
+  host without recreating the file. If work remains unsaved, restore the
+  original file and contents before retrying. The host refuses to overwrite
+  a different file at the same path.
