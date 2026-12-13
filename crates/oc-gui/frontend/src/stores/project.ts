@@ -192,6 +192,7 @@ let patchLoadSeq = 0;
 /** Newest track-preset change; same rule for the pattern and mixer pickers. */
 let trackPresetSeq = 0;
 
+const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
 const [selectedTrackIndex, setSelectedTrackIndex] = createSignal<number | null>(null);
 const [selectedPresetNameValue, setSelectedPresetName] = createSignal<string | null>(null);
 const selectedPresetName = () => {
@@ -283,7 +284,9 @@ function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): 
 // fails. Hold the reply until the load either replaces the document or fails.
 const pendingSaveReplies: Array<() => void> = [];
 // Only the newest edit can own the surviving document after a failed load.
-let editDuringLoad: ProjectSnapshot | null = null;
+// Keep its origin with that snapshot so a newer rewrite cannot inherit it.
+type SnapshotOrigin = "movePlacement";
+let editDuringLoad: { snapshot: ProjectSnapshot; origin?: SnapshotOrigin } | null = null;
 // An external Save As can follow native installation before the Open reply.
 // Only that installation may claim the newer path and any subsequent edits.
 const savesDuringLoad = new Map<number, ProjectSnapshot>();
@@ -318,15 +321,17 @@ async function cancelDocumentLoad(loadEpoch: number, reconcile = true): Promise<
   const edit = editDuringLoad;
   finishDocumentLoad();
   discardOnLoad = null;
-  if (edit) applyWithUndo(edit);
+  if (edit) applyWithUndo(edit.snapshot, edit.origin);
 }
 
-function rememberEdit(snap: ProjectSnapshot): void {
+function rememberEdit(snap: ProjectSnapshot, origin?: SnapshotOrigin): void {
   if (documentStart !== undefined && snap.document_start !== undefined && snap.document_start !== documentStart) return;
-  const revision = editDuringLoad?.revision ?? appliedRevision;
-  const epoch = editDuringLoad?.save_epoch ?? appliedSaveEpoch;
+  const revision = editDuringLoad?.snapshot.revision ?? appliedRevision;
+  const epoch = editDuringLoad?.snapshot.save_epoch ?? appliedSaveEpoch;
   if (Number.isFinite(snap.revision) && (snap.revision > revision ||
-      (snap.revision === revision && (snap.save_epoch ?? 0) > epoch))) editDuringLoad = snap;
+      (snap.revision === revision && (snap.save_epoch ?? 0) > epoch))) {
+    editDuringLoad = { snapshot: snap, origin };
+  }
 }
 
 /** Record the path the open document lives at; the document itself is unchanged. */
@@ -379,10 +384,10 @@ const [activePanel, setActivePanel] = createSignal<
  *
  * Returns whether the snapshot was adopted.
  */
-function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
+function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: SnapshotOrigin): boolean {
   const replacing = documentLoadPending !== null;
   if (replacing && loadEpoch !== documentLoadPending) {
-    if (loadEpoch === undefined) rememberEdit(snap);
+    if (loadEpoch === undefined) rememberEdit(snap, origin);
     log.warn("project", `Snapshot revision ${snap.revision} could not apply during a document load`);
     return false;
   }
@@ -424,6 +429,18 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
   const selectedPreset = selectedPresetNameValue();
   if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
     setSelectedPresetName(null);
+  }
+  // A source reparse can assign a deleted placement's ID to another use.
+  // A typed move preserves identities even when it rewrites the source.
+  const placement = selectedPlacementId();
+  const tracks = snap.authored?.project.tracks ?? [];
+  const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
+  if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
+    setSelectedPlacementId(firstPlacement);
+  } else if (origin !== "movePlacement" && snap.dsl_source !== dslSource()) {
+    setSelectedPlacementId(null);
+  } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
+    setSelectedPlacementId(firstPlacement);
   }
   setAuthored(snap.authored);
   setDocumentRevision(appliedRevision);
@@ -499,9 +516,9 @@ function clampTrackPicks(count: number): void {
   }
 }
 
-function applyWithUndo(snap: ProjectSnapshot): boolean {
+function applyWithUndo(snap: ProjectSnapshot, origin?: SnapshotOrigin): boolean {
   // A refused snapshot changed nothing, so there is no history to repaint.
-  if (!applySnapshot(snap)) return false;
+  if (!applySnapshot(snap, undefined, origin)) return false;
   // Undo is now managed by the backend — no frontend push needed.
   // Refresh undo state for UI display.
   refreshUndoState();
@@ -874,7 +891,16 @@ async function restoreFromRecovery(path: string): Promise<boolean> {
 }
 
 async function movePlacement(placement: number, track: number, start: string, expected: number) {
-  applyWithUndo(await api.movePlacement(placement, track, start, expected));
+  if (documentLoadPending !== null || expected !== documentRevision()) return false;
+  const generation = documentIdentity().generation;
+  let snapshot: ProjectSnapshot;
+  try {
+    snapshot = await api.movePlacement(placement, track, start, expected);
+  } catch (error) {
+    if (documentLoadPending !== null || generation !== documentIdentity().generation) return false;
+    throw error;
+  }
+  return generation === documentIdentity().generation && applyWithUndo(snapshot, "movePlacement");
 }
 
 async function applyDraft() {
@@ -1995,6 +2021,7 @@ export const store = {
   selectedTrackIndex,
   selectedTrack,
   selectedPresetName,
+  selectedPlacementId,
   selectedPatternName,
   selectedPattern,
   editorSelection,
@@ -2186,6 +2213,7 @@ export const store = {
   setExportSettings,
   restoreFromRecovery,
   setSelectedTrackIndex,
+  setSelectedPlacementId,
   setSelectedPresetName,
   setSelectedPatternName,
   setEditorSelection,
