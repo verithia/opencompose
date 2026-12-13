@@ -2602,10 +2602,10 @@ fn play_returns_promptly_and_reports_a_bounded_first_chunk_failure() {
             - std::time::Duration::from_secs(1),
         frame: 0,
         retry: Some(ParkedCursor::Seek(0)),
-        before_applied: 0,
+        request: 1,
     });
     audio.transport_status = None;
-    audio.poll_stream_state(false, 0, None);
+    audio.poll_stream_state(false, None);
     assert!(audio.transport_status.is_some());
     assert!(matches!(audio.playback_state, PlaybackState::Paused));
     audio.reset_project();
@@ -2621,13 +2621,13 @@ fn pending_play_does_not_report_a_first_block_timeout_during_project_loading() {
             - std::time::Duration::from_secs(1),
         frame: 48_000,
         retry: Some(ParkedCursor::Seek(48_000)),
-        before_applied: 0,
+        request: 1,
     });
-    audio.poll_stream_state(false, 0, None);
+    audio.poll_stream_state(false, None);
     assert!(audio.pending_start.is_some());
     assert!(audio.transport_status.is_none());
 
-    audio.poll_stream_state(false, 0, Some("Cannot decode media".into()));
+    audio.poll_stream_state(false, Some("Cannot decode media".into()));
     assert!(audio.pending_start.is_none());
     assert_eq!(
         audio.transport_status.as_deref(),
@@ -2640,11 +2640,7 @@ fn pending_play_does_not_report_a_first_block_timeout_during_project_loading() {
 fn a_worker_read_failure_after_start_pauses_and_explains_the_stop() {
     let mut audio = AudioState::new();
     audio.set_playback_state(PlaybackState::Playing);
-    audio.poll_stream_state(
-        true,
-        1,
-        Some("Cannot read clip audio: truncated spool".into()),
-    );
+    audio.poll_stream_state(true, Some("Cannot read clip audio: truncated spool".into()));
     assert!(matches!(audio.playback_state, PlaybackState::Paused));
     assert_eq!(
         audio.transport_status.as_deref(),
@@ -3706,16 +3702,18 @@ fn a_take_ignores_the_previous_runs_cursor_until_the_new_roll() {
     assert_eq!(audio.take_progress_frame(), 0);
 
     audio.parked_cursor = None;
+    pb.position_requested.store(1, Ordering::Release);
     audio.pending_start = Some(super::PendingStart {
         started: std::time::Instant::now(),
         frame: 24_000,
         retry: Some(ParkedCursor::Seek(24_000)),
-        before_applied: pb.play_applied.load(Ordering::Acquire),
+        request: 1,
     });
     assert_eq!(audio.take_progress_frame(), 0);
 
     pb.count_in_remaining.store(512, Ordering::Release);
-    pb.play_applied.fetch_add(1, Ordering::Release);
+    pb.play_applied.store(1, Ordering::Release);
+    pb.position_applied.store(1, Ordering::Release);
     assert_eq!(audio.take_progress_frame(), 0);
     pb.count_in_remaining.store(0, Ordering::Release);
     pb.play_cursor_frames.store(24_512, Ordering::Release);
@@ -4250,6 +4248,14 @@ fn pending_restart_resumes_at_zero_after_a_buffer_change_and_keeps_its_retry() {
         audio.transport_snapshot(&clock).unwrap().position_seconds,
         0.0
     );
+    let worker = audio.render_thread.as_ref().unwrap();
+    let playback = Arc::clone(&worker.playback);
+    let (entered, between) = std::sync::mpsc::channel();
+    let (finish, blocked) = std::sync::mpsc::channel();
+    worker.send(RenderCommand::TestBarrier {
+        entered,
+        release: blocked,
+    });
     let status = audio
         .set_audio_io(AudioSelection {
             buffer_frames: Some(512),
@@ -4258,9 +4264,17 @@ fn pending_restart_resumes_at_zero_after_a_buffer_change_and_keeps_its_retry() {
         .status;
     assert!(status.failure.is_none());
     assert_eq!(audio.sample_rate, 8_000);
+    release.send(()).unwrap();
+    between
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_ne!(
+        playback.position_requested.load(Ordering::Acquire),
+        playback.position_applied.load(Ordering::Acquire)
+    );
     let resumed = audio.transport_snapshot(&clock).unwrap();
     audio.pause();
-    release.send(()).unwrap();
+    finish.send(()).unwrap();
     assert!(resumed.playing && resumed.starting);
     assert_eq!(resumed.position_seconds, 0.0);
     assert_eq!(

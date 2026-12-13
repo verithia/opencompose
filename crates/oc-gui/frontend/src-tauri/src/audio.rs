@@ -274,8 +274,18 @@ struct PendingStart {
     /// A resume keeps the live cursor. A fresh start restores this position
     /// on failure, which can differ from the requested first audio frame.
     retry: Option<ParkedCursor>,
-    /// `play_applied` value before dispatch; the worker increments it when applied.
-    before_applied: u64,
+    /// Position generation assigned to this Play, independent of later seeks.
+    request: u64,
+}
+
+impl PendingStart {
+    /// An older Play may land while this one is still queued. A subsequent
+    /// seek also gates output until the worker reaches the new position.
+    fn applied(self, playback: &StreamingPlayback) -> bool {
+        playback.position_applied.load(Ordering::Acquire)
+            == playback.position_requested.load(Ordering::Acquire)
+            && playback.play_applied.load(Ordering::Acquire) == self.request
+    }
 }
 
 /// Bounded, asynchronous wait for the first chunk; never spins the UI thread.
@@ -990,18 +1000,18 @@ impl AudioState {
             Some(cursor) => pending_frame.unwrap_or_else(|| cursor.frame()),
             None => rt.playback.play_cursor_frames.load(Ordering::Acquire),
         };
-        let before_applied = rt.playback.play_applied.load(Ordering::Acquire);
         rt.send(RenderCommand::Play {
             start_frame: frame,
             resume,
             end_frame: self.track_preview.and_then(|(_, end)| end),
         });
+        let request = rt.playback.position_requested.load(Ordering::Acquire);
         self.set_playback_state(PlaybackState::Playing);
         self.pending_start = Some(PendingStart {
             started: std::time::Instant::now(),
             frame,
             retry,
-            before_applied,
+            request,
         });
         self.transport_status = None;
         Ok(())
@@ -1086,9 +1096,7 @@ impl AudioState {
         let pb = &rt.playback;
         if self.parked_cursor.is_some()
             || self.pending_count_in.is_some()
-            || self.pending_start.is_some_and(|start| {
-                pb.play_applied.load(Ordering::Acquire) == start.before_applied
-            })
+            || self.pending_start.is_some_and(|start| !start.applied(pb))
             || pb.count_in_remaining.load(Ordering::Acquire) != 0
         {
             return None;
@@ -1287,20 +1295,19 @@ impl AudioState {
                 self.pause();
                 self.transport_status = Some(format!("Audio output stopped: {error}"));
             }
-            let (ready, loaded, applied, waiting_for_clip) = self
+            let (ready, loaded, waiting_for_clip) = self
                 .render_thread
                 .as_ref()
                 .map(|rt| {
                     (
-                        rt.playback.ready.load(Ordering::Acquire)
-                            && rt.playback.position_applied.load(Ordering::Acquire)
-                                == rt.playback.position_requested.load(Ordering::Acquire),
+                        self.pending_start
+                            .is_none_or(|start| start.applied(&rt.playback))
+                            && rt.playback.ready.load(Ordering::Acquire),
                         rt.playback.project_loaded.load(Ordering::Acquire),
-                        rt.playback.play_applied.load(Ordering::Acquire),
                         rt.playback.waiting_for_clip.load(Ordering::Acquire),
                     )
                 })
-                .unwrap_or((false, false, 0, false));
+                .unwrap_or((false, false, false));
             let load_error = self.render_thread.as_ref().and_then(|rt| rt.load_error());
             if (loaded && self.load_queued) || waiting_for_clip {
                 self.load_queued &= !loaded;
@@ -1308,7 +1315,7 @@ impl AudioState {
                     pending.started = std::time::Instant::now();
                 }
             }
-            self.poll_stream_state(ready, applied, load_error);
+            self.poll_stream_state(ready, load_error);
         }
         // A rejected start can restore a parked cursor during this very poll.
         if let Some(frame) = self.parked_cursor.map(ParkedCursor::frame) {
@@ -1505,7 +1512,7 @@ impl AudioState {
     }
 
     /// Track the pending first block and report worker failures during playback.
-    fn poll_stream_state(&mut self, ready: bool, applied: u64, error: Option<String>) {
+    fn poll_stream_state(&mut self, ready: bool, error: Option<String>) {
         let Some(pending) = self.pending_start else {
             if self.playback_state == PlaybackState::Playing
                 && let Some(error) = error
@@ -1515,13 +1522,7 @@ impl AudioState {
             }
             return;
         };
-        // A resume has no fresh chunk to wait for: the lookahead is still intact.
-        if pending.retry.is_none() && ready && error.is_none() {
-            self.pending_start = None;
-            self.transport_status = None;
-            return;
-        }
-        if applied != pending.before_applied && ready && error.is_none() {
+        if ready && error.is_none() {
             self.pending_start = None;
             self.transport_status = None;
             return;
@@ -1703,13 +1704,6 @@ impl AudioState {
             self.clap_states_unconfirmed = false;
         }
 
-        let before_applied = self
-            .render_thread
-            .as_ref()
-            .unwrap()
-            .playback
-            .play_applied
-            .load(Ordering::Acquire);
         // Only ordinary Play restarts at an edit endpoint. An armed loop
         // keeps its seam, and previews and takes own their start position.
         let parked = self.parked_cursor.take();
@@ -1783,6 +1777,13 @@ impl AudioState {
             self.set_playback_state(PlaybackState::Paused);
             return Err(error);
         }
+        let request = self
+            .render_thread
+            .as_ref()
+            .unwrap()
+            .playback
+            .position_requested
+            .load(Ordering::Acquire);
         #[cfg(test)]
         let phase = std::time::Instant::now();
 
@@ -1817,7 +1818,7 @@ impl AudioState {
             started: std::time::Instant::now(),
             frame: start_frame,
             retry: (!resume).then_some(retry),
-            before_applied,
+            request,
         });
         self.transport_status = None;
         log::info!(
@@ -2053,7 +2054,7 @@ impl AudioState {
             if let Some(frame) = self.unapplied_seek(pb) {
                 self.parked_cursor = Some(ParkedCursor::Seek(frame));
             } else if let Some(pending) = start
-                && pb.play_applied.load(Ordering::Acquire) == pending.before_applied
+                && !pending.applied(pb)
             {
                 self.parked_cursor = pending.retry;
             }
@@ -3445,7 +3446,6 @@ impl AudioState {
         if end_frame.is_some_and(|end| start_frame >= end) {
             return Err("Track preview has finished; start it again".into());
         }
-        let before_applied = rt.playback.play_applied.load(Ordering::Acquire);
         rt.send(RenderCommand::Play {
             start_frame,
             resume,
@@ -3455,7 +3455,7 @@ impl AudioState {
             started: std::time::Instant::now(),
             frame: start_frame,
             retry: self.parked_cursor,
-            before_applied,
+            request: rt.playback.position_requested.load(Ordering::Acquire),
         });
         self.parked_cursor = None;
         self.transport_pause_intent.store(false, Ordering::Release);

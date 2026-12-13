@@ -4978,7 +4978,7 @@ fn take_progress_counts_the_device_frames_even_after_a_loop_wrap() {
     }));
     playback.play_cursor_frames.store(1_990, Ordering::Release);
     playback.count_in_remaining.store(8, Ordering::Release);
-    playback.publish_play_run(1_990);
+    playback.publish_play_run(1_990, 1);
     playback.active.store(true, Ordering::Release);
     super::write_ring_chunk(&mut producer, &[0.25; 256]);
     let mut block = [0.0; 64];
@@ -4990,7 +4990,7 @@ fn take_progress_counts_the_device_frames_even_after_a_loop_wrap() {
     assert_eq!(playback.unwrapped_take_frame(), 2_014);
 
     let retired = playback.play_applied.load(Ordering::Acquire);
-    playback.publish_play_run(500);
+    playback.publish_play_run(500, 2);
     playback.count_take_device_frames(retired, 32);
     assert_eq!(playback.unwrapped_take_frame(), 0);
 }
