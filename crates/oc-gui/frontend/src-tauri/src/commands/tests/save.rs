@@ -397,6 +397,54 @@ fn a_failed_replacement_does_not_disqualify_an_earlier_copy() {
     assert_eq!(state.lock_inner().save_epoch, 0);
 }
 
+fn check_stale_alias(source_alias: bool, spelling: &str) {
+    let (dir, state) = saved_state("aliased-save");
+    std::fs::create_dir(dir.path().join("tmp")).unwrap();
+    let target = dir.path().join(if source_alias {
+        "song.ocp"
+    } else {
+        "other.ocp"
+    });
+    let disk = "@project \"Disk\"\n  tempo: 134\n";
+    std::fs::write(&target, disk).unwrap();
+    let alias = dir.path().join(spelling);
+    if spelling == "Other.ocp" && !alias.exists() {
+        // A case-sensitive filesystem treats a different case as a new file.
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), disk);
+    let old = snapshot_for_save(Some(alias.display().to_string()), &state).unwrap();
+    let active = if source_alias {
+        dir.path().join("third.ocp")
+    } else {
+        target.clone()
+    };
+    std::fs::write(&active, disk).unwrap();
+    crate::commands::open_project(&mut state.lock_inner(), disk, Some(active.clone())).unwrap();
+    let result = save_captured(old, &state);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), disk);
+    assert!(matches!(
+        result,
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&active));
+}
+
+#[test]
+fn stale_alias_of_the_newly_opened_target_preserves_its_bytes() {
+    check_stale_alias(false, "tmp/../other.ocp");
+}
+
+#[test]
+fn stale_alias_of_the_original_file_is_not_a_separate_copy() {
+    check_stale_alias(true, "tmp/../song.ocp");
+}
+
+#[test]
+fn stale_alias_with_different_case_preserves_the_open_file() {
+    check_stale_alias(false, "Other.ocp");
+}
+
 #[test]
 fn stale_copy_after_same_directory_move_cannot_replace_the_moved_file() {
     let (dir, state) = saved_state("save-after-move");

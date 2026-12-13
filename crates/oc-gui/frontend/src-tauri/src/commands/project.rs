@@ -947,6 +947,24 @@ impl SaveRequest {
     fn changes_path(&self) -> bool {
         self.old_path.as_deref() != Some(self.save_path.as_path())
     }
+
+    /// A stale copy must be distinct on disk, regardless of the spelling
+    /// returned by the file picker or used by the newly opened project.
+    fn targets(&self, path: Option<&Path>) -> bool {
+        let Some(path) = path else { return false };
+        if self.save_path == path
+            || crate::project_data::canonical_path(&self.save_path)
+                == crate::project_data::canonical_path(path)
+        {
+            return true;
+        }
+        #[cfg(unix)]
+        if let (Ok(target), Ok(other)) = (self.save_path.metadata(), path.metadata()) {
+            use std::os::unix::fs::MetadataExt;
+            return (target.dev(), target.ino()) == (other.dev(), other.ino());
+        }
+        false
+    }
 }
 
 /// A written revision. Only a published save gives the open document its path.
@@ -1179,8 +1197,8 @@ pub(crate) fn save_captured(
         // an existing target might hold a newer save even if it is no longer open.
         if !can_publish(&inner, &request)
             && (staged.is_none()
-                || !request.changes_path()
-                || inner.file_path.as_ref() == Some(&request.save_path)
+                || request.targets(request.old_path.as_deref())
+                || request.targets(inner.file_path.as_deref())
                 || (inner.save_epoch != request.save_epoch
                     && request.save_path.try_exists().unwrap_or(true)))
         {
