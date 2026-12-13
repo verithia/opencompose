@@ -35,8 +35,10 @@ use std::sync::Arc;
 
 mod envelope;
 mod packed_pcm;
+mod voice_mix;
 pub use envelope::AmpEnvelope;
 use envelope::ReleaseRamp;
+use voice_mix::VoiceMix;
 pub mod wav_slices;
 
 /// Built-in sampler plugin id.
@@ -1355,6 +1357,7 @@ struct SampleVoice {
 }
 
 impl SampleVoice {
+    #[inline]
     fn advance_envelope(&mut self, sample_rate: f64) -> bool {
         match self.env_stage {
             EnvStage::Attack => {
@@ -1955,6 +1958,17 @@ impl SampleVoice {
     }
 }
 
+impl RuntimeRegion {
+    fn looping(&self, key_down: bool) -> bool {
+        self.loop_end > self.loop_start
+            && match self.loop_mode {
+                LoopMode::NoLoop | LoopMode::OneShot => false,
+                LoopMode::LoopContinuous | LoopMode::LoopPingPong => true,
+                LoopMode::LoopSustain => key_down,
+            }
+    }
+}
+
 /// Advance and read one sample voice. `None` once the voice is finished.
 #[inline]
 fn render_sample_voice(
@@ -1969,13 +1983,7 @@ fn render_sample_voice(
         return None;
     }
     let region = &regions[voice.region];
-    let loop_length = region.loop_end.saturating_sub(region.loop_start);
-    let looping = loop_length > 0
-        && match region.loop_mode {
-            LoopMode::NoLoop | LoopMode::OneShot => false,
-            LoopMode::LoopContinuous | LoopMode::LoopPingPong => true,
-            LoopMode::LoopSustain => voice.key_down,
-        };
+    let looping = region.looping(voice.key_down);
     // Loop wrapping owns the endpoint while a loop is active. The decoded
     // sample end terminates only a non-looping or released sustain voice.
     if !looping && voice.position >= region.end as f64 {
@@ -1996,6 +2004,7 @@ fn render_sample_voice(
                 voice.reverse = true;
             }
         } else if voice.position >= region.loop_end as f64 {
+            let loop_length = region.loop_end - region.loop_start;
             let over = voice.position - region.loop_end as f64;
             voice.position = region.loop_start as f64 + over % loop_length as f64;
         }
@@ -2006,27 +2015,10 @@ fn render_sample_voice(
         // A fractional read at a slice boundary must stay in the same slice.
         region.end.saturating_sub(1) as usize
     };
-    let (sample_left, sample_right) =
-        read_stereo_through(&region.sample, voice.position, last_frame);
-    let (sample_left, sample_right) = if mono {
-        let sum = sample_left + sample_right;
-        (sum, sum)
-    } else {
-        (sample_left, sample_right)
-    };
+    let sample = read_stereo_through(&region.sample, voice.position, last_frame);
     let step = voice.increment();
     voice.position += if voice.reverse { -step } else { step };
-    let gain = region.gain * voice.velocity_gain * voice.env_level * gain;
-    // Region and patch pan use the balance law (centre is unity). The unison
-    // spread uses the pan law instead, so a hard-panned stack keeps the mono
-    // sum and the reference's measured unison level.
-    let pan = (region.pan + pan).clamp(-1.0, 1.0);
-    let (balance_left, balance_right) = (1.0 - pan.max(0.0), 1.0 + pan.min(0.0));
-    let (unison_left, unison_right) = (1.0 - voice.unison_pan, 1.0 + voice.unison_pan);
-    Some((
-        sample_left * gain * balance_left * unison_left,
-        sample_right * gain * balance_right * unison_right,
-    ))
+    Some(VoiceMix::new(region, voice, gain, pan, mono).scale(sample, voice.env_level))
 }
 
 /// Linearly interpolate a decoded sample at `position`.
@@ -2041,13 +2033,11 @@ fn read_stereo_through(sample: &DecodedSample, position: f64, last: usize) -> (f
     let fraction = position - frame as f64;
     let frame = frame.min(last);
     let next = next.min(last);
-    let channel = |index: usize| sample.at(index, 0) as f64;
-    let left = channel(frame) * (1.0 - fraction) + channel(next) * fraction;
+    let left = voice_mix::interpolate(sample.at(frame, 0), sample.at(next, 0), fraction);
     if sample.channels <= 1 {
         (left, left)
     } else {
-        let right =
-            sample.at(frame, 1) as f64 * (1.0 - fraction) + sample.at(next, 1) as f64 * fraction;
+        let right = voice_mix::interpolate(sample.at(frame, 1), sample.at(next, 1), fraction);
         (left, right)
     }
 }
@@ -2121,6 +2111,18 @@ impl Sampler {
             let mut mix = [[0.0_f64; 2]; FRAMES];
             let mix = &mut mix[..block.len() / 2];
             for voice in &mut self.voices {
+                if voice.finished {
+                    continue;
+                }
+                let region = &self.regions[voice.region];
+                if !region.looping(voice.key_down)
+                    && !voice.reverse
+                    && matches!(region.sample.channels, 1 | 2)
+                {
+                    let levels = VoiceMix::new(region, voice, self.gain, self.pan, self.mono);
+                    levels.mix_forward(voice, region, rate, mix);
+                    continue;
+                }
                 for frame in &mut *mix {
                     let Some((left, right)) = render_sample_voice(
                         voice,
@@ -2578,6 +2580,103 @@ mod tests {
                 .all(|(a, b)| a.to_bits() == b.to_bits())
         );
         assert_eq!(windowed.is_active(), reference.is_active());
+    }
+
+    #[test]
+    fn offline_sampler_windows_match_fractional_slices_and_release_without_heap_work() {
+        let dir = TempDir::new("forward-window");
+        for (channels, mono, mode) in [
+            (1, false, LoopMode::NoLoop),
+            (2, false, LoopMode::NoLoop),
+            (2, true, LoopMode::OneShot),
+            (2, false, LoopMode::LoopSustain),
+        ] {
+            let path = dir.join("ramp.wav");
+            let mut writer = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels,
+                    sample_rate: 44_100,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..640_i16 {
+                // The next slice starts with a discontinuity in both channels.
+                writer
+                    .write_sample(if i < 613 { i * 21 - 7000 } else { -30000 })
+                    .unwrap();
+                if channels == 2 {
+                    writer
+                        .write_sample(if i < 613 { 5000 - i * 13 } else { 30000 })
+                        .unwrap();
+                }
+            }
+            writer.finalize().unwrap();
+
+            let mut spec = region(path, 0, 127);
+            spec.offset = Some(9);
+            spec.end = Some(613);
+            spec.loop_mode = mode;
+            spec.loop_start = Some(57);
+            spec.loop_end = Some(233);
+            spec.pan = -0.37;
+            spec.unison = 3;
+            spec.unison_width = 0.65;
+            spec.unison_detune_cents = 17.0;
+            spec.amp_veltrack = 58.0;
+            spec.ampeg = AmpEnvelope {
+                attack: 0.0007,
+                decay: 0.001,
+                sustain: 0.68,
+                release: 0.01,
+                release_shape: -1.2,
+            };
+            let mut patch = patch_with_regions(vec![spec]);
+            patch.mono = mono;
+            patch.pan = 0.07;
+            patch.gain = 0.77;
+            let mut reference = Sampler::from_patch(&patch).unwrap();
+            let mut windowed = Sampler::from_patch(&patch).unwrap();
+            let mut actual = [f32::NAN; 2048];
+            for _ in 0..2 {
+                reference.reset();
+                reference.note_on(0, 60, 101);
+                let operations = crate::test_alloc::operations(|| {
+                    windowed.reset();
+                    windowed.note_on(0, 60, 101);
+                });
+                assert_eq!(operations, 0);
+                for (start, end, rate) in [(0, 129, 48000), (129, 413, 48000), (413, 1024, 44100)] {
+                    let control = |sampler: &mut Sampler| match start {
+                        129 => sampler.set_pitch_bend(0, -419),
+                        413 => sampler.note_off(0, 60),
+                        _ => {}
+                    };
+                    control(&mut reference);
+                    let block = &mut actual[start * 2..end * 2];
+                    block.fill(f32::NAN);
+                    let operations = crate::test_alloc::operations(|| {
+                        control(&mut windowed);
+                        windowed.render_event_window(&[], start as u64, block, rate);
+                    });
+                    assert_eq!(operations, 0);
+                    for (i, frame) in block.chunks_exact(2).enumerate() {
+                        let expected = reference.next_stereo(rate);
+                        assert_eq!(
+                            [frame[0].to_bits(), frame[1].to_bits()],
+                            expected.map(f32::to_bits),
+                            "frame {}, {mode:?}, {channels} channels, mono {mono}",
+                            start + i
+                        );
+                    }
+                    assert_eq!(windowed.is_active(), reference.is_active());
+                }
+                assert!(actual[..258].iter().any(|s| s.abs() > 0.01));
+                assert!(!windowed.is_active());
+            }
+        }
     }
 
     #[test]
