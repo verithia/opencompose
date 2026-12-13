@@ -7,6 +7,7 @@ use crate::{
     commands,
     state::{AppStateInner, OpenSessionLock, WorkspaceChoice},
 };
+use oc_audio::bounded_file::{FileAccess, ReadError, read_regular_file};
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::PathBuf, sync::Mutex};
 
@@ -44,11 +45,38 @@ enum Error {
     TooLarge,
     PendingDraft,
     Project,
+    ProjectNotFound,
+    ProjectAccessDenied,
+    ProjectAccessTimeout,
+    ProjectUnavailable,
     SaveFailed,
     Archive,
 }
 
 impl Error {
+    fn access(access: FileAccess) -> Self {
+        match access {
+            FileAccess::Missing => Self::ProjectNotFound,
+            FileAccess::Denied => Self::ProjectAccessDenied,
+            FileAccess::TimedOut => Self::ProjectAccessTimeout,
+            FileAccess::Unavailable => Self::ProjectUnavailable,
+        }
+    }
+
+    // Only the exit status crosses the startup boundary to ocp session start.
+    fn startup_exit(self) -> i32 {
+        match self {
+            Self::Busy => 3,
+            Self::Binding => 4,
+            Self::Project => 5,
+            Self::ProjectNotFound => 6,
+            Self::ProjectAccessDenied => 7,
+            Self::ProjectAccessTimeout => 8,
+            Self::ProjectUnavailable => 9,
+            _ => 2,
+        }
+    }
+
     fn reply(self) -> Value {
         json!({"ok":false,"code":self})
     }
@@ -170,19 +198,21 @@ pub(super) struct Host {
 
 impl Host {
     pub(super) fn install(app: &AppHandle, launch: Option<Launch>) {
-        let host =
-            Self::open(&app.state::<AppState>(), Store::config(), launch).unwrap_or_else(|error| {
-                oc_host::exit_process(match error {
-                    Error::Busy => 3,
-                    Error::Binding => 4,
-                    Error::Project => 5,
-                    _ => 2,
-                })
-            });
+        let host = Self::open(&app.state::<AppState>(), Store::config(), launch)
+            .unwrap_or_else(|error| oc_host::exit_process(error.startup_exit()));
         app.manage(host);
     }
 
     fn open(state: &AppState, store: Store, launch: Option<Launch>) -> Result<Self> {
+        Self::open_with(state, store, launch, read_regular_file)
+    }
+
+    fn open_with(
+        state: &AppState,
+        store: Store,
+        launch: Option<Launch>,
+        read: impl FnOnce(&std::path::Path, usize) -> std::result::Result<Vec<u8>, ReadError>,
+    ) -> Result<Self> {
         let mut host = Self {
             id: make_token().map_err(|_| Error::Unavailable)?,
             proof: None,
@@ -203,10 +233,7 @@ impl Host {
         {
             if !crate::project_data::is_sha256(&proof)
                 || !workspace.is_absolute()
-                || workspace.canonicalize().ok().as_ref() != Some(&workspace)
-                || project.canonicalize().ok().as_ref() != Some(&project)
                 || !project.starts_with(&workspace)
-                || !project.is_file()
                 || !project
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("ocp"))
@@ -217,14 +244,24 @@ impl Host {
             {
                 return Err(Error::Arguments);
             }
+            let access = |error: std::io::Error| Error::access(error.kind().into());
+            if workspace.canonicalize().map_err(access)? != workspace
+                || !workspace.metadata().map_err(access)?.is_dir()
+                || project.canonicalize().map_err(access)? != project
+                || !project.metadata().map_err(access)?.is_file()
+            {
+                return Err(Error::Arguments);
+            }
             let mut inner = state.lock_inner();
             inner.audio.set_automatic_preload(false);
-            let digest =
-                commands::open_terminal_project(&mut inner, &project, clips).map_err(|error| {
-                    match error {
-                        commands::ProjectError::ProjectInUse { .. } => Error::Busy,
-                        _ => Error::Project,
+            use commands::TerminalOpenError;
+            let digest = commands::open_terminal_project(&mut inner, &project, clips, read)
+                .map_err(|error| match error {
+                    TerminalOpenError::Access(access) => Error::access(access),
+                    TerminalOpenError::Project(commands::ProjectError::ProjectInUse { .. }) => {
+                        Error::Busy
                     }
+                    TerminalOpenError::Project(_) => Error::Project,
                 })?;
             inner.workspace = Some(WorkspaceChoice::Folder(workspace));
             let session = match session {

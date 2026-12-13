@@ -1033,6 +1033,77 @@ fn permission_updates_and_history_publication_exclude_each_other() {
 }
 
 #[test]
+fn project_access_failure_before_install_leaves_no_conversation_and_allows_retry() {
+    use std::io::ErrorKind;
+    for clips in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let project = workspace.join("song.ocp");
+        let sessions = workspace.join("sessions");
+        let store = || Store::new(sessions.clone());
+        let launch = || {
+            Some(Launch {
+                workspace: workspace.clone(),
+                project: project.clone(),
+                title: Some("Sketch".into()),
+                session: None,
+                clips,
+                allow_edits: false,
+                proof: make_token().unwrap(),
+            })
+        };
+        let state = AppState::new();
+        let revision = state.lock_inner().revision;
+        let missing = Host::open(&state, store(), launch()).err().unwrap();
+        assert_eq!(missing.startup_exit(), 6);
+        assert_eq!(missing.reply()["code"], "project_not_found");
+        assert!(!project.exists());
+        let source = if clips { CLIPS } else { SCORE };
+        fs::write(&project, source).unwrap();
+        for (kind, exit, code) in [
+            (ErrorKind::PermissionDenied, 7, "project_access_denied"),
+            (ErrorKind::TimedOut, 8, "project_access_timeout"),
+            (ErrorKind::Other, 9, "project_unavailable"),
+            (ErrorKind::NotFound, 6, "project_not_found"),
+        ] {
+            let failed = Host::open_with(&state, store(), launch(), |path, limit| {
+                assert_eq!(path, project.as_path());
+                assert_eq!(
+                    limit,
+                    oc_dsl::source_map::SourceLimits::default()
+                        .document
+                        .max_encoded_bytes
+                );
+                Err(std::io::Error::new(kind, "private file name").into())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(failed.startup_exit(), exit);
+            assert_eq!(failed.reply(), json!({"ok": false, "code":code}));
+            let inner = state.lock_inner();
+            assert_eq!(inner.revision, revision);
+            assert!(
+                inner.file_path.is_none()
+                    && inner.project_lock.is_none()
+                    && inner.session_lock.is_none()
+            );
+            assert!(!sessions.exists());
+            assert_eq!(fs::read_to_string(&project).unwrap(), source);
+        }
+        fs::write(&project, [0xff]).unwrap();
+        let invalid = Host::open(&state, store(), launch()).err().unwrap();
+        assert_eq!(invalid.startup_exit(), 5);
+        assert!(!sessions.exists());
+        fs::write(&project, source).unwrap();
+        let host = Host::open(&state, store(), launch()).unwrap();
+        let inner = state.lock_inner();
+        assert_eq!(inner.file_path.as_ref(), Some(&project));
+        assert_eq!(inner.authored.is_some(), clips);
+        assert!(Binding::current(&host.id, &inner).is_ok());
+    }
+}
+
+#[test]
 fn owner_can_discover_and_stop_a_clean_standalone_after_the_project_moves() {
     for saved in [false, true] {
         let dir = tempfile::tempdir().unwrap();

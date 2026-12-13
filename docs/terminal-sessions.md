@@ -59,6 +59,22 @@ profile without attaching. One listener owns discovery in each profile.
 Profiles in one account use a shared project lock in the account data
 directory, even when they have different temporary folders.
 
+If `session start` cannot access the selected workspace or project, check
+the JSON `code` and the recovery hint on stderr. The terminal and the host
+can have different access to the same folder.
+
+- For `project_not_found`, verify both paths and reconnect a missing volume.
+- For `project_access_denied`, check file and folder permissions for the app
+  running the command. On macOS, check the affected location in **System
+  Settings → Privacy & Security → Files & Folders** for the responsible app.
+- For `project_access_timeout` or `project_unavailable`, check that the
+  storage location is responding and readable. A timeout alone does not
+  establish a permission problem.
+
+After restoring access, retry the same start command. A `project` error
+can mean the file is invalid or too large. Check the selected reader and
+the file contents before trying again.
+
 Discovery reads a private local endpoint file, verifies a fresh challenge
 at the literal loopback address and sends the request on that connection.
 It refuses proxies, redirects and automatic reconnects. Keep the profile,
