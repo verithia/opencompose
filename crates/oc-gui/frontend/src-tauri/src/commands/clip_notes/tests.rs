@@ -312,3 +312,39 @@ fn fixed_step_uses_the_old_step_not_the_gate_and_clock_dependent_edits_refuse() 
     .unwrap_err();
     assert_eq!(issue.code, "clip.cursor");
 }
+
+#[test]
+fn a_local_note_edit_keeps_external_detectors_and_control_links() {
+    let source = r#"@preset p | source: builtin
+  effects:
+    - compression: ratio=2:1
+@clip line // shared
+  - x | preset: p
+    @2 A4 w // note
+@track row
+  clip: line [0 - 8], name: a // first
+  clip: line [8 - 10], name: b // second
+@control_link ctl | from: cc(1, 1)
+  -> target: clip(line).x.mix.pan, formula: linear // target
+@bus b | routes: [clip(line).x.out(main).fx1.sidechain1] // all"#;
+    let doc = authored::parse(source).unwrap();
+    let event = first(&doc).events[0].id;
+    let next = run(
+        doc,
+        source,
+        Scope::Occurrence,
+        json!({
+            "action":"update", "member":0, "event_id":event, "pitch":75
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(next.document.project.controls.links[0].targets.len(), 2);
+    assert_eq!(
+        next.source.matches(".x.out(main).fx1.sidechain1").count(),
+        2
+    );
+    assert!(next.source.contains("name: a // first"));
+    assert!(next.source.contains("A4 w // note"));
+    Candidate::parse(next.source).unwrap();
+}

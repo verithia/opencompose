@@ -57,13 +57,11 @@ impl Changes {
             append.push_str(&block(canonical, line(&new, p.id.0)?).replace('\n', newline));
             append.push_str(newline);
         }
-        let (a, original, before) = selected(&old, index)?;
-        let (b, current, after) = selected(&new, index)?;
-        if old.project.clips.len() < new.project.clips.len() {
-            edits.push((span(a), b.text.to_owned()));
-            append.push_str(&block(canonical, current).replace('\n', newline));
-            append.push_str(newline);
+        let mut output = if old.project.clips.len() < new.project.clips.len() {
+            crate::agent_tools::clips::isolate(source, canonical, index)?
         } else {
+            let (original, before) = selected(&old, index)?;
+            let (_, after) = selected(&new, index)?;
             for change in self.0 {
                 let patch = match change {
                     Change::Instrument(i) => {
@@ -101,12 +99,13 @@ impl Changes {
                 };
                 edits.push(patch);
             }
-        }
-        edits.sort_by_key(|(range, _)| range.start);
-        let mut output = source.to_owned();
-        for (range, text) in edits.into_iter().rev() {
-            output.replace_range(range, &text);
-        }
+            edits.sort_by_key(|(range, _)| range.start);
+            let mut output = source.to_owned();
+            for (range, text) in edits.into_iter().rev() {
+                output.replace_range(range, &text);
+            }
+            output
+        };
         if !append.is_empty() {
             if !output.ends_with('\n') {
                 output.push_str(newline);
@@ -120,7 +119,7 @@ impl Changes {
 fn selected<'a>(
     doc: &'a Document<'_>,
     index: usize,
-) -> Result<(&'a Line<'a>, &'a Line<'a>, &'a InstrumentClip), Issue> {
+) -> Result<(&'a Line<'a>, &'a InstrumentClip), Issue> {
     let placement = doc
         .project
         .tracks
@@ -140,7 +139,7 @@ fn selected<'a>(
     let ClipContent::Instrument(body) = &clip.content else {
         return Err(target());
     };
-    Ok((line(doc, placement.id.0)?, line(doc, clip.id.0)?, body))
+    Ok((line(doc, clip.id.0)?, body))
 }
 
 fn line<'a>(doc: &'a Document<'_>, id: u64) -> Result<&'a Line<'a>, Issue> {
