@@ -482,6 +482,9 @@ impl CombFilter {
     }
 
     fn reset(&mut self) {
+        // Fractional reads subtract the modulation offset from this index.
+        // Reset its origin so interpolation rounds exactly as in a fresh room.
+        self.pos = 0;
         self.buffer.fill(0.0);
         self.damp_state = 0.0;
     }
@@ -515,6 +518,7 @@ impl AllpassFilter {
     }
 
     fn reset(&mut self) {
+        self.pos = 0;
         self.buffer.fill(0.0);
     }
 }
@@ -558,6 +562,39 @@ mod tests {
     }
 
     #[test]
+    fn reset_matches_fresh_modulated_delay_at_cancellation() {
+        let rate = 44_100;
+        let make_room = || {
+            let mut room = Reverb::new(rate);
+            room.set_param("mix", 1.0);
+            room.set_param("modulation", 40.0);
+            room
+        };
+        let mut fresh = make_room();
+        let mut reused = make_room();
+        // Silence rotates the delay lines without exciting the filters.
+        let mut silence = vec![0.0; 2 * rate as usize];
+        reused.process(&mut silence, rate);
+
+        // Nearly cancelling neighbors expose rounding in the second comb's
+        // fractional read at frame 26, even after the output rounds to f32.
+        let mut expected = [0.0; 54];
+        expected[0] = 1.0;
+        expected[2] = -0.532_598_5;
+        let mut actual = expected;
+        fresh.process(&mut expected, rate);
+        let operations = oc_test_support::operations(|| {
+            reused.reset();
+            reused.process(&mut actual, rate);
+        });
+        assert_eq!(operations, 0);
+        assert_ne!(expected[52], 0.0);
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "sample {i}");
+        }
+    }
+
+    #[test]
     fn delay_indices_and_reflections_wrap_at_full_predelay_across_blocks() {
         for rate in [44_100, 48_000, 96_000] {
             let mut room = Reverb::new(rate);
@@ -567,10 +604,13 @@ mod tests {
             let mut whole = noise(rate as usize);
             let mut blocks = whole.clone();
             room.process(&mut whole, rate);
-            room.reset();
-            for block in blocks.chunks_mut(254) {
-                room.process(block, rate);
-            }
+            let operations = oc_test_support::operations(|| {
+                room.reset();
+                for block in blocks.chunks_mut(254) {
+                    room.process(block, rate);
+                }
+            });
+            assert_eq!(operations, 0);
             assert_eq!(hash(&whole), hash(&blocks));
             let taps = EARLY_LEFT.map(|(t, g)| ((t * rate as f64) as usize, g));
             let len = room.early_buf_l.len();
