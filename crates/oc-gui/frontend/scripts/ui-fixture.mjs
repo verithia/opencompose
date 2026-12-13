@@ -1,3 +1,5 @@
+import { DEVICE_CATALOG } from "../src/data/deviceCatalog.gen.ts";
+
 // Vite binds localhost (IPv6); 127.0.0.1 is refused, so probes default there.
 export const baseUrl = process.env.OCP_UI_URL ?? "http://localhost:5173";
 
@@ -199,7 +201,10 @@ export function createSmokeSnapshot() {
       sections: [],
     },
     dsl_source: '@project "Theme Smoke Project"\n  tempo: 124\n  time_signature: 4/4\n',
-    file_path: null,
+    file_path: "examples/smoke.ocp",
+    revision: 0,
+    duration_seconds: 96,
+    parameter_target_stamp: "fixture-target",
     dirty: false,
     track_count: 2,
   };
@@ -348,16 +353,39 @@ export function createFullFeaturedSnapshot(dslSource = "") {
     },
     dsl_source: dslSource || '@ocp "0.2.0"\n\n@project "Midnight City"\n  tempo: 110\n  time_signature: 4/4\n',
     file_path: "examples/demo_full_featured.ocp",
+    revision: 0,
+    duration_seconds: 96,
+    parameter_target_stamp: "fixture-target",
     dirty: false,
     track_count: 8,
   };
 }
 
-export async function installTauriMock(page, initialSnapshot = createSmokeSnapshot()) {
-  await page.addInitScript((initialSnapshot) => {
+// A document supplied at launch takes priority over the guide.
+function emptyStartupSnapshot() {
+  const snapshot = createSmokeSnapshot();
+  return {
+    ...snapshot,
+    file_path: null, dsl_source: "", duration_seconds: 0, track_count: 0,
+    project: { ...snapshot.project, name: null, presets: [], patterns: [], tracks: [] },
+  };
+}
+
+export async function installTauriMock(page, initialSnapshot, {
+  profile = "returning",
+  presetLoad = null,
+} = {}) {
+  if (!["first-run", "returning"].includes(profile)) throw new Error(`Unknown profile: ${profile}`);
+  initialSnapshot ??= profile === "first-run" ? emptyStartupSnapshot() : createSmokeSnapshot();
+  await page.addInitScript(({ initialSnapshot, profile, presetLoad, deviceCatalog }) => {
+    // A fresh context owns first-run persistence, including across reloads.
+    if (profile === "returning") {
+      localStorage.setItem("opencompose.locale", "en");
+      localStorage.setItem("opencompose.onboarding.v1", "{}");
+    }
     const clone = (value) => JSON.parse(JSON.stringify(value));
     let snapshot = clone(initialSnapshot);
-    let transport = { playing: false, position_beats: 0, position_seconds: 0, duration_seconds: 96 };
+    let transport = { playing: false, position_beats: 0, position_seconds: 0, duration_seconds: snapshot.duration_seconds };
     let audition = null;
     let auditionActive = false;
     const stopAudition = () => {
@@ -367,8 +395,8 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
     window.__OCP_INVOKES__ = [];
 
     const plugins = [
-      { id: "ocp.demo_synth", name: "Demo Synth", vendor: "OpenCompose", format: "Internal", category: "Instrument", path: null },
-      { id: "ocp.demo_reverb", name: "Demo Reverb", vendor: "OpenCompose", format: "Internal", category: "Effect", path: null },
+      { id: "ocp.demo_synth", name: "Demo Synth", vendor: "OpenCompose", format: "Internal", category: "Instrument", path: "", version: null, architectures: [], state_abi: null },
+      { id: "ocp.demo_reverb", name: "Demo Reverb", vendor: "OpenCompose", format: "Internal", category: "Effect", path: "", version: null, architectures: [], state_abi: null },
     ];
 
     const markDirty = () => {
@@ -432,6 +460,7 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
       return null;
     };
 
+    const parameterGestures = new Set();
     const callbacks = new Map();
     let nextCallback = 0;
     // `listen()` from @tauri-apps/api looks the unlisten helper up here; without
@@ -442,22 +471,82 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
       transformCallback: (callback) => { callbacks.set(++nextCallback, callback); return nextCallback; },
       unregisterCallback: (id) => callbacks.delete(id),
       invoke: async (cmd, args = {}) => {
-        window.__OCP_INVOKES__.push({ cmd, args: clone(args) });
+        const entry = { cmd, args: clone(args) };
+        window.__OCP_INVOKES__.push(entry);
 
         if (cmd === "plugin:event|listen") return args.handler;
         if (cmd === "plugin:event|unlisten") { callbacks.delete(args.eventId); return; }
 
+        if (cmd === "plugin:webview|set_webview_zoom" || cmd === "plugin:window|set_title") return;
         if (cmd === "get_project") return clone(snapshot);
+        if (cmd === "app_info") {
+          return {
+            version: "0.1.0", dsl_version: "0.1.0", source_revision: "fixture",
+            build_profile: "debug", os: "macos", arch: "aarch64",
+          };
+        }
+        if (cmd === "take_startup_project" || cmd === "peek_project_open_request" || cmd === "project_build_progress") return null;
+        if (cmd === "list_recoveries" || cmd === "workspaces_list") return [];
+        if (cmd === "workspace_current") {
+          return { path: null, detached: true, chosen: false, exists: false, projects: [], total_projects: 0 };
+        }
+        if (cmd === "begin_undo_gesture" || cmd === "end_undo_gesture") return;
+        if (cmd === "history_info") return { total: 0, applied: 0, journaled: false, bytes: 0 };
+        if (cmd === "set_loop_region") {
+          return { start_beats: args.startBeats, end_beats: args.endBeats, enabled: args.enabled };
+        }
+        if (cmd === "get_midi_config") return { input: null, monitor: false, active: false, audition_active: false, error: null };
+        if (cmd === "list_midi_ports") return { supported: true, inputs: [], outputs: [], error: null };
+        if (cmd === "local_content_scan" || cmd === "local_content_summary") {
+          const empty = () => ({ total: 0, formats: [], folders: [], items: [], truncated: false });
+          return { plugins: empty(), instruments: empty(), samples: empty(), scanning: false };
+        }
+        if (cmd === "plugin_catalog") return { platform: "macos-aarch64", entries: [], installed: [], source: "none" };
+        if (cmd === "plugin_index_status") return { source: "none", stale_warning: false, next_refresh_in_seconds: 0 };
+        if (cmd === "plugin_index_refresh") throw { stage: "fetch", message: "Offline" };
+        if (cmd === "network_diagnose") {
+          return { current: { kind: "system", url: null, ok: false, ms: 0, error: "offline" }, routes: [] };
+        }
+        if (cmd === "ai_model_limits") {
+          return { provider_id: args.providerId, model_id: args.modelId, bundled: null, overridden: null };
+        }
+        if (cmd === "ai_catalog") return { version: "fixture", providers: [] };
+        if (cmd === "ai_toolsets" || cmd === "ai_tools" || cmd === "sessions_list") return [];
+        if (cmd === "load_ai_config") return { version: 2, active_provider: "", providers: [] };
+        if (cmd === "preview_state" || cmd === "ai_batch_recover") return null;
+        if (cmd === "sessions_binding") return { bound: null, open: null, matches: true };
+        // The gesture probe keeps its original marker positions across drags.
+        if (cmd === "set_audio_clip_playback") return clone(snapshot);
         // Peak payloads are opaque blobs; a fixture may attach one for waveform shots.
         if (cmd === "audio_clip_peaks") return snapshot.__audio_peaks ?? "";
         if (cmd === "get_dsl_source") return snapshot.dsl_source;
-        if (cmd === "get_undo_state") {
-          return { can_undo: false, can_redo: false, undo_label: null, redo_label: null, undo_labels: [], redo_labels: [] };
+        if (cmd === "get_undo_state") return { can_undo: false, can_redo: false };
+        if (cmd === "devices_catalog") return clone(deviceCatalog);
+        if (cmd === "track_latency_readout") {
+          return {
+            readout: {
+              track: snapshot.project.tracks[args.trackIndex].name, reported_samples: 0, requested_offset_samples: 0,
+              applied_offset_samples: 0, offset_clamped: false, effective_samples: 0, bypassed: false, destinations: [],
+            },
+            note: null,
+          };
         }
+        if (cmd === "meter_snapshot") {
+          return {
+            available: false, playing: transport.playing, master_channels: 0,
+            mono: { requested: false, applied: false }, master: { gain_reduction_db: 0, clipped: false, effects: [] },
+            tracks: [], buses: [],
+          };
+        }
+        if (cmd === "load_plugin_for_preset" && presetLoad) {
+          await new Promise((resolve) => setTimeout(resolve, presetLoad.delayMs));
+          return clone(presetLoad.params);
+        }
+        if (cmd === "plugin_has_gui") return false;
         if (cmd === "scan_plugins") return clone(plugins);
         if (cmd === "project_compatibility_report") return {compatible:true,installed_plugin_count:plugins.length,resolved_plugins:[],issues:[]};
         if (cmd === "list_sampler_assets") return [];
-        if (cmd === "soundfonts_list") return { dir: "", items: [] };
+        if (cmd === "soundfonts_list" || cmd === "sound_packs_list") return { dir: "", items: [] };
         if (cmd === "sample_market_providers") return [
           { id: "openverse", label: "Openverse", requires_key: false, kinds: ["loop", "drum_one_shot"], license: "Aggregated per result.", search: true, download: true, available: true, reason: null, default_search: true },
         ];
@@ -484,6 +573,7 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
           snapshot.dsl_source = args.source;
           return markDirty();
         }
+        if (cmd === "begin_mixer_touch" || cmd === "update_mixer_touch") return;
         if (cmd === "update_track_mix") {
           const mix = snapshot.project.tracks[args.trackIndex]?.mix;
           if (mix) {
@@ -500,11 +590,17 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
           snapshot.project.tracks[args.trackIndex].mix.solo = args.solo;
           return markDirty();
         }
-        if (cmd === "add_track") {
+        if (cmd === "add_track" || cmd === "add_instrument_track") {
+          if (cmd === "add_instrument_track") {
+            snapshot.project.presets.push({
+              name: args.presetName, source: args.source, plugin: args.plugin, program: args.program,
+              patch: null, file: null, root_note: null, extends: null, params: [], effects: [],
+            });
+          }
           snapshot.project.tracks.push({
-            name: args.name,
+            name: args.trackName ?? args.name,
             instrument: { category: args.instrumentCategory, name: args.instrumentName },
-            preset: null,
+            preset: args.presetName ?? args.preset,
             engine: null,
             mix: { volume_db: 0, pan: 0, sends: [], mute: false, solo: false },
             effects: [],
@@ -652,6 +748,31 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
           return markDirty();
         }
 
+        if (["duplicate_notes", "move_notes", "remove_notes"].includes(cmd) && args.scope.kind === "pattern") {
+          const pattern = snapshot.project.patterns.find((item) => item.name === args.scope.pattern_name);
+          const events = clone(pattern.events);
+          const refs = cmd === "move_notes" ? args.moves : args.notes;
+          if (refs.some(({ note_index }) => !events[note_index])) throw new Error("Unknown pattern note");
+          if (cmd === "duplicate_notes") {
+            for (const { note_index } of args.notes) {
+              const note = clone(pattern.events[note_index]);
+              note.start_beat += args.offsetBeats;
+              events.push(note);
+            }
+          } else if (cmd === "move_notes") {
+            for (const move of args.moves) {
+              const note = events[move.note_index];
+              note.start_beat = move.new_start_beat;
+              if (move.new_pitch) note.pitch = move.new_pitch;
+            }
+          } else {
+            const removed = new Set(args.notes.map((ref) => ref.note_index));
+            pattern.events = events.filter((_, index) => !removed.has(index));
+            return markDirty();
+          }
+          pattern.events = events.sort((a, b) => a.start_beat - b.start_beat);
+          return markDirty();
+        }
         if (cmd === "add_pattern_note") {
           const pattern = snapshot.project.patterns.find((pattern) => pattern.name === args.patternName);
           if (pattern) {
@@ -677,25 +798,42 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
         if (cmd === "add_effect") {
           const target = effectTarget(args.target);
           const effectType = args.effectType?.startsWith("plugin:") ? { Plugin: args.effectType.slice(7) } : args.effectType === "compressor" ? "Compression" : args.effectType === "stereo_width" ? "StereoWidth" : args.effectType ? args.effectType[0].toUpperCase() + args.effectType.slice(1) : "Reverb";
-          target?.effects.push({ effect_type: effectType, params: [["mix", { Percentage: 35 }]], automation: [] });
+          if (!target) throw new Error("Unknown effect target");
+          target.effects.push({ effect_type: effectType, params: [["mix", { Percentage: 35 }]], automation: [] });
           return markDirty();
         }
         if (cmd === "remove_effect") {
           const target = effectTarget(args.target);
-          target?.effects.splice(args.effectIndex, 1);
+          if (!target?.effects[args.effectIndex]) throw new Error("Unknown effect");
+          target.effects.splice(args.effectIndex, 1);
           return markDirty();
         }
-        if (cmd === "set_effect_param") {
+        if (cmd === "device_presets") return { presets: [], warnings: [], replaced: false };
+        if (cmd === "begin_parameter_gesture") {
+          if (args.expectedStamp !== snapshot.parameter_target_stamp) throw new Error("Stale parameter target");
+          const token = crypto.randomUUID();
+          parameterGestures.add(token);
+          entry.result = token;
+          return token;
+        }
+        if (cmd === "end_owned_undo_gesture") {
+          entry.result = parameterGestures.delete(args.token);
+          return entry.result;
+        }
+        if (cmd === "set_effect_param" || cmd === "set_effect_param_owned") {
+          if (cmd === "set_effect_param_owned" && !parameterGestures.has(args.token)) throw new Error("Missing gesture");
           const target = effectTarget(args.target);
           const effect = target?.effects[args.effectIndex];
-          if (effect) {
-            const existing = effect.params.find(([name]) => name === args.paramName);
-            const value = Number(args.paramValue.replace(/[^0-9.-]/g, ""));
-            const paramValue = Number.isFinite(value) ? { Number: value } : { String: args.paramValue };
-            if (existing) existing[1] = paramValue;
-            else effect.params.push([args.paramName, paramValue]);
-          }
-          return markDirty();
+          if (!effect) throw new Error("Unknown effect");
+          const existing = effect.params.find(([name]) => name === args.paramName);
+          const value = Number(args.paramValue.replace(/[^0-9.-]/g, ""));
+          const paramValue = !Number.isFinite(value) ? { String: args.paramValue }
+            : args.paramValue.endsWith("%") ? { Percentage: value } : { Number: value };
+          if (existing) existing[1] = paramValue;
+          else effect.params.push([args.paramName, paramValue]);
+          const result = markDirty();
+          entry.written = clone(effect.params.find(([name]) => name === args.paramName)[1]);
+          return result;
         }
         if (cmd === "remove_pattern_note") {
           const pattern = snapshot.project.patterns.find((pattern) => pattern.name === args.patternName);
@@ -779,9 +917,14 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
           transport = { playing: true, position_beats: 0, position_seconds: 0, duration_seconds: 96, did_render: true, warnings: [] };
           return clone(transport);
         }
-        if (cmd === "preview_preset") {
+        if (cmd === "resume_audition") {
           auditionActive = true;
-          audition = { preset: args.presetName, status: "ready", ready_ms: 12, instances: 0, loads: 0, error: null };
+          audition.paused = false;
+          return { ...clone(transport), audition: clone(audition), audition_active: true };
+        }
+        if (cmd === "preview_preset") {
+          auditionActive = !args.startPaused;
+          audition = { preset: args.presetName, paused: args.startPaused, position_seconds: 0, status: "ready", ready_ms: 12, instances: 0, loads: 0, error: null };
           return null;
         }
         if (cmd === "preview_pattern") {
@@ -794,10 +937,18 @@ export async function installTauriMock(page, initialSnapshot = createSmokeSnapsh
           return null;
         }
 
-        return clone(snapshot);
+        entry.unexpected = true;
+        throw new Error(`Unexpected Tauri command: ${cmd}`);
       },
     };
-  }, initialSnapshot);
+  }, { initialSnapshot, profile, presetLoad, deviceCatalog: DEVICE_CATALOG });
+}
+
+// A component may handle a rejected request and leave the rest of the UI working.
+export async function assertNoUnexpectedInvokes(page) {
+  const unknown = await page.evaluate(() => window.__OCP_INVOKES__
+    .filter((entry) => entry.unexpected).map((entry) => entry.cmd));
+  if (unknown.length) throw new Error(`Unexpected Tauri commands: ${[...new Set(unknown)].join(", ")}`);
 }
 
 export async function invokeCommands(page) {
