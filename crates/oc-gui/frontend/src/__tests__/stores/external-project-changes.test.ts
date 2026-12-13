@@ -644,11 +644,12 @@ describe("playback across external document replacement", () => {
     expect(recordStore.report()).toBeNull();
   });
 
-  it.each(["start", "arm", "quantise", "overdub"])("ignores old %s during a new arm request", async action => {
+  it.each(["start", "arm", "quantise", "overdub"])("keeps a new arm request active through a late %s reply", async action => {
     let finish!: () => void;
+    const settings = { ...recorded.midi, quantise: action === "quantise" ? "eighth" : "off", overdub: action === "overdub" };
     invokeMock.mockImplementationOnce(() => new Promise(resolve => {
       finish = () => resolve(action === "start" || action === "arm"
-        ? { ...playing, record: { ...recorded, recording: true } } : recorded.midi);
+        ? { ...playing, record: { ...recorded, recording: true } } : settings);
     }));
     const pending = action === "start" ? recordStore.start() : action === "arm" ? recordStore.arm("Lead")
       : action === "quantise" ? recordStore.setQuantise("eighth") : recordStore.setOverdub(true);
@@ -659,12 +660,36 @@ describe("playback across external document replacement", () => {
     await pending;
     expect(recordStore.recording()).toBe(false);
     expect(recordStore.midi().target).toBeNull();
+    if (action === "quantise" || action === "overdub") {
+      expect(recordStore.midi()).toEqual({ ...settings, target: null, input: null });
+      expect(calls("get_transport_state")).toHaveLength(0);
+    }
     expect(recordStore.pending()).toBe(true);
     expectReset();
     release({ ...take, record: { ...recorded, armed: "Other" } });
     await arm;
     expect(recordStore.armed()).toBe("Other");
     expect(recordStore.pending()).toBe(false);
+  });
+
+  it.each(["success", "failure"])("respects a newer MIDI setting %s when a confirmation arrives late", async outcome => {
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ ...recorded.midi, quantise: "off" });
+    }));
+    const pending = recordStore.setOverdub(true);
+    replace();
+    const next = { target: "New pattern", quantise: "off", overdub: false, input: "Other keys" } as const;
+    recordStore.adoptRecord({ ...recorded, armed: "Other", midi: next, report: "New take" });
+    if (outcome === "success") invokeMock.mockResolvedValueOnce(next);
+    else invokeMock.mockRejectedValueOnce(new Error("new refusal"));
+    await recordStore.setOverdub(false);
+    finish();
+    await pending;
+    expect(recordStore.midi()).toEqual({ ...next, overdub: outcome === "failure" });
+    expect(recordStore.error()).toBe(outcome === "failure" ? "Error: new refusal" : null);
+    expect(recordStore.armed()).toBe("Other");
+    expect(recordStore.report()).toBe("New take");
   });
 
   it("accepts a pending recording after a same-document edit", async () => {

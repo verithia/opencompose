@@ -93,13 +93,20 @@ createRoot(() => createComputed(on(store.documentIdentity, () => {
   setError(null);
 }, { defer: true })));
 
-async function recordCommand<T>(request: () => Promise<T>, accept: (reply: T) => void): Promise<T | null> {
+async function recordCommand<T>(
+  request: () => Promise<T>,
+  accept: (reply: T) => void,
+  afterReplacement?: (reply: T) => void,
+): Promise<T | null> {
   const generation = store.documentIdentity().generation;
   setPending(true);
   setError(null);
   try {
     const reply = await request();
-    if (generation !== store.documentIdentity().generation) return null;
+    if (generation !== store.documentIdentity().generation) {
+      afterReplacement?.(reply);
+      return null;
+    }
     accept(reply);
     return reply;
   } catch (failure) {
@@ -145,13 +152,23 @@ function stop(): Promise<unknown> {
   });
 }
 
+// Each successful settings reply confirms both session values. A later
+// refusal leaves the last successful change in force.
+let midiRequest = 0;
+let confirmedMidiRequest = 0;
+
 async function updateMidi(quantise: Quantise | null, overdub: boolean | null): Promise<void> {
+  const request = ++midiRequest;
+  const confirm = (next: MidiRecordState, sameDocument: boolean) => {
+    if (!next || typeof next.overdub !== "boolean" || request < confirmedMidiRequest) return;
+    confirmedMidiRequest = request;
+    const settings = sameDocument ? next : { quantise: next.quantise, overdub: next.overdub };
+    setState(current => ({ ...current, midi: { ...current.midi, ...settings } }));
+  };
   await recordCommand(
     () => invoke<MidiRecordState>("set_midi_record_settings", { quantise, overdub }),
-    next => {
-      if (!next || typeof next.overdub !== "boolean") return;
-      setState(current => ({ ...current, midi: { ...current.midi, ...next } }));
-    },
+    next => confirm(next, true),
+    next => confirm(next, false),
   );
 }
 
