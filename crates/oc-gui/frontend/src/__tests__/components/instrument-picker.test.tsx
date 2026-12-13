@@ -136,7 +136,8 @@ it.each([
 it("opens with Tab on a selected placement, returns focus on escape and allows tabbing out", async () => {
   render(() => <><ClipTimeline /><ContextMenuLayer /></>);
   const block = document.querySelector<HTMLButtonElement>('[data-placement="2"]')!;
-  block.focus();
+  fireEvent.click(block);
+  expect(block).toHaveFocus();
   expect(fireEvent.keyDown(block, { key: "Tab", shiftKey: true })).toBe(true);
   expect(fireEvent.keyDown(block, { key: "Tab" })).toBe(false);
   await waitFor(() => expect(combo()).toHaveFocus());

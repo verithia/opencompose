@@ -437,7 +437,13 @@ export function ClipTimeline() {
                   style={{ left: px(p.start * scale()), width: px(Math.max(1, w())), "--clip-ink": p.color || "var(--row-ink)" }}
                   onFocus={() => setFocused(p)}
                   onPointerDown={e => gesture(e, row, p)}
-                  onClick={() => { tabOpener = undefined; store.setSelectedPlacementId(p.id); }}
+                  onClick={e => {
+                    tabOpener = undefined;
+                    store.setSelectedPlacementId(p.id);
+                    // WebKit leaves pointer-clicked buttons unfocused, so
+                    // Tab would otherwise skip the selected placement.
+                    e.currentTarget.focus({ preventScroll: true });
+                  }}
                   onDblClick={() => showClipEditor(p.id)}
                   onKeyDown={e => {
                     // After Escape restores focus, the next Tab leaves the block.
