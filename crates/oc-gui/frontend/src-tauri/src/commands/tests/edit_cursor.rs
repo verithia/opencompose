@@ -686,3 +686,42 @@ fn pending_restart_rejected_after_an_earlier_play_keeps_the_edit_position() {
             .is_some()
     );
 }
+
+#[test]
+fn pending_restart_ignores_the_ready_buffer_of_the_previous_document() {
+    let dir = TempDir::new("restart-stale-ready");
+    let state = state_with_project(LONG, dir.path());
+    let playback = {
+        let mut inner = state.lock_inner();
+        let project = inner.project.clone();
+        inner.audio.preload_project(&project);
+        inner.audio.render_thread.as_ref().unwrap().playback.clone()
+    };
+    wait_until(|| {
+        playback.warm_state.load(Ordering::Acquire) == crate::render_thread::WARM_READY
+            && playback.ready.load(Ordering::Acquire)
+    });
+    // Hold the worker while the edit and Play queue behind the old warm ring.
+    let (entered, release) = barrier(&state);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    seek_inner(20.0, &state).unwrap();
+    update_dsl_inner(SHORT.into(), &mut state.lock_inner()).unwrap();
+    assert_eq!(seconds_of(&state), 4.0);
+    let start = play_inner(&state).unwrap();
+    assert!(playback.ready.load(Ordering::Acquire));
+    assert_ne!(
+        playback.position_requested.load(Ordering::Acquire),
+        playback.position_applied.load(Ordering::Acquire)
+    );
+    let polled = transport_state_inner(&state).unwrap();
+    let paused = pause_inner(&state).unwrap();
+    release.send(()).unwrap();
+    assert!(start.starting && polled.starting && polled.playing);
+    assert_eq!(polled.position_seconds, 0.0);
+    assert_eq!(paused.position_seconds, 4.0);
+    assert!(
+        crate::commands::shared::snapshot(&state.lock_inner())
+            .settled_transport
+            .is_some()
+    );
+}
