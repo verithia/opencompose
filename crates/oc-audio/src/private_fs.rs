@@ -16,6 +16,7 @@ static CONFIG_ROOT: ConfigRoot = ConfigRoot::new();
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -263,6 +264,14 @@ pub fn write_atomic_with(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_atomic_at(path, SystemTime::now(), write)
+}
+
+fn write_atomic_at(
+    path: &Path,
+    now: SystemTime,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("path has no parent directory"))?;
@@ -271,11 +280,17 @@ pub fn write_atomic_with(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("opencompose");
-    let nanos = SystemTime::now()
+    let nanos = now
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    let temporary = parent.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+    // Concurrent saves can share a clock tick. Only the stage identity needs to be unique.
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".{name}.{}.{nanos}.{sequence}.tmp",
+        std::process::id()
+    ));
     write_then_rename(path, &temporary, write)
 }
 
@@ -310,17 +325,6 @@ fn write_then_rename(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn fixture_dir() -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        std::env::temp_dir().join(format!(
-            "opencompose-private-fs-{}-{nanos}",
-            std::process::id()
-        ))
-    }
 
     #[test]
     fn a_test_build_keeps_the_private_directory_out_of_the_operator_home() {
@@ -366,7 +370,8 @@ mod tests {
     #[test]
     fn private_directories_and_files_are_locked_down_and_replaced_atomically() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = fixture_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("config");
         ensure_dir(&dir).unwrap();
         let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
@@ -379,7 +384,57 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         repair_file_mode(&path);
         assert_eq!(mode(&path), 0o600);
-        std::fs::remove_dir_all(&dir).unwrap();
+        temp.close().unwrap();
+    }
+
+    #[test]
+    fn same_tick_writers_publish_complete_files_from_distinct_stages() -> io::Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.yaml");
+        write_atomic(&path, b"old")?;
+
+        write_atomic_at(&path, UNIX_EPOCH, |first| {
+            first.write_all(b"first")?;
+            let second_save = || {
+                write_atomic_at(&path, UNIX_EPOCH, |second| {
+                    second.write_all(b"second save")?;
+                    assert_eq!(std::fs::read(&path)?, b"old");
+                    assert_eq!(std::fs::read_dir(dir.path())?.count(), 3);
+                    Ok(())
+                })
+            };
+            // Joining inside the callback keeps both stages open before either rename.
+            std::thread::scope(|scope| scope.spawn(second_save).join().unwrap())?;
+            assert_eq!(std::fs::read(&path)?, b"second save");
+            first.write_all(b" save")
+        })?;
+        assert_eq!(std::fs::read(&path)?, b"first save");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_same_tick_writer_cleans_only_its_own_stage() -> io::Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.yaml");
+        write_atomic(&path, b"old")?;
+
+        write_atomic_at(&path, UNIX_EPOCH, |first| {
+            first.write_all(b"complete")?;
+            let result = write_atomic_at(&path, UNIX_EPOCH, |second| {
+                second.write_all(b"partial")?;
+                Err(io::ErrorKind::WriteZero.into())
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+            assert_eq!(std::fs::read(&path)?, b"old");
+            assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+            Ok(())
+        })?;
+        assert_eq!(std::fs::read(&path)?, b"complete");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
     }
 
     #[test]
@@ -399,7 +454,8 @@ mod tests {
 
     #[test]
     fn a_failed_write_keeps_the_existing_file() {
-        let dir = fixture_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("config");
         ensure_dir(&dir).unwrap();
         let path = dir.join("ai-providers.yaml");
         write_atomic(&path, b"old").unwrap();
@@ -415,7 +471,6 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
-
-        std::fs::remove_dir_all(&dir).unwrap();
+        temp.close().unwrap();
     }
 }
