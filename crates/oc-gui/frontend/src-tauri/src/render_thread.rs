@@ -563,6 +563,10 @@ impl WorkerReport {
         if self.queued != 0 {
             return None;
         }
+        self.failure_reason()
+    }
+
+    fn failure_reason(&self) -> Option<String> {
         match self.error.as_ref()? {
             WorkerFailure::Interrupted(reason) | WorkerFailure::Other(reason) => {
                 Some(reason.clone())
@@ -3869,16 +3873,22 @@ fn render_loop(
                     resume,
                     end_frame,
                 } => {
-                    if state.project.is_none() {
-                        log::warn!("[render_thread] No project loaded, ignoring Play");
-                        continue;
-                    }
                     // The worker alone advances position_applied, once per Play
                     // or Seek on exit. Later presses may already be queued.
                     let run = playback
                         .position_applied
                         .load(Ordering::Relaxed)
                         .wrapping_add(1);
+                    if state.project.is_none() {
+                        // A queued repair cannot start this rejected request.
+                        // Retain the cause even if the repair wins the next poll.
+                        let mut report = playback.worker_report.lock().unwrap();
+                        if let Some(reason) = report.failure_reason() {
+                            report.interrupted = Some(InterruptedRun { run, reason });
+                        }
+                        log::warn!("[render_thread] No project loaded, ignoring Play");
+                        continue;
+                    }
                     // A preview bound covers this run and is cleared by the next Play.
                     state.play_end_frame = end_frame;
                     state.publish_ends(&playback);
@@ -3943,8 +3953,9 @@ fn render_loop(
                         }
                     };
                     if state.seek_target.unwrap_or(state.render_cursor) != start_frame
-                        && !seek_or_fail(&mut state, &playback, start_frame)
+                        && let Err(error) = state.seek_to(start_frame)
                     {
+                        discard_failed_graph(&mut state, &playback, error, Some(run));
                         continue;
                     }
                     state.start_playing();

@@ -2733,7 +2733,11 @@ impl AudioState {
         self.mark_dirty();
         if self.playback_state == PlaybackState::Playing && self.automatic_preload_allowed() {
             self.preload_project(project);
-            return;
+            // A valid clip document may still require an offline renderer.
+            // Only a queued replacement can take over from the playing graph.
+            if !self.render_dirty {
+                return;
+            }
         }
         if self.playback_state == PlaybackState::Playing {
             // The old document cannot continue playing when a new load is deferred.

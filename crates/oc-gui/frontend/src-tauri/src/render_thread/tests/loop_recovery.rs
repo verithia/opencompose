@@ -34,7 +34,7 @@ fn arm_failed_rewind(handle: &RenderThreadHandle) -> Sender<()> {
     arm_failed_rewind_on(handle, two_lane_project(true))
 }
 
-fn arm_failed_rewind_on(handle: &RenderThreadHandle, project: Project) -> Sender<()> {
+fn play_with_unrewindable_lane(handle: &RenderThreadHandle, project: Project) {
     let playback = &handle.playback;
     handle.send(load(project));
     handle.wait_project_loaded(TIMEOUT).unwrap();
@@ -55,7 +55,11 @@ fn arm_failed_rewind_on(handle: &RenderThreadHandle, project: Project) -> Sender
     handle.send(RenderCommand::SourcesBuilt { epoch: 1, lanes });
     handle.send(play(0));
     consume_first_audible(handle);
+}
 
+fn arm_failed_rewind_on(handle: &RenderThreadHandle, project: Project) -> Sender<()> {
+    play_with_unrewindable_lane(handle, project);
+    let playback = &handle.playback;
     let (reached, resume) = barrier(handle);
     reached.recv_timeout(TIMEOUT).unwrap();
     // Keep the seam beyond the lookahead so only the toggle causes a rewind.
@@ -500,6 +504,113 @@ fn repeated_edits_keep_the_interrupted_run_until_transport_polls() {
         );
         let playing = audio.transport_snapshot(&clock).unwrap();
         assert!(playing.playing && !playing.starting && playing.status.is_none());
+    }
+}
+
+#[test]
+fn unstreamable_clip_edit_stops_running_and_queued_play_until_repaired() {
+    use crate::audio::{AudioState, PlaybackState, streaming_audio_callback};
+
+    fn hold_worker(handle: &RenderThreadHandle) -> Sender<()> {
+        let (held, resume) = barrier(handle);
+        held.recv_timeout(TIMEOUT).unwrap();
+        resume
+    }
+
+    let source = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip c\n  - lead | preset: p\n    C4 w\n@track t\n  clip: c [0 - 16]";
+    let project = oc_dsl::authored::parse(source).unwrap().lower().unwrap();
+    let unsupported =
+        oc_dsl::authored::parse(&source.replace("builtin.open_synth", "builtin.unavailable"))
+            .unwrap()
+            .lower()
+            .unwrap();
+    let clock = ProjectClock::new(&project.properties).unwrap();
+    for queued in [false, true] {
+        let mut audio = AudioState::new();
+        audio.sample_rate = 8000;
+        // Drive the real callback directly, with no device or other consumer.
+        audio.streaming_active = true;
+        audio.set_automatic_preload(true);
+        let handle = RenderThreadHandle::spawn(8000);
+        exact_seek_preroll(&handle);
+        audio.render_thread = Some(handle);
+        let pending = queued.then(|| hold_worker(audio.render_thread.as_ref().unwrap()));
+        audio.play(&project, &mut Default::default()).unwrap();
+        let handle = audio.render_thread.as_ref().unwrap();
+        let resume = if let Some(release) = pending {
+            release
+        } else {
+            consume_first_audible(handle);
+            consume_first_audible(handle);
+            let release = hold_worker(handle);
+            assert!(!audio.transport_snapshot(&clock).unwrap().starting);
+            assert!(audio.timeline_cursor_frame() > 0);
+            release
+        };
+        let frame = audio.timeline_cursor_frame();
+        audio.refresh_clip_graph(&unsupported);
+        assert!(audio.render_dirty);
+        assert_eq!(audio.playback_state, PlaybackState::Paused);
+        let handle = audio.render_thread.as_ref().unwrap();
+        assert!(handle.playback.output_suspended.load(Ordering::Acquire));
+        let mut output = [1.0; 256];
+        streaming_audio_callback(&mut output, &handle.playback);
+        assert_eq!(output, [0.0; 256]);
+        let (paused, release) = barrier(handle);
+        resume.send(()).unwrap();
+        paused.recv_timeout(TIMEOUT).unwrap();
+        assert!(!handle.playback.active.load(Ordering::Acquire));
+        release.send(()).unwrap();
+        let stopped = audio.transport_snapshot(&clock).unwrap();
+        assert!(!stopped.playing && !stopped.starting);
+        assert_eq!(audio.timeline_cursor_frame(), frame);
+        assert!(audio.play(&unsupported, &mut Default::default()).is_err());
+        let repaired = seek_callback_fixture();
+        audio.refresh_clip_graph(&repaired);
+        audio.play(&repaired, &mut Default::default()).unwrap();
+        assert_eq!(
+            consume_first_audible(audio.render_thread.as_ref().unwrap()),
+            expected_seek_block(frame)
+        );
+    }
+}
+
+#[test]
+fn a_repaired_project_does_not_hide_a_rejected_play() {
+    for failed_seek in [false, true] {
+        let handle = RenderThreadHandle::spawn(8000);
+        if failed_seek {
+            play_with_unrewindable_lane(&handle, two_lane_project(true));
+            handle.send(RenderCommand::Pause);
+        }
+        let (held, resume) = barrier(&handle);
+        held.recv_timeout(TIMEOUT).unwrap();
+        if !failed_seek {
+            let mut invalid = tone_project();
+            invalid.properties.tempo = 0.0;
+            handle.send(load(invalid));
+        }
+        handle.send(play(0));
+        let request = handle.playback.position_requested.load(Ordering::Acquire);
+        let (rejected, retry) = barrier(&handle);
+        handle.send(load(seek_callback_fixture()));
+        resume.send(()).unwrap();
+        rejected.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(
+            handle.playback.position_applied.load(Ordering::Acquire),
+            request
+        );
+        assert_ne!(
+            handle.playback.play_applied.load(Ordering::Acquire),
+            request
+        );
+        assert_eq!(handle.poll_transport_error(Some(request)), None);
+        retry.send(()).unwrap();
+        handle.wait_project_loaded(TIMEOUT).unwrap();
+        assert_eq!(handle.load_error(), None);
+        assert!(handle.poll_transport_error(Some(request)).is_some());
+        assert_eq!(handle.poll_transport_error(Some(request)), None);
+        check_recovered_audio(&handle);
     }
 }
 
