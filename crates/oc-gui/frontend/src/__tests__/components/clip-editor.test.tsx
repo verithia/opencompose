@@ -481,6 +481,42 @@ function drumsBoard() {
   return { grid, key };
 }
 
+it("discards unsent note fields only when Save As publishes the new path", async () => {
+  render(() => <ClipEditor />);
+  const generation = store.documentIdentity().generation;
+  enter("Velocity", "99");
+  const saved = { path: "/copy.ocp", revision: 1, save_epoch: 6, snapshot: null };
+  invokeMock.mockResolvedValueOnce({ ...saved, published: false });
+  expect(await store.saveFile(saved.path)).toBe(false);
+  expect(screen.getByLabelText("Velocity")).toHaveValue(99);
+  invokeMock.mockResolvedValueOnce({ ...saved, published: true });
+  expect(await store.saveFile(saved.path)).toBe(true);
+  expect(store.documentIdentity().generation).toBe(generation);
+  expect(store.documentRevision()).toBe(1);
+  expect(screen.getByLabelText("Velocity")).toHaveValue(75);
+  expect(button(/^Apply$/)).toBeDisabled();
+  expect(edits()).toEqual([]);
+});
+
+it("cancels a held pad drag when Save As changes only the path", async () => {
+  render(() => <ClipEditor />);
+  const { key, grid } = drumsBoard();
+  const release = { pointerId: 7, clientX: 210, clientY: 30 };
+  fireEvent.pointerDown(key, { button: 0, pointerId: 7, clientX: 10, clientY: 10 });
+  fireEvent.pointerMove(window, release);
+  expect(grid.querySelector(".ce-ghost")).toBeTruthy();
+  invokeMock.mockResolvedValueOnce({ published: true, path: "/copy.ocp", revision: 1, save_epoch: 6, snapshot: null });
+  expect(await store.saveFile("/copy.ocp")).toBe(true);
+  fireEvent.pointerUp(window, release);
+  expect(edits()).toEqual([]);
+  expect(grid.querySelector(".ce-ghost")).toBeNull();
+  const next = { ...fixture(2), file_path: "/copy.ocp", save_epoch: 6 };
+  invokeMock.mockResolvedValueOnce(next);
+  fireEvent.keyDown(key, { key: "ArrowDown" });
+  expect(edits()[0].base.save_epoch).toBe(6);
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
+
 it("previews a pad drag and commits only the final release, or nothing outside the roll", async () => {
   render(() => <ClipEditor />);
   const { key, grid } = drumsBoard();

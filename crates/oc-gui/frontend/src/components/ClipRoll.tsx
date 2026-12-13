@@ -92,7 +92,10 @@ export function ClipRoll(props: Props) {
   // generation after the snapshot and must also release the old edit lock.
   const blocked = () => pending() === store.documentIdentity().generation || !!store.dslDraft() || store.documentLoadPending;
   const context = createMemo(() => ({
-    generation: store.documentIdentity().generation, revision: store.documentRevision(), placement: props.placement,
+    // A published Save As can change only the path. Retire the old fields
+    // and pointer gesture before scopedEdit reads the new publication epoch.
+    generation: store.documentIdentity().generation, path: store.filePath(), revision: store.documentRevision(),
+    placement: props.placement,
     part: props.part, scope: props.scope, note: selected(), draft: store.dslDraft(), division: gridDivision(),
   }));
   let viewport!: HTMLDivElement;
