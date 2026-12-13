@@ -326,11 +326,18 @@ fn resample_slice(
     // prefix-only table would recompute most of them on every cycle.
     // Group the same phases across cycles, retaining the exact absolute
     // position calculation even for windows starting partway through one.
+    // At integer downsampling ratios a cycle is only one frame. Poll
+    // preemption by work completed, independent of the phase period.
+    let mut until_poll = 0;
     for stripe in (0..phases).step_by(PHASE_STRIPE) {
         let width = PHASE_STRIPE.min(phases - stripe);
         for base in (stripe..frames.len()).step_by(period) {
-            cancellation.check()?;
             let count = width.min(frames.len() - base);
+            if until_poll < count {
+                cancellation.check()?;
+                until_poll = PHASE_STRIPE;
+            }
+            until_poll -= count;
             for (offset, (key, weights)) in slots[..count].iter_mut().enumerate() {
                 let index = base + offset;
                 let frame = frames.start + index;
@@ -668,6 +675,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn integer_downsampling_checks_demand_in_bounded_batches() {
+        let calls = std::cell::Cell::new(0usize);
+        let dropped = std::sync::atomic::AtomicBool::new(false);
+        let preempted = || {
+            calls.set(calls.get() + 1);
+            false
+        };
+        let cancellation = crate::clip_pcm::ClipCancellation::new(&dropped, &preempted);
+        let audio = resample_cancellable(
+            &tone(96000, 400.0, 8192),
+            96000,
+            48000,
+            ResampleQuality::PRESERVED,
+            cancellation,
+        )
+        .unwrap();
+        assert_eq!(audio.len(), 8192);
+        assert!((16..=20).contains(&calls.get()), "{} polls", calls.get());
     }
 
     #[test]
