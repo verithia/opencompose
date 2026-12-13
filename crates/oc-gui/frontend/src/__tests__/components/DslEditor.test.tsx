@@ -163,25 +163,169 @@ it("moves only the selected placement and guards the captured revision", async (
   }));
 });
 
-it.each(["replace", "remove"])("clears a pending move when the target changes (%s)", async action => {
+function twoUses(revision: number) {
+  const snapshot = clipSnapshot(revision);
+  snapshot.authored.project.tracks[0].placements.push({ id: 33, name: "Second" });
+  return snapshot;
+}
+
+function prepareSecondMove() {
   const revision = store.projectRevision + 1;
-  const original = clipSnapshot(revision);
-  original.authored.project.tracks[0].placements.push({ id: 33, name: "Second" });
-  store.applyPreviewSnapshot(original);
+  store.applyPreviewSnapshot(twoUses(revision));
   const view = render(() => <DslEditor />);
-  fireEvent.change(view.container.querySelector("select")!, { target: { value: "33" } });
-  const input = () => view.container.querySelector<HTMLInputElement>(".dsl-clip-tools input")!;
-  fireEvent.input(input(), { target: { value: "4:1" } });
-  expect(input().value).toBe("4:1");
+  const form = view.container.querySelector("form")!;
+  const select = form.querySelector("select")!;
+  const position = form.querySelector("input")!;
+  const move = form.querySelector("button")!;
+  fireEvent.change(select, { target: { value: "33" } });
+  fireEvent.input(position, { target: { value: "4:1" } });
+  expect(move).toBeEnabled();
+  return { view, form, select, position, move, revision };
+}
+
+const moves = () => invokeMock.mock.calls.filter(([command]) => command === "clip_operation");
+
+it("keeps the same placement and keyboard focus across consecutive moves", async () => {
+  const { form, select, position, move, revision } = prepareSecondMove();
+  invokeMock.mockResolvedValueOnce(twoUses(revision + 1));
+  move.focus();
+  fireEvent.click(move);
+  await vi.waitFor(() => expect(position).toBeEnabled());
+  expect(position).toHaveValue("");
+  expect(move).toBeDisabled();
+  expect(select).toHaveValue("33");
+  expect(position).toHaveFocus();
+  expect(moves()).toHaveLength(1);
+
+  fireEvent.input(position, { target: { value: "5:1" } });
+  invokeMock.mockResolvedValueOnce(twoUses(revision + 2));
+  fireEvent.submit(form);
+  await vi.waitFor(() => expect(position).toBeEnabled());
+  expect(position).toHaveFocus();
+  expect(position).toHaveValue("");
+  expect(select).toHaveValue("33");
+  expect(moves()).toEqual([
+    ["clip_operation", { request: { action: "move", placement_id: 33, track_id: 7, start: "4:1", expected_revision: revision } }],
+    ["clip_operation", { request: { action: "move", placement_id: 33, track_id: 7, start: "5:1", expected_revision: revision + 1 } }],
+  ]);
+});
+
+it("keeps the rejected position available for correction without retrying", async () => {
+  const { view, move, position, select } = prepareSecondMove();
+  invokeMock.mockRejectedValueOnce(new Error("Invalid position"));
+  move.focus();
+  fireEvent.click(move);
+  await view.findByRole("alert");
+  expect(position).toHaveFocus();
+  expect(position).toHaveValue("4:1");
+  expect(select).toHaveValue("33");
+  expect(move).toBeEnabled();
+  expect(moves()).toHaveLength(1);
+});
+
+it.each(["replace", "remove", "revision", "select"])("clears a pending position on %s", async action => {
+  const { form, select, position, move, revision } = prepareSecondMove();
   if (action === "replace") {
-    invokeMock.mockImplementation(async command => command === "clip_project" ? { ...original, file_path: "/new.ocp" } : makeSnapshot());
+    invokeMock.mockImplementation(async command => command === "clip_project" ? twoUses(revision) : makeSnapshot());
     await store.openClipFile("/new.ocp");
+  } else if (action === "select") {
+    fireEvent.change(select, { target: { value: "21" } });
+  } else if (action === "revision") {
+    const updated = twoUses(revision + 1);
+    updated.authored.project.tracks[0].placements.unshift({ id: 42, name: "Second" });
+    store.applyPreviewSnapshot(updated);
   } else {
     store.applyPreviewSnapshot(clipSnapshot(revision + 1));
   }
-  expect(input().value).toBe("");
-  fireEvent.submit(view.container.querySelector("form")!);
-  expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("clip_operation");
+  const target = action === "revision" ? 33 : 21;
+  expect(select).toHaveValue(String(target));
+  expect(position).toHaveValue("");
+  expect(move).toBeDisabled();
+  fireEvent.submit(form);
+  expect(moves()).toHaveLength(0);
+
+  // A select can display the first option even with a stale internal pick.
+  const expected = store.documentRevision();
+  invokeMock.mockResolvedValueOnce(action === "remove" ? clipSnapshot(expected + 1) : twoUses(expected + 1));
+  fireEvent.input(position, { target: { value: "5:1" } });
+  fireEvent.submit(form);
+  expect(moves()).toEqual([["clip_operation", {
+    request: { action: "move", placement_id: target, track_id: 7, start: "5:1", expected_revision: expected },
+  }]]);
+  await vi.waitFor(() => expect(position).toBeEnabled());
+});
+
+function pendingMove() {
+  const controls = prepareSecondMove();
+  let finish!: (snapshot: ReturnType<typeof twoUses>) => void;
+  let fail!: () => void;
+  invokeMock.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    finish = resolve;
+    fail = () => reject(new Error("Invalid position"));
+  }));
+  controls.move.focus();
+  fireEvent.click(controls.move);
+  expect(controls.move).toBeDisabled();
+  return { ...controls, finish, fail };
+}
+
+it.each(["source", "draft", "modal", "panel"])("respects a new action during a move (%s)", async action => {
+  const { view, position, form, revision, finish } = pendingMove();
+  fireEvent.submit(form);
+  const source = view.container.querySelector("textarea")!;
+  if (action === "source" || action === "draft") {
+    source.focus();
+    if (action === "draft") fireEvent.input(source, { target: { value: "new draft" } });
+  } else if (action === "modal") {
+    render(() => <div role="dialog" aria-modal="true" />);
+  } else {
+    view.unmount();
+  }
+  const focused = document.activeElement;
+  finish(twoUses(revision + 1));
+  await vi.waitFor(() => expect(store.documentRevision()).toBe(revision + 1));
+  expect(moves()).toHaveLength(1);
+  expect(document.activeElement).toBe(focused);
+  expect(position).not.toHaveFocus();
+  if (action === "draft") {
+    expect(source).toHaveValue("new draft");
+    expect(position).toBeDisabled();
+    expect(store.staleDraft()).toBe(true);
+  }
+});
+
+it.each(["move", "error"])("ignores a delayed %s when a replacement reuses the IDs and revision", async reply => {
+  const { position, select, revision, view, finish, fail } = pendingMove();
+  const replacement = { ...twoUses(revision), dsl_source: "replacement" };
+  invokeMock.mockImplementation(async command => command === "clip_project" ? replacement : makeSnapshot());
+  expect(await store.openClipFile("/new.ocp")).toBe(true);
+  if (reply === "move") finish(twoUses(revision + 1));
+  else fail();
+  await vi.waitFor(() => expect(position).toBeEnabled());
+  expect(view.queryByRole("alert")).toBeNull();
+  expect(store.dslSource()).toBe("replacement");
+  expect(store.documentRevision()).toBe(revision);
+  expect(select).toHaveValue("21");
+  expect(position).toHaveValue("");
+  expect(position).not.toHaveFocus();
+});
+
+it("keeps a newer revision in control when a move reply is stale", async () => {
+  const { position, revision, finish } = pendingMove();
+  store.applyPreviewSnapshot(twoUses(revision + 2));
+  finish(twoUses(revision + 1));
+  await vi.waitFor(() => expect(position).toBeEnabled());
+  expect(store.documentRevision()).toBe(revision + 2);
+  expect(position).not.toHaveFocus();
+});
+
+it("refuses movement during document replacement and at a stale revision", async () => {
+  const { form, revision } = prepareSecondMove();
+  expect(await store.movePlacement(33, 7, "4:1", revision - 1)).toBe(false);
+  const opening = store.openClipFile("/new.ocp");
+  fireEvent.submit(form);
+  await opening;
+  expect(moves()).toHaveLength(0);
 });
 
 function typeClipDraft() {

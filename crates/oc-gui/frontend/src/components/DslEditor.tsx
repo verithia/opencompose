@@ -1,6 +1,7 @@
 import { createSignal, createMemo, createEffect, on, Show, For } from "solid-js";
 import { store } from "../stores/project";
 import { highlightOcp } from "../editor/highlight";
+import { dialogOpen } from "./modalEscape";
 import { useTooltip } from "./Tooltip";
 import { i18n } from "../stores/i18n";
 
@@ -21,35 +22,44 @@ export function DslEditor() {
   const stale = store.staleDraft;
   createEffect(on([store.dslDraft, generation, store.documentRevision], () => setParseError(null)));
 
-  const placements = () => (store.authored()?.project.tracks ?? []).flatMap(track =>
+  let positionRef: HTMLInputElement | undefined;
+  const placements = createMemo(() => (store.authored()?.project.tracks ?? []).flatMap(track =>
     track.placements.map(placement => ({ id: placement.id, track: track.id,
-      label: track.name + " / " + (placement.name || "#" + placement.id) })));
+      label: track.name + " / " + (placement.name || "#" + placement.id) }))));
   const [selected, setSelected] = createSignal<number>();
   const selectedItem = () => placements().find(entry => entry.id === selected());
   const [motion, setMotion] = createSignal<{ start: string; id: number; track: number; revision: number; generation: number }>();
   // A position typed for one use must never migrate to another placement,
   // even when the newly opened document happens to reuse the same IDs.
-  createEffect(on([generation, store.documentRevision, store.authored], () => {
+  createEffect(on([generation, store.documentRevision, placements], ([doc, , entries], previous) => {
     setMotion(undefined);
-    setSelected(placements()[0]?.id);
+    if (previous?.[0] !== doc || !selectedItem()) setSelected(entries[0]?.id);
   }));
   const prepareMove = (start: string) => {
     const item = selectedItem();
     setMotion(item && { start, id: item.id, track: item.track, revision: store.documentRevision(), generation: generation() });
   };
-  const move = async () => {
+  const move = async (form: HTMLFormElement) => {
     const item = motion();
     if (dirty() || !item?.start.trim() || applying() || item.generation !== generation()
         || item.revision !== store.documentRevision() || item.id !== selectedItem()?.id) return;
+    // Keep focus on this form while its controls are disabled. A user who
+    // tabs or clicks away during the request owns the next focus target.
+    if (form.contains(document.activeElement)) form.focus({ preventScroll: true });
     setApplying(true);
     try {
-      await store.movePlacement(item.id, item.track, item.start.trim(), item.revision);
+      if (!await store.movePlacement(item.id, item.track, item.start.trim(), item.revision)) return;
       setMotion(undefined);
       setParseError(null);
     } catch (err) {
+      if (motion() !== item || dirty()) return;
       setParseError(String(err));
     } finally {
       setApplying(false);
+    }
+    if (document.activeElement === form && !dialogOpen() && !document.querySelector('[aria-modal="true"], dialog[open]')
+        && !dirty() && generation() === item.generation && selectedItem()?.id === item.id) {
+      positionRef?.focus({ preventScroll: true });
     }
   };
 
@@ -139,12 +149,12 @@ export function DslEditor() {
         {gap => <div class="dsl-clip-tools" role="status">{i18n.t("dsl.unavailable")} {gap().message}</div>}
       </Show>
       <Show when={placements().length > 0}>
-        <form class="dsl-clip-tools" onSubmit={event => { event.preventDefault(); void move(); }}>
+        <form class="dsl-clip-tools" tabIndex={-1} onSubmit={event => { event.preventDefault(); void move(event.currentTarget); }}>
           <select aria-label={i18n.t("dsl.placement")} disabled={dirty() || applying()}
             onChange={event => { setMotion(undefined); setSelected(Number(event.currentTarget.value)); }}>
             <For each={placements()}>{item => <option value={item.id} selected={selected() === item.id}>{item.label}</option>}</For>
           </select>
-          <input aria-label={i18n.t("dsl.start")} placeholder="3:1" value={motion()?.start ?? ""} disabled={dirty() || applying()}
+          <input ref={positionRef} aria-label={i18n.t("dsl.start")} placeholder="3:1" value={motion()?.start ?? ""} disabled={dirty() || applying()}
             onInput={event => prepareMove(event.currentTarget.value)} />
           <button type="submit" class="toolbar-btn text-btn" disabled={dirty() || applying() || !motion()?.start.trim()}>
             {i18n.t("dsl.move")}
