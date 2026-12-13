@@ -4,7 +4,7 @@
  * keeps one request outstanding instead of a queue answered all at once.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { invokeMock, makePattern, makeSnapshot, TRANSPORT_PLAYING, TRANSPORT_STOPPED } from "../setup";
 import type { TransportSnapshot } from "../../types/transport";
 import App from "../../App";
@@ -141,6 +141,31 @@ describe("arrangement display clock", () => {
       expect(display().pixels).toBeCloseTo(4.2 * 24);
     } finally {
       unsubscribe();
+      panelStore.closeBottom();
+    }
+  });
+
+  it("follows the piano roll during a hold without measuring its viewport on every frame", async () => {
+    store.setSelectedPatternName("melody");
+    panelStore.openBottom("pianoroll");
+    try {
+      const grid = container.querySelector<HTMLElement>(".pianoroll-scroll")!;
+      const width = vi.fn(() => 210);
+      Object.defineProperty(grid, "clientWidth", { configurable: true, get: width });
+      read = () => new Promise(() => {});
+      await store.play();
+      width.mockClear();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(grid.scrollLeft).toBe(0);
+      expect(width.mock.calls.length).toBeLessThanOrEqual(1);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(grid.scrollLeft).toBeGreaterThan(0);
+      expect(width.mock.calls.length).toBeLessThanOrEqual(2);
+      grid.scrollLeft = 0;
+      fireEvent.scroll(grid);
+      await vi.advanceTimersByTimeAsync(16);
+      expect(grid.scrollLeft).toBeGreaterThan(0);
+    } finally {
       panelStore.closeBottom();
     }
   });
