@@ -99,6 +99,18 @@ impl Unit {
             },
         }
     }
+
+    /// Read a scalar bearing the unit's canonical write suffix.
+    pub fn parse_suffixed_number(self, text: &str) -> Option<f64> {
+        let suffix = self.definition().write_suffix;
+        if suffix.is_empty() {
+            return None;
+        }
+        text.strip_suffix(suffix)?
+            .parse()
+            .ok()
+            .filter(|n: &f64| n.is_finite())
+    }
 }
 
 /// Every unit definition indexed like `Unit::ALL`.

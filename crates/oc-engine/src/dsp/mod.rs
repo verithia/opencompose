@@ -1562,6 +1562,13 @@ pub(crate) fn typed_builtin_value(
         (E::DynamicEq, name, P::String(target)) if dynamic_eq::channel_param(name) => {
             dynamic_eq::ChannelTarget::from_name(target).map(|target| target.code())
         }
+        (E::DynamicEq, name, P::String(width))
+            if schema_bridge::device_for_effect(effect_type)
+                .and_then(|device| device.param(name))
+                .is_some_and(|param| param.unit == schema::ParamUnit::Octaves) =>
+        {
+            schema::ParamUnit::Octaves.parse_suffixed_number(width)
+        }
         (E::DynamicEq, _, _) => None,
         (E::Reverb, "modulation" | "early_late" | "stereo_width", P::Percentage(percent)) => {
             Some(*percent)

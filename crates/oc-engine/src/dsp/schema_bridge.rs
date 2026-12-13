@@ -455,6 +455,7 @@ fn param_value_in_unit(param: &ParamSchema, value: &ParamValue) -> Option<f64> {
         (ParamUnit::Seconds, ParamValue::Time(seconds)) => Some(*seconds),
         (ParamUnit::Cents, ParamValue::Cents(cents)) => Some(*cents),
         (ParamUnit::Ratio, ParamValue::String(text)) => parse_ratio(text),
+        (ParamUnit::Octaves, ParamValue::String(text)) => param.unit.parse_suffixed_number(text),
         _ => None,
     }
 }
@@ -495,6 +496,29 @@ pub fn validate_static_value(
 mod tests {
     use super::*;
     use oc_dsp::schema::find_device;
+
+    #[test]
+    fn dynamic_eq_bandwidth_accepts_bare_and_octave_values() {
+        let device = find_device("dynamic-eq").unwrap();
+        for value in [
+            ParamValue::Number(1.25),
+            ParamValue::String("1.25oct".into()),
+        ] {
+            assert_eq!(validate_param(device, "band1_width", &value).unwrap(), 1.25);
+            let effect = super::super::try_create_effect(
+                &EffectType::DynamicEq,
+                &[("band1_width".into(), value)],
+                44_100,
+            )
+            .unwrap();
+            assert_eq!(effect.get_param("band1_width"), Some(1.25));
+        }
+        for value in ["1.25st", "-0.1oct", "8.1oct", "NaNoct"] {
+            assert!(
+                validate_param(device, "band1_width", &ParamValue::String(value.into())).is_err()
+            );
+        }
+    }
 
     #[test]
     fn every_dsp_effect_has_a_schema_with_parameters() {

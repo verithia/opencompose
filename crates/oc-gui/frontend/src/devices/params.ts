@@ -69,7 +69,8 @@ export function toParamString(def: DeviceParamDef, value: number): string {
     // The DSL and the DSP use snake_case filter names; labels are display only.
     return option ? normalizeChoice(option) : String(index);
   }
-  const number = trimmed(clamped, def.unit === "Hz" ? 1 : def.unit === "ms" ? 2 : 3);
+  // A positive bandwidth rounded down to zero switches the filter to Q mode.
+  const number = def.unit === "oct" ? String(clamped) : trimmed(clamped, def.unit === "Hz" ? 1 : def.unit === "ms" ? 2 : 3);
   return `${number}${unitDefinition(def.unit).writeSuffix}`;
 }
 
@@ -122,7 +123,11 @@ function paramValueToNumber(value: ParamValue, def: DeviceParamDef): number | nu
       const denominator = Number(ratio[2]);
       if (denominator > EPSILON) return numerator / denominator;
     }
-    const numeric = Number(value.String);
+    const suffix = unitDefinition(def.unit).writeSuffix;
+    const text = def.unit === "oct" && value.String.endsWith(suffix)
+      ? value.String.slice(0, -suffix.length)
+      : value.String;
+    const numeric = Number(text);
     return Number.isFinite(numeric) ? numeric : null;
   }
   return null;

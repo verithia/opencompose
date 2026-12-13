@@ -1479,6 +1479,8 @@ export const zhHant = {
 "device.peq.channel": "頻段聲道",
 "device.peq.type": "頻段類型",
 "device.peq.slope": "截止斜率",
+"device.peq.bandwidth": "頻寬",
+"device.peq.bandwidthHint": "以八度設定頻寬。設為 0 時使用 Q。",
 "device.peq.enable": "啟用頻段",
 "device.peq.bypass": "旁通",
 "device.peq.view": "曲線聲道檢視",

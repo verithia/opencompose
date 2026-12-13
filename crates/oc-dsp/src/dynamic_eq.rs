@@ -10,7 +10,9 @@ use super::biquad::{BiquadCoefficients, FilterType};
 use super::kweight::KWeightChannel;
 use super::oversampler::fir::{FIR_2X_LATENCY, Fir2x};
 use super::oversampler::polyphase::Polyphase2x;
-use oc_device_schema::{DYNAMIC_EQ_CENTER_FREQUENCIES, DYNAMIC_EQ_OUTPUT_GAIN_DB_RANGE};
+use oc_device_schema::{
+    DYNAMIC_EQ_CENTER_FREQUENCIES, DYNAMIC_EQ_MAX_WIDTH_OCTAVES, DYNAMIC_EQ_OUTPUT_GAIN_DB_RANGE,
+};
 
 mod cut_slope;
 use cut_slope::{CutSlope, ExtraSections, FilterState};
@@ -23,9 +25,9 @@ pub const MIN_FREQ: f64 = 20.0;
 pub const MAX_FREQ: f64 = 20_000.0;
 const FILTER_RATE_CEILING: f64 = 0.49;
 /// Lowest band Q.
-pub const MIN_Q: f64 = 0.1;
+pub const MIN_Q: f64 = oc_device_schema::DYNAMIC_EQ_Q_RANGE.0;
 /// Highest band Q.
-pub const MAX_Q: f64 = 20.0;
+pub const MAX_Q: f64 = oc_device_schema::DYNAMIC_EQ_Q_RANGE.1;
 /// Lowest static band gain.
 pub const MIN_GAIN_DB: f64 = -24.0;
 /// Highest static band gain.
@@ -73,16 +75,7 @@ pub enum BandKind {
 impl BandKind {
     /// Map a band-type label to its kind.
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "bell" | "peak" | "peaking" => Some(Self::Bell),
-            "low_shelf" | "lowshelf" => Some(Self::LowShelf),
-            "high_shelf" | "highshelf" => Some(Self::HighShelf),
-            "low_cut" | "lowcut" | "high_pass" => Some(Self::LowCut),
-            "high_cut" | "highcut" | "low_pass" => Some(Self::HighCut),
-            "notch" => Some(Self::Notch),
-            "band_pass" | "bandpass" => Some(Self::BandPass),
-            _ => None,
-        }
+        Self::from_code(oc_device_schema::dynamic_eq_band_code(name)? as f64)
     }
 
     pub(crate) fn from_code(code: f64) -> Option<Self> {
@@ -179,6 +172,8 @@ struct DynamicBand {
     slope: CutSlope,
     freq: f64,
     q: f64,
+    width_octaves: f64,
+    effective_q: f64,
     gain_db: f64,
     dynamic: bool,
     sidechain: bool,
@@ -215,6 +210,8 @@ impl DynamicBand {
             slope: CutSlope::default(),
             freq,
             q: 1.0,
+            width_octaves: 0.0,
+            effective_q: 1.0,
             gain_db: 0.0,
             dynamic: false,
             sidechain: false,
@@ -275,10 +272,23 @@ impl DynamicBand {
         // Retuning keeps the delay and detector states, including when
         // automation supplies a different cutoff at every sample.
         let gain_db = (self.gain_db + self.offset_db).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        self.effective_q = self.q;
+        if self.width_octaves > 0.0
+            && oc_device_schema::dynamic_eq_supports_width(self.kind.code() as usize)
+        {
+            // Account for the bilinear transform's frequency warping at the DSP rate.
+            // https://www.w3.org/TR/audio-eq-cookbook/#biquad-filter-formulae
+            let omega = std::f64::consts::TAU
+                * self.freq.clamp(MIN_FREQ, sample_rate * FILTER_RATE_CEILING)
+                / sample_rate;
+            let inverse_q = 2.0
+                * (0.5 * std::f64::consts::LN_2 * self.width_octaves * omega / omega.sin()).sinh();
+            self.effective_q = inverse_q.recip().clamp(MIN_Q, MAX_Q);
+        }
         (self.coefficients, self.extra_sections) = ExtraSections::design(
             self.kind.filter_type(),
             self.freq,
-            self.q,
+            self.effective_q,
             gain_db,
             sample_rate,
             self.slope,
@@ -360,6 +370,14 @@ impl DynamicBand {
                 }
                 false
             }
+            "width" => {
+                let width = value.clamp(0.0, DYNAMIC_EQ_MAX_WIDTH_OCTAVES);
+                if width == self.width_octaves {
+                    return false;
+                }
+                self.width_octaves = width;
+                true
+            }
             "gain" => {
                 let gain = value.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
                 if gain != self.gain_db {
@@ -434,6 +452,7 @@ impl DynamicBand {
             "slope" => Some(self.slope.parameter()),
             "freq" => Some(self.freq),
             "q" => Some(self.q),
+            "width" => Some(self.width_octaves),
             "gain" => Some(self.gain_db),
             "dynamic" => Some(if self.dynamic { 1.0 } else { 0.0 }),
             "sidechain" => Some(if self.sidechain { 1.0 } else { 0.0 }),
@@ -553,7 +572,7 @@ impl DynamicBand {
                 self.target = BiquadCoefficients::design_with_ceiling(
                     self.kind.filter_type(),
                     self.freq,
-                    self.q,
+                    self.effective_q,
                     total,
                     sample_rate,
                     FILTER_RATE_CEILING,
@@ -2000,5 +2019,56 @@ mod tests {
             frames as f64 / SR as f64 / elapsed,
             elapsed * 1e9 / frames as f64
         );
+    }
+
+    #[test]
+    fn octave_bandwidth_matches_rate_specific_q_in_the_rendered_audio() {
+        for (rate, mode, q) in [
+            (44_100, "project", 0.534_296_462_164_030_8),
+            (48_000, "project", 0.614_248_865_803_904),
+            (44_100, "oversample", 0.955_479_589_666_519_7),
+            (48_000, "oversample_fir", 0.980_115_453_393_742_5),
+        ] {
+            for kind in [BandKind::Bell, BandKind::Notch, BandKind::BandPass] {
+                let build = || {
+                    let mut eq = DynamicEq::new(rate);
+                    if mode != "project" {
+                        eq.set_param(mode, 1.0);
+                    }
+                    for (name, value) in [
+                        ("band1_enabled", 1.0),
+                        ("band1_q", 2.0),
+                        ("band1_type", kind.code()),
+                        ("band1_freq", 13_000.0),
+                        ("band1_gain", 6.0),
+                        ("band1_dynamic", 1.0),
+                    ] {
+                        eq.set_param(name, value);
+                    }
+                    eq
+                };
+                let mut width = build();
+                let mut reference = build();
+                width.set_param("band1_width", 1.25);
+                reference.set_param("band1_q", q);
+                let signal: Vec<f32> = (0..4096)
+                    .map(|sample| (sample as f64 * 0.325).sin() as f32 * 0.25)
+                    .collect();
+                let mut actual = signal.clone();
+                let mut expected = signal.clone();
+                width.process(&mut actual, rate);
+                reference.process(&mut expected, rate);
+                assert_ne!(actual, signal);
+                assert_eq!(actual, expected, "{rate} {mode} {kind:?}");
+
+                width.reset();
+                width.set_param("band1_width", 0.0);
+                let mut bypass_width = signal.clone();
+                let mut fallback_q = signal;
+                width.process(&mut bypass_width, rate);
+                build().process(&mut fallback_q, rate);
+                assert_eq!(bypass_width, fallback_q);
+            }
+        }
     }
 }

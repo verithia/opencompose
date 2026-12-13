@@ -195,6 +195,13 @@ Dynamic EQ (`dynamic_eq`) has twelve identical band slots plus dedicated cuts.
   `right`), `type` (`bell`, `low_shelf`, `high_shelf`, `low_cut`, `high_cut`,
   `notch`, `band_pass`), `freq`, `q` and `gain`. It can also set `dynamic`,
   `threshold`, `range`, `attack`, `release` and `sidechain`.
+- Bell, notch and band-pass bands can use a bandwidth in octaves, for
+  example `band1_width=1.25oct` or `band1_width=1.25`. Zero (the default) uses
+  Q. A positive width up to 8 octaves derives Q at the actual processing
+  rate, including oversampling, within the device's Q range of 0.1 to 20.
+  In a clip document, omit the same band's explicit Q when setting a positive
+  width. Older scores with both settings keep Q as the fallback when width
+  returns to zero.
 - One sidechain source feeds every band that turns on its `sidechain`
   switch. The band's `channel` picks the component it processes.
 - The cuts have `low_cut_enabled`, `low_cut_freq` and `low_cut_q`, and the same

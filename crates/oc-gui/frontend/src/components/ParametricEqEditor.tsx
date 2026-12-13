@@ -21,16 +21,18 @@ import {
   parseChannel,
   parseShape,
   responseCurve,
+  shapeUsesBandwidth,
   shapeUsesGain,
   spectrumBandCenter,
   spectrumDisplayDb,
 } from "../devices/parametricEq";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
+import { audioIoStore } from "../stores/audioIo";
 import { meterSnapshot, selectNodeMeter } from "../stores/meters";
 import { acquireSpectrum } from "../stores/spectrum";
 
-const CURVE_SAMPLE_RATE = 48000;
+const DEFAULT_CURVE_SAMPLE_RATE = 48000;
 const VIEW_WIDTH = 460;
 const VIEW_HEIGHT = 260;
 const PLOT = { left: 44, top: 14, width: 404, height: 206 };
@@ -108,7 +110,7 @@ export function ParametricEqEditor(props: {
   const [draft, setDraft] = createSignal<Draft | null>(null);
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [hoveredId, setHoveredId] = createSignal<string | null>(null);
-  const [wheelValues, setWheelValues] = createSignal<Record<string, number>>({});
+  const [wheelValues, setWheelValues] = createSignal<Record<string, { field: "q" | "width"; value: number }>>({});
   const [view, setView] = createSignal<ChannelView>("all");
   const [spectrumOn, setSpectrumOn] = createSignal(false);
   let releaseSpectrum: (() => void) | null = null;
@@ -146,13 +148,14 @@ export function ParametricEqEditor(props: {
       const label = typeDef?.options?.[typeIndex] ?? (slot.cut ? cutLabel(slot.id) : "Bell");
       const channelDef = def(`${slot.id}_channel`);
       const slopeDef = def(`${slot.id}_slope`);
-      const pendingQ = wheelValues()[slot.id];
+      const pending = wheelValues()[slot.id];
       const band: ParametricBand = {
         id: slot.id,
         cut: slot.cut,
         shape: parseShape(label) ?? (slot.cut ? (slot.id as ParametricShape) : "bell"),
         freq: read(def(`${slot.id}_freq`), 1000),
-        q: pendingQ ?? read(def(`${slot.id}_q`), 0.707),
+        q: pending?.field === "q" ? pending.value : read(def(`${slot.id}_q`), 0.707),
+        widthOctaves: pending?.field === "width" ? pending.value : read(def(`${slot.id}_width`), 0),
         cutSections: slopeDef ? Math.round(clampParam(slopeDef, read(slopeDef, 0))) + 1 : 1,
         gainDb: read(def(`${slot.id}_gain`), 0),
         enabled: read(def(`${slot.id}_enabled`), 0) >= 0.5,
@@ -181,7 +184,10 @@ export function ParametricEqEditor(props: {
     if (read(def("oversample_fir"), 0) >= 0.5) return "fir";
     return read(def("oversample"), 0) >= 0.5 ? "polyphase" : "off";
   };
-  const curveSampleRate = () => oversampling() === "off" ? CURVE_SAMPLE_RATE : CURVE_SAMPLE_RATE * 2;
+  const curveSampleRate = () => {
+    const rate = audioIoStore.rateValue() ?? DEFAULT_CURVE_SAMPLE_RATE;
+    return oversampling() === "off" ? rate : rate * 2;
+  };
   function plotResponse(source: ParametricBand[], dynamicRange = false) {
     const gain = outputGain();
     const points = responseCurve(source, 256, curveSampleRate(), view(), dynamicRange);
@@ -370,7 +376,10 @@ export function ParametricEqEditor(props: {
 
   function resetBand(band: ParametricBand) {
     const values: [string, string][] = [];
-    for (const field of ["freq", "gain", "q", ...(band.dynamic ? ["range"] : [])]) {
+    const fields = ["freq", "gain", "q"];
+    if (band.widthOctaves) fields.push("width");
+    if (band.dynamic) fields.push("range");
+    for (const field of fields) {
       const parameter = def(`${band.id}_${field}`);
       if (parameter) values.push([field, String(parameter.default)]);
     }
@@ -471,14 +480,18 @@ export function ParametricEqEditor(props: {
     if (!wheelOwners.has(band.id)) wheelOwners.set(band.id, captureTarget());
     event.preventDefault();
     setSelectedId(band.id);
-    const qDef = def(`${band.id}_q`);
-    const factor = Math.exp(-event.deltaY * 0.0015);
-    const current = wheelValues()[band.id] ?? band.q;
-    const q = roundTo(
-      clamp(current * factor, qDef?.min ?? 0.1, qDef?.max ?? 20),
-      0.01,
-    );
-    setWheelValues((previous) => ({ ...previous, [band.id]: q }));
+    const width = band.widthOctaves ?? 0;
+    const field = width > 0 && shapeUsesBandwidth(band.shape) ? "width" : "q";
+    const parameter = def(`${band.id}_${field}`);
+    if (!parameter) return;
+    const factor = Math.exp(event.deltaY * (field === "width" ? 0.0015 : -0.0015));
+    const current = field === "width" ? width : band.q;
+    // Zero is the explicit switch to Q. A wheel gesture stays in width mode,
+    // even for narrow widths and wheel deltas large enough to underflow.
+    const value = field === "width"
+      ? clamp(current * factor, Number.MIN_VALUE, parameter.max)
+      : roundTo(clamp(current * factor, parameter.min, parameter.max), 0.01);
+    setWheelValues((previous) => ({ ...previous, [band.id]: { field, value } }));
     const existing = wheelTimers.get(band.id);
     if (existing) clearTimeout(existing);
     wheelTimers.set(
@@ -498,14 +511,14 @@ export function ParametricEqEditor(props: {
     }
     const owner = wheelOwners.get(id);
     wheelOwners.delete(id);
-    const value = wheelValues()[id];
-    if (value === undefined) return;
+    const edit = wheelValues()[id];
+    if (!edit) return;
     setWheelValues((previous) => {
       const next = { ...previous };
       delete next[id];
       return next;
     });
-    if (owner) void commit(id, [["q", String(value)]], owner);
+    if (owner) void commit(id, [[edit.field, String(edit.value)]], owner);
   }
 
   function onNodeKeyDown(band: ParametricBand, event: KeyboardEvent) {
@@ -1025,7 +1038,12 @@ export function ParametricEqEditor(props: {
             <div class="peq-fields">
               {numberField("freq", 1, band())}
               {numberField("gain", 0.1, band())}
-              {numberField("q", 0.01, band())}
+              <Show when={!band().widthOctaves || !shapeUsesBandwidth(band().shape)}>
+                {numberField("q", 0.01, band())}
+              </Show>
+              <Show when={shapeUsesBandwidth(band().shape)}>
+                {numberField("width", "any", band())}
+              </Show>
               <Show when={band().dynamic}>
                 {numberField("threshold", 0.1, band())}
                 {numberField("range", 0.1, band())}
@@ -1060,15 +1078,17 @@ export function ParametricEqEditor(props: {
     </div>
   );
 
-  function numberField(suffix: string, step: number, band?: ParametricBand) {
+  function numberField(suffix: string, step: number | "any", band?: ParametricBand) {
     const id = band?.id ?? "";
     const key = id ? `${id}_${suffix}` : suffix;
     const parameter = () => def(key);
     return (
       <Show when={parameter()}>
         {(entry) => (
-          <label class="peq-field">
-            <span class="peq-field-name">{band ? entry().name : i18n.t("device.peq.outputGain")}</span>
+          <label class="peq-field" title={suffix === "width" ? i18n.t("device.peq.bandwidthHint") : undefined}>
+            <span class="peq-field-name">
+              {suffix === "width" ? i18n.t("device.peq.bandwidth") : band ? entry().name : i18n.t("device.peq.outputGain")}
+            </span>
             <input
               type="number"
               class="peq-input"
@@ -1102,15 +1122,18 @@ export function ParametricEqEditor(props: {
       ? band.freq
       : suffix === "q"
         ? band.q
-        : suffix === "gain"
-          ? band.gainDb
-          : suffix === "range"
-            ? band.rangeDb
-            : read(parameter, 0);
+        : suffix === "width"
+          ? band.widthOctaves ?? 0
+          : suffix === "gain"
+            ? band.gainDb
+            : suffix === "range"
+              ? band.rangeDb
+              : read(parameter, 0);
     return formatFieldNumber(value, suffix);
   }
 
   function formatFieldNumber(value: number, suffix: string): string {
+    if (suffix === "width") return String(value);
     const decimals = suffix === "attack" || suffix === "release" ? 2 : 3;
     return String(Number(value.toFixed(decimals)));
   }

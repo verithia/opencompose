@@ -4484,6 +4484,7 @@ enum DynamicEqField {
     Channel,
     Frequency,
     Q,
+    Width,
     Gain,
     OutputGain,
     Threshold,
@@ -4524,6 +4525,7 @@ fn dynamic_eq_field(name: &str) -> Option<DynamicEqField> {
         "channel" => Some(DynamicEqField::Channel),
         "freq" => Some(DynamicEqField::Frequency),
         "q" => Some(DynamicEqField::Q),
+        "width" => Some(DynamicEqField::Width),
         "gain" => Some(DynamicEqField::Gain),
         "threshold" => Some(DynamicEqField::Threshold),
         "range" => Some(DynamicEqField::Range),
@@ -4531,28 +4533,6 @@ fn dynamic_eq_field(name: &str) -> Option<DynamicEqField> {
         "release" => Some(DynamicEqField::Release),
         _ => None,
     }
-}
-
-fn dynamic_eq_band_kind(name: &str) -> bool {
-    matches!(
-        name,
-        "bell"
-            | "peak"
-            | "peaking"
-            | "low_shelf"
-            | "lowshelf"
-            | "high_shelf"
-            | "highshelf"
-            | "low_cut"
-            | "lowcut"
-            | "high_pass"
-            | "band_pass"
-            | "bandpass"
-            | "high_cut"
-            | "highcut"
-            | "low_pass"
-            | "notch"
-    )
 }
 
 fn dynamic_eq_channel(name: &str) -> bool {
@@ -4592,7 +4572,8 @@ fn validate_dynamic_eq(params: &[(String, ParamValue)], errors: &mut Vec<Validat
                 }
             }
             DynamicEqField::BandType => match value {
-                ParamValue::String(kind) if dynamic_eq_band_kind(kind) => {}
+                ParamValue::String(kind)
+                    if oc_device_schema::dynamic_eq_band_code(kind).is_some() => {}
                 _ => invalid(errors),
             },
             DynamicEqField::Slope => {
@@ -4629,7 +4610,28 @@ fn validate_dynamic_eq(params: &[(String, ParamValue)], errors: &mut Vec<Validat
             }
             DynamicEqField::Q => {
                 if let Some(number) = unit_number(value, Unit::Number) {
-                    validate_finite_range(&field_name, number, 0.1, 20.0, errors);
+                    let (min, max) = oc_device_schema::DYNAMIC_EQ_Q_RANGE;
+                    validate_finite_range(&field_name, number, min, max, errors);
+                } else {
+                    invalid(errors);
+                }
+            }
+            DynamicEqField::Width => {
+                let number = match value {
+                    ParamValue::Number(number) => Some(*number),
+                    ParamValue::String(text) => {
+                        oc_device_schema::ParamUnit::Octaves.parse_suffixed_number(text)
+                    }
+                    _ => None,
+                };
+                if let Some(number) = number {
+                    validate_finite_range(
+                        &field_name,
+                        number,
+                        0.0,
+                        oc_device_schema::DYNAMIC_EQ_MAX_WIDTH_OCTAVES,
+                        errors,
+                    );
                 } else {
                     invalid(errors);
                 }
@@ -6709,6 +6711,11 @@ mod tests {
         )
         .unwrap();
         assert!(validate(&seventh).is_ok());
+        let width = crate::parse(
+            "@project\n@master\n  effects:\n    - dynamic_eq: band1_q=2, band1_width=1.25oct, band2_width=0\n",
+        )
+        .unwrap();
+        assert!(validate(&width).is_ok());
         let extended = crate::parse(
             "@project\n@bus wet\n  routes: [master]\n  effects:\n    - dynamic_eq: band12_enabled=true, band12_type=high_cut, band12_q=1\n  automation: fx1.band12_freq {1:1=12000Hz, 2:1=8000Hz}\n",
         )
@@ -6728,6 +6735,9 @@ mod tests {
             "band1_freq=21kHz",
             "band1_q=0.05",
             "band1_q=21",
+            "band1_width=-0.1oct",
+            "band1_width=8.1oct",
+            "band1_width=1.25st",
             "band1_gain=25dB",
             "band1_gain=-25dB",
             "output_gain=25dB",

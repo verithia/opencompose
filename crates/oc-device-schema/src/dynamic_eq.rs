@@ -14,8 +14,31 @@ const BAND_TYPES: [&str; 7] = [
 ];
 /// Dynamic EQ output trim range in dB.
 pub const DYNAMIC_EQ_OUTPUT_GAIN_DB_RANGE: (f64, f64) = (-24.0, 24.0);
+/// Q bounds for explicit values and values derived from octave bandwidth.
+pub const DYNAMIC_EQ_Q_RANGE: (f64, f64) = (0.1, 20.0);
+/// Maximum octave bandwidth of a bell, notch or band-pass filter.
+pub const DYNAMIC_EQ_MAX_WIDTH_OCTAVES: f64 = 8.0;
 /// Each successive cut slope adds one second-order section.
 pub const DYNAMIC_EQ_CUT_SLOPES: [&str; 4] = ["12 dB/oct", "24 dB/oct", "36 dB/oct", "48 dB/oct"];
+
+/// Resolve DSL band shapes to the catalog order used by Dynamic EQ.
+pub fn dynamic_eq_band_code(label: &str) -> Option<usize> {
+    match label {
+        "bell" | "peak" | "peaking" => Some(0),
+        "low_shelf" | "lowshelf" => Some(1),
+        "high_shelf" | "highshelf" => Some(2),
+        "low_cut" | "lowcut" | "high_pass" => Some(3),
+        "high_cut" | "highcut" | "low_pass" => Some(4),
+        "notch" => Some(5),
+        "band_pass" | "bandpass" => Some(6),
+        _ => None,
+    }
+}
+
+/// Bell, notch and band-pass filters admit an octave bandwidth.
+pub fn dynamic_eq_supports_width(code: usize) -> bool {
+    matches!(code, 0 | 5 | 6)
+}
 
 /// Resolve a cut slope label from the catalog or its DSL spelling.
 pub fn dynamic_eq_cut_slope_code(label: &str) -> Option<usize> {
@@ -76,7 +99,12 @@ macro_rules! define_bands {
                 param(
                     concat!("band", stringify!($band), "_q"),
                     concat!("Band ", stringify!($band), " Q"),
-                    ParamUnit::None, 0.1, 20.0, 1.0, Log,
+                    ParamUnit::None, DYNAMIC_EQ_Q_RANGE.0, DYNAMIC_EQ_Q_RANGE.1, 1.0, Log,
+                ),
+                param(
+                    concat!("band", stringify!($band), "_width"),
+                    concat!("Band ", stringify!($band), " Bandwidth"),
+                    ParamUnit::Octaves, 0.0, DYNAMIC_EQ_MAX_WIDTH_OCTAVES, 0.0, Linear,
                 ),
                 param(
                     concat!("band", stringify!($band), "_gain"),
@@ -148,8 +176,8 @@ macro_rules! define_bands {
                 "low_cut_q",
                 "Low Cut Q",
                 ParamUnit::None,
-                0.1,
-                20.0,
+                DYNAMIC_EQ_Q_RANGE.0,
+                DYNAMIC_EQ_Q_RANGE.1,
                 0.707,
                 Log,
             ),
@@ -168,8 +196,8 @@ macro_rules! define_bands {
                 "high_cut_q",
                 "High Cut Q",
                 ParamUnit::None,
-                0.1,
-                20.0,
+                DYNAMIC_EQ_Q_RANGE.0,
+                DYNAMIC_EQ_Q_RANGE.1,
                 0.707,
                 Log,
             ),

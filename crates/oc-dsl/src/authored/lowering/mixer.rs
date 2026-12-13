@@ -17,6 +17,9 @@ pub(super) fn effects(chain: &[Effect], budget: &mut Budget) -> Result<Vec<score
                 budget.payload(id.len())?;
             }
             budget.payload(e.label.as_ref().map_or(0, String::len))?;
+            if e.invalid_eq_widths().next().is_some() {
+                return Err(LowerError::InvalidProject);
+            }
             let mut attributes = params(&e.attributes, budget)?;
             let mut bypass = false;
             if let Some(i) = attributes.iter().position(|(name, _)| name == "bypass") {
