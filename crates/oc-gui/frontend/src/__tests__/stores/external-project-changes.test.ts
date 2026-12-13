@@ -1,7 +1,8 @@
+import { emit as emitReply } from "@tauri-apps/api/event";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { invokeMock, listenMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
-import { mountExternalProjectChanges, type ExternalProjectChange } from "../../stores/externalProjectChanges";
+import { mountExternalProjectChanges, terminalAttached, type ExternalProjectChange } from "../../stores/externalProjectChanges";
 
 let stop: (() => void) | undefined;
 const snapshot = (revision: number, name = "Current", path: string | null = "/music/current.ocp") => ({
@@ -114,5 +115,44 @@ describe("external project synchronization", () => {
     await mount();
     stop!(); register(release);
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+  });
+});
+
+describe("terminal admission", () => {
+  it("drops the attachment badge when another project replaces the document", async () => {
+    await mount();
+    const attached = listenMock.mock.calls.find(call => call[0] === "terminal_attachment")![1];
+    attached({ payload: true });
+    expect(terminalAttached()).toBe(true);
+    emit({ snapshot: snapshot(12, "Opened", "/music/other.ocp"), replaces_document: true });
+    expect(terminalAttached()).toBe(false);
+  });
+
+  it("shows attachment and refuses a stale revision, pending source draft or closed window", async () => {
+    await mount();
+    const attached = listenMock.mock.calls.find(call => call[0] === "terminal_attachment")![1];
+    const check = listenMock.mock.calls.find(call => call[0] === "terminal_edit_check")![1];
+    const reply = "terminal-ready-" + "a".repeat(64);
+    const probe = (revision: number) => check({ payload: { revision, reply } });
+    attached({ payload: true });
+    expect(terminalAttached()).toBe(true);
+    probe(9);
+    expect(emitReply).toHaveBeenLastCalledWith(reply, false);
+    probe(10);
+    expect(emitReply).toHaveBeenLastCalledWith(reply, true);
+    store.editDraft("unfinished");
+    probe(10);
+    expect(emitReply).toHaveBeenLastCalledWith(reply, false);
+    // A keystroke can also land after the check and before the event.
+    emit({ snapshot: snapshot(11, "Edited"), replaces_document: false });
+    expect(store.dslDraft()?.source).toBe("unfinished");
+    expect(store.staleDraft()).toBe(true);
+    store.editDraft(store.dslSource());
+    attached({ payload: false });
+    expect(terminalAttached()).toBe(false);
+    stop!();
+    vi.mocked(emitReply).mockClear();
+    probe(11);
+    expect(emitReply).not.toHaveBeenCalled();
   });
 });

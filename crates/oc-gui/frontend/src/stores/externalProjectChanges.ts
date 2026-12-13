@@ -1,7 +1,13 @@
-import { listen } from "@tauri-apps/api/event";
+import { createSignal } from "solid-js";
+import { emit, listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
 import { store } from "./project";
 import { log } from "./log";
+
+const [attachedGeneration, setAttachedGeneration] = createSignal<number>();
+export const terminalAttached = () => attachedGeneration() === store.documentIdentity().generation;
+const setTerminalAttached = (attached: boolean) =>
+  setAttachedGeneration(attached ? store.documentIdentity().generation : undefined);
 
 export interface ExternalProjectChange {
   snapshot: ProjectSnapshot;
@@ -28,11 +34,29 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
     if (alive) unlisten = release;
     else release();
   }).catch(error => { if (alive) log.warn("project", String(error)); });
+  const terminal = [
+    listen<boolean>("terminal_attachment", ({ payload }) => {
+      if (alive) setTerminalAttached(payload);
+    }),
+    listen<{ revision: number; reply: string }>("terminal_edit_check", ({ payload }) => {
+      if (!alive || !/^terminal-ready-[a-f0-9]{64}$/.test(payload.reply)) return;
+      setTerminalAttached(true);
+      void emit(payload.reply, ready && store.acceptsTerminalEdit(payload.revision))
+        .catch(error => log.warn("project", String(error)));
+    }),
+  ];
+  for (const listener of terminal) void listener.catch(error => log.warn("project", String(error)));
   void startupReady.then(() => {
     if (!alive) return;
     ready = true;
     if (pending) store.applyExternalSnapshot(pending.snapshot, pending.replaces_document);
     pending = undefined;
   }).catch(error => { if (alive) log.warn("project", String(error)); });
-  return () => { alive = false; pending = undefined; unlisten?.(); };
+  return () => {
+    alive = false;
+    pending = undefined;
+    setTerminalAttached(false);
+    unlisten?.();
+    for (const listener of terminal) void listener.then(release => release(), () => {});
+  };
 }

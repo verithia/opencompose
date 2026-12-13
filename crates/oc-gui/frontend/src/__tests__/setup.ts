@@ -385,6 +385,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 
 // The AI stats store subscribes to one backend event; jsdom has no event bridge.
 vi.mock("@tauri-apps/api/event", () => ({
+  emit: vi.fn(async () => {}),
   listen: vi.fn(async () => () => {}),
 }));
 

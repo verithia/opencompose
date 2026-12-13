@@ -1911,6 +1911,8 @@ export const store = {
    */
   applyPreviewSnapshot: applySnapshot,
   applyExternalSnapshot,
+  acceptsTerminalEdit: (revision: number) => documentLoadPending === null
+    && appliedRevision === revision && !dslDraft() && !applyingDraft,
   /** Repaint the history after the preview's accept wrote its one entry. */
   refreshPreviewHistory: refreshUndoState,
   /** A sample add commits its own undo entry; the panel only publishes it. */
