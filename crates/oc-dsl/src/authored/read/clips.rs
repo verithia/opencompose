@@ -1,5 +1,52 @@
 use super::*;
 
+struct PlacementHeader<'s> {
+    shared: bool,
+    props: Option<&'s str>,
+    parts: Vec<&'s str>,
+    symbol: &'s str,
+    range: &'s str,
+}
+
+fn placement_header<'s>(line: &Line<'s>) -> Read<'s, PlacementHeader<'s>> {
+    let (head, props) = header(line.text)?;
+    let shared = head.strip_prefix("clip:");
+    let rest = if let Some(rest) = shared {
+        if props.is_some() {
+            return Err(expected(line.text, "placement fields after a comma"));
+        }
+        leaf(line)?;
+        rest.trim()
+    } else {
+        head.split_once(char::is_whitespace)
+            .ok_or(Issue(head, D::MissingRange))?
+            .1
+            .trim()
+    };
+    let parts = split(rest, ',');
+    let [symbol, range] = split(parts[0], ' ')
+        .try_into()
+        .map_err(|_| Issue(parts[0], D::MissingRange))?;
+    Ok(PlacementHeader {
+        shared: shared.is_some(),
+        props,
+        parts,
+        symbol,
+        range,
+    })
+}
+
+impl Line<'_> {
+    /// The name and pass tokens, in document bytes, for source-preserving edits.
+    pub fn placement_tokens(&self) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let tokens = placement_header(self).ok()?;
+        Some((
+            self.token_range(tokens.symbol),
+            self.token_range(tokens.range),
+        ))
+    }
+}
+
 impl Reader {
     pub(super) fn track<'s>(&mut self, line: &Line<'s>) -> Read<'s, TrackRow> {
         let (name, props) = named(line.text)?;
@@ -30,24 +77,13 @@ impl Reader {
     }
 
     fn placement<'s>(&mut self, line: &Line<'s>) -> Read<'s, Placement> {
-        let (head, props) = header(line.text)?;
-        let shared = head.strip_prefix("clip:");
-        let rest = if let Some(rest) = shared {
-            if props.is_some() {
-                return Err(expected(line.text, "placement fields after a comma"));
-            }
-            leaf(line)?;
-            rest.trim()
-        } else {
-            head.split_once(char::is_whitespace)
-                .ok_or(Issue(head, D::MissingRange))?
-                .1
-                .trim()
-        };
-        let parts = split(rest, ',');
-        let [symbol, range] = split(parts[0], ' ')
-            .try_into()
-            .map_err(|_| Issue(parts[0], D::MissingRange))?;
+        let PlacementHeader {
+            shared,
+            props,
+            symbol,
+            range,
+            parts,
+        } = placement_header(line)?;
         let pass = self.range(range)?;
         let mut f = Fields::default();
         for part in &parts[1..] {
@@ -90,7 +126,7 @@ impl Reader {
             }
             Some(v) => Some(self.duration(v).map_err(|_| Issue(v, D::Loop))?),
         };
-        let content = if shared.is_some() {
+        let content = if shared {
             let n = name(symbol)?;
             PlacedContent::Shared(ClipReference {
                 id: self.clips.get(&n).copied(),

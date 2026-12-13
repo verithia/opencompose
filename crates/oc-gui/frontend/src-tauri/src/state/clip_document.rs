@@ -167,9 +167,19 @@ impl Candidate {
     }
 
     pub fn from_project(project: authored::Project) -> Result<Self, Issue> {
-        let source = authored::serialize_checked(&project)?;
+        Self::from_edit(project, Ok)
+    }
+
+    /// Accept an editor's source-preserving change only if reopening produces
+    /// the same canonical document as the typed edit with its session IDs.
+    pub(crate) fn from_edit(
+        project: authored::Project,
+        edit: impl FnOnce(String) -> Result<String, Issue>,
+    ) -> Result<Self, Issue> {
+        let canonical = authored::serialize_checked(&project)?;
+        let source = edit(canonical.clone())?;
         let (parsed, warnings) = Self::read(&source)?;
-        if authored::serialize(&parsed) != source {
+        if authored::serialize(&parsed) != canonical {
             return Err(Issue::refusal(
                 "authored.roundtrip",
                 "Cannot reopen this edit without changing the document",

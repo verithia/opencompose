@@ -28,6 +28,26 @@ pub struct Line<'a> {
     pub children: Vec<Line<'a>>,
 }
 
+impl Line<'_> {
+    pub(super) fn token_range(&self, token: &str) -> std::ops::Range<usize> {
+        let relative = span(self.text, token);
+        self.span.start() + relative.start()..self.span.start() + relative.end()
+    }
+
+    /// Byte range of a named declaration property, whether written in the
+    /// header or on an indented line. Quoted names may contain separators.
+    pub fn property_range(&self, key: &str) -> Option<std::ops::Range<usize>> {
+        let (_, props) = header(self.text).ok()?;
+        if let Some(value) = Fields::new(props).ok()?.take(key).ok()? {
+            return Some(self.token_range(value));
+        }
+        self.children.iter().find_map(|child| {
+            let value = Fields::new(Some(child.text)).ok()?.take(key).ok()??;
+            Some(child.token_range(value))
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 #[error("{kind} at {span:?}")]
 pub struct Diagnostic {
