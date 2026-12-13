@@ -168,8 +168,8 @@ pub(crate) struct StagedFile {
     temporary: PathBuf,
     target: PathBuf,
     collected: Option<Collected>,
-    // Drop runs rollback before this descriptor releases the directory.
-    _resource_lock: std::fs::File,
+    // Drop rolls back new files before the descriptors release their directories.
+    _resource_locks: Vec<std::fs::File>,
 }
 
 impl StagedFile {
@@ -233,18 +233,30 @@ fn stage_text_in(
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
     }
     crate::private_fs::ensure_dir(&locks).map_err(|e| e.to_string())?;
-    let key = crate::project_data::path_key(destination);
+    // A nested project can refer to the same sample through a shorter
+    // relative path. Reserve each directory that receives media as well.
+    let mut directories =
+        std::collections::BTreeSet::from([crate::project_data::path_key(destination)]);
+    for path in collection.files.keys() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            directories.insert(crate::project_data::path_key(&destination.join(parent)));
+        }
+    }
     let mode = if collection.files.is_empty() {
         LockMode::Shared
     } else {
         LockMode::Exclusive
     };
-    let resource_lock = crate::private_fs::lock(
-        &locks.join(format!("resources-{key}.lock")),
-        mode,
-        LockWait::NoWait,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut resource_locks = Vec::with_capacity(directories.len());
+    for key in directories {
+        let guard = crate::private_fs::lock(
+            &locks.join(format!("resources-{key}.lock")),
+            mode,
+            LockWait::NoWait,
+        )
+        .map_err(|e| e.to_string())?;
+        resource_locks.push(guard);
+    }
     let collected = publish_collection(collection, destination, new)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -258,7 +270,7 @@ fn stage_text_in(
         temporary,
         target: new.to_owned(),
         collected: Some(collected),
-        _resource_lock: resource_lock,
+        _resource_locks: resource_locks,
     };
     let result = file
         .write_all(source.as_bytes())
@@ -1242,6 +1254,56 @@ mod tests {
         let winner = oc_dsl::parse(&std::fs::read_to_string(second).unwrap()).unwrap();
         assert!(oc_dsl::media::missing(&winner, &f.new_dir()).is_empty());
         assert_eq!(render(&winner, f.new_dir()), render(&kit, f.old()));
+    }
+
+    #[test]
+    fn nested_destinations_cannot_adopt_each_others_staged_samples() {
+        for nested_first in [false, true] {
+            let f = Fixture::new();
+            let samples = f.old().join("media");
+            std::fs::create_dir(&samples).unwrap();
+            write_sample(&samples.join("kick.wav"));
+            write_sample(&samples.join("snare.wav"));
+            let nested = f.new_dir().join("media");
+            if nested_first {
+                std::fs::create_dir(&nested).unwrap();
+            }
+            let stage = |inside| {
+                let (text, old, target) = if inside {
+                    (
+                        KIT_SOURCE.replace("media/", ""),
+                        samples.join("source.ocp"),
+                        nested.join("other.ocp"),
+                    )
+                } else {
+                    (KIT_SOURCE.to_string(), f.source(), f.target())
+                };
+                let kit = oc_dsl::parse(&text).unwrap();
+                stage_score(&kit, &text, Some(&old), &target, None)
+            };
+            let first = stage(nested_first).unwrap();
+            let contender = stage(!nested_first).and_then(|next| next.file.publish());
+            drop(first);
+            let winner = if nested_first {
+                f.target()
+            } else {
+                nested.join("other.ocp")
+            };
+            if contender.is_ok() {
+                let reopened = oc_dsl::parse(&std::fs::read_to_string(&winner).unwrap()).unwrap();
+                assert!(oc_dsl::media::missing(&reopened, winner.parent().unwrap()).is_empty());
+            }
+            assert!(contender.is_err());
+            assert!(!winner.exists());
+            assert!(!nested.join("kick.wav").exists());
+            stage(!nested_first).unwrap().file.publish().unwrap();
+            let reopened = oc_dsl::parse(&std::fs::read_to_string(&winner).unwrap()).unwrap();
+            assert!(oc_dsl::media::missing(&reopened, winner.parent().unwrap()).is_empty());
+            assert_eq!(
+                std::fs::read(nested.join("kick.wav")).unwrap(),
+                std::fs::read(samples.join("kick.wav")).unwrap()
+            );
+        }
     }
 
     #[test]
