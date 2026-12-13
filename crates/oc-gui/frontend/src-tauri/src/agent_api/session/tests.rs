@@ -1407,6 +1407,70 @@ fn a_saved_project_can_start_without_a_previous_conversation_but_an_untitled_one
 }
 
 #[test]
+fn desktop_attachment_refresh_allows_a_terminal_writer_to_reach_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let next = CLIPS.replace("C4 q", "G4 q");
+    let job = json!({"action":"invoke","id":"refresh","binding":rig.binding,
+        "calls":[edit(CLIPS, &next, rig.revision())]});
+    let rig = &rig;
+    std::thread::scope(|threads| {
+        let (staged, wait) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel::<()>();
+        let writer = threads.spawn(move || {
+            rig.client(
+                &|id, args, owner| {
+                    let result = rig.dispatch(id, args, owner);
+                    staged.send(()).unwrap();
+                    let _ = paused.recv_timeout(std::time::Duration::from_secs(15));
+                    result
+                },
+                &|_| true,
+                &|_| true,
+            )
+            .handle(job.to_string().as_bytes())
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap();
+        assert!(rig.state().try_lock_inner().is_none());
+        // A remount notification arrives after staging and before the final
+        // checkpoint. Detect a lock inversion without hanging on a regression.
+        let mut available = false;
+        let cleared = rig.host.clear_if_changed(|| {
+            available = rig.host.control.try_lock().is_ok();
+            drop(resume);
+            if !available {
+                return Some(rig.binding.clone());
+            }
+            Binding::current(&rig.host.id, &rig.state().lock_inner()).ok()
+        });
+        assert!(available && !cleared);
+        assert_eq!(writer.join().unwrap()["changed"], true);
+    });
+    assert_eq!(rig.source(), next);
+    assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+}
+
+#[test]
+fn desktop_attachment_refresh_cannot_revoke_a_new_attach_with_the_same_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let cleared = rig.host.clear_if_changed(|| {
+        assert!(rig.host.control.try_lock().is_ok());
+        assert_eq!(rig.send(json!({"action":"detach"}))["detached"], true);
+        assert_eq!(rig.send(json!({"action":"attach"}))["attached"], true);
+        // A late failure describes the old attachment.
+        None
+    });
+    assert!(!cleared);
+    assert_eq!(rig.send(json!({"action":"status"}))["attached"], true);
+    assert!(rig.host.clear_if_changed(|| None));
+    assert_eq!(rig.send(json!({"action":"status"}))["code"], "not_attached");
+}
+
+#[test]
 fn panel_remount_keeps_the_selected_lock_and_a_real_switch_invalidates_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::new(dir.path(), true, None);
