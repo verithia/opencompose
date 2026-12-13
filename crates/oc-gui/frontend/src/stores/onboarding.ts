@@ -33,4 +33,4 @@ function reset() {
   setPending(true);
 }
 
-export const onboardingStore = { pending, complete, reset, storageKey: STORAGE_KEY };
+export const onboardingStore = { pending, complete, reset, storageKey: STORAGE_KEY, defer: () => setPending(false) };

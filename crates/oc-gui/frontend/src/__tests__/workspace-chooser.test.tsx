@@ -3,9 +3,10 @@
  * the recents it lists, and the two ways of leaving it — a folder (whose project
  * files it lists) and "continue without a workspace".
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { invokeMock, makeSnapshot, openDialogMock, saveDialogMock } from "./setup";
+import { onboardingStore } from "../stores/onboarding";
 import { store } from "../stores/project";
 import { workspaceStore, type WorkspaceEntry, type WorkspaceProject } from "../stores/workspace";
 import { WorkspaceChooser } from "../components/WorkspaceChooser";
@@ -144,7 +145,10 @@ beforeEach(async () => {
   await store.initProject();
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("the start surface", () => {
   it("lists the recent workspaces newest first, by name and full path", async () => {
@@ -559,6 +563,39 @@ describe("the scope conversations live in", () => {
 });
 
 describe("the app's start surface", () => {
+  it.each(["argument", "queue"])("opens a startup project from the %s before first-run prompts", async delivery => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    expect(i18n.hasStoredLocale()).toBe(false);
+    const path = "/music/arrival.ocp";
+    const original = invokeMock.getMockImplementation()!;
+    let pending = delivery === "queue";
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "take_startup_project") return delivery === "argument" ? path : null;
+      if (command === "peek_project_open_request") return pending ? { id: 1, path } : null;
+      if (command === "acknowledge_project_open_request") { pending = false; return true; }
+      return original(command, args);
+    });
+    onboardingStore.reset();
+    const view = render(() => <App />);
+    await waitFor(() => expect(store.filePath()).toBe(path));
+    await waitFor(() => expect(onboardingStore.pending()).toBe(false));
+    expect(backend.openedFiles).toEqual([path]);
+    expect(view.container.querySelector(".language-prompt, .onboarding-card, .onboarding-splash")).toBeNull();
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("local_content_scan");
+    expect(i18n.hasStoredLocale()).toBe(false);
+    expect(storage.has(onboardingStore.storageKey)).toBe(false);
+    view.unmount();
+    vi.resetModules();
+    const restarted = (await import("../stores/onboarding")).onboardingStore;
+    expect(restarted.pending()).toBe(true);
+    expect(storage.has(restarted.storageKey)).toBe(false);
+  });
+
   it("keeps the surface while a folder has no project open, then gives the timeline back", async () => {
     const view = render(() => <App />);
     await waitFor(() => expect(chooser()).toBeTruthy());
