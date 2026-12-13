@@ -230,3 +230,14 @@ it("localizes the primary picker controls", () => {
       expect(i18n.has(id, key)).toBe(true);
   }
 });
+
+it("inherits the current edit scope and restores the clicked opener without relying on browser focus", async () => {
+  render(() => <ClipEditor />);
+  fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "linked" } });
+  const opener = addButton();
+  fireEvent.click(opener);
+  await waitFor(() => expect(combo()).toHaveFocus());
+  expect(screen.getByRole("checkbox", { name: /all 2 placements/ })).toBeChecked();
+  key("Escape");
+  expect(opener).toHaveFocus();
+});

@@ -124,6 +124,11 @@ export function ClipEditor() {
     store.setSelectedPlacementId(id);
     window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id } }));
   }
+  function addInstrument(opener: HTMLButtonElement) {
+    // WebKit does not focus a button on pointer activation.
+    opener.focus({ preventScroll: true });
+    picker.open(item()!.id, scope());
+  }
   const useLabel = (use: Use) => [use.row.name, use.item.label, positionLabel(clock(), use.item.start)].join(" · ");
   createEffect(() => {
     const pick = saved(), voice = selected(), out = output();
@@ -199,7 +204,7 @@ export function ClipEditor() {
         <section class="ce-parts" aria-label={t("clipEditor.instrument")}>
           <header>
             <button type="button" aria-label={t("clipEditor.addInstrument")} title={t("clipEditor.addInstrument")}
-              disabled={picker.blocked()} onClick={() => picker.open(item()!.id)}>+</button>
+              disabled={picker.blocked()} onClick={e => addInstrument(e.currentTarget)}>+</button>
             {t("clipEditor.instrumentCount", { n: instruments().length })}
           </header>
           <div class="ce-list" onKeyDown={navigate}>
@@ -240,7 +245,7 @@ export function ClipEditor() {
         </section>
         <Show when={!selected()}>
           <div class="ce-performance">
-            <button type="button" disabled={picker.blocked()} onClick={() => picker.open(item()!.id)}>
+            <button type="button" disabled={picker.blocked()} onClick={e => addInstrument(e.currentTarget)}>
               + {t("clipEditor.addInstrument")}
             </button>
           </div>
