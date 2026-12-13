@@ -87,10 +87,15 @@ quarantined by an earlier scan.
 **Recommended** offers free plugins and starter sounds before a scan or
 when you have fewer than 10 readable plugins, 3 instruments or 100 samples.
 Choose **Load catalog** to check local files and fetch the signed index if
-needed. If a sound list fails, **Try again** reloads that list and keeps
-the other downloads visible. If the index fetch fails, use **Try again**
-or **Find a proxy** to test connection routes. You can apply a working
-route and retry, or choose **Install later** to continue offline.
+needed. If a local list fails, **Try again** reloads the failed list without
+reinstalling anything. A successful install stays marked **Installed** even
+when the next list cannot be read.
+
+You may have to wait up to five minutes to refresh the index, even after
+a failed download. **Find a proxy** tests connection routes. Applying a
+working route retries the download unless the guide shows a wait time.
+When the countdown ends, choose **Try again** to start the download.
+Choose **Install later** to continue offline.
 
 Inspect the size, licence and publisher before choosing **Install**. Some
 plugins open a vendor installer. Sound packs show download, verification and

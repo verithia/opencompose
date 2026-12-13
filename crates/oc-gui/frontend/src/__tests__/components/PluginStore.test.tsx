@@ -1,7 +1,7 @@
 /**
  * Plugin Store catalog rendering, filtering, installed badges, and actions.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { PluginStore } from "../../components/PluginStore";
 import { StoreBrowser } from "../../components/StoreBrowser";
@@ -443,7 +443,9 @@ describe("PluginStore", () => {
     await waitFor(() => expect(container.textContent).toContain("Installed Dexed"));
   });
 
-  it("shows the catalog source, stale warning, and refresh backoff", async () => {
+  it("shows the catalog source, stale warning, and refresh backoff", async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    onTestFinished(() => { vi.useRealTimers(); });
     const fetchedAt = Math.floor(Date.now() / 1000) - 15 * 86_400;
     const status = {
       source: "cache" as const,
@@ -469,6 +471,15 @@ describe("PluginStore", () => {
     const refresh = container.querySelector<HTMLButtonElement>(".plugin-store-refresh")!;
     expect(refresh.disabled).toBe(true);
     expect(refresh.getAttribute("aria-label")).toContain("4 min");
+    await waitFor(() => {
+      expectInvoked("plugin_index_refresh", { force: false });
+      expect(pluginStore.refreshing()).toBe(false);
+    });
+    invokeMock.mockClear();
+    await pluginStore.refresh(true);
+    vi.advanceTimersByTime(240_000);
+    expect(refresh).toBeEnabled();
+    expect(invokeMock).not.toHaveBeenCalled();
   });
 
   it("refreshes through the backend and reports the new source", async () => {
@@ -566,6 +577,30 @@ describe("PluginStore", () => {
     });
     const { container } = await renderPluginStore();
     expect(container.textContent).toContain("Refreshed 1 min ago");
+  });
+
+  it("keeps cached rows and offers a local retry when the refreshed catalog cannot be read", async () => {
+    let reads = 0;
+    let fetches = 0;
+    const status = { ...bundledStatus, next_refresh_in_seconds: 299 };
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "plugin_catalog") {
+        if (++reads === 2) throw new Error("inventory unavailable");
+        return catalog;
+      }
+      if (command === "plugin_index_status") return status;
+      if (command === "plugin_index_refresh") {
+        fetches++;
+        return { performed: true, changed: true, status };
+      }
+    });
+    const { container, findByRole, getByRole } = await renderPluginStore();
+    expect(await findByRole("alert")).toHaveTextContent("inventory unavailable");
+    expect(container.querySelectorAll(".plugin-row")).toHaveLength(3);
+    fireEvent.click(getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(container.querySelector('[role="alert"]')).toBeNull());
+    expect(reads).toBe(3);
+    expect(fetches).toBe(1);
   });
 
   it("reports a failing refresh stage in the panel", async () => {

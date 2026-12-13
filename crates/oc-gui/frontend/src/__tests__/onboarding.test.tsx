@@ -228,6 +228,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   resetAllBindings();
   i18n.setLocale("en");
   vi.restoreAllMocks();
@@ -906,6 +907,131 @@ describe("first-run onboarding", () => {
     expect(screen.queryByText("Reading the plugin index…")).toBeNull();
   });
 
+  it("allows a failed local catalog read to retry during an index cooldown", async () => {
+    const original = invokeMock.getMockImplementation()!;
+    let failed = true;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "plugin_catalog" && failed) throw new Error("inventory unavailable");
+      if (command === "plugin_index_status") return { next_refresh_in_seconds: 299 };
+      return original(command, ...args);
+    });
+    await pluginStore.loadStatus();
+    render(() => <Onboarding onDone={() => {}} />);
+    await openPicksStep();
+    expect(await screen.findByRole("alert")).toHaveTextContent("inventory unavailable");
+    const retry = screen.getByRole("button", { name: "Try again" });
+    expect(retry).toHaveAttribute("aria-disabled", "false");
+    expect(screen.queryByRole("button", { name: "Find a proxy" })).toBeNull();
+    failed = false;
+    fireEvent.click(retry);
+    await screen.findByText(ENTRY.name);
+    await screen.findByText(GENERAL_USER.name);
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).not.toContain("plugin_index_refresh");
+  });
+
+  it("retries a local listing after a successful index update without another fetch", async () => {
+    const original = invokeMock.getMockImplementation()!;
+    let updated = false;
+    let reads = 0;
+    const status = () => ({ next_refresh_in_seconds: updated ? 299 : 0 });
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "plugin_catalog") {
+        reads++;
+        if (!updated) return { platform: "macos-aarch64", entries: [], installed: [], source: "none" };
+        if (reads === 2) throw new Error("inventory unavailable");
+      }
+      if (command === "plugin_index_status") return status();
+      if (command === "plugin_index_refresh") {
+        updated = true;
+        return { performed: true, changed: true, status: status() };
+      }
+      return original(command, ...args);
+    });
+    render(() => <Onboarding onDone={() => {}} />);
+    await openPicksStep();
+    expect(await screen.findByRole("alert")).toHaveTextContent("inventory unavailable");
+    const retry = screen.getByRole("button", { name: "Try again" });
+    expect(retry).toHaveAttribute("aria-disabled", "false");
+    expect(screen.queryByRole("button", { name: "Find a proxy" })).toBeNull();
+    fireEvent.click(retry);
+    await screen.findByText(ENTRY.name);
+    expect(reads).toBe(3);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "plugin_index_refresh")).toHaveLength(1);
+  });
+
+  it("waits for the reported index cooldown after a proxy change and a policy rejection", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const original = invokeMock.getMockImplementation()!;
+    const refreshes: boolean[] = [];
+    let remaining = 0;
+    let available = false;
+    const status = () => ({
+      source: available ? "cache" : "none",
+      generated_at: null, fetched_at: null, stale_days: null, stale_warning: false,
+      last_error: null, catalog_version: null, min_app_version: null, next_refresh_in_seconds: remaining,
+    });
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "plugin_catalog" && !available) {
+        return { platform: "macos-aarch64", entries: [], installed: [], source: "none" };
+      }
+      if (command === "plugin_index_status") return status();
+      if (command === "plugin_index_refresh") {
+        refreshes.push((args[0] as { force: boolean }).force);
+        if (refreshes.length === 1) {
+          remaining = 299;
+          throw { stage: "network", message: "offline" };
+        }
+        if (refreshes.length === 2) {
+          remaining = 61;
+          throw { stage: "policy", message: "wait" };
+        }
+        available = true;
+        return { performed: true, changed: true, status: status() };
+      }
+      if (command === "network_diagnose") return {
+        current: { kind: "system", ok: false, url: null, ms: 1, error: "offline" },
+        routes: [{ kind: "proxy", ok: true, url: "http://127.0.0.1:7897", ms: 2, error: null }],
+      };
+      if (command === "network_save") return (args[0] as { settings: unknown }).settings;
+      return original(command, ...args);
+    });
+    const view = render(() => <Onboarding onDone={onboardingStore.complete} />);
+    await openPicksStep();
+    await screen.findByRole("alert");
+    const retry = () => screen.getByRole("button", { name: "Try again" });
+    expect(retry()).toHaveAttribute("aria-disabled", "true");
+    expect(retry()).toHaveAccessibleDescription("Refresh available in 5 min");
+    fireEvent.click(retry());
+    fireEvent.click(screen.getByRole("button", { name: "Find a proxy" }));
+    const proxy = await screen.findByRole("button", { name: "Use this proxy" });
+    proxy.focus();
+    fireEvent.click(proxy);
+    await waitFor(() => expect(retry()).toHaveFocus());
+    expect(refreshes).toEqual([false]);
+    vi.advanceTimersByTime(59_000);
+    expect(retry()).toHaveAccessibleDescription("Refresh available in 4 min");
+    fireEvent.click(screen.getByRole("button", { name: "Skip setup" }));
+    expect(onboardingStore.pending()).toBe(false);
+    view.unmount();
+    vi.advanceTimersByTime(239_000);
+    onboardingStore.reopen();
+    render(() => <Onboarding onDone={() => {}} />);
+    expect(retry()).toHaveAccessibleDescription("Refresh available in 1 min");
+    vi.advanceTimersByTime(1_000);
+    expect(retry()).toHaveAttribute("aria-disabled", "false");
+    expect(refreshes).toEqual([false]);
+    fireEvent.click(retry());
+    expect(await screen.findByRole("alert")).toHaveTextContent("policy");
+    expect(retry()).toHaveAccessibleDescription("Refresh available in 2 min");
+    fireEvent.click(retry());
+    vi.advanceTimersByTime(61_000);
+    expect(refreshes).toEqual([false, true]);
+    remaining = 0;
+    fireEvent.click(retry());
+    await screen.findByText(ENTRY.name);
+    expect(refreshes).toEqual([false, true, true]);
+  });
+
   it("shows the automatic refresh error and retries on the manual path", async () => {
     let catalogDownloaded = false;
     const refreshes: boolean[] = [];
@@ -1328,6 +1454,50 @@ describe("first-run onboarding", () => {
     expect(onboardingStore.pending()).toBe(false);
   });
 
+  it.each([
+    [ENTRY.name, "plugin_store_install", "plugin_catalog"],
+    [UPRIGHT.name, "soundfont_install", "soundfonts_list"],
+  ])("keeps %s installed when its inventory refresh fails and retries the listing alone", async (name, install, list) => {
+    const original = invokeMock.getMockImplementation()!;
+    let fail = false;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === install) fail = true;
+      if (command === list && fail) throw new Error("inventory unavailable");
+      if (command === "plugin_index_status") return { next_refresh_in_seconds: 299 };
+      if (command === "soundfonts_list") return { dir: "", items: [{ ...UPRIGHT, installed }] };
+      if (command === "soundfont_install") { installed = true; return { id: UPRIGHT.id }; }
+      return original(command, ...args);
+    });
+    render(() => <Onboarding onDone={() => {}} />);
+    await openPicksStep();
+    const card = () => within(screen.getByText(name).closest("article")!);
+    await screen.findByText(name);
+    fireEvent.click(card().getByRole("button", { name: "Install" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("inventory unavailable");
+    expect(await card().findByText("Installed")).toBeVisible();
+    expect(card().queryByRole("button", { name: "Install" })).toBeNull();
+    const retry = screen.getByRole("button", { name: "Try again" });
+    expect(retry).toHaveAttribute("aria-disabled", "false");
+    fireEvent.click(retry);
+    await waitFor(() => expect(guideInstall.indexBusy()).toBe(false));
+    expect(screen.getByRole("alert")).toHaveTextContent("inventory unavailable");
+    expect(card().getByText("Installed")).toBeVisible();
+    fail = false;
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await waitFor(() => expect(guideInstall.indexBusy()).toBe(false));
+    expect(card().getByText("Installed")).toBeVisible();
+    expect(card().queryByRole("button", { name: "Install" })).toBeNull();
+    const calls = invokeMock.mock.calls.map(([command]) => command);
+    expect(calls.filter(command => command === install)).toHaveLength(1);
+    expect(calls.filter(command => command === list)).toHaveLength(4);
+    expect(calls).not.toContain("plugin_index_refresh");
+    installed = false;
+    if (list === "plugin_catalog") await pluginStore.load(true);
+    else await guideInstall.loadCatalog();
+    expect(card().getByRole("button", { name: "Install" })).toBeEnabled();
+  });
+
   it("offers an index sound pack beside the starter sounds and scans again after it installs", async () => {
     const original = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
@@ -1348,6 +1518,9 @@ describe("first-run onboarding", () => {
     await waitFor(() =>
       expect(invokeMock.mock.calls.filter(([command]) => command === "local_content_scan").length).toBeGreaterThanOrEqual(2),
     );
+    const refreshed = within(screen.getByText(UPRIGHT.name).closest("article")!);
+    expect(refreshed.getByText("Installed")).toBeVisible();
+    expect(refreshed.queryByRole("button", { name: "Install" })).toBeNull();
   });
 
   it("shows download progress and then verification for an index sound pack", async () => {

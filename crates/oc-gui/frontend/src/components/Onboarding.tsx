@@ -183,15 +183,18 @@ export function Onboarding(props: { onDone: () => void }) {
     if (focus) titleElement?.focus({ preventScroll: true });
   };
 
-  const showOffline = () => attempted() && !indexBusy() && !hasCatalogEntries();
+  const remaining = pluginStore.useCooldownMinutes();
+  const cooldown = () => attempted() && !hasCatalogEntries() && !listFailed() ? remaining() : 0;
+  const showOffline = () => attempted() && !indexBusy() && !hasCatalogEntries() && !listFailed();
   const retryIndex = async () => {
-    if (indexBusy() || folderBusy()) return;
+    if (indexBusy() || folderBusy() || cooldown() > 0) return;
     setDiagnose(false);
     await guideInstall.loadCatalog();
   };
 
   const retryFromProxy = async () => {
     if (!dialog?.isConnected || current() !== "picks") return;
+    setDiagnose(false);
     // Applying a route removes its button. Keep focus on the stable retry
     // action unless the user has already moved to another control.
     if (isTopmost() && document.activeElement === document.body) catalogButton?.focus();
@@ -345,10 +348,19 @@ export function Onboarding(props: { onDone: () => void }) {
           <p class="onboarding-body">{i18n.t("guide.picks.body")}</p>
           <Show when={guideInstall.reading() || !hasCatalogEntries() || !soundPacks.loaded() || listFailed()}>
             <button ref={catalogButton} type="button" class="onboarding-secondary guide-load"
-              aria-disabled={indexBusy() || folderBusy()} onClick={() => void retryIndex()}>
+              aria-describedby={cooldown() > 0 ? "guide-retry-time" : undefined}
+              aria-disabled={indexBusy() || folderBusy() || cooldown() > 0} onClick={() => void retryIndex()}>
               {i18n.t(listFailed() || (attempted() && !hasCatalogEntries()) ? "onboarding.picks.tryAgain" : "guide.load")}
             </button>
           </Show>
+          <Show when={cooldown() > 0}>
+            <p id="guide-retry-time" role="status" class="onboarding-tools-loading">
+              {i18n.t("store.plugins.refreshCooldown", { minutes: cooldown() })}
+            </p>
+          </Show>
+          <Show when={!indexBusy() && pluginStore.error()}>{error =>
+            <p class="onboarding-tools-error" role="alert">{i18n.t("onboarding.plugins.error", { error: error() })}</p>
+          }</Show>
           <Show when={!indexBusy() && guideInstall.fontError()}>{error =>
             <p class="onboarding-tools-error" role="alert">{i18n.t("soundfont.listFailed", { error: error() })}</p>
           }</Show>
@@ -366,13 +378,6 @@ export function Onboarding(props: { onDone: () => void }) {
               <Show when={messageFor("folder")?.error}>
                 <p class="onboarding-tools-error" role="alert">{messageFor("folder")!.text}</p>
               </Show>
-              <Show when={pluginStore.error()}>
-                {(error) => (
-                  <p class="onboarding-tools-error" role="alert">
-                    {i18n.t("onboarding.plugins.error", { error: error() })}
-                  </p>
-                )}
-              </Show>
               <Show when={pluginStore.refreshError()}>
                 {(error) => (
                   <p class="onboarding-tools-error" role="alert">
@@ -380,7 +385,7 @@ export function Onboarding(props: { onDone: () => void }) {
                   </p>
                 )}
               </Show>
-              <Show when={pluginStore.refreshError() || pluginStore.error()}>
+              <Show when={pluginStore.refreshError()}>
                 <Show when={diagnose()} fallback={
                   <button type="button" class="onboarding-secondary" onClick={() => setDiagnose(true)}>
                     {i18n.t("network.findProxy")}
@@ -410,13 +415,6 @@ export function Onboarding(props: { onDone: () => void }) {
               <Show when={pluginStore.loading()}>
                 <p class="onboarding-tools-loading">{i18n.t("onboarding.plugins.loading")}</p>
               </Show>
-              <Show when={pluginStore.error()}>
-                {(error) => (
-                  <p class="onboarding-tools-error" role="alert">
-                    {i18n.t("onboarding.plugins.error", { error: error() })}
-                  </p>
-                )}
-              </Show>
               <Show when={!pluginStore.loading() && !pluginStore.error() && recommended().length === 0 && guideInstall.fonts().length === 0}>
                 <p class="onboarding-tools-loading">
                   {i18n.t("onboarding.plugins.empty")} {i18n.t("onboarding.plugins.emptyHint")}
@@ -425,7 +423,7 @@ export function Onboarding(props: { onDone: () => void }) {
               <For each={recommended()}>
                 {({ role, entry }) => {
                   const running = () => busy() === entry.id;
-                  const installed = () => isInstalled(entry);
+                  const installed = () => isInstalled(entry) || guideInstall.installedPlugin(entry.id);
                   return (
                     <article class="onboarding-tool" classList={{ installed: installed() }}>
                       <span class="onboarding-tool-icon" aria-hidden="true"><PlugIcon /></span>
@@ -665,7 +663,7 @@ export function Onboarding(props: { onDone: () => void }) {
                   };
                   const phaseLabel = () => i18n.t(`onboarding.starters.phase.${phase()}`);
                   return (
-                    <article class="onboarding-tool">
+                    <article class="onboarding-tool" classList={{ installed: item.installed }}>
                       <span class="onboarding-tool-icon" aria-hidden="true"><WaveIcon /></span>
                       <div class="onboarding-tool-copy">
                         <div class="onboarding-tool-head">
@@ -706,26 +704,30 @@ export function Onboarding(props: { onDone: () => void }) {
                         </Show>
                       </div>
                       <div class="onboarding-tool-action">
-                        <Show
-                          when={running()}
-                          fallback={
+                        <Show when={!item.installed} fallback={
+                          <span class="onboarding-badge">{i18n.t("onboarding.plugins.installed")}</span>
+                        }>
+                          <Show
+                            when={running()}
+                            fallback={
+                              <button
+                                type="button"
+                                class="onboarding-secondary onboarding-install"
+                                disabled={installLocked()}
+                                onClick={() => void guideInstall.installFont(item)}
+                              >
+                                {i18n.t("onboarding.plugins.install")}
+                              </button>
+                            }
+                          >
                             <button
                               type="button"
-                              class="onboarding-secondary onboarding-install"
-                              disabled={installLocked()}
-                              onClick={() => void guideInstall.installFont(item)}
+                              class="onboarding-secondary"
+                              onClick={() => void guideInstall.cancel()}
                             >
-                              {i18n.t("onboarding.plugins.install")}
+                              {i18n.t("onboarding.starters.cancel")}
                             </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="onboarding-secondary"
-                            onClick={() => void guideInstall.cancel()}
-                          >
-                            {i18n.t("onboarding.starters.cancel")}
-                          </button>
+                          </Show>
                         </Show>
                       </div>
                     </article>

@@ -28,18 +28,35 @@ const locked = () => !!active() || soundPacks.active() !== null;
 const busy = () => active()?.kind === "starter" ? null : active()?.id ?? null;
 const describe = (result: Result) => i18n.t(result.key, { name: result.name, error: result.error ?? "" });
 
-async function loadFonts() {
+/** An install receipt covers its immediate reread, which can still be stale.
+ * Subsequent inventories must be able to report that the item was removed. */
+const [receipts, setReceipts] = createSignal<{ catalog: api.PluginCatalog | null; ids: string[] }>();
+function installedPlugin(id: string) {
+  const current = receipts();
+  return current?.catalog === pluginStore.catalog() && current.ids.includes(id);
+}
+
+async function loadFonts(added?: api.SoundfontItem) {
+  const previous = fonts();
+  let next = previous;
   try {
     const listing = await api.soundfontsList();
-    setFonts(listing.items.filter(item => item.source === "index" && !item.installed).slice(0, 2));
+    const shown = new Set(previous.map(item => item.id));
+    next = listing.items.filter(item => item.source === "index" && (!item.installed || shown.has(item.id)));
     setFontError(undefined);
   } catch (cause) {
     setFontError(String(cause));
   }
+  if (added) {
+    const receipt = { ...added, installed: true };
+    next = [receipt, ...next.filter(item => item.id !== added.id)];
+  }
+  setFonts(next.slice(0, 2));
 }
 
 const hasEntries = () => (pluginStore.catalog()?.entries.length ?? 0) > 0;
-const listFailed = () => fontError() !== undefined || soundPacks.listError() !== undefined;
+const listFailed = () => !!pluginStore.error()
+  || fontError() !== undefined || soundPacks.listError() !== undefined;
 const indexBusy = () => pluginStore.loading() || pluginStore.refreshing() || reading();
 const attempted = () => !!(pluginStore.catalog() || pluginStore.error() || pluginStore.refreshError());
 
@@ -48,18 +65,20 @@ const attempted = () => !!(pluginStore.catalog() || pluginStore.error() || plugi
 async function loadCatalog() {
   if (indexBusy()) return;
   const retry = attempted();
+  const retryLists = listFailed();
   setReading(true);
   try {
-    if (!retry) await pluginStore.load();
+    if (!retry || pluginStore.error()) await pluginStore.load(true);
     if (!hasEntries()) {
+      // Local list retries never trigger an index fetch or wait for its cooldown.
+      if (retryLists || pluginStore.error() || pluginStore.refreshBlocked()) return;
       const outcome = await pluginStore.refresh(retry);
-      if (retry && !outcome?.changed) await pluginStore.load(true);
+      if (retry && outcome && !outcome.changed) await pluginStore.load(true);
     }
     if (hasEntries()) {
-      // A list failure must not invalidate a successful sibling or refresh the index again.
-      const retryLists = listFailed();
+      const firstListing = !soundPacks.loaded() && soundPacks.listError() === undefined;
       await Promise.all([
-        !retryLists || fontError() !== undefined ? loadFonts() : undefined,
+        !retryLists || firstListing || fontError() !== undefined ? loadFonts() : undefined,
         !soundPacks.loaded() ? soundPacks.load() : undefined,
       ]);
     }
@@ -93,6 +112,7 @@ async function run(job: Job, perform: () => Promise<Result>) {
 
 function install(entry: api.PluginCatalogEntry) {
   const { id, name } = entry;
+  if (installedPlugin(id)) return;
   return run({ id, name, kind: "plugin", cancelling: false }, async () => {
     const outcome = await pluginStore.install(entry);
     if (outcome.status !== "installed") {
@@ -100,6 +120,10 @@ function install(entry: api.PluginCatalogEntry) {
         ? "onboarding.plugins.needsConfirmation" : "onboarding.plugins.opened" };
     }
     await pluginStore.load(true);
+    const catalog = pluginStore.catalog();
+    setReceipts(previous => ({
+      catalog, ids: previous?.catalog === catalog ? [...previous.ids, id] : [id],
+    }));
     void localScan.start();
     return { name, key: "onboarding.plugins.installed" };
   });
@@ -107,6 +131,7 @@ function install(entry: api.PluginCatalogEntry) {
 
 function installFont(item: api.SoundfontItem) {
   const { id, name } = item;
+  if (fonts().some(font => font.id === id && font.installed)) return;
   const job: Job = { id, name, kind: "font", cancelling: false };
   return run(job, async () => {
     setFontProgress(undefined);
@@ -115,7 +140,7 @@ function installFont(item: api.SoundfontItem) {
     }, () => api.soundfontInstall(id));
     job.cancelPending = task.cancelPending;
     if (!await task.finished) return { name, key: "onboarding.starters.cancelled" };
-    await loadFonts();
+    await loadFonts(item);
     void localScan.start();
     return { name, key: "onboarding.plugins.installed" };
   });
@@ -153,8 +178,8 @@ async function cancel() {
 
 export const guideInstall = {
   fonts, fontError, fontProgress, reading, listFailed, indexBusy, attempted, hasEntries, loadCatalog,
-  active, busy, locked, install, installFont, installStarter, cancel, cancelError,
+  active, busy, locked, install, installedPlugin, installFont, installStarter, cancel, cancelError,
   notice, describe, dismiss: () => setNotice(undefined),
   result: (id: string) => results()[id],
-  reset: () => { setResults({}); setNotice(undefined); setFonts([]); setFontError(undefined); },
+  reset: () => { setReceipts(undefined); setResults({}); setNotice(undefined); setFonts([]); setFontError(undefined); },
 };
