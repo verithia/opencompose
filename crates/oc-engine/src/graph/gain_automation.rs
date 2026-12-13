@@ -6,6 +6,7 @@ use oc_dsl::ast::{BarBeat, GainAutomation, GainInterpolation, ParamValue, Projec
 use std::sync::Arc;
 
 struct Clip {
+    segment: usize,
     segments: Option<oc_dsl::automation::LaneCurve>,
     start: f64,
     end: f64,
@@ -71,6 +72,7 @@ impl GainEnvelope {
                 .iter()
                 .map(|c| {
                     Ok(Clip {
+                        segment: 0,
                         segments: if c.interpolation == GainInterpolation::Segments {
                             Some(oc_dsl::gain_automation::compile_segments(
                                 c,
@@ -127,16 +129,18 @@ impl GainEnvelope {
         }
     }
 
-    fn factor(&self, sample: f64) -> f64 {
+    fn factor(&mut self, sample: f64) -> f64 {
         let Some(clip) = self
             .clips
-            .iter()
+            .iter_mut()
             .find(|c| sample >= c.start && sample < c.end)
         else {
             return 1.0;
         };
         if let Some(curve) = &clip.segments {
-            return curve.envelope_value(sample).unwrap_or(1.0);
+            return curve
+                .envelope_value_cached(sample, &mut clip.segment)
+                .unwrap_or(1.0);
         }
         let index = clip
             .points
