@@ -517,14 +517,17 @@ try {
   await screenshotOnFailure("preset-editor", async () => {
     await page.keyboard.press("KeyP");
     await expect(page.locator(".bottom-tab.active")).toContainText("Presets");
-    await page.locator(".preset-list-item", { hasText: "Graphite Piano" }).click();
+    const piano = page.locator(".preset-list-item", { hasText: "Graphite Piano" });
+    await piano.click();
     await expect(page.locator(".preset-list-item.selected")).toContainText("Graphite Piano");
-    await page.locator(".preset-preview-btn").first().click();
+    await piano.locator(".preset-preview-btn").click();
     await expectInvoke("preview_preset");
     await expectInvoke("resume_audition");
     const trackCountBeforePreset = await page.locator(".track-header").count();
-    await page.locator(".preset-add-track-btn").first().click();
-    await expect.poll(async () => (await lastInvoke(page, "add_track"))?.args.preset).toBe("Graphite Piano");
+    await piano.locator(".preset-add-track-btn").click();
+    await expect.poll(() => lastInvoke(page, "add_track")).toMatchObject({
+      args: { preset: "Graphite Piano", instrumentCategory: "piano", instrumentName: "acoustic_grand" },
+    });
     await expect.poll(() => page.locator(".track-header").count()).toBe(trackCountBeforePreset + 1);
     await expect(page.locator(".track-header .track-instrument").last()).toHaveText("Graphite Piano");
   });
