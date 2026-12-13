@@ -90,8 +90,7 @@ impl From<ProjectError> for String {
 
 /// Take the lock a project file is opened under.
 fn acquire_project_lock(path: &Path) -> Result<ProcessLock, ProjectError> {
-    ProcessLock::acquire(crate::project_data::project_lock_path(path))
-        .map_err(ProjectError::from_lock)
+    ProcessLock::project(path).map_err(ProjectError::from_lock)
 }
 
 /// File ▸ New at a chosen path: one command creates the document, names it after

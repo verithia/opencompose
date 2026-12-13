@@ -309,10 +309,11 @@ where
 }
 
 fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // Bound even an unterminated first line and the aggregate header block.
+    let mut reader = BufReader::new(stream.try_clone()?).take(64 * 1024);
     let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Err(RequestError::BadRequest("empty request".into()));
+    if reader.read_line(&mut line)? == 0 || !line.ends_with('\n') {
+        return Err(RequestError::BadRequest("invalid request line".into()));
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
@@ -326,8 +327,10 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
     let mut chunked = false;
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+        if reader.read_line(&mut line)? == 0 || !line.ends_with('\n') {
+            return Err(RequestError::BadRequest(
+                "incomplete request headers".into(),
+            ));
         }
         let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
         if trimmed.is_empty() {
@@ -338,9 +341,14 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
             if name.eq_ignore_ascii_case("content-length") {
                 // A length that does not parse is not zero: refuse instead of
                 // running the handler on a body the client never saw arrive.
-                content_length = Some(value.parse().map_err(|_| {
-                    RequestError::BadRequest(format!("invalid Content-Length: {value}"))
-                })?);
+                if content_length.is_some() {
+                    return Err(RequestError::BadRequest("duplicate Content-Length".into()));
+                }
+                content_length = Some(
+                    value
+                        .parse()
+                        .map_err(|_| RequestError::BadRequest("invalid Content-Length".into()))?,
+                );
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 chunked = true;
             }
@@ -363,7 +371,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestError> {
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
-        reader.read_exact(&mut body)?;
+        reader.into_inner().read_exact(&mut body)?;
     }
     Ok(Request {
         method,
@@ -5372,10 +5380,26 @@ providers:
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         client.write_all(request.as_bytes()).unwrap();
-        client.flush().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         (response, server.join().unwrap())
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_headers_never_dispatch() {
+        for headers in [
+            "X-OpenCompose-Token: secret".to_string(),
+            "Content-Length: 0\r\n".to_string(),
+            "Content-Length: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
+            format!("X-Test: {}\r\n\r\n", "a".repeat(65536)),
+        ] {
+            let (answer, called) =
+                connection_answer(&format!("POST /session HTTP/1.1\r\n{headers}"));
+            assert!(!called);
+            assert!(answer.starts_with("HTTP/1.1 400"));
+            assert!(!answer.contains("secret"));
+        }
     }
 
     #[test]

@@ -52,6 +52,8 @@ fn held() -> &'static Mutex<HashMap<PathBuf, Held>> {
 /// One process's hold on a lock file. The last guard to drop releases it.
 pub struct ProcessLock {
     path: PathBuf,
+    // A project also participates in the machine's profile-independent lock.
+    _shared: Option<Box<ProcessLock>>,
 }
 
 impl ProcessLock {
@@ -63,13 +65,40 @@ impl ProcessLock {
     /// same file would conflict, which is how the panel and its own turn share
     /// a conversation.
     pub fn acquire(path: impl AsRef<Path>) -> Result<Self, LockError> {
-        let path = path.as_ref().to_path_buf();
+        Self::acquire_in(path.as_ref(), true)
+    }
+
+    /// A profile isolates conversations, but two profiles must still agree on
+    /// the writer of the same canonical project. Keep the lock off the project
+    /// inode because atomic saves replace that inode. The lock in the system
+    /// temporary directory carries no project data or credentials.
+    pub(crate) fn project(project: &Path) -> Result<Self, LockError> {
+        let local = crate::project_data::project_lock_path(project);
+        let shared = Self::shared_project_path(project);
+        let guard = Self::acquire_in(&shared, false)?;
+        let mut lock = Self::acquire(local)?;
+        lock._shared = Some(Box::new(guard));
+        Ok(lock)
+    }
+
+    fn shared_project_path(project: &Path) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "opencompose-project-{}.lock",
+            crate::project_data::path_key(project)
+        ))
+    }
+
+    fn acquire_in(path: &Path, private: bool) -> Result<Self, LockError> {
+        let path = path.to_path_buf();
         let mut held = held().lock().unwrap_or_else(|error| error.into_inner());
         if let Some(entry) = held.get_mut(&path) {
             entry.holders += 1;
-            return Ok(Self { path });
+            return Ok(Self {
+                path,
+                _shared: None,
+            });
         }
-        if let Some(parent) = path.parent() {
+        if private && let Some(parent) = path.parent() {
             crate::private_fs::ensure_dir(parent).map_err(LockError::Io)?;
         }
         let file = crate::private_fs::lock(&path, LockMode::Exclusive, LockWait::NoWait).map_err(
@@ -85,7 +114,10 @@ impl ProcessLock {
                 holders: 1,
             },
         );
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            _shared: None,
+        })
     }
 }
 
@@ -111,6 +143,23 @@ mod tests {
         // second process presents to the lock; the same process can hold the
         // key again through the registry while this description stays locked.
         crate::private_fs::lock(path, LockMode::Exclusive, LockWait::NoWait).unwrap()
+    }
+
+    #[test]
+    fn a_foreign_profile_excludes_the_same_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("a song.ocp");
+        let path = ProcessLock::shared_project_path(&project);
+        let first = ProcessLock::project(&project).unwrap();
+        assert!(crate::private_fs::lock(&path, LockMode::Exclusive, LockWait::NoWait).is_err());
+        drop(first);
+        let other = other_process(&path);
+        assert!(matches!(
+            ProcessLock::project(&project),
+            Err(LockError::InUse)
+        ));
+        drop(other);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
