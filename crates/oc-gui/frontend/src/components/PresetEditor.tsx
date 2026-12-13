@@ -22,6 +22,7 @@ import {
   writeCachedPluginPanel,
   type CachedPluginPanel,
 } from "../stores/pluginParamsCache";
+import { addPresetTrack, PRESET_DOCUMENT_TYPE, presetInstrument } from "./presetTrack";
 import { PresetPicker, type SoundSource } from "./PresetPicker";
 import { useTooltip } from "./Tooltip";
 import { resolvePresetForDisplay } from "../utils/presetInheritance";
@@ -216,8 +217,10 @@ export function PresetEditor() {
                   }}
                   draggable={true}
                   onDragStart={(e) => {
-                    e.dataTransfer?.setData("application/x-preset", preset.name);
-                    e.dataTransfer!.effectAllowed = "copyMove";
+                    if (!e.dataTransfer) return;
+                    e.dataTransfer.setData("application/x-preset", preset.name);
+                    e.dataTransfer.setData(PRESET_DOCUMENT_TYPE, String(store.documentIdentity().generation));
+                    e.dataTransfer.effectAllowed = "copyMove";
                   }}
                 >
                   <div style={{ display: "flex", "align-items": "center", gap: "4px" }}>
@@ -239,16 +242,9 @@ export function PresetEditor() {
                     <button
                       class="preset-add-track-btn"
                       aria-label={i18n.t("preset.addTrack")}
-                      onClick={async (e) => {
+                      onClick={(e) => {
                         e.stopPropagation();
-                        const trackName = preset.name.replace(/\s+\d+$/, "");
-                        // Choose instrument based on preset source type
-                        const isDrums = preset.source === "soundfont" && preset.program === 0;
-                        const instCat = isDrums ? "drums" : preset.source === "clap" ? "synth" : "keys";
-                        const instName = isDrums ? "acoustic_kit" : preset.source === "clap" ? `clap_${preset.name}` : "piano";
-                        // The preset rides along with the track: one edit, one
-                        // graph rebuild instead of two.
-                        await store.addTrack(trackName, instCat, instName, preset.name);
+                        addPresetTrack(preset.name);
                       }}
                       {...useTooltip(() => i18n.t("preset.addTrack"))}
                     >+↗</button>
@@ -522,17 +518,20 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
     return typeof issue === "function" ? issue() : issue ? i18n.t("preset.updateFailed", { error: issue }) : null;
   };
 
-  const gmName = createMemo(() => {
-    const program = p().program;
-    if (program == null) return null;
-    if (program === 0 && p().source === "soundfont") {
-      // Check if this preset is used by any drum track/pattern
-      const isDrums = store.project.tracks.some(t => t.preset === p().name && t.instrument.category === "drums")
-        || store.project.patterns.some(pat => pat.preset === p().name && pat.instrument.category === "drums");
-      if (isDrums) return i18n.t("preset.standardDrums");
+  const drumPrograms = createMemo(() => presetInstrument(effective() ?? p()).category === "drums");
+  const programLabel = (program: number, view: "tile" | "detail" = "tile") => {
+    if (drumPrograms()) {
+      const kit = program === 0 ? i18n.t("preset.standardDrums") : i18n.t("preset.drumkit");
+      return view === "tile" && program === 0 ? kit : `${kit} (${program})`;
     }
-    return presetProgramLabel(program);
-  });
+    const label = presetProgramLabel(program);
+    return view === "detail" ? `${label} (${program})` : label;
+  };
+  const currentProgram = () => (effective() ?? p()).program;
+  const currentProgramLabel = () => {
+    const program = currentProgram();
+    return program == null ? i18n.t("preset.notSet") : programLabel(program, "detail");
+  };
 
   const usedBy = createMemo(() =>
     store.project.tracks.filter((t) => t.preset === p().name).map((t) => t.name)
@@ -1195,34 +1194,39 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
       </aside>
       <div class="preset-workspace">
       {/* SoundFont GM picker */}
-      <Show when={p().source === "soundfont"}>
+      <Show when={(effective() ?? p()).source === "soundfont"}>
         <div class="preset-detail-section">
           <div class="preset-detail-label">{i18n.t("preset.gmProgram")}</div>
-          <div class="preset-detail-value">{gmName() ?? i18n.t("preset.notSet")} <Show when={p().program != null}>({p().program})</Show></div>
-          <div class="preset-program-grid">
-            <For each={GM_PROGRAMS}>
-              {(gm) => (
-                <button
-                  class="preset-program-btn"
-                  classList={{
-                    active: p().program === gm.program,
-                    loading: programPending() === gm.program,
-                  }}
-                  disabled={programPending() !== null}
-                  aria-busy={programPending() === gm.program}
-                  {...useTooltip(() => `${presetProgramLabel(gm.program)} (${presetCategoryLabel(gm.category)})`)}
-                  onClick={() => void pickProgram(gm.program)}
-                >
-                  <span class="preset-program-btn-name">{presetProgramLabel(gm.program)}</span>
-                </button>
-              )}
-            </For>
-          </div>
-          <Show when={programPending() !== null}>
-            <div class="preset-program-pending" role="status" aria-live="polite">
-              <span class="preset-params-spinner" aria-hidden="true" />
-              <span>{i18n.t("preset.programPreparing", { name: presetProgramLabel(programPending()!) })}</span>
+          <div class="preset-detail-value">{currentProgramLabel()}</div>
+          {/* The program command requires an authored SoundFont source. */}
+          <Show when={p().source === "soundfont"}>
+            <div class="preset-program-grid">
+              <For each={GM_PROGRAMS}>
+                {(gm) => (
+                  <button
+                    class="preset-program-btn"
+                    classList={{
+                      active: currentProgram() === gm.program,
+                      loading: programPending() === gm.program,
+                    }}
+                    disabled={programPending() !== null}
+                    aria-busy={programPending() === gm.program}
+                    {...useTooltip(() => drumPrograms()
+                      ? programLabel(gm.program)
+                      : `${programLabel(gm.program)} (${presetCategoryLabel(gm.category)})`)}
+                    onClick={() => void pickProgram(gm.program)}
+                  >
+                    <span class="preset-program-btn-name">{programLabel(gm.program)}</span>
+                  </button>
+                )}
+              </For>
             </div>
+            <Show when={programPending() !== null}>
+              <div class="preset-program-pending" role="status" aria-live="polite">
+                <span class="preset-params-spinner" aria-hidden="true" />
+                <span>{i18n.t("preset.programPreparing", { name: programLabel(programPending()!) })}</span>
+              </div>
+            </Show>
           </Show>
         </div>
       </Show>

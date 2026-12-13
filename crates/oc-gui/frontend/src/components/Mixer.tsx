@@ -8,6 +8,7 @@ import { NodeMixer } from "./NodeMixer";
 import { BusActions } from "./BusActions";
 import { ConnectionDetail, removeConnection } from "./ConnectionDetail";
 import { i18n } from "../stores/i18n";
+import { addPresetTrack, PRESET_DOCUMENT_TYPE } from "./presetTrack";
 import { Dropdown } from "./Dropdown";
 
 export function Mixer() {
@@ -107,19 +108,14 @@ export function Mixer() {
           e.dataTransfer.dropEffect = "copy";
         }
       }}
-      onDrop={async (e) => {
+      onDrop={(e) => {
         const presetName = e.dataTransfer?.getData("application/x-preset");
         if (presetName) {
           e.preventDefault();
-          const trackName = presetName.replace(/\s+\d+$/, "");
-          const preset = store.project.presets.find(p => p.name === presetName);
-          const isDrums = preset?.source === "soundfont" && preset?.program === 0;
-          const instCat = isDrums ? "drums" : preset?.source === "clap" ? "synth" : "keys";
-          const instName = isDrums ? "acoustic_kit" : preset?.source === "clap" ? `clap_${presetName}` : "piano";
-          const newIdx = await store.addTrack(trackName, instCat, instName);
-          if (newIdx >= 0) {
-            await store.setTrackPreset(newIdx, presetName);
-          }
+          const transfer = e.dataTransfer;
+          if (transfer?.types?.includes(PRESET_DOCUMENT_TYPE)
+            && transfer.getData(PRESET_DOCUMENT_TYPE) !== String(store.documentIdentity().generation)) return;
+          addPresetTrack(presetName);
         }
       }}
     >
