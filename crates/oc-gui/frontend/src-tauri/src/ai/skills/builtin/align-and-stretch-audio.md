@@ -3,7 +3,7 @@ id: align-and-stretch-audio
 title: Align imported audio and stems
 when: Imported stems drift, long recordings have mixed sample rates, or a clip needs time stretch or transposition.
 category: editing
-version: 10
+version: 11
 tools: [audio_clip_set_placement, import_aligned_stems, audio_clips_list, audio_clip_transients, audio_clip_set_playback, audio_clip_edit_range, project_get, project_extract, project_set_tempo, tempo_map_set, edit_subtree, project_validate, audition_range]
 ---
 Find the file origin and tempo. For synchronized stems, keep their lengths
@@ -26,10 +26,10 @@ Read `project_get` and `project_extract`. Edit the placement for its timeline ra
 For one variation isolate a placement first. Read dsl-subtree-paths for the steps.
 The raw `source_range:` selects original media before processing. An `offset:`
 skips processed time within the placement. A placement trim changes level.
-Warp anchors, source ranges and tempo following can be written but block playback.
+Warp anchors and automatic tempo following still block playback.
 Inspect `authored.playback_gap` before requesting a render. For an audible test use
 a supported ratio and placement, or a retained print of the required processing.
-Stretch is output length divided by input length.
+At unit speed, stretch is output length divided by the selected source length.
 For an equal-length phrase, source BPM / target BPM gives 130 / 150 ≈ 0.867.
 
 Offset is in output time after stretch. Compare bypassed and processed

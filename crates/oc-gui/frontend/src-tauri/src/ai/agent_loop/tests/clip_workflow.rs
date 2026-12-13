@@ -538,7 +538,9 @@ fn discovered_sample_pitch_and_crop_distinguish_renderable_audio_from_authored_s
     fs::create_dir(&sounds).unwrap();
     let samples: Vec<_> = (0..44100)
         .flat_map(|i| {
-            let value = (i as f32 * 0.06).sin() * 0.3;
+            // The first 100 ms identify the beginning of the full source.
+            let hz = if i < 4410 { 220.0 } else { 880.0 };
+            let value = (std::f32::consts::TAU * hz * i as f32 / 44100.0).sin() * 0.3;
             [value, value]
         })
         .collect();
@@ -566,24 +568,55 @@ fn discovered_sample_pitch_and_crop_distinguish_renderable_audio_from_authored_s
         "@project\n  tempo: 120\n@clip hit | sample: \"{path}\", pitch: -2st\n@track row\n  clip: hit [0 - 1]\n"
     );
     let cropped = source.replace("pitch: -2st", "pitch: -2st, source_range: [0.1s - 0.4s]");
+    let unsupported = cropped.replace("pitch: -2st", "pitch: -2st, tempo_follow: true");
     let state = fake.clips.as_ref().unwrap();
     fake.edit_clip("pitch", &source);
-    fake.render_clip("pitched");
+    let full = fake.render_clip("pitched");
     fake.edit_clip("crop", &cropped);
-    fake.render_clip("unavailable");
+    let selected = fake.render_clip("selected");
+    fake.edit_clip("follow", &unsupported);
+    let unavailable = fake.render_clip("unavailable");
     let outcome = block_on(fake.run(SessionPermission::Write));
     assert!(!outcome.failed, "{outcome:?}");
     let results = fake.results();
-    assert_eq!(results[0].1["applied"], true, "{results:?}");
-    assert!(
-        results[1].1["pre_encode"]["peak_dbfs"].is_number(),
-        "{results:?}"
-    );
-    assert_eq!(results[2].1["applied"], true, "{results:?}");
-    assert!(results[3].1["error"].is_string(), "{results:?}");
-    assert!(!root.join("unavailable.wav").exists());
+    for index in [0, 2, 4] {
+        assert_eq!(results[index].1["applied"], true, "{results:?}");
+    }
+    for (index, path, dsl) in [(1, full, source), (3, selected, cropped)] {
+        let rendered = &results[index].1;
+        assert_eq!(rendered["path"], json!(path), "{results:?}");
+        assert!(rendered["pre_encode"]["peak_dbfs"].is_number());
+        assert_eq!(
+            rendered["clip_evidence"]["dsl_sha"],
+            crate::ai::sessions::dsl_digest(&dsl)
+        );
+        let mut reader = hound::WavReader::open(path).unwrap();
+        let rate = reader.spec().sample_rate as usize;
+        let audio = oc_engine::wav::read_stereo_window(&mut reader, 0..rate / 2).unwrap();
+        // Down two semitones, 220 and 880 Hz become about 196 and 784 Hz.
+        // The crop starts on the second tone and exhausts it after 300 ms,
+        // before the half-second placement ends.
+        let at_ms = |ms: usize| rate * ms / 1000 * 2;
+        let start = &audio[at_ms(25)..at_ms(85)];
+        let cycles = start
+            .windows(3)
+            .step_by(2)
+            .filter(|w| w[0] <= 0.0 && w[2] > 0.0)
+            .count();
+        assert!(audio[at_ms(240)..at_ms(270)].iter().any(|s| s.abs() > 0.01));
+        let tail = &audio[at_ms(380)..at_ms(460)];
+        if index == 1 {
+            assert!((9..=15).contains(&cycles), "{cycles}");
+            assert!(tail.iter().any(|s| s.abs() > 0.01));
+        } else {
+            assert!((44..=50).contains(&cycles), "{cycles}");
+            assert!(tail.iter().all(|s| s.abs() < 0.001));
+        }
+    }
+    assert!(results[5].1["error"].is_string(), "{results:?}");
+    assert!(!unavailable.exists());
     let inner = state.lock_inner();
-    assert_eq!(inner.dsl_source, cropped);
+    assert_eq!(inner.dsl_source, unsupported);
     assert!(inner.require_playback().is_err());
 }
 
