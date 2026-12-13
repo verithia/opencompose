@@ -1486,7 +1486,7 @@ function NotePianoRoll() {
   // Reuse the viewport between polls so moving the playhead does not force
   // a layout read on every animation frame. Scrubbing always measures live.
   let followView: { state: ReturnType<typeof store.transport>; left: number; width: number } | undefined;
-  createEffect(() => {
+  function followCursor() {
     const cx = cursorX();
     const t = store.transport();
     const scrubbing = store.scrubPosition() !== null;
@@ -1507,6 +1507,19 @@ function NotePianoRoll() {
       gridRef.scrollLeft = Math.max(0, cx - 40);
       followView = undefined;
     }
+  }
+
+  createEffect(followCursor);
+  onMount(() => {
+    if (!gridRef || typeof ResizeObserver !== "function") return;
+    // A hold can outlast interpolation, so a resize may be the only cue
+    // to bring the cursor back into view.
+    const observer = new ResizeObserver(() => {
+      followView = undefined;
+      followCursor();
+    });
+    observer.observe(gridRef);
+    onCleanup(() => observer.disconnect());
   });
 
   // Snap guide position — vertical alignment line during drag

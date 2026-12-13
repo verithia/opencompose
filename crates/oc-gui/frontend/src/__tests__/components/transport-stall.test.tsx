@@ -170,6 +170,39 @@ describe("arrangement display clock", () => {
     }
   });
 
+  it("remeasures a narrowed piano roll during a hold and disconnects on close", async () => {
+    const observers = new Map<() => void, Element>();
+    vi.stubGlobal("ResizeObserver", class {
+      readonly notify: () => void;
+      constructor(notify: () => void) { this.notify = notify; }
+      observe(target: Element) { observers.set(this.notify, target); }
+      disconnect() { observers.delete(this.notify); }
+    });
+    try {
+      store.setSelectedPatternName("melody");
+      panelStore.openBottom("pianoroll");
+      const grid = container.querySelector<HTMLElement>(".pianoroll-scroll")!;
+      const width = vi.fn(() => 600);
+      Object.defineProperty(grid, "clientWidth", { configurable: true, get: width });
+      sample = at(2);
+      read = () => new Promise(() => {});
+      await store.play();
+      // The initial centering observer has retired and prediction has stopped.
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(grid.scrollLeft).toBe(0);
+      width.mockReturnValue(210);
+      const listeners = [...observers].filter(([, target]) => target === grid);
+      for (const [notify] of listeners) notify();
+      expect(grid.scrollLeft).toBeGreaterThan(0);
+      expect(listeners).toHaveLength(1);
+      panelStore.closeBottom();
+      expect([...observers.values()]).not.toContain(grid);
+    } finally {
+      panelStore.closeBottom();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("does not retreat or accumulate lead across a live edit and stationary polls", async () => {
     sample = at(8.4);
     await store.play();
