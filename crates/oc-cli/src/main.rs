@@ -2786,7 +2786,7 @@ fn filename_slug(name: &str) -> String {
 
 fn print_legacy_effect_warnings(project: &oc_dsl::ast::Project) {
     for warning in oc_engine::dsp::legacy_warnings(project) {
-        eprintln!("warning: {warning}");
+        render_output::print_warning(&warning);
     }
 }
 

@@ -3,8 +3,12 @@
 
 pub(super) fn print_warnings() {
     for warning in oc_engine::render_warnings::take() {
-        eprintln!("warning: {}", single_line(&warning));
+        print_warning(&warning);
     }
+}
+
+pub(super) fn print_warning(warning: &str) {
+    eprintln!("warning: {}", single_line(warning));
 }
 
 pub(super) fn path(path: &std::path::Path) -> String {

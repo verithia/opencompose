@@ -200,3 +200,62 @@ fn stem_export_escapes_encoder_paths_and_preserves_the_three_mix_contributors() 
             .all(|(sample, total)| (sample - total).abs() < 1e-6)
     );
 }
+
+fn check_legacy_shorthand(args: &[&str]) {
+    let mut project = oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset tone
+  source: builtin
+  plugin: "builtin.test_tone"
+@track lead | preset: tone, instrument: synth/lead_square
+  effects:
+    - reverb: type=hall
+  @phrase note [1:1 - 1:2]
+    C4 q mf
+"#,
+    )
+    .unwrap();
+    project.tracks[0].effects[0].params[0].1 =
+        oc_dsl::ast::ParamValue::String("🎹\u{2028}room\r\n\x1b[31m".into());
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("tone.ocpc"),
+        oc_dsl::diff::compressed::encode_project(&project).unwrap(),
+    )
+    .unwrap();
+    let output = crate::ocp()
+        .current_dir(dir.path())
+        .env("OPENCOMPOSE_CONFIG_DIR", dir.path().join("profile"))
+        .env_remove("OCP_SOUNDFONT")
+        .args(args)
+        .args(["--sample-rate", "8000", "-o", "tone.wav"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr:?}");
+    assert!(
+        stderr.contains(r"type=🎹\u{2028}room\r\n\u{1b}[31m"),
+        "{stderr:?}"
+    );
+    assert!(!stderr.contains(['\u{2028}', '\r', '\x1b']), "{stderr:?}");
+}
+
+#[test]
+fn render_escapes_legacy_shorthand() {
+    check_legacy_shorthand(&["render", "tone.ocpc"]);
+}
+
+#[test]
+fn bounce_escapes_legacy_shorthand() {
+    check_legacy_shorthand(&[
+        "bounce",
+        "tone.ocpc",
+        "--track",
+        "lead",
+        "--from",
+        "1:1",
+        "--to",
+        "1:2",
+    ]);
+}
