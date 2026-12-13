@@ -548,6 +548,30 @@ mod tests {
     }
 
     #[test]
+    fn history_cleanup_rechecks_the_marker_and_timestamps_under_lock() {
+        let roots = roots();
+        let project = roots.folder.join("lost.ocp");
+        history_for(&project);
+        let dir = journal::dir_for(&project);
+        let later = SystemTime::now() + STALE_AFTER + DAY;
+        let item = inventory_in(later, &roots.folder)
+            .into_iter()
+            .find(|item| item.kind == DataKind::History && item.due)
+            .unwrap();
+        let clean = || remove_item(&item, &|_| false, &roots.folder, Some(later));
+        let state = dir.join("state.json");
+        std::fs::create_dir(&state).unwrap();
+        assert!(clean().is_err());
+        std::fs::remove_dir(&state).unwrap();
+        std::fs::write(dir.join("project.json"), [0xff]).unwrap();
+        assert!(clean().is_err());
+        assert!(dir.exists());
+        history_for(&project);
+        clean().unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
     fn data_updated_after_inventory_survives_automatic_cleanup() {
         let roots = roots();
         let project = roots.folder.join("score.ocp");

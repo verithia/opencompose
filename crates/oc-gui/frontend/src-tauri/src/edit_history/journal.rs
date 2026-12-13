@@ -200,11 +200,25 @@ impl Stored {
 
     /// When the history last changed, from the newest of its files.
     pub(crate) fn touched(&self) -> Option<std::time::SystemTime> {
-        [STATE, ENTRIES, MARKER, INDEX]
-            .iter()
-            .filter_map(|name| std::fs::metadata(self.dir.join(name)).ok())
-            .filter_map(|meta| meta.modified().ok())
-            .max()
+        self.touched_with(Path::symlink_metadata)
+    }
+
+    pub(super) fn touched_with(
+        &self,
+        inspect: impl Fn(&Path) -> io::Result<std::fs::Metadata>,
+    ) -> Option<std::time::SystemTime> {
+        // A new history can contain just the marker. An unreadable file,
+        // however, could hold the newest edit and must prevent expiration.
+        let mut newest = None;
+        for name in [MARKER, STATE, ENTRIES, INDEX] {
+            let meta = match inspect(&self.dir.join(name)) {
+                Ok(meta) if meta.is_file() => meta,
+                Err(error) if name != MARKER && error.kind() == io::ErrorKind::NotFound => continue,
+                _ => return None,
+            };
+            newest = newest.max(Some(meta.modified().ok()?));
+        }
+        newest
     }
 
     /// Bytes the history directory occupies.
