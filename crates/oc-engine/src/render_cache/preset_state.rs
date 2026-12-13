@@ -313,6 +313,48 @@ pub(super) fn resolve_state_file_path<'a>(
     None
 }
 
+/// VST source PCM depends on the winning state assignment, which may
+/// come from a parent preset or a track override. A losing file alias
+/// must not be opened or watched. Preparation owns any assignment error.
+pub(super) fn vst_instrument_state_path(
+    definitions: &[PresetDef],
+    preset: &PresetDef,
+    track: &oc_dsl::ast::Track,
+    root: Option<&Path>,
+) -> Option<PathBuf> {
+    use crate::preset::hosted_parameters::{HostedPresetInput, assemble_hosted_parameters};
+    use oc_host::preset_parameters::{
+        HostOwnedParameter, HostParameterConsumer, HostStateEncoding,
+    };
+
+    if track.instrument.is_midi_only() {
+        return None;
+    }
+    let format = match preset.source.as_deref()? {
+        "vst2" => PluginFormat::Vst2,
+        "vst3" => PluginFormat::Vst3,
+        _ => return None,
+    };
+    let assembled = assemble_hosted_parameters(HostedPresetInput {
+        definitions,
+        preset_name: &preset.name,
+        track: Some(track),
+        derived: &[],
+        format,
+    })
+    .ok()?;
+    let entry = assembled.host_parameter(HostParameterConsumer::State)?;
+    match (entry.parameter, entry.assignment.value) {
+        (
+            HostOwnedParameter::State(
+                HostStateEncoding::File | HostStateEncoding::ImportedVst3Resource,
+            ),
+            ParamValue::String(file),
+        ) => Some(resolve_state_resource_path(file, root)),
+        _ => None,
+    }
+}
+
 /// A borrowed state declaration; decoding admits its size before allocating bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PluginStateInput<'a> {
