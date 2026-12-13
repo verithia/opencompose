@@ -1544,6 +1544,8 @@ export const es = {
   "ai.step.notes": "Notas del asistente",
   "ai.step.failures": "Llamadas fallidas · {failed}/{count}",
   "ai.activity.moveClip": "Mover el clip n.º {id}",
+  "ai.activity.muteClip": "Silenciar instancia n.º {id}",
+  "ai.activity.unmuteClip": "Activar sonido de la instancia n.º {id}",
   "ai.activity.uniqueClip": "Crear una copia independiente del clip n.º {id}",
   "ai.activity.playbackGap": "Reproducción no disponible",
   "ai.activity.valid": "Validación correcta",

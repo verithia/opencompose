@@ -1640,3 +1640,74 @@ fn placement_comments_on_desktop_and_direct_agent_edits_use_the_same_source() {
     assert!(rig.source().contains("clip: solo [3:1"));
     assert_eq!(rig.source().matches("//").count(), 4);
 }
+
+fn placement_toggle(rig: &Rig, action: &str) -> Value {
+    let mut request = placement_move(rig, "1:1");
+    let args = request["args"].as_object_mut().unwrap();
+    args.remove("track_id");
+    args.remove("start");
+    args.insert("action".into(), json!(action));
+    request
+}
+
+#[test]
+fn placement_mute_persists_once_per_change_without_rewriting_the_shared_definition() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = placement_comments_fixture(dir.path());
+    source.push_str("\n  clip: line [5:1 - 6:1] // leave audible\n");
+    fs::write(dir.path().join("Two voices Ω.ocp"), &source).unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let rev = rig.revision();
+    let first = placement_toggle(&rig, "mute");
+    let mut invalid = first.clone();
+    invalid["args"]["placement_id"] = json!(99999);
+    let bad = rig.send(json!({"action":"invoke","id":"bad-mute","calls":[first,invalid]}));
+    assert_eq!(bad["ok"], false);
+    assert_eq!(rig.source(), source);
+    let request = json!({"action":"invoke","id":"mute","calls":[first,first]});
+    let reply = rig.send(request.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["revision"], rev + 1);
+    assert_eq!(rig.send(request), reply);
+    let edited = source.replacen(", x2", ", x2, mute", 1);
+    assert_ne!(edited, source);
+    assert_eq!(rig.source(), edited);
+    let stale = rig.send(json!({"action":"invoke","id":"stale","calls":[first]}));
+    assert_eq!(stale["ok"], false);
+    let noop =
+        rig.send(json!({"action":"invoke","id":"same","calls":[placement_toggle(&rig, "mute")]}));
+    assert_eq!(noop["ok"], true, "{noop}");
+    assert_eq!(rig.revision(), rev + 1);
+    let live =
+        rig.send(json!({"action":"invoke","id":"live","calls":[placement_toggle(&rig, "unmute")]}));
+    assert_eq!(live["ok"], true, "{live}");
+    assert_eq!(rig.source(), source);
+    assert_eq!(
+        rig.call("undo", "undo", json!({"expected_revision":rev+2}))["ok"],
+        true
+    );
+    assert_eq!(rig.source(), edited);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), edited);
+}
+
+#[test]
+fn placement_mute_receipt_reports_only_the_final_playback_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"@track row
+  @clip a [0 - 2], mute | sample: "a.wav", tempo_follow: true"#;
+    fs::write(dir.path().join("Two voices Ω.ocp"), source).unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let both = rig.send(json!({"action":"invoke","id":"both","calls":[placement_toggle(&rig, "unmute"),placement_toggle(&rig, "mute")]}));
+    assert_eq!(both["ok"], true, "{both}");
+    assert!(both.get("playback_gap_code").is_none());
+    let request =
+        json!({"action":"invoke","id":"enable","calls":[placement_toggle(&rig, "unmute")]});
+    let reply = rig.send(request.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["playback_gap_code"], "not_yet_playable");
+    assert_eq!(rig.send(request), reply);
+    let restored = rig
+        .send(json!({"action":"invoke","id":"restore","calls":[placement_toggle(&rig, "mute")]}));
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert!(restored.get("playback_gap_code").is_none());
+}

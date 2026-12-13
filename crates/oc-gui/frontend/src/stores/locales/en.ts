@@ -2766,6 +2766,8 @@ export const en = {
     "ai.step.notes": "Assistant notes",
     "ai.step.failures": "Failed calls · {failed}/{count}",
     "ai.activity.moveClip": "Move clip #{id}",
+    "ai.activity.muteClip": "Mute placement #{id}",
+    "ai.activity.unmuteClip": "Unmute placement #{id}",
     "ai.activity.uniqueClip": "Make clip #{id} independent",
     "ai.activity.playbackGap": "Playback unavailable",
     "ai.activity.valid": "Validation passed",

@@ -378,6 +378,18 @@ impl Client<'_> {
         } else {
             Value::Array(results)
         };
+        // Report only the final authored state. An intermediate edit can make
+        // an owner unavailable until the next call in the same batch.
+        let playback_gap_code = edit
+            .then(|| {
+                inner
+                    .authored
+                    .as_ref()?
+                    .playback_gap
+                    .as_ref()
+                    .map(|gap| gap.code.clone())
+            })
+            .flatten();
         let changed = edit && inner.revision != revision;
         let current = inner.revision;
         let epoch = inner.content_epoch;
@@ -417,9 +429,11 @@ impl Client<'_> {
                 result = Value::Null;
             }
         }
-        Ok(
-            json!({"ok":warning.is_none(),"code":warning,"revision":current,"content_epoch":epoch,
-            "changed":changed,"ui_synced":synchronized,"result":result}),
-        )
+        let mut receipt = json!({"ok":warning.is_none(),"code":warning,"revision":current,"content_epoch":epoch,
+            "changed":changed,"ui_synced":synchronized,"result":result});
+        if let Some(code) = playback_gap_code {
+            receipt["playback_gap_code"] = Value::String(code);
+        }
+        Ok(receipt)
     }
 }

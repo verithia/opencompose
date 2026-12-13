@@ -2790,6 +2790,8 @@ export const zhHant = {
   "ai.step.notes": "助理說明",
   "ai.step.failures": "呼叫失敗 · {failed}/{count}",
   "ai.activity.moveClip": "移動片段 #{id}",
+  "ai.activity.muteClip": "將片段實例 #{id} 靜音",
+  "ai.activity.unmuteClip": "取消片段實例 #{id} 的靜音",
   "ai.activity.uniqueClip": "將片段 #{id} 設為獨立副本",
   "ai.activity.playbackGap": "暫時無法播放",
   "ai.activity.valid": "驗證通過",
