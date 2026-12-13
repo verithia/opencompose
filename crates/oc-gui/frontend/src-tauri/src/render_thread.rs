@@ -522,9 +522,24 @@ fn fade_closed_loop_pass(
 /// A pending project owns the next load result. A failure on the graph it
 /// replaces can still arrive between enqueue and dispatch.
 #[derive(Default)]
-struct LoadReport {
+struct WorkerReport {
     queued: usize,
     error: Option<String>,
+    interrupted: Option<InterruptedRun>,
+}
+
+struct InterruptedRun {
+    run: u64,
+    reason: String,
+}
+
+impl WorkerReport {
+    fn load_error(&self) -> Option<String> {
+        if self.queued != 0 {
+            return None;
+        }
+        self.error.clone()
+    }
 }
 
 pub struct StreamingPlayback {
@@ -582,7 +597,7 @@ pub struct StreamingPlayback {
     #[cfg(test)]
     pub sounding_voices: Arc<AtomicU64>,
     /// Main/render-thread diagnostic only; the audio callback never locks this.
-    load_report: Mutex<LoadReport>,
+    worker_report: Mutex<WorkerReport>,
     /// Incremented on seek. Audio callback discards stale buffer data when this
     /// changes. Render thread writes this value after flushing and re-rendering.
     pub seek_generation: AtomicU64,
@@ -641,7 +656,7 @@ impl StreamingPlayback {
     fn mark_project_loaded(&self) {
         // Serialize publication with enqueue so an older load cannot finish
         // a newer request while the worker still has it in the queue.
-        let report = self.load_report.lock().unwrap();
+        let report = self.worker_report.lock().unwrap();
         if report.queued == 0 {
             self.project_loaded.store(true, Ordering::Release);
         }
@@ -878,7 +893,7 @@ fn streaming_playback(consumer: rtrb::Consumer<f32>) -> StreamingPlayback {
         chain_patches: AtomicU64::new(0),
         #[cfg(test)]
         sounding_voices: Arc::new(AtomicU64::new(0)),
-        load_report: Mutex::default(),
+        worker_report: Mutex::default(),
         seek_generation: AtomicU64::new(0),
         callback_generation: AtomicU64::new(0),
         muted: AtomicBool::new(false),
@@ -1009,7 +1024,7 @@ impl RenderThreadHandle {
             &cmd,
             RenderCommand::ProjectChanged { .. } | RenderCommand::SavedRackMacro { .. }
         ) {
-            let mut report = self.playback.load_report.lock().unwrap();
+            let mut report = self.playback.worker_report.lock().unwrap();
             report.queued += 1;
             self.playback.project_loaded.store(false, Ordering::Release);
         }
@@ -1051,11 +1066,22 @@ impl RenderThreadHandle {
 
     /// Reason the last project load failed, if it did.
     pub fn load_error(&self) -> Option<String> {
-        let report = self.playback.load_report.lock().unwrap();
-        if report.queued != 0 {
-            return None;
+        self.playback.worker_report.lock().unwrap().load_error()
+    }
+
+    /// A successful live edit can replace a failed graph without restarting
+    /// its run. Only that run's transport should see the interruption.
+    pub(crate) fn poll_transport_error(&self, pending_play: Option<u64>) -> Option<String> {
+        let mut report = self.playback.worker_report.lock().unwrap();
+        if report.error.is_some() || !self.playback.project_loaded.load(Ordering::Acquire) {
+            return report.load_error();
         }
-        report.error.clone()
+        // The transport retains the status until the next manual action.
+        let interrupted = report.interrupted.take()?;
+        let run =
+            pending_play.unwrap_or_else(|| self.playback.play_applied.load(Ordering::Acquire));
+        (run == interrupted.run && !self.playback.output_suspended.load(Ordering::Acquire))
+            .then_some(interrupted.reason)
     }
 
     /// Live touch state shared with the GUI commands.
@@ -1503,6 +1529,18 @@ impl RenderState {
         playback
             .total_frames
             .store(self.timeline_end(), Ordering::Release);
+    }
+
+    /// These bindings belong to the worker and outlive any one graph.
+    fn bind_worker_controls(&mut self, playback: &StreamingPlayback) {
+        self.touch = Some(Arc::clone(&playback.touch));
+        self.midi_cc.clone_from(&playback.midi_cc);
+        self.preset_macros.clone_from(&playback.preset_macros);
+        #[cfg(test)]
+        {
+            self.sounding_voices = Arc::clone(&playback.sounding_voices);
+            self.publish_sounding_voices();
+        }
     }
 
     /// Load a project, resolving its relative media paths against `root`.
@@ -3500,6 +3538,7 @@ fn fail_playback(state: &mut RenderState, playback: &StreamingPlayback, error: S
     let lane_generation = state.lane_generation.wrapping_add(1);
     let next_epoch = state.source_epoch.wrapping_add(1);
     *state = RenderState::new(state.sample_rate);
+    state.bind_worker_controls(playback);
     state.source_epoch = next_epoch;
     state.meter_hub = meter_hub;
     state.block_workers = block_workers;
@@ -3514,7 +3553,7 @@ fn fail_playback(state: &mut RenderState, playback: &StreamingPlayback, error: S
     playback.active_sources.store(0, Ordering::Release);
     playback.meters.clear();
     playback.meters.set_unavailable(error.clone());
-    playback.load_report.lock().unwrap().error = Some(error);
+    playback.worker_report.lock().unwrap().error = Some(error);
     invalidate_playback_buffer(playback);
 }
 
@@ -3610,13 +3649,7 @@ fn render_loop(
     state.meter_hub = Some(Arc::clone(&playback.meters));
     state.instrument_instantiations = Arc::clone(&playback.instrument_instantiations);
     state.chain_latency_frames = Arc::clone(&playback.chain_latency_frames);
-    #[cfg(test)]
-    {
-        state.sounding_voices = Arc::clone(&playback.sounding_voices);
-    }
-    state.touch = Some(Arc::clone(&playback.touch));
-    state.midi_cc = playback.midi_cc.clone();
-    state.preset_macros = playback.preset_macros.clone();
+    state.bind_worker_controls(&playback);
     // This worker runs the background loader, so its loads may defer lanes.
     state.defer_lanes = true;
     // Reset whenever a seek generation has not been acknowledged for this long.
@@ -3668,7 +3701,7 @@ fn render_loop(
             state.warm_fill = false;
             playback.warm_state.store(WARM_IDLE, Ordering::Release);
             playback.active.store(false, Ordering::Release);
-            playback.load_report.lock().unwrap().error = Some(error);
+            playback.worker_report.lock().unwrap().error = Some(error);
         }
         // Check for commands (non-blocking when playing, blocking when idle)
         let cmd = if state.playing
@@ -3697,14 +3730,18 @@ fn render_loop(
             loop_generation = requested_loop;
             // A failed seek already invalidates the graph and ring. The
             // dequeued command still needs dispatch and acknowledgement.
-            if state.playing
-                && !state.warm_fill
-                && state.seek_target.is_none()
-                && seek_or_fail(&mut state, &playback, playback.audible_frames())
-            {
-                state.ring_prefilled = false;
-                // Flush the previous generation before this one is written.
-                invalidate_playback_buffer(&playback);
+            if state.playing && !state.warm_fill && state.seek_target.is_none() {
+                if seek_or_fail(&mut state, &playback, playback.audible_frames()) {
+                    state.ring_prefilled = false;
+                    // Flush the previous generation before this one is written.
+                    invalidate_playback_buffer(&playback);
+                } else {
+                    let mut report = playback.worker_report.lock().unwrap();
+                    report.interrupted = report.error.clone().map(|reason| InterruptedRun {
+                        run: playback.play_applied.load(Ordering::Acquire),
+                        reason,
+                    });
+                }
             }
         }
 
@@ -3895,7 +3932,7 @@ fn render_loop(
                     // Reject the position without replacing the original
                     // failure with a second error for the discarded project.
                     if state.project.is_none()
-                        && playback.load_report.lock().unwrap().error.is_some()
+                        && playback.worker_report.lock().unwrap().error.is_some()
                     {
                         continue;
                     }
@@ -3957,7 +3994,7 @@ fn render_loop(
                     ..
                 } => {
                     {
-                        let mut report = playback.load_report.lock().unwrap();
+                        let mut report = playback.worker_report.lock().unwrap();
                         report.queued = report.queued.saturating_sub(1);
                         report.error = None;
                     }
