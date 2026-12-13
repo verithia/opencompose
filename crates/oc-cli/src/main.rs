@@ -1294,7 +1294,9 @@ fn run() -> Result<()> {
             }
 
             // Parse
-            let purpose = if stems.is_some() && !no_track_stems {
+            // Bus-only exports also capture insert stages before a disconnected
+            // output reaches its muted sink.
+            let purpose = if stems.is_some() {
                 ScorePurpose::FullPerformance
             } else {
                 ScorePurpose::Playback
