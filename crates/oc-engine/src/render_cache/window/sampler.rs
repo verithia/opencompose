@@ -7,6 +7,7 @@ mod media;
 
 use super::*;
 use crate::block_workers::{BlockWorkers, DisjointSlice};
+use crate::graph::BlockSources;
 use oc_dsl::ast::EffectType;
 use oc_synth::sampler::{SamplePool, Sampler, patch_from_params_in};
 use std::fmt::Write;
@@ -91,13 +92,54 @@ struct Lane {
 struct SourceJob<'a> {
     sampler: &'a mut Sampler,
     events: Vec<&'a MidiEvent>,
-    buffer: &'a mut [f32],
+    check_width: bool,
+    ambiguous: bool,
 }
 
 impl SourceJob<'_> {
-    fn render(&mut self, start: u64, rate: u32) {
+    fn render(&mut self, buffer: &mut [f32], start: u64, rate: u32) {
         self.sampler
-            .render_event_window(&self.events, start, self.buffer, rate);
+            .render_event_window(&self.events, start, buffer, rate);
+        // Check before the track job applies the fader. A mono prefix can
+        // require a different pan law if a future note is stereo.
+        self.ambiguous = self.check_width
+            && !is_silent(buffer)
+            && SourceWidth::of_buffer(buffer) != SourceWidth::Stereo;
+    }
+}
+
+/// Each track owns exactly one instrument, so its track job can render
+/// straight into the mix buffer. Independent buses need not wait for all
+/// the instruments, and the master still gathers in the graph's order.
+struct SamplerBlock<'block, 'lane> {
+    jobs: DisjointSlice<'block, Option<SourceJob<'lane>>>,
+    start: u64,
+    rate: u32,
+    cancel: Option<&'block crate::render_cancel::CancelToken>,
+}
+
+impl BlockSources for SamplerBlock<'_, '_> {
+    fn source_tracks(&self) -> &[usize] {
+        &[]
+    }
+
+    unsafe fn render(&self, _: usize) {
+        unreachable!("samplers render in their track jobs")
+    }
+
+    unsafe fn mix_track(&self, track: usize, buffer: &mut [f32]) {
+        if crate::render_cancel::stopped(self.cancel) {
+            return;
+        }
+        // SAFETY: the graph runs each track exactly once. Each slot owns
+        // its exclusive sampler reference until the dispatch joins.
+        if let Some(job) = unsafe { self.jobs.get(track) } {
+            job.render(buffer, self.start, self.rate);
+        }
+    }
+
+    unsafe fn aux(&self, _: usize, _: usize) -> Option<&[f32]> {
+        None
     }
 }
 
@@ -279,7 +321,9 @@ impl SamplerPrefix {
             }
             let stop = target.min(start + BLOCK as u64);
             let samples = (stop - start) as usize * 2;
-            let mut jobs = Vec::new();
+            let mut jobs = Vec::with_capacity(self.lanes.len());
+            jobs.resize_with(self.lanes.len(), || None);
+            let mut active_count = 0;
             for (index, (lane, buffer)) in self.lanes.iter_mut().zip(&mut buffers).enumerate() {
                 buffer.clear();
                 if crate::render_cancel::stopped(cancel) {
@@ -356,69 +400,76 @@ impl SamplerPrefix {
                 }
                 buffer.resize(samples, 0.0);
                 if active {
-                    jobs.push(SourceJob {
+                    active_count += 1;
+                    jobs[index] = Some(SourceJob {
                         sampler,
                         events: events.iter().collect(),
-                        buffer,
+                        check_width: !lane.symmetric
+                            && graph.track_widths()[index] == SourceWidth::Mono,
+                        ambiguous: false,
                     });
                 }
             }
-            let source_stage = crate::stage_log::stage("sampler window sources");
-            if jobs.len() > 1 && parallelism > 1 {
-                if source_workers.is_none() {
-                    source_workers = Some(
-                        BlockWorkers::offline(parallelism, "range-sampler")
-                            .map_err(|error| error.to_string())?,
-                    );
-                }
-                let jobs = DisjointSlice::new(&mut jobs);
-                source_workers
-                    .as_mut()
-                    .expect("request worker pool")
-                    .dispatch(jobs.len(), &|index| {
-                        if !crate::render_cancel::stopped(cancel) {
-                            // SAFETY: dispatch claims each index once. Each job
-                            // owns one lane and its matching output until join.
-                            unsafe { jobs.get(index) }.render(start, rate);
-                        }
-                    })
-                    .map_err(|error| error.to_string())?;
+            if source_workers.is_none()
+                && parallelism > 1
+                && (active_count > 1 || graph.bus_chains.len() > 1)
+            {
+                source_workers = Some(
+                    BlockWorkers::offline(parallelism, "range-sampler")
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+            let transport = project_transport(&self.project, start, self.rate);
+            let offset = self.audio.len();
+            let scheduled = if let Some(pool) = source_workers.as_mut() {
+                let _stage = crate::stage_log::stage("sampler window scheduled mix");
+                self.audio.resize(offset + samples, 0.0);
+                graph
+                    .process_offline_with_sources(
+                        &mut buffers,
+                        Some(&transport),
+                        &mut self.audio[offset..],
+                        pool,
+                        &SamplerBlock {
+                            jobs: DisjointSlice::new(&mut jobs),
+                            start,
+                            rate,
+                            cancel,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?
             } else {
-                for job in &mut jobs {
-                    job.render(start, rate);
+                false
+            };
+            if !scheduled {
+                self.audio.truncate(offset);
+                let _stage = crate::stage_log::stage("sampler window serial mix");
+                for (job, buffer) in jobs.iter_mut().zip(&mut buffers) {
+                    if let Some(job) = job {
+                        if crate::render_cancel::stopped(cancel) {
+                            return Err(crate::render_cancel::cancelled());
+                        }
+                        job.render(buffer, start, rate);
+                    }
                 }
-            }
-            if crate::render_cancel::stopped(cancel) {
-                return Err(crate::render_cancel::cancelled());
-            }
-            drop(source_stage);
-            let _mix_stage = crate::stage_log::stage("sampler window mix");
-            for (index, (lane, buffer)) in self.lanes.iter().zip(&buffers).enumerate() {
-                // A mono prefix can require a different pan law if a future
-                // note is stereo. Never guess its width from an audible block.
-                if !lane.symmetric
-                    && graph.track_widths()[index] == SourceWidth::Mono
-                    && !is_silent(buffer)
-                    && SourceWidth::of_buffer(buffer) != SourceWidth::Stereo
-                {
-                    return Ok(false);
+                // The serial mixer takes its span from the longest input
+                // even when the entire block precedes the first note.
+                if buffers.iter().all(Vec::is_empty) {
+                    buffers[0].resize(samples, 0.0);
                 }
+                self.audio.extend(graph.mix_processed_in_pool(
+                    &mut buffers,
+                    Some(transport),
+                    None,
+                    &HashMap::new(),
+                    1,
+                    source_workers.as_mut(),
+                ));
             }
-            // The mixer takes its span from the longest input even when
-            // the entire block precedes the first note.
-            if buffers.iter().all(Vec::is_empty) {
-                buffers[0].resize(samples, 0.0);
-            }
-            let block = graph.mix_processed_in_pool(
-                &mut buffers,
-                Some(project_transport(&self.project, start, self.rate)),
-                None,
-                &HashMap::new(),
-                1,
-                source_workers.as_mut(),
-            );
             crate::processing_failure::graph(graph, cancel).map_err(|error| error.to_string())?;
-            self.audio.extend(block);
+            if jobs.iter().flatten().any(|job| job.ambiguous) {
+                return Ok(false);
+            }
             start = stop;
             cache.report_progress(
                 crate::render_cancel::RenderStage::Mixing,
