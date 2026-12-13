@@ -3,7 +3,7 @@ id: edit-vaporwave-sample-collage
 title: Edit a vaporwave sample collage
 when: A vaporwave, eccojams, future funk or signalwave piece needs a stable sampled loop with intentional pitch and space.
 category: production
-version: 5
+version: 6
 tools: [project_extract, project_set_tempo, edit_subtree, project_validate, devices_catalog, render_range, audition_range, audio_clips_list, audio_clip_set_playback, audio_analyze, audio_compare]
 ---
 Keep an untouched authorized source. Mark its phrase, bass movement and
@@ -17,15 +17,16 @@ pitch while changing duration and can smear attacks. Neither is universally
 better for a collage. Compare the actual phrase at the intended final rate.
 
 Extract both the sample definition and its placement. Check `stretch:`, `pitch:`,
-formants, offset and fades before changing the sound. Warp and speed settings can
-prevent playback. Use a verified print for a true varispeed comparison.
+formants, offset and fades before changing the sound. Warp anchors block playback.
+Compare `speed: 0.5` with and without `keep_pitch: false` at unit stretch and
+zero pitch shift. Both double the duration. Linking pitch to speed lowers it an octave.
 A formant shift changes vowel/body character independently where supported, and
 slowing a mix does not imply independent control of every voice in that mix.
 
 If the mode or timing path is uncertain, use a short known calibration clip:
 at 120 BPM in 4/4, a one-second 440 Hz source with attacks at 0 and 0.5 s spans
-1:1 to 1:3 at unity. Use `stretch: 2` with placement `[1:1 - 2:1]`.
-Expect roughly 440 Hz with preserved pitch or 220 Hz with `pitch: -12st`.
+1:1 to 1:3 at unity. Place the half-speed versions at `[1:1 - 2:1]`.
+Expect roughly 440 Hz by default or 220 Hz with `keep_pitch: false`.
 The second attack should move near 1 second. Use short fades, zero offset and no other
 processing. Check actual frames, spectrum resolution and onset shape.
 This is a conditional diagnostic, not a prerequisite for every creative edit.

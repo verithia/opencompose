@@ -277,7 +277,7 @@ pub fn media_stamp(file: &str, root: Option<&Path>) -> Option<(u64, std::time::S
 ///
 /// The refusal names the path that was tried, so a project separated from its
 /// `media/` tree reports where the load looked.
-fn media_path(clip: &AudioClip, root: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn media_path(clip: &AudioClip, root: Option<&Path>) -> Result<PathBuf, String> {
     let path = resolve_path(&clip.file, root)
         .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
     if !path.is_file() {
@@ -315,7 +315,21 @@ pub fn project_end_frame(project: &Project, sample_rate: u32) -> Result<u64, Str
     Ok(end)
 }
 
-/// Duration before any clip processing.
+fn native_frames(
+    clip: &AudioClip,
+    entry: &crate::media_cache::MediaEntry,
+) -> Result<usize, String> {
+    match clip.source_slice {
+        None => Ok(entry.frames()),
+        Some(slice) => {
+            crate::clip_pcm::SourceWindow::resolve(slice, entry.sample_rate(), entry.frames())
+                .map(|window| window.frames())
+                .map_err(|error| format!("audio clip '{}': {error}", clip.name))
+        }
+    }
+}
+
+/// Duration of the selected source before time processing.
 pub fn source_seconds(clip: &AudioClip, root: Option<&Path>) -> Result<f64, String> {
     let path = media_path(clip, root)?;
     let entry = crate::media_cache::shared()
@@ -327,7 +341,7 @@ pub fn source_seconds(clip: &AudioClip, root: Option<&Path>) -> Result<f64, Stri
                 path.display()
             )
         })?;
-    Ok(entry.frames() as f64 / f64::from(entry.sample_rate()))
+    Ok(native_frames(clip, &entry)? as f64 / f64::from(entry.sample_rate()))
 }
 
 /// Playable length of one clip's stretched media, in seconds.
@@ -350,7 +364,7 @@ pub fn content_seconds(
                 path.display()
             )
         })?;
-    let frames = entry.frames();
+    let frames = native_frames(clip, &entry)?;
     let rate = entry.sample_rate();
     let plan = crate::stretch::resolve(project, clip, rate, frames)?;
     let output = if plan.is_bypass() {
@@ -388,7 +402,12 @@ pub fn validate(project: &Project, root: Option<&Path>) -> Result<(), String> {
             configured
         });
         let configured = configured.as_ref().unwrap_or(clip);
-        crate::stretch::resolve(project, configured, entry.sample_rate(), entry.frames())?;
+        crate::stretch::resolve(
+            project,
+            configured,
+            entry.sample_rate(),
+            native_frames(clip, &entry)?,
+        )?;
         validate_loop(project, configured, root)?;
     }
     Ok(())
@@ -450,16 +469,8 @@ pub fn resampled_media(
     quality: crate::resample::ResampleQuality,
     root: Option<&Path>,
 ) -> Result<(crate::media_cache::MediaKey, Arc<Vec<f32>>), String> {
-    let path = media_path(clip, root)?;
-    cache
-        .resampled_with_key(&path, sample_rate, quality)
-        .map_err(|error| {
-            format!(
-                "audio clip '{}': cannot decode {}: {error}",
-                clip.name,
-                path.display()
-            )
-        })
+    let (key, pcm) = project_rate_pcm(cache, clip, sample_rate, quality, root, Default::default())?;
+    Ok((key, pcm.materialize()?))
 }
 
 pub(crate) fn project_rate_pcm(
@@ -472,7 +483,7 @@ pub(crate) fn project_rate_pcm(
 ) -> Result<(crate::media_cache::MediaKey, crate::clip_pcm::ClipPcm), ClipPreparationError> {
     let path = media_path(clip, root)?;
     cache
-        .playback_with_key(&path, sample_rate, quality, cancellation)
+        .playback_with_key(&path, sample_rate, quality, clip.source_slice, cancellation)
         .map_err(|error| {
             error.context(format!(
                 "audio clip '{}': cannot decode {}",
@@ -504,7 +515,7 @@ pub(crate) fn clip_playback_pcm(
         project_rate_pcm(cache, clip, sample_rate, quality, root, Default::default())?;
     let plan = crate::stretch::resolve(project, clip, sample_rate, samples.frames())?;
     let clock = SourceClock::from_plan(&plan, sample_rate);
-    let key = crate::derived_cache::StretchKey::for_plan(&media, sample_rate, &plan, quality);
+    let key = crate::derived_cache::StretchKey::for_clip(&media, sample_rate, &plan, quality, clip);
     if plan.is_bypass() {
         return Ok((key, samples, clock));
     }
@@ -512,8 +523,14 @@ pub(crate) fn clip_playback_pcm(
         .output_frames(samples.frames(), sample_rate)
         .saturating_mul(8);
     let pcm = match samples {
-        ClipPcm::Resident(source) if bytes <= derived.memory_cap() => {
-            ClipPcm::Resident(derived.stretch(&media, source, sample_rate, &plan, quality)?)
+        _ if samples.is_resident() && bytes <= derived.memory_cap() => {
+            ClipPcm::Resident(derived.stretch_cancellable(
+                key.clone(),
+                &samples,
+                &plan,
+                quality,
+                Default::default(),
+            )?)
         }
         _ => {
             let dir = derived.spool_dir(bytes).ok_or_else(|| {
@@ -1159,6 +1176,123 @@ mod tests {
         let mut invalid = project;
         invalid.audio_clip_mut(0).unwrap().fade_curves.fade_out = Some([0.0, 0.0, 1.2, 1.0]);
         assert!(oc_dsl::validate(&invalid).is_err());
+    }
+
+    #[test]
+    fn authored_sample_reverses_the_crop_before_processing_each_pass_and_partial_tail() {
+        use crate::{
+            clip_lane::ClipLanes, derived_cache::DerivedCache, media_cache::MediaCache,
+            resample::ResampleQuality,
+        };
+        const RATE: u32 = 48_000;
+        let dir = tempfile::tempdir().unwrap();
+        let root = Some(dir.path());
+        let mut wav = hound::WavWriter::create(
+            dir.path().join("hit.wav"),
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: RATE,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        let raw: Vec<[f32; 2]> = (0..60_000)
+            .map(|i| {
+                let sample = i as f32 / 100_000.0;
+                [sample, -sample]
+            })
+            .collect();
+        for &sample in raw.as_flattened() {
+            wav.write_sample(sample).unwrap();
+        }
+        wav.finalize().unwrap();
+        let cache = MediaCache::new(None, 4 << 20, 0);
+        let derived = DerivedCache::new(None, 4 << 20, 0);
+        let quality = ResampleQuality::DEFAULT_RENDER;
+        for (transform, reverse, start) in [
+            ("", true, 6_000),
+            (", speed: 2, keep_pitch: false, pitch: -3st", true, 6_000),
+            (", speed: 2, keep_pitch: false, pitch: -3st", false, 6_000),
+            (", speed: 2, keep_pitch: false, pitch: -3st", true, 0),
+        ] {
+            let range = if start == 0 {
+                "[0s - 1s]"
+            } else {
+                "[125ms - 1125ms]"
+            };
+            let mut score = oc_dsl::authored::parse(&format!(
+                "@project\n  tempo: 120\n@clip a | sample: \"hit.wav\", source_range: {range}, reverse: {reverse}{transform}\n@track row\n  clip: a [1q - 1.5q], offset: 125ms, loop: 0.75q"
+            )).unwrap().lower().unwrap();
+            score.properties.live_resample = Some(quality.step());
+            assert_eq!(score.audio_clips().len(), 2);
+            let clip = score.audio_clip(0).unwrap();
+            let mut selected = raw[start..start + 48_000].to_vec();
+            if reverse {
+                selected.reverse();
+            }
+            let plan = crate::stretch::resolve(&score, clip, RATE, selected.len()).unwrap();
+            if !transform.is_empty() {
+                assert_eq!(plan.mode, oc_dsl::ast::StretchMode::Varispeed);
+                assert_eq!((plan.ratio, clip.pitch), (0.5, -3.0));
+            }
+            let processed = if transform.is_empty() {
+                selected.as_flattened().to_vec()
+            } else {
+                plan.bake(selected.as_flattened(), RATE, quality).unwrap()
+            };
+            let mut expected = vec![0.0; 43_000 * 2];
+            expected[24_000 * 2..36_000 * 2].copy_from_slice(&processed[6_000 * 2..18_000 * 2]);
+            expected[36_000 * 2..42_000 * 2].copy_from_slice(&processed[6_000 * 2..12_000 * 2]);
+            let mut mixed = vec![0.0; expected.len()];
+            for clip in score.audio_clips() {
+                super::mix_into_track_with_caches(
+                    &cache, &derived, &mut mixed, &score, clip, RATE, root,
+                )
+                .unwrap();
+            }
+            assert!(mixed == expected, "offline {transform} {reverse} {range}");
+            let lanes = ClipLanes::load_with_caches(&cache, &derived, &score, RATE, root).unwrap();
+            let mut seek = [vec![0.0; 5100 * 2]];
+            lanes.mix_into(35_700, &mut seek).unwrap();
+            assert!(
+                seek[0] == expected[35_700 * 2..40_800 * 2],
+                "live {transform} {reverse} {range}"
+            );
+        }
+        let bypass = oc_dsl::authored::parse(
+            "@project\n  tempo: 120\n@clip a | sample: \"hit.wav\", source_range: [125ms - 1125ms], reverse: true, speed: 2, keep_pitch: false, pitch: -3st, gain: -3dB, invert: true, bypass_processing: true\n@track row\n  clip: a [1q - 3q], offset: 125ms, trim: -6dB"
+        ).unwrap().lower().unwrap();
+        let clip = bypass.audio_clip(0).unwrap();
+        let mut mixed = vec![0.0; 72_000 * 2];
+        super::mix_into_track_with_caches(&cache, &derived, &mut mixed, &bypass, clip, RATE, root)
+            .unwrap();
+        let lanes = ClipLanes::load_with_caches(&cache, &derived, &bypass, RATE, root).unwrap();
+        let mut live = [vec![0.0; mixed.len()]];
+        lanes.mix_into(0, &mut live).unwrap();
+        assert!(live[0] == mixed);
+        let gain = 10.0_f32.powf(-6.0 / 20.0);
+        for (frame, pair) in mixed.as_chunks::<2>().0.iter().enumerate() {
+            let expected = if (24_000..66_000).contains(&frame) {
+                raw[12_000 + frame - 24_000].map(|sample| sample * gain)
+            } else {
+                [0.0; 2]
+            };
+            assert_eq!(*pair, expected, "bypass frame {frame}");
+        }
+        assert_eq!(derived.stats().bakes, 3);
+        let invalid = oc_dsl::authored::parse(
+            "@track row\n  @clip a [0q - 1q] | sample: \"hit.wav\", source_range: [0s - 2s]",
+        )
+        .unwrap()
+        .lower()
+        .unwrap();
+        assert!(
+            super::validate(&invalid, root)
+                .unwrap_err()
+                .contains("source_range")
+        );
+        assert!(ClipLanes::load_with_caches(&cache, &derived, &invalid, RATE, root).is_err());
     }
 
     #[test]

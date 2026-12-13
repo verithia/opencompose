@@ -2199,6 +2199,7 @@ mod tests {
 
     fn test_clip() -> AudioClip {
         AudioClip {
+            source_slice: None,
             name: "lead".to_string(),
             track: "vocal".to_string(),
             playlist_lane: None,

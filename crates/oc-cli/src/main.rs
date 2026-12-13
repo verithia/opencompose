@@ -2525,9 +2525,9 @@ fn align_clips(
     }
     let root = input.parent();
     let reference_clip = &clips[reference_index];
-    samples::check_alignment_source(reference_clip, true)?;
+    samples::check_alignment_source(&document, reference_clip, true)?;
     for &index in &take_indices {
-        samples::check_alignment_source(&clips[index], false)?;
+        samples::check_alignment_source(&document, &clips[index], false)?;
     }
     let (reference_start, reference_length) =
         oc_engine::audio_clip::range_frames(&project, reference_clip, sample_rate)

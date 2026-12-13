@@ -1473,6 +1473,7 @@ mod tests {
         let mut project = crate::parse(REPEATED).unwrap();
         project
             .add_audio_clip(AudioClip {
+                source_slice: None,
                 name: "take".into(),
                 track: "lead".into(),
                 playlist_lane: None,

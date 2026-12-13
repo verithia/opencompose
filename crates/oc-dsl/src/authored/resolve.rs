@@ -31,6 +31,9 @@ impl ClipDefinition {
                     return Ok(Extent::Media);
                 };
                 let duration = range.end.checked_sub(range.start)?.to_rational()?;
+                if sample.bypass_processing == Some(true) {
+                    return Ok(Extent::Seconds(duration));
+                }
                 let speed = Rational::parse_decimal(&sample.speed.unwrap_or(1.0).to_string())?;
                 let stretch = Rational::parse_decimal(&sample.stretch.unwrap_or(1.0).to_string())?;
                 return Ok(Extent::Seconds(

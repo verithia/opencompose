@@ -7,6 +7,7 @@ use crate::commands::tests::support::{default_project, make_audio_track, test_st
 
 fn take_clip(take: u32) -> AudioClip {
     AudioClip {
+        source_slice: None,
         name: format!("vox take {take}"),
         track: "vox".into(),
         playlist_lane: None,

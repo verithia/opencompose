@@ -3556,6 +3556,7 @@ mod tests {
         substituted.tracks.push(bounced);
         substituted
             .add_audio_clip(oc_dsl::ast::AudioClip {
+                source_slice: None,
                 name: "low bounce".to_string(),
                 track: "low (bounced)".to_string(),
                 playlist_lane: None,

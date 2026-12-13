@@ -171,7 +171,7 @@ ocp clip align song.ocp lead-take take-a --dry-run
 ocp clip align song.ocp lead-take take-a --invert
 ```
 
-`clip align` 比较录音和参考片段。每个采样片段只放置一次，关闭循环。参考录音须保持原始起点、速率和极性。请先移除反转、变调、时间扭曲、立体声偏移等处理。静音的录音也参与测量。
+`clip align` 比较录音和参考片段。每个采样片段只放置一次，关闭循环。参考录音须保持原始起点、速率和极性。对齐时测量的是原始文件，请先移除 `source_range:`、反向播放、变速、`keep_pitch: false`、变调、时间扭曲和立体声偏移。静音的录音也参与测量。
 
 命令把开头裁剪量写到放置的 `offset:`，把速率校正写到采样片段的 `stretch:`，并报告对齐后的相关系数。加上 `--invert` 时，系数低于 `-0.25` 就设置 `invert: true`，否则清除反相。
 

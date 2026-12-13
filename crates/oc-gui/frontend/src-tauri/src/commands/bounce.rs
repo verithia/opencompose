@@ -666,6 +666,7 @@ fn preserve_consolidated_frames(
 /// The audio clip a bounce or a consolidate publishes.
 fn bounce_clip(name: &str, track: &str, file: &str, from: BarBeat, to: BarBeat) -> AudioClip {
     AudioClip {
+        source_slice: None,
         name: name.to_string(),
         track: track.to_string(),
         playlist_lane: None,

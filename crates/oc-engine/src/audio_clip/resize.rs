@@ -163,6 +163,7 @@ mod tests {
 
     fn clip() -> AudioClip {
         AudioClip {
+            source_slice: None,
             name: "lead".into(),
             track: "vocal".into(),
             playlist_lane: None,

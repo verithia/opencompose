@@ -3,7 +3,7 @@ id: fit-loops-with-pitch-and-time
 title: Fit sample loops without losing their groove
 when: A loop drifts, has the wrong key, starts on a pickup, or loses attacks after tempo matching.
 category: editing
-version: 2
+version: 3
 tools: [read_skill, project_get, project_extract, edit_subtree, clip_operation, audition_clip_source, audition_range, audio_analyze, project_validate]
 ---
 Hear the untouched loop and identify its role, actual downbeat, pickup, number
@@ -14,10 +14,11 @@ half-time label or leading silence for an incorrect tempo.
 ## Keep the clocks separate
 Measure raw attacks in original file seconds. Read project_get for IDs and revision.
 Extract the sample definition and placement separately. Timeline position, source
-crop and processed offset use different origins. A source_range starts in the
-original file. Playback currently rejects it. A placement offset skips processed time.
+crop and processed offset use different origins. Playback selects `source_range:`
+in the original file before reversal and stretching. A placement `offset:` skips
+processed time on every pass.
 
-Stretch is output duration divided by input duration. A 100 BPM loop at
+The selected duration scales by stretch divided by speed. At unit speed a 100 BPM loop at
 128 BPM needs 100/128 = 0.78125 if beat counts match. Place the result for four beats.
 
 ```ocp

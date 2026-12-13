@@ -236,8 +236,9 @@ ocp clip align song.ocp lead-take take-a --invert
 
 `clip align` compares takes against a reference. Place each sample clip
 once without looping. Keep the reference at its original start, rate and
-polarity. Remove reverse, pitch shifts, warping and stereo offsets before
-alignment. Muted takes are included in the measurement.
+polarity. Alignment measures the original file. Remove `source_range:`, reverse
+playback, speed changes, `keep_pitch: false`, pitch shifts, warping and stereo
+offsets before alignment. Muted takes are included in the measurement.
 
 The command writes the head trim to the placement's `offset:` and the rate
 correction to the sample clip's `stretch:`. It reports the aligned correlation.

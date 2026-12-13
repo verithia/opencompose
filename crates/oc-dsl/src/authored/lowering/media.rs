@@ -16,16 +16,12 @@ pub(super) fn samples<'a>(
             continue;
         };
         let unsupported = || gap(&occurrence.clip.name, PlaybackGap::ClipSource);
-        if s.speed.is_some()
-            || s.reverse == Some(true)
-            || !s.gain_envelope.is_empty()
+        if !s.gain_envelope.is_empty()
             || !s.warp.is_empty()
             || s.tempo_follow == Some(true)
             || s.source_tempo.is_some()
             || s.tune.is_some()
             || !s.harmonies.is_empty()
-            || s.keep_pitch.is_some()
-            || s.source_range.is_some()
         {
             return Err(unsupported());
         }
@@ -69,7 +65,15 @@ pub(super) fn samples<'a>(
         }
         let fade_in = fade(fades.fade_in, true)?;
         let fade_out = fade(fades.fade_out, false)?;
+        let bypass = s.bypass_processing.unwrap_or_default();
+        let reverse = !bypass && s.reverse.unwrap_or_default();
         let clip = AudioClip {
+            source_slice: (s.source_range.is_some() || reverse).then_some(
+                score::AudioSourceSlice {
+                    range: s.source_range,
+                    reverse,
+                },
+            ),
             name: format!("{}.{}.{}", track.name, p.id.0, occurrence.index),
             track: track.name.clone(),
             file: s.sample.clone(),
@@ -81,19 +85,23 @@ pub(super) fn samples<'a>(
             placement: Default::default(),
             offset_seconds: start - clock.seconds(w.origin)?,
             stereo_offset_seconds: p.stereo_offset.map_or(0.0, ExactDecimal::to_f64),
-            gain_db: mixer::db(s.gain)? + mixer::db(p.trim)?,
+            gain_db: mixer::db(s.gain.filter(|_| !bypass))? + mixer::db(p.trim)?,
             fade_in_seconds: fade_in,
             fade_out_seconds: fade_out,
             fade_curves: AudioFadeCurves {
                 fade_in: fades.fade_in_curve.filter(|_| fade_in > 0.0).map(|b| b.0),
                 fade_out: fades.fade_out_curve.filter(|_| fade_out > 0.0).map(|b| b.0),
             },
-            invert: s.invert.unwrap_or_default(),
+            invert: !bypass && s.invert.unwrap_or_default(),
             reverse: false,
             crossfade_seconds: 0.0,
-            stretch: s.stretch.unwrap_or(1.0),
-            stretch_mode: Default::default(),
-            bypass_processing: s.bypass_processing.unwrap_or_default(),
+            stretch: s.stretch.unwrap_or(1.0) / s.speed.unwrap_or(1.0),
+            stretch_mode: if s.keep_pitch == Some(false) {
+                score::StretchMode::Varispeed
+            } else {
+                Default::default()
+            },
+            bypass_processing: bypass,
             tempo_follow: false,
             pitch: s
                 .pitch

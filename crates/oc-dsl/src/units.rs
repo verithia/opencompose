@@ -435,7 +435,7 @@ fn overflow_value() -> UnitError {
     UnitError::new("the position value is out of the supported exact range")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 /// Exact signed decimal value, stored as `mantissa / 10^scale`.
 pub struct ExactDecimal {

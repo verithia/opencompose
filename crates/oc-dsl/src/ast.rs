@@ -838,6 +838,15 @@ impl AudioFadeCurves {
     }
 }
 
+/// Native-file interval and read direction before sample-rate conversion,
+/// time processing or placement. An omitted range selects the whole file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct AudioSourceSlice {
+    pub range: Option<crate::authored::SourceRange>,
+    pub reverse: bool,
+}
+
 /// Decoded audio media placed on a track at an absolute time range.
 /// See `docs/audio-clip.md` for the `@audio_clip` block syntax.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -854,6 +863,9 @@ pub struct AudioClip {
     pub time_range: TimeRange,
     #[serde(default, skip_serializing_if = "AudioClipPlacement::is_default")]
     pub placement: AudioClipPlacement,
+    /// Source selection from an authored sample, independent of placement reversal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_slice: Option<AudioSourceSlice>,
     /// Seconds trimmed from the start of the stretched media.
     #[serde(default)]
     pub offset_seconds: f64,
