@@ -29,8 +29,17 @@ struct Rig {
 
 impl Rig {
     fn new(dir: &std::path::Path, clips: bool, session: Option<String>) -> Self {
+        Self::with_project(dir, clips, session, "Two voices Ω.ocp")
+    }
+
+    fn with_project(
+        dir: &std::path::Path,
+        clips: bool,
+        session: Option<String>,
+        file: &str,
+    ) -> Self {
         let workspace = dir.canonicalize().unwrap();
-        let project = workspace.join("Two voices Ω.ocp");
+        let project = workspace.join(file);
         if !project.exists() {
             fs::write(&project, if clips { CLIPS } else { SCORE }).unwrap();
         }
@@ -1321,6 +1330,48 @@ fn selection(rig: &Rig) -> DesktopSelection {
         restoring: None,
         turn_active: false,
     }
+}
+
+#[test]
+fn a_nested_panel_conversation_reopens_in_the_same_workspace_on_saved_and_standalone_hosts() {
+    use super::super::saved_completion;
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("set")).unwrap();
+    let file = "set/nested.ocp";
+    let mut desktop = Rig::with_project(dir.path(), true, None, file);
+    desktop.as_desktop();
+    let created = desktop
+        .host
+        .start_panel(
+            desktop.state(),
+            &desktop.app.state::<Requests>(),
+            selection(&desktop),
+        )
+        .unwrap()
+        .unwrap();
+    let request = saved_completion::Binding::parse(&json!({
+        "project_path": desktop.binding.project,
+        "session_id": created.id,
+    }))
+    .unwrap()
+    .unwrap();
+    request
+        .validate(desktop.state(), &desktop.host.store)
+        .unwrap();
+    drop(desktop);
+
+    let standalone = Rig::with_project(dir.path(), true, Some(created.id), file);
+    request
+        .validate(standalone.state(), &standalone.host.store)
+        .unwrap();
+    assert_eq!(
+        standalone.binding.workspace,
+        dir.path().canonicalize().unwrap()
+    );
+    assert_eq!(
+        standalone.call("read", "project_dsl", json!({}))["result"]["dsl"],
+        CLIPS
+    );
 }
 
 #[test]
