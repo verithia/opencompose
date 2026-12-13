@@ -8,6 +8,8 @@ import { invokeMock, makeSnapshot, makeTrack, TRANSPORT_PLAYING, TRANSPORT_STOPP
 import { store } from "../../stores/project";
 import { panelStore } from "../../stores/panels";
 import { uiScaleStore } from "../../stores/uiScale";
+import { i18n } from "../../stores/i18n";
+import { onboardingStore } from "../../stores/onboarding";
 import App from "../../App";
 
 const setZoomMock = vi.hoisted(() => vi.fn(async () => {}));
@@ -29,6 +31,8 @@ if (!window.localStorage) {
 }
 
 beforeEach(async () => {
+  i18n.setLocale("en");
+  onboardingStore.complete();
   invokeMock.mockClear();
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === "take_startup_project") return null;
@@ -54,6 +58,42 @@ beforeEach(async () => {
 });
 
 describe("App keyboard shortcuts", () => {
+  it("keeps focus and scale shortcuts in first-run dialogs until Skip restores editor keys", async () => {
+    onboardingStore.reset();
+    window.localStorage.removeItem("opencompose.locale");
+    const { container, getByRole } = render(() => <App />);
+    await vi.waitFor(() => expect(container.querySelector('[role="radio"][aria-checked="true"]')).toHaveFocus(),
+      { timeout: 3000 });
+    const language = getByRole("radio", { checked: true });
+    fireEvent.keyDown(language, { key: "=", ctrlKey: true });
+    expect(uiScaleStore.scale()).toBe(1.1);
+    expect(language).toHaveFocus();
+    fireEvent.keyDown(language, { key: "t", altKey: true });
+    fireEvent.keyDown(language, { key: "Escape" });
+
+    const skip = getByRole("button", { name: "Skip setup" });
+    await vi.waitFor(() => expect(skip).toHaveFocus());
+    fireEvent.keyDown(skip, { key: "t", altKey: true });
+    fireEvent.keyDown(skip, { key: "z", metaKey: true });
+    fireEvent.keyDown(skip, { key: "-", metaKey: true });
+    expect(uiScaleStore.scale()).toBe(1);
+    expect(skip).toHaveFocus();
+    const pages = getByRole("combobox", { name: i18n.t("guide.jump") });
+    pages.focus();
+    fireEvent.keyDown(pages, { key: "-", ctrlKey: true });
+    expect(window.localStorage.getItem("opencompose.uiScale")).toBe("0.9");
+    fireEvent.keyDown(pages, { key: "0", ctrlKey: true });
+    expect(uiScaleStore.scale()).toBe(1);
+    expect(pages).toHaveFocus();
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("add_marker");
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("history_undo");
+
+    fireEvent.click(skip);
+    expect(onboardingStore.pending()).toBe(false);
+    fireEvent.keyDown(container, { key: "t", altKey: true });
+    await vi.waitFor(() => expectInvoked("add_marker"));
+  });
+
   it.each(["ctrlKey", "metaKey"])("%s+Shift+S opens Save As even with an existing path", async (modifier) => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "take_startup_project") return null;

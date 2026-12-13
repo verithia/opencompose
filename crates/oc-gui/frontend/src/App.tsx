@@ -73,6 +73,9 @@ import { projectClock } from "./utils/projectClock";
 import { beginPointerDrag } from "./utils/pointerDrag";
 import type { MidiImportResult } from "./stores/midi";
 
+// Scale the prompts with the user's bindings while the editor is behind them.
+const setupCommands = new Set(["view.uiScaleUp", "view.uiScaleDown", "view.uiScaleReset"]);
+
 export default function App() {
   // Asked once per machine; the stored choice is what later launches read.
   const [languageChosen, setLanguageChosen] = createSignal(i18n.hasStoredLocale());
@@ -406,7 +409,10 @@ export default function App() {
   // Every shortcut is a command; Escape stays here because it belongs to the
   // surface that is open (a take, a dialog, the bottom panel), not to a command.
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (onboardingStore.pending() || !languageChosen()) return;
+    if (onboardingStore.pending() || !languageChosen()) {
+      dispatchKeydown(e, setupCommands);
+      return;
+    }
     const isMod = e.metaKey || e.ctrlKey;
     const active = document.activeElement as HTMLElement | null;
     const tag = active?.tagName?.toLowerCase();
