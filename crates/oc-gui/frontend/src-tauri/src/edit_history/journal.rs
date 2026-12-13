@@ -116,7 +116,11 @@ impl Marker {
 }
 
 pub(crate) fn read_marker(dir: &Path) -> Option<Marker> {
-    let bytes = std::fs::read(dir.join(MARKER)).ok()?;
+    let marker = dir.join(MARKER);
+    if !marker.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(marker).ok()?;
     serde_json::from_slice::<Marker>(&bytes)
         .ok()
         .filter(|marker| marker.version == MARKER_VERSION)
@@ -157,6 +161,7 @@ pub fn list() -> Vec<Stored> {
         return Vec::new();
     };
     read.flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter(|entry| {
             entry
                 .file_name()
@@ -173,11 +178,22 @@ pub fn list() -> Vec<Stored> {
 /// A history whose recorded fingerprint is `sha256`, for a file the app has no
 /// history for at its path. One whose project file is gone is preferred: that
 /// file was moved, so its history follows it. Otherwise the newest copy wins.
-pub fn find_by_fingerprint(sha256: &str, except: &Path) -> Option<Stored> {
-    let mut matches: Vec<(Stored, bool, std::time::SystemTime)> = list()
+pub(crate) fn find_by_fingerprint(
+    sha256: &str,
+    except: &Path,
+    access: crate::project_data::OwnerAccess,
+) -> Option<Stored> {
+    let mut candidates = list()
         .into_iter()
         .filter(|stored| stored.dir != except)
-        .filter(|stored| stored.marker.sha256.as_deref() == Some(sha256))
+        .filter(|stored| stored.marker.sha256.as_deref() == Some(sha256));
+    if access == crate::project_data::OwnerAccess::StoredOnly {
+        // There is no safe way to prefer the moved project among several
+        // byte-identical copies without checking their previous locations.
+        let candidate = candidates.next()?;
+        return candidates.next().is_none().then_some(candidate);
+    }
+    let mut matches: Vec<(Stored, bool, std::time::SystemTime)> = candidates
         .map(|stored| {
             let gone = crate::project_data::is_gone(&stored.marker.path);
             let at = std::fs::metadata(stored.dir.join(STATE))
@@ -191,6 +207,40 @@ pub fn find_by_fingerprint(sha256: &str, except: &Path) -> Option<Stored> {
 }
 
 impl Stored {
+    /// Copy only app-owned journal files. Neither deriving the source key
+    /// nor choosing a relocation mode may resolve the old project path.
+    pub(crate) fn copy_matching_history(&self, project: &Path) -> io::Result<()> {
+        let _lock = crate::process_lock::ProcessLock::acquire(
+            crate::project_data::project_lock_path(project),
+        )
+        .map_err(io::Error::other)?;
+        let destination = dir_for(project);
+        let key = crate::project_data::canonical_key(&self.marker.path);
+        // A nonblocking, key-only lock prevents copying across a concurrent
+        // journal rewrite without reading the previous project.
+        let _source_lock =
+            crate::process_lock::CleanupLock::for_key(&key).map_err(io::Error::other)?;
+        if self.dir != root().join(key)
+            || !self.dir.symlink_metadata()?.is_dir()
+            || read_marker(&self.dir).as_ref() != Some(&self.marker)
+        {
+            return Err(io::Error::other("unconfirmed history owner"));
+        }
+        // A pending rewrite or an unreadable marker can be the only remaining
+        // copy of the destination's own edits. Never replace either.
+        for path in [
+            &destination,
+            &sibling(&destination, "old"),
+            &sibling(&destination, "copy"),
+        ] {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(io::Error::other("destination already has a history")),
+            }
+        }
+        copy_files(&self.dir, &destination, false)
+    }
+
     /// Entries in the linear history, from the index the open reads.
     pub(crate) fn entry_count(&self) -> usize {
         std::fs::metadata(self.dir.join(INDEX))
@@ -603,16 +653,31 @@ fn open_append_private(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// Finish a [`Journal::clear_older`] that a crash interrupted. A directory
-/// that vanished between its rename to `.old` and the staging rename back is
-/// restored from `.old`, the only sibling known to be complete. Every staging
-/// sibling is removed instead of promoted, because a crashed copy leaves an
-/// incomplete one behind.
-fn recover_and_sweep(dir: &Path) -> io::Result<()> {
-    let retired = sibling(dir, "old");
-    if !dir.exists() && retired.exists() {
-        std::fs::rename(&retired, dir)?;
+/// Restore a history interrupted between the two renames in
+/// [`Journal::clear_older`]. A fingerprint match or a fresh marker must never
+/// take the place of the owner's complete history in `.old`.
+pub(crate) fn recover_owner(dir: &Path) -> io::Result<bool> {
+    let present = |path: &Path| match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::other("invalid history directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    if present(dir)? {
+        return Ok(true);
     }
+    let retired = sibling(dir, "old");
+    if !present(&retired)? {
+        return Ok(false);
+    }
+    std::fs::rename(retired, dir)?;
+    Ok(true)
+}
+
+/// A crashed copy can leave incomplete staging siblings. Only the owner's
+/// recovery path can promote a sibling before cleanup.
+fn recover_and_sweep(dir: &Path) -> io::Result<()> {
+    recover_owner(dir)?;
     for tag in ["new", "old", "copy"] {
         let leftover = sibling(dir, tag);
         match std::fs::remove_dir_all(&leftover) {
@@ -647,13 +712,28 @@ fn truncate_index(dir: &Path, rows: usize) -> io::Result<()> {
 /// destination and renamed into place, replacing any history already there.
 /// The copy keeps the source's marker until its owner rewrites it.
 pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    copy_files(from, to, true)
+}
+
+fn copy_files(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     let staging = sibling(to, "copy");
-    let _ = std::fs::remove_dir_all(&staging);
+    if replace {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
     crate::private_fs::ensure_dir(&staging)?;
     let copied = (|| {
         for name in [ENTRIES, INDEX, STATE, MARKER] {
             let source = from.join(name);
-            if source.exists() {
+            if !replace {
+                match source.symlink_metadata() {
+                    Ok(meta) if meta.is_file() => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound && name != MARKER => {
+                        continue;
+                    }
+                    _ => return Err(io::Error::other("unreadable history entry")),
+                }
+            }
+            if !replace || source.exists() {
                 std::fs::copy(&source, staging.join(name))?;
                 crate::private_fs::repair_file_mode(&staging.join(name));
             }
@@ -664,7 +744,7 @@ pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
-    if to.exists() {
+    if replace && to.exists() {
         std::fs::remove_dir_all(to)?;
     }
     std::fs::rename(&staging, to)

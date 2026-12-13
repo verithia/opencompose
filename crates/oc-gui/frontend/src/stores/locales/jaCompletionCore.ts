@@ -472,7 +472,7 @@ export const jaCompletionCore = {
   "preferences.storage.historyCleared": "古い会話履歴を削除しました。",
   "preferences.storage.historyEmpty": "要約が 3 つ以上ある会話はまだありません。",
   "preferences.storage.projectData": "プロジェクトデータ",
-  "preferences.storage.projectDataHint": "編集履歴、AI メモ、復旧コピー、会話は、プロジェクトまたはフォルダのパスごとにアプリのデータフォルダに保存されます。アプリの外で移動したファイルは、再び開くとデータが戻ります。ファイルやフォルダがなくなったデータは {days} 日後に削除されます。",
+  "preferences.storage.projectDataHint": "「スキャン」で、見つからないプロジェクトファイルやワークスペースフォルダを確認します。macOS ではフォルダへのアクセス許可を求められる場合があります。「削除」で該当する保存データを消去できます。ほかの OS では、{days} 日間更新されていない該当データを起動時にも自動削除します。",
   "preferences.storage.dataKind.history": "履歴",
   "preferences.storage.dataKind.note": "AI メモ",
   "preferences.storage.dataKind.recovery": "復旧コピー",
