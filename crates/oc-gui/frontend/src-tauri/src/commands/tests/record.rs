@@ -1228,3 +1228,32 @@ fn a_preview_cannot_interrupt_a_recording_and_the_take_commits() {
         "the committed clip has a WAV on disk"
     );
 }
+
+#[test]
+fn a_take_after_a_trim_starts_at_the_written_end() {
+    use crate::commands::project::update_dsl_inner;
+    use crate::commands::transport::{seek_inner, start_recording_inner, stop_inner};
+    let dir = TempDir::new("take-at-trim");
+    let (state, _backend) = state(&dir);
+    let song = r#"@project "Take"
+  tempo: 120
+@track vox | instrument: audio/input
+@preset tone
+  source: builtin
+  plugin: "builtin.test_tone"
+@track lead | preset: tone, instrument: synth/lead
+  @phrase melody [1:1 - 5:1]
+    C4 w mf
+"#;
+    update_dsl_inner(song.into(), &mut state.lock_inner()).unwrap();
+    seek_inner(10.0, &state).unwrap();
+    let reply = update_dsl_inner(song.replace("5:1", "2:1"), &mut state.lock_inner())
+        .unwrap()
+        .0;
+    assert_eq!(reply.settled_transport.unwrap().position_seconds, 2.0);
+    state.lock_inner().audio.recorder.armed = Some("vox".into());
+    let take = start_recording_inner(&state).unwrap();
+    assert!(take.record.recording);
+    assert_eq!(take.position_seconds, 2.0);
+    stop_inner(&state).unwrap();
+}

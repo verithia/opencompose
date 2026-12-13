@@ -175,7 +175,7 @@ pub struct AudioState {
     /// Shared with an open editor's preview monitor: false while the transport
     /// plays, so the same instrument is not heard twice.
     monitor_gate: Arc<AtomicBool>,
-    pending_seek_frame: Option<u64>,
+    parked_cursor: Option<ParkedCursor>,
     /// Latest live seek and its worker acknowledgement generation.
     pending_live_seek: Option<(u64, u64)>,
     /// End frame for the next play only; a track preview stops here.
@@ -192,8 +192,6 @@ pub struct AudioState {
     load_queued: bool,
     /// Written length of the last document handed over, to tell a shorter one.
     arrangement_seconds: Option<f64>,
-    /// The parked frame an edit moved the cursor to; see [`edit_cursor`].
-    settled_frame: Option<u64>,
     /// How many times an edit has settled the cursor.
     settles: u64,
     /// The CLAP instrument state the worker's document carries; see
@@ -273,10 +271,21 @@ impl ClickSettingsView {
 struct PendingStart {
     started: std::time::Instant,
     frame: u64,
-    /// True when the request continues from the live cursor, not a seek.
-    resume: bool,
-    /// `play_applied` value before dispatch; the worker increments it when applied.
-    before_applied: u64,
+    /// A resume keeps the live cursor. A fresh start restores this position
+    /// on failure, which can differ from the requested first audio frame.
+    retry: Option<ParkedCursor>,
+    /// Position generation assigned to this Play, independent of later seeks.
+    request: u64,
+}
+
+impl PendingStart {
+    /// An older Play may land while this one is still queued. A subsequent
+    /// seek also gates output until the worker reaches the new position.
+    fn applied(self, playback: &StreamingPlayback) -> bool {
+        playback.position_applied.load(Ordering::Acquire)
+            == playback.position_requested.load(Ordering::Acquire)
+            && playback.play_applied.load(Ordering::Acquire) == self.request
+    }
 }
 
 /// Bounded, asynchronous wait for the first chunk; never spins the UI thread.
@@ -505,7 +514,7 @@ impl AudioState {
             streaming_active: false,
             playback_state: PlaybackState::Stopped,
             monitor_gate: Arc::new(AtomicBool::new(true)),
-            pending_seek_frame: None,
+            parked_cursor: None,
             pending_live_seek: None,
             pending_play_end_frame: None,
             track_preview: None,
@@ -514,7 +523,6 @@ impl AudioState {
             transport_status: None,
             load_queued: false,
             arrangement_seconds: None,
-            settled_frame: None,
             settles: 0,
             clap_states: std::collections::BTreeMap::new(),
             clap_states_unconfirmed: false,
@@ -847,6 +855,7 @@ impl AudioState {
         }
         let _ = self.reap_live_synth_failure();
         let was_playing = self.playback_state == PlaybackState::Playing;
+        let pending_frame = self.pending_start.map(|start| start.frame);
         if was_playing {
             self.pause();
         }
@@ -859,7 +868,7 @@ impl AudioState {
         if let Some(rate) = opened.filter(|&rate| rate != self.sample_rate) {
             self.adopt_sample_rate(rate);
         } else if was_playing && status.failure.is_none() {
-            let _ = self.resume_streaming();
+            let _ = self.resume_streaming(pending_frame);
         }
         self.sync_idle_monitor();
         self.audio_io_view()
@@ -939,19 +948,22 @@ impl AudioState {
             let frame = (u128::from(frame) * u128::from(rate) + old_rate / 2) / old_rate;
             frame.min(u128::from(u64::MAX)) as u64
         };
-        self.pending_seek_frame = self
-            .pending_seek_frame
+        self.parked_cursor = self
+            .parked_cursor
             .or_else(|| {
-                self.render_thread
-                    .as_ref()
-                    .map(|rt| rt.playback.play_cursor_frames.load(Ordering::Acquire))
+                self.render_thread.as_ref().map(|rt| {
+                    ParkedCursor::Seek(rt.playback.play_cursor_frames.load(Ordering::Acquire))
+                })
             })
             .or_else(|| {
                 self.playback
                     .as_ref()
-                    .map(|pb| pb.cursor.load(Ordering::Acquire) / 2)
+                    .map(|pb| ParkedCursor::Seek(pb.cursor.load(Ordering::Acquire) / 2))
             })
-            .map(rescale);
+            .map(|cursor| match cursor {
+                ParkedCursor::Seek(frame) => ParkedCursor::Seek(rescale(frame)),
+                ParkedCursor::EditEnd(frame) => ParkedCursor::EditEnd(rescale(frame)),
+            });
         self.pending_play_end_frame = self.pending_play_end_frame.map(rescale);
         self.track_preview = self
             .track_preview
@@ -973,29 +985,33 @@ impl AudioState {
     }
 
     /// Resume the streaming transport on the stream that a sweep rebuilt.
-    fn resume_streaming(&mut self) -> Result<(), String> {
+    fn resume_streaming(&mut self, pending_frame: Option<u64>) -> Result<(), String> {
         if !self.streaming_active {
             return Ok(());
         }
         let Some(rt) = self.render_thread.as_ref() else {
             return Ok(());
         };
-        let requested = self.pending_seek_frame.take();
-        let resume = requested.is_none();
-        let frame =
-            requested.unwrap_or_else(|| rt.playback.play_cursor_frames.load(Ordering::Acquire));
-        let before_applied = rt.playback.play_applied.load(Ordering::Acquire);
+        // Pause can restore an edit endpoint while the queued Play starts
+        // at zero. The device sweep continues that Play at its requested frame.
+        let retry = self.parked_cursor.take();
+        let resume = retry.is_none();
+        let frame = match retry {
+            Some(cursor) => pending_frame.unwrap_or_else(|| cursor.frame()),
+            None => rt.playback.play_cursor_frames.load(Ordering::Acquire),
+        };
         rt.send(RenderCommand::Play {
             start_frame: frame,
             resume,
             end_frame: self.track_preview.and_then(|(_, end)| end),
         });
+        let request = rt.playback.position_requested.load(Ordering::Acquire);
         self.set_playback_state(PlaybackState::Playing);
         self.pending_start = Some(PendingStart {
             started: std::time::Instant::now(),
             frame,
-            resume,
-            before_applied,
+            retry,
+            request,
         });
         self.transport_status = None;
         Ok(())
@@ -1078,11 +1094,9 @@ impl AudioState {
             return None;
         };
         let pb = &rt.playback;
-        if self.pending_seek_frame.is_some()
+        if self.parked_cursor.is_some()
             || self.pending_count_in.is_some()
-            || self.pending_start.is_some_and(|start| {
-                pb.play_applied.load(Ordering::Acquire) == start.before_applied
-            })
+            || self.pending_start.is_some_and(|start| !start.applied(pb))
             || pb.count_in_remaining.load(Ordering::Acquire) != 0
         {
             return None;
@@ -1093,7 +1107,7 @@ impl AudioState {
     /// The timeline position used for starting takes and placing material.
     /// The parked seek is authoritative even before a render thread exists.
     pub(crate) fn timeline_cursor_frame(&self) -> u64 {
-        if let Some(frame) = self.pending_seek_frame {
+        if let Some(frame) = self.parked_cursor.map(ParkedCursor::frame) {
             return frame;
         }
         if (self.streaming_active || self.playback.is_none())
@@ -1102,25 +1116,37 @@ impl AudioState {
             let pb = &rt.playback;
             let remaining = pb.count_in_remaining.load(Ordering::Acquire);
             let total = pb.total_frames.load(Ordering::Acquire);
-            let played_out = self.pending_start.is_none() && pb.has_played_out();
-            return self.streaming_cursor_frame(pb, remaining, total, played_out);
+            let pending = self.pending_cursor_frame(pb);
+            let played_out = pending.is_none() && pb.has_played_out();
+            return Self::streaming_cursor_frame(pb, remaining, total, pending, played_out);
         }
         self.playback
             .as_ref()
             .map_or(0, |pb| pb.cursor.load(Ordering::Acquire) / 2)
     }
 
+    /// Older seeks may still publish a cursor while a newer one waits in the queue.
+    fn unapplied_seek(&self, pb: &StreamingPlayback) -> Option<u64> {
+        let (frame, requested) = self.pending_live_seek?;
+        (pb.position_applied.load(Ordering::Acquire) != requested).then_some(frame)
+    }
+
+    fn pending_cursor_frame(&self, pb: &StreamingPlayback) -> Option<u64> {
+        self.unapplied_seek(pb)
+            .or_else(|| self.pending_start.map(|start| start.frame))
+    }
+
     fn streaming_cursor_frame(
-        &self,
         pb: &StreamingPlayback,
         count_in_remaining: u64,
         total_frames: u64,
+        pending: Option<u64>,
         played_out: bool,
     ) -> u64 {
         // Hold the requested position until Play applies, and then hold the
         // record position until the count-in reaches the first timeline block.
-        let frames = match self.pending_start {
-            Some(pending) => pending.frame,
+        let frames = match pending {
+            Some(frame) => frame,
             None if count_in_remaining > 0 => pb.count_in_start.load(Ordering::Acquire),
             None => pb.audible_frames(),
         };
@@ -1251,7 +1277,48 @@ impl AudioState {
         let track_preview_rebuild = self.track_preview_needs_rebuild();
         let audition_active = self.audition_active();
         let first_block = self.first_block_snapshot();
-        if let Some(frame) = self.pending_seek_frame {
+        // Streaming mode: read from render thread's shared state. A warm thread
+        // reports progress before the first play; legacy previews keep priority.
+        let streaming =
+            self.streaming_active || (self.render_thread.is_some() && self.playback.is_none());
+        if streaming && self.parked_cursor.is_none() {
+            // A stream the backend reported dead must never keep saying Playing.
+            if let Some(rt) = self.render_thread.as_ref()
+                && let Some(error) = rt.playback.take_stream_failure()
+            {
+                if self.recorder.recording() {
+                    self.input_port.interrupt_recording(&error);
+                }
+                self.audio_io.note_stream_failure("main", &error);
+                // The stream is dead: drop it so nothing claims to be open.
+                self.drop_stream();
+                self.pause();
+                self.transport_status = Some(format!("Audio output stopped: {error}"));
+            }
+            let (ready, loaded, waiting_for_clip) = self
+                .render_thread
+                .as_ref()
+                .map(|rt| {
+                    (
+                        self.pending_start
+                            .is_none_or(|start| start.applied(&rt.playback))
+                            && rt.playback.ready.load(Ordering::Acquire),
+                        rt.playback.project_loaded.load(Ordering::Acquire),
+                        rt.playback.waiting_for_clip.load(Ordering::Acquire),
+                    )
+                })
+                .unwrap_or((false, false, false));
+            let load_error = self.render_thread.as_ref().and_then(|rt| rt.load_error());
+            if (loaded && self.load_queued) || waiting_for_clip {
+                self.load_queued &= !loaded;
+                if let Some(pending) = self.pending_start.as_mut() {
+                    pending.started = std::time::Instant::now();
+                }
+            }
+            self.poll_stream_state(ready, load_error);
+        }
+        // A rejected start can restore a parked cursor during this very poll.
+        if let Some(frame) = self.parked_cursor.map(ParkedCursor::frame) {
             return Ok(TransportSnapshot {
                 playing: false,
                 position_beats: clock.position_at_sample(frame, self.sample_rate)?.quarter,
@@ -1283,94 +1350,61 @@ impl AudioState {
                 first_block,
             });
         }
-        // Streaming mode: read from render thread's shared state. A warm thread
-        // reports progress before the first play; legacy previews keep priority.
-        if self.streaming_active || (self.render_thread.is_some() && self.playback.is_none()) {
-            // A stream the backend reported dead must never keep saying Playing.
-            if let Some(rt) = self.render_thread.as_ref()
-                && let Some(error) = rt.playback.take_stream_failure()
-            {
-                if self.recorder.recording() {
-                    self.input_port.interrupt_recording(&error);
-                }
-                self.audio_io.note_stream_failure("main", &error);
-                // The stream is dead: drop it so nothing claims to be open.
-                self.drop_stream();
-                self.pause();
-                self.transport_status = Some(format!("Audio output stopped: {error}"));
-            }
-            let (ready, loaded, applied, waiting_for_clip) = self
-                .render_thread
-                .as_ref()
-                .map(|rt| {
-                    (
-                        rt.playback.ready.load(Ordering::Acquire)
-                            && rt.playback.position_applied.load(Ordering::Acquire)
-                                == rt.playback.position_requested.load(Ordering::Acquire),
-                        rt.playback.project_loaded.load(Ordering::Acquire),
-                        rt.playback.play_applied.load(Ordering::Acquire),
-                        rt.playback.waiting_for_clip.load(Ordering::Acquire),
-                    )
-                })
-                .unwrap_or((false, false, 0, false));
-            let load_error = self.render_thread.as_ref().and_then(|rt| rt.load_error());
-            if (loaded && self.load_queued) || waiting_for_clip {
-                self.load_queued &= !loaded;
-                if let Some(pending) = self.pending_start.as_mut() {
-                    pending.started = std::time::Instant::now();
-                }
-            }
-            self.poll_stream_state(ready, applied, load_error);
-            if let Some(ref rt) = self.render_thread {
-                let pb = &rt.playback;
-                let starting = self.pending_start;
-                let count_in_remaining = pb.count_in_remaining.load(Ordering::Acquire);
-                let total_frames = pb.total_frames.load(Ordering::Acquire);
-                let played_out = starting.is_none() && pb.has_played_out();
-                let frames =
-                    self.streaming_cursor_frame(pb, count_in_remaining, total_frames, played_out);
-                let seconds = frames as f64 / self.sample_rate as f64;
-                let beats = clock.position_at_sample(frames, self.sample_rate)?.quarter;
-                let duration = total_frames as f64 / self.sample_rate as f64;
-                let monitor_latency_seconds =
-                    pb.monitor_latency_frames() as f64 / self.sample_rate as f64;
+        if streaming && let Some(ref rt) = self.render_thread {
+            let pb = &rt.playback;
+            let starting = self.pending_start;
+            let count_in_remaining = pb.count_in_remaining.load(Ordering::Acquire);
+            let total_frames = pb.total_frames.load(Ordering::Acquire);
+            let pending = self.pending_cursor_frame(pb);
+            let played_out = pending.is_none() && pb.has_played_out();
+            let frames = Self::streaming_cursor_frame(
+                pb,
+                count_in_remaining,
+                total_frames,
+                pending,
+                played_out,
+            );
+            let seconds = frames as f64 / self.sample_rate as f64;
+            let beats = clock.position_at_sample(frames, self.sample_rate)?.quarter;
+            let duration = total_frames as f64 / self.sample_rate as f64;
+            let monitor_latency_seconds =
+                pb.monitor_latency_frames() as f64 / self.sample_rate as f64;
 
-                // Transition Playing → Paused when render reaches end of project.
-                // The cursor is timeline frames, so a count-in never brings the
-                // end forward.
-                if self.playback_state == PlaybackState::Playing && played_out {
-                    self.set_playback_state(PlaybackState::Paused);
-                }
-
-                // playing = true only in Playing state
-                let playing = self.playback_state == PlaybackState::Playing;
-
-                return Ok(TransportSnapshot {
-                    playing,
-                    position_beats: beats,
-                    position_seconds: seconds,
-                    duration_seconds: duration,
-                    did_render: false,
-                    warnings: vec![],
-                    starting: starting.is_some(),
-                    track_preview_rebuild,
-                    status: self.transport_status.clone(),
-                    warming,
-                    prepared,
-                    build: crate::build_progress::snapshot(),
-                    audition: None,
-                    audition_active,
-                    native_monitoring: false,
-                    live_synth_sounding: false,
-                    click: ClickSettingsView::of(self.click, 0),
-                    count_in_remaining_frames: count_in_remaining,
-                    record: self.record_state(count_in_remaining),
-                    punch: self.punch_state(),
-                    project: None,
-                    monitor_latency_seconds,
-                    first_block,
-                });
+            // Transition Playing → Paused when render reaches end of project.
+            // The cursor is timeline frames, so a count-in never brings the
+            // end forward.
+            if self.playback_state == PlaybackState::Playing && played_out {
+                self.set_playback_state(PlaybackState::Paused);
             }
+
+            // playing = true only in Playing state
+            let playing = self.playback_state == PlaybackState::Playing;
+
+            return Ok(TransportSnapshot {
+                playing,
+                position_beats: beats,
+                position_seconds: seconds,
+                duration_seconds: duration,
+                did_render: false,
+                warnings: vec![],
+                starting: starting.is_some(),
+                track_preview_rebuild,
+                status: self.transport_status.clone(),
+                warming,
+                prepared,
+                build: crate::build_progress::snapshot(),
+                audition: None,
+                audition_active,
+                native_monitoring: false,
+                live_synth_sounding: false,
+                click: ClickSettingsView::of(self.click, 0),
+                count_in_remaining_frames: count_in_remaining,
+                record: self.record_state(count_in_remaining),
+                punch: self.punch_state(),
+                project: None,
+                monitor_latency_seconds,
+                first_block,
+            });
         }
 
         // Legacy mode: read from monolithic buffer playback
@@ -1478,7 +1512,7 @@ impl AudioState {
     }
 
     /// Track the pending first block and report worker failures during playback.
-    fn poll_stream_state(&mut self, ready: bool, applied: u64, error: Option<String>) {
+    fn poll_stream_state(&mut self, ready: bool, error: Option<String>) {
         let Some(pending) = self.pending_start else {
             if self.playback_state == PlaybackState::Playing
                 && let Some(error) = error
@@ -1488,13 +1522,7 @@ impl AudioState {
             }
             return;
         };
-        // A resume has no fresh chunk to wait for: the lookahead is still intact.
-        if pending.resume && ready && error.is_none() {
-            self.pending_start = None;
-            self.transport_status = None;
-            return;
-        }
-        if applied != pending.before_applied && ready && error.is_none() {
+        if ready && error.is_none() {
             self.pending_start = None;
             self.transport_status = None;
             return;
@@ -1508,9 +1536,8 @@ impl AudioState {
             )),
         };
         self.pending_start = None;
-        if !pending.resume {
-            self.pending_seek_frame = Some(pending.frame);
-        }
+        self.parked_cursor = pending.retry;
+        self.pending_live_seek = None;
         self.set_playback_state(PlaybackState::Paused);
         if let Some(rt) = self.render_thread.as_ref() {
             rt.send(RenderCommand::Pause);
@@ -1543,7 +1570,7 @@ impl AudioState {
             .map_or(StartPath::Play, |(_, path)| path);
         self.first_block_start = Some((now_ns(), path));
         // What plays is the length a later edit is compared with.
-        self.arrangement_seconds = crate::project_extent::arrangement_seconds(project).ok();
+        self.remember_arrangement(project);
         let prepared =
             oc_engine::block_source::prepare_project(project, self.resource_root.as_deref())?;
         #[cfg(test)]
@@ -1677,16 +1704,19 @@ impl AudioState {
             self.clap_states_unconfirmed = false;
         }
 
-        let before_applied = self
-            .render_thread
-            .as_ref()
-            .unwrap()
-            .playback
-            .play_applied
-            .load(Ordering::Acquire);
-        // An explicit seek wins. A naturally drained arrangement starts over.
-        let (start_frame, resume) = match self.pending_seek_frame.take() {
-            Some(frame) => (frame, false),
+        // Only ordinary Play restarts at an edit endpoint. An armed loop
+        // keeps its seam, and previews and takes own their start position.
+        let parked = self.parked_cursor.take();
+        let (start_frame, resume) = match parked {
+            Some(ParkedCursor::EditEnd(_))
+                if !self.loop_enabled
+                    && play_end_frame.is_none()
+                    && !self.recorder.recording()
+                    && !self.midi_recorder.recording() =>
+            {
+                (0, false)
+            }
+            Some(cursor) => (cursor.frame(), false),
             None if played_out => (0, false),
             None => (
                 self.render_thread
@@ -1698,6 +1728,7 @@ impl AudioState {
                 true,
             ),
         };
+        let retry = parked.unwrap_or(ParkedCursor::Seek(start_frame));
         // What this press costs: a warm resume, a plain play from a prefilled
         // ring, or a play that has to rebuild the project graph first.
         let (started_ns, mut path) = self
@@ -1727,14 +1758,32 @@ impl AudioState {
             .playback
             .first_block
             .begin_at(started_ns, path);
-        self.render_thread
+        if let Err(error) = self
+            .render_thread
             .as_ref()
             .unwrap()
-            .send(RenderCommand::Play {
+            .try_send(RenderCommand::Play {
                 start_frame,
                 resume,
                 end_frame: play_end_frame,
-            });
+            })
+        {
+            self.drop_stream();
+            self.render_thread = None;
+            self.render_dirty = true;
+            self.load_queued = false;
+            self.first_block_start = None;
+            self.parked_cursor = Some(retry);
+            self.set_playback_state(PlaybackState::Paused);
+            return Err(error);
+        }
+        let request = self
+            .render_thread
+            .as_ref()
+            .unwrap()
+            .playback
+            .position_requested
+            .load(Ordering::Acquire);
         #[cfg(test)]
         let phase = std::time::Instant::now();
 
@@ -1754,7 +1803,7 @@ impl AudioState {
                     .send(RenderCommand::Pause);
                 playback.first_block.cancel();
                 self.first_block_start = None;
-                self.pending_seek_frame = Some(start_frame);
+                self.parked_cursor = Some(retry);
                 return Err(error);
             }
             self.streaming_active = true;
@@ -1768,8 +1817,8 @@ impl AudioState {
         self.pending_start = Some(PendingStart {
             started: std::time::Instant::now(),
             frame: start_frame,
-            resume,
-            before_applied,
+            retry: (!resume).then_some(retry),
+            request,
         });
         self.transport_status = None;
         log::info!(
@@ -1999,21 +2048,18 @@ impl AudioState {
     pub fn pause(&mut self) {
         self.retire_owned_effect_touches();
         self.set_playback_state(PlaybackState::Paused);
-        let seek = self.pending_live_seek.take();
         let start = self.pending_start.take();
         if let Some(rt) = &self.render_thread {
             let pb = &rt.playback;
-            if let Some((frame, requested)) = seek
-                && pb.position_applied.load(Ordering::Acquire) != requested
-            {
-                self.pending_seek_frame = Some(frame);
+            if let Some(frame) = self.unapplied_seek(pb) {
+                self.parked_cursor = Some(ParkedCursor::Seek(frame));
             } else if let Some(pending) = start
-                && !pending.resume
-                && pb.play_applied.load(Ordering::Acquire) == pending.before_applied
+                && !pending.applied(pb)
             {
-                self.pending_seek_frame = Some(pending.frame);
+                self.parked_cursor = pending.retry;
             }
         }
+        self.pending_live_seek = None;
         self.transport_status = None;
         if self.streaming_active
             && let Some(ref rt) = self.render_thread
@@ -2282,7 +2328,7 @@ impl AudioState {
         self.stop_audition();
         // Commands are asynchronous: retain the requested zero until next Play
         // so an immediate snapshot/restart cannot reuse the worker's old cursor.
-        self.pending_seek_frame = Some(0);
+        self.parked_cursor = Some(ParkedCursor::Seek(0));
         self.pending_live_seek = None;
         self.pending_play_end_frame = None;
         self.pending_start = None;
@@ -2345,11 +2391,13 @@ impl AudioState {
         let sample = frame
             .checked_mul(2)
             .ok_or("Stereo seek position overflow")?;
-        self.pending_seek_frame = (self.playback_state != PlaybackState::Playing).then_some(frame);
+        self.parked_cursor =
+            (self.playback_state != PlaybackState::Playing).then_some(ParkedCursor::Seek(frame));
 
         if self.streaming_active && self.playback_state == PlaybackState::Playing {
             if let Some(pending) = self.pending_start.as_mut() {
                 pending.frame = frame;
+                pending.retry = Some(ParkedCursor::Seek(frame));
             }
             if let Some(ref rt) = self.render_thread {
                 // Update the shared cursor immediately so transport_snapshot
@@ -3307,9 +3355,14 @@ impl AudioState {
         self.resource_root = resource_root.map(std::path::Path::to_path_buf);
         self.mark_dirty();
         let end_frame = self.pending_play_end_frame;
-        let start_frame = self.pending_seek_frame.unwrap_or(0);
+        let start_frame = self.parked_cursor.map_or(0, ParkedCursor::frame);
         self.first_block_start = Some((started_ns, StartPath::TrackPreview));
         let result = self.play(&solo_project, plugin_instances).map(|_| ());
+        if result.is_err() {
+            // Preparation can fail before Play consumes the preview bound.
+            self.pending_play_end_frame = None;
+            self.first_block_start = None;
+        }
         #[cfg(test)]
         crate::profile_phase("preview_play_dispatch", phase);
         // The next main transport play must restore the original mix.
@@ -3319,7 +3372,7 @@ impl AudioState {
             if start_paused {
                 self.pause();
                 // The worker may not have applied the first Play yet.
-                self.pending_seek_frame = Some(start_frame);
+                self.parked_cursor = Some(ParkedCursor::Seek(start_frame));
             }
         }
         result.map_err(|error| format!("Track '{}': {error}", project.tracks[track_index].name))
@@ -3350,7 +3403,7 @@ impl AudioState {
         if active_index != track_index {
             return Err("Only the matching paused track preview can resume".into());
         }
-        let start_frame = self.pending_seek_frame.unwrap_or(0);
+        let start_frame = self.parked_cursor.map_or(0, ParkedCursor::frame);
         if end_frame.is_some_and(|end| start_frame >= end) {
             return Err("Track preview has finished; start it again".into());
         }
@@ -3363,7 +3416,7 @@ impl AudioState {
             self.transport_pause_intent.store(false, Ordering::Release);
         } else {
             self.pending_play_end_frame = None;
-            self.pending_seek_frame = Some(start_frame);
+            self.parked_cursor = Some(ParkedCursor::Seek(start_frame));
         }
         result.map(|_| ())
     }
@@ -3386,14 +3439,13 @@ impl AudioState {
         if let Some(error) = rt.load_error() {
             return Err(format!("Track preview failed: {error}"));
         }
-        let requested = self.pending_seek_frame;
+        let requested = self.parked_cursor.map(ParkedCursor::frame);
         let start_frame =
             requested.unwrap_or_else(|| rt.playback.play_cursor_frames.load(Ordering::Acquire));
         let resume = requested.is_none();
         if end_frame.is_some_and(|end| start_frame >= end) {
             return Err("Track preview has finished; start it again".into());
         }
-        let before_applied = rt.playback.play_applied.load(Ordering::Acquire);
         rt.send(RenderCommand::Play {
             start_frame,
             resume,
@@ -3402,10 +3454,10 @@ impl AudioState {
         self.pending_start = Some(PendingStart {
             started: std::time::Instant::now(),
             frame: start_frame,
-            resume,
-            before_applied,
+            retry: self.parked_cursor,
+            request: rt.playback.position_requested.load(Ordering::Acquire),
         });
-        self.pending_seek_frame = None;
+        self.parked_cursor = None;
         self.transport_pause_intent.store(false, Ordering::Release);
         self.transport_status = None;
         self.set_playback_state(PlaybackState::Playing);
@@ -4868,6 +4920,7 @@ fn default_soundfont_in(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
 }
 
 mod edit_cursor;
+use edit_cursor::ParkedCursor;
 pub use edit_cursor::SettledTransport;
 mod live_clap;
 

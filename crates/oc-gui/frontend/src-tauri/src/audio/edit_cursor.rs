@@ -18,6 +18,22 @@ use serde::{Deserialize, Serialize};
 use super::{AudioState, PlaybackState};
 use oc_dsl::ast::Project;
 
+/// A seek can name the exact frame an edit selects. Only the edit leaves
+/// a restart pending for ordinary playback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParkedCursor {
+    Seek(u64),
+    EditEnd(u64),
+}
+
+impl ParkedCursor {
+    pub(super) fn frame(self) -> u64 {
+        match self {
+            Self::Seek(frame) | Self::EditEnd(frame) => frame,
+        }
+    }
+}
+
 /// The paused cursor an edit left behind, as the edit's reply carries it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettledTransport {
@@ -32,7 +48,38 @@ pub struct SettledTransport {
     pub build: Option<crate::build_progress::BuildSnapshot>,
 }
 
+fn written_end_frame(seconds: f64, sample_rate: u32) -> u64 {
+    (seconds * f64::from(sample_rate)).round() as u64
+}
+
 impl AudioState {
+    /// A changed extent releases the old endpoint but keeps the cursor.
+    /// A further trim can then settle it again against the new end.
+    pub(super) fn remember_arrangement(&mut self, project: &Project) -> Option<f64> {
+        let seconds = crate::project_extent::arrangement_seconds(project).ok();
+        let previous = std::mem::replace(&mut self.arrangement_seconds, seconds);
+        if seconds != previous {
+            if let Some(ParkedCursor::EditEnd(frame)) = self.parked_cursor {
+                self.parked_cursor = Some(ParkedCursor::Seek(frame));
+            }
+            // A pending restart can still restore the old end on pause or
+            // failure. Keep it as an interior seek only while it still fits.
+            if let Some(start) = &mut self.pending_start
+                && let Some(retry) = start.retry
+            {
+                let frame = retry.frame();
+                let beyond_end = seconds
+                    .is_some_and(|length| frame > written_end_frame(length, self.sample_rate));
+                start.retry = Some(ParkedCursor::Seek(if beyond_end {
+                    start.frame
+                } else {
+                    frame
+                }));
+            }
+        }
+        previous
+    }
+
     /// Pause at the new end when `project` ends before the cursor and is
     /// shorter than the document before it.
     ///
@@ -40,15 +87,14 @@ impl AudioState {
     /// cursor in the ring-out past the written end: nothing the cursor named
     /// went away. A take in progress keeps running; its own stop decides.
     pub(super) fn settle_cursor_on(&mut self, project: &Project) {
-        let seconds = crate::project_extent::arrangement_seconds(project).ok();
-        let previous = std::mem::replace(&mut self.arrangement_seconds, seconds);
-        let (Some(seconds), Some(previous)) = (seconds, previous) else {
+        let previous = self.remember_arrangement(project);
+        let (Some(seconds), Some(previous)) = (self.arrangement_seconds, previous) else {
             return;
         };
         if seconds >= previous || self.recorder.recording() || self.midi_recorder.recording() {
             return;
         }
-        let end = (seconds * f64::from(self.sample_rate)).round() as u64;
+        let end = written_end_frame(seconds, self.sample_rate);
         if self.timeline_cursor_frame() <= end {
             return;
         }
@@ -59,7 +105,7 @@ impl AudioState {
             self.pause();
         }
         if self.seek_frame(end, &clock).is_ok() {
-            self.settled_frame = self.pending_seek_frame;
+            self.parked_cursor = Some(ParkedCursor::EditEnd(end));
             self.settles = self.settles.wrapping_add(1);
             // The load in flight describes the document the edit replaced.
             self.build_floor = crate::build_progress::retire();
@@ -67,14 +113,10 @@ impl AudioState {
     }
 
     /// The cursor an edit settled, while the transport still rests there.
-    ///
-    /// Any later Play, seek or Stop moves the parked position or starts the
-    /// transport, which ends the claim without a separate reset.
     pub(crate) fn settled_transport(&self, project: &Project) -> Option<SettledTransport> {
-        let frame = self.settled_frame?;
-        if self.playback_state == PlaybackState::Playing || self.pending_seek_frame != Some(frame) {
+        let ParkedCursor::EditEnd(frame) = self.parked_cursor? else {
             return None;
-        }
+        };
         let clock = oc_dsl::timing::ProjectClock::new(&project.properties).ok()?;
         let beats = clock
             .position_at_sample(frame, self.sample_rate)

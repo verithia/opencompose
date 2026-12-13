@@ -554,7 +554,8 @@ pub struct StreamingPlayback {
     pub warm_state: AtomicU8,
     /// Project loads performed by the render thread (diagnostics and tests).
     pub project_loads: AtomicU64,
-    /// Incremented whenever a Play command has actually been applied.
+    /// Position generation of the latest successful Play. Seeks and rejected
+    /// starts advance the queue but do not publish a new playback run.
     pub play_applied: AtomicU64,
     /// Play/Seek intent is published before enqueue; callbacks wait until all
     /// position requests have been applied, even if an older ring is active.
@@ -698,13 +699,10 @@ impl StreamingPlayback {
         start + (timeline - start).saturating_sub(latency)
     }
 
-    fn publish_play_run(&self, start_frame: u64) {
+    fn publish_play_run(&self, start_frame: u64, run: u64) {
         self.take_start_run.store(0, Ordering::SeqCst);
         self.take_start_frame.store(start_frame, Ordering::SeqCst);
-        let run = self
-            .play_applied
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
+        self.play_applied.store(run, Ordering::SeqCst);
         self.take_start_run.store(run, Ordering::SeqCst);
     }
 
@@ -957,6 +955,11 @@ impl RenderThreadHandle {
 
     /// Send a command to the render thread.
     pub fn send(&self, cmd: RenderCommand) {
+        let _ = self.try_send(cmd);
+    }
+
+    /// A start needs to know whether a worker still owns the receiver.
+    pub(crate) fn try_send(&self, cmd: RenderCommand) -> Result<(), String> {
         // Retire at request time: a queued Stop must not clear a newer touch
         // admitted while the worker is still handling an older command.
         match &cmd {
@@ -992,7 +995,9 @@ impl RenderThreadHandle {
             self.playback.project_loaded.store(false, Ordering::Release);
             *self.playback.load_error.lock().unwrap() = None;
         }
-        let _ = self.cmd_tx.send(cmd);
+        self.cmd_tx
+            .send(cmd)
+            .map_err(|_| "The playback worker stopped".into())
     }
 
     /// Wait until the render thread has produced at least one chunk (test helper).
@@ -3732,6 +3737,12 @@ fn render_loop(
                         log::warn!("[render_thread] No project loaded, ignoring Play");
                         continue;
                     }
+                    // The worker alone advances position_applied, once per Play
+                    // or Seek on exit. Later presses may already be queued.
+                    let run = playback
+                        .position_applied
+                        .load(Ordering::Relaxed)
+                        .wrapping_add(1);
                     // A preview bound covers this run and is cleared by the next Play.
                     state.play_end_frame = end_frame;
                     state.publish_ends(&playback);
@@ -3756,16 +3767,21 @@ fn render_loop(
                         state.paused = false;
                         state.seek_target = None;
                         state.start_playing();
+                        // An older seek can land after warm-up was requested.
+                        // Publish the ring's actual origin before enabling output.
+                        playback
+                            .play_cursor_frames
+                            .store(start_frame, Ordering::Release);
                         playback.warm_state.store(WARM_READY, Ordering::Release);
                         playback.ready.store(true, Ordering::Release);
-                        playback.publish_play_run(start_frame);
+                        playback.publish_play_run(start_frame, run);
                         playback.active.store(true, Ordering::Release);
                         continue;
                     }
                     if !count_in_pending && resume && state.paused && state.seek_target.is_none() {
                         state.paused = false;
                         state.start_playing();
-                        playback.publish_play_run(playback.timeline_frames());
+                        playback.publish_play_run(playback.timeline_frames(), run);
                         playback.active.store(true, Ordering::Release);
                         continue;
                     }
@@ -3813,7 +3829,7 @@ fn render_loop(
                     playback
                         .count_in_remaining
                         .store(count_in, Ordering::Release);
-                    playback.publish_play_run(start_frame);
+                    playback.publish_play_run(start_frame, run);
                     playback.active.store(true, Ordering::Release);
                 }
                 RenderCommand::Click { settings } => {

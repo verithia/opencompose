@@ -390,7 +390,7 @@ fn seek_before_first_play_survives_without_a_render_worker() {
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
     let mut audio = AudioState::new();
     audio.seek(64.0, &clock).unwrap();
-    assert_eq!(audio.pending_seek_frame, Some(32 * 44100));
+    assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(32 * 44100)));
     assert_eq!(
         audio.transport_snapshot(&clock).unwrap().position_beats,
         64.0
@@ -1083,6 +1083,26 @@ fn track_preview_range_is_empty_without_content() {
 }
 
 #[test]
+fn a_rate_change_preserves_the_edit_endpoint_and_restart() {
+    let project = native_test_project();
+    let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    let mut audio = AudioState::new();
+    audio.enable_simulated_output();
+    audio.settle_cursor_on(&late_clip_project());
+    audio.seek(10.0, &clock).unwrap();
+    audio.settle_cursor_on(&project);
+    audio.adopt_sample_rate(48_000);
+    assert_eq!(
+        audio.settled_transport(&project).unwrap().position_seconds,
+        2.0
+    );
+    audio
+        .play(&project, &mut std::collections::HashMap::new())
+        .unwrap();
+    assert!(audio.transport_snapshot(&clock).unwrap().position_seconds < 1.0);
+}
+
+#[test]
 fn play_after_an_effect_drain_restarts_the_arrangement_at_zero() {
     let mut project = late_phrase_project();
     project.presets[0].effects.push(oc_dsl::ast::Effect {
@@ -1134,7 +1154,7 @@ fn track_preview_installs_paused_and_resumes_at_the_requested_first_frame() {
     let paused = audio.transport_snapshot(&clock).unwrap();
     assert!(!paused.playing);
     assert_eq!(paused.position_beats, 16.0);
-    let first_frame = audio.pending_seek_frame.unwrap();
+    let first_frame = audio.parked_cursor.unwrap().frame();
 
     // An unapplied worker cursor from the previous pass cannot supply the resume origin.
     playback.play_cursor_frames.store(0, Ordering::Release);
@@ -1184,11 +1204,14 @@ fn track_preview_rebuilds_at_the_same_time_after_an_output_rate_change() {
         if !start_paused {
             wait_for_audio(|| worker.play_cursor_frames.load(Ordering::Acquire) > 64_000);
         }
-        let old_frame = audio.pending_seek_frame.unwrap_or_else(|| {
-            audio.pause();
-            wait_for_audio(|| !worker.active.load(Ordering::Acquire));
-            worker.play_cursor_frames.load(Ordering::Acquire)
-        });
+        let old_frame = audio
+            .parked_cursor
+            .map(ParkedCursor::frame)
+            .unwrap_or_else(|| {
+                audio.pause();
+                wait_for_audio(|| !worker.active.load(Ordering::Acquire));
+                worker.play_cursor_frames.load(Ordering::Acquire)
+            });
         let old_end = audio.track_preview.unwrap().1.unwrap();
         assert!(
             audio
@@ -1241,7 +1264,7 @@ fn paused_arrangement_seek_repositions_the_renderer_before_play() {
             && playback.play_cursor_frames.load(Ordering::Acquire) == frame
     });
     assert!(!playback.active.load(Ordering::Acquire));
-    assert_eq!(audio.pending_seek_frame, Some(frame));
+    assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(frame)));
     assert_eq!(
         audio.transport_snapshot(&clock).unwrap().position_beats,
         16.0
@@ -1284,7 +1307,7 @@ fn pause_retains_the_latest_unacknowledged_seek_when_the_worker_cursor_is_stale(
     release.send(()).unwrap();
     assert_eq!(paused.position_beats, 18.0);
     audio.adopt_sample_rate(16_000);
-    assert_eq!(audio.pending_seek_frame, Some(144_000));
+    assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(144_000)));
 }
 
 #[test]
@@ -2578,11 +2601,11 @@ fn play_returns_promptly_and_reports_a_bounded_first_chunk_failure() {
             - FIRST_CHUNK_DEADLINE
             - std::time::Duration::from_secs(1),
         frame: 0,
-        resume: false,
-        before_applied: 0,
+        retry: Some(ParkedCursor::Seek(0)),
+        request: 1,
     });
     audio.transport_status = None;
-    audio.poll_stream_state(false, 0, None);
+    audio.poll_stream_state(false, None);
     assert!(audio.transport_status.is_some());
     assert!(matches!(audio.playback_state, PlaybackState::Paused));
     audio.reset_project();
@@ -2597,31 +2620,27 @@ fn pending_play_does_not_report_a_first_block_timeout_during_project_loading() {
             - FIRST_CHUNK_DEADLINE
             - std::time::Duration::from_secs(1),
         frame: 48_000,
-        resume: false,
-        before_applied: 0,
+        retry: Some(ParkedCursor::Seek(48_000)),
+        request: 1,
     });
-    audio.poll_stream_state(false, 0, None);
+    audio.poll_stream_state(false, None);
     assert!(audio.pending_start.is_some());
     assert!(audio.transport_status.is_none());
 
-    audio.poll_stream_state(false, 0, Some("Cannot decode media".into()));
+    audio.poll_stream_state(false, Some("Cannot decode media".into()));
     assert!(audio.pending_start.is_none());
     assert_eq!(
         audio.transport_status.as_deref(),
         Some("Playback failed: Cannot decode media")
     );
-    assert_eq!(audio.pending_seek_frame, Some(48_000));
+    assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(48_000)));
 }
 
 #[test]
 fn a_worker_read_failure_after_start_pauses_and_explains_the_stop() {
     let mut audio = AudioState::new();
     audio.set_playback_state(PlaybackState::Playing);
-    audio.poll_stream_state(
-        true,
-        1,
-        Some("Cannot read clip audio: truncated spool".into()),
-    );
+    audio.poll_stream_state(true, Some("Cannot read clip audio: truncated spool".into()));
     assert!(matches!(audio.playback_state, PlaybackState::Paused));
     assert_eq!(
         audio.transport_status.as_deref(),
@@ -3254,7 +3273,7 @@ fn live_keyboard_parks_and_resumes_the_arrangement_cursor() {
     let parked_frame = playback.play_cursor_frames.load(Ordering::Acquire);
     audio.play(&project, &mut instances).unwrap();
     assert_eq!(audio.pending_start.unwrap().frame, parked_frame);
-    assert!(audio.pending_start.unwrap().resume);
+    assert!(audio.pending_start.unwrap().retry.is_none());
     assert!(!audio.live_synth_active());
 }
 
@@ -3277,7 +3296,7 @@ fn live_keyboard_keeps_a_paused_explicit_seek() {
     audio
         .play(&project, &mut std::collections::HashMap::new())
         .unwrap();
-    assert!(!audio.pending_start.unwrap().resume);
+    assert!(audio.pending_start.unwrap().retry.is_some());
     assert_eq!(
         audio.transport_snapshot(&clock).unwrap().position_beats,
         2.0
@@ -3679,20 +3698,22 @@ fn a_take_ignores_the_previous_runs_cursor_until_the_new_roll() {
     audio.render_thread = Some(RenderThreadHandle::spawn(audio.sample_rate));
     let pb = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
     pb.play_cursor_frames.store(96_000, Ordering::Release);
-    audio.pending_seek_frame = Some(24_000);
+    audio.parked_cursor = Some(ParkedCursor::Seek(24_000));
     assert_eq!(audio.take_progress_frame(), 0);
 
-    audio.pending_seek_frame = None;
+    audio.parked_cursor = None;
+    pb.position_requested.store(1, Ordering::Release);
     audio.pending_start = Some(super::PendingStart {
         started: std::time::Instant::now(),
         frame: 24_000,
-        resume: false,
-        before_applied: pb.play_applied.load(Ordering::Acquire),
+        retry: Some(ParkedCursor::Seek(24_000)),
+        request: 1,
     });
     assert_eq!(audio.take_progress_frame(), 0);
 
     pb.count_in_remaining.store(512, Ordering::Release);
-    pb.play_applied.fetch_add(1, Ordering::Release);
+    pb.play_applied.store(1, Ordering::Release);
+    pb.position_applied.store(1, Ordering::Release);
     assert_eq!(audio.take_progress_frame(), 0);
     pb.count_in_remaining.store(0, Ordering::Release);
     pb.play_cursor_frames.store(24_512, Ordering::Release);
@@ -4144,4 +4165,120 @@ fn bounded_private_preview_finishes_at_its_run_end_not_a_pending_replay() {
     release.send(()).unwrap();
     assert!(!pending_finished);
     audio.stop_audition();
+}
+
+#[test]
+fn rejected_restart_on_output_open_keeps_the_edit_position_for_extension() {
+    let backend = fake_backend();
+    backend.fail_open("Speakers", "busy");
+    backend.fail_open("Interface", "busy");
+    let mut audio = audio_on(&backend);
+    let short = native_test_project();
+    let long = late_clip_project();
+    let clock = oc_dsl::timing::ProjectClock::new(&short.properties).unwrap();
+    audio.settle_cursor_on(&long);
+    audio.seek(10.0, &clock).unwrap();
+    audio.settle_cursor_on(&short);
+    assert!(
+        audio
+            .play(&short, &mut std::collections::HashMap::new())
+            .is_err()
+    );
+    assert_eq!(
+        audio.transport_snapshot(&clock).unwrap().position_seconds,
+        2.0
+    );
+    assert!(audio.settled_transport(&short).is_some());
+    audio.settle_cursor_on(&long);
+    assert_eq!(
+        audio.transport_snapshot(&clock).unwrap().position_seconds,
+        2.0
+    );
+}
+
+#[test]
+fn rejected_restart_on_the_worker_returns_the_edit_position_on_the_first_poll() {
+    // A missing identifier rejects the load before any plug-in is opened.
+    let project = oc_dsl::parse(
+        "@project\n@preset p\n  source: vst3\n@track t | preset: p, instrument: synth/lead\n  @phrase main [1:1 - 2:1]\n    C4 w mf\n",
+    ).unwrap();
+    let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    let mut audio = AudioState::new();
+    audio.enable_simulated_output();
+    audio.settle_cursor_on(&late_clip_project());
+    audio.seek(10.0, &clock).unwrap();
+    audio.settle_cursor_on(&project);
+    let parked = audio.settled_transport(&project).unwrap().position_seconds;
+    audio
+        .play(&project, &mut std::collections::HashMap::new())
+        .unwrap();
+    wait_for_audio(|| audio.render_thread.as_ref().unwrap().load_error().is_some());
+    let failed = audio.transport_snapshot(&clock).unwrap();
+    assert!(failed.status.is_some() && !failed.playing && !failed.starting);
+    assert_eq!(failed.position_seconds, parked);
+    assert!(audio.settled_transport(&project).is_some());
+}
+
+#[test]
+fn pending_restart_resumes_at_zero_after_a_buffer_change_and_keeps_its_retry() {
+    let backend = fake_backend();
+    let mut audio = audio_on(&backend);
+    let short = native_test_project();
+    let clock = oc_dsl::timing::ProjectClock::new(&short.properties).unwrap();
+    audio.settle_cursor_on(&late_clip_project());
+    audio.seek(10.0, &clock).unwrap();
+    audio.preload_project(&short);
+    let worker = audio.render_thread.as_ref().unwrap();
+    worker
+        .wait_project_loaded(std::time::Duration::from_secs(5))
+        .unwrap();
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    worker.send(RenderCommand::TestBarrier {
+        entered,
+        release: blocked,
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    audio
+        .play(&short, &mut std::collections::HashMap::new())
+        .unwrap();
+    assert_eq!(
+        audio.transport_snapshot(&clock).unwrap().position_seconds,
+        0.0
+    );
+    let worker = audio.render_thread.as_ref().unwrap();
+    let playback = Arc::clone(&worker.playback);
+    let (entered, between) = std::sync::mpsc::channel();
+    let (finish, blocked) = std::sync::mpsc::channel();
+    worker.send(RenderCommand::TestBarrier {
+        entered,
+        release: blocked,
+    });
+    let status = audio
+        .set_audio_io(AudioSelection {
+            buffer_frames: Some(512),
+            ..Default::default()
+        })
+        .status;
+    assert!(status.failure.is_none());
+    assert_eq!(audio.sample_rate, 8_000);
+    release.send(()).unwrap();
+    between
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_ne!(
+        playback.position_requested.load(Ordering::Acquire),
+        playback.position_applied.load(Ordering::Acquire)
+    );
+    let resumed = audio.transport_snapshot(&clock).unwrap();
+    audio.pause();
+    finish.send(()).unwrap();
+    assert!(resumed.playing && resumed.starting);
+    assert_eq!(resumed.position_seconds, 0.0);
+    assert_eq!(
+        audio.settled_transport(&short).unwrap().position_seconds,
+        2.0
+    );
 }
