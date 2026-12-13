@@ -2383,7 +2383,7 @@ button:disabled {
   gap: 5px;
 }
 
-.workspace-project-clip {
+.workspace-project-score {
   min-width: 0;
   padding: 4px 8px;
   background: var(--bg-input);
@@ -2394,7 +2394,7 @@ button:disabled {
   overflow-wrap: anywhere;
   cursor: pointer;
 }
-.workspace-project-clip:hover:not(:disabled) { border-color: var(--border-light); color: var(--text-primary); }
+.workspace-project-score:hover:not(:disabled) { border-color: var(--border-light); color: var(--text-primary); }
 .workspace-project-list button:focus-visible { outline-offset: -2px; }
 
 .workspace-project {
@@ -2468,6 +2468,8 @@ button:disabled {
 
 .workspace-actions {
   display: flex;
+  flex: 0 0 auto;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
@@ -2475,6 +2477,10 @@ button:disabled {
 }
 
 .workspace-action {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
   padding: 7px 14px;
   background: var(--bg-input);
   border: 1px solid var(--border);

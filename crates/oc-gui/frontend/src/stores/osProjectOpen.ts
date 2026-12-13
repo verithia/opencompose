@@ -45,7 +45,7 @@ export function mountOsProjectOpen(startupReady: Promise<unknown>, blocked: () =
           if (!pending || !alive || blocked()) break;
           try {
             // Duplicate delivery of the current document is only a focus request.
-            if (pending.path !== store.filePath() && await store.confirmDiscardChanges() && alive) {
+            if ((pending.path !== store.filePath() || !store.authored()) && await store.confirmDiscardChanges() && alive) {
               await store.openFile(pending.path);
             }
           } finally {

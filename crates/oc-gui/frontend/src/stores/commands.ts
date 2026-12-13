@@ -408,6 +408,22 @@ export const COMMANDS: readonly Command[] = [
     run: () => void openFileDialog(),
   },
   {
+    id: "file.newScore",
+    labelKey: "workspace.newScoreProject",
+    category: "file",
+    defaultBinding: null,
+    guard: "none",
+    run: () => void newProjectDialog("score"),
+  },
+  {
+    id: "file.openScore",
+    labelKey: "workspace.openScoreProject",
+    category: "file",
+    defaultBinding: null,
+    guard: "none",
+    run: () => void openFileDialog("score"),
+  },
+  {
     id: "file.save",
     labelKey: "command.file.save",
     category: "file",

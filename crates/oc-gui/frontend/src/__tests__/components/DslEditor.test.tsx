@@ -288,7 +288,7 @@ it.each(["replace", "remove", "revision", "select"])("clears a pending position 
   const { form, select, position, move, revision } = prepareSecondMove();
   if (action === "replace") {
     invokeMock.mockImplementation(async command => command === "clip_project" ? twoUses(revision) : makeSnapshot());
-    await store.openClipFile("/new.ocp");
+    await store.openFile("/new.ocp");
   } else if (action === "select") {
     fireEvent.change(select, { target: { value: "21" } });
   } else if (action === "revision") {
@@ -359,7 +359,7 @@ it.each(["move", "error"])("ignores a delayed %s when a replacement reuses the I
   const { position, select, revision, view, finish, fail } = pendingMove();
   const replacement = { ...twoUses(revision), dsl_source: "replacement" };
   invokeMock.mockImplementation(async command => command === "clip_project" ? replacement : makeSnapshot());
-  expect(await store.openClipFile("/new.ocp")).toBe(true);
+  expect(await store.openFile("/new.ocp")).toBe(true);
   if (reply === "move") finish(twoUses(revision + 1));
   else fail();
   await vi.waitFor(() => expect(position).toBeEnabled());
@@ -383,7 +383,7 @@ it.each(["move", "rewrite"])("restores only the surviving placement edit after O
     await waiting;
     throw new Error("Open failed");
   });
-  const opening = store.openClipFile("/next.ocp");
+  const opening = store.openFile("/next.ocp");
   try {
     await vi.waitFor(() => expectInvoked("clip_project"));
     finish(moved);
@@ -411,7 +411,7 @@ it("ignores a move failure while Open owns the next document", async () => {
     await waiting;
     return twoUses(revision);
   });
-  const opening = store.openClipFile("/next.ocp");
+  const opening = store.openFile("/next.ocp");
   try {
     await vi.waitFor(() => expectInvoked("clip_project"));
     fail();
@@ -436,7 +436,7 @@ it("keeps a newer revision in control when a move reply is stale", async () => {
 it("refuses movement during document replacement and at a stale revision", async () => {
   const { form, revision } = prepareSecondMove();
   expect(await store.movePlacement(33, 7, "4:1", revision - 1)).toBe(false);
-  const opening = store.openClipFile("/new.ocp");
+  const opening = store.openFile("/new.ocp");
   fireEvent.submit(form);
   await opening;
   expect(moves()).toHaveLength(0);
@@ -473,7 +473,7 @@ it.each([true, false])("guards a draft until discard and successful replacement 
       if (!success) throw new Error("Open failed");
       return { ...clipSnapshot(8), file_path: "/next.ocp", dsl_source: "next" };
     });
-    expect(await store.openClipFile("/next.ocp")).toBe(success);
+    expect(await store.openFile("/next.ocp")).toBe(success);
     if (!success) expect(visibleSource()).toBe(source);
   }
   expect(store.dirty()).toBe(false);

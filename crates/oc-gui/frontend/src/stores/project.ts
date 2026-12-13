@@ -663,14 +663,17 @@ async function moveProject(to: string): Promise<boolean> {
   }
 }
 
+export type ProjectReader = "clip" | "score";
+
 /**
  * Create the named project at `path` in one command.
  *
  * The name and the directory are part of the document before it is written, so
  * the workspace's New has no rename and no second save to sequence.
  */
-async function newProjectAt(path: string, template?: "starter"): Promise<boolean> {
-  return installNewProject(() => api.newProjectAt(path, template));
+async function newProjectAt(path: string, template: ProjectReader | "starter" = "clip"): Promise<boolean> {
+  if (template === "clip") return clipProject(path, true);
+  return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined));
 }
 
 function clipProject(path: string, create: boolean) {
@@ -712,17 +715,18 @@ async function setProjectName(name: string): Promise<boolean> {
   } catch (e) { setError(String(e)); return false; }
 }
 
-async function openFile(path: string) {
+async function openFile(path: string, reader: ProjectReader = "clip"): Promise<boolean> {
+  if (reader === "clip") return clipProject(path, false);
   const expected = Math.max(0, appliedRevision);
   const loadEpoch = await prepareProjectReplacement();
-  if (loadEpoch !== projectLoadEpoch) return;
+  if (loadEpoch !== projectLoadEpoch) return false;
   setLoading(true);
   invalidatePluginPanelCache();
   try {
     const started = performance.now();
     const snap = await api.openFile(path, expected);
     const fetched = performance.now();
-    if (loadEpoch !== projectLoadEpoch) return;
+    if (loadEpoch !== projectLoadEpoch) return false;
     applySnapshot(snap, loadEpoch);
     const applied = performance.now();
     log.info(
@@ -736,11 +740,13 @@ async function openFile(path: string) {
     setBlockSelection([]);
     setClipClipboard(null);
     void recoveryStore.checkAfterLoad();
+    return true;
   } catch (e) {
     // A refused open leaves the current document in place, so the next edit is
     // an edit and not a load.
     await cancelDocumentLoad(loadEpoch);
     if (loadEpoch === projectLoadEpoch) setError(projectError(e));
+    return false;
   }
   finally { if (loadEpoch === projectLoadEpoch) setLoading(false); }
 }
@@ -2046,8 +2052,6 @@ export const store = {
   initProject,
   initStartupProject,
   newProjectAt,
-  newClipProject: (path: string) => clipProject(path, true),
-  openClipFile: (path: string) => clipProject(path, false),
   movePlacement,
   moveProject,
   setProjectName,

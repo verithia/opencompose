@@ -9,7 +9,7 @@
  */
 import { createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
-import { store } from "./project";
+import { store, type ProjectReader } from "./project";
 import { i18n } from "./i18n";
 import { directoryOf } from "../ai/sessions";
 
@@ -161,21 +161,21 @@ async function open(path: string): Promise<boolean> {
   }
 }
 
-export type ProjectReader = "score" | "clip";
-
 /** A native picker can stay open while an edit or a project replacement lands. */
 export function projectPickerTarget() {
   const generation = store.documentIdentity().generation;
   const revision = store.projectRevision;
   const path = store.filePath();
   const dirty = store.dirty();
+  const draft = store.dslDraft();
   return () => !store.loading() && store.documentIdentity().generation === generation
-    && store.projectRevision === revision && store.filePath() === path && store.dirty() === dirty;
+    && store.projectRevision === revision && store.filePath() === path && store.dirty() === dirty
+    && store.dslDraft() === draft;
 }
 
 /** Both formats use .ocp. A rejected file never selects another reader. */
 async function openProject(
-  path: string | null, reader: ProjectReader = "score", source: "workspace" | "toolbar" = "workspace",
+  path: string | null, reader: ProjectReader = "clip", source: "workspace" | "toolbar" = "workspace",
 ): Promise<boolean> {
   if (busy() || store.loading()) return false;
   setBusy(true);
@@ -191,7 +191,7 @@ async function openProject(
       const current = projectPickerTarget();
       const { open: pick } = await import("@tauri-apps/plugin-dialog");
       const picked = await pick({
-        title: i18n.t(reader === "clip" ? "workspace.openClipProject" : "workspace.openProject"),
+        title: i18n.t(reader === "score" ? "workspace.openScoreProject" : "workspace.openProject"),
         filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
       });
       if (typeof picked !== "string" || !picked) return false;
@@ -199,20 +199,13 @@ async function openProject(
       path = picked;
     }
     const before = store.documentIdentity().generation;
-    let opened: boolean;
-    if (reader === "clip") {
-      opened = await store.openClipFile(path);
-    } else {
-      // Score Open resolves without a value. Only an installed snapshot advances identity.
-      await store.openFile(path);
-      opened = store.documentIdentity().generation !== before;
-    }
+    const opened = await store.openFile(path, reader);
     if (store.loading() || (store.documentIdentity().generation !== before && store.filePath() !== path)) return false;
     if (!opened) {
       const hint = reader === "score"
-        ? i18n.t("workspace.scoreOpenFailed", { action: i18n.t("workspace.openClipProject") })
+        ? i18n.t("workspace.scoreOpenFailed", { action: i18n.t("workspace.openProject") })
         : i18n.t("workspace.clipOpenFailed", {
-          action: i18n.t(source === "toolbar" ? "toolbar.openFile" : "workspace.openProject"),
+          action: i18n.t("workspace.openScoreProject"),
         });
       return report([hint, store.error()].filter(Boolean).join(" "));
     }
@@ -235,7 +228,7 @@ async function openFolder(): Promise<void> {
   if (typeof picked === "string") await open(picked);
 }
 
-function openProjectFile(reader: ProjectReader = "score", source: "workspace" | "toolbar" = "workspace") {
+function openProjectFile(reader: ProjectReader = "clip", source: "workspace" | "toolbar" = "workspace") {
   return openProject(null, reader, source);
 }
 
@@ -254,7 +247,7 @@ function freeProjectName(projects: WorkspaceProject[]): string {
  * Creates the first project in the chosen directory and opens it, so a folder
  * with no `.ocp` is a place to start rather than the end of the chooser.
  */
-async function newProjectHere(template?: "starter" | "clip"): Promise<boolean> {
+async function newProjectHere(template: "starter" | ProjectReader = "clip"): Promise<boolean> {
   const current = view();
   const dir = current?.path;
   if (busy() || store.loading() || store.filePath()) return false;
@@ -267,7 +260,7 @@ async function newProjectHere(template?: "starter" | "clip"): Promise<boolean> {
     const defaultPath = dir ? `${dir.replace(/[\\/]+$/, "")}/${name}` : name;
     const { save: pick } = await import("@tauri-apps/plugin-dialog");
     const picked = await pick({
-      title: i18n.t(template === "clip" ? "workspace.newClipProject"
+      title: i18n.t(template === "score" ? "workspace.newScoreProject"
         : template === "starter" ? "workspace.starterProject" : "workspace.newProject"),
       defaultPath,
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
@@ -285,7 +278,7 @@ async function newProjectHere(template?: "starter" | "clip"): Promise<boolean> {
     const path = /\.ocp$/i.test(picked) ? picked : `${picked}.ocp`;
     // One command creates, names and writes the project; nothing to rename or
     // save afterwards, so the document never exists under a default name.
-    const created = template === "clip" ? await store.newClipProject(path) : await store.newProjectAt(path, template);
+    const created = await store.newProjectAt(path, template);
     if (!created) {
       setError(store.error() ?? i18n.t("workspace.createFailed"));
       return false;

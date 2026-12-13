@@ -617,16 +617,21 @@ reads. The other files the app uses:
 
 ## Opening project files from the desktop
 
+Desktop New and Open use clip projects. Both clip projects and scores use
+`.ocp`. Choose **New score project** or **Open score project** for scores.
+Opening a file uses only the selected reader, even if parsing fails.
+
 OpenCompose registers `.ocp` files with the operating system. Opening a project
 in Finder, Explorer or a desktop file manager brings the document window to the
 front. A second launch hands its project to the running app instead of starting
-a separate editing session. File paths and local `file:` URLs are accepted; a
-network URL does not open a project.
+a separate editing session. Desktop launches use the clip reader for paths
+and local `file:` URLs. You can also pass `--clip` with an absolute path.
+Network URLs are rejected.
 
 If the open project has unsaved edits, choose **Save**, **Don’t Save** or
 **Cancel** before the requested file replaces it. If the save fails or you
 cancel it, the current project and the prompt stay. **Cancel** dismisses that
-open request. Opening the current file again only brings its window forward and
+open request. Opening the current clip file again only brings its window forward and
 keeps your edits. Requests that arrive while the app is starting or another
 dialog is open wait until the document can answer them safely.
 
@@ -663,7 +668,7 @@ replacing the project.
 
 Choose **Play test sound** to hear a quiet built-in phrase, **Stop test sound**
 to end it, or **Audio settings** to choose the output. You need no API key and
-no plugins. In the workspace chooser, **Create starter sketch** asks for a new
+no plugins. In the workspace chooser, **Create starter sketch (score)** asks for a new
 file name and writes a complete built-in example; it refuses to overwrite an
 existing file.
 

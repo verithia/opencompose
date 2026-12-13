@@ -34,15 +34,19 @@ function mockBackend(options: {
   recoveries?: () => unknown;
   save?: () => unknown;
 } = {}) {
-  invokeMock.mockImplementation(async (cmd: string) => {
+  invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
     calls.push(cmd);
     if (cmd === "scan_plugins") return [];
     if (cmd === "get_project") return options.project ? options.project() : cleanSnapshot();
-    if (cmd === "clip_project") return { ...makeSnapshot(), file_path: NEW_PATH };
+    if (cmd === "clip_project") {
+      const { path, create } = args as { path: string; create: boolean };
+      return { ...makeSnapshot({ name: create ? "Fresh" : "Opened" }), file_path: path,
+        authored: { project: { tracks: [], buses: [] }, playback_gap: null } };
+    }
     if (cmd === "open_file") {
       return { ...makeSnapshot({ name: "Opened" }), file_path: NEW_PATH };
     }
-    if (cmd === "new_project_at") return { ...makeSnapshot({ name: "Fresh" }), file_path: "/songs/Fresh.ocp" };
+    if (cmd === "new_project_at") return { ...makeSnapshot({ name: "Fresh" }), file_path: (args as { path: string }).path };
     if (cmd === "save_file") return options.save ? options.save() : makeSavedFile(OLD_PATH);
     if (cmd === "list_recoveries") return options.recoveries ? options.recoveries() : [];
     if (cmd === "set_loop_region") return { enabled: false, start_beats: null, end_beats: null };
@@ -92,7 +96,7 @@ describe("the Open guard", () => {
     fireEvent.click(view.container.querySelector(".quit-btn-cancel")!);
     await waitFor(() => expect(overlay(view.container)).not.toBeInTheDocument());
 
-    expect(calls).not.toContain("open_file");
+    expect(calls).not.toContain("clip_project");
     expect(calls).not.toContain("save_file");
     expect(openDialogMock).not.toHaveBeenCalled();
     expect(store.filePath()).toBe(OLD_PATH);
@@ -108,7 +112,7 @@ describe("the Open guard", () => {
     await waitFor(() => expect(overlay(view.container)).toBeInTheDocument());
     fireEvent.click(view.container.querySelector(".quit-btn-discard")!);
 
-    await waitFor(() => expect(calls).toContain("open_file"));
+    await waitFor(() => expect(calls).toContain("clip_project"));
     expect(openDialogMock).toHaveBeenCalled();
     expect(store.filePath()).toBe(NEW_PATH);
     expect(store.dirty()).toBe(false);
@@ -123,8 +127,8 @@ describe("the Open guard", () => {
     await waitFor(() => expect(overlay(view.container)).toBeInTheDocument());
     fireEvent.click(view.container.querySelector(".quit-btn-save")!);
 
-    await waitFor(() => expect(calls).toContain("open_file"));
-    expect(calls.indexOf("save_file")).toBeLessThan(calls.indexOf("open_file"));
+    await waitFor(() => expect(calls).toContain("clip_project"));
+    expect(calls.indexOf("save_file")).toBeLessThan(calls.indexOf("clip_project"));
     expect(calls.indexOf("save_file")).toBeGreaterThan(-1);
     expect(overlay(view.container)).not.toBeInTheDocument();
   });
@@ -157,7 +161,7 @@ describe("the Open guard", () => {
 
     await waitFor(() => expect(store.error()).toContain("resource collision"));
     expect(overlay(view.container)).toBeInTheDocument();
-    expect(calls).not.toContain("open_file");
+    expect(calls).not.toContain("clip_project");
     expect(openDialogMock).not.toHaveBeenCalled();
     expect(store.filePath()).toBe(OLD_PATH);
     expect(store.dirty()).toBe(true);
@@ -169,7 +173,7 @@ describe("the Open guard", () => {
     const view = render(() => <Toolbar />);
 
     fireEvent.click(view.getByLabelText(i18n.t("toolbar.openFile")));
-    await waitFor(() => expect(calls).toContain("open_file"));
+    await waitFor(() => expect(calls).toContain("clip_project"));
     expect(overlay(view.container)).not.toBeInTheDocument();
     expect(openDialogMock).toHaveBeenCalled();
   });
@@ -185,14 +189,14 @@ describe("the Open guard", () => {
 
     expect(await opening).toBe(false);
     expect(calls).not.toContain("workspace_open");
-    expect(calls).not.toContain("open_file");
+    expect(calls).not.toContain("clip_project");
     expect(store.filePath()).toBe(OLD_PATH);
   });
 });
 
-describe("explicit clip actions on the toolbar", () => {
-  it.each(["workspace.newClipProject", "workspace.openClipProject"] as const)(
-    "guards %s before the picker, then uses the clip command on discard", async key => {
+describe("explicit score actions on the toolbar", () => {
+  it.each(["workspace.newScoreProject", "workspace.openScoreProject"] as const)(
+    "guards %s before the picker, then uses the explicit score command on discard", async key => {
       mockBackend({ project: dirtySnapshot });
       await store.initProject();
       const view = render(() => <Toolbar />);
@@ -214,11 +218,14 @@ describe("explicit clip actions on the toolbar", () => {
       await waitFor(() => expect(overlay(view.container)).toBeInTheDocument());
       fireEvent.click(view.container.querySelector(".quit-btn-discard")!);
       await waitFor(() => expect(store.filePath()).toBe(NEW_PATH));
-      expect(invokeMock).toHaveBeenCalledWith("clip_project", {
-        path: NEW_PATH, create: key === "workspace.newClipProject", expectedRevision,
-      });
-      expect(calls).not.toContain("open_file");
-      expect(calls).not.toContain("new_project_at");
+      if (key === "workspace.newScoreProject") {
+        expect(invokeMock).toHaveBeenCalledWith("new_project_at", { path: NEW_PATH });
+        expect(calls).not.toContain("open_file");
+      } else {
+        expect(invokeMock).toHaveBeenCalledWith("open_file", { path: NEW_PATH, expectedRevision });
+        expect(calls).not.toContain("new_project_at");
+      }
+      expect(calls).not.toContain("clip_project");
       expect(calls).not.toContain("workspace_open");
     },
   );
@@ -250,8 +257,8 @@ describe("the New guard", () => {
     await waitFor(() => expect(overlay(view.container)).toBeInTheDocument());
     fireEvent.click(view.container.querySelector(".quit-btn-discard")!);
 
-    await waitFor(() => expect(calls).toContain("new_project_at"));
-    expect(invokeMock).toHaveBeenCalledWith("new_project_at", { path: "/songs/Fresh.ocp" });
+    await waitFor(() => expect(calls).toContain("clip_project"));
+    expect(invokeMock).toHaveBeenCalledWith("clip_project", expect.objectContaining({ path: "/songs/Fresh.ocp", create: true }));
     expect(saveDialogMock).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "/songs/untitled.ocp" }));
     expect(store.project.name).toBe("Fresh");
     expect(calls).not.toContain("new_project");
@@ -263,7 +270,7 @@ describe("the New guard", () => {
     const view = render(() => <Toolbar />);
     fireEvent.click(view.getByLabelText(i18n.t("toolbar.newProject")));
     await waitFor(() => expect(saveDialogMock).toHaveBeenCalled());
-    expect(calls).not.toContain("new_project_at");
+    expect(calls).not.toContain("clip_project");
     expect(calls).not.toContain("new_project");
     expect(store.filePath()).toBe(OLD_PATH);
   });
@@ -304,6 +311,6 @@ describe("recovery after a load", () => {
     await waitFor(() => expect(recoveryStore.promptOpen()).toBe(true));
     expect(recoveryStore.newer()?.path).toBe(copy.path);
     // The list was read after the open, not only at startup.
-    expect(calls.lastIndexOf("list_recoveries")).toBeGreaterThan(calls.indexOf("open_file"));
+    expect(calls.lastIndexOf("list_recoveries")).toBeGreaterThan(calls.indexOf("clip_project"));
   });
 });

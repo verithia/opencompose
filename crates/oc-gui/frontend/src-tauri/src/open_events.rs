@@ -27,7 +27,7 @@ struct Pending {
 /// FIFO of project-open requests.
 pub struct OpenProjectRequests(Mutex<Pending>);
 
-fn project_path(path: &Path) -> Result<String, String> {
+pub(crate) fn project_path(path: &Path) -> Result<String, String> {
     if !path.is_absolute() {
         return Err("Project path must be absolute".into());
     }

@@ -97,7 +97,7 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
                       <button
                         type="button"
                         class="workspace-project"
-                        aria-label={i18n.t("workspace.asScoreNamed", { name: project.name })}
+                        aria-label={i18n.t("workspace.asClipNamed", { name: project.name })}
                         title={project.path}
                         disabled={workspaceStore.busy()}
                         onClick={() => void workspaceStore.openProject(project.path)}
@@ -106,11 +106,11 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
                       </button>
                       <button
                         type="button"
-                        class="workspace-project-clip"
-                        aria-label={i18n.t("workspace.asClipNamed", { name: project.name })}
+                        class="workspace-project-score"
+                        aria-label={i18n.t("workspace.asScoreNamed", { name: project.name })}
                         disabled={workspaceStore.busy()}
-                        onClick={() => void workspaceStore.openProject(project.path, "clip")}
-                      >{i18n.t("workspace.asClip")}</button>
+                        onClick={() => void workspaceStore.openProject(project.path, "score")}
+                      >{i18n.t("workspace.asScore")}</button>
                     </li>
                   )}
                 </For>
@@ -179,12 +179,6 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
           disabled={workspaceStore.busy()}
           onClick={() => void workspaceStore.openProjectFile()}
         >{i18n.t("workspace.openProject")}</button>
-        <button
-          type="button"
-          class="workspace-action workspace-action-open-clip"
-          disabled={workspaceStore.busy()}
-          onClick={() => void workspaceStore.openProjectFile("clip")}
-        >{i18n.t("workspace.openClipProject")}</button>
         {/* Only while nothing is open: creating a project replaces the open one. */}
         <Show when={workspaceStore.startSurface()}>
           <button
@@ -193,12 +187,20 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
             disabled={workspaceStore.busy()}
             onClick={() => void workspaceStore.newProjectHere()}
           >{i18n.t("workspace.newProject")}</button>
+        </Show>
+        <button
+          type="button"
+          class="workspace-action workspace-action-open-score"
+          disabled={workspaceStore.busy()}
+          onClick={() => void workspaceStore.openProjectFile("score")}
+        >{i18n.t("workspace.openScoreProject")}</button>
+        <Show when={workspaceStore.startSurface()}>
           <button
             type="button"
-            class="workspace-action workspace-action-new-clip"
+            class="workspace-action workspace-action-new-score"
             disabled={workspaceStore.busy()}
-            onClick={() => void workspaceStore.newProjectHere("clip")}
-          >{i18n.t("workspace.newClipProject")}</button>
+            onClick={() => void workspaceStore.newProjectHere("score")}
+          >{i18n.t("workspace.newScoreProject")}</button>
           <button
             type="button"
             class="workspace-action workspace-action-starter-project"

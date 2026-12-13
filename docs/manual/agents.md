@@ -60,8 +60,8 @@ A partial topic returns the matching labels.
 
 ## Editing a clip project
 
-Choose **New clip project** or **Open clip project** in the workspace or file
-menu. Ordinary New and Open use the score reader. Both kinds use `.ocp`.
+Desktop New and Open use the clip reader. Choose **New score project** or
+**Open score project** to work with a score. Both kinds use `.ocp`.
 Use the source editor to edit a clip or move one placement. A concurrent edit
 leaves your draft available to copy before you reload. A playback warning
 means the source can be saved but the current mix cannot be rendered.

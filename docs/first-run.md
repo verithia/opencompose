@@ -17,8 +17,7 @@ on this device, separately from the first-run marker.
 ## Play the same clip twice
 
 Choose **Copy example** on **Put a clip on a track** or copy the text below.
-Leave setup, choose **New clip project** on the start screen or under
-**More file actions**, and choose a new file. Open **DSL**, replace the
+Leave setup, choose **New project** on the start screen and choose a new file. Open **DSL**, replace the
 blank project's text and choose **Apply**.
 
 ```ocp
@@ -42,11 +41,13 @@ The preset `piano` uses program 0 of the bundled SoundFont. The instrument
 1. Change `F4` to `G4` in the clip and choose **Apply**. Both plays change.
 2. In **Placement**, select **Piano / reply**. Enter `3:1` in **New position**
    and choose **Move**. The first placement stays at bar 1. Bar 2 is silent.
-3. Play from the start and save the file. Use **Open clip project** to
+3. Play from the start and save the file. Use **Open project file** to
    reopen it. A pending text edit must be applied or reverted before a move.
 
-Ordinary **New project** and **Open project file** use the score editor.
-There you can open **Clips**, **Piano Roll**, **Presets** and **Mixer** in
+The desktop opens `.ocp` files as clip projects by default, including
+files opened from the operating system or passed at launch. To work with
+a score, choose **New score project** or **Open score project**.
+In a score you can open **Clips**, **Piano Roll**, **Presets** and **Mixer** in
 the bottom panel. The guide shows your current shortcuts. In a clip project,
 use **DSL** and its placement controls for these edits.
 

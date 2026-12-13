@@ -49,7 +49,7 @@ export function OnboardingLessons(props: { page: GuidePage }) {
   const label = i18n.t;
   const editor = () => label("panel.dsl");
   const apply = () => label("dsl.apply");
-  const newClip = () => label("workspace.newClipProject");
+  const newProject = () => label("workspace.newProject");
   return (
     <div class="guide-lesson">
       <Switch>
@@ -74,7 +74,7 @@ export function OnboardingLessons(props: { page: GuidePage }) {
           </div>
         </Match>
         <Match when={props.page === "preset"}>
-          <p>{label("guide.preset.start", { menu: label("toolbar.fileMenu"), newClip: newClip(), editor: editor() })}</p>
+          <p>{label("guide.preset.start", { newProject: newProject(), editor: editor() })}</p>
           <Show when={commandBindingLabel("view.toggleDsl")}>{binding =>
             <div class="guide-keys"><kbd class="onboarding-key">{binding()}</kbd>{editor()}</div>
           }</Show>
@@ -83,7 +83,7 @@ export function OnboardingLessons(props: { page: GuidePage }) {
           <p>{label("guide.preset.next", { apply: apply() })}</p>
         </Match>
         <Match when={props.page === "clip"}>
-          <p>{label("guide.clip.body", { newClip: newClip(), editor: editor(), apply: apply() })}</p>
+          <p>{label("guide.clip.body", { newProject: newProject(), editor: editor(), apply: apply() })}</p>
           <Example project text={piano} />
           <p>{label("guide.clip.result")}</p>
         </Match>
@@ -100,7 +100,7 @@ export function OnboardingLessons(props: { page: GuidePage }) {
           <p>{label("guide.move.result")}</p>
         </Match>
         <Match when={props.page === "mix" || props.page === "sidechain"}>
-          <p>{label("guide.mix.start", { newClip: newClip(), editor: editor(), apply: apply() })}</p>
+          <p>{label("guide.mix.start", { newProject: newProject(), editor: editor(), apply: apply() })}</p>
           <Show when={props.page === "mix"} fallback={
             <>
               <Example project text={duck} />
