@@ -141,6 +141,11 @@ fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Va
             .remove(*key);
     }
     match spec.id {
+        ToolId::ClipOperation => {
+            value["inputSchema"]["properties"]["expected_content_epoch"]["description"] = json!(
+                "Use the same content_epoch from project_get for all calls in a clip_operation-only batch. After a source replacement, read the placement IDs and epoch again."
+            );
+        }
         ToolId::ContentLibraries | ToolId::SoundfontsList => {
             value["description"] = json!(
                 "List registered local content without discovery, index lookup or file inspection."
