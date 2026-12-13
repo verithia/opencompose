@@ -3,7 +3,7 @@
  * and why a press is refused. Shapes mirror `record::RecordState` in the
  * backend.
  */
-import { createSignal } from "solid-js";
+import { createComputed, createRoot, createSignal, on } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { startRecording, stopRecording, type Quantise } from "./api";
 import { i18n } from "./i18n";
@@ -81,47 +81,65 @@ onTransportSnapshot((snapshot) => {
   if (snapshot.record) adoptRecord(snapshot.record);
 });
 
-async function arm(track: string | null): Promise<void> {
+// The input and MIDI settings belong to the session. The armed track, take
+// and pending commands belong to one installation of the document.
+createRoot(() => createComputed(on(store.documentIdentity, () => {
+  setState(previous => ({
+    ...DEFAULTS,
+    audio_device: previous.audio_device,
+    midi: { ...previous.midi, target: null },
+  }));
+  setPending(false);
+  setError(null);
+}, { defer: true })));
+
+async function recordCommand<T>(
+  request: () => Promise<T>,
+  accept: (reply: T) => void,
+  afterReplacement?: (reply: T) => void,
+): Promise<T | null> {
+  const generation = store.documentIdentity().generation;
   setPending(true);
+  setError(null);
   try {
-    const snapshot = await invoke<{ record: RecordState }>("arm_track", { track });
-    adoptRecord(snapshot.record);
-    setError(null);
+    const reply = await request();
+    if (generation !== store.documentIdentity().generation) {
+      afterReplacement?.(reply);
+      return null;
+    }
+    accept(reply);
+    return reply;
   } catch (failure) {
-    setError(String(failure));
+    if (generation === store.documentIdentity().generation) setError(String(failure));
+    return null;
   } finally {
-    setPending(false);
+    if (generation === store.documentIdentity().generation) setPending(false);
   }
+}
+
+async function arm(track: string | null): Promise<void> {
+  await recordCommand(
+    () => invoke<{ record: RecordState }>("arm_track", { track }),
+    snapshot => adoptRecord(snapshot.record),
+  );
 }
 
 async function toggleArm(track: string): Promise<void> {
   await arm(state().armed === track ? null : track);
 }
 
-async function start(): Promise<unknown> {
-  setPending(true);
-  setError(null);
-  try {
-    const snapshot = await startRecording();
+function start(): Promise<unknown> {
+  return recordCommand(startRecording, snapshot => {
     adoptRecord(snapshot.record);
     // The take ring is drained only by the transport poll, so a record press
     // must start it; the poll adopts the running transport from here on.
     store.adoptTransport(snapshot);
     if (snapshot.playing || snapshot.record?.recording) store.startTransportPoll();
-    return snapshot;
-  } catch (failure) {
-    // The backend words the refusal; show it verbatim.
-    setError(String(failure));
-    return null;
-  } finally {
-    setPending(false);
-  }
+  });
 }
 
-async function stop(): Promise<unknown> {
-  setPending(true);
-  try {
-    const snapshot = await stopRecording();
+function stop(): Promise<unknown> {
+  return recordCommand(stopRecording, snapshot => {
     adoptRecord(snapshot.record);
     store.adoptTransport(snapshot);
     // A committed take changes the project: adopt it so the piano roll and the
@@ -131,57 +149,37 @@ async function stop(): Promise<unknown> {
       const target = state().midi.target;
       if (state().mode === "midi" && target) store.setSelectedPatternName(target);
     }
-    setError(null);
-    return snapshot;
-  } catch (failure) {
-    setError(String(failure));
-    return null;
-  } finally {
-    setPending(false);
-  }
+  });
+}
+
+// Each successful settings reply confirms both session values. A later
+// refusal leaves the last successful change in force.
+let midiRequest = 0;
+let confirmedMidiRequest = 0;
+
+async function updateMidi(quantise: Quantise | null, overdub: boolean | null): Promise<void> {
+  const request = ++midiRequest;
+  const confirm = (next: MidiRecordState, sameDocument: boolean) => {
+    if (!next || typeof next.overdub !== "boolean" || request < confirmedMidiRequest) return;
+    confirmedMidiRequest = request;
+    const settings = sameDocument ? next : { quantise: next.quantise, overdub: next.overdub };
+    setState(current => ({ ...current, midi: { ...current.midi, ...settings } }));
+  };
+  await recordCommand(
+    () => invoke<MidiRecordState>("set_midi_record_settings", { quantise, overdub }),
+    next => confirm(next, true),
+    next => confirm(next, false),
+  );
 }
 
 /** Change the MIDI input quantise; the reply is the settings now in force. */
-async function setQuantise(quantise: Quantise): Promise<void> {
-  setPending(true);
-  setError(null);
-  try {
-    adoptMidi(await invoke<{ target: string | null; quantise: Quantise; overdub: boolean; input: string | null }>(
-      "set_midi_record_settings",
-      { quantise, overdub: null },
-    ));
-  } catch (failure) {
-    setError(String(failure));
-  } finally {
-    setPending(false);
-  }
+function setQuantise(quantise: Quantise): Promise<void> {
+  return updateMidi(quantise, null);
 }
 
 /** Keep the notes already in the pattern instead of replacing the span. */
-async function setOverdub(overdub: boolean): Promise<void> {
-  setPending(true);
-  setError(null);
-  try {
-    adoptMidi(await invoke<{ target: string | null; quantise: Quantise; overdub: boolean; input: string | null }>(
-      "set_midi_record_settings",
-      { quantise: null, overdub },
-    ));
-  } catch (failure) {
-    setError(String(failure));
-  } finally {
-    setPending(false);
-  }
-}
-
-/** Adopt the settings reply without touching the armed track or the take. */
-function adoptMidi(next: {
-  target: string | null;
-  quantise: Quantise;
-  overdub: boolean;
-  input: string | null;
-}): void {
-  if (!next || typeof next.overdub !== "boolean") return;
-  setState((current) => ({ ...current, midi: { ...current.midi, ...next } }));
+function setOverdub(overdub: boolean): Promise<void> {
+  return updateMidi(null, overdub);
 }
 
 const armed = () => state().armed;

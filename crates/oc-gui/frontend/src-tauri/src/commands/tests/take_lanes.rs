@@ -214,3 +214,29 @@ fn take_solo_is_a_session_overlay_and_leaves_the_document_alone() {
     let dsl = oc_dsl::serialize(&inner.project);
     assert_eq!(dsl, oc_dsl::serialize(&before), "solo writes no DSL");
 }
+
+#[test]
+fn take_solo_ends_only_when_a_new_document_is_installed() {
+    use crate::commands::project::open_project;
+
+    let mut inner = take_project();
+    let source = oc_dsl::serialize(&inner.project);
+    let solo = Some(("vox".to_string(), 2));
+    inner.audio.take_solo = solo.clone();
+    inner.audio.stop();
+    assert_eq!(inner.audio.take_solo, solo);
+    // A history restore can reset the graph within the same document.
+    inner.audio.reset_project();
+    assert_eq!(inner.audio.take_solo, solo);
+
+    inner
+        .begin_transaction("edit".into(), "owner".into())
+        .unwrap();
+    assert!(open_project(&mut inner, &source, None).is_err());
+    assert_eq!(inner.audio.take_solo, solo);
+    inner.commit_transaction().unwrap();
+
+    // A different document can have exactly the same track and take names.
+    open_project(&mut inner, &source, None).unwrap();
+    assert_eq!(inner.audio.take_solo, None);
+}

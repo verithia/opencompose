@@ -265,17 +265,25 @@ export default function App() {
   });
 
   // ── Quit handlers ──
+  // A quit decision about a take must never save or discard its replacement.
+  createEffect(on(store.documentIdentity, () => {
+    setQuitPrompt(false);
+    setQuitRecording(false);
+  }, { defer: true }));
+
   let preparingQuit = false;
   async function askToQuit() {
     if (preparingQuit || quitPrompt()) return;
     preparingQuit = true;
+    const generation = store.documentIdentity().generation;
     try {
       const result = await prepareQuit();
+      if (generation !== store.documentIdentity().generation) return;
       setQuitRecording(result.recording);
       if (result.recording || result.dirty || store.dirty()) setQuitPrompt(true);
       else await leave();
     } catch (error) {
-      store.setError(String(error));
+      if (generation === store.documentIdentity().generation) store.setError(String(error));
     } finally {
       preparingQuit = false;
     }
@@ -283,15 +291,17 @@ export default function App() {
 
   async function finishQuitTake(): Promise<boolean> {
     if (!quitRecording()) return true;
+    const generation = store.documentIdentity().generation;
     try {
       const result = await stopRecording();
+      if (generation !== store.documentIdentity().generation) return false;
       if (result.project) store.applyTakeSnapshot(result.project);
       adoptRecord(result.record);
       store.adoptTransport(result);
       setQuitRecording(false);
       return true;
     } catch (error) {
-      store.setError(String(error));
+      if (generation === store.documentIdentity().generation) store.setError(String(error));
       return false;
     }
   }

@@ -74,7 +74,9 @@ function editDraft(source: string) {
   if (!!draft !== !!dslDraft()) updateWindowTitle(project.name, filePath(), dirty());
 }
 
-const [loading, setLoading] = createSignal(false);
+const [projectLoading, setLoading] = createSignal(false);
+const [rendering, setRendering] = createSignal(false);
+const loading = () => projectLoading() || rendering() || playbackLoading();
 const [error, setError] = createSignal<string | null>(null);
 const [buildFloor, setBuildFloor] = createSignal(0);
 
@@ -132,7 +134,9 @@ const {
   transport,
   scrubPosition,
   setScrubPosition,
+  playbackLoading,
   takeSolo,
+  clearDocumentTakes,
   smoothPositionBeats,
   cursorActive,
   previewCursorBeats,
@@ -172,10 +176,11 @@ const {
   previewTrack,
   previewBlock,
   endPlaybackForProjectReplacement,
+  resetExternalPlayback,
   resetPosition,
   adoptArrangementDuration,
   adoptSettledTransport,
-} = createPlaybackStore(project, applyWithUndo, setLoading, setError, loop);
+} = createPlaybackStore(project, applyWithUndo, setError, loop, () => documentIdentity().generation);
 
 /** User library entries, refreshed after every save and on project load. */
 const [libraryPatches, setLibraryPatches] = createSignal<LibraryPatch[]>([]);
@@ -356,6 +361,8 @@ function noteDocument(snap: ProjectSnapshot): void {
     path: snap.file_path,
     generation: documentIdentity().generation + 1,
   });
+  clearDocumentTakes();
+  setSelectedPatternName(null);
   setBlockSelection([]);
   setEditorSelection(null);
   setClipClipboard(null);
@@ -491,7 +498,7 @@ function applyExternalSnapshot(snap: ProjectSnapshot, replacesDocument = false):
     loadEpoch = ++projectLoadEpoch;
     beginDocumentLoad(loadEpoch);
     invalidatePluginPanelCache();
-    resetPosition();
+    resetExternalPlayback();
   }
   if (!applySnapshot(snap, loadEpoch)) return false;
   if (replacesDocument) void restoreLoopForProject(snap.file_path);
@@ -1942,11 +1949,11 @@ async function endPluginParamGesture(presetName: string, paramName: string) {
  * the caller, because the dialog owns the failure text and the retry.
  */
 async function renderAudio(request: RenderAudioRequest): Promise<RenderAudioResult> {
-  setLoading(true);
+  setRendering(true);
   try {
     return await api.renderAudio(request);
   } finally {
-    setLoading(false);
+    setRendering(false);
   }
 }
 

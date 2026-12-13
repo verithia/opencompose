@@ -32,13 +32,14 @@ function mockBackend(name = "Test Project") {
   });
 }
 
-async function requestQuit() {
+async function requestQuit(beforeClose?: () => void) {
   const view = render(() => <App />);
   await waitFor(() => expect(windowMock.onCloseRequested).toHaveBeenCalled());
   await waitFor(() => expect(store.dirty()).toBe(true));
   // Put focus somewhere real in the shell so the return trip is observable.
   const trigger = view.getByLabelText(i18n.t("toolbar.newProject"));
   trigger.focus();
+  beforeClose?.();
   await windowMock.onCloseRequested.mock.calls.at(-1)![0]({ preventDefault: vi.fn() });
   await waitFor(() => expect(view.container.querySelector(".quit-dialog")).toBeTruthy());
   return { view, trigger, dialog: view.container.querySelector(".quit-dialog") as HTMLElement };
@@ -86,10 +87,9 @@ describe("the quit prompt as a modal", () => {
 
   it("does not stop a take or close the bottom panel behind it", async () => {
     const stop = vi.spyOn(recordStore, "stop").mockResolvedValue(null);
-    adoptRecord({ recording: true, armed: "Keys" });
     panelStore.openBottom("clips");
 
-    const { view } = await requestQuit();
+    const { view } = await requestQuit(() => adoptRecord({ recording: true, armed: "Keys" }));
     expect(panelStore.bottomPanel()).toBe("clips");
 
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
