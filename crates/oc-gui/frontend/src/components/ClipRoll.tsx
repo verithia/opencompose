@@ -75,17 +75,22 @@ type Ghost = { lane: Lane; start: number; duration: number; patch: ClipNoteUpdat
 // The roll follows the instrument, independently of which audio port is inspected.
 export function ClipRoll(props: Props) {
   const roll = createMemo(() => performance(props));
-  const [pick, select] = createSignal<Pick<Note, "event" | "member">>();
+  type NotePick = Pick<Note, "event" | "member">;
+  const [pick, setPick] = createSignal<NotePick & { generation: number }>();
+  const select = ({ event, member }: NotePick) => setPick({ event, member, generation: store.documentIdentity().generation });
   const selected = createMemo(() => {
     const current = pick();
-    return roll().notes.find(note => current && note.event === current.event && note.member === current.member) ?? roll().notes[0];
+    if (!current || current.generation !== store.documentIdentity().generation) return roll().notes[0];
+    return roll().notes.find(note => note.event === current.event && note.member === current.member) ?? roll().notes[0];
   });
   const title = () => t(props.preset?.source.Kit ? "clipEditor.drums" : "clipEditor.roll");
-  const [pending, setPending] = createSignal(false);
+  const [pending, setPending] = createSignal<number>();
   const [insertion, insert] = createSignal<NoteFields>();
   const [ghost, preview] = createSignal<Ghost>();
   const [reset, setReset] = createSignal(0);
-  const blocked = () => store.documentLoadPending || !!store.dslDraft() || pending();
+  // The load flag is a synchronous guard. A replacement publishes a new
+  // generation after the snapshot and must also release the old edit lock.
+  const blocked = () => pending() === store.documentIdentity().generation || !!store.dslDraft() || store.documentLoadPending;
   const context = createMemo(() => ({
     generation: store.documentIdentity().generation, revision: store.documentRevision(), placement: props.placement,
     part: props.part, scope: props.scope, note: selected(), draft: store.dslDraft(), division: gridDivision(),
@@ -111,25 +116,47 @@ export function ClipRoll(props: Props) {
   async function commit(change: ClipNoteChange) {
     if (blocked()) return;
     const before = context();
-    const index = before.part.events.findIndex(e => e.id === before.note?.event);
+    let latest = before;
     const opener = document.activeElement;
-    const restore = opener && viewport.closest(".ce-performance")?.contains(opener);
-    setPending(true);
+    const panel = viewport.closest(".ce-performance");
+    let restore = false;
+    setPending(before.generation);
     try {
-      const ok = await store.scopedEdit(before.revision, base => editClipNote(base, {
-        placement_id: before.placement, instrument_id: before.part.id, scope: before.scope, change,
-      }));
+      const ok = await store.scopedEdit(before.revision, async base => {
+        const next = await editClipNote(base, {
+          placement_id: before.placement, instrument_id: before.part.id, scope: before.scope, change,
+        });
+        // Capture focus before publication replaces the key buttons. Disabling
+        // a submitted field can also move focus to the document body.
+        latest = context();
+        const focused = document.activeElement;
+        restore = !!panel?.contains(focused) || (focused === document.body &&
+          !!opener?.matches(":disabled") && !!panel?.contains(opener));
+        return next;
+      });
       if (!ok || !viewport.isConnected || store.documentIdentity().generation !== before.generation ||
-        props.placement !== before.placement || props.part.name !== before.part.name) return;
-      // A new definition gets new identities, but its local order is retained.
-      const event = change.action === "insert" ? props.part.events.at(-1) : props.part.events[index];
-      if (event && change.action !== "delete")
-        select({ event: event.id, member: change.action === "insert" ? 0 : before.note?.member ?? 0 });
+        latest.revision !== before.revision || props.placement !== latest.placement ||
+        props.part.name !== latest.part.name) return;
+      // Navigation remains available during an edit. Resolve the latest pick
+      // by authored order because isolating a placement replaces every ID.
+      const note = latest.note;
+      const prior = latest.part.events;
+      const events = props.part.events;
+      if (latest === before && change.action === "insert") {
+        const added = events.at(-1);
+        if (added) select({ event: added.id, member: 0 });
+      } else if (note && (change.action !== "delete" || note.event !== change.event_id)) {
+        let index = prior.findIndex(e => e.id === note.event);
+        // Delete either leaves a rest in place or removes one event.
+        if (change.action === "delete" && events.length < prior.length &&
+          prior.findIndex(e => e.id === change.event_id) < index) index--;
+        if (events[index]) select({ event: events[index].id, member: note.member });
+      }
       insert(undefined);
       if (restore && (document.activeElement === opener || document.activeElement === document.body)) focusNote();
     } catch (error) {
       if (context() === before) store.setError((error as { message?: string })?.message ?? String(error));
-    } finally { setPending(false); }
+    } finally { setPending(active => active === before.generation ? undefined : active); }
   }
   function update(note: Note, patch: ClipNoteUpdate) {
     if (Object.keys(patch).length) void commit({ action: "update", event_id: note.event, member: note.member, ...patch });

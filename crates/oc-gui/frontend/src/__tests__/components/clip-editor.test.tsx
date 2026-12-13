@@ -226,6 +226,136 @@ it("publishes one scoped chord edit and restores the selected member after isola
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
 
+function delayNoteEdit() {
+  let finish!: (snap: ReturnType<typeof fixture>) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  return async (next = fixture(2, true)) => {
+    finish(next);
+    await waitFor(() => {
+      expect(store.documentRevision()).toBe(2);
+      expect(screen.getByLabelText("MIDI channel")).toBeEnabled();
+    });
+  };
+}
+
+function pendingTranspose() {
+  const key = button(/^E4 ·/);
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
+  expect(key).toHaveFocus();
+  const finish = delayNoteEdit();
+  fireEvent.keyDown(key, { key: "ArrowUp" });
+  expect(edits()[0].request.change).toEqual({ action: "update", event_id: 20, member: 1, pitch: 65 });
+  expect(screen.getByLabelText("MIDI channel")).toBeDisabled();
+  return finish;
+}
+
+it.each([false, true])("drops reused note IDs on direct project replacement (pending=%s)", async pending => {
+  render(() => <ClipEditor />);
+  const generation = store.documentIdentity().generation;
+  fireEvent.keyDown(button(/^C4 ·/), { key: "End" });
+  expect(button(/^D4 ·/)).toHaveFocus();
+  let reply!: (snap: ReturnType<typeof fixture>) => void;
+  if (pending) {
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+    fireEvent.keyDown(button(/^D4 ·/), { key: "ArrowUp" });
+    expect(edits()[0].request.change.event_id).toBe(22);
+  }
+  await store.initProject();
+  expect(store.documentIdentity().generation).not.toBe(generation);
+  expect(screen.getByLabelText("MIDI channel")).toBeEnabled();
+  if (pending) reply(fixture(2, true));
+  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "false");
+  expect(store.documentRevision()).toBe(1);
+  fireEvent.click(button(/^Delete event$/));
+  expect(edits().at(-1).request.change).toEqual({ action: "delete", event_id: 20 });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
+
+it.each([false, true])("keeps later note navigation and Delete on the focused event during a pending edit (copy=%s)", async copy => {
+  render(() => <ClipEditor />);
+  if (!copy) fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "linked" } });
+  const finish = pendingTranspose();
+  fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+  expect(button(/^D4 ·/)).toHaveFocus();
+  await finish(fixture(2, copy));
+  expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^D4 ·/)).toHaveFocus();
+  fireEvent.keyDown(document.activeElement!, { key: "Delete" });
+  expect(edits()[1].request).toEqual({ placement_id: 3, instrument_id: copy ? 110 : 10,
+    scope: copy ? "occurrence" : "linked", change: { action: "delete", event_id: copy ? 122 : 22 } });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it.each([true, false])("keeps later navigation when a pending deletion retains a rest (%s)", async keepRest => {
+  render(() => <ClipEditor />);
+  const key = button(/^C4 ·/);
+  key.focus();
+  const finish = delayNoteEdit();
+  fireEvent.keyDown(key, { key: "Delete" });
+  fireEvent.keyDown(key, { key: "End" });
+  expect(button(/^D4 ·/)).toHaveFocus();
+  const next = fixture(2, true);
+  const content = next.authored.project.tracks[0].placements[0].content;
+  if (!("Inline" in content && "Instrument" in content.Inline.content)) throw new Error("Expected instrument fixture");
+  const events = content.Inline.content.Instrument.instruments[0].events;
+  if (keepRest) Object.assign(events[0], { kind: { Rest: { duration: half } } });
+  else events.shift();
+  await finish(next);
+  expect(button(/^D4 ·/)).toHaveFocus();
+  fireEvent.keyDown(document.activeElement!, { key: "Delete" });
+  expect(edits()[1].request.change).toEqual({ action: "delete", event_id: 122 });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it("keeps keyboard focus on a newly chosen instrument while an earlier note edit completes", async () => {
+  render(() => <ClipEditor />);
+  const finish = pendingTranspose();
+  fireEvent.keyDown(button(/^Upper/), { key: "ArrowDown" });
+  expect(button(/^Groove/)).toHaveFocus();
+  await finish();
+  expect(button(/^Groove/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^Rim ·/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^Groove/)).toHaveFocus();
+});
+
+it("remaps a note chosen on a different instrument before the placement becomes independent", async () => {
+  render(() => <ClipEditor />);
+  fireEvent.click(button(/^Groove/));
+  const key = button(/^Rim ·/);
+  key.focus();
+  const finish = delayNoteEdit();
+  fireEvent.keyDown(key, { key: "ArrowDown" });
+  expect(edits()[0].request.change).toEqual({ action: "update", event_id: 23, member: 0, pad: "Hat" });
+  fireEvent.keyDown(button(/^Groove/), { key: "Home" });
+  fireEvent.keyDown(button(/^C4 ·/), { key: "End" });
+  expect(button(/^D4 ·/)).toHaveFocus();
+  await finish();
+  expect(button(/^D4 ·/)).toHaveFocus();
+  fireEvent.keyDown(document.activeElement!, { key: "Delete" });
+  expect(edits()[1].request).toMatchObject({ instrument_id: 110, change: { action: "delete", event_id: 122 } });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it("leaves focus on the output chosen during a pending note edit", async () => {
+  render(() => <ClipEditor />);
+  const finish = pendingTranspose();
+  fireEvent.keyDown(button(/^Main/), { key: "ArrowDown" });
+  expect(button(/^out2/)).toHaveFocus();
+  await finish();
+  expect(button(/^out2/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^out2/)).toHaveFocus();
+});
+
+it("does not reclaim external focus when a note edit resolves", async () => {
+  render(() => <><ClipEditor /><input aria-label="Search" /></>);
+  const finish = pendingTranspose();
+  const outside = screen.getByLabelText("Search");
+  outside.focus();
+  await finish();
+  expect(outside).toHaveFocus();
+});
+
 it("keeps linked edits explicit and separates a drum hit from its instrument channel", async () => {
   render(() => <ClipEditor />);
   fireEvent.click(button(/^Groove/));

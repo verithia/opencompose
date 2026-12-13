@@ -189,17 +189,19 @@ export function ClipEditor() {
         <section class="ce-parts" aria-label={t("clipEditor.instrument")}>
           <header>{t("clipEditor.instrumentCount", { n: instruments().length })}</header>
           <div class="ce-list" onKeyDown={navigate}>
-            <For each={instruments()}>{voice => {
-              const active = () => selected() === voice;
-              const source = () => sourceName(voice.preset);
+            {/* Local names survive isolation. Preserve focused buttons across refreshed snapshots. */}
+            <For each={instruments().map(v => v.part.name)}>{(name, index) => {
+              const voice = () => instruments()[index()];
+              const active = () => selected() === voice();
+              const source = () => sourceName(voice().preset);
               return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
-                onClick={() => { if (!active()) selectPart(voice.part); }}
-                {...useTooltip(() => ({ title: voice.part.name, subtitle: voice.part.preset + " · " + source(),
-                  rows: voice.ports.map(out => ({ label: portName(out), value: [level(out.mix.gain),
-                    outputEffects(voice.preset, out.selector).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) }))}>
-                <strong>{voice.part.name}</strong>
-                <span>{[voice.part.preset, source()].filter(Boolean).join(" · ")}</span>
-                <Show when={voice.ports.length > 1}><small>{t("clipEditor.outputs", { n: voice.ports.length })}</small></Show>
+                onClick={() => { if (!active()) selectPart(voice().part); }}
+                {...useTooltip(() => ({ title: name, subtitle: voice().part.preset + " · " + source(),
+                  rows: voice().ports.map(out => ({ label: portName(out), value: [level(out.mix.gain),
+                    outputEffects(voice().preset, out.selector).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) }))}>
+                <strong>{name}</strong>
+                <span>{[voice().part.preset, source()].filter(Boolean).join(" · ")}</span>
+                <Show when={voice().ports.length > 1}><small>{t("clipEditor.outputs", { n: voice().ports.length })}</small></Show>
               </button>;
             }}</For>
           </div>
@@ -210,12 +212,14 @@ export function ClipEditor() {
             <Show when={output()}>{out => <div class="ce-single">{portName(out())} · {level(out().mix.gain)}</div>}</Show>
           }>
             <div class="ce-list" onKeyDown={navigate}>
-              <For each={selected()?.ports}>{out =>
-                <button type="button" aria-pressed={output() === out} tabIndex={output() === out ? 0 : -1}
-                  title={portName(out)} onClick={() => selectPart(selected()!.part, out)}>
-                  <span>{portName(out)}</span><span>{level(out.mix.gain)}</span>
-                </button>
-              }</For>
+              <For each={selected()?.ports.map(out => portKey(out.selector))}>{(key, index) => {
+                const out = () => selected()!.ports[index()];
+                const active = () => portKey(output()!.selector) === key;
+                return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
+                  title={portName(out())} onClick={() => selectPart(selected()!.part, out())}>
+                  <span>{portName(out())}</span><span>{level(out().mix.gain)}</span>
+                </button>;
+              }}</For>
             </div>
           </Show>
           <Show when={output()}>{out => <OutputMix output={out()} preset={selected()?.preset} />}</Show>
