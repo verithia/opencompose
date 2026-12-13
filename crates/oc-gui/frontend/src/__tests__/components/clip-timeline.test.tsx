@@ -87,7 +87,8 @@ it("seeks on ruler release and on the keyboard, respecting a cancelled drag", as
   fireEvent.keyDown(window, { key: "Escape" });
   pointer(window, "up", 84);
   expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "transport_seek")).toHaveLength(0);
-  pointer(ruler, "down", 56);
+  pointer(ruler, "down", 0);
+  pointer(window, "move", 28);
   pointer(window, "up", 56);
   await waitFor(() => expect(store.transport().position_beats).toBe(2));
   fireEvent.keyDown(ruler, { key: "ArrowRight" });
@@ -129,6 +130,50 @@ it("keeps a draft or a same-ID replacement safe from a pending move", async () =
       store.editDraft(store.dslSource());
       expect(edits()).toEqual([]);
     }
+  } finally {
+    Reflect.deleteProperty(document, "elementFromPoint");
+  }
+});
+
+it("discards a preview released outside a band or over a sticky row header", () => {
+  const root = render(() => <ClipTimeline />);
+  const band = root.container.querySelector('[data-clip-row="7"] .clip-band');
+  const gutter = root.container.querySelector('[data-clip-row="7"] .clip-gutter span');
+  const footer = root.container.querySelector(".clip-footer");
+  let hit = band;
+  Object.defineProperty(document, "elementFromPoint", { value: () => hit, configurable: true });
+  try {
+    for (const release of [null, footer, gutter]) {
+      hit = band;
+      pointer(placement(4), "down", 0);
+      pointer(window, "move", 28, 48);
+      expect(root.container.querySelector(".clip-drop")).toBeVisible();
+      // Scrolling can change the hit under a stationary captured pointer.
+      hit = release;
+      pointer(window, "up", 28, 48);
+      expect(root.container.querySelector(".clip-drop")).toBeNull();
+      expect(edits()).toEqual([]);
+    }
+  } finally {
+    Reflect.deleteProperty(document, "elementFromPoint");
+  }
+});
+
+it("resolves both row and snapped time from release without a final pointermove", async () => {
+  const root = render(() => <ClipTimeline />);
+  const band = root.container.querySelector('[data-clip-row="7"] .clip-band');
+  Object.defineProperty(document, "elementFromPoint", {
+    value: (_x: number, y: number) => y > 40 ? band : placement(6), configurable: true,
+  });
+  try {
+    pointer(placement(4), "down", 0);
+    pointer(window, "move", 28);
+    expect(root.container.querySelector('[data-clip-row="5"] .clip-drop')).toBeVisible();
+    pointer(window, "up", 56, 48);
+    const division = gridDivision();
+    expect(edits()).toEqual([{ action: "move", placement_id: 4, track_id: 7,
+      start: 2 * division + "/" + division + "q", expected_revision: 1 }]);
+    await waitFor(() => expect(store.documentRevision()).toBe(2));
   } finally {
     Reflect.deleteProperty(document, "elementFromPoint");
   }

@@ -189,6 +189,14 @@ export function ClipTimeline() {
     const division = gridDivision();
     const current = () => generation === store.documentIdentity().generation &&
       revision === store.documentRevision() && zoom === scale() && division === gridDivision() && !store.documentLoadPending;
+    const dropTarget = (x: number, y: number) => {
+      const band = document.elementFromPoint(x, y)?.closest(".clip-band");
+      const target = band?.closest<HTMLElement>("[data-clip-row]");
+      if (!p || !target || !viewport.contains(target)) return;
+      const delta = at(x) - start;
+      const snapped = Math.abs(delta * zoom) < 3 ? p.start : snapQuarterToGrid(p.start + delta, division);
+      return { row: Number(target.dataset.clipRow), start: snapped, duration: p.end - p.start };
+    };
     let owner: number | undefined;
     cancel?.();
     if (!p) setSeeking(start);
@@ -199,20 +207,19 @@ export function ClipTimeline() {
         if (!p) { setSeeking(at(x)); return; }
         if (!owner && Math.hypot(x - e.clientX, y - e.clientY) < 5) return;
         owner ??= beginBlockGesture("move");
-        const band = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-clip-row]");
-        if (!band) { setGhost(undefined); return; }
-        const snapped = Math.abs(x - e.clientX) < 3 ? p.start : snapQuarterToGrid(p.start + at(x) - start, division);
-        setGhost({ row: Number(band.dataset.clipRow), start: snapped, duration: p.end - p.start });
+        setGhost(dropTarget(x, y));
       },
-      onEnd(committed) {
+      onEnd(committed, release) {
         if (owner !== undefined) endBlockGesture(owner);
-        const end = ghost();
-        const destination = seeking();
         setGhost(undefined);
         setSeeking(undefined);
-        if (!committed || !current()) return;
-        if (!p && destination != null) void store.seek(destination);
-        if (!p || !end || (row?.id === end.row && p.start === end.start)) return;
+        if (!committed || !release || !current()) return;
+        if (!p) { void store.seek(at(release.clientX)); return; }
+        if (owner === undefined) return;
+        // Pointer capture can deliver a release after scrolling or crossing
+        // a row boundary without another move. The ghost is only a preview.
+        const end = dropTarget(release.clientX, release.clientY);
+        if (!end || (row?.id === end.row && p.start === end.start)) return;
         // Vertical motion must preserve the source expression, including exact time.
         const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
         if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));

@@ -27,9 +27,10 @@ export interface PointerDragOptions {
   /**
    * Ends the drag. `committed` is true only for the release; a cancelled
    * pointer, a lost capture, a blur, Escape and a superseding press all end it
-   * with `false`.
+   * with `false`. The release event lets a drop target recheck its hit
+   * without synthesizing a final move for every drag consumer.
    */
-  onEnd?: (committed: boolean) => void;
+  onEnd?: (committed: boolean, release?: PointerEvent) => void;
   /** Cursor for the whole drag; the previous one comes back when it ends. */
   cursor?: string;
 }
@@ -69,7 +70,7 @@ export function beginPointerDrag(options: PointerDragOptions): () => void {
   };
 
   const release = (event: PointerEvent) => {
-    if (event.pointerId === pointerId) finish(true);
+    if (event.pointerId === pointerId) finish(true, event);
   };
 
   const cancel = (event: PointerEvent) => {
@@ -83,7 +84,7 @@ export function beginPointerDrag(options: PointerDragOptions): () => void {
     finish(false);
   };
 
-  const finish = (committed: boolean) => {
+  const finish = (committed: boolean, event?: PointerEvent) => {
     if (active?.owner !== owner) return;
     active = null;
     window.removeEventListener("pointermove", move, true);
@@ -98,7 +99,7 @@ export function beginPointerDrag(options: PointerDragOptions): () => void {
       // The pointer was never captured (no support, or already released).
     }
     body.style.cursor = previousCursor;
-    onEnd?.(committed);
+    onEnd?.(committed, event);
   };
 
   window.addEventListener("pointermove", move, true);
