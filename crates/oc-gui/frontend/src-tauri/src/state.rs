@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::{HashMap, HashSet};
@@ -1379,6 +1379,8 @@ pub struct AppStateInner {
     pub(crate) document_start: u64,
     /// Successful saves and moves can leave both path and revision unchanged.
     pub(crate) save_epoch: u64,
+    /// Only overlapping captures need to remember a destination's last written revision.
+    save_targets: HashMap<PathBuf, Weak<AtomicU64>>,
     /// The lock held while this project is the open document.
     pub project_lock: Option<crate::process_lock::ProcessLock>,
     /// The lock held while a conversation is the panel's open one.
@@ -1579,6 +1581,7 @@ impl AppState {
                 file_path: None,
                 document_start: 0,
                 save_epoch: 0,
+                save_targets: HashMap::new(),
                 project_lock: None,
                 session_lock: None,
                 session_id: crate::autosave::new_session_id(),
@@ -1620,6 +1623,20 @@ impl AppState {
 }
 
 impl AppStateInner {
+    /// The document mutex serializes replacement and revision checks. A weak
+    /// entry keeps no revision alive once all requests for that path finish.
+    pub(crate) fn track_save_target(&mut self, path: &std::path::Path) -> Arc<AtomicU64> {
+        self.save_targets
+            .retain(|_, target| target.strong_count() > 0);
+        let path = crate::project_data::canonical_path(path);
+        if let Some(revision) = self.save_targets.get(&path).and_then(Weak::upgrade) {
+            return revision;
+        }
+        let revision = Arc::new(AtomicU64::new(0));
+        self.save_targets.insert(path, Arc::downgrade(&revision));
+        revision
+    }
+
     /// Bump the project revision after a mutation or a rollback. Inside an
     /// agent batch the first edit marks the batch and the commit bumps once.
     ///

@@ -1,6 +1,8 @@
 //! Project/file lifecycle, project properties, tracks, and undo history.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -904,6 +906,7 @@ pub(crate) struct SaveRequest {
     /// project, whose recovery copies are keyed by absence of a path.
     pub(crate) old_path: Option<PathBuf>,
     pub(crate) save_path: PathBuf,
+    written_revision: Arc<AtomicU64>,
     save_epoch: u64,
     pub(crate) revision: u64,
     relocated: bool,
@@ -997,6 +1000,7 @@ fn snapshot_for_save_at(
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
         save_epoch: inner.save_epoch,
+        written_revision: inner.track_save_target(&save_path),
         save_path,
         revision: inner.revision,
         relocated: false,
@@ -1147,6 +1151,10 @@ pub(crate) fn save_captured(
             None
         };
         let mut inner = state.lock_inner();
+        // A copy can win on disk without publishing a new document path.
+        if request.written_revision.load(Ordering::Relaxed) > request.revision {
+            return Err(ProjectError::save_changed());
+        }
         // A distinct destination can keep a copy. After another publication,
         // an existing target might hold a newer save even if it is no longer open.
         if !can_publish(&inner, &request)
@@ -1163,6 +1171,9 @@ pub(crate) fn save_captured(
         } else {
             write_save(&mut request).map_err(ProjectError::other)?;
         }
+        request
+            .written_revision
+            .store(request.revision, Ordering::Relaxed);
         let published = publish_locked(&mut inner, &mut request);
         if published.is_some()
             && let Err(error) = crate::autosave::clear_saved(

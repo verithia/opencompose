@@ -332,6 +332,72 @@ fn stale_in_place_score_cannot_replace_a_newer_save() {
 }
 
 #[test]
+fn overlapping_copy_only_writes_keep_the_newest_revision_per_destination() {
+    for newest_first in [true, false] {
+        let (dir, state) = saved_state("overlapping-copies");
+        let target = dir.path().join("copy.ocp");
+        let separate = dir.path().join("other.ocp");
+        let capture =
+            |path: &Path| snapshot_for_save(Some(path.display().to_string()), &state).unwrap();
+        let edit = |tempo| {
+            let mut inner = state.lock_inner();
+            inner.project.properties.tempo = tempo;
+            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.bump_revision();
+            inner.dirty = true;
+        };
+        let old = capture(&target);
+        let independent = capture(&separate);
+        let original = independent.dsl_source.clone();
+        edit(141.0);
+        let newer = capture(&target);
+        let expected = newer.dsl_source.clone();
+        edit(155.0);
+        assert!(!target.exists());
+        let (first, last) = if newest_first {
+            (newer, old)
+        } else {
+            (old, newer)
+        };
+        assert!(!save_captured(first, &state).unwrap().published);
+        let result = save_captured(last, &state);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), expected);
+        if newest_first {
+            assert!(matches!(
+                result,
+                Err(crate::commands::ProjectError::SaveChanged { .. })
+            ));
+        } else {
+            assert!(!result.unwrap().published);
+        }
+        assert!(!save_captured(independent, &state).unwrap().published);
+        assert_eq!(std::fs::read_to_string(separate).unwrap(), original);
+        let inner = state.lock_inner();
+        assert_eq!(inner.save_epoch, 0);
+        assert_eq!(inner.file_path.as_ref(), Some(&dir.path().join("song.ocp")));
+        assert_eq!(inner.project.properties.tempo, 155.0);
+        assert!(inner.dirty);
+    }
+}
+
+#[test]
+fn a_failed_replacement_does_not_disqualify_an_earlier_copy() {
+    let (dir, state) = saved_state("failed-copy");
+    let target = dir.path().join("copy.ocp");
+    let old = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let expected = old.dsl_source.clone();
+    state.lock_inner().bump_revision();
+    let newer = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    state.lock_inner().bump_revision();
+    std::fs::create_dir(&target).unwrap();
+    assert!(save_captured(newer, &state).is_err());
+    std::fs::remove_dir(&target).unwrap();
+    assert!(!save_captured(old, &state).unwrap().published);
+    assert_eq!(std::fs::read_to_string(target).unwrap(), expected);
+    assert_eq!(state.lock_inner().save_epoch, 0);
+}
+
+#[test]
 fn stale_copy_cannot_replace_a_newer_save_after_opening_another_project() {
     let (dir, state) = saved_state("save-then-open");
     let target = dir.path().join("newer.ocp");
