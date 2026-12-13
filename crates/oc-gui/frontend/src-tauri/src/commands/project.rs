@@ -770,6 +770,8 @@ fn replace_project_unchecked(
     // A graph reset can also happen within a document. Only a replacement
     // retires the solo, even if the incoming track and take names match.
     inner.audio.take_solo = None;
+    inner.audio.recorder.armed = None;
+    crate::record::say(inner, None);
     inner.vst3_plugin_instances.clear();
     inner.vst2_plugin_instances.clear();
     inner.lv2_plugin_instances.clear();
@@ -2512,6 +2514,41 @@ mod history_step_tests {
 mod project_load_order_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn document_replacement_clears_the_record_arm_and_reports_but_keeps_midi_settings() {
+        use crate::midi_record::Quantise;
+
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        let replacement = inner.project.clone();
+        inner.audio.recorder.armed = Some("vox".into());
+        inner.audio.recorder.report = Some("Audio take".into());
+        inner.audio.midi_recorder.report = Some("MIDI take".into());
+        inner.audio.midi_recorder.settings.quantise = Quantise::Eighth;
+        inner.audio.midi_recorder.settings.overdub = true;
+
+        inner
+            .begin_transaction("edit".into(), "owner".into())
+            .unwrap();
+        assert!(
+            replace_project_with(&mut inner, replacement.clone(), None, false, None, false)
+                .is_err()
+        );
+        assert_eq!(inner.audio.recorder.armed.as_deref(), Some("vox"));
+        assert_eq!(
+            crate::record::report_line(&inner).as_deref(),
+            Some("MIDI take")
+        );
+        inner.commit_transaction().unwrap();
+
+        replace_project_with(&mut inner, replacement, None, false, None, false).unwrap();
+        assert!(inner.audio.recorder.armed.is_none());
+        assert!(crate::record::report_line(&inner).is_none());
+        let midi = crate::midi_record::view(&inner);
+        assert_eq!(midi.quantise, Quantise::Eighth);
+        assert!(midi.overdub);
+    }
 
     #[test]
     fn owned_undo_late_close_cannot_close_a_replacement_documents_gesture() {
