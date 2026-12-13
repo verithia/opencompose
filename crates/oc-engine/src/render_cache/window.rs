@@ -10,7 +10,9 @@ use super::*;
 
 pub(in crate::render_cache) mod bounded;
 pub(in crate::render_cache) mod mono_proof;
+pub(in crate::render_cache) mod sampler;
 pub(super) mod width;
+use bounded::BoundedRange;
 use width::{cold_track_width_is_final, cold_window_matches_full, has_unisolated_clap};
 
 /// Track buffers a window mixes instead of re-running their chains.
@@ -254,7 +256,8 @@ impl RenderCache {
             .collect();
         let mut render_selection = selected.to_vec();
         render_selection.extend(control_only.iter().copied());
-        let bounded_end = (request.end_sample < authored_content_end_sample(project, sample_rate)?
+        let bounded_end = (request.end_sample
+            < authored_content_end_sample(project, sample_rate, request.end_sample)?
             && !has_unisolated_clap(project, &render_selection)?)
         .then(|| request.end_sample.saturating_add(guard));
         let (first, master) = self.render_selection_scratch(
@@ -346,22 +349,43 @@ impl RenderCache {
         }
         // A request beyond the authored program is cheaper and safer as a
         // full render followed by padding; its offset must not size a prefix.
-        let content_end = authored_content_end_sample(project, sample_rate)?;
+        let content_end =
+            authored_content_end_sample(project, sample_rate, pass.request.end_sample)?;
         if pass.request.end_sample >= content_end {
             return Ok(None);
+        }
+        let mut candidate = plugin_instances.is_empty();
+        if let Some(BoundedRange::Sampler(mut prefix)) = self.bounded_range.take()
+            && candidate
+            && prefix.matches(project, self, sample_rate)
+        {
+            let hit = prefix.covers(pass.request.end_sample);
+            if prefix.extend(self, pass.request.end_sample, pass.workers)? {
+                let output = prefix.output(pass, hit);
+                self.bounded_range = Some(BoundedRange::Sampler(prefix));
+                return Ok(Some(output));
+            }
+            // A failed width or residency proof cannot improve on replay.
+            candidate = false;
         }
         let selected: Vec<_> = (0..project.tracks.len()).collect();
         if has_unisolated_clap(project, &selected)? {
             return Ok(None);
         }
         let guard = (f64::from(sample_rate) * COLD_WINDOW_GUARD_SECONDS).round() as u64;
-        let (scratch, master) = self.render_selection_scratch(
+        let (mut scratch, master) = self.render_selection_scratch(
             project,
             soundfont_path,
             sample_rate,
             plugin_instances,
             ScratchRenderPass {
-                purpose: ScratchPurpose::Audio,
+                purpose: if candidate && sampler::eligible(project, sample_rate) {
+                    ScratchPurpose::Sampler {
+                        end: pass.request.end_sample,
+                    }
+                } else {
+                    ScratchPurpose::Audio
+                },
                 selected: &selected,
                 stems: false,
                 window_end: Some(pass.request.end_sample.saturating_add(guard)),
@@ -369,6 +393,11 @@ impl RenderCache {
                 workers: pass.workers,
             },
         )?;
+        if let Some(BoundedRange::Sampler(prefix)) = scratch.bounded_range.take() {
+            let output = prefix.output(pass, false);
+            self.bounded_range = Some(BoundedRange::Sampler(prefix));
+            return Ok(Some(output));
+        }
         if u64::from(scratch.master_latency_samples) > guard {
             return Ok(None);
         }
@@ -465,6 +494,10 @@ impl RenderCache {
                 });
                 RenderScope::TrackWidths(selected)
             }
+            ScratchPurpose::Sampler { end } => RenderScope::SamplerWindow(
+                window.as_ref().expect("sampler prefix requires window"),
+                end,
+            ),
             ScratchPurpose::Audio => match &window {
                 Some(request) => RenderScope::Window(request),
                 None => RenderScope::Tracks(selected),
@@ -500,8 +533,50 @@ impl RenderCache {
 /// Reuse the project clock's metadata horizon without sizing a prefix from a
 /// possibly distant request offset. Requests in source/effect tails use the
 /// full selected program so no tail is replaced by assumed silence.
-fn authored_content_end_sample(project: &Project, sample_rate: u32) -> Result<u64, String> {
+fn authored_content_end_sample(
+    project: &Project,
+    sample_rate: u32,
+    requested_end: u64,
+) -> Result<u64, String> {
     let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
+    // A score made entirely of absolute notes can have either no phrase
+    // ranges or ranges that include long final rests. A later onset proves
+    // a prefix is inside the source program in both cases. Leave gates,
+    // releases, silence and padding to the full-render horizon owner.
+    let absolute = project.sections.is_empty()
+        && project.patterns.is_empty()
+        && project.tracks.iter().all(|track| {
+            track.performance.is_none()
+                && track.clips.is_empty()
+                && track.patterns.is_empty()
+                && track.inline_patterns.is_empty()
+                && track.phrases.iter().all(|phrase| {
+                    phrase
+                        .time_range
+                        .as_ref()
+                        .is_none_or(|range| clock.quarter_notes_at(&range.start) == Ok(0.0))
+                        && phrase
+                            .events
+                            .iter()
+                            .all(|event| event.explicit_position && event.position.is_none())
+                })
+        });
+    if absolute {
+        let onset = project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.phrases)
+            .flat_map(|phrase| &phrase.events)
+            .filter(|event| !event.muted && !event.modifiers.iter().any(|(key, _)| key == "rest"))
+            .map(|event| event.start_beat)
+            .fold(0.0, f64::max);
+        let sample = clock.sample_at_quarter(onset, sample_rate)?;
+        if requested_end < sample {
+            return Ok(sample);
+        }
+    }
+    // A held final note can extend far beyond its onset. Retain the
+    // arrangement owner's original horizon for that case.
     clock.sample_at_quarter(
         oc_dsl::arrangement::content_end_quarter(project)?,
         sample_rate,

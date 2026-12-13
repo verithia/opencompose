@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod envelope;
+mod packed_pcm;
 pub use envelope::AmpEnvelope;
 use envelope::ReleaseRamp;
 pub mod wav_slices;
@@ -217,6 +218,7 @@ impl SamplerPatch {
 /// Decoded interleaved sample frames.
 pub struct DecodedSample {
     dual_mono: bool,
+    identical_stereo: bool,
     channels: usize,
     rate: u32,
     /// Interleaved f32 frames.
@@ -291,14 +293,49 @@ pub(crate) fn decode_sample_with_policy(
     path: &Path,
     policy: DecodeChannelPolicy,
 ) -> Result<DecodedSample, String> {
+    decode_limited(path, policy, &mut DecodeBudget::new(usize::MAX, &|| false))
+}
+
+// Check capacity before growing any one decoded asset, not after a whole
+// multi-region patch has been read. Distinguish an interrupted load from a
+// malformed file, which the ordinary sampler is allowed to skip.
+struct DecodeBudget<'a> {
+    samples: usize,
+    stopped: &'a dyn Fn() -> bool,
+    interrupted: bool,
+}
+
+impl<'a> DecodeBudget<'a> {
+    fn new(bytes: usize, stopped: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            samples: bytes / size_of::<f32>(),
+            stopped,
+            interrupted: false,
+        }
+    }
+
+    fn check(&mut self, needed: usize) -> Result<(), String> {
+        if needed > self.samples || (self.stopped)() {
+            self.interrupted = true;
+            return Err("sampler decode interrupted".into());
+        }
+        Ok(())
+    }
+}
+
+fn decode_limited(
+    path: &Path,
+    policy: DecodeChannelPolicy,
+    budget: &mut DecodeBudget<'_>,
+) -> Result<DecodedSample, String> {
     match path
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("wav" | "wave") => decode_wav(path, policy),
-        Some("flac") => decode_flac(path, policy),
+        Some("wav" | "wave") => decode_wav(path, policy, budget),
+        Some("flac") => decode_flac(path, policy, budget),
         // Extensionless and unusual names: sniff the first four magic bytes.
         _ if std::fs::File::open(path)
             .and_then(|mut file| {
@@ -309,9 +346,9 @@ pub(crate) fn decode_sample_with_policy(
             .map(|magic| &magic == b"fLaC")
             .unwrap_or(false) =>
         {
-            decode_flac(path, policy)
+            decode_flac(path, policy, budget)
         }
-        _ => decode_wav(path, policy),
+        _ => decode_wav(path, policy, budget),
     }
 }
 
@@ -339,23 +376,36 @@ fn reserve_decoded(frames: &mut Vec<f32>, declared: usize, path: &Path) -> Resul
 }
 
 #[inline]
-fn push_decoded(frames: &mut Vec<f32>, sample: f32, path: &Path) -> Result<(), String> {
+fn push_decoded(
+    frames: &mut Vec<f32>,
+    sample: f32,
+    path: &Path,
+    budget: &mut DecodeBudget<'_>,
+) -> Result<(), String> {
     if frames.len() >= MAX_DECODED_SAMPLES {
         return Err(sample_bound_error(path));
+    }
+    if frames.len().is_multiple_of(8192) || frames.len() == frames.capacity() {
+        budget.check(frames.len() + 1)?;
     }
     if frames.len() == frames.capacity() {
         let additional = frames
             .capacity()
-            .clamp(MAX_DECODE_PREALLOC, MAX_DECODED_SAMPLES);
+            .clamp(MAX_DECODE_PREALLOC, MAX_DECODED_SAMPLES)
+            .min(budget.samples - frames.len());
         frames
-            .try_reserve(additional)
+            .try_reserve_exact(additional)
             .map_err(|_| allocation_error(path))?;
     }
     frames.push(sample);
     Ok(())
 }
 
-fn decode_wav(path: &Path, policy: DecodeChannelPolicy) -> Result<DecodedSample, String> {
+fn decode_wav(
+    path: &Path,
+    policy: DecodeChannelPolicy,
+    budget: &mut DecodeBudget<'_>,
+) -> Result<DecodedSample, String> {
     let mut reader = oc_audio::wav::open_reader(path)
         .map_err(|error| format!("could not open WAV '{}': {error}", path.display()))?;
     let spec = reader.spec();
@@ -365,7 +415,9 @@ fn decode_wav(path: &Path, policy: DecodeChannelPolicy) -> Result<DecodedSample,
     let channels = spec.channels as usize;
     validate_decode_channels(channels, policy)?;
     let mut frames = Vec::new();
-    reserve_decoded(&mut frames, reader.len() as usize, path)?;
+    let declared = reader.len() as usize;
+    budget.check(declared)?;
+    reserve_decoded(&mut frames, declared, path)?;
     match spec.sample_format {
         hound::SampleFormat::Float => {
             for sample in reader.samples::<f32>() {
@@ -373,8 +425,12 @@ fn decode_wav(path: &Path, policy: DecodeChannelPolicy) -> Result<DecodedSample,
                     &mut frames,
                     sample.map_err(|error| error.to_string())?,
                     path,
+                    budget,
                 )?;
             }
+        }
+        hound::SampleFormat::Int if spec.bits_per_sample == 24 && declared >= 4096 => {
+            packed_pcm::read_24(reader, &mut frames, path, budget)?;
         }
         hound::SampleFormat::Int => {
             if spec.bits_per_sample == 0 || spec.bits_per_sample > 32 {
@@ -390,14 +446,19 @@ fn decode_wav(path: &Path, policy: DecodeChannelPolicy) -> Result<DecodedSample,
                     &mut frames,
                     sample.map_err(|error| error.to_string())? as f32 * scale,
                     path,
+                    budget,
                 )?;
             }
         }
     }
-    finish_decoded(frames, channels, spec.sample_rate, path)
+    finish_decoded(frames, channels, spec.sample_rate, path, budget)
 }
 
-fn decode_flac(path: &Path, policy: DecodeChannelPolicy) -> Result<DecodedSample, String> {
+fn decode_flac(
+    path: &Path,
+    policy: DecodeChannelPolicy,
+    budget: &mut DecodeBudget<'_>,
+) -> Result<DecodedSample, String> {
     let mut reader = claxon::FlacReader::open(path)
         .map_err(|error| format!("could not open FLAC '{}': {error}", path.display()))?;
     let info = reader.streaminfo();
@@ -412,15 +473,17 @@ fn decode_flac(path: &Path, policy: DecodeChannelPolicy) -> Result<DecodedSample
     let scale = 1.0 / (1i64 << (info.bits_per_sample - 1)) as f32;
     let mut frames = Vec::new();
     let declared = (info.samples.unwrap_or(0) as usize).saturating_mul(channels);
+    budget.check(declared)?;
     reserve_decoded(&mut frames, declared, path)?;
     for sample in reader.samples() {
         push_decoded(
             &mut frames,
             sample.map_err(|error| error.to_string())? as f32 * scale,
             path,
+            budget,
         )?;
     }
-    finish_decoded(frames, channels, info.sample_rate, path)
+    finish_decoded(frames, channels, info.sample_rate, path, budget)
 }
 
 fn finish_decoded(
@@ -428,6 +491,7 @@ fn finish_decoded(
     channels: usize,
     rate: u32,
     path: &Path,
+    budget: &mut DecodeBudget<'_>,
 ) -> Result<DecodedSample, String> {
     if rate == 0 {
         return Err(format!("sample '{}' has no sample rate", path.display()));
@@ -437,16 +501,28 @@ fn finish_decoded(
     }
     if channels > 2 {
         // Downmix the first two channels; the sampler's public model is stereo.
-        let mut stereo = Vec::with_capacity(frames.len() / channels * 2);
-        for frame in frames.chunks_exact(channels) {
-            stereo.push(frame[0]);
-            stereo.push(frame[1]);
+        let count = frames.len() / channels;
+        for index in 0..count {
+            if index.is_multiple_of(8192) {
+                budget.check(0)?;
+            }
+            frames.copy_within(index * channels..index * channels + 2, index * 2);
         }
-        frames = stereo;
+        frames.truncate(count * 2);
     }
-    let dual_mono = channels == 1 && frames.iter().all(|sample| sample.is_finite());
+    let mut dual_mono = channels == 1;
+    if dual_mono {
+        for block in frames.chunks(8192) {
+            budget.check(0)?;
+            if !block.iter().all(|sample| sample.is_finite()) {
+                dual_mono = false;
+                break;
+            }
+        }
+    }
     Ok(DecodedSample {
         dual_mono,
+        identical_stereo: false,
         channels: channels.min(2),
         rate,
         frames,
@@ -679,17 +755,23 @@ pub fn patch_from_sfz_text(text: &str, roots: &[PathBuf]) -> SamplerPatch {
 /// Load a sidecar SFZ file. Relative sample paths resolve against the SFZ
 /// directory first, then `extra_roots`.
 pub fn patch_from_sfz_file(path: &Path, extra_roots: &[PathBuf]) -> Result<SamplerPatch, String> {
-    let text = read_sfz(path)?;
+    Ok(parse_sfz_file(path, &read_sfz(path)?, extra_roots))
+}
+
+fn parse_sfz_file(path: &Path, text: &str, extra_roots: &[PathBuf]) -> SamplerPatch {
     let mut roots = Vec::with_capacity(extra_roots.len() + 1);
     if let Some(parent) = path.parent() {
         roots.push(parent.to_path_buf());
     }
     roots.extend(extra_roots.iter().cloned());
-    Ok(patch_from_sfz_text(&text, &roots))
+    patch_from_sfz_text(text, &roots)
 }
 
 fn read_sfz(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path)
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_SFZ_BYTES as u64 + 1).read_to_end(&mut bytes))
         .map_err(|error| format!("could not read SFZ '{}': {error}", path.display()))?;
     if bytes.len() > MAX_SFZ_BYTES {
         return Err(format!("SFZ '{}' exceeds 4 MiB", path.display()));
@@ -1075,6 +1157,17 @@ pub fn patch_from_params(
     params: &[(String, ParamValue)],
     root: Option<&Path>,
 ) -> Result<SamplerPatch, String> {
+    patch_from_params_in(params, root, &mut HashMap::new())
+}
+
+/// Resolve a set of instruments against a single SFZ source snapshot.
+/// Each file is read once, even when lanes have different gain or roots.
+/// Recreate the snapshot to verify exact source bytes on a later request.
+pub fn patch_from_params_in(
+    params: &[(String, ParamValue)],
+    root: Option<&Path>,
+    sources: &mut HashMap<PathBuf, String>,
+) -> Result<SamplerPatch, String> {
     let string = |key: &str| -> Option<&str> {
         params.iter().rev().find_map(|(name, value)| {
             if name == key
@@ -1115,7 +1208,11 @@ pub fn patch_from_params(
         patch_from_sfz_text(text, &roots)
     } else if let Some(file) = string("sampler.sfz_file") {
         let path = resolve(file);
-        patch_from_sfz_file(&path, &extra_roots)?
+        let text = match sources.entry(path.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(read_sfz(&path)?),
+        };
+        parse_sfz_file(&path, text, &extra_roots)
     } else if let Some(file) = string("sampler.sample_file") {
         let sample = resolve(file);
         if !sample.exists() {
@@ -1326,9 +1423,54 @@ pub struct Sampler {
     age: u64,
 }
 
+/// Decoded samples for one immutable offline render. Discard the pool if
+/// any referenced media changes. Voices and controllers remain per sampler.
+#[derive(Default)]
+pub struct SamplePool {
+    decoded: HashMap<PathBuf, Arc<DecodedSample>>,
+}
+
+impl SamplePool {
+    /// Decoded storage retained across all patches sharing the pool.
+    pub fn resident_bytes(&self) -> usize {
+        self.decoded
+            .values()
+            .map(|sample| sample.frames.capacity() * size_of::<f32>() + size_of::<DecodedSample>())
+            .sum()
+    }
+}
+
 impl Sampler {
     /// Build a sampler from a resolved patch, decoding each region.
     pub fn from_patch(patch: &SamplerPatch) -> Result<Self, String> {
+        Self::from_patch_in(patch, &mut SamplePool::default())
+    }
+
+    /// Build another independent instrument within the same offline render.
+    pub fn from_patch_in(patch: &SamplerPatch, pool: &mut SamplePool) -> Result<Self, String> {
+        Self::try_from_patch_in(patch, pool, usize::MAX, &|| false)?
+            .ok_or_else(|| "sampler exceeded available memory".into())
+    }
+
+    /// Bound new voice/region state and additional decoded storage. Returning
+    /// None abandons the entire offline attempt, never just one audible zone.
+    pub fn try_from_patch_in(
+        patch: &SamplerPatch,
+        pool: &mut SamplePool,
+        available_bytes: usize,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, String> {
+        let state = patch
+            .regions
+            .len()
+            .saturating_mul(size_of::<RuntimeRegion>())
+            .saturating_add(MAX_VOICES * size_of::<SampleVoice>());
+        let Some(mut remaining) = available_bytes.checked_sub(state) else {
+            return Ok(None);
+        };
+        if stopped() {
+            return Ok(None);
+        }
         if patch.regions.iter().any(|region| {
             !oc_device_schema::sampler::valid_release_shape(region.ampeg.release_shape)
         }) {
@@ -1337,9 +1479,12 @@ impl Sampler {
         for diagnostic in &patch.diagnostics {
             log::warn!("builtin.sampler: {diagnostic}");
         }
-        let mut decoded: HashMap<PathBuf, Arc<DecodedSample>> = HashMap::new();
+        let decoded = &mut pool.decoded;
         let mut regions = Vec::with_capacity(patch.regions.len());
         for spec in &patch.regions {
+            if stopped() {
+                return Ok(None);
+            }
             if spec.lokey > spec.hikey || spec.lovel > spec.hivel {
                 log::warn!(
                     "builtin.sampler: region '{}' has an inverted zone; skipped",
@@ -1349,20 +1494,54 @@ impl Sampler {
             }
             let sample = match decoded.get(&spec.sample) {
                 Some(sample) => Arc::clone(sample),
-                None => match decode_sample(&spec.sample) {
-                    Ok(sample) => {
-                        let sample = Arc::new(sample);
-                        decoded.insert(spec.sample.clone(), Arc::clone(&sample));
-                        sample
+                None => {
+                    let Some(bytes) = remaining.checked_sub(size_of::<DecodedSample>()) else {
+                        return Ok(None);
+                    };
+                    let mut budget = DecodeBudget::new(bytes, stopped);
+                    match decode_limited(
+                        &spec.sample,
+                        DecodeChannelPolicy::LegacyStereo,
+                        &mut budget,
+                    ) {
+                        Ok(mut sample) => {
+                            let Some(left) =
+                                bytes.checked_sub(sample.frames.capacity() * size_of::<f32>())
+                            else {
+                                return Ok(None);
+                            };
+                            remaining = left;
+                            // The same PCM may be used by thousands of zones.
+                            // Prove identical stereo once per distinct decode.
+                            if sample.channels == 2 {
+                                sample.identical_stereo = true;
+                                for block in sample.frames.chunks(8192) {
+                                    if stopped() {
+                                        return Ok(None);
+                                    }
+                                    if !block
+                                        .chunks_exact(2)
+                                        .all(|pair| pair[0].is_finite() && pair[0] == pair[1])
+                                    {
+                                        sample.identical_stereo = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            let sample = Arc::new(sample);
+                            decoded.insert(spec.sample.clone(), Arc::clone(&sample));
+                            sample
+                        }
+                        Err(_) if budget.interrupted => return Ok(None),
+                        Err(error) => {
+                            log::warn!(
+                                "builtin.sampler: could not decode '{}': {error}",
+                                spec.sample.display()
+                            );
+                            continue;
+                        }
                     }
-                    Err(error) => {
-                        log::warn!(
-                            "builtin.sampler: could not decode '{}': {error}",
-                            spec.sample.display()
-                        );
-                        continue;
-                    }
-                },
+                }
             };
             let frames = sample.frame_count() as u64;
             if frames == 0 {
@@ -1409,7 +1588,7 @@ impl Sampler {
         if regions.is_empty() {
             return Err("sampler patch has no playable regions".into());
         }
-        Ok(Self {
+        Ok(Some(Self {
             regions,
             voices: Vec::with_capacity(MAX_VOICES),
             gain: patch.gain.max(0.0),
@@ -1421,7 +1600,7 @@ impl Sampler {
             sustain: [false; 16],
             round_robin: 0,
             age: 0,
-        })
+        }))
     }
 
     /// Build a sampler from preset parameters and an optional root.
@@ -1777,6 +1956,7 @@ impl SampleVoice {
 }
 
 /// Advance and read one sample voice. `None` once the voice is finished.
+#[inline]
 fn render_sample_voice(
     voice: &mut SampleVoice,
     regions: &[RuntimeRegion],
@@ -1889,17 +2069,104 @@ pub fn try_render_track(
     }
     let mut sampler = Sampler::from_params(params, root)?;
     let mut output = vec![0.0; total_samples * 2];
-    let mut event_index = 0usize;
-    for frame in 0..total_samples {
-        while event_index < events.len() && events[event_index].time_samples as usize <= frame {
-            sampler.send_midi(&events[event_index].event);
-            event_index += 1;
-        }
-        let [left, right] = sampler.next_stereo(sample_rate);
-        output[frame * 2] = left;
-        output[frame * 2 + 1] = right;
-    }
+    sampler.render_event_window(events, 0, &mut output, sample_rate);
     Ok(output)
+}
+
+impl Sampler {
+    /// Render consecutive stereo windows. Events use absolute frame offsets
+    /// and must be supplied once, in order, in the window containing them.
+    pub fn render_event_window(
+        &mut self,
+        events: &[&crate::MidiEvent],
+        start: u64,
+        output: &mut [f32],
+        sample_rate: u32,
+    ) {
+        // Lazy activation after leading silence must match next_stereo's
+        // initialization before the first note. Keep frame-zero ordering.
+        if start > 0 {
+            self.ensure_sample_rate(sample_rate);
+        }
+        let mut events = events.iter().peekable();
+        let frames = output.len() / 2;
+        let mut cursor = 0;
+        while cursor < frames {
+            let now = start.saturating_add(cursor as u64);
+            while let Some(event) = events.next_if(|event| event.time_samples <= now) {
+                self.send_midi(&event.event);
+            }
+            self.ensure_sample_rate(sample_rate);
+            let next = events.peek().map_or(frames, |event| {
+                (event.time_samples - start).min(frames as u64) as usize
+            });
+            self.render_span(&mut output[cursor * 2..next * 2], sample_rate);
+            cursor = next;
+        }
+    }
+
+    /// Voices only interact at MIDI boundaries. Render a short run per voice
+    /// between those boundaries, keeping next_stereo's voice order and f64
+    /// addition order at each frame. Retire finished voices before the next
+    /// event so stealing and group chokes see the same live set.
+    fn render_span(&mut self, mut output: &mut [f32], sample_rate: u32) {
+        const FRAMES: usize = 256;
+        let rate = f64::from(sample_rate.max(1));
+        while !output.is_empty() {
+            if self.voices.is_empty() {
+                output.fill(0.0);
+                return;
+            }
+            let (block, tail) = output.split_at_mut(output.len().min(FRAMES * 2));
+            let mut mix = [[0.0_f64; 2]; FRAMES];
+            let mix = &mut mix[..block.len() / 2];
+            for voice in &mut self.voices {
+                for frame in &mut *mix {
+                    let Some((left, right)) = render_sample_voice(
+                        voice,
+                        &self.regions,
+                        rate,
+                        self.gain,
+                        self.pan,
+                        self.mono,
+                    ) else {
+                        break;
+                    };
+                    frame[0] += left;
+                    frame[1] += right;
+                }
+            }
+            self.voices.retain(|voice| !voice.finished);
+            for (out, frame) in block.chunks_exact_mut(2).zip(mix) {
+                out[0] = frame[0] as f32;
+                out[1] = frame[1] as f32;
+            }
+            output = tail;
+        }
+    }
+
+    /// Instrument storage in addition to the decoded sample pool.
+    pub fn state_bytes(&self) -> usize {
+        self.regions.capacity() * size_of::<RuntimeRegion>()
+            + self.voices.capacity() * size_of::<SampleVoice>()
+    }
+
+    /// Certify identical channels for the lifetime of this decoded patch
+    /// under send_midi. Centre balance alone cannot certify spread unison.
+    pub fn channel_symmetry(&self) -> oc_audio::ChannelSymmetry {
+        use oc_audio::ChannelSymmetry::{DualMono, Unknown};
+        if self.regions.iter().all(|region| {
+            region.pan + self.pan == 0.0
+                && (region.unison == 1 || region.unison_width == 0.0)
+                && (self.mono
+                    || region.sample.channel_symmetry() == DualMono
+                    || region.sample.identical_stereo)
+        }) {
+            DualMono
+        } else {
+            Unknown
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1966,6 +2233,58 @@ mod tests {
         assert_eq!(actual.channels, expected.channels);
         assert_eq!(actual.rate, expected.rate);
         assert_eq!(actual.frames, expected.frames);
+    }
+
+    #[test]
+    fn packed_pcm_preserves_hound_samples_for_both_24_bit_containers() {
+        let directory = TempDir::new("packed-pcm");
+        let path = directory.join("tone.wav");
+        for bytes_per_sample in [3, 4] {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 48000,
+                bits_per_sample: 24,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            let mut writer = hound::WavWriter::new_with_spec_ex(
+                file,
+                hound::WavSpecEx {
+                    spec,
+                    bytes_per_sample,
+                },
+            )
+            .unwrap();
+            let values = [-8388608_i32, -65537, -2, -1, 0, 1, 2, 65535, 8388607];
+            for value in values.into_iter().cycle().take(16_390) {
+                writer.write_sample(value).unwrap();
+            }
+            writer.finalize().unwrap();
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes.splice(12..12, *b"JUNK\x01\0\0\0A\0");
+            let size = (bytes.len() as u32 - 8).to_le_bytes();
+            bytes[4..8].copy_from_slice(&size);
+            std::fs::write(&path, &bytes).unwrap();
+
+            let expected: Vec<_> = oc_audio::wav::open_reader(&path)
+                .unwrap()
+                .into_samples::<i32>()
+                .map(|sample| sample.unwrap() as f32 / 8388608.0)
+                .collect();
+            assert_eq!(expected.len(), 16_390);
+            let decoded = decode_sample(&path).unwrap();
+            assert_eq!(decoded.frames, expected);
+            let polls = std::cell::Cell::new(0);
+            let stop = || {
+                polls.set(polls.get() + 1);
+                polls.get() >= 4
+            };
+            let mut budget = DecodeBudget::new(usize::MAX, &stop);
+            assert!(decode_limited(&path, DecodeChannelPolicy::LegacyStereo, &mut budget).is_err());
+            assert!(budget.interrupted);
+            std::fs::write(&path, &bytes[..bytes.len() - 8]).unwrap();
+            assert!(decode_sample(&path).is_err());
+        }
     }
 
     fn zero_crossing_hz(samples: &[f32], sample_rate: u32) -> f64 {
@@ -2052,6 +2371,310 @@ mod tests {
                 release_shape: oc_device_schema::sampler::RELEASE_SHAPE.default,
             },
         }
+    }
+
+    #[test]
+    fn shared_sample_pool_keeps_voice_state_and_pan_proofs_independent() {
+        use oc_audio::ChannelSymmetry::{DualMono, Unknown};
+        let dir = TempDir::new("shared-pool");
+        let path = dir.join("tone.wav");
+        write_tone(&path, 400.0, 1000, 0.2);
+        let mut patch = patch_with_regions(vec![region(path, 60, 60)]);
+        let mut pool = SamplePool::default();
+        let mut first = Sampler::from_patch_in(&patch, &mut pool).unwrap();
+        let storage = pool.resident_bytes();
+        patch.regions[0].unison = 3;
+        patch.regions[0].unison_width = 1.0;
+        let second = Sampler::from_patch_in(&patch, &mut pool).unwrap();
+        assert!(storage >= 1000 * size_of::<f32>());
+        assert_eq!(pool.resident_bytes(), storage);
+        assert_eq!(first.channel_symmetry(), DualMono);
+        assert_eq!(second.channel_symmetry(), Unknown);
+        first.note_on(0, 60, 100);
+        assert!(first.is_active());
+        assert!(!second.is_active());
+    }
+
+    #[test]
+    fn shared_sample_pool_enforces_the_remaining_budget_before_each_decode() {
+        let dir = TempDir::new("bounded-pool");
+        let first = dir.join("one.wav");
+        let second = dir.join("two.wav");
+        write_tone(&first, 400.0, 1000, 0.2);
+        write_tone(&second, 480.0, 2000, 0.2);
+        let patch = patch_with_regions(vec![
+            region(first.clone(), 60, 60),
+            region(second.clone(), 61, 61),
+        ]);
+        let mut pool = SamplePool::default();
+        let state = 2 * size_of::<RuntimeRegion>() + MAX_VOICES * size_of::<SampleVoice>();
+        let limit = state + 2 * size_of::<DecodedSample>() + 1500 * size_of::<f32>();
+        assert!(
+            Sampler::try_from_patch_in(&patch, &mut pool, limit, &|| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(pool.decoded.contains_key(&first));
+        assert!(!pool.decoded.contains_key(&second));
+        assert!(pool.resident_bytes() + state <= limit);
+        // Unknown header sizes must respect the same limit on growth.
+        let mut budget = DecodeBudget::new(12, &|| false);
+        let mut frames = vec![];
+        for _ in 0..3 {
+            push_decoded(&mut frames, 0.0, &second, &mut budget).unwrap();
+        }
+        assert!(push_decoded(&mut frames, 0.0, &second, &mut budget).is_err());
+        assert!(budget.interrupted);
+        assert_eq!(frames.capacity(), 3);
+    }
+
+    #[test]
+    fn shared_sample_pool_cancels_inside_a_file_and_proves_stereo_once() {
+        let dir = TempDir::new("cancel-pool");
+        let path = dir.join("tone.wav");
+        write_stereo_dc(&path, 65536, 0.2);
+        let patch = patch_with_regions(vec![region(path, 60, 60); 128]);
+        let mut pool = SamplePool::default();
+        let checks = std::cell::Cell::new(0);
+        let stopped = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 8
+        };
+        assert!(
+            Sampler::try_from_patch_in(&patch, &mut pool, usize::MAX, &stopped)
+                .unwrap()
+                .is_none()
+        );
+        assert!(pool.decoded.is_empty());
+        let sampler = Sampler::from_patch_in(&patch, &mut pool).unwrap();
+        assert_eq!(pool.decoded.len(), 1);
+        assert!(pool.decoded.values().next().unwrap().identical_stereo);
+        assert_eq!(
+            sampler.channel_symmetry(),
+            oc_audio::ChannelSymmetry::DualMono
+        );
+    }
+
+    #[test]
+    fn shared_sample_pool_reads_one_sfz_snapshot_for_independent_instruments() {
+        let dir = TempDir::new("sfz-snapshot");
+        let file = dir.join("tone.sfz");
+        write_tone(&dir.join("tone.wav"), 400.0, 1000, 0.2);
+        std::fs::write(&file, "<region> sample=tone.wav").unwrap();
+        let mut params = vec![(
+            "sampler.sfz_file".to_string(),
+            ParamValue::String("tone.sfz".into()),
+        )];
+        let mut sources = HashMap::new();
+        let first = patch_from_params_in(&params, Some(&dir.0), &mut sources).unwrap();
+        std::fs::remove_file(file).unwrap();
+        params.push(("sampler.pan".into(), ParamValue::Number(0.5)));
+        let second = patch_from_params_in(&params, Some(&dir.0), &mut sources).unwrap();
+        assert_eq!(first.sfz, second.sfz);
+        assert_eq!(second.pan, 0.5);
+        assert_eq!(sources.len(), 1);
+        assert!(patch_from_params(&params, Some(&dir.0)).is_err());
+    }
+
+    #[test]
+    fn offline_sampler_windows_skip_silence_without_skipping_controller_state() {
+        use crate::{MidiEvent, MidiMessage::*};
+        let dir = TempDir::new("silent-span");
+        let path = dir.join("tone.wav");
+        write_tone(&path, 330.0, 1000, 0.2);
+        let patch = patch_with_regions(vec![region(path, 60, 60)]);
+        let mut reference = Sampler::from_patch(&patch).unwrap();
+        let mut windowed = Sampler::from_patch(&patch).unwrap();
+        let events = [
+            (
+                0,
+                NoteOn {
+                    channel: 0,
+                    note: 60,
+                    velocity: 127,
+                },
+            ),
+            (
+                500,
+                NoteOff {
+                    channel: 0,
+                    note: 60,
+                },
+            ),
+            (
+                2500,
+                PitchBend {
+                    channel: 0,
+                    value: 500,
+                },
+            ),
+            (
+                3000,
+                ControlChange {
+                    channel: 0,
+                    controller: 64,
+                    value: 127,
+                },
+            ),
+            (
+                8000,
+                NoteOn {
+                    channel: 0,
+                    note: 60,
+                    velocity: 90,
+                },
+            ),
+            (
+                8100,
+                NoteOff {
+                    channel: 0,
+                    note: 60,
+                },
+            ),
+            (
+                8300,
+                ControlChange {
+                    channel: 0,
+                    controller: 64,
+                    value: 0,
+                },
+            ),
+        ]
+        .map(|(time_samples, event)| MidiEvent {
+            time_samples,
+            event,
+            track_index: 0,
+        });
+        let mut expected = Vec::new();
+        for t in 0..9000 {
+            for event in events.iter().filter(|e| e.time_samples == t) {
+                reference.send_midi(&event.event);
+            }
+            expected.extend(reference.next_stereo(48000));
+        }
+        let mut actual = vec![f32::NAN; expected.len()];
+        for (start, end) in [
+            (0, 800),
+            (800, 3000),
+            (3000, 8000),
+            (8000, 8101),
+            (8101, 9000),
+        ] {
+            let block = events
+                .iter()
+                .filter(|e| (start..end).contains(&e.time_samples))
+                .collect::<Vec<_>>();
+            windowed.render_event_window(
+                &block,
+                start,
+                &mut actual[start as usize * 2..end as usize * 2],
+                48000,
+            );
+        }
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert_eq!(windowed.is_active(), reference.is_active());
+    }
+
+    #[test]
+    fn offline_sampler_windows_keep_voice_order_across_polyphony_loops_and_release() {
+        use crate::{MidiEvent, MidiMessage::*};
+        let dir = TempDir::new("voice-spans");
+        let path = dir.join("tone.wav");
+        write_tone(&path, 330.0, 989, 0.2);
+        let mut looping = region(path.clone(), 0, 127);
+        looping.loop_mode = LoopMode::LoopPingPong;
+        looping.loop_start = Some(49);
+        looping.loop_end = Some(811);
+        looping.ampeg.attack = 0.01;
+        looping.ampeg.release = 0.03;
+        looping.unison = 3;
+        looping.unison_width = 0.4;
+        looping.unison_detune_cents = 9.0;
+        let patch = patch_with_regions(vec![looping, region(path, 0, 127)]);
+        let mut reference = Sampler::from_patch(&patch).unwrap();
+        let mut windowed = Sampler::from_patch(&patch).unwrap();
+        let mut events: Vec<_> = (0..20_u8)
+            .map(|n| MidiEvent {
+                time_samples: u64::from(n) * 15,
+                event: NoteOn {
+                    channel: 0,
+                    note: 48 + n,
+                    velocity: 100 + n,
+                },
+                track_index: 0,
+            })
+            .collect();
+        for (time_samples, event) in [
+            (
+                511,
+                PitchBend {
+                    channel: 0,
+                    value: -352,
+                },
+            ),
+            (
+                810,
+                ControlChange {
+                    channel: 0,
+                    controller: 123,
+                    value: 0,
+                },
+            ),
+            (
+                1024,
+                NoteOn {
+                    channel: 0,
+                    note: 62,
+                    velocity: 97,
+                },
+            ),
+            (
+                2147,
+                NoteOff {
+                    channel: 0,
+                    note: 62,
+                },
+            ),
+        ] {
+            events.push(MidiEvent {
+                time_samples,
+                event,
+                track_index: 0,
+            });
+        }
+        let mut expected = Vec::new();
+        for t in 0..4096 {
+            for event in events.iter().filter(|e| e.time_samples == t) {
+                reference.send_midi(&event.event);
+            }
+            expected.extend(reference.next_stereo(48000));
+        }
+        let mut actual = vec![f32::NAN; expected.len()];
+        for (start, end) in [(0, 777), (777, 1024), (1024, 3001), (3001, 4096)] {
+            let block: Vec<_> = events
+                .iter()
+                .filter(|e| (start..end).contains(&e.time_samples))
+                .collect();
+            windowed.render_event_window(
+                &block,
+                start,
+                &mut actual[start as usize * 2..end as usize * 2],
+                48000,
+            );
+        }
+        assert_eq!(
+            actual
+                .iter()
+                .zip(&expected)
+                .position(|(a, b)| a.to_bits() != b.to_bits()),
+            None
+        );
+        assert_eq!(windowed.is_active(), reference.is_active());
     }
 
     fn render_note(sampler: &mut Sampler, note: u8, velocity: u8, frames: usize) -> Vec<f32> {

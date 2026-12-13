@@ -2428,6 +2428,8 @@ fn changed_effect_latency_invalidates_compensation_plan() {
     };
     assert!(graph.refresh_latency_compensation());
     assert_eq!(graph.direct_delays[0].buffer.len(), 4);
+    assert!(graph.has_track_route_delay(0));
+    assert!(!graph.has_track_route_delay(1));
 
     latency.store(4, Ordering::Relaxed);
 

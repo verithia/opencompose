@@ -208,6 +208,9 @@ enum RenderScope<'a> {
     TrackWidths(&'a [usize]),
     /// A time window of the timeline from silence; previews only.
     Window(&'a RangeRenderRequest),
+    /// A cold full-mix prefix eligible for a sampler continuation. The request
+    /// includes fallback guard frames, the extra end is the exact user bound.
+    SamplerWindow(&'a RangeRenderRequest, u64),
 }
 
 impl<'a> RenderScope<'a> {
@@ -216,13 +219,13 @@ impl<'a> RenderScope<'a> {
         match self {
             Self::Full => None,
             Self::Tracks(tracks) | Self::TrackWidths(tracks) => Some(tracks),
-            Self::Window(request) => request.tracks.as_deref(),
+            Self::Window(request) | Self::SamplerWindow(request, _) => request.tracks.as_deref(),
         }
     }
 
     fn window(&self) -> Option<&'a RangeRenderRequest> {
         match self {
-            Self::Window(request) => Some(request),
+            Self::Window(request) | Self::SamplerWindow(request, _) => Some(request),
             _ => None,
         }
     }
@@ -271,6 +274,7 @@ struct RangeRenderPass<'a> {
 #[derive(Clone, Copy)]
 enum ScratchPurpose<'a> {
     Audio,
+    Sampler { end: u64 },
     TrackWidths { reference: &'a RenderCache },
 }
 
@@ -339,7 +343,7 @@ pub struct RenderCache {
     full_mix_widths: Vec<SourceWidth>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
     width_reference: Option<WidthReference>,
-    bounded_range: Option<window::bounded::BoundedPrefix>,
+    bounded_range: Option<window::bounded::BoundedRange>,
     /// Master chain latency of the last mix, in frames.
     master_latency_samples: u32,
     /// Tracks rendered for a control feed only; their output stays out of the mix.

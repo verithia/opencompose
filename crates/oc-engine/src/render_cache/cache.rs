@@ -107,6 +107,7 @@ impl RenderCache {
             scope,
             workers: worker_options,
         } = pass;
+        let requested_project = project;
         let authored_presets = &project.presets;
         let resolved = oc_dsl::preset::resolve(project)?;
         let expanded = oc_dsl::arrangement::expand(&resolved)?;
@@ -360,6 +361,25 @@ impl RenderCache {
             &settings,
             self.resource_root.as_deref(),
         )?;
+        // Reuse the regular preparation, validation and MIDI timeline before
+        // the ordinary scratch renderer truncates its input and adds tails.
+        if let RenderScope::SamplerWindow(_, end) = scope
+            && targets.iter().copied().eq(0..num_tracks)
+            && source_chains.iter().all(|chain| chain.effects.is_empty())
+            && let Some(mut prefix) = super::window::sampler::SamplerPrefix::prepare(
+                self,
+                requested_project,
+                project,
+                lane_project,
+                &all_events,
+            )?
+            && prefix.extend(self, end, worker_options)?
+        {
+            self.bounded_range = Some(super::window::bounded::BoundedRange::Sampler(Box::new(
+                prefix,
+            )));
+            return Ok(Vec::new());
+        }
         // Certify the whole authored source program before a window truncates
         // its events. The actual prepared instrument owns the proof.
         let mut source_programs = if scope.window().is_some() {
