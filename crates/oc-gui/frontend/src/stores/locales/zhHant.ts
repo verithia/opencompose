@@ -1,3 +1,4 @@
+import { guideCopy } from "./guideCopy";
 import type {
  I18nKey } from "./en";
 import { presetCopy } from "./presetCopy";
@@ -90,6 +91,7 @@ export const zhHant = {
   ...presetCopy["zh-Hant"],
   ...synthCopyLocales["zh-Hant"],
   ...toolResultCopy["zh-Hant"],
+  ...guideCopy["zh-Hant"],
   "recovery.menu": "復原自動儲存…",
   "recovery.menuDisabled": "沒有比已儲存專案更新的自動儲存。",
   "recovery.title": "復原自動儲存",

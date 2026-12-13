@@ -3,11 +3,17 @@
  * the suggestions shown only when little is found, the AI handoff, and the
  * once-per-machine marker.
  */
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
+import * as textExport from "../ai/export";
 import { DEFAULT_PROVIDERS, aiConfig, loadConfig } from "../ai/config";
-import { Onboarding, Splash } from "../components/Onboarding";
-import { onboardingStore } from "../stores/onboarding";
+import { Onboarding, SetupInstallNotice, Splash } from "../components/Onboarding";
+import { Show } from "solid-js";
+import { guideInstall } from "../stores/onboardingInstall";
+import { resetAllBindings, setBinding } from "../stores/keymap";
+import { i18n } from "../stores/i18n";
+import { guidePages, onboardingStore, type GuidePage } from "../stores/onboarding";
 import { preferencesUi } from "../stores/preferencesUi";
 import { pluginStore } from "../stores/pluginStore";
 import { localScan } from "../stores/localScan";
@@ -15,6 +21,10 @@ import { networkStore } from "../stores/network";
 import { soundPacks } from "../stores/soundPacks";
 import type {
   FolderOrigin,
+  PluginCatalog,
+  PluginCatalogEntry,
+  SoundPackListing,
+  SoundfontListing,
   LocalContentSummary,
   LocalScanProgress,
   SoundfontItem,
@@ -43,7 +53,7 @@ const ENTRY = {
   ],
   installable: true,
   installed: false,
-};
+} satisfies PluginCatalogEntry;
 
 const item = (name: string, format: string, detail = "", readable = true) => ({
   name,
@@ -161,11 +171,21 @@ const PLENTY: LocalContentSummary = {
 let installed = false;
 let summary: LocalContentSummary = SUMMARY;
 
-/** Leave the scan page once its result is shown. */
+function jump(value: GuidePage) {
+  fireEvent.change(screen.getByRole("combobox", { name: i18n.t("guide.jump") }), { target: { value } });
+}
+
+function startScan() {
+  jump("scan");
+  fireEvent.click(screen.getByRole("button", { name: i18n.t("guide.scanNow") }));
+}
+
 async function openPicksStep() {
+  startScan();
   await screen.findByText("Found on this computer");
   fireEvent.click(screen.getByRole("button", { name: "Continue" }));
   await screen.findByText("Recommended");
+  fireEvent.click(screen.getByRole("button", { name: "Load catalog" }));
 }
 
 beforeEach(() => {
@@ -174,6 +194,8 @@ beforeEach(() => {
   localScan.reset();
   networkStore.reset();
   onboardingStore.reset();
+  guideInstall.reset();
+  i18n.setLocale("en");
   preferencesUi.close();
   pluginStore.reset();
   soundPacks.reset();
@@ -184,12 +206,12 @@ beforeEach(() => {
         entries: [{ ...ENTRY, installed }],
         installed: installed ? [{ name: "Surge XT", format: "vst3", path: "/plugins/Surge XT.vst3" }] : [],
         source: "cache",
-      };
+      } satisfies PluginCatalog;
     }
     if (command === "plugin_index_status") return null;
     if (command === "local_content_scan" || command === "local_content_summary") return summary;
-    if (command === "soundfonts_list") return { dir: "", items: [] };
-    if (command === "sound_packs_list") return { dir: "/sounds", items: PACKS };
+    if (command === "soundfonts_list") return { dir: "", items: [] } satisfies SoundfontListing;
+    if (command === "sound_packs_list") return { dir: "/sounds", items: PACKS } satisfies SoundPackListing;
     if (command === "sound_pack_install") {
       const id = (args as { id: string }).id;
       return { id, name: id, version: "1.0.0", path: `/sounds/${id}`, bytes: 1, unpacked_bytes: 2, files: 1 };
@@ -206,6 +228,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetAllBindings();
+  i18n.setLocale("en");
   vi.restoreAllMocks();
   invokeMock.mockReset();
   listenMock.mockImplementation(async () => () => {});
@@ -217,12 +241,341 @@ afterEach(() => {
 });
 
 describe("first-run onboarding", () => {
+  it.each(i18n.locales)("browses all pages in %s without scanning, downloading or editing", locale => {
+    i18n.setLocale(locale);
+    const scan = vi.spyOn(localScan, "start");
+    invokeMock.mockClear();
+    const view = render(() => <Onboarding onDone={() => {}} />);
+    for (const page of guidePages) {
+      jump(page);
+      expect(onboardingStore.page()).toBe(page);
+      expect(screen.getByRole("dialog")).toHaveAccessibleName(screen.getByRole("heading", { level: 1 }).textContent!);
+      expect(view.container.textContent).not.toMatch(/\{\w+\}/);
+    }
+    expect(scan).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("uses complete projects verified by the documentation snippet checks in both books", () => {
+    const view = render(() => <Onboarding onDone={() => {}} />);
+    for (const page of ["clip", "mix", "sidechain"] as const) {
+      jump(page);
+      const source = view.container.querySelector(".guide-example code")!.textContent;
+      for (const book of ["docs", "docs-zh/src"]) {
+        const chapter = page === "clip" ? "first-run" : "mixer-routing";
+        const text = readFileSync(`../../../${book}/${chapter}.md`, "utf8");
+        expect(text).toContain("```ocp\n" + source + "\n```");
+      }
+    }
+  });
+
+  it("shows read-only startup and binds every attach and detach to the selected project", () => {
+    const view = render(() => <Onboarding onDone={() => {}} />);
+    const commands = () => [...view.container.querySelectorAll(".guide-example code")]
+      .flatMap(element => element.textContent!.split("\n"));
+    const binding = 'ocp session --host "$host" --session "$conversation" --workspace "$work" --project "$project"';
+    jump("start");
+    expect(commands()).toEqual([
+      'ocp session start --workspace "$work" --project "$work/song.ocp" --title Sketch --clips',
+      binding + " status", binding + " shutdown",
+    ]);
+    jump("attach");
+    expect(commands()).toEqual(["ocp session discover", binding + " attach", binding + " detach"]);
+    expect(view.container).toHaveTextContent("OPENCOMPOSE_SESSION_ATTACH=1");
+    expect(view.container).toHaveTextContent("+ (New conversation) to start one without a provider");
+  });
+
+  it("reflects a changed key binding while the guide is open", () => {
+    render(() => <Onboarding onDone={() => {}} />);
+    expect(screen.getByText("C")).toBeVisible();
+    expect(setBinding("view.toggleClips", { key: "u", shift: true, mod: true, alt: true }).ok).toBe(true);
+    expect(screen.queryByText("C")).toBeNull();
+    expect(screen.getByText(/Shift.*U$/)).toBeVisible();
+  });
+
+  it("copies only on request and keeps an example selectable if copying fails", async () => {
+    const writeText = vi.spyOn(textExport, "copyToClipboard").mockRejectedValueOnce(new Error()).mockResolvedValue(undefined);
+    const view = render(() => <Onboarding onDone={() => {}} />);
+    jump("clip");
+    const copy = screen.getByRole("button", { name: "Copy example" });
+    expect(writeText).not.toHaveBeenCalled();
+    fireEvent.click(copy);
+    expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("guide.copyFailed"));
+    const code = view.container.querySelector(".selectable code")!.textContent;
+    expect(code).toContain("clip: line [2:1 - 3:1], name: reply");
+    fireEvent.click(copy);
+    await screen.findByText("Copied");
+    expect(writeText).toHaveBeenLastCalledWith(code + "\n");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("reports an unavailable folder picker and allows another try", async () => {
+    openDialogMock.mockRejectedValueOnce(new Error("unavailable")).mockResolvedValueOnce(null);
+    render(() => <Onboarding onDone={() => {}} />);
+    jump("scan");
+    const add = screen.getByRole("button", { name: "Add sound folder…" });
+    fireEvent.click(add);
+    expect(await screen.findByRole("alert")).toHaveTextContent("unavailable");
+    fireEvent.click(add);
+    await waitFor(() => expect(add).toBeEnabled());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("follows an existing job without restarting it or polling the catalog", async () => {
+    let finish!: (value: LocalContentSummary) => void;
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "local_content_scan") return new Promise(resolve => { finish = resolve; });
+      return original(command, ...args);
+    });
+    const run = localScan.start();
+    const start = vi.spyOn(localScan, "start");
+    render(() => <Onboarding onDone={() => {}} />);
+    jump("scan");
+    await waitFor(() => expect(finish).toBeDefined());
+    expect(screen.getAllByRole("progressbar")).toHaveLength(2);
+    jump("picks");
+    expect(start).not.toHaveBeenCalled();
+    finish(PLENTY);
+    await run;
+    expect(screen.getByRole("combobox")).toHaveValue("picks");
+    expect(invokeMock.mock.calls.filter(([command]) => command === "local_content_scan")).toHaveLength(1);
+    expect(invokeMock).not.toHaveBeenCalledWith("plugin_catalog");
+  });
+
+  it("marks provisional counts and joins the current inventory pass only on request", async () => {
+    localScan.update({ ...SUMMARY, scanning: true });
+    invokeMock.mockClear();
+    render(() => <Onboarding onDone={() => {}} />);
+    jump("scan");
+    expect(screen.queryByText("Found on this computer")).toBeNull();
+    expect(screen.getByText(/plugin inventory was still updating/)).toBeVisible();
+    const update = screen.getByRole("button", { name: "Update counts" });
+    expect(invokeMock).not.toHaveBeenCalled();
+    fireEvent.click(update);
+    expect(update).toBeDisabled();
+    fireEvent.click(update);
+    await screen.findByText("Found on this computer");
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "local_content_scan"))
+      .toEqual([["local_content_scan", { rescan: false }]]);
+    expect(screen.queryByText(/plugin inventory was still updating/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Scan again" })).toBeEnabled();
+  });
+
+  it("keeps the chosen page when a scan changes the available suggestions", () => {
+    render(() => <Onboarding onDone={() => {}} />);
+    jump("ask");
+    localScan.update(PLENTY);
+    expect(screen.getByRole("status")).toHaveTextContent("Step 9 of 11");
+    expect(screen.getByRole("combobox")).toHaveValue("ask");
+    localScan.update(SUMMARY);
+    jump("picks");
+    localScan.update(PLENTY);
+    expect(screen.getByRole("combobox")).toHaveValue("picks");
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByRole("heading", { level: 1 })).toHaveFocus();
+    expect(screen.getByRole("combobox")).toHaveValue("scan");
+  });
+
+  it("keeps Retry focused through two failed attempts and waits for a connection test", async () => {
+    const original = invokeMock.getMockImplementation()!;
+    let attempts = 0;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "plugin_catalog") return { platform: "linux-x86_64", entries: [], installed: [], source: "none" };
+      if (command === "plugin_index_refresh") {
+        attempts++;
+        throw { stage: "network", message: "offline" };
+      }
+      return original(command, ...args);
+    });
+    render(() => <Onboarding onDone={() => {}} />);
+    await openPicksStep();
+    await screen.findByRole("alert");
+    const retry = screen.getByRole("button", { name: "Try again" });
+    retry.focus();
+    for (let i = 2; i <= 3; i++) {
+      fireEvent.click(retry);
+      expect(retry).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(retry);
+      await screen.findByRole("alert");
+      expect(attempts).toBe(i);
+      expect(retry).toHaveFocus();
+      expect(retry).toHaveAttribute("aria-disabled", "false");
+    }
+    expect(invokeMock).not.toHaveBeenCalledWith("network_diagnose");
+  });
+
+  it.each([true, false])("recovers focus from a failed proxy retry only if the user stayed (%s)", async stayed => {
+    const original = invokeMock.getMockImplementation()!;
+    let fail!: () => void;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "plugin_catalog") return { platform: "linux-x86_64", entries: [], installed: [], source: "none" };
+      if (command === "plugin_index_refresh") {
+        if ((args[0] as { force: boolean }).force) {
+          return new Promise((_, reject) => { fail = () => reject({ stage: "network", message: "still offline" }); });
+        }
+        throw { stage: "network", message: "offline" };
+      }
+      if (command === "network_diagnose") return {
+        current: { kind: "system", ok: false, url: null, ms: 5, error: "offline" },
+        routes: [{ kind: "proxy", ok: true, url: "http://127.0.0.1:7897", ms: 2, error: null }],
+      };
+      if (command === "network_save") return (args[0] as { settings: unknown }).settings;
+      return original(command, ...args);
+    });
+    render(() => <Onboarding onDone={() => {}} />);
+    await openPicksStep();
+    fireEvent.click(await screen.findByRole("button", { name: "Find a proxy" }));
+    const proxy = await screen.findByRole("button", { name: "Use this proxy" });
+    proxy.focus();
+    fireEvent.click(proxy);
+    await waitFor(() => expect(fail).toBeDefined());
+    const skip = screen.getByRole("button", { name: "Skip setup" });
+    if (!stayed) skip.focus();
+    fail();
+    expect(await screen.findByRole("alert")).toHaveTextContent("still offline");
+    expect(stayed ? screen.getByRole("button", { name: "Try again" }) : skip).toHaveFocus();
+  });
+
+  it("keeps focus on the catalog action through a late instrument list failure", async () => {
+    const original = invokeMock.getMockImplementation()!;
+    let fail!: () => void;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "soundfonts_list") {
+        return new Promise((_, reject) => { fail = () => reject(new Error("instrument list unavailable")); });
+      }
+      return original(command, ...args);
+    });
+    render(() => <Onboarding onDone={() => {}} />);
+    jump("picks");
+    const action = screen.getByRole("button", { name: "Load catalog" });
+    action.focus();
+    fireEvent.click(action);
+    await screen.findByText(GENERAL_USER.name);
+    fail();
+    expect(await screen.findByRole("alert")).toHaveTextContent("instrument list unavailable");
+    expect(screen.getByRole("button", { name: "Try again" })).toHaveFocus();
+  });
+
+  it.each(["soundfonts_list", "sound_packs_list"])("retries only the failed %s and retains the other downloads", async failed => {
+    const original = invokeMock.getMockImplementation()!;
+    let attempts = 0;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === failed && attempts++ === 0) throw new Error("list unavailable");
+      if (command === "soundfonts_list") return { dir: "", items: [UPRIGHT] };
+      return original(command, ...args);
+    });
+    render(() => <Onboarding onDone={() => {}} />);
+    await openPicksStep();
+    expect(await screen.findByRole("alert")).toHaveTextContent("list unavailable");
+    const visible = failed === "soundfonts_list" ? GENERAL_USER.name : UPRIGHT.name;
+    expect(await screen.findByText(visible)).toBeVisible();
+    expect(screen.getByText(ENTRY.name)).toBeVisible();
+    invokeMock.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.getByText(visible)).toBeVisible();
+    await screen.findByText(failed === "soundfonts_list" ? UPRIGHT.name : GENERAL_USER.name);
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual([failed]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("leaves a running install cancellable after Skip and shows the outcome", async () => {
+    const original = invokeMock.getMockImplementation()!;
+    let reject!: (error: string) => void;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "plugin_store_install") return new Promise((_, fail) => { reject = fail; });
+      if (command === "install_cancel") reject("cancelled");
+      return original(command, ...args);
+    });
+    render(() => <Show when={onboardingStore.pending()} fallback={<SetupInstallNotice />}>
+      <Onboarding onDone={onboardingStore.complete} />
+    </Show>);
+    await openPicksStep();
+    const card = (await screen.findByText("Surge XT")).closest("article")!;
+    fireEvent.click(within(card).getByRole("button", { name: "Install" }));
+    fireEvent.click(screen.getByRole("button", { name: "Skip setup" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(invokeMock).toHaveBeenCalledWith("install_cancel", { id: ENTRY.id });
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Install cancelled."));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  for (const [name, progress, install, cancel] of [
+    [UPRIGHT.name, "soundfont_progress", "soundfont_install", "install_cancel"],
+    [GENERAL_USER.name, "sound_pack_install_progress", "sound_pack_install", "sound_pack_cancel"],
+  ]) {
+    it.each([true, false])(`cancels ${name} before progress connects (after Skip: %s)`, async skip => {
+      const stop = vi.fn();
+      let connect!: () => void;
+      const original = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation(async (command: string, ...args: unknown[]) =>
+        command === "soundfonts_list" ? { dir: "", items: [UPRIGHT] } : original(command, ...args));
+      listenMock.mockImplementation(async (event: string) => event === progress
+        ? new Promise<() => void>(resolve => { connect = () => resolve(stop); })
+        : () => {});
+      render(() => <Show when={onboardingStore.pending()} fallback={<SetupInstallNotice />}>
+        <Onboarding onDone={onboardingStore.complete} />
+      </Show>);
+      await openPicksStep();
+      const card = (await screen.findByText(name)).closest("article")!;
+      invokeMock.mockClear();
+      fireEvent.click(within(card).getByRole("button", { name: "Install" }));
+      expect(connect).toBeDefined();
+      if (skip) fireEvent.click(screen.getByRole("button", { name: "Skip setup" }));
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(guideInstall.locked()).toBe(false));
+      connect();
+      await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+      const commands = invokeMock.mock.calls.map(([command]) => command);
+      expect(commands).not.toContain(install);
+      expect(commands).not.toContain(cancel);
+      expect(commands).not.toContain("local_content_scan");
+      if (skip) {
+        expect(screen.getByRole("status")).toHaveTextContent("Install cancelled.");
+      } else {
+        expect(within(card).getByText("Install cancelled.")).toBeInTheDocument();
+        expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled();
+      }
+    });
+  }
+
+  it("reopens a running soundfont install and retains cancellation failures after Skip", async () => {
+    let reject!: (cause: Error) => void;
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "soundfonts_list") return { dir: "", items: [UPRIGHT] };
+      if (command === "soundfont_install") return new Promise((_, fail) => { reject = fail; });
+      if (command === "install_cancel") throw new Error("unavailable");
+      return original(command, ...args);
+    });
+    render(() => <Show when={onboardingStore.pending()} fallback={<SetupInstallNotice />}>
+      <Onboarding onDone={onboardingStore.complete} />
+    </Show>);
+    await openPicksStep();
+    const card = (await screen.findByText(UPRIGHT.name)).closest("article")!;
+    fireEvent.click(within(card).getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(reject).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: "Skip setup" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("unavailable");
+    onboardingStore.reopen();
+    expect(screen.getByRole("combobox")).toHaveValue("picks");
+    expect(screen.getByRole("alert")).toHaveTextContent("unavailable");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(invokeMock.mock.calls.filter(([command]) => command === "soundfont_install")).toHaveLength(1);
+    reject(new Error("offline"));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("offline"));
+  });
+
   it("shows the splash without any workspace behind it", () => {
     render(() => <Splash />);
     expect(screen.getByRole("status")).toHaveAttribute("aria-label", "Starting OpenCompose");
   });
 
-  it("opens on a scan that reports progress for plugins, then sounds", async () => {
+  it("starts a scan on request and reports progress for plugins, then sounds", async () => {
     let emit!: (payload: LocalScanProgress) => void;
     listenMock.mockImplementation(async (event: string, handler: (event: { payload: LocalScanProgress }) => void) => {
       if (event === "local_content_scan_progress") {
@@ -236,8 +589,9 @@ describe("first-run onboarding", () => {
       command === "local_content_scan" ? new Promise((resolve) => { finish = resolve; }) : original(command, ...args));
 
     render(() => <Onboarding onDone={() => {}} />);
+    startScan();
     expect(screen.getByText("Looking for plugins and sounds")).toBeInTheDocument();
-    expect(screen.getByText("Step 1 of 4")).toBeInTheDocument();
+    expect(screen.getByText("Step 7 of 12")).toBeInTheDocument();
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("local_content_scan", { rescan: false }));
     await waitFor(() => expect(emit).toBeDefined());
 
@@ -260,6 +614,7 @@ describe("first-run onboarding", () => {
 
   it("shows counts and folded lists of what was found", async () => {
     render(() => <Onboarding onDone={() => {}} />);
+    startScan();
     await screen.findByText("Found on this computer");
 
     expect(screen.getByText("VST3 2 · CLAP 1")).toBeInTheDocument();
@@ -281,6 +636,47 @@ describe("first-run onboarding", () => {
     expect(screen.getByText(/Add the folder where your plugins or sounds are kept/)).toBeInTheDocument();
   });
 
+  it.each(i18n.locales)("shows a refusal once above folded results in %s and clears it after a successful retry", async locale => {
+    i18n.setLocale(locale);
+    const folders = [{ path: "/Music/Samples", origin: "standard" as const, exists: true, count: 0, refused: 1 }];
+    const sounds = { total: 0, items: [], formats: [], folders, truncated: false };
+    // Samples and instruments carry the same folder diagnostics from one walk.
+    summary = { ...SUMMARY, instruments: sounds, samples: sounds };
+    render(() => <Onboarding onDone={() => {}} />);
+    startScan();
+    const message = await screen.findByText(i18n.t("folders.details.refusedOne"));
+    expect(message.closest("details")).toBeNull();
+    const warning = message.closest('[role="status"]')!;
+    expect(warning).toHaveTextContent("/Music/Samples");
+    expect(warning).toHaveTextContent(i18n.t("guide.scan.partial"));
+    expect(warning).not.toHaveTextContent("macOS");
+    expect(screen.queryByText(i18n.t("onboarding.local.folders", { count: "3" }))).toBeNull();
+    summary = SUMMARY;
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("onboarding.scan.again") }));
+    await waitFor(() => expect(warning).not.toBeInTheDocument());
+    expect(screen.getByText(i18n.t("onboarding.local.folders", { count: "3" }))).toBeInTheDocument();
+  });
+
+  it("distinguishes guarded refusals from timeouts and a missing user folder", () => {
+    const folders = [
+      { path: "/Documents/Sounds", origin: "standard" as const, exists: true, count: 2,
+        refused: 2, refused_area: "documents" as const, unreadable: 1 },
+      { path: "/Media/Offline", origin: "user" as const, exists: false, count: 0 },
+    ];
+    localScan.update({
+      ...SUMMARY,
+      instruments: { ...SUMMARY.instruments, folders },
+      samples: { ...SUMMARY.samples, folders },
+    });
+    render(() => <Onboarding onDone={() => {}} />);
+    jump("scan");
+    const message = screen.getByText(/macOS denied access to 2 folders/);
+    expect(message.closest("li")).toHaveTextContent("/Documents/Sounds");
+    expect(message.closest("li")).toHaveTextContent("One folder did not answer in time");
+    expect(screen.getByText("/Media/Offline").closest("li")).toHaveTextContent("Not found");
+    expect(invokeMock).not.toHaveBeenCalledWith("open_folder_privacy_settings");
+  });
+
   it("labels the folder OpenCompose installed and ignores an unknown origin", async () => {
     summary = {
       ...SUMMARY,
@@ -299,6 +695,7 @@ describe("first-run onboarding", () => {
       },
     };
     render(() => <Onboarding onDone={() => {}} />);
+    startScan();
     await screen.findByText("Found on this computer");
 
     expect(screen.getByText("Installed by OpenCompose")).toBeInTheDocument();
@@ -332,6 +729,7 @@ describe("first-run onboarding", () => {
       return original(command, ...args);
     });
     render(() => <Onboarding onDone={() => {}} />);
+    startScan();
     await screen.findByText("Found on this computer");
 
     fireEvent.click(screen.getByRole("button", { name: "Add plugin folder…" }));
@@ -363,6 +761,7 @@ describe("first-run onboarding", () => {
       return original(command, ...args);
     });
     render(() => <Onboarding onDone={() => {}} />);
+    startScan();
     await screen.findByText("Found on this computer");
 
     fireEvent.click(screen.getByRole("button", { name: "Add sound folder…" }));
@@ -375,6 +774,7 @@ describe("first-run onboarding", () => {
   it("does nothing when the folder picker is cancelled", async () => {
     openDialogMock.mockResolvedValueOnce(null);
     render(() => <Onboarding onDone={() => {}} />);
+    startScan();
     await screen.findByText("Found on this computer");
     fireEvent.click(screen.getByRole("button", { name: "Add plugin folder…" }));
     await waitFor(() => expect(openDialogMock).toHaveBeenCalled());
@@ -383,6 +783,7 @@ describe("first-run onboarding", () => {
 
   it("rescans every plugin on request", async () => {
     render(() => <Onboarding onDone={() => {}} />);
+    startScan();
     await screen.findByText("Found on this computer");
     fireEvent.click(screen.getByRole("button", { name: "Scan again" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("local_content_scan", { rescan: true }));
@@ -396,7 +797,7 @@ describe("first-run onboarding", () => {
     expect(await screen.findByText("Surge XT")).toBeInTheDocument();
     expect(screen.getByText("Starter sounds")).toBeInTheDocument();
     // Instruments are few (1) and samples are few (12): both kinds are offered.
-    expect(screen.getByText("GeneralUser GS")).toBeInTheDocument();
+    expect(await screen.findByText("GeneralUser GS")).toBeInTheDocument();
     expect(screen.getByText("AKWF waveforms")).toBeInTheDocument();
     expect(screen.getByText("52 MB, 66 MB unpacked")).toBeInTheDocument();
     expect(screen.getByText("Drum samples by Mads Muldjord.")).toBeInTheDocument();
@@ -435,8 +836,7 @@ describe("first-run onboarding", () => {
     });
 
     render(() => <Onboarding onDone={() => {}} />);
-    await screen.findByText("Found on this computer");
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await openPicksStep();
 
     expect(await screen.findByText("Reading the plugin index…")).toBeInTheDocument();
     expect(screen.queryByText(/This index has no recommendations/)).toBeNull();
@@ -491,8 +891,7 @@ describe("first-run onboarding", () => {
     });
 
     render(() => <Onboarding onDone={() => {}} />);
-    await screen.findByText("Found on this computer");
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await openPicksStep();
 
     expect(await screen.findByText("Reading the plugin index…")).toBeInTheDocument();
     expect(
@@ -620,6 +1019,7 @@ describe("first-run onboarding", () => {
     render(() => <Onboarding onDone={() => {}} />);
     await openPicksStep();
 
+    fireEvent.click(await screen.findByRole("button", { name: "Find a proxy" }));
     expect(
       await screen.findByText("Proxy http://127.0.0.1:7897 works."),
     ).toBeInTheDocument();
@@ -721,7 +1121,7 @@ describe("first-run onboarding", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Install" }));
 
     expect(await within(card).findByRole("alert")).toHaveTextContent("Install failed: Download failed");
-    expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled();
+    await waitFor(() => expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled());
   });
 
   it("cancels a starter install and reports it", async () => {
@@ -752,10 +1152,10 @@ describe("first-run onboarding", () => {
     );
     rejectInstall("cancelled");
     expect(await within(card).findByText("Install cancelled.")).toBeInTheDocument();
-    expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled();
+    await waitFor(() => expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled());
   });
 
-  it("shows only the add-folder action when no starter packs are listed", async () => {
+  it("keeps the add-folder action available when the starter list fails", async () => {
     const original = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
       if (command === "sound_packs_list") throw "The signed catalog is unavailable";
@@ -773,18 +1173,20 @@ describe("first-run onboarding", () => {
   it("skips the suggestions on a well-stocked computer", async () => {
     summary = PLENTY;
     render(() => <Onboarding onDone={() => {}} />);
+    startScan();
     await screen.findByText("Found on this computer");
-    expect(screen.getByText("Step 1 of 3")).toBeInTheDocument();
+    expect(screen.getByText("Step 7 of 11")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    expect(screen.getByText("Shortcuts open three workspaces")).toBeInTheDocument();
+    expect(screen.getByText("Model settings")).toBeInTheDocument();
   });
 
-  it("explains the three bottom-panel keys after the suggestions", async () => {
+  it("explains score shortcuts and navigates back to the start", async () => {
     render(() => <Onboarding onDone={() => {}} />);
     await openPicksStep();
     fireEvent.click(screen.getByRole("button", { name: "Install later" }));
-    expect(screen.getByText("Shortcuts open three workspaces")).toBeInTheDocument();
-    expect(screen.getByText("Step 3 of 4")).toBeInTheDocument();
+    expect(screen.getByText("Model settings")).toBeInTheDocument();
+    expect(screen.getByText("Step 9 of 12")).toBeInTheDocument();
+    jump("welcome");
     expect(screen.getByText("C")).toBeInTheDocument();
     expect(screen.getByText("P")).toBeInTheDocument();
     expect(screen.getByText("R")).toBeInTheDocument();
@@ -794,12 +1196,14 @@ describe("first-run onboarding", () => {
     const done = vi.fn();
     summary = PLENTY;
     render(() => <Onboarding onDone={done} />);
-    await screen.findByText("Found on this computer");
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    jump("ai");
     expect(screen.getByText("Model settings")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Fill this in later in Preferences" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open AI settings" }));
+    expect(preferencesUi.page()).toBe("ai");
+    preferencesUi.close();
+    jump("attach");
+    fireEvent.click(screen.getByRole("button", { name: "Finish" }));
     expect(done).toHaveBeenCalledOnce();
     expect(preferencesUi.open()).toBe(false);
   });
@@ -883,7 +1287,7 @@ describe("first-run onboarding", () => {
     );
     rejectInstall("surge-synth-team.surge-xt was cancelled");
     expect(await within(card).findByText("Install cancelled.")).toBeInTheDocument();
-    expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled();
+    await waitFor(() => expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled());
   });
 
   it("lists the saved providers without testing credentials", async () => {
@@ -897,9 +1301,7 @@ describe("first-run onboarding", () => {
     // Count only what the guide asks for, not the load that seeded the store.
     invokeMock.mockClear();
     render(() => <Onboarding onDone={() => {}} />);
-    await screen.findByText("Found on this computer");
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    jump("ai");
     expect(screen.getByText(first.name)).toBeVisible();
     expect(screen.getByText(first.model)).toBeVisible();
     expect(invokeMock.mock.calls.some(([command]) => String(command).startsWith("ai_"))).toBe(false);
@@ -912,11 +1314,9 @@ describe("first-run onboarding", () => {
     await loadConfig();
     summary = PLENTY;
     render(() => <Onboarding onDone={() => {}} />);
-    await screen.findByText("Found on this computer");
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    jump("ai");
     expect(screen.getByText("No provider yet — add one in AI settings.")).toBeVisible();
-    expect(screen.queryByRole("option")).toBeNull();
+    expect(screen.queryByRole("button", { pressed: true })).toBeNull();
   });
 
   it("finishes through the skip control and records the marker", async () => {
@@ -1010,7 +1410,7 @@ describe("first-run onboarding", () => {
     );
     rejectInstall("upright-piano was cancelled");
     expect(await within(card).findByText("Install cancelled.")).toBeInTheDocument();
-    expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled();
+    await waitFor(() => expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled());
   });
 
   it("reports a failed index sound pack install", async () => {
@@ -1027,6 +1427,6 @@ describe("first-run onboarding", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Install" }));
 
     expect(await within(card).findByRole("alert")).toHaveTextContent("Install failed: Download failed");
-    expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled();
+    await waitFor(() => expect(within(card).getByRole("button", { name: "Install" })).toBeEnabled());
   });
 });

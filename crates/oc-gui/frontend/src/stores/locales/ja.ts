@@ -1,3 +1,4 @@
+import { guideCopy } from "./guideCopy";
 import type { I18nKey } from "./en";
 import { jaCompletionAi } from "./jaCompletionAi";
 import { jaCompletionCore } from "./jaCompletionCore";
@@ -105,6 +106,7 @@ export const ja = {
   ...presetCopy["ja"],
   ...synthCopyLocales["ja"],
   ...toolResultCopy["ja"],
+  ...guideCopy["ja"],
   "onboarding.sound.title": "サウンドを確認",
   "onboarding.sound.body": "内蔵シンセの静かなフレーズを再生・停止します。プロジェクトの編集、APIキー、プラグインのダウンロードは不要です。",
   "onboarding.sound.play": "テスト音を再生",

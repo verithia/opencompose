@@ -1,8 +1,7 @@
 /**
  * The local content scan: one run of `local_content_scan` at a time, with the
- * progress it reports. The first-run guide starts it as soon as it opens, so
- * its scan page usually shows a finished result or a scan already under way;
- * the Folders page in Preferences reads and rescans the same result.
+ * progress it reports. The startup guide and the Folders page
+ * in Preferences share progress and results.
  */
 import { createSignal } from "solid-js";
 import { listen } from "@tauri-apps/api/event";

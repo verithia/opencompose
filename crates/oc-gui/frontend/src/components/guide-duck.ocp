@@ -1,0 +1,12 @@
+@preset low | source: soundfont, program: 33
+@preset kit | source: soundfont, program: 0
+@track "Rhythm"
+  @clip groove [1:1 - 2:1]
+    - kick | preset: kit, ch: 10, routes: [master, bass.fx(duck).sidechain1]
+      @0 C2 8th f
+      @2 C2 8th f
+    - bass | preset: low, routes: [bass]
+      C2 w mf
+@bus bass
+  effects:
+    - duck | compression: threshold=-24dB, ratio=4:1

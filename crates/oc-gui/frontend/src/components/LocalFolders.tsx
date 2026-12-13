@@ -31,6 +31,25 @@ export interface FolderRow {
   kind: FolderKind;
   folder: SearchedFolder;
   counts: string;
+  timeout?: string;
+  refusal?: string;
+}
+
+/** A sound folder is walked once for instruments and samples together. */
+function diagnostics({ unreadable = 0, refused = 0, refused_area }: SearchedFolder) {
+  let timeout: string | undefined;
+  let refusal: string | undefined;
+  if (unreadable > 0) {
+    timeout = unreadable === 1
+      ? i18n.t("folders.details.unreadableOne")
+      : i18n.t("folders.details.unreadable", { count: count(unreadable) });
+  }
+  if (refused > 0) {
+    refusal = refused === 1
+      ? i18n.t(refused_area ? "folders.details.refusedGuardedOne" : "folders.details.refusedOne")
+      : i18n.t(refused_area ? "folders.details.refusedGuarded" : "folders.details.refused", { count: count(refused) });
+  }
+  return { timeout, refusal };
 }
 
 /** Plugin folders, then sound folders, each with its localized counts. */
@@ -39,6 +58,7 @@ export function folderRows(summary: LocalContentSummary | null): FolderRow[] {
   const rows: FolderRow[] = summary.plugins.folders.map((folder) => ({
     kind: "plugins",
     folder,
+    ...diagnostics(folder),
     counts: i18n.t("onboarding.scan.folderPlugins", { count: count(folder.count) }),
   }));
   summary.instruments.folders.forEach((folder, index) => {
@@ -46,6 +66,7 @@ export function folderRows(summary: LocalContentSummary | null): FolderRow[] {
     rows.push({
       kind: "sounds",
       folder,
+      ...diagnostics(folder),
       counts: i18n.t("onboarding.scan.folderSounds", {
         instruments: count(folder.count),
         samples: count(samples),
@@ -95,12 +116,11 @@ export function useFolderEditing(options: { busy: () => boolean; onBusy: (busy: 
 
   const add = async (kind: FolderKind) => {
     if (options.busy()) return;
-    const chosen = await chooseFolder(kind);
-    if (!chosen) return;
     options.onBusy(true);
     setMessage(null);
     try {
-      await localScan.addFolder(kind, chosen);
+      const chosen = await chooseFolder(kind);
+      if (chosen) await localScan.addFolder(kind, chosen);
     } catch (cause) {
       setMessage(i18n.t("onboarding.local.failed", { error: folderErrorText(cause) }));
     } finally {

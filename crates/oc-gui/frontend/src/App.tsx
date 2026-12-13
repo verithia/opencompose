@@ -47,7 +47,7 @@ import { bytesText } from "./utils/bytesText";
 import { historyStorage } from "./stores/historyStorage";
 import { WorkspaceChooser, WorkspaceChooserDialog } from "./components/WorkspaceChooser";
 import { LanguagePrompt } from "./components/LanguagePrompt";
-import { Onboarding, Splash } from "./components/Onboarding";
+import { Onboarding, SetupInstallNotice, Splash } from "./components/Onboarding";
 import { TooltipLayer, useTooltip } from "./components/Tooltip";
 import { ContextMenuLayer } from "./components/ContextMenu";
 import { GainEnvelopeWindow } from "./components/GainEnvelopeWindow";
@@ -718,6 +718,8 @@ export default function App() {
       <Show when={startupChecked() && splashDone() && languageChosen() && onboardingStore.pending()}>
         <Onboarding onDone={() => onboardingStore.complete()} />
       </Show>
+
+      <Show when={!onboardingStore.pending()}><SetupInstallNotice /></Show>
 
       <Show when={!splashDone()}>
         <Splash />

@@ -24,8 +24,20 @@ function formatLine(kind: LocalContentKind): string {
 
 export function OnboardingScan(props: { busy: boolean; onBusy: (busy: boolean) => void }) {
   const summary = localScan.summary;
+  // The inventory flag is a snapshot. A normal scan joins a running pass,
+  // while a forced rescan would queue another full pass immediately after it.
+  const updateCounts = () => {
+    if (!props.busy && !localScan.running()) void localScan.start(!!summary() && !summary()?.scanning);
+  };
   const rows = createMemo(() => folderRows(summary()));
-  const listed = () => rows().filter(isListed);
+  const listed = createMemo(() => rows().filter(isListed));
+  const warnings = createMemo(() => listed().filter(row => row.refusal || row.timeout));
+  const folderLabel = () => {
+    const total = count(listed().length);
+    return warnings().length || listed().some(row => !row.folder.exists)
+      ? i18n.t("folders.total", { kind: i18n.t("preferences.page.folders"), count: total })
+      : i18n.t("onboarding.local.folders", { count: total });
+  };
   const absent = () => rows().length - listed().length;
   const editing = useFolderEditing({ busy: () => props.busy, onBusy: (busy) => props.onBusy(busy) });
 
@@ -34,7 +46,7 @@ export function OnboardingScan(props: { busy: boolean; onBusy: (busy: boolean) =
 
   return (
     <section class="onboarding-scan" aria-labelledby="onboarding-title">
-      <Show when={localScan.running() || !summary()}>
+      <Show when={localScan.running()}>
         <ScanPhases />
       </Show>
 
@@ -48,6 +60,23 @@ export function OnboardingScan(props: { busy: boolean; onBusy: (busy: boolean) =
       <Show when={summary()}>
         {(current) => (
           <>
+            <Show when={current().scanning && !localScan.running()}>
+              <p class="onboarding-body" role="status">{i18n.t("guide.scan.pending")}</p>
+            </Show>
+            <Show when={warnings().length > 0}>
+              <div class="guide-folder-warnings" role="status">
+                <strong>{i18n.t("guide.scan.partial")}</strong>
+                <ul>
+                  <For each={warnings()}>{row =>
+                    <li>
+                      <code class="selectable">{row.folder.path}</code>
+                      <Show when={row.refusal}><span>{row.refusal}</span></Show>
+                      <Show when={row.timeout}><span>{row.timeout}</span></Show>
+                    </li>
+                  }</For>
+                </ul>
+              </div>
+            </Show>
             <div class="onboarding-local-grid">
               <For each={KINDS}>
                 {(kind) => (
@@ -72,12 +101,13 @@ export function OnboardingScan(props: { busy: boolean; onBusy: (busy: boolean) =
             </div>
 
             <div class="onboarding-found">
+              <p class="onboarding-local-note">{i18n.t("guide.scroll")}</p>
               <For each={["plugins", "instruments"] as const}>
                 {(kind) => (
                   <Show when={current()[kind].items.length > 0}>
                     <details class="onboarding-fold" data-kind={kind}>
                       <summary>{i18n.t(`onboarding.scan.list.${kind}`, { count: count(current()[kind].total) })}</summary>
-                      <ul class="onboarding-found-list" aria-label={i18n.t(`onboarding.scan.${kind}`)}>
+                      <ul tabIndex={0} class="onboarding-found-list" aria-label={i18n.t(`onboarding.scan.${kind}`)}>
                         <For each={current()[kind].items}>
                           {(item: FoundItem) => (
                             <li classList={{ unreadable: !item.readable }} title={item.path}>
@@ -100,8 +130,8 @@ export function OnboardingScan(props: { busy: boolean; onBusy: (busy: boolean) =
                 )}
               </For>
               <details class="onboarding-fold" data-kind="folders">
-                <summary>{i18n.t("onboarding.local.folders", { count: count(listed().length) })}</summary>
-                <ul class="onboarding-folder-list">
+                <summary>{folderLabel()}</summary>
+                <ul tabIndex={0} aria-label={folderLabel()} class="onboarding-folder-list">
                   <For each={listed()}>
                     {(row) => (
                       <li classList={{ missing: !row.folder.exists }}>
@@ -109,7 +139,7 @@ export function OnboardingScan(props: { busy: boolean; onBusy: (busy: boolean) =
                           {i18n.t(row.kind === "plugins" ? "onboarding.scan.plugins" : "onboarding.scan.sounds")}
                         </span>
                         <code class="onboarding-folder-path" title={row.folder.path}>{row.folder.path}</code>
-                        <span class="onboarding-folder-count">{row.counts}</span>
+                        <span class="onboarding-folder-count">{row.folder.exists ? row.counts : i18n.t("folders.notFound")}</span>
                         <Show when={originBadge(row.folder.origin)}>
                           {(badge) => <span class="onboarding-badge">{badge()}</span>}
                         </Show>
@@ -152,9 +182,9 @@ export function OnboardingScan(props: { busy: boolean; onBusy: (busy: boolean) =
             type="button"
             class="onboarding-ghost"
             disabled={props.busy || localScan.running()}
-            onClick={() => void localScan.start(true)}
+            onClick={updateCounts}
           >
-            {i18n.t("onboarding.scan.again")}
+            {i18n.t(summary()?.scanning ? "guide.scan.update" : summary() ? "onboarding.scan.again" : "guide.scanNow")}
           </button>
         </div>
       </div>

@@ -42,7 +42,7 @@ export function HelpPage() {
         <div class="preferences-help-actions">
           <button type="button" class="toolbar-btn text-btn" onClick={() => void preferencesUi.requestClose(() => {
             preferencesUi.close();
-            onboardingStore.reset();
+            onboardingStore.reopen();
           })}>{i18n.t("preferences.help.gettingStarted")}</button>
           <button type="button" class="toolbar-btn text-btn" onClick={() => preferencesUi.openOn("audio")}>
             {i18n.t("preferences.page.audio")}

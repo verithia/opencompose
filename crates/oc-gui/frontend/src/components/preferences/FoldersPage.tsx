@@ -326,21 +326,11 @@ export function FoldersPage() {
                 <dt>{i18n.t("folders.details.contents")}</dt>
                 <dd>
                   {row().folder.exists ? row().counts : i18n.t("folders.notFound")}
-                  <Show when={(row().folder.unreadable ?? 0) > 0}>
-                    <span class="preferences-folder-unreadable">
-                      {(row().folder.unreadable ?? 0) === 1
-                        ? i18n.t("folders.details.unreadableOne")
-                        : i18n.t("folders.details.unreadable", { count: count(row().folder.unreadable ?? 0) })}
-                    </span>
+                  <Show when={row().timeout}>
+                    <span class="preferences-folder-unreadable">{row().timeout}</span>
                   </Show>
-                  <Show when={(row().folder.refused ?? 0) > 0}>
-                    <span class="preferences-folder-refused">
-                      {(row().folder.refused ?? 0) === 1
-                        ? i18n.t(row().folder.refused_area ? "folders.details.refusedGuardedOne" : "folders.details.refusedOne")
-                        : i18n.t(row().folder.refused_area ? "folders.details.refusedGuarded" : "folders.details.refused", {
-                          count: count(row().folder.refused ?? 0),
-                        })}
-                    </span>
+                  <Show when={row().refusal}>
+                    <span class="preferences-folder-refused">{row().refusal}</span>
                     <Show when={row().folder.refused_area}>
                       <button
                         type="button"
