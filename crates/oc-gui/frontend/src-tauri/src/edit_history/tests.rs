@@ -46,6 +46,37 @@ fn set_tempo(inner: &mut AppStateInner, tempo: f64) {
 const SOURCE: &str = "@project \"Song\"\n  tempo: 100\n";
 
 #[test]
+fn history_age_requires_a_marker_and_every_present_file_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_file(dir.path());
+    let stored = journal::Stored {
+        dir: journal::dir_for(&project),
+        marker: journal::Marker::new(&project, None),
+    };
+    stored.marker.write(&stored.dir).unwrap();
+    assert!(stored.touched().is_some());
+    let state = stored.dir.join("state.json");
+    std::fs::write(&state, "newest edit").unwrap();
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::TimedOut,
+    ] {
+        assert_eq!(
+            stored.touched_with(|path| {
+                if path == state {
+                    Err(kind.into())
+                } else {
+                    path.symlink_metadata()
+                }
+            }),
+            None
+        );
+    }
+    std::fs::remove_file(stored.dir.join("project.json")).unwrap();
+    assert_eq!(stored.touched(), None);
+}
+
+#[test]
 fn journal_appends_truncates_and_reopens_with_its_cursor_and_head() {
     let dir = tempfile::tempdir().unwrap();
     let path = project_file(dir.path());

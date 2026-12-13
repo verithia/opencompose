@@ -39,9 +39,11 @@ const WRONG_PROJECT: &str = "This copy belongs to a different project; it was no
 /// Why a previous-version file whose bytes do not parse cannot be restored.
 const BACKUP_UNREADABLE: &str = "The previous version cannot be read";
 
-/// Root of the recovery store for the running app. Tests set
-/// `OPENCOMPOSE_RECOVERY_DIR` so no test writes into the operator's home.
+/// Tests use the scratch profile even when they inherit a recovery override.
 pub fn app_root() -> PathBuf {
+    if cfg!(test) || oc_audio::private_fs::running_under_test() {
+        return private_fs::config_dir().join("recovery");
+    }
     std::env::var_os("OPENCOMPOSE_RECOVERY_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| private_fs::config_dir().join("recovery"))
@@ -111,10 +113,11 @@ fn resolved(path: &Path) -> PathBuf {
 
 /// The key a pre-identity build used: FNV-1a of the canonical path.
 fn legacy_key(path: &Path) -> String {
-    format!(
-        "{:016x}",
-        fnv1a(resolved(path).to_string_lossy().as_bytes())
-    )
+    legacy_key_resolved(&resolved(path))
+}
+
+fn legacy_key_resolved(path: &Path) -> String {
+    format!("{:016x}", fnv1a(path.to_string_lossy().as_bytes()))
 }
 
 fn session_key(session: &str) -> String {
@@ -434,7 +437,7 @@ fn copies_for(
             }
         }
     }
-    sweep_except(root, SystemTime::now(), &keys);
+    sweep_except(root, SystemTime::now(), &keys, Sweep::Listing);
     let stamp = file_stamp(project_path);
     let mut entries = Vec::new();
     for key in &keys {
@@ -558,34 +561,53 @@ fn entries_for(
     Ok(entries)
 }
 
-/// The newest modification time of a recovery directory's copies. `None` when
-/// the directory cannot be read, so the sweep keeps it rather than guess.
-fn newest_copy(directory: &Path) -> Option<SystemTime> {
-    let mut newest = std::fs::metadata(directory)
-        .and_then(|meta| meta.modified())
-        .ok();
-    for entry in std::fs::read_dir(directory).ok()?.filter_map(Result::ok) {
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            continue;
-        }
-        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
-            continue;
-        };
-        if newest.is_none_or(|current| modified > current) {
-            newest = Some(modified);
-        }
-    }
-    newest
+/// The override can point at a directory shared with unrelated files.
+/// Include both current keys and the legacy path, identity and untitled keys.
+fn recovery_key(key: &str) -> bool {
+    use crate::project_data::is_path_key;
+    key == LEGACY_UNTITLED_KEY
+        || is_path_key(key)
+        || key.strip_prefix("session-").is_some_and(is_path_key)
+        || key
+            .strip_prefix("id-")
+            .and_then(|id| id.split_once('-'))
+            .is_some_and(|(first, second)| is_path_key(first) && is_path_key(second))
 }
 
-/// Remove recovery directories no live project owns. A directory becomes a
-/// candidate once its newest copy is older than [`ORPHAN_AGE`]; it goes when
-/// its owner marker names a file that is gone (not one on a volume that is not
-/// mounted), or a file none of whose keys is this directory's. A directory
-/// without a marker (a legacy or crashed-session directory) goes on age
-/// alone. Returns the removed directories.
-pub fn sweep(root: &Path, now: SystemTime) -> Vec<PathBuf> {
-    sweep_except(root, now, &[])
+/// A directory is safe to sweep only if every entry is a recognized copy.
+fn newest_copy(directory: &Path) -> Option<SystemTime> {
+    let key = directory.file_name()?.to_str()?;
+    let meta = directory.symlink_metadata().ok()?;
+    if !meta.is_dir() || !recovery_key(key) {
+        return None;
+    }
+    let mut newest = meta.modified().ok()?;
+    let mut found = false;
+    for entry in std::fs::read_dir(directory).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_file()
+            || parse_file_name(entry.file_name().to_str()?)?.1 != key
+        {
+            return None;
+        }
+        found = true;
+        newest = newest.max(entry.metadata().ok()?.modified().ok()?);
+    }
+    found.then_some(newest)
+}
+
+enum Sweep {
+    Listing,
+    UnmarkedOnly,
+}
+
+/// Startup checks marked copies under the same lock as the owner's history.
+/// Its second pass must never remove a recovery skipped by that check.
+pub fn sweep_unmarked(root: &Path, now: SystemTime, open: Option<&Path>) {
+    let keep = open
+        .map(|path| candidate_keys(Some(path), ""))
+        .unwrap_or_default();
+    sweep_except(root, now, &keep, Sweep::UnmarkedOnly);
 }
 
 /// One directory of recovery copies, for the Storage page.
@@ -610,6 +632,9 @@ pub fn stored(root: &Path) -> Vec<StoredCopies> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| {
             let key = entry.file_name().to_str()?.to_owned();
+            if !recovery_key(&key) {
+                return None;
+            }
             let files = std::fs::read_dir(entry.path())
                 .map(|read| read.filter_map(Result::ok).count())
                 .unwrap_or(0);
@@ -625,9 +650,20 @@ pub fn stored(root: &Path) -> Vec<StoredCopies> {
 }
 
 /// Remove one directory of recovery copies and its owner marker.
-pub fn remove_stored(root: &Path, key: &str) -> Result<(), String> {
-    if key.is_empty() || key.contains(['/', '\\']) || key.starts_with('.') {
+pub fn remove_stored(
+    root: &Path,
+    key: &str,
+    owner: &Path,
+    sweep_time: Option<SystemTime>,
+) -> Result<(), String> {
+    if !recovery_key(key) {
         return Err("not a recovery directory".into());
+    }
+    if read_owner(root, key).as_deref() != Some(owner) {
+        return Err("Cannot confirm the owner of these recovery copies.".into());
+    }
+    if !eligible(&root.join(key), sweep_time) {
+        return Err("The recovery copies changed during cleanup.".into());
     }
     match std::fs::remove_dir_all(root.join(key)) {
         Ok(()) => {}
@@ -638,7 +674,32 @@ pub fn remove_stored(root: &Path, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn sweep_except(root: &Path, now: SystemTime, keep: &[String]) -> Vec<PathBuf> {
+/// A legacy identity can expire after a save. Compare it only against a
+/// confirmed regular file at the recorded location, using one metadata read.
+fn orphaned(owner: &Path, key: &str) -> bool {
+    let meta = match owner.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return crate::project_data::is_gone(owner);
+        }
+        Err(_) => return false,
+    };
+    if !meta.is_file() || owner.canonicalize().as_deref().ok() != Some(owner) {
+        return false;
+    }
+    if key.starts_with("id-") {
+        return identity_of(&meta).is_some_and(|id| id != key);
+    }
+    key != crate::project_data::canonical_key(owner) && key != legacy_key_resolved(owner)
+}
+
+fn eligible(directory: &Path, sweep_time: Option<SystemTime>) -> bool {
+    newest_copy(directory).is_some_and(|newest| {
+        sweep_time.is_none_or(|now| now.duration_since(newest).unwrap_or_default() >= ORPHAN_AGE)
+    })
+}
+
+fn sweep_except(root: &Path, now: SystemTime, keep: &[String], mode: Sweep) -> Vec<PathBuf> {
     let Ok(read_dir) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -653,21 +714,39 @@ fn sweep_except(root: &Path, now: SystemTime, keep: &[String]) -> Vec<PathBuf> {
         if keep.contains(&key) {
             continue;
         }
-        let Some(newest) = newest_copy(&entry.path()) else {
-            continue;
-        };
-        if now.duration_since(newest).unwrap_or_default() < ORPHAN_AGE {
+        if !eligible(&entry.path(), Some(now)) {
             continue;
         }
-        let orphan = match read_owner(root, &key) {
-            // A live project keeps its path-key directory and the ones earlier
-            // builds wrote for it.
-            Some(owner) if owner.exists() => !candidate_keys(Some(&owner), "").contains(&key),
-            // A file on a volume that is not mounted keeps its copies.
-            Some(owner) => crate::project_data::is_gone(&owner),
-            None => true,
+        let _guard = match read_owner(root, &key) {
+            Some(_) if matches!(mode, Sweep::UnmarkedOnly) => continue,
+            Some(owner) => {
+                let Ok(lock) = crate::process_lock::CleanupLock::for_key(
+                    &crate::project_data::path_key(&owner),
+                ) else {
+                    continue;
+                };
+                if read_owner(root, &key).as_ref() != Some(&owner) || !orphaned(&owner, &key) {
+                    continue;
+                }
+                Some(lock)
+            }
+            None => {
+                // A saved project can have copies but no readable marker.
+                let lock = if crate::project_data::is_path_key(&key) {
+                    let Ok(lock) = crate::process_lock::CleanupLock::for_key(&key) else {
+                        continue;
+                    };
+                    Some(lock)
+                } else {
+                    None
+                };
+                if !crate::project_data::is_gone(&owner_path(root, &key)) {
+                    continue;
+                }
+                lock
+            }
         };
-        if orphan && std::fs::remove_dir_all(entry.path()).is_ok() {
+        if eligible(&entry.path(), Some(now)) && std::fs::remove_dir_all(entry.path()).is_ok() {
             let _ = std::fs::remove_file(owner_path(root, &key));
             removed.push(entry.path());
         }
@@ -1118,6 +1197,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn sweep(root: &Path, now: SystemTime) -> Vec<PathBuf> {
+        sweep_except(root, now, &[], Sweep::Listing)
+    }
 
     struct Fixture(PathBuf);
 
@@ -2139,6 +2222,108 @@ mod tests {
         let later = SystemTime::now() + ORPHAN_AGE + Duration::from_secs(60);
         assert!(sweep(&fixture.0, later).is_empty());
         assert!(Path::new(&entry.path).exists());
+    }
+
+    #[test]
+    fn an_open_project_protects_even_copies_without_a_marker() {
+        let fixture = Fixture::new();
+        let (path, _, source) = fixture.project("held");
+        let copy = write_copy(&fixture.0, Some(&path), None, "", &source, 1).unwrap();
+        let key = copy_key(Some(&path), "");
+        std::fs::remove_file(owner_path(&fixture.0, &key)).unwrap();
+        let guard = crate::process_lock::ProcessLock::project(&path).unwrap();
+        let later = SystemTime::now() + ORPHAN_AGE + Duration::from_secs(60);
+        sweep_unmarked(&fixture.0, later, None);
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), source);
+        drop(guard);
+        sweep_unmarked(&fixture.0, later, None);
+        assert!(!Path::new(&copy.path).exists());
+    }
+
+    #[test]
+    fn listing_keeps_recovery_copies_while_the_owner_is_locked() {
+        let fixture = Fixture::new();
+        let (path, _, source) = fixture.project("held");
+        let copy = write_copy(&fixture.0, Some(&path), None, "", &source, 1).unwrap();
+        let lock = crate::project_data::project_lock_path(&path);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let foreign = private_fs::lock(
+            &lock,
+            private_fs::LockMode::Exclusive,
+            private_fs::LockWait::NoWait,
+        )
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let later = SystemTime::now() + ORPHAN_AGE + Duration::from_secs(60);
+        assert!(sweep(&fixture.0, later).is_empty());
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), source);
+        drop(foreign);
+        assert_eq!(sweep(&fixture.0, later).len(), 1);
+        assert!(!Path::new(&copy.path).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_replacing_the_owner_keeps_the_original_copies() {
+        let fixture = Fixture::new();
+        let (path, _, source) = fixture.project("before");
+        let (other, _, _) = fixture.project("after");
+        let copy = write_copy(&fixture.0, Some(&path), None, "", &source, 1).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(other, &path).unwrap();
+        let later = SystemTime::now() + ORPHAN_AGE + Duration::from_secs(60);
+        assert!(sweep(&fixture.0, later).is_empty());
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), source);
+    }
+
+    #[test]
+    fn an_unreadable_owner_marker_keeps_old_recovery_copies() {
+        let fixture = Fixture::new();
+        let (path, _, source) = fixture.project("marker");
+        let key = copy_key(Some(&path), "");
+        let directory = fixture.0.join(&key);
+        std::fs::create_dir_all(&directory).unwrap();
+        let copy = directory.join(file_name(1_000, &key));
+        std::fs::write(&copy, &source).unwrap();
+        let marker = owner_path(&fixture.0, &key);
+        std::fs::write(&marker, [0xff]).unwrap();
+        let later = SystemTime::now() + ORPHAN_AGE + Duration::from_secs(60);
+        assert!(sweep(&fixture.0, later).is_empty());
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), source);
+        assert_eq!(std::fs::read(&marker).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn cleanup_only_removes_directories_containing_its_own_copies() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let later = SystemTime::now() + ORPHAN_AGE + Duration::from_secs(60);
+        let (path, _, source) = fixture.project("mixed");
+        let copy = write_copy(root, Some(&path), None, "", &source, 1).unwrap();
+        let key = copy_key(Some(&path), "");
+        std::fs::remove_file(path).unwrap();
+        let foreign = root.join("recordings");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join(file_name(1, "recordings")), "session").unwrap();
+        let nested = root.join(session_key("draft"));
+        std::fs::create_dir_all(nested.join("audio")).unwrap();
+        std::fs::write(nested.join(file_name(1, &session_key("draft"))), "draft").unwrap();
+        std::fs::write(nested.join("audio/live.wav"), "take").unwrap();
+        let extra = root.join(&key).join("notes.txt");
+        std::fs::write(&extra, "arrangement").unwrap();
+        let owner = read_owner(root, &key).unwrap();
+        assert!(remove_stored(root, &key, &owner, Some(later)).is_err());
+        sweep_unmarked(root, later, None);
+        assert!(sweep(root, later).is_empty());
+        assert_eq!(std::fs::read_to_string(&extra).unwrap(), "arrangement");
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), source);
+        assert_eq!(
+            std::fs::read_to_string(nested.join("audio/live.wav")).unwrap(),
+            "take"
+        );
+        assert!(foreign.join(file_name(1, "recordings")).exists());
+        std::fs::remove_file(&extra).unwrap();
+        assert_eq!(sweep(root, later), vec![root.join(key)]);
     }
 
     #[test]

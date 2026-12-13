@@ -47,7 +47,10 @@ pub fn canonical_path(path: &Path) -> PathBuf {
 
 /// The path key of a project file or a workspace folder.
 pub fn path_key(path: &Path) -> String {
-    let canonical = canonical_path(path);
+    canonical_key(&canonical_path(path))
+}
+
+pub(crate) fn canonical_key(canonical: &Path) -> String {
     let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
     digest[..8]
         .iter()
@@ -63,7 +66,11 @@ pub fn locks_root() -> PathBuf {
 
 /// The lock file that keeps one project open in one process.
 pub fn project_lock_path(project: &Path) -> PathBuf {
-    locks_root().join(format!("project-{}.lock", path_key(project)))
+    project_lock_for_key(&path_key(project))
+}
+
+pub(crate) fn project_lock_for_key(key: &str) -> PathBuf {
+    locks_root().join(format!("project-{key}.lock"))
 }
 
 /// Whether `name` has the shape of a path key.
@@ -99,20 +106,22 @@ pub fn content_sha256_bytes(bytes: &[u8]) -> Option<String> {
     Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
-/// Whether the file at `path` is gone, rather than out of reach. A file on a
-/// volume that is not mounted is out of reach: the nearest folder that still
-/// exists is then a volume root or the folder volumes mount under, and data
-/// for it is kept.
+/// Only a chain of missing entries below a reachable directory establishes
+/// deletion. A dangling link can point to a temporarily unavailable volume.
 pub fn is_gone(path: &Path) -> bool {
-    if path.exists() {
-        return false;
-    }
-    let mut nearest = path.parent();
-    while let Some(dir) = nearest {
-        if dir.exists() {
-            return !is_mount_parent(dir);
+    is_gone_with(path, Path::symlink_metadata)
+}
+
+fn is_gone_with(
+    path: &Path,
+    inspect: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> bool {
+    for entry in path.ancestors() {
+        match inspect(entry) {
+            Ok(meta) => return entry != path && meta.is_dir() && !is_mount_parent(entry),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
         }
-        nearest = dir.parent();
     }
     false
 }
@@ -121,12 +130,20 @@ fn is_mount_parent(dir: &Path) -> bool {
     if dir.parent().is_none() {
         return true;
     }
-    let text = dir.to_string_lossy();
-    let parent = dir
-        .parent()
-        .map(|parent| parent.to_string_lossy().into_owned());
-    matches!(text.as_ref(), "/Volumes" | "/media" | "/mnt" | "/run/media")
-        || matches!(parent.as_deref(), Some("/media" | "/run/media"))
+    // Linux desktop mounts can leave both the user and volume directories
+    // behind. The runtime media directory itself can also disappear.
+    dir == Path::new("/run")
+        || [
+            ("/Volumes", 1),
+            ("/mnt", 1),
+            ("/media", 2),
+            ("/run/media", 2),
+        ]
+        .iter()
+        .any(|(root, depth)| {
+            dir.strip_prefix(root)
+                .is_ok_and(|tail| tail.components().count() <= *depth)
+        })
 }
 
 /// Total size of the files under `dir`, recursively; 0 when it is missing.
@@ -165,8 +182,69 @@ mod tests {
         assert!(is_gone(&dir.path().join("deleted/folder/song.ocp")));
         std::fs::write(&file, "x").unwrap();
         assert!(!is_gone(&file));
-        assert!(!is_gone(Path::new("/Volumes/NotMounted-oc-test/song.ocp")));
-        assert!(!is_gone(Path::new("/mnt/not-mounted-oc-test/song.ocp")));
+        for mount in [
+            Path::new("/Volumes"),
+            Path::new("/mnt"),
+            Path::new("/media/listener"),
+            Path::new("/run/media/listener"),
+        ] {
+            let volume = mount.join("offline");
+            let project = volume.join("song.ocp");
+            // A mount point can remain as an empty directory after unmount.
+            for nearest in volume.ancestors() {
+                assert!(!is_gone_with(&project, |entry| {
+                    if entry == nearest {
+                        dir.path().metadata()
+                    } else {
+                        Err(std::io::ErrorKind::NotFound.into())
+                    }
+                }));
+            }
+            let library = volume.join("library");
+            assert!(is_gone_with(&library.join("song.ocp"), |entry| {
+                if entry == library {
+                    dir.path().metadata()
+                } else {
+                    Err(std::io::ErrorKind::NotFound.into())
+                }
+            }));
+        }
+    }
+
+    #[test]
+    fn an_unreachable_project_or_ancestor_keeps_its_data() {
+        use std::io::ErrorKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("library");
+        let project = folder.join("song.ocp");
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::TimedOut,
+            ErrorKind::Interrupted,
+        ] {
+            for blocked in [&project, &folder] {
+                let gone = is_gone_with(&project, |entry| {
+                    if entry == blocked {
+                        Err(kind.into())
+                    } else {
+                        entry.symlink_metadata()
+                    }
+                });
+                assert!(!gone, "{blocked:?} returned {kind:?}");
+            }
+        }
+        assert!(is_gone(&project));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_keeps_its_own_data_and_its_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("library");
+        std::os::unix::fs::symlink(dir.path().join("offline"), &link).unwrap();
+        assert!(!is_gone(&link));
+        assert!(!is_gone(&link.join("song.ocp")));
     }
 
     #[test]

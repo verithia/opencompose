@@ -57,6 +57,38 @@ pub struct ProcessLock {
     _shared: Option<Box<ProcessLock>>,
 }
 
+/// Cleanup must never share a live project's lock, even in the same process.
+/// Separate file descriptions also prevent an open while removal is underway.
+pub(crate) struct CleanupLock {
+    _shared: File,
+    _local: File,
+}
+
+impl CleanupLock {
+    pub(crate) fn for_key(key: &str) -> Result<Self, LockError> {
+        if !crate::project_data::is_path_key(key) {
+            return Err(LockError::Io(io::ErrorKind::InvalidInput.into()));
+        }
+        let shared = ProcessLock::checked_shared_path(key, &ProcessLock::account_data()?)?;
+        Ok(Self {
+            _shared: lock_file(&shared)?,
+            _local: lock_file(&crate::project_data::project_lock_for_key(key))?,
+        })
+    }
+}
+
+fn lock_file(path: &Path) -> Result<File, LockError> {
+    if let Some(parent) = path.parent() {
+        crate::private_fs::ensure_dir(parent).map_err(LockError::Io)?;
+    }
+    crate::private_fs::lock(path, LockMode::Exclusive, LockWait::NoWait).map_err(
+        |error| match error.kind() {
+            io::ErrorKind::WouldBlock => LockError::InUse,
+            _ => LockError::Io(error),
+        },
+    )
+}
+
 impl ProcessLock {
     /// Open and exclusively lock `path`, without waiting.
     ///
@@ -100,12 +132,9 @@ impl ProcessLock {
     }
 
     fn project_in(project: &Path, account: &Path) -> Result<Self, LockError> {
-        let local = crate::project_data::project_lock_path(project);
-        let shared = Self::shared_project_path(project, account);
-        let parent = shared.parent().expect("lock has an account directory");
-        if parent.symlink_metadata().is_ok_and(|entry| !entry.is_dir()) {
-            return Err(LockError::Io(io::ErrorKind::PermissionDenied.into()));
-        }
+        let key = crate::project_data::path_key(project);
+        let local = crate::project_data::project_lock_for_key(&key);
+        let shared = Self::checked_shared_path(&key, account)?;
         let guard = Self::acquire(&shared)?;
         let mut lock = Self::acquire(local)?;
         lock._shared = Some(Box::new(guard));
@@ -116,9 +145,17 @@ impl ProcessLock {
         account.join("OpenCompose-project-locks")
     }
 
+    fn checked_shared_path(key: &str, account: &Path) -> Result<PathBuf, LockError> {
+        let parent = Self::shared_directory(account);
+        if parent.symlink_metadata().is_ok_and(|entry| !entry.is_dir()) {
+            return Err(LockError::Io(io::ErrorKind::PermissionDenied.into()));
+        }
+        Ok(parent.join(format!("{key}.lock")))
+    }
+
+    #[cfg(test)]
     fn shared_project_path(project: &Path, account: &Path) -> PathBuf {
-        Self::shared_directory(account)
-            .join(format!("{}.lock", crate::project_data::path_key(project)))
+        Self::checked_shared_path(&crate::project_data::path_key(project), account).unwrap()
     }
 
     /// Distinguish closing and reopening the same project or conversation.
@@ -140,15 +177,7 @@ impl ProcessLock {
                 _shared: None,
             });
         }
-        if let Some(parent) = path.parent() {
-            crate::private_fs::ensure_dir(parent).map_err(LockError::Io)?;
-        }
-        let file = crate::private_fs::lock(&path, LockMode::Exclusive, LockWait::NoWait).map_err(
-            |error| match error.kind() {
-                io::ErrorKind::WouldBlock => LockError::InUse,
-                _ => LockError::Io(error),
-            },
-        )?;
+        let file = lock_file(&path)?;
         held.insert(
             path.clone(),
             Held {

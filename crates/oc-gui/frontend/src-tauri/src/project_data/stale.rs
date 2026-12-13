@@ -62,6 +62,12 @@ fn ms(time: Option<SystemTime>) -> Option<u64> {
         .map(|duration| duration.as_millis() as u64)
 }
 
+fn past_retention(now: SystemTime, touched: Option<SystemTime>) -> bool {
+    touched
+        .and_then(|time| now.duration_since(time).ok())
+        .is_some_and(|age| age >= STALE_AFTER)
+}
+
 struct Found {
     kind: DataKind,
     key: String,
@@ -81,9 +87,6 @@ fn item(found: Found, now: SystemTime) -> DataItem {
         touched,
     } = found;
     let gone = path.as_deref().is_some_and(super::is_gone);
-    let idle = touched
-        .and_then(|touched| now.duration_since(touched).ok())
-        .unwrap_or_default();
     DataItem {
         kind,
         key,
@@ -92,7 +95,7 @@ fn item(found: Found, now: SystemTime) -> DataItem {
         count,
         touched_ms: ms(touched),
         gone,
-        due: gone && idle >= STALE_AFTER,
+        due: gone && past_retention(now, touched),
     }
 }
 
@@ -136,6 +139,10 @@ impl From<DataRemoveError> for String {
 
 /// Every item of project data the app keeps, gone or not.
 pub fn inventory(now: SystemTime) -> Vec<DataItem> {
+    inventory_in(now, &crate::autosave::app_root())
+}
+
+fn inventory_in(now: SystemTime, recovery: &Path) -> Vec<DataItem> {
     let mut items = Vec::new();
     for stored in journal::list() {
         let key = stored
@@ -168,7 +175,7 @@ pub fn inventory(now: SystemTime) -> Vec<DataItem> {
             now,
         ));
     }
-    for copies in crate::autosave::stored(&crate::autosave::app_root()) {
+    for copies in crate::autosave::stored(recovery) {
         items.push(item(
             Found {
                 kind: DataKind::Recovery,
@@ -217,7 +224,7 @@ pub fn remove(
     {
         return Err(DataRemoveError::Open);
     }
-    remove_item(&found, busy)?;
+    remove_item(&found, busy, &crate::autosave::app_root(), None)?;
     Ok(found.bytes)
 }
 
@@ -226,7 +233,7 @@ pub fn remove(
 /// its own store.
 fn project_guard(
     item: &DataItem,
-) -> Result<Option<crate::process_lock::ProcessLock>, DataRemoveError> {
+) -> Result<Option<crate::process_lock::CleanupLock>, DataRemoveError> {
     let path = match item.kind {
         DataKind::History | DataKind::Note | DataKind::Recovery => item.path.as_deref(),
         DataKind::Conversations => None,
@@ -234,7 +241,7 @@ fn project_guard(
     let Some(path) = path else {
         return Ok(None);
     };
-    match crate::process_lock::ProcessLock::acquire(super::project_lock_path(Path::new(path))) {
+    match crate::process_lock::CleanupLock::for_key(&super::path_key(Path::new(path))) {
         Ok(lock) => Ok(Some(lock)),
         Err(error) if error.is_in_use() => Err(DataRemoveError::InUse),
         Err(error) => Err(DataRemoveError::Store(format!(
@@ -243,8 +250,29 @@ fn project_guard(
     }
 }
 
-fn remove_item(item: &DataItem, busy: &dyn Fn(&str) -> bool) -> Result<(), DataRemoveError> {
+fn remove_item(
+    item: &DataItem,
+    busy: &dyn Fn(&str) -> bool,
+    recovery: &Path,
+    sweep_time: Option<SystemTime>,
+) -> Result<(), DataRemoveError> {
     let _lock = project_guard(item)?;
+    // The owner can reappear or become inaccessible while inventory runs.
+    let owner = item
+        .path
+        .as_deref()
+        .map(Path::new)
+        .ok_or(DataRemoveError::NotGone)?;
+    if !super::is_gone(owner) {
+        return Err(DataRemoveError::NotGone);
+    }
+    // Another writer can finish and release its lock between inventory and
+    // cleanup. Inspect its current marker and age while holding the store lock.
+    let still_eligible = |path: Option<&Path>, touched| {
+        path == Some(owner)
+            && sweep_time.is_none_or(|now| past_retention(now, touched))
+            && super::is_gone(owner)
+    };
     match item.kind {
         DataKind::History => {
             if !super::is_path_key(&item.key) {
@@ -259,28 +287,44 @@ fn remove_item(item: &DataItem, busy: &dyn Fn(&str) -> bool) -> Result<(), DataR
                         .is_some_and(|name| name == item.key.as_str())
                 })
                 .ok_or(DataRemoveError::NotFound)?;
+            if !still_eligible(Some(&stored.marker.path), stored.touched()) {
+                return Err(DataRemoveError::NotGone);
+            }
             stored.remove().map_err(|error| {
                 DataRemoveError::Store(format!("cannot remove the history: {error}"))
             })
         }
-        DataKind::Note => project_instructions::Store::config()
-            .remove_key(&item.key)
-            .map_err(DataRemoveError::Store),
+        DataKind::Note => {
+            let store = project_instructions::Store::config();
+            let note = store
+                .notes()
+                .into_iter()
+                .find(|note| note.key == item.key)
+                .ok_or(DataRemoveError::NotFound)?;
+            if !still_eligible(note.path.as_deref(), note.modified) {
+                return Err(DataRemoveError::NotGone);
+            }
+            store.remove_key(&item.key).map_err(DataRemoveError::Store)
+        }
         DataKind::Recovery => {
-            crate::autosave::remove_stored(&crate::autosave::app_root(), &item.key)
+            crate::autosave::remove_stored(recovery, &item.key, owner, sweep_time)
                 .map_err(DataRemoveError::Store)
         }
         DataKind::Conversations => sessions::Store::config()
-            .remove_workspace_guarded(&item.key, &|id| {
-                if busy(id) {
-                    Err(sessions::SessionError::new(
-                        sessions::SessionErrorKind::Busy,
-                        "A turn is running in one of these conversations.",
-                    ))
-                } else {
-                    Ok(())
-                }
-            })
+            .remove_workspace_guarded(
+                &item.key,
+                &|id| {
+                    if busy(id) {
+                        Err(sessions::SessionError::new(
+                            sessions::SessionErrorKind::Busy,
+                            "A turn is running in one of these conversations.",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+                &|workspace| still_eligible(workspace.path.as_deref(), workspace.touched),
+            )
             .map(|_| ())
             .map_err(|error| DataRemoveError::Store(error.message)),
     }
@@ -288,9 +332,18 @@ fn remove_item(item: &DataItem, busy: &dyn Fn(&str) -> bool) -> Result<(), DataR
 
 /// Remove every due item except the open project's. Answers what went.
 pub fn sweep(now: SystemTime, open: Option<&Path>, busy: &dyn Fn(&str) -> bool) -> Vec<DataItem> {
+    sweep_in(now, open, busy, &crate::autosave::app_root())
+}
+
+fn sweep_in(
+    now: SystemTime,
+    open: Option<&Path>,
+    busy: &dyn Fn(&str) -> bool,
+    recovery: &Path,
+) -> Vec<DataItem> {
     let open = open.map(super::canonical_path);
     let mut removed = Vec::new();
-    for item in inventory(now) {
+    for item in inventory_in(now, recovery) {
         if !item.due {
             continue;
         }
@@ -299,13 +352,13 @@ pub fn sweep(now: SystemTime, open: Option<&Path>, busy: &dyn Fn(&str) -> bool) 
         {
             continue;
         }
-        match remove_item(&item, busy) {
+        match remove_item(&item, busy, recovery, Some(now)) {
             Ok(()) => removed.push(item),
             Err(error) => log::warn!("[project data] stale {:?} {}: {error}", item.kind, item.key),
         }
     }
     // Recovery directories without a marker go on age alone.
-    crate::autosave::sweep(&crate::autosave::app_root(), now);
+    crate::autosave::sweep_unmarked(recovery, now, open.as_deref());
     removed
 }
 
@@ -473,6 +526,172 @@ mod tests {
         );
         assert!(remove(DataKind::History, &key, None, &|_| false).is_ok());
         assert!(!journal::dir_for(&project).exists());
+    }
+
+    #[test]
+    fn a_project_restored_after_inventory_keeps_its_history() {
+        let roots = roots();
+        let project = roots.folder.join("restored.ocp");
+        history_for(&project);
+        let key = super::super::path_key(&project);
+        let item = inventory(SystemTime::now() + STALE_AFTER + DAY)
+            .into_iter()
+            .find(|item| item.kind == DataKind::History && item.key == key)
+            .unwrap();
+        assert!(item.due);
+        std::fs::write(&project, "restored").unwrap();
+        assert!(matches!(
+            remove_item(&item, &|_| false, &roots.folder, None),
+            Err(DataRemoveError::NotGone)
+        ));
+        assert!(journal::dir_for(&project).exists());
+    }
+
+    #[test]
+    fn history_cleanup_rechecks_the_marker_and_timestamps_under_lock() {
+        let roots = roots();
+        let project = roots.folder.join("lost.ocp");
+        history_for(&project);
+        let dir = journal::dir_for(&project);
+        let later = SystemTime::now() + STALE_AFTER + DAY;
+        let item = inventory_in(later, &roots.folder)
+            .into_iter()
+            .find(|item| item.kind == DataKind::History && item.due)
+            .unwrap();
+        let clean = || remove_item(&item, &|_| false, &roots.folder, Some(later));
+        let state = dir.join("state.json");
+        std::fs::create_dir(&state).unwrap();
+        assert!(clean().is_err());
+        std::fs::remove_dir(&state).unwrap();
+        std::fs::write(dir.join("project.json"), [0xff]).unwrap();
+        assert!(clean().is_err());
+        assert!(dir.exists());
+        history_for(&project);
+        clean().unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn data_updated_after_inventory_survives_automatic_cleanup() {
+        let roots = roots();
+        let project = roots.folder.join("score.ocp");
+        std::fs::write(&project, "saved").unwrap();
+        history_for(&project);
+        let marker = std::fs::read_dir(journal::dir_for(&project))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let notes = project_instructions::Store::config();
+        notes.save(&project, "new idea").unwrap();
+        let note = notes
+            .root()
+            .join(format!("{}.md", super::super::path_key(&project)));
+        let sessions = sessions::Store::config();
+        let session = sessions
+            .create(Some(&roots.folder), Some(&project), None, None)
+            .unwrap();
+        let session_dir = sessions.find(&session.id).unwrap().0;
+        let meta = session_dir.join(sessions::META_FILE);
+        std::fs::write(session_dir.join(sessions::MESSAGES_FILE), "").unwrap();
+        std::fs::remove_dir_all(&roots.folder).unwrap();
+        let recovery = roots._dir.path().join("recovery");
+        let later = SystemTime::now() + STALE_AFTER + DAY;
+        let pending = inventory_in(later, &recovery);
+        assert_eq!(pending.len(), 3);
+        assert!(pending.iter().all(|item| item.due));
+        for file in [&marker, &note, &meta] {
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(later - DAY)
+                .unwrap();
+        }
+        for item in pending {
+            assert!(remove_item(&item, &|_| false, &recovery, Some(later)).is_err());
+        }
+        assert!(marker.exists() && note.exists() && meta.exists());
+        assert!(inventory_in(later, &recovery).iter().all(|item| !item.due));
+    }
+
+    #[test]
+    fn both_startup_passes_keep_open_or_locked_recovery_copies() {
+        let roots = roots();
+        let recovery = roots.folder.join("recovery");
+        let project = roots.folder.join("held.ocp");
+        std::fs::write(&project, "saved").unwrap();
+        let copy =
+            crate::autosave::write_copy(&recovery, Some(&project), None, "", "edits", 1).unwrap();
+        let later = SystemTime::now() + STALE_AFTER + DAY;
+        let lock = super::super::project_lock_path(&project);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::remove_file(&project).unwrap();
+
+        assert!(sweep_in(later, Some(&project), &|_| false, &recovery).is_empty());
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), "edits");
+        let foreign = crate::private_fs::lock(
+            &lock,
+            crate::private_fs::LockMode::Exclusive,
+            crate::private_fs::LockWait::NoWait,
+        )
+        .unwrap();
+        assert!(sweep_in(later, None, &|_| false, &recovery).is_empty());
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), "edits");
+        drop(foreign);
+
+        let removed = sweep_in(later, None, &|_| false, &recovery);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].kind, DataKind::Recovery);
+        assert!(!Path::new(&copy.path).exists());
+    }
+
+    #[test]
+    fn a_fresh_copy_after_inventory_survives_automatic_cleanup() {
+        let roots = roots();
+        let recovery = roots.folder.join("recovery");
+        let project = roots.folder.join("lost.ocp");
+        std::fs::write(&project, "saved").unwrap();
+        let copy =
+            crate::autosave::write_copy(&recovery, Some(&project), None, "", "edits", 1).unwrap();
+        std::fs::remove_file(&project).unwrap();
+        let later = SystemTime::now() + STALE_AFTER + DAY;
+        let item = inventory_in(later, &recovery)
+            .into_iter()
+            .find(|item| item.kind == DataKind::Recovery)
+            .unwrap();
+        assert!(item.due);
+        std::fs::File::options()
+            .write(true)
+            .open(&copy.path)
+            .unwrap()
+            .set_modified(later - DAY)
+            .unwrap();
+        assert!(remove_item(&item, &|_| false, &recovery, Some(later)).is_err());
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), "edits");
+    }
+
+    #[test]
+    fn an_unreadable_marker_after_inventory_keeps_the_recovery() {
+        let roots = roots();
+        let recovery = roots.folder.join("recovery");
+        let project = roots.folder.join("lost.ocp");
+        std::fs::write(&project, "saved").unwrap();
+        let copy =
+            crate::autosave::write_copy(&recovery, Some(&project), None, "", "edits", 1).unwrap();
+        std::fs::remove_file(&project).unwrap();
+        let later = SystemTime::now() + STALE_AFTER + DAY;
+        let item = inventory_in(later, &recovery)
+            .into_iter()
+            .find(|item| item.kind == DataKind::Recovery)
+            .unwrap();
+        assert!(item.due);
+        let marker = recovery.join(format!("{}.owner", item.key));
+        std::fs::write(marker, [0xff]).unwrap();
+        assert!(remove_item(&item, &|_| false, &recovery, Some(later)).is_err());
+        assert!(sweep_in(later, None, &|_| false, &recovery).is_empty());
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), "edits");
     }
 
     #[test]
