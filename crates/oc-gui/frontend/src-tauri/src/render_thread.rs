@@ -656,8 +656,11 @@ impl StreamingPlayback {
     fn mark_project_loaded(&self) {
         // Serialize publication with enqueue so an older load cannot finish
         // a newer request while the worker still has it in the queue.
-        let report = self.worker_report.lock().unwrap();
+        let mut report = self.worker_report.lock().unwrap();
         if report.queued == 0 {
+            // A mixer or chain edit can rebuild a discarded graph without
+            // a ProjectChanged command. The interrupted run remains separate.
+            report.error = None;
             self.project_loaded.store(true, Ordering::Release);
         }
     }
@@ -1074,6 +1077,14 @@ impl RenderThreadHandle {
     pub(crate) fn poll_transport_error(&self, pending_play: Option<u64>) -> Option<String> {
         let mut report = self.playback.worker_report.lock().unwrap();
         if report.error.is_some() || !self.playback.project_loaded.load(Ordering::Acquire) {
+            // A queued edit may recover the graph before the worker reaches
+            // this Play. A rejected Play still reports the fault after its ack.
+            if let Some(request) = pending_play
+                && report.interrupted.is_some()
+                && self.playback.position_applied.load(Ordering::Acquire) < request
+            {
+                return None;
+            }
             return report.load_error();
         }
         // The transport retains the status until the next manual action.
@@ -3527,6 +3538,15 @@ fn seek_or_fail(state: &mut RenderState, playback: &StreamingPlayback, frame: u6
 
 /// Drop all playable state after a load failure and publish the reason.
 fn fail_playback(state: &mut RenderState, playback: &StreamingPlayback, error: String) {
+    discard_failed_graph(state, playback, error, None);
+}
+
+fn discard_failed_graph(
+    state: &mut RenderState,
+    playback: &StreamingPlayback,
+    error: String,
+    interrupted_run: Option<u64>,
+) {
     let meter_hub = state.meter_hub.take();
     let block_workers = state.block_workers.take();
     let instantiations = Arc::clone(&state.instrument_instantiations);
@@ -3553,7 +3573,13 @@ fn fail_playback(state: &mut RenderState, playback: &StreamingPlayback, error: S
     playback.active_sources.store(0, Ordering::Release);
     playback.meters.clear();
     playback.meters.set_unavailable(error.clone());
-    playback.worker_report.lock().unwrap().error = Some(error);
+    // A transport poll must see the failure and its run identity together.
+    let mut report = playback.worker_report.lock().unwrap();
+    report.interrupted = interrupted_run.map(|run| InterruptedRun {
+        run,
+        reason: error.clone(),
+    });
+    report.error = Some(error);
     invalidate_playback_buffer(playback);
 }
 
@@ -3731,16 +3757,13 @@ fn render_loop(
             // A failed seek already invalidates the graph and ring. The
             // dequeued command still needs dispatch and acknowledgement.
             if state.playing && !state.warm_fill && state.seek_target.is_none() {
-                if seek_or_fail(&mut state, &playback, playback.audible_frames()) {
+                if let Err(error) = state.seek_to(playback.audible_frames()) {
+                    let run = playback.play_applied.load(Ordering::Acquire);
+                    discard_failed_graph(&mut state, &playback, error, Some(run));
+                } else {
                     state.ring_prefilled = false;
                     // Flush the previous generation before this one is written.
                     invalidate_playback_buffer(&playback);
-                } else {
-                    let mut report = playback.worker_report.lock().unwrap();
-                    report.interrupted = report.error.clone().map(|reason| InterruptedRun {
-                        run: playback.play_applied.load(Ordering::Acquire),
-                        reason,
-                    });
                 }
             }
         }

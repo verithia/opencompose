@@ -82,6 +82,7 @@ fn check_position_recovery(command: RenderCommand) {
     let resume = arm_failed_rewind(&handle);
     let builds = playback.instrument_instantiations.load(Ordering::Acquire);
     let generation = playback.seek_generation.load(Ordering::Acquire);
+    let pending_play = matches!(command, RenderCommand::Play { .. }).then_some(2);
     handle.send(command);
     let (reached, finish) = barrier(&handle);
     resume.send(()).unwrap();
@@ -101,6 +102,10 @@ fn check_position_recovery(command: RenderCommand) {
     assert_eq!(playback.play_applied.load(Ordering::Acquire), 1);
     assert_eq!(playback.position_requested.load(Ordering::Acquire), 2);
     assert_eq!(playback.position_applied.load(Ordering::Acquire), 2);
+    assert_eq!(
+        handle.poll_transport_error(pending_play),
+        handle.load_error()
+    );
     let mut output = [1.0; 256];
     crate::audio::streaming_audio_callback(&mut output, playback);
     assert_eq!(output, [0.0; 256]);
@@ -187,7 +192,7 @@ fn failed_loop_rewind_reports_the_last_queued_projects_own_error() {
     assert_eq!(handle.playback.project_loads.load(Ordering::Acquire), 3);
 }
 
-fn interrupted_edit() -> crate::audio::AudioState {
+fn live_audio_at_rewind() -> (crate::audio::AudioState, Sender<()>) {
     use crate::audio::{AudioState, PlaybackState};
 
     let mut audio = AudioState::new();
@@ -197,6 +202,12 @@ fn interrupted_edit() -> crate::audio::AudioState {
     let handle = RenderThreadHandle::spawn(8000);
     let resume = arm_failed_rewind(&handle);
     audio.render_thread = Some(handle);
+    audio.render_dirty = false;
+    (audio, resume)
+}
+
+fn interrupted_edit() -> crate::audio::AudioState {
+    let (mut audio, resume) = live_audio_at_rewind();
     audio.preload_project(&seek_callback_fixture());
     resume.send(()).unwrap();
     let handle = audio.render_thread.as_ref().unwrap();
@@ -342,4 +353,95 @@ fn failed_loop_rewind_keeps_macro_midi_and_touch_controls_on_the_new_graph() {
     for (value, sample) in actual.iter().zip(dry) {
         assert!((value - sample * gain).abs() < 1e-6);
     }
+}
+
+fn check_fallback_play(edit: fn(&mut crate::audio::AudioState, &Project)) {
+    let (mut audio, resume) = live_audio_at_rewind();
+    let project = seek_callback_fixture();
+    let clock = ProjectClock::new(&project.properties).unwrap();
+    let handle = audio.render_thread.as_ref().unwrap();
+    let frame = handle.playback.timeline_frames();
+    handle.playback.set_loop_region(None);
+    edit(&mut audio, &project);
+    audio.play(&project, &mut Default::default()).unwrap();
+    resume.send(()).unwrap();
+    let handle = audio.render_thread.as_ref().unwrap();
+    assert_eq!(consume_first_audible(handle), expected_seek_block(frame));
+    assert_eq!(handle.playback.project_loads.load(Ordering::Acquire), 1);
+    let playing = audio.transport_snapshot(&clock).unwrap();
+    assert!(playing.playing && !playing.starting && playing.status.is_none());
+    assert!(audio.render_thread.as_ref().unwrap().load_error().is_none());
+}
+
+#[test]
+fn mixer_fallback_starts_a_fresh_run_after_a_failed_loop_rewind() {
+    check_fallback_play(crate::audio::AudioState::apply_mixer_change);
+}
+
+#[test]
+fn chain_fallback_starts_a_fresh_run_after_a_failed_loop_rewind() {
+    check_fallback_play(crate::audio::AudioState::apply_chain_change);
+}
+
+#[test]
+fn polling_before_fallback_dispatch_keeps_the_queued_play() {
+    let (mut audio, resume) = live_audio_at_rewind();
+    let project = seek_callback_fixture();
+    let clock = ProjectClock::new(&project.properties).unwrap();
+    let handle = audio.render_thread.as_ref().unwrap();
+    let frame = handle.playback.timeline_frames();
+    let (reached, dispatch) = barrier(handle);
+    audio.apply_mixer_change(&project);
+    audio.play(&project, &mut Default::default()).unwrap();
+    resume.send(()).unwrap();
+    reached.recv_timeout(TIMEOUT).unwrap();
+    assert!(audio.render_thread.as_ref().unwrap().load_error().is_some());
+    let queued = audio.transport_snapshot(&clock).unwrap();
+    assert!(queued.playing && queued.starting && queued.status.is_none());
+    dispatch.send(()).unwrap();
+    assert_eq!(
+        consume_first_audible(audio.render_thread.as_ref().unwrap()),
+        expected_seek_block(frame)
+    );
+    let playing = audio.transport_snapshot(&clock).unwrap();
+    assert!(playing.playing && !playing.starting && playing.status.is_none());
+}
+
+#[test]
+fn fallback_without_play_preserves_the_interrupted_run_diagnostic() {
+    let (mut audio, resume) = live_audio_at_rewind();
+    let (reached, dispatch) = barrier(audio.render_thread.as_ref().unwrap());
+    audio.apply_chain_change(&seek_callback_fixture());
+    let handle = audio.render_thread.as_ref().unwrap();
+    let (loaded, finish) = barrier(handle);
+    resume.send(()).unwrap();
+    reached.recv_timeout(TIMEOUT).unwrap();
+    let fault = handle.load_error().unwrap();
+    dispatch.send(()).unwrap();
+    loaded.recv_timeout(TIMEOUT).unwrap();
+    assert!(handle.playback.project_loaded.load(Ordering::Acquire));
+    assert!(handle.load_error().is_none());
+    assert_eq!(handle.poll_transport_error(None), Some(fault));
+    finish.send(()).unwrap();
+}
+
+#[test]
+fn failed_fallback_reports_its_own_error_even_with_play_pending() {
+    let handle = RenderThreadHandle::spawn(8000);
+    let resume = arm_failed_rewind(&handle);
+    let mut invalid = tone_project();
+    invalid.properties.tempo = 0.0;
+    let expected = ProjectClock::new(&invalid.properties).unwrap_err();
+    handle.send(RenderCommand::ChainChanged {
+        project: Box::new(invalid),
+        soundfont_path: PathBuf::new(),
+    });
+    let (reached, dispatch) = barrier(&handle);
+    handle.send(play(0));
+    let pending = handle.playback.position_requested.load(Ordering::Acquire);
+    resume.send(()).unwrap();
+    reached.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(handle.load_error(), Some(expected.clone()));
+    assert_eq!(handle.poll_transport_error(Some(pending)), Some(expected));
+    dispatch.send(()).unwrap();
 }
