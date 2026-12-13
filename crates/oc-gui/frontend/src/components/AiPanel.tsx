@@ -840,13 +840,16 @@ export function AiPanel(props: { onClose?: () => void }) {
       }
       return;
     }
+    const request = paintRequest + 1;
+    const current = () => !disposed && epoch === scopeEpoch && request === paintRequest;
     try {
-      if (!(await paintSession(candidate)) && epoch === scopeEpoch) {
+      if (!(await paintSession(candidate)) && current()) {
         aiSession.forgetOpen(scope);
         aiSession.setOpenScoped(scope, null);
         setOpenId(null);
       }
     } catch {
+      if (!current()) return;
       aiSession.forgetOpen(scope);
       aiSession.setOpenScoped(scope, null);
       setOpenId(null);
@@ -1377,30 +1380,65 @@ export function AiPanel(props: { onClose?: () => void }) {
     } catch (e) { setSessionError(errorMessage(e)); }
     finally { setSessionBusy(false); }
   };
-  /** A new conversation starts on the first message, which titles it; the
-   * backend's autosave then has a session to append the turn to. A turn still
-   * running is stopped first: a fresh conversation is a way out of one that
-   * will not settle. A turn this view inherited has its own Stop, and a session
-   * action in flight finishes first, so both refuse a new conversation. */
+  /** Only the explicit New action can create an empty desktop conversation.
+   * Ordinary panels retain first-send creation and can abandon a stalled turn.
+   * A terminal host refuses a busy switch before the panel changes anything. */
   const newConversationBlocked = () => !!reattached() || !!stoppingInherited() || sessionBusy();
-  const startConversation = () => {
+  const startConversation = async () => {
     if (newConversationBlocked()) return;
-    if (loading()) {
-      void cancel();
-      abandonTurn();
-    }
-    clearTranscript();
+    const epoch = scopeEpoch;
+    const scope = sessionScope();
+    const previous = openId();
+    const generation = store.documentIdentity().generation;
+    const token = turnToken;
+    const current = () => !disposed && epoch === scopeEpoch && scope === sessionScope()
+      && previous === openId() && generation === store.documentIdentity().generation && token === turnToken;
+    setSessionBusy(true);
     setSessionError(null);
-    aiSession.setOpenScoped(sessionScope(), null);
-    setOpenId(null);
-    bindingFollower.reset();
-    // A conversation with no stored setting reads as the default.
-    aiWorkspace.adoptPermission(DEFAULT_PERMISSION);
-    setAllowed([]);
-    setInput("");
-    setAttachments([]);
-    aiSession.clearQueue();
-    setSessionsOpen(false);
+    try {
+      const meta = await aiApi.startConversation({
+        project: store.filePath(),
+        workspace: workspaceStore.scopePath(),
+        revision: store.documentRevision(),
+        previous,
+        turnActive: loading() || !!pendingSend() || flushing,
+      });
+      if (!current()) return;
+      if (meta !== null && (!meta?.id || !meta.project_path)) {
+        throw new Error(i18n.t("ai.turn.notStarted"));
+      }
+      if (loading()) {
+        void cancel();
+        abandonTurn();
+      }
+      paintRequest += 1;
+      listRequest += 1;
+      clearTranscript();
+      aiSession.setOpenScoped(scope, meta?.id ?? null);
+      setOpenId(meta?.id ?? null);
+      bindingFollower.reset();
+      aiWorkspace.adoptPermission(meta?.permission ?? DEFAULT_PERMISSION);
+      setAllowed([]);
+      setCompactedSession(false);
+      setSessionNamed(false);
+      setOriginalView(false);
+      setInput("");
+      setAttachments([]);
+      aiSession.clearQueue();
+      setSessionsOpen(false);
+      if (meta) {
+        setSessions(previous => [meta, ...previous.filter(entry => entry.id !== meta.id)]);
+        rememberSessionTitles([meta]);
+        void readBinding(meta.id);
+      }
+    } catch (error) {
+      if (current()) {
+        setSessionError(errorMessage(error));
+        setSessionsOpen(true);
+      }
+    } finally {
+      if (!disposed) setSessionBusy(false);
+    }
   };
   /**
    * Forks a conversation from the list and opens the fork. While the open
@@ -1669,7 +1707,7 @@ export function AiPanel(props: { onClose?: () => void }) {
     }
     if (!(await refreshSessions()) || disposed || epoch !== scopeEpoch) return;
     // A direct send may have created its conversation while the initial list loaded.
-    if (turnToken !== 0) return;
+    if (turnToken !== 0 || sessionBusy()) return;
     // A panel that was unmounted (sidebar closed, tab switched) comes back on
     // the conversation this workspace/project had open, repainted from the
     // store or from the per-scope cache.

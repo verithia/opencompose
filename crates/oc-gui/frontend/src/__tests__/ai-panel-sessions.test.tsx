@@ -207,6 +207,7 @@ function installBackend() {
       // A command answer arrives as fresh objects, as a JSON round trip does.
       // With a workspace chosen the backend scopes the list to it, exactly as
       // `sessions_list` does without a `project` argument.
+      case "sessions_start": return null;
       case "sessions_list": {
         const place = backend.workspacePath;
         const listed = place === null
@@ -408,6 +409,91 @@ afterEach(() => {
   resetFakeTurns();
   aiSession.reset();
   vi.restoreAllMocks();
+});
+
+describe("Explicit desktop conversations", () => {
+  const fresh = () => document.querySelector(".ai-session-new") as HTMLButtonElement;
+  const empty = () => session({
+    id: "empty", title: "New session", workspace: "/music", project_path: "/music/song.ocp",
+    turns: 0, tokens: 0, provider: "", model: "",
+  });
+  const interceptStart = (reply: () => Promise<unknown>) => {
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, args?: unknown) =>
+      command === "sessions_start" ? reply() : original(command, args));
+  };
+
+  it("selects one bound empty conversation only on New, without a turn or provider", async () => {
+    backend.sessions = [];
+    backend.projectPath = empty().project_path!;
+    const gate = held();
+    interceptStart(() => gate.promise);
+    await mountPanel();
+    const starts = () => invokeMock.mock.calls.filter(([command]) => command === "sessions_start");
+    expect(starts()).toHaveLength(0);
+    fireEvent.click(fresh());
+    expect(fresh().disabled).toBe(true);
+    fresh().disabled = false;
+    fireEvent.click(fresh());
+    expect(starts()).toEqual([["sessions_start", { selection: {
+      project: backend.projectPath, workspace: "/music", revision: store.documentRevision(),
+      previous: null, turnActive: false,
+    } }]]);
+    gate.resolve(empty());
+    await waitFor(() => expect(aiSession.open()).toBe("empty"));
+    expect(openTitle()).toBe("New session");
+    // A fast host can finish before the second click of a double click.
+    fireEvent.click(fresh(), { detail: 2 });
+    expect(starts()).toHaveLength(1);
+    expect(messageRows()).toHaveLength(0);
+    expect(backend.newCalls).toHaveLength(0);
+    expect(invokeMock.mock.calls.some(([command]) => command === "ai_turn_start")).toBe(false);
+  });
+
+  it("does not let an earlier panel restore erase the new selection", async () => {
+    backend.projectPath = empty().project_path!;
+    aiSession.setOpen("s1");
+    const gate = held();
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, args?: unknown) =>
+      command === "sessions_open" ? gate.promise : original(command, args));
+    interceptStart(async () => empty());
+    await mountPanel();
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_open", { id: "s1" }));
+    fireEvent.click(fresh());
+    await waitFor(() => expect(aiSession.open()).toBe("empty"));
+    gate.resolve(null);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(aiSession.open()).toBe("empty");
+    expect(openTitle()).toBe("New session");
+  });
+
+  it("leaves the selected transcript and draft alone when the host refuses", async () => {
+    aiSession.setOpen("s1");
+    interceptStart(() => Promise.reject({ kind: "conflict", message: "Check the open project." }));
+    await mountPanel();
+    await waitFor(() => expect(messageRows()).toHaveLength(2));
+    fireEvent.input(input(), { target: { value: "keep this draft" } });
+    fireEvent.click(fresh());
+    await waitFor(() => expect(document.querySelector(".ai-session-error")?.textContent).toContain("Check the open project."));
+    expect(aiSession.open()).toBe("s1");
+    expect(input().value).toBe("keep this draft");
+    expect(messageRows()).toHaveLength(2);
+    expect(fresh().disabled).toBe(false);
+  });
+
+  it("ignores a late selection from the previous workspace", async () => {
+    backend.projectPath = empty().project_path!;
+    const gate = held();
+    interceptStart(() => gate.promise);
+    await mountPanel();
+    fireEvent.click(fresh());
+    await workspaceStore.open("/music/other");
+    gate.resolve(empty());
+    await waitFor(() => expect(fresh().disabled).toBe(false));
+    expect(aiSession.open()).toBeNull();
+    expect(openTitle()).not.toBe("New session");
+  });
 });
 
 describe("AI panel session announcements", () => {

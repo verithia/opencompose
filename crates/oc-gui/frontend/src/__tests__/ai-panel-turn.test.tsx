@@ -132,6 +132,7 @@ function installBackend() {
       case "ai_validate_edit": return { valid: true };
       case "extract_subtree": return { dsl_text: "@project \"Test Project\"\n" };
       case "diff_dsl": return { old_text: "before", new_text: "after", hunks: [{ lines: [{ kind: "Added", text: "+ @project" }] }] };
+      case "sessions_start": return null;
       case "sessions_list": return backend.sessions.map((entry) => ({ ...entry }));
       case "sessions_new": {
         const meta = session({ id: `s${backend.sessions.length + 1}`, title: String(typed.title ?? "new") });
@@ -485,6 +486,29 @@ describe("the turn in flight", () => {
     expect(document.querySelectorAll(".ai-message.tool")).toHaveLength(1);
     expect(systemRows()).toHaveLength(1);
     expect(retryButton()).toBeTruthy();
+  });
+
+  it("keeps a live turn and its draft when the terminal host refuses New", async () => {
+    const pending = held();
+    backend.chat = () => pending.promise;
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, args?: unknown) =>
+      command === "sessions_start" ? Promise.reject(new Error("Wait for the turn.")) : original(command, args));
+    await mount();
+    await startTurn();
+    const previous = aiSession.open();
+    fireEvent.input(input(), { target: { value: "next thought" } });
+    fireEvent.click(document.querySelector(".ai-session-new")!);
+    await waitFor(() => expect(document.querySelector(".ai-session-error")?.textContent).toContain("Wait for the turn."));
+    expect(invokeMock).toHaveBeenCalledWith("sessions_start", {
+      selection: expect.objectContaining({ previous, turnActive: true }),
+    });
+    expect(pendingRow()).toBeTruthy();
+    expect(aiSession.open()).toBe(previous);
+    expect(input().value).toBe("next thought");
+    expect(backend.cancelIds).toHaveLength(0);
+    pending.resolve({ role: "assistant", content: "Still here." });
+    await waitFor(() => expect(document.body.textContent).toContain("Still here."));
   });
 
   it("abandons the turn when a new conversation starts, so no stale row lands", async () => {

@@ -134,16 +134,27 @@ and index lookup. Use the desktop for those tasks.
 ## Attach to an open desktop
 
 Launch the desktop with `OPENCOMPOSE_SESSION_ATTACH=1` in its environment.
-Open a saved project and its bound conversation. In a terminal using that
-profile, run `ocp session discover`. Verify `mode` is `desktop` and check all
-four identities yourself. With the same shell function above, set `work`,
+Open a saved project in a workspace that contains it. In the assistant
+panel, select a conversation bound to this project or choose
+**New conversation**. With attachment enabled, that button creates and
+selects an empty conversation for the saved file. No provider, key or
+first message is required. Opening the panel alone creates nothing.
+An untitled project still waits for the first message. Save it and choose
+**New conversation** to attach before sending anything.
+
+In a terminal using that profile, run `ocp session discover`.
+Verify `mode` is `desktop` and check all four identities yourself.
+With the same shell function above, set `work`,
 the project filename, `conversation` and `host` to the selected values.
 Run `session attach` to use that open document, including unsaved changes.
 The status bar shows `[ocp]` while attached. Apply or discard pending source
 text in the editor before an edit. The desktop keeps its own save decision.
 Run `session detach` to release the attachment. The desktop stays open.
-The host identifier changes when you reopen a project or conversation,
-or use Save As to change the path. Discover, verify and attach again.
+Returning to the same conversation after viewing the DSL keeps the
+attachment. Starting or selecting another conversation, reopening the
+project or using Save As to change its path revokes the previous
+attachment. Discover, verify and attach again. If the desktop is busy,
+wait for the current operation to finish before switching.
 Restart without the environment variable to disable attachment for
 that process.
 
