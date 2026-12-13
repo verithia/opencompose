@@ -3,11 +3,13 @@
  * unanswered. The status time keeps following the playhead, and the poll
  * keeps one request outstanding instead of a queue answered all at once.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, waitFor } from "@solidjs/testing-library";
-import { invokeMock, makeSnapshot, TRANSPORT_PLAYING } from "../setup";
+import { invokeMock, makePattern, makeSnapshot, TRANSPORT_PLAYING, TRANSPORT_STOPPED } from "../setup";
+import type { TransportSnapshot } from "../../types/transport";
 import App from "../../App";
-import { store } from "../../stores/project";
+import { panelStore } from "../../stores/panels";
+import { onTransportSnapshot, store } from "../../stores/project";
 
 let held = false;
 let transportRequests = 0;
@@ -21,6 +23,7 @@ beforeEach(() => {
     if (cmd === "scan_plugins") return [];
     if (cmd === "project_build_progress") return null;
     if (cmd === "transport_play") return TRANSPORT_PLAYING();
+    if (cmd === "transport_stop") return TRANSPORT_STOPPED();
     if (cmd === "get_transport_state") {
       transportRequests += 1;
       // The main thread is busy: the request is never answered.
@@ -34,6 +37,7 @@ beforeEach(() => {
 afterEach(async () => {
   await store.stop().catch(() => {});
   cleanup();
+  vi.useRealTimers();
 });
 
 const seconds = (text: string) => {
@@ -53,5 +57,211 @@ describe("transport during a main-thread hold", () => {
     // 2.1 s at the last answer, and the playhead ran on for about 0.6 s.
     expect(seconds(time())).toBeGreaterThan(2.4);
     expect(transportRequests - before).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("arrangement display clock", () => {
+  const at = (seconds: number) => ({
+    ...TRANSPORT_PLAYING(), position_seconds: seconds, position_beats: seconds * 2,
+  });
+  let sample: TransportSnapshot;
+  let read: () => Promise<typeof sample>;
+  let container: HTMLElement;
+  const display = () => ({
+    beats: store.smoothPositionBeats(),
+    pixels: parseFloat(container.querySelector<HTMLElement>(".playback-cursor")!.style.left),
+    time: container.querySelector(".status-transport-time")!.textContent!.split(" / ")[0],
+    position: container.querySelector(".position-display")!.textContent,
+  });
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    const snapshot = makeSnapshot({ patterns: [makePattern("melody")] });
+    snapshot.project.properties.tempo = 120;
+    snapshot.duration_seconds = 30;
+    sample = at(0.92);
+    read = async () => sample;
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === "take_startup_project" || cmd === "project_build_progress") return null;
+      if (cmd === "scan_plugins") return [];
+      if (cmd === "transport_play") return sample;
+      if (cmd === "transport_pause") return { ...sample, playing: false };
+      if (cmd === "transport_stop") return TRANSPORT_STOPPED();
+      if (cmd === "transport_seek") {
+        sample = at(args.beat / 2);
+        return sample;
+      }
+      if (cmd === "set_loop_region") {
+        return { start_beats: args.startBeats, end_beats: args.endBeats, enabled: args.enabled };
+      }
+      if (cmd === "get_transport_state") { ++transportRequests; return read(); }
+      return snapshot;
+    });
+    container = render(() => <App />).container;
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it("holds a delayed sample until the raw clock catches the displayed playhead", async () => {
+    await store.play();
+    store.setSelectedPatternName("melody");
+    panelStore.openBottom("pianoroll");
+    const roll = () => parseFloat(container.querySelector<HTMLElement>(".pianoroll-scroll .playback-cursor")!.style.left);
+    const observed = vi.fn();
+    const unsubscribe = onTransportSnapshot(observed);
+    try {
+      let answer!: (value: typeof sample) => void;
+      read = () => new Promise(resolve => { answer = resolve; });
+      await vi.advanceTimersByTimeAsync(1000);
+      const before = display();
+      expect(transportRequests).toBe(1);
+      expect(before.time).toBe("0:01.9");
+      expect(before.beats).toBeCloseTo(3.824);
+      expect(before.pixels).toBeCloseTo(before.beats * 24);
+
+      sample = at(0.97);
+      answer(sample);
+      read = async () => sample;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(observed).toHaveBeenCalledWith(sample);
+      expect(store.transport()).toEqual(sample);
+      expect(display()).toEqual(before);
+      expect(before.position).toBe("1:4:3");
+      expect(roll()).toBeCloseTo(before.beats * 40);
+      // Frames and repeated replies alike must wait for the actual clock.
+      await vi.advanceTimersByTimeAsync(300);
+      expect(display()).toEqual(before);
+      sample = at(2.1);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(display().beats).toBeCloseTo(4.2);
+      expect(display().pixels).toBeCloseTo(4.2 * 24);
+    } finally {
+      unsubscribe();
+      panelStore.closeBottom();
+    }
+  });
+
+  it("does not retreat or accumulate lead across a live edit and stationary polls", async () => {
+    sample = at(8.4);
+    await store.play();
+    await vi.advanceTimersByTimeAsync(48);
+    const before = display();
+    expect(before.time).toBe("0:08.4");
+    store.applyPreviewSnapshot({ ...makeSnapshot({ properties: store.project.properties }), duration_seconds: 20 });
+    for (const seconds of [8.385, 8.385, 8.43]) {
+      sample = { ...at(seconds), warming: true };
+      await vi.advanceTimersByTimeAsync(50);
+      expect(store.transport().position_seconds).toBe(seconds);
+      expect(display().beats).toBeGreaterThanOrEqual(before.beats);
+      expect(display().time).toBe("0:08.4");
+      expect(display().pixels).toBeGreaterThanOrEqual(before.pixels);
+    }
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(display().beats).toBeLessThan(17);
+    sample = at(8.6);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(display().beats).toBeCloseTo(17.2);
+  });
+
+  it("bounds unanswered extrapolation and accepts a new position beyond its horizon", async () => {
+    sample = at(4);
+    await store.play();
+    read = () => new Promise(() => {});
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(display().beats).toBe(10);
+    expect(display().time).toBe("0:05.0");
+    await store.seek(8);
+    sample = at(1);
+    read = async () => sample;
+    await vi.advanceTimersByTimeAsync(50);
+    expect(display().beats).toBe(2);
+  });
+
+  it("reanchors after successive small corrections leave the prediction window", async () => {
+    sample = at(4);
+    await store.play();
+    sample = at(3.4);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(display().beats).toBeGreaterThanOrEqual(8);
+    sample = at(2.8);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(display().beats).toBe(5.6);
+  });
+
+  it.each([{ starting: true }, { count_in_remaining_frames: 12000 }])("waits for the arrangement clock during %o", async pending => {
+    sample = { ...at(1), ...pending };
+    await store.play();
+    await vi.advanceTimersByTimeAsync(348);
+    expect(display().beats).toBe(2);
+    sample = at(1);
+    await vi.advanceTimersByTimeAsync(48);
+    expect(display().beats).toBeGreaterThan(2);
+  });
+
+  it("keeps an armed loop steady between boundaries and follows the actual wrap", async () => {
+    expect(await store.setLoopRegion(2, 4)).toBe(true);
+    expect(await store.toggleLoop()).toBe(true);
+    sample = at(1.5);
+    await store.play();
+    await vi.advanceTimersByTimeAsync(48);
+    const before = display();
+    sample = at(1.49);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(display()).toEqual(before);
+    sample = at(1.98);
+    await vi.advanceTimersByTimeAsync(99);
+    expect(display().beats).toBe(4);
+    sample = at(1.03);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(display().beats).toBe(2.06);
+    expect(display().time).toBe("0:01.0");
+    await store.clearLoopRegion();
+  });
+
+  it("resumes inside a loop when a delayed poll spans an entire pass", async () => {
+    await store.setLoopRegion(0, 1);
+    await store.toggleLoop();
+    sample = at(0.1);
+    await store.play();
+    let answer!: (value: TransportSnapshot) => void;
+    read = () => new Promise(resolve => { answer = resolve; });
+    await vi.advanceTimersByTimeAsync(575);
+    expect(display().beats).toBe(1);
+    answer(at(0.175));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(display().beats).toBe(0.35);
+    await store.clearLoopRegion();
+  });
+
+  it.each([0, 3.9])("honors a shortened arrangement end at %s while the old rendition still plays", async end => {
+    sample = at(4);
+    await store.play();
+    await vi.advanceTimersByTimeAsync(48);
+    store.applyPreviewSnapshot({ ...makeSnapshot({ properties: store.project.properties }), duration_seconds: end });
+    sample = { ...at(4), warming: true };
+    await vi.advanceTimersByTimeAsync(50);
+    expect(store.transport().position_seconds).toBe(end);
+    expect(display().beats).toBe(end * 2);
+    expect(display().pixels).toBeCloseTo(end * 48);
+  });
+
+  it("honors commands immediately even with an older poll outstanding", async () => {
+    sample = at(4);
+    await store.play();
+    let answer!: (value: typeof sample) => void;
+    read = () => new Promise(resolve => { answer = resolve; });
+    await vi.advanceTimersByTimeAsync(300);
+    for (const beat of [7.9, 12, 0]) {
+      expect(await store.seek(beat)).toBe(true);
+      expect(display().beats).toBe(beat);
+      expect(display().pixels).toBeCloseTo(beat * 24);
+    }
+    answer(at(4.05));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(display().time).toBe("0:00.0");
+    expect(display().beats).toBeLessThan(0.04);
+    await store.pause();
+    expect(display().beats).toBe(0);
+    await store.stop();
+    expect(container.querySelector(".playback-cursor")).toBeNull();
   });
 });

@@ -175,7 +175,7 @@ const {
   resetPosition,
   adoptArrangementDuration,
   adoptSettledTransport,
-} = createPlaybackStore(project, applyWithUndo, setLoading, setError);
+} = createPlaybackStore(project, applyWithUndo, setLoading, setError, loop);
 
 /** User library entries, refreshed after every save and on project load. */
 const [libraryPatches, setLibraryPatches] = createSignal<LibraryPatch[]>([]);

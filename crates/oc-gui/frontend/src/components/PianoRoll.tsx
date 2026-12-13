@@ -3,6 +3,7 @@ import { store } from "../stores/project";
 import { recordStore } from "../stores/record";
 import { previewStore } from "../stores/preview";
 import { PerformanceEditor } from "./PerformanceEditor";
+import { cursorBeat } from "../utils/cursorPosition";
 import { createProjectClock } from "../utils/projectClock";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { patternKey } from "../stores/clipPool";
@@ -1475,7 +1476,7 @@ function NotePianoRoll() {
     const t = store.transport();
     // Hide only if never played
     if (!store.cursorActive() && !t.playing) return -1;
-    const localPos = t.position_beats - patternOffsetBeats();
+    const localPos = cursorBeat(t.playing, store.smoothPositionBeats(), t.position_beats) - patternOffsetBeats();
     if (localPos < originLocalBeat()) return -1; // cursor before the clip origin
     // Hide cursor if it's past the visible clip area
     if (localPos - originLocalBeat() >= viewSpanBeats()) return -1;

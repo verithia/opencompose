@@ -1,14 +1,18 @@
-import { createMemo, createSignal } from "solid-js";
+import { batch, createMemo, createSignal } from "solid-js";
 import type { BarBeat, Effect, Project, ProjectSnapshot } from "../types/project";
 import { createProjectClock } from "../utils/projectClock";
 import * as api from "./api";
 import type { AbSnapshot, AuditionSnapshot, TransportSnapshot } from "./api";
-import type { SettledTransport } from "../types/transport";
+import type { LoopState, SettledTransport } from "../types/transport";
 import { pollAutomationReadouts } from "./automationReadout";
 import { pollAutomationWrites } from "./automationWrite";
 import { log } from "./log";
 import { i18n } from "./i18n";
 import { pauseWebAudio } from "./webAudioFocus";
+
+const POLL_MS = 50;
+// Bridge a short UI stall without running indefinitely on a missing reply.
+const MAX_PREDICTION_SECONDS = 1;
 
 /** The lower panel's temporary playback; it never owns the timeline cursor. */
 export type AuditionKind = "preset" | "track" | "pattern" | "clip";
@@ -44,6 +48,7 @@ export function createPlaybackStore(
   applyWithUndo: (snapshot: ProjectSnapshot) => void,
   setLoading: (loading: boolean) => void,
   setError: (message: string) => void,
+  loop: () => LoopState,
 ) {
   const [audition, setAudition] = createSignal<AuditionSnapshot | null>(null);
   /** Last level-matched A/B pair; the readout keeps its measured numbers. */
@@ -91,7 +96,6 @@ export function createPlaybackStore(
   let transportPollId: ReturnType<typeof setInterval> | null = null;
   // Smooth cursor interpolation via requestAnimationFrame
   let lastPollTime = 0;
-  let lastPollBeats = 0;
   let rafId: number | null = null;
   const [smoothPositionBeats, setSmoothPositionBeats] = createSignal(0);
   // Track whether playback has ever been triggered — cursor stays visible once shown
@@ -107,20 +111,52 @@ export function createPlaybackStore(
     catch { return null; } // Invalid authored clocks are rejected by the backend.
   });
 
+  function running(state: TransportSnapshot) {
+    return state.playing && !previewAnchor && !state.starting && !state.count_in_remaining_frames;
+  }
+
+  function continuesPlayback(state: TransportSnapshot, elapsed: number) {
+    const previous = transport();
+    const clock = transportClock();
+    if (!clock || !running(previous) || !running(state)) return false;
+    const displayed = smoothPositionBeats();
+    if (state.position_beats >= displayed) return true;
+    // A larger discontinuity can be a seek from another controller. Allow
+    // one poll of sampling jitter on top of the bounded prediction.
+    const jitter = POLL_MS / 1000;
+    if (clock.secondsAt(displayed) - state.position_seconds > MAX_PREDICTION_SECONDS + jitter) return false;
+    const region = loop();
+    if (region.enabled && region.start_beats !== null && region.end_beats !== null) {
+      // A delayed poll can span an entire pass. Compare the time to cross
+      // the seam, even when the new sample is ahead of the previous sample.
+      const end = Math.min(clock.secondsAt(region.end_beats), state.duration_seconds);
+      const sinceStart = state.position_seconds - clock.secondsAt(region.start_beats);
+      const toEnd = Math.max(0, end - previous.position_seconds);
+      if (sinceStart >= -jitter && toEnd + sinceStart <= elapsed + jitter) return false;
+    }
+    return true;
+  }
+
+  function advanceCursor(state: TransportSnapshot, elapsed: number) {
+    const clock = transportClock();
+    if (!clock) return state.position_beats;
+    // Interpolate from the sample at receipt. A correction can leave the
+    // display ahead, so hold that frame until the sample catches it. Starting
+    // each interval from the display instead would accumulate drift.
+    const seconds = clock.secondsAt(state.position_beats) + Math.min(MAX_PREDICTION_SECONDS, Math.max(0, elapsed));
+    const next = Math.max(smoothPositionBeats(), clock.quarterAtSeconds(seconds));
+    const region = loop();
+    const seam = region.enabled && region.end_beats !== null && state.position_beats <= region.end_beats
+      ? region.end_beats : Infinity;
+    return Math.min(next, seam, clock.quarterAtSeconds(state.duration_seconds));
+  }
+
   function startCursorRaf() {
     if (rafId !== null) return;
     const tick = () => {
-      const t = transport();
-      // A track preview plays the solo arrangement from its start; the
-      // arrangement playhead stays where the user left it.
-      if (t.playing && !previewAnchor) {
-        const now = performance.now();
-        const elapsed = (now - lastPollTime) / 1000;
-        const clock = transportClock();
-        const interpolated = clock
-          ? clock.quarterAtSeconds(clock.secondsAt(lastPollBeats) + Math.max(0, elapsed))
-          : lastPollBeats;
-        setSmoothPositionBeats(interpolated);
+      const state = transport();
+      if (running(state)) {
+        setSmoothPositionBeats(advanceCursor(state, (performance.now() - lastPollTime) / 1000));
       }
       rafId = requestAnimationFrame(tick);
     };
@@ -186,7 +222,6 @@ export function createPlaybackStore(
   function startTransportPoll() {
     if (transportPollId) return;
     const epoch = playbackEpoch;
-    let pollCount = 0;
     let consecutiveStoppedPolls = 0;
     // One request at a time: while a plug-in start holds the app's main
     // thread, requests cannot be answered, and a queue of them would only be
@@ -200,15 +235,18 @@ export function createPlaybackStore(
         if (raw.project) applyWithUndo(raw.project);
         if (epoch !== playbackEpoch) return;
         const state = holdPlayhead(raw);
-        pollCount++;
         // The preview cursor follows the polled preview position, never the anchor.
         if (previewAnchor) {
           setPreviewCursorBeats(raw.playing || raw.track_preview_rebuild ? raw.position_beats : null);
         }
-        // Update interpolation anchor on each poll
-        lastPollTime = performance.now();
-        lastPollBeats = state.position_beats;
-        setTransport(state);
+        const now = performance.now();
+        const beat = continuesPlayback(state, (now - lastPollTime) / 1000)
+          ? advanceCursor(state, 0) : state.position_beats;
+        lastPollTime = now;
+        batch(() => {
+          setTransport(state);
+          setSmoothPositionBeats(beat);
+        });
         for (const observer of transportObservers) observer(raw);
         pollAutomationReadouts(state.position_beats, state.playing);
         pollAutomationWrites(state.position_beats, state.playing);
@@ -221,8 +259,6 @@ export function createPlaybackStore(
         } else {
           lastTransportStatus = null;
         }
-        // Also update smooth position directly (in case RAF isn't running)
-        setSmoothPositionBeats(state.position_beats);
         // Recording needs the poll even after the arrangement stops. Outside
         // a take, allow for transient playing=false during a seek.
         if (!state.playing && !raw.record?.recording) {
@@ -246,7 +282,7 @@ export function createPlaybackStore(
       } finally {
         requesting = false;
       }
-    }, 50); // 20Hz update rate
+    }, POLL_MS);
     startCursorRaf();
   }
 
@@ -265,7 +301,6 @@ export function createPlaybackStore(
     const state = holdPlayhead(snapshot);
     setTransport(state);
     lastPollTime = performance.now();
-    lastPollBeats = state.position_beats;
     setSmoothPositionBeats(state.position_beats);
   }
 
@@ -299,7 +334,6 @@ export function createPlaybackStore(
       setTransport({ ...transport(), playing: true });
       setSmoothPositionBeats(currentPos);
       lastPollTime = performance.now();
-      lastPollBeats = currentPos;
       // Start RAF for smooth cursor (but NOT the backend poll yet —
       // polling before backend is ready would overwrite our optimistic state)
       startCursorRaf();
@@ -320,7 +354,6 @@ export function createPlaybackStore(
       setTransport(state);
       // Re-anchor interpolation to actual backend state
       lastPollTime = performance.now();
-      lastPollBeats = state.position_beats;
       setSmoothPositionBeats(state.position_beats);
       // A press during a background build returns at once; keep the chip up until
       // the worker reports audio instead of pretending the transport is ready.
@@ -431,7 +464,6 @@ export function createPlaybackStore(
       setTransport(arrangementDuration === undefined ? state : { ...state, duration_seconds: arrangementDuration });
       // Update interpolation anchor
       lastPollTime = performance.now();
-      lastPollBeats = state.position_beats;
       setSmoothPositionBeats(state.position_beats);
       if (state.playing) startTransportPoll();
       return true;
@@ -1098,7 +1130,6 @@ export function createPlaybackStore(
       setCursorActive(playing);
       setPreviewCursorBeats(snap.position_beats);
       lastPollTime = performance.now();
-      lastPollBeats = anchor.beats;
       setSmoothPositionBeats(anchor.beats);
       if (playing) startTransportPoll();
     } catch (e) {
@@ -1246,7 +1277,6 @@ export function createPlaybackStore(
       build: settled.build,
     }));
     lastPollTime = performance.now();
-    lastPollBeats = settled.position_beats;
     setSmoothPositionBeats(settled.position_beats);
   }
 
