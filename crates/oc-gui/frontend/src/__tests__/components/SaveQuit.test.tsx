@@ -166,6 +166,31 @@ describe("Save and Quit", () => {
     expect(windowMock.destroy).not.toHaveBeenCalled();
   });
 
+  it.each(["success", "failure"])("retires the quit decision after a late recording %s from another document", async outcome => {
+    let finish!: () => void;
+    mockCommands({
+      prepare_quit: () => ({ dirty: true, recording: true }),
+      stop_recording: () => new Promise((resolve, reject) => {
+        finish = () => outcome === "success"
+          ? resolve({ ...TRANSPORT_STOPPED(), position_beats: 8, duration_seconds: 30 })
+          : reject(new Error("old take"));
+      }),
+    });
+    const { container } = await requestQuit();
+    fireEvent.click(container.querySelector(".quit-btn-save")!);
+    await waitFor(() => expect(order).toContain("stop_recording"));
+    expect(store.applyExternalSnapshot({
+      ...makeSnapshot({ name: "New song" }), revision: store.projectRevision + 1, duration_seconds: 9,
+    }, true)).toBe(true);
+    finish();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(store.transport().position_beats).toBe(0);
+    expect(store.transport().duration_seconds).toBe(9);
+    expect(store.error()).toBeNull();
+    expect(order).toEqual(["prepare_quit", "stop_recording"]);
+    expect(container.querySelector(".quit-overlay")).toBeNull();
+  });
+
   it("keeps the decision open if stopping an active take fails", async () => {
     mockCommands({
       prepare_quit: () => ({ dirty: true, recording: true }),
