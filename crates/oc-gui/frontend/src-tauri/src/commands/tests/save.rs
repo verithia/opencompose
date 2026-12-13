@@ -398,6 +398,29 @@ fn a_failed_replacement_does_not_disqualify_an_earlier_copy() {
 }
 
 #[test]
+fn stale_copy_after_same_directory_move_cannot_replace_the_moved_file() {
+    let (dir, state) = saved_state("save-after-move");
+    let disk = "@project \"Before edit\"\n  tempo: 110\n";
+    std::fs::write(dir.path().join("song.ocp"), disk).unwrap();
+    state.lock_inner().dirty = true;
+    let target = dir.path().join("moved.ocp");
+    let old = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let (moved, _) = crate::commands::move_project_inner(&state, target.clone()).unwrap();
+    assert_eq!(moved.revision, old.revision);
+    assert_eq!(moved.save_epoch, 1);
+    let next = dir.path().join("next.ocp");
+    std::fs::write(&next, SONG).unwrap();
+    crate::commands::open_project(&mut state.lock_inner(), SONG, Some(next.clone())).unwrap();
+    let result = save_captured(old, &state);
+    assert_eq!(std::fs::read_to_string(target).unwrap(), disk);
+    assert!(matches!(
+        result,
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&next));
+}
+
+#[test]
 fn stale_copy_cannot_replace_a_newer_save_after_opening_another_project() {
     let (dir, state) = saved_state("save-then-open");
     let target = dir.path().join("newer.ocp");
