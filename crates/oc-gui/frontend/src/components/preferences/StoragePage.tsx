@@ -453,14 +453,14 @@ export function StoragePage(props: {
               <div class="preferences-block">
                 <BlockHeader
                   label={i18n.t("preferences.storage.plugins")}
-                  size={megabytes(loaded().plugins.bytes)}
+                  size={loaded().plugins.measured === false ? "—" : megabytes(loaded().plugins.bytes)}
                   section="plugins"
                 />
                 <Show
                   when={loaded().plugins.by_format.length > 0}
                   fallback={
                     <span class="preferences-fact-value preferences-plugin-count">
-                      {i18n.t("preferences.storage.none")}
+                      {i18n.t(loaded().plugins.measured === false ? "guide.discovery" : "preferences.storage.none")}
                     </span>
                   }
                 >

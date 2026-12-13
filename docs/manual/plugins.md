@@ -118,8 +118,11 @@ least one SoundFont, SFZ or sampler file or one audio sample, so a folder of
 WAV or AIFF samples alone can be added. The SoundFont bank that ships with OpenCompose is
 not counted.
 
-After you install a plugin, press **Rescan** in the plugin browser or
-**Scan again** on the Folders page.
+The plugin browser opens with the saved inventory and registered SoundFont
+packs. **Rescan** updates the inventory and reads the configured sampler
+library. **Check project** checks the project’s files and plugin references.
+To scan for plugins and local sounds together, use **Scan again** on the
+Folders page.
 
 ## Intel plugins on Apple Silicon
 

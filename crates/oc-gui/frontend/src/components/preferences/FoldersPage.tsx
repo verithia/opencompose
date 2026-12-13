@@ -116,7 +116,9 @@ export function FoldersPage() {
   const [selectedKey, setSelectedKey] = createSignal<string | null>(null);
   const [revealError, setRevealError] = createSignal<string | null>(null);
   const editing = useFolderEditing({ busy, onBusy: setBusy });
-  const rows = createMemo(() => folderRows(localScan.summary()));
+  const rows = createMemo(() => folderRows(localScan.listing()));
+  const counts = (row: FolderRow) => localScan.summary() || row.folder.count || row.folder.refused || row.folder.unreadable
+    ? row.counts : "—";
   const listedOf = (kind: FolderKind) => rows().filter((row) => row.kind === kind && isListed(row));
   const shownKinds = () => KINDS.filter((kind) => tab() === "all" || tab() === kind);
   /** The selection follows the list: a folder that leaves it is unselected. */
@@ -208,7 +210,7 @@ export function FoldersPage() {
           when={row.folder.exists}
           fallback={<span class="preferences-size preferences-folder-missing">{i18n.t("folders.notFound")}</span>}
         >
-          <span class="preferences-size">{row.counts}</span>
+          <span class="preferences-size">{counts(row)}</span>
         </Show>
         <Show when={row.folder.origin === "user"}>
           <button
@@ -325,7 +327,7 @@ export function FoldersPage() {
                 </dd>
                 <dt>{i18n.t("folders.details.contents")}</dt>
                 <dd>
-                  {row().folder.exists ? row().counts : i18n.t("folders.notFound")}
+                  {row().folder.exists ? counts(row()) : i18n.t("folders.notFound")}
                   <Show when={row().timeout}>
                     <span class="preferences-folder-unreadable">{row().timeout}</span>
                   </Show>
@@ -363,11 +365,11 @@ export function FoldersPage() {
 
   return (
     <>
-      <p class="preferences-hint">{i18n.t("folders.intro")}</p>
+      <p class="preferences-hint">{i18n.t("folders.intro")} {i18n.t("guide.discovery")}</p>
 
       <div class="preferences-block preferences-folders-scan">
         <div class="preferences-block-head">
-          <span class="preferences-fact-label">{i18n.t("onboarding.scan.titleDone")}</span>
+          <span class="preferences-fact-label">{i18n.t(localScan.summary() ? "onboarding.scan.titleDone" : "guide.scanNow")}</span>
           <button
             type="button"
             class="toolbar-btn text-btn preferences-scan preferences-folders-rescan"
@@ -397,7 +399,7 @@ export function FoldersPage() {
         <Show when={localScan.running()}>
           <ScanPhases />
         </Show>
-        <Show when={!localScan.summary() && !localScan.running() && !localScan.error()}>
+        <Show when={!localScan.listing() && !localScan.running() && !localScan.error()}>
           <p class="preferences-hint">{i18n.t("folders.loading")}</p>
         </Show>
         <p class="preferences-hint">{i18n.t("folders.rescanHint")}</p>
@@ -412,7 +414,7 @@ export function FoldersPage() {
         {(message) => <p class="preferences-error preferences-folder-error" role="alert">{message()}</p>}
       </Show>
 
-      <Show when={localScan.summary()}>
+      <Show when={localScan.listing()}>
         <div class="preferences-block preferences-folder-browser">
           <div
             class="preferences-folder-tabs"

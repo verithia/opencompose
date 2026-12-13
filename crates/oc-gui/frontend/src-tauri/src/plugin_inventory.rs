@@ -1,13 +1,9 @@
-//! Disk cache for the plugin inventory.
-//!
-//! A cold inventory walks every installed bundle and inspects each one in a
-//! helper process, which costs seconds. The cache stores the last result
-//! together with the directory and receipt stamps it was taken from, so a warm
-//! start validates those stamps with a handful of `stat` calls and serves the
-//! stored list while a background refresh looks for changes.
+//! Startup and panel reads serve the last inventory. Checking a stamp can
+//! itself reach a protected folder or an offline volume, so only a requested
+//! scan compares the saved key with live directories, bundles and receipts.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
@@ -16,7 +12,6 @@ use tauri::Emitter;
 
 use crate::plugin_store::{self, InstalledPlugin};
 use crate::private_fs;
-use crate::startup::RunMode;
 
 /// The cache file under `~/.opencompose`.
 const CACHE_FILE: &str = "plugin-inventory.json";
@@ -63,8 +58,7 @@ struct InventoryKey {
     directories: Vec<DirectoryStamp>,
     receipts: ReceiptStamp,
     runtimes: DirectoryStamp,
-    /// Empty in a cache written before bundles were keyed; such a key never
-    /// matches a live one, so the stored list is served and refreshed.
+    /// Missing bundle stamps are refreshed at the next requested scan.
     #[serde(default)]
     bundles: Vec<BundleStamp>,
 }
@@ -83,17 +77,9 @@ struct Served {
     installed: Vec<InstalledPlugin>,
 }
 
-/// What a refresh should build. `Cold` reuses the first scan so a launch with
-/// no cache scans once; `Stale` always scans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refresh {
-    Cold,
-    Stale,
-}
-
 static HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
-static REFRESHING: AtomicBool = AtomicBool::new(false);
-static AUTOMATIC_REFRESH: AtomicBool = AtomicBool::new(true);
+static SCAN: Mutex<()> = Mutex::new(());
+static FULL_SCANS: AtomicU64 = AtomicU64::new(0);
 
 fn served() -> &'static Mutex<Option<Served>> {
     static SERVED: OnceLock<Mutex<Option<Served>>> = OnceLock::new();
@@ -114,6 +100,8 @@ fn cache_path() -> PathBuf {
 /// The stamps a cache written now would carry: one `stat` per plugin directory,
 /// one for the receipt file, and one for the managed runtime root.
 fn key_now() -> InventoryKey {
+    #[cfg(test)]
+    tests::check_live_access();
     let mut directories: Vec<String> = oc_host::plugin_search_paths();
     directories.extend(
         plugin_store::plugin_scan_dirs(
@@ -228,125 +216,90 @@ fn write(path: &Path, cache: &CachedInventory) -> std::io::Result<()> {
     private_fs::write_atomic(path, &bytes)
 }
 
-/// Serve the stored inventory through `install`, and ask for a refresh only
-/// when the stored lists cannot answer for the local machine.
-fn load_into(
-    path: &Path,
-    key: &InventoryKey,
-    mode: RunMode,
-    install: &mut dyn FnMut(&CachedInventory),
-    refresh: &mut dyn FnMut(Refresh),
-) {
-    match read(path) {
-        Some(cache) if cache.key == *key => install(&cache),
-        Some(cache) => {
-            // A moved key still describes the last scan; serving it keeps the
-            // first paint off the scan path.
-            install(&cache);
-            if mode.is_desktop() {
-                refresh(Refresh::Stale);
-            }
-        }
-        None if mode.is_desktop() => refresh(Refresh::Cold),
-        None => install(&CachedInventory {
-            key: key.clone(),
-            plugins: oc_host::builtin::builtin_plugin_list(),
-            installed: Vec::new(),
-        }),
-    }
-}
-
-/// Load the cached inventory at startup and refresh it in the background when
-/// the key moved. Returns before any scan: a launch with no cache starts one in
-/// the background so the next launch is warm. A headless host serves the last
-/// inventory or built-ins and leaves native library scans to explicit requests.
-pub fn start(app: tauri::AppHandle, mode: RunMode) {
-    let _ = HANDLE.set(app);
-    AUTOMATIC_REFRESH.store(mode.is_desktop(), Ordering::Release);
-    load_into(
-        &cache_path(),
-        &key_now(),
-        mode,
-        &mut |cache| {
-            log::debug!(
-                "plugin inventory: {} entries from cache",
-                cache.plugins.len()
-            );
-            publish(cache);
-        },
-        &mut start_refresh,
+/// Both desktop and windowless hosts restore metadata only. Use this build's
+/// built-ins even if the cache came from a different version.
+fn restore(path: &Path) -> (Vec<oc_host::PluginInfo>, Option<Served>) {
+    let mut plugins = oc_host::builtin::builtin_plugin_list();
+    let Some(cache) = read(path) else {
+        return (plugins, None);
+    };
+    plugins.extend(
+        cache
+            .plugins
+            .into_iter()
+            .filter(|plugin| plugin.format != oc_host::PluginFormat::Internal),
     );
+    (
+        plugins,
+        Some(Served {
+            key: cache.key,
+            installed: cache.installed,
+        }),
+    )
 }
 
-/// The inventory to show now. A moved key serves the stored list and refreshes
-/// in the background, so the caller never waits for a scan.
+pub fn start(app: tauri::AppHandle) {
+    let _ = HANDLE.set(app);
+    let (plugins, previous) = restore(&cache_path());
+    oc_host::install_plugin_inventory(plugins);
+    *lock(served()) = previous;
+}
+
+/// Do not call cached_plugins here. It starts a scan when nothing is published.
 pub fn plugins() -> Vec<oc_host::PluginInfo> {
-    refresh_if_stale();
-    oc_host::cached_plugins().to_vec()
+    oc_host::published_plugins().map_or_else(oc_host::builtin::builtin_plugin_list, |plugins| {
+        plugins.to_vec()
+    })
 }
 
-/// Run the scan the explicit "Scan plugins" action asks for, persist it, and
-/// tell the panels it landed. This scan retries bundles an earlier pass
-/// quarantined, so a fixed install reappears without deleting the receipts.
-pub fn rescan() -> Vec<oc_host::PluginInfo> {
-    let (plugins, _) = oc_host::rescan_all_plugins();
-    let plugins = oc_host::install_plugin_inventory(plugins).to_vec();
-    store(&plugins);
-    if let Some(app) = HANDLE.get() {
-        let _ = app.emit(UPDATED_EVENT, plugins.len());
-    }
-    plugins
-}
-
-/// The Store's installed list. The stored list answers while the key holds; a
-/// moved key walks the folders, which reads directory entries and no bundles,
-/// and refreshes the inventory in the background.
 pub fn installed() -> Vec<InstalledPlugin> {
-    let key = key_now();
-    let cached = lock(served())
-        .as_ref()
-        .filter(|served| served.key == key)
-        .map(|served| served.installed.clone());
-    match cached {
-        Some(installed) => installed,
-        None => {
-            start_refresh(Refresh::Stale);
-            plugin_store::installed_plugins()
-        }
-    }
-}
-
-fn served_key_is_current() -> bool {
-    let key = key_now();
     lock(served())
         .as_ref()
-        .is_some_and(|served| served.key == key)
+        .map(|cache| cache.installed.clone())
+        .unwrap_or_default()
 }
 
-/// Start a background refresh when the folders or bundles moved since the
-/// served list, for example after the user adds a plugin folder.
-pub fn refresh_if_stale() {
-    if !served_key_is_current() {
-        start_refresh(Refresh::Stale);
+/// Explicit retry includes previously quarantined bundles.
+pub fn rescan() -> Vec<oc_host::PluginInfo> {
+    discover(true)
+}
+
+/// The normal scan honours quarantine and reuses an unchanged inventory.
+/// A concurrent full scan fulfils both requests. A normal scan cannot replace
+/// an explicit request to retry previously quarantined bundles.
+pub fn discover(force: bool) -> Vec<oc_host::PluginInfo> {
+    let completed = FULL_SCANS.load(Ordering::Acquire);
+    let _scan = lock(&SCAN);
+    if completed != FULL_SCANS.load(Ordering::Acquire) {
+        return plugins();
     }
+    if !force {
+        let key = key_now();
+        if lock(served())
+            .as_ref()
+            .is_some_and(|cache| cache.key == key)
+        {
+            return plugins();
+        }
+    }
+    let found = if force {
+        oc_host::rescan_all_plugins().0
+    } else {
+        oc_host::scan_all_plugins()
+    };
+    let published = oc_host::install_plugin_inventory(found);
+    store(published);
+    if force {
+        FULL_SCANS.fetch_add(1, Ordering::Release);
+    }
+    if let Some(app) = HANDLE.get() {
+        let _ = app.emit(UPDATED_EVENT, published.len());
+    }
+    published.to_vec()
 }
 
-/// Whether a background scan is running now.
 pub fn refreshing() -> bool {
-    REFRESHING.load(Ordering::Acquire)
-}
-
-fn publish(cache: &CachedInventory) {
-    oc_host::install_plugin_inventory(cache.plugins.clone());
-    *lock(served()) = Some(Served {
-        key: cache.key.clone(),
-        installed: cache.installed.clone(),
-    });
-}
-
-/// Scan the bundles now and publish the result.
-fn scan() -> Vec<oc_host::PluginInfo> {
-    oc_host::install_plugin_inventory(oc_host::scan_all_plugins()).to_vec()
+    matches!(SCAN.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 /// Persist `plugins` with the current key and the installed list it implies.
@@ -364,42 +317,29 @@ fn store(plugins: &[oc_host::PluginInfo]) {
     *lock(served()) = Some(Served { key, installed });
 }
 
-/// Scan in the background, then publish and persist the list.
-fn start_refresh(mode: Refresh) {
-    if !AUTOMATIC_REFRESH.load(Ordering::Acquire) {
-        return;
-    }
-    if REFRESHING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let Some(app) = HANDLE.get().cloned() else {
-        REFRESHING.store(false, Ordering::Release);
-        return;
-    };
-    std::thread::spawn(move || {
-        let started = std::time::Instant::now();
-        let plugins = match mode {
-            // The first scan is published by `cached_plugins`; readers that
-            // arrive while it runs wait for the same scan instead of starting
-            // a second one.
-            Refresh::Cold => oc_host::cached_plugins().to_vec(),
-            Refresh::Stale => scan(),
-        };
-        store(&plugins);
-        REFRESHING.store(false, Ordering::Release);
-        log::debug!(
-            "plugin inventory: refreshed {} entries in {:?}",
-            plugins.len(),
-            started.elapsed()
-        );
-        let _ = app.emit(UPDATED_EVENT, plugins.len());
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+
+    // Fail before probing any real plugin folders, even if the result would
+    // merely mark the cache stale and return the same visible metadata.
+    thread_local! {
+        static PASSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    pub(super) fn check_live_access() {
+        assert!(
+            !PASSIVE.get(),
+            "passive inventory access requested live folder stamps"
+        );
+    }
+    fn browse(path: &Path) -> (Vec<oc_host::PluginInfo>, Option<Served>) {
+        PASSIVE.set(true);
+        let restored = restore(path);
+        let _ = plugins();
+        let _ = installed();
+        PASSIVE.set(false);
+        restored
+    }
 
     struct TempDir(PathBuf);
 
@@ -572,106 +512,39 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_inventory_answers_without_walking_the_bundles() {
-        let fixture = Fixture::new("load");
+    fn startup_restores_a_warm_or_stale_inventory_without_validating_paths() {
+        let fixture = Fixture::new("restore");
         let path = fixture.cache_file();
         let key = fixture.key();
         write(&path, &fixture.cache(&key)).unwrap();
-
-        let mut walks = 0;
-        let mut served = None;
-        load_into(
-            &path,
-            &key,
-            RunMode::Desktop,
-            &mut |cache| served = Some(cache.clone()),
-            &mut |_| walks += 1,
-        );
-
-        let served = served.expect("a matching cache must be served");
-        assert_eq!(walks, 0, "a matching key must not walk the bundles");
-        assert_eq!(served.plugins.len(), 1);
-        assert_eq!(served.plugins[0].name, "Loud");
-        assert_eq!(served.installed.len(), 1);
-    }
-
-    #[test]
-    fn a_moved_key_serves_the_stored_list_and_refreshes_in_the_background() {
-        let fixture = Fixture::new("stale");
-        let path = fixture.cache_file();
-        write(&path, &fixture.cache(&fixture.key())).unwrap();
+        let (plugins, warm) = browse(&path);
+        assert!(plugins.iter().any(|p| p.name == "Loud"));
+        assert_eq!(warm.unwrap().installed[0].name, "Loud");
         tick();
         std::fs::write(fixture.vst3.join("New.vst3"), b"bundle").unwrap();
-
-        let mut served = None;
-        let mut refresh = None;
-        load_into(
-            &path,
-            &fixture.key(),
-            RunMode::Desktop,
-            &mut |cache| served = Some(cache.clone()),
-            &mut |mode| refresh = Some(mode),
-        );
-
-        assert!(served.is_some(), "the stored list must still be served");
-        assert_eq!(refresh, Some(Refresh::Stale));
+        assert_ne!(fixture.key(), key);
+        let (plugins, stale) = browse(&path);
+        assert_eq!(stale.unwrap().key, key);
+        assert!(plugins.iter().any(|p| p.name == "Loud"));
+        assert!(!plugins.iter().any(|p| p.name == "New"));
     }
 
     #[test]
-    fn a_corrupt_cache_is_ignored_and_rebuilt() {
-        let fixture = Fixture::new("corrupt");
+    fn desktop_and_headless_restore_builtin_metadata_on_cold_or_corrupt_cache() {
+        let fixture = Fixture::new("cold");
         let path = fixture.cache_file();
-        std::fs::write(&path, b"{ not a cache").unwrap();
-
-        let mut served = false;
-        let mut refresh = None;
-        load_into(
-            &path,
-            &fixture.key(),
-            RunMode::Desktop,
-            &mut |_| served = true,
-            &mut |mode| refresh = Some(mode),
-        );
-
-        assert!(!served, "a corrupt file must not be served");
-        assert_eq!(refresh, Some(Refresh::Cold));
-    }
-
-    #[test]
-    fn headless_start_serves_cached_or_builtin_metadata_without_native_scans() {
-        let fixture = Fixture::new("headless");
-        let path = fixture.cache_file();
-        let key = fixture.key();
-        for cache_state in ["missing", "stale", "corrupt"] {
-            match cache_state {
-                "stale" => {
-                    let mut cache = fixture.cache(&key);
-                    cache.key.version = "different-build".into();
-                    write(&path, &cache).unwrap();
-                }
-                "corrupt" => std::fs::write(&path, b"{ malformed").unwrap(),
-                _ => {}
+        for bytes in [None, Some(b"{ malformed".as_slice())] {
+            if let Some(bytes) = bytes {
+                std::fs::write(&path, bytes).unwrap();
             }
-            let mut served = None;
-            load_into(
-                &path,
-                &key,
-                RunMode::Headless,
-                &mut |cache| served = Some(cache.clone()),
-                &mut |_| panic!("headless startup must not load unrelated native modules"),
+            let (plugins, previous) = browse(&path);
+            assert!(previous.is_none());
+            assert!(!plugins.is_empty());
+            assert!(
+                plugins
+                    .iter()
+                    .all(|p| p.format == oc_host::PluginFormat::Internal)
             );
-            let served = served.expect("metadata is published before targeted resolution");
-            if cache_state == "stale" {
-                assert_eq!(served.plugins[0].name, "Loud");
-            } else {
-                assert!(!served.plugins.is_empty());
-                assert!(
-                    served
-                        .plugins
-                        .iter()
-                        .all(|plugin| plugin.format == oc_host::PluginFormat::Internal)
-                );
-            }
         }
     }
 

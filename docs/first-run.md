@@ -64,9 +64,10 @@ controls the compressor without mixing the kick into the bass.
 
 ## Find local sounds
 
-The desktop can refresh a missing or stale plugin inventory at launch.
-Browsing lessons starts no scan. **Scan this computer** waits for any
-inventory refresh and searches sound folders. If the inventory was still
+Startup uses the last saved plugin list and this build’s built-in sounds.
+**Scan this computer** checks for plugin changes and searches sound folders.
+This can request access to Documents, external drives or network locations.
+Skip the scan to keep using the current list. If the inventory was still
 updating when the counts were taken, choose **Update counts**.
 
 If the scan reports a timeout or denied access in a sound folder, the
@@ -80,7 +81,7 @@ Expand a list and scroll within it to see plugins, instruments or folders.
 Unreadable plugins carry a warning. Instruments include SoundFonts, SFZ and
 sampler files. Samples have a count only. If a resource is missing, reconnect
 its drive or use **Add plugin folder…** or **Add sound folder…**. Adding a
-folder starts a scan. **Scan again** checks every plugin, including those
+folder refreshes an existing scan. **Scan again** checks every plugin, including those
 quarantined by an earlier scan.
 
 ## Choose optional downloads
@@ -100,7 +101,7 @@ Choose **Install later** to continue offline.
 
 Inspect the size, licence and publisher before choosing **Install**. Some
 plugins open a vendor installer. Sound packs show download, verification and
-extraction progress. A successful local installation starts another scan.
+extraction progress. A successful local installation refreshes any existing scan results.
 **Skip setup** leaves a download running. Use **Cancel** on its card or in the
 editor notice and check the outcome.
 

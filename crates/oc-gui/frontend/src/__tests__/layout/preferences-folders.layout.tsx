@@ -105,7 +105,7 @@ describe("Folders preferences page keyboard focus", () => {
     it(`${name} ${scale}: every row reached with Tab ${direction} stays clear of the details strip`, async () => {
       listenMock.mockImplementation(async () => () => {});
       invokeMock.mockImplementation(async (command: string) =>
-        command === "local_content_summary" || command === "local_content_scan" ? summary() : null);
+        command === "local_content_listing" || command === "local_content_scan" ? summary() : null);
       render(() => <PreferencesModal open onClose={() => {}} />);
       fireEvent.click(document.querySelector('[data-page="folders"]')!);
       await screen.findByText(i18n.t("folders.plugins"));
@@ -179,7 +179,7 @@ describe("Folders preferences page layout", () => {
         i18n.setLocale(locale);
         listenMock.mockImplementation(async () => () => {});
         invokeMock.mockImplementation(async (command: string) =>
-          command === "local_content_summary" || command === "local_content_scan" ? summary() : null);
+          command === "local_content_listing" || command === "local_content_scan" ? summary() : null);
         render(() => <PreferencesModal open onClose={() => {}} />);
         fireEvent.click(document.querySelector('[data-page="folders"]')!);
         await screen.findByText(i18n.t("folders.plugins"));
