@@ -26,11 +26,13 @@ struct Targets<'a> {
     inherited: BTreeMap<&'a str, Vec<usize>>,
 }
 impl Targets<'_> {
-    fn resolve(&self, a: &Address, output: &score::Project) -> Result<Vec<Binding>> {
+    fn resolve(&self, clip: &AutomationClip, output: &score::Project) -> Result<Vec<Binding>> {
+        let a = &clip.target;
         let bad = || gap(a.canonical_text(), PlaybackGap::TypedAutomationLane);
         if a.selects_non_main_output() {
             return Err(gap(a.canonical_text(), PlaybackGap::OutputSelector));
         }
+        let mapped = clip.mapped_bounds().map_err(|_| bad())?;
         let parameter = || match a.parameter_identity() {
             Some(ParameterIdentity::SchemaPath(path)) => Ok(path.joined()),
             _ => Err(bad()),
@@ -64,9 +66,14 @@ impl Targets<'_> {
                 )
             };
             let slot = resolve_effect_selector(chain, selector).map_err(|_| bad())?;
+            let parameter = parameter()?;
+            if let Some(bounds) = mapped {
+                mapping::check_receiver(&chain[slot].effect_type, &parameter, bounds)
+                    .map_err(|_| bad())?;
+            }
             Ok(Binding {
                 owner,
-                parameter: format!("fx{}.{}", slot + 1, parameter()?),
+                parameter: format!("fx{}.{}", slot + 1, parameter),
             })
         };
         let gain = |owner| Binding {
@@ -270,7 +277,7 @@ fn prepare(
         lfo,
         smoothing_ms: c.smoothing.map_or(0.0, |t| t.to_f64() * 1000.0),
         preserve_discontinuities: false,
-        value_mapping: None,
+        value_mapping: c.value_mapping,
         points: points.into_iter().map(|(_, p)| p).collect(),
     })
 }
@@ -334,7 +341,7 @@ pub(super) fn project(
                 .ok_or(LowerError::Limit)?;
             plan.budget.payload(bytes)?;
         }
-        let receivers = targets.resolve(&c.target, output)?;
+        let receivers = targets.resolve(c, output)?;
         for binding in receivers {
             plan.budget.charge(c.points.len() + 1)?;
             let owner_len = match binding.owner {
@@ -503,6 +510,8 @@ fn effect_lane(
         reset.mode = LaneMode::Envelope;
         reset.lfo = Default::default();
         reset.smoothing_ms = 0.0;
+        // The saved base is already in the receiver's unit.
+        reset.value_mapping = None;
         reset.points = vec![point(end, base)];
         lanes.push(lane);
         lanes.push(reset);

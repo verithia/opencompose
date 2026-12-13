@@ -478,6 +478,9 @@ pub struct Harmony {
 #[serde(deny_unknown_fields)]
 pub struct AutomationClip {
     pub target: Address,
+    /// Convert interpolated numeric input to the effect parameter's native unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_mapping: Option<crate::ast::AutomationValueMapping>,
     pub step: StepMode,
     pub smoothing: Option<ExactDecimal>,
     pub hold: bool,
@@ -697,6 +700,7 @@ pub struct LinkTarget {
 }
 
 mod lengths;
+mod mapping;
 pub use lengths::LengthSpellings;
 mod resolve;
 pub use resolve::*;

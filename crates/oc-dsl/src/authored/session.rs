@@ -224,6 +224,8 @@ impl Project {
                 }
                 ClipContent::Automation(a) => {
                     check_address(&a.target)?;
+                    a.mapped_bounds()
+                        .map_err(|_| "invalid automation mapping")?;
                     if (a.mode == Some(LaneMode::Lfo)) != a.lfo.is_some() {
                         return Err("inconsistent LFO mode");
                     }

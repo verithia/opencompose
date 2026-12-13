@@ -205,6 +205,7 @@ impl Reader {
         };
         Ok(AutomationClip {
             target,
+            value_mapping: f.mapping()?,
             step,
             points,
             smoothing: f.get("smoothing", |s| seconds(&mut self.lengths, s))?,
