@@ -46,7 +46,7 @@ describe("OS project delivery", () => {
     mount(new Promise<void>(resolve => { finish = resolve; }));
     await Promise.resolve(); wake(); expect(opened()).toHaveLength(0); finish();
     await vi.waitFor(() => expect(opened()).toHaveLength(1));
-    expect(opened()[0][1]).toEqual({path:"/music/cold.ocp"});
+    expect(opened()[0][1]).toEqual({path:"/music/cold.ocp", expectedRevision: 0});
     await vi.waitFor(() => expect(pending).toHaveLength(0));
   });
   it("handles warm notifications once and ignores current-document delivery", async () => {

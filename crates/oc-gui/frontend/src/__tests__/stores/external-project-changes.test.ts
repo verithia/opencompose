@@ -45,6 +45,33 @@ describe("external project synchronization", () => {
     expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(["get_undo_state"]);
   });
 
+  it.each(["open_file", "clip_project"])("pins %s to the prompt's saved revision until installation", async command => {
+    const loaded = { ...snapshot(11), dirty: true };
+    const edited = { ...snapshot(12, "Late edit"), save_epoch: 1, dirty: true };
+    store.applyExternalSnapshot(loaded);
+    const generation = store.documentIdentity().generation;
+    invokeMock.mockImplementation(async name => {
+      if (name === "save_file") return { ...makeSavedFile(loaded.file_path!), revision: 11 };
+      if (name === command) throw { kind: "project", message: "changed" };
+      if (name === "get_project") return edited;
+      if (name === "get_undo_state") return { can_undo: true, can_redo: false };
+    });
+    const prompt = store.confirmDiscardChanges();
+    await store.saveForUnsavedPrompt();
+    expect(await prompt).toBe(true);
+    expect(store.dirty()).toBe(false);
+    if (command === "open_file") await store.openFile("/other.ocp");
+    else await store.openClipFile("/other.ocp");
+    expect(calls(command)[0][1]).toMatchObject({ path: "/other.ocp", expectedRevision: 11 });
+    expect(store.documentIdentity()).toEqual({ generation, path: loaded.file_path });
+    expect(store.projectRevision).toBe(12);
+    expect(store.project.name).toBe("Late edit");
+    expect(store.dirty()).toBe(true);
+    const retry = store.confirmDiscardChanges();
+    store.answerUnsavedPrompt("cancel");
+    expect(await retry).toBe(false);
+  });
+
   it.each(["external", "playback", "rename", "refresh-only"])("reconciles a %s edit when Open fails", async kind => {
     const loaded = { ...snapshot(10), document_start: 8, save_epoch: 2 };
     const edited = { ...loaded, ...snapshot(11, "Surviving edit"), dirty: true };
@@ -277,9 +304,10 @@ describe("terminal admission", () => {
     const attached = listenMock.mock.calls.find(call => call[0] === "terminal_attachment")![1];
     attached({ payload: true });
     const generation = store.documentIdentity().generation;
+    let epoch = 0;
     const save = async (path: string) => {
       invokeMock.mockImplementation(async (command: string) =>
-        command === "save_file" ? { path, snapshot: null } : undefined);
+        command === "save_file" ? { ...makeSavedFile(path), revision: 10, save_epoch: ++epoch } : undefined);
       expect(await store.saveFile(path)).toBe(true);
       expect(store.documentIdentity().generation).toBe(generation);
       expect(store.filePath()).toBe(path);

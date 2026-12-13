@@ -920,6 +920,163 @@ fn owner_can_discover_and_stop_a_clean_standalone_after_the_project_moves() {
     }
 }
 
+fn change_music(clips: bool, revision: u64) -> Value {
+    if clips {
+        edit(CLIPS, &CLIPS.replace("C4 q", "F4 q"), revision)
+    } else {
+        json!({"tool":"project_set_name","args":{"name":"New score","expected_revision":revision}})
+    }
+}
+
+fn desktop_open_after_ready(clips: bool, changed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), clips, None);
+    rig.as_desktop();
+    let state = rig.state();
+    let source = rig.source();
+    let saved = crate::commands::save_document(None, state, None).unwrap();
+    assert!(saved.published);
+    let path = dir.path().join("other.ocp");
+    fs::write(&path, &source).unwrap();
+    let install = || {
+        let source = fs::read_to_string(&path).unwrap();
+        if clips {
+            let candidate = state::clip_document::Candidate::parse(source).unwrap();
+            crate::commands::install_requested_clip(
+                &mut state.lock_inner(),
+                path.clone(),
+                candidate,
+                false,
+                saved.revision,
+            )
+        } else {
+            let (project, text) = crate::commands::parse_project_source(source).unwrap();
+            crate::commands::install_requested_score(
+                &mut state.lock_inner(),
+                path.clone(),
+                project,
+                text,
+                saved.revision,
+            )
+        }
+    };
+    if !changed {
+        install().unwrap();
+        assert_eq!(state.lock_inner().file_path.as_ref(), Some(&path));
+        assert!(!state.lock_inner().dirty);
+        return;
+    }
+    let ready = Barrier::new(2);
+    let notify = Barrier::new(2);
+    let call = change_music(clips, saved.revision);
+    let request = json!({"action":"invoke","binding":rig.binding,"id":"desktop","calls":[call]});
+    let result = std::thread::scope(|threads| {
+        let worker = threads.spawn(|| {
+            rig.client(
+                &|id, args, owner| rig.dispatch(id, args, owner),
+                &|_| {
+                    ready.wait();
+                    ready.wait();
+                    true
+                },
+                &|_| {
+                    notify.wait();
+                    notify.wait();
+                    true
+                },
+            )
+            .handle(request.to_string().as_bytes())
+        });
+        ready.wait();
+        let epoch = crate::commands::begin_project_load(state);
+        ready.wait();
+        notify.wait();
+        let installed = install();
+        notify.wait();
+        let response = worker.join().unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(*state.project_load_epoch.lock().unwrap(), epoch);
+        installed
+    });
+    assert!(result.is_err());
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_ref(), Some(&rig.binding.project));
+    assert!(inner.dirty);
+    assert_eq!(inner.revision, saved.revision + 1);
+    assert_ne!(inner.dsl_source, source);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), source);
+}
+
+#[test]
+fn desktop_open_defers_to_late_score_edit() {
+    desktop_open_after_ready(false, true);
+}
+#[test]
+fn desktop_open_defers_to_late_clip_edit() {
+    desktop_open_after_ready(true, true);
+}
+#[test]
+fn desktop_open_replaces_clean_score_and_clip() {
+    desktop_open_after_ready(false, false);
+    desktop_open_after_ready(true, false);
+}
+
+fn changed_during_staging(clips: bool, replace: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), clips, None);
+    let original = rig.binding.project.clone();
+    let before = fs::read(&original).unwrap();
+    let moved = dir.path().join("moved.ocp");
+    let from = original.clone();
+    let to = moved.clone();
+    crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
+        fs::rename(&from, to).unwrap();
+        if replace {
+            fs::write(from, b"Other project").unwrap();
+        }
+    })));
+    let call = change_music(clips, rig.revision());
+    let result = rig.send(json!({"action":"invoke","id":"edit","calls":[call]}));
+    assert_eq!(fs::read(&moved).unwrap(), before);
+    if replace {
+        assert_eq!(fs::read(&original).unwrap(), b"Other project");
+    } else {
+        assert!(!original.exists());
+    }
+    assert_eq!(result["code"], "save_failed", "{result}");
+    assert_eq!(result["changed"], true);
+    assert!(rig.state().lock_inner().dirty);
+    let edited = rig.source();
+    assert_ne!(edited.as_bytes(), before);
+    if replace {
+        fs::remove_file(&original).unwrap();
+    }
+    fs::rename(&moved, &original).unwrap();
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":rig.host.proof}))["shutdown"],
+        true
+    );
+    assert_eq!(fs::read_to_string(original).unwrap(), edited);
+    assert!(!rig.state().lock_inner().dirty);
+}
+
+#[test]
+fn standalone_score_moved_after_staging() {
+    changed_during_staging(false, false);
+}
+#[test]
+fn standalone_score_replaced_after_staging() {
+    changed_during_staging(false, true);
+}
+#[test]
+fn standalone_clips_moved_after_staging() {
+    changed_during_staging(true, false);
+}
+#[test]
+fn standalone_clips_replaced_after_staging() {
+    changed_during_staging(true, true);
+}
+
 #[test]
 fn unsaved_history_cannot_recreate_or_overwrite_a_replaced_project() {
     let dir = tempfile::tempdir().unwrap();

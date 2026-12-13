@@ -78,7 +78,7 @@ impl ProcessLock {
         Self::project_in(project, &Self::account_data()?)
     }
 
-    fn account_data() -> Result<PathBuf, LockError> {
+    pub(crate) fn account_data() -> Result<PathBuf, LockError> {
         if cfg!(test) || oc_audio::private_fs::running_under_test() {
             return Ok(oc_audio::private_fs::test_root().join("account"));
         }
@@ -112,9 +112,12 @@ impl ProcessLock {
         Ok(lock)
     }
 
+    pub(crate) fn shared_directory(account: &Path) -> PathBuf {
+        account.join("OpenCompose-project-locks")
+    }
+
     fn shared_project_path(project: &Path, account: &Path) -> PathBuf {
-        account
-            .join("OpenCompose-project-locks")
+        Self::shared_directory(account)
             .join(format!("{}.lock", crate::project_data::path_key(project)))
     }
 

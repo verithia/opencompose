@@ -64,8 +64,15 @@ struct PublishResult {
 /// two hold a document the save path refuses. A refusal or a failed write is an
 /// error, so the caller can tell the file is stale.
 pub fn flush(inner: &mut AppStateInner) -> Result<Option<usize>, String> {
+    flush_checked(inner, None)
+}
+
+pub(crate) fn flush_checked(
+    inner: &mut AppStateInner,
+    expected: Option<&str>,
+) -> Result<Option<usize>, String> {
     let publication = snapshot_for_publish(inner)?;
-    let published = publish_captured(publication)?;
+    let published = publish_captured(publication, expected)?;
     if let Some(published) = &published {
         inner.record_written(&published.path, published.sha256.clone());
     }
@@ -83,7 +90,7 @@ pub fn flush_state(state: &AppState) -> Result<Option<usize>, String> {
         let inner = state.lock_inner();
         snapshot_for_publish(&inner)
     }?;
-    let published = publish_captured(publication)?;
+    let published = publish_captured(publication, None)?;
     if let Some(published) = &published {
         // The marker is written under the document lock the history owns.
         let mut inner = state.lock_inner();
@@ -137,7 +144,10 @@ fn snapshot_for_publish(inner: &AppStateInner) -> Result<Option<Publication>, St
 }
 
 /// Publish a captured document. Runs without the document lock.
-fn publish_captured(publication: Option<Publication>) -> Result<Option<PublishResult>, String> {
+fn publish_captured(
+    publication: Option<Publication>,
+    expected: Option<&str>,
+) -> Result<Option<PublishResult>, String> {
     let Some(Publication {
         project,
         source,
@@ -150,7 +160,7 @@ fn publish_captured(publication: Option<Publication>) -> Result<Option<PublishRe
     let _publishing = PUBLISH_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    match publish(&project, &source, &path) {
+    match publish(&project, &source, &path, expected) {
         Ok(Published::Current) => Ok(Some(PublishResult {
             bytes: None,
             path,
@@ -267,7 +277,12 @@ fn mark_stale(result: &mut serde_json::Value, reason: &str) {
 }
 
 /// Write `source` to `path`, keeping the content it replaces in one backup.
-fn publish(project: &Project, source: &str, path: &Path) -> Result<Published, String> {
+fn publish(
+    project: &Project,
+    source: &str,
+    path: &Path,
+    expected: Option<&str>,
+) -> Result<Published, String> {
     // The save path refuses a symlinked project; refuse it before the backup
     // step so a refused write leaves the directory alone.
     if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -276,6 +291,15 @@ fn publish(project: &Project, source: &str, path: &Path) -> Result<Published, St
     // Bytes already on disk are the durable record: a second exit event, or an
     // edit that changed nothing, must not rewrite the file.
     let previous = std::fs::read(path).ok();
+    if expected.is_some()
+        && previous
+            .as_deref()
+            .and_then(crate::project_data::content_sha256_bytes)
+            .as_deref()
+            != expected
+    {
+        return Err("The project file changed before saving.".into());
+    }
     if previous.as_deref() == Some(source.as_bytes()) {
         return Ok(Published::Current);
     }
@@ -283,8 +307,21 @@ fn publish(project: &Project, source: &str, path: &Path) -> Result<Published, St
         replace_file(&backup_path(path), &previous)
             .map_err(|error| format!("could not keep the previous content: {error}"))?;
     }
-    crate::project_resources::save(project, source, Some(path), path)
-        .map_err(|error| format!("could not write the project file: {error}"))?;
+    if let Some(expected) = expected {
+        let staged =
+            crate::project_resources::stage_score(project, source, Some(path), path, None)?;
+        // A standalone host owns the original bytes only. Rechecking after
+        // sync narrows the race with external editors but cannot exclude them.
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            || crate::project_data::content_sha256(path).as_deref() != Some(expected)
+        {
+            return Err("The project file changed before saving.".into());
+        }
+        staged.file.publish()?;
+    } else {
+        crate::project_resources::save(project, source, Some(path), path)
+            .map_err(|error| format!("could not write the project file: {error}"))?;
+    }
     Ok(Published::Bytes(source.len()))
 }
 

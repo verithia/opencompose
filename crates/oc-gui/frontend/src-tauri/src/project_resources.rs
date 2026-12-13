@@ -193,11 +193,27 @@ impl Drop for StagedFile {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_STAGE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 fn stage_text(
     collection: Collection,
     destination: &Path,
     new: &Path,
     source: &str,
+) -> Result<StagedFile, String> {
+    let account = crate::process_lock::ProcessLock::account_data().map_err(|e| e.to_string())?;
+    stage_text_in(collection, destination, new, source, &account)
+}
+
+fn stage_text_in(
+    collection: Collection,
+    destination: &Path,
+    new: &Path,
+    source: &str,
+    account: &Path,
 ) -> Result<StagedFile, String> {
     let parent = new
         .parent()
@@ -212,7 +228,10 @@ fn stage_text(
     // protects all names in this directory from adopting uncommitted media.
     // A clip save can already own the document lock, so never wait here.
     use crate::private_fs::{LockMode, LockWait};
-    let locks = crate::project_data::locks_root();
+    let locks = crate::process_lock::ProcessLock::shared_directory(account);
+    if locks.symlink_metadata().is_ok_and(|entry| !entry.is_dir()) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
+    }
     crate::private_fs::ensure_dir(&locks).map_err(|e| e.to_string())?;
     let key = crate::project_data::path_key(destination);
     let mode = if collection.files.is_empty() {
@@ -246,6 +265,10 @@ fn stage_text(
         .and_then(|_| file.sync_all());
     drop(file);
     result.map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    if let Some(after) = AFTER_STAGE.take() {
+        after();
+    }
     Ok(staged)
 }
 
@@ -1171,6 +1194,55 @@ mod tests {
     }
 
     const KIT_SOURCE: &str = "@project \"Kit\"\n  tempo: 120\n  time_signature: 4/4\n@kit basic\n  pad kick | note: C2\n  pad snare | note: D2\n  layer kick | low: 1, high: 127, sample: \"media/kick.wav\"\n  layer snare | low: 1, high: 127, sample: \"media/snare.wav\"\n@track drums | instrument: drums/drumkit, preset: basic\n  @pattern beat [1:1 - 1:2]\n    kick 1:0 ff\n    snare 1:1 ff\n";
+
+    #[test]
+    fn separate_profiles_cannot_adopt_uncommitted_media() {
+        const CHILD: &str = "OC_TEST_SAVE_FOLDER";
+        const ACCOUNT: &str = "OC_TEST_SAVE_ACCOUNT";
+        let kit = oc_dsl::parse(KIT_SOURCE).unwrap();
+        if let Some(folder) = std::env::var_os(CHILD) {
+            let folder = PathBuf::from(folder);
+            let account = PathBuf::from(std::env::var_os(ACCOUNT).unwrap());
+            let old = folder.join("old/song.ocp");
+            let target = folder.join("new/other.ocp");
+            let (destination, media) = prepare_collection(&kit, Some(&old), &target).unwrap();
+            if let Ok(staged) = stage_text_in(media, &destination, &target, KIT_SOURCE, &account) {
+                staged.publish().unwrap();
+            }
+            return;
+        }
+        let f = Fixture::new();
+        std::fs::create_dir(f.old().join("media")).unwrap();
+        write_sample(&f.old().join("media/kick.wav"));
+        write_sample(&f.old().join("media/snare.wav"));
+        let staged = stage_score(&kit, KIT_SOURCE, Some(&f.source()), &f.target(), None).unwrap();
+        let second = f.new_dir().join("other.ocp");
+        let account = crate::process_lock::ProcessLock::account_data().unwrap();
+        let publish = || {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "project_resources::tests::separate_profiles_cannot_adopt_uncommitted_media",
+                ])
+                .env(CHILD, &f.0)
+                .env(ACCOUNT, &account)
+                .env("OPENCOMPOSE_CONFIG_DIR", f.0.join("profile"))
+                .status()
+                .unwrap();
+            assert!(result.success());
+        };
+        publish();
+        drop(staged);
+        assert!(
+            !second.exists(),
+            "the other project adopted media that rollback removes"
+        );
+        assert!(!f.new_dir().join("media/kick.wav").exists());
+        publish();
+        let winner = oc_dsl::parse(&std::fs::read_to_string(second).unwrap()).unwrap();
+        assert!(oc_dsl::media::missing(&winner, &f.new_dir()).is_empty());
+        assert_eq!(render(&winner, f.new_dir()), render(&kit, f.old()));
+    }
 
     #[test]
     fn staged_media_cannot_be_adopted_before_commit_or_rollback() {

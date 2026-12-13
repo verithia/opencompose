@@ -293,15 +293,25 @@ pub async fn clip_project(
     .map_err(ProjectError::other)?;
     save_before_replacement(&app);
     let result = dispatch_replacement(app.clone(), load_epoch, move |inner| {
-        inner
-            .check_revision(Some(expected_revision))
-            .map_err(ProjectError::other)?;
-        install_clip_project(inner, path, candidate, create)?;
+        install_requested_clip(inner, path, candidate, create, expected_revision)?;
         Ok(())
     })
     .await?;
     warm_preload_later(&app, result.revision);
     Ok(result)
+}
+
+pub(crate) fn install_requested_clip(
+    inner: &mut AppStateInner,
+    path: PathBuf,
+    candidate: crate::state::clip_document::Candidate,
+    create: bool,
+    expected_revision: u64,
+) -> Result<ProjectSnapshot, ProjectError> {
+    inner
+        .check_revision(Some(expected_revision))
+        .map_err(ProjectError::other)?;
+    install_clip_project(inner, path, candidate, create)
 }
 
 pub(crate) fn install_clip_project(
@@ -408,6 +418,7 @@ pub async fn clip_operation(
 #[tauri::command]
 pub async fn open_file(
     path: String,
+    expected_revision: u64,
     app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, ProjectError> {
     app.state::<AppState>()
@@ -433,15 +444,11 @@ pub async fn open_file(
     .await
     .map_err(ProjectError::other)?;
     let parsed = started.elapsed();
-    let snapshot = replace_project_on_main_thread(
-        app.clone(),
-        project,
-        Some(PathBuf::from(&path)),
-        load_epoch,
-        false,
-        false,
-        Some(text),
-    )
+    save_before_replacement(&app);
+    let snapshot = dispatch_replacement(app.clone(), load_epoch, move |inner| {
+        install_requested_score(inner, path.into(), project, text, expected_revision)?;
+        Ok(())
+    })
     .await?;
     log::info!(
         "gui: open_file parse={parsed:?} commit={:?} total={:?}",
@@ -451,6 +458,19 @@ pub async fn open_file(
     // The document is on screen; the graph and the device open behind it.
     warm_preload_later(&app, snapshot.revision);
     Ok(snapshot)
+}
+
+pub(crate) fn install_requested_score(
+    inner: &mut AppStateInner,
+    path: PathBuf,
+    project: Project,
+    text: ProjectText,
+    expected_revision: u64,
+) -> Result<ProjectSnapshot, ProjectError> {
+    inner
+        .check_revision(Some(expected_revision))
+        .map_err(ProjectError::other)?;
+    replace_project_with(inner, project, Some(path), false, Some(text), false)
 }
 
 /// A project file's text and the project it parses to.

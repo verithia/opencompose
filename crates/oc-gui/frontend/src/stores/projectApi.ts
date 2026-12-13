@@ -76,7 +76,8 @@ export const previewShow = (side: "base" | "proposal") =>
 export const previewAccept = () => invoke<ProjectSnapshot>("preview_accept");
 export const previewCancel = () => invoke<ProjectSnapshot>("preview_cancel");
 export const previewState = () => invoke<PreviewState | null>("preview_state");
-export const openFile = (path: string) => invoke<ProjectSnapshot>("open_file", { path });
+export const openFile = (path: string, expectedRevision: number) =>
+  invoke<ProjectSnapshot>("open_file", { path, expectedRevision });
 /** Give the project another file; its history and backup move with it. */
 export const moveProject = (to: string) => invoke<ProjectSnapshot>("move_project", { to });
 export interface SavedFile {

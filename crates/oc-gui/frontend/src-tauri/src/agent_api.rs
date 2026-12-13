@@ -3411,8 +3411,12 @@ fn dispatch_tool(
             if request.clips == Some(true) {
                 return open_clip(app, id, args, request.path, false);
             }
+            let expected = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
+                .map_err(|error| error.to_string())?
+                .expected()
+                .unwrap_or_else(|| state(app).lock_inner().revision);
             to_value(
-                block_on(commands::open_file(request.path, app.clone()))
+                block_on(commands::open_file(request.path, expected, app.clone()))
                     .map_err(ToolError::from)?,
             )
         }

@@ -669,13 +669,14 @@ async function setProjectName(name: string): Promise<boolean> {
 }
 
 async function openFile(path: string) {
+  const expected = Math.max(0, appliedRevision);
   const loadEpoch = await prepareProjectReplacement();
   if (loadEpoch !== projectLoadEpoch) return;
   setLoading(true);
   invalidatePluginPanelCache();
   try {
     const started = performance.now();
-    const snap = await api.openFile(path);
+    const snap = await api.openFile(path, expected);
     const fetched = performance.now();
     if (loadEpoch !== projectLoadEpoch) return;
     applySnapshot(snap, loadEpoch);
