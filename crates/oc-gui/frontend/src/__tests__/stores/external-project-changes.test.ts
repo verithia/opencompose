@@ -3,6 +3,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { invokeMock, listenMock, makeAuditionTransport, makeSavedFile, makeSnapshot, TRANSPORT_PLAYING, TRANSPORT_STOPPED } from "../setup";
 import type { TransportSnapshot } from "../../types/transport";
 import { store } from "../../stores/project";
+import { recordStore, type RecordState } from "../../stores/record";
 import { mountExternalProjectChanges, terminalAttached, type ExternalProjectChange } from "../../stores/externalProjectChanges";
 
 let stop: (() => void) | undefined;
@@ -387,6 +388,7 @@ describe("playback across external document replacement", () => {
 
   afterEach(async () => {
     hold = "";
+    recordStore.dispose();
     await store.stop();
     vi.useRealTimers();
   });
@@ -575,6 +577,105 @@ describe("playback across external document replacement", () => {
     await pending;
     expect(store.takeSolo()).toEqual({ track: "vox", take: 3 });
     expect(store.error()).toBeNull();
+  });
+
+  const recorded: RecordState = {
+    armed: "Lead", recording: false, seconds: 0, report: "Old take", disabled_reason: null,
+    count_in_remaining_frames: 0, mode: "midi", audio_device: null,
+    midi: { target: "Old pattern", quantise: "eighth", overdub: true, input: "Keys" },
+  };
+  const take = { ...TRANSPORT_STOPPED(), duration_seconds: 30, position_beats: 8,
+    record: recorded, project: snapshot(12, "Old take") };
+
+  it.each(["local", "external"])("drops a committed take and MIDI selection on %s replacement", async origin => {
+    invokeMock.mockResolvedValueOnce({ ...take, project: { ...current, revision: 11 } });
+    await recordStore.stop();
+    expect(store.selectedPatternName()).toBe("Old pattern");
+    expect(store.transport().record).toEqual(recorded);
+    if (origin === "external") replace();
+    else {
+      invokeMock.mockImplementation(async command => command === "open_file" ? replacement : undefined);
+      await store.openFile(replacement.file_path!);
+    }
+    expect(store.project.name).toBe("Opened");
+    expect(store.transport().record).toBeUndefined();
+    expect(store.selectedPatternName()).toBeNull();
+  });
+
+  it("keeps the new playback and selection when the previous take finishes late", async () => {
+    hold = "stop_recording";
+    const pending = recordStore.stop();
+    replace();
+    store.setSelectedPatternName("New pattern");
+    live = resumed;
+    await store.seek(4);
+    await store.play();
+    release(take);
+    await pending;
+    expect(store.transport()).toEqual(resumed);
+    expect(store.smoothPositionBeats()).toBe(4);
+    expect(store.selectedPatternName()).toBe("New pattern");
+    expect(store.project.name).toBe("Opened");
+    expect(recordStore.report()).toBeNull();
+    expect(recordStore.armed()).toBeNull();
+  });
+
+  it("clears a recording refusal when replacing the document", async () => {
+    invokeMock.mockRejectedValueOnce(new Error("old refusal"));
+    await recordStore.arm("Lead");
+    expect(recordStore.error()).toContain("old refusal");
+    replace();
+    expect(recordStore.error()).toBeNull();
+  });
+
+  it("drops pending record state and targets while retaining device and MIDI settings", async () => {
+    recordStore.adoptRecord(recorded);
+    hold = "stop_recording";
+    const pending = recordStore.stop();
+    expect(recordStore.pending()).toBe(true);
+    replace();
+    const pendingAtOpen = recordStore.pending();
+    fail(new Error("late"));
+    await pending;
+    expect(pendingAtOpen).toBe(false);
+    expect(recordStore.error()).toBeNull();
+    expect(recordStore.midi()).toEqual({ ...recorded.midi, target: null });
+    expect(recordStore.armed()).toBeNull();
+    expect(recordStore.report()).toBeNull();
+  });
+
+  it.each(["start", "arm", "quantise", "overdub"])("ignores old %s during a new arm request", async action => {
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve(action === "start" || action === "arm"
+        ? { ...playing, record: { ...recorded, recording: true } } : recorded.midi);
+    }));
+    const pending = action === "start" ? recordStore.start() : action === "arm" ? recordStore.arm("Lead")
+      : action === "quantise" ? recordStore.setQuantise("eighth") : recordStore.setOverdub(true);
+    replace();
+    hold = "arm_track";
+    const arm = recordStore.arm("Other");
+    finish();
+    await pending;
+    expect(recordStore.recording()).toBe(false);
+    expect(recordStore.midi().target).toBeNull();
+    expect(recordStore.pending()).toBe(true);
+    expectReset();
+    release({ ...take, record: { ...recorded, armed: "Other" } });
+    await arm;
+    expect(recordStore.armed()).toBe("Other");
+    expect(recordStore.pending()).toBe(false);
+  });
+
+  it("accepts a pending recording after a same-document edit", async () => {
+    hold = "stop_recording";
+    const pending = recordStore.stop();
+    emit({ snapshot: { ...current, revision: 11 }, replaces_document: false });
+    release(take);
+    await pending;
+    expect(store.project.name).toBe("Old take");
+    expect(recordStore.report()).toBe("Old take");
+    expect(store.selectedPatternName()).toBe("Old pattern");
   });
 
   it("keeps a pending poll through ordinary edits, Save As and rejected replacement events", async () => {

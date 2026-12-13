@@ -564,6 +564,15 @@ export function createPlaybackStore(
     if (localSampleAction(owner, path)) return stopAudition();
   }
 
+  function clearDocumentTakes() {
+    setTakeSolo(null);
+    // The toolbar adopts record data whenever the transport changes, including
+    // when the new arrangement publishes its duration.
+    if (transport().record || transport().project) {
+      setTransport(({ record, project, ...state }) => state);
+    }
+  }
+
   /** Audition a take. The DSL is never written; `null` clears the audition. */
   async function auditionTake(track: string | null, take: number | null) {
     const generation = documentGeneration();
@@ -1338,7 +1347,7 @@ export function createPlaybackStore(
     setScrubPosition,
     playbackLoading,
     takeSolo,
-    clearTakeSolo: () => setTakeSolo(null),
+    clearDocumentTakes,
     smoothPositionBeats,
     cursorActive,
     previewCursorBeats,
