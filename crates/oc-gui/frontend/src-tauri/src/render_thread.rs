@@ -519,6 +519,14 @@ fn fade_closed_loop_pass(
     crate::audio::fade_out_tail(chunk, chunk.len());
 }
 
+/// A pending project owns the next load result. A failure on the graph it
+/// replaces can still arrive between enqueue and dispatch.
+#[derive(Default)]
+struct LoadReport {
+    queued: usize,
+    error: Option<String>,
+}
+
 pub struct StreamingPlayback {
     /// Ring buffer consumer (audio callback reads from here).
     /// Wrapped in UnsafeCell because the audio callback needs &mut access
@@ -574,7 +582,7 @@ pub struct StreamingPlayback {
     #[cfg(test)]
     pub sounding_voices: Arc<AtomicU64>,
     /// Main/render-thread diagnostic only; the audio callback never locks this.
-    load_error: Mutex<Option<String>>,
+    load_report: Mutex<LoadReport>,
     /// Incremented on seek. Audio callback discards stale buffer data when this
     /// changes. Render thread writes this value after flushing and re-rendering.
     pub seek_generation: AtomicU64,
@@ -630,6 +638,15 @@ pub struct StreamingPlayback {
 }
 
 impl StreamingPlayback {
+    fn mark_project_loaded(&self) {
+        // Serialize publication with enqueue so an older load cannot finish
+        // a newer request while the worker still has it in the queue.
+        let report = self.load_report.lock().unwrap();
+        if report.queued == 0 {
+            self.project_loaded.store(true, Ordering::Release);
+        }
+    }
+
     /// Get the consumer pointer.
     /// SAFETY: Caller must guarantee single-threaded access (only from audio callback).
     pub unsafe fn consumer_ptr(&self) -> *mut rtrb::Consumer<f32> {
@@ -861,7 +878,7 @@ fn streaming_playback(consumer: rtrb::Consumer<f32>) -> StreamingPlayback {
         chain_patches: AtomicU64::new(0),
         #[cfg(test)]
         sounding_voices: Arc::new(AtomicU64::new(0)),
-        load_error: Mutex::new(None),
+        load_report: Mutex::default(),
         seek_generation: AtomicU64::new(0),
         callback_generation: AtomicU64::new(0),
         muted: AtomicBool::new(false),
@@ -992,8 +1009,9 @@ impl RenderThreadHandle {
             &cmd,
             RenderCommand::ProjectChanged { .. } | RenderCommand::SavedRackMacro { .. }
         ) {
+            let mut report = self.playback.load_report.lock().unwrap();
+            report.queued += 1;
             self.playback.project_loaded.store(false, Ordering::Release);
-            *self.playback.load_error.lock().unwrap() = None;
         }
         self.cmd_tx
             .send(cmd)
@@ -1033,7 +1051,11 @@ impl RenderThreadHandle {
 
     /// Reason the last project load failed, if it did.
     pub fn load_error(&self) -> Option<String> {
-        self.playback.load_error.lock().unwrap().clone()
+        let report = self.playback.load_report.lock().unwrap();
+        if report.queued != 0 {
+            return None;
+        }
+        report.error.clone()
     }
 
     /// Live touch state shared with the GUI commands.
@@ -3492,7 +3514,7 @@ fn fail_playback(state: &mut RenderState, playback: &StreamingPlayback, error: S
     playback.active_sources.store(0, Ordering::Release);
     playback.meters.clear();
     playback.meters.set_unavailable(error.clone());
-    *playback.load_error.lock().unwrap() = Some(error);
+    playback.load_report.lock().unwrap().error = Some(error);
     invalidate_playback_buffer(playback);
 }
 
@@ -3646,7 +3668,7 @@ fn render_loop(
             state.warm_fill = false;
             playback.warm_state.store(WARM_IDLE, Ordering::Release);
             playback.active.store(false, Ordering::Release);
-            *playback.load_error.lock().unwrap() = Some(error);
+            playback.load_report.lock().unwrap().error = Some(error);
         }
         // Check for commands (non-blocking when playing, blocking when idle)
         let cmd = if state.playing
@@ -3673,11 +3695,13 @@ fn render_loop(
         let requested_loop = playback.loop_generation.load(Ordering::Acquire);
         if requested_loop != loop_generation {
             loop_generation = requested_loop;
-            if state.playing && !state.warm_fill && state.seek_target.is_none() {
-                let audible = playback.audible_frames();
-                if !seek_or_fail(&mut state, &playback, audible) {
-                    continue;
-                }
+            // A failed seek already invalidates the graph and ring. The
+            // dequeued command still needs dispatch and acknowledgement.
+            if state.playing
+                && !state.warm_fill
+                && state.seek_target.is_none()
+                && seek_or_fail(&mut state, &playback, playback.audible_frames())
+            {
                 state.ring_prefilled = false;
                 // Flush the previous generation before this one is written.
                 invalidate_playback_buffer(&playback);
@@ -3868,6 +3892,13 @@ fn render_loop(
                     state.correlation.reset();
                 }
                 RenderCommand::Seek { frame } => {
+                    // Reject the position without replacing the original
+                    // failure with a second error for the discarded project.
+                    if state.project.is_none()
+                        && playback.load_report.lock().unwrap().error.is_some()
+                    {
+                        continue;
+                    }
                     // A seek to the opening frame already staged by warm-up
                     // can keep that lookahead for the first Play.
                     if !state.playing
@@ -3925,6 +3956,11 @@ fn render_loop(
                     warm,
                     ..
                 } => {
+                    {
+                        let mut report = playback.load_report.lock().unwrap();
+                        report.queued = report.queued.saturating_sub(1);
+                        report.error = None;
+                    }
                     if state.playing
                         && rack_macro.as_ref().is_some_and(|edit| {
                             state.try_commit_rack_macro(
@@ -3938,7 +3974,7 @@ fn render_loop(
                         state.source_signature =
                             source_signature(&project, &soundfont_path, root.as_deref());
                         state.project = Some(*project);
-                        playback.project_loaded.store(true, Ordering::Release);
+                        playback.mark_project_loaded();
                         continue;
                     }
                     let was_playing = state.playing;
@@ -3979,7 +4015,7 @@ fn render_loop(
                             warm_first = None;
                         }
                     }
-                    playback.project_loaded.store(true, Ordering::Release);
+                    playback.mark_project_loaded();
                     log::info!(
                         "[render_thread] Project loaded: {} tracks, {:.1}s duration",
                         state.num_tracks,
@@ -4005,7 +4041,7 @@ fn render_loop(
                                 .then_some(current_frame.min(state.timeline_end()));
                             invalidate_playback_buffer(&playback);
                             state.publish_ends(&playback);
-                            playback.project_loaded.store(true, Ordering::Release);
+                            playback.mark_project_loaded();
                             playback
                                 .active_sources
                                 .store(state.renderers.len() as u64, Ordering::Release);
@@ -4068,7 +4104,7 @@ fn render_loop(
                                 .then_some(current_frame.min(state.timeline_end()));
                             invalidate_playback_buffer(&playback);
                             state.publish_ends(&playback);
-                            playback.project_loaded.store(true, Ordering::Release);
+                            playback.mark_project_loaded();
                             playback
                                 .active_sources
                                 .store(state.renderers.len() as u64, Ordering::Release);

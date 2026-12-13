@@ -1,3 +1,5 @@
+mod loop_recovery;
+
 #[test]
 fn live_midi_cc_reaches_mixer_effects_without_an_audition_or_take() {
     use super::*;
