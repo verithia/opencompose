@@ -19,8 +19,8 @@ use oc_dsl::{
 };
 use serde_json::{Value, json};
 
-mod splice;
 mod inspect;
+mod splice;
 mod targets;
 pub(crate) use splice::isolate;
 pub(crate) use targets::replacement;
