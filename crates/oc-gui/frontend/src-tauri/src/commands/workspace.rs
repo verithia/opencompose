@@ -28,7 +28,7 @@ pub struct WorkspaceView {
     pub detached: bool,
     /// True when a directory was chosen, not merely adopted from the open file.
     pub chosen: bool,
-    /// False when the directory is gone, so the chooser can say so.
+    /// False when there is no directory or its contents cannot be listed.
     pub exists: bool,
     pub projects: Vec<WorkspaceProject>,
     /// The `.ocp` files the directory holds before [`MAX_PROJECTS`] cut the list.
@@ -60,9 +60,14 @@ pub fn workspace_current(state: State<AppState>) -> WorkspaceView {
 pub fn workspace_open(
     app: tauri::AppHandle,
     path: String,
+    folder_only: Option<bool>,
     state: State<AppState>,
 ) -> Result<WorkspaceView, String> {
-    let view = open_for(&state, &path)?;
+    let view = if folder_only == Some(true) {
+        open_folder_for(&state, Path::new(&path))?
+    } else {
+        open_for(&state, &path)?
+    };
     crate::agent_api::session::conversation_changed(&app);
     Ok(view)
 }
@@ -106,30 +111,57 @@ pub fn scoped_workspace(inner: &AppStateInner, requested: Option<&Path>) -> Opti
 /// Current workspace for a project.
 pub fn current_for(state: &AppState) -> WorkspaceView {
     let inner = state.lock_inner();
-    view(&inner)
+    view(&inner, None)
 }
 
 /// Open a workspace for a project.
 pub fn open_for(state: &AppState, path: &str) -> Result<WorkspaceView, String> {
-    let dir = adopt(path)?;
+    open_folder_for(state, &adopt(path)?)
+}
+
+/// A folder selected from recents must not adopt its parent if a file now
+/// occupies the stored path.
+pub(super) fn open_folder_for(state: &AppState, path: &Path) -> Result<WorkspaceView, String> {
+    open_folder_with(state, path, list_projects)
+}
+
+pub(super) fn open_folder_with(
+    state: &AppState,
+    path: &Path,
+    list: impl FnOnce(&Path) -> std::io::Result<Projects>,
+) -> Result<WorkspaceView, String> {
+    let dir = workspaces::canonical_dir(path)?;
+    // A directory may allow metadata but deny listing. Check the contents
+    // before changing either the conversation scope or the recent order.
+    let projects = list(&dir).map_err(|error| format!("workspace {}: {error}", dir.display()))?;
     // The recents are a convenience: a registry that cannot be written must not
     // stop the operator from working in the directory.
     if let Err(error) = Registry::config().remember(&dir, &crate::ai::sessions::now()) {
         log::warn!("[workspace] recents not updated: {error}");
     }
-    Ok(select_workspace(state, WorkspaceChoice::Folder(dir)))
+    Ok(select_workspace(
+        state,
+        WorkspaceChoice::Folder(dir),
+        Some(projects),
+    ))
 }
 
 /// Detached workspace for a project.
 pub fn detached_for(state: &AppState) -> WorkspaceView {
-    select_workspace(state, WorkspaceChoice::Detached)
+    select_workspace(state, WorkspaceChoice::Detached, None)
 }
 
 fn effective_workspace(inner: &AppStateInner) -> Option<PathBuf> {
     scoped_workspace(inner, None).map(|path| workspaces::canonical_dir(&path).unwrap_or(path))
 }
 
-fn select_workspace(state: &AppState, choice: WorkspaceChoice) -> WorkspaceView {
+type Projects = (Vec<WorkspaceProject>, usize);
+
+fn select_workspace(
+    state: &AppState,
+    choice: WorkspaceChoice,
+    projects: Option<Projects>,
+) -> WorkspaceView {
     let mut inner = state.lock_inner();
     let previous = effective_workspace(&inner);
     inner.workspace = Some(choice);
@@ -138,7 +170,7 @@ fn select_workspace(state: &AppState, choice: WorkspaceChoice) -> WorkspaceView 
     if effective_workspace(&inner) != previous {
         inner.session_lock = None;
     }
-    view(&inner)
+    view(&inner, projects)
 }
 
 /// The directory a workspace request names: the path itself, or the directory of
@@ -156,16 +188,17 @@ fn adopt(path: &str) -> Result<PathBuf, String> {
             .map(Path::to_path_buf)
             .ok_or_else(|| format!("workspace {}: has no directory", named.display()))?
     };
-    workspaces::canonical_dir(&dir)
+    Ok(dir)
 }
 
-fn view(inner: &AppStateInner) -> WorkspaceView {
+fn view(inner: &AppStateInner, projects: Option<Projects>) -> WorkspaceView {
     // The view is the workspace, not the open file: a chosen directory wins, and
     // only an unchosen one falls back to the project's, canonicalised so it compares.
     let path = effective_workspace(inner);
     let name = path.as_deref().map(workspaces::display_name);
-    let (projects, total_projects) = path.as_deref().map(list_projects).unwrap_or_default();
-    let exists = path.as_deref().is_some_and(Path::is_dir);
+    let listing = projects.or_else(|| path.as_deref().and_then(|dir| list_projects(dir).ok()));
+    let exists = listing.is_some();
+    let (projects, total_projects) = listing.unwrap_or_default();
     WorkspaceView {
         exists,
         path: path.map(|path| path.to_string_lossy().to_string()),
@@ -177,27 +210,23 @@ fn view(inner: &AppStateInner) -> WorkspaceView {
     }
 }
 
-/// The `.ocp` files in `dir`, by name, plus how many there were. A directory
-/// that cannot be read lists nothing: a workspace whose folder is gone must not
-/// fail the whole answer.
-fn list_projects(dir: &Path) -> (Vec<WorkspaceProject>, usize) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (Vec::new(), 0);
-    };
-    let mut projects: Vec<WorkspaceProject> = entries
-        .flatten()
-        .filter(|entry| entry.path().is_file())
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("ocp"))
-        })
-        .map(|entry| WorkspaceProject {
-            name: entry.file_name().to_string_lossy().to_string(),
-            path: entry.path().to_string_lossy().to_string(),
-        })
-        .collect();
+/// The `.ocp` files in `dir`, by name, plus how many there were.
+fn list_projects(dir: &Path) -> std::io::Result<Projects> {
+    let mut projects = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ocp"))
+            && path.is_file()
+        {
+            projects.push(WorkspaceProject {
+                name: entry.file_name().to_string_lossy().to_string(),
+                path: path.to_string_lossy().to_string(),
+            });
+        }
+    }
     projects.sort_by(|left, right| {
         left.name
             .to_lowercase()
@@ -206,5 +235,5 @@ fn list_projects(dir: &Path) -> (Vec<WorkspaceProject>, usize) {
     });
     let total = projects.len();
     projects.truncate(MAX_PROJECTS);
-    (projects, total)
+    Ok((projects, total))
 }

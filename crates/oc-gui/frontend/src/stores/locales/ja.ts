@@ -1316,6 +1316,8 @@ export const ja = {
   "workspace.noRecentHint": "開いたフォルダーがここに並び、次回は 1 クリックで開けます。",
   "workspace.projectsIn": "{name} のプロジェクト",
   "workspace.noProjects": "このフォルダーにはまだプロジェクトファイルがありません。",
+  "workspace.unavailable": "フォルダーを開けません",
+  "workspace.retryFolder": "ドライブの接続とフォルダーのアクセス権を確認し、もう一度フォルダーを選択してください。",
   "workspace.openFolder": "フォルダーを開く…",
   "workspace.openClipProject": "クリッププロジェクトを開く…",
   "workspace.newClipProject": "新規クリッププロジェクト",

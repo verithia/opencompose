@@ -24,8 +24,6 @@ export interface WorkspaceEntry {
   name: string;
   path: string;
   opened: string;
-  /** False when the folder is gone; the chooser marks the row. */
-  exists?: boolean;
 }
 
 /**
@@ -39,7 +37,7 @@ export interface WorkspaceView {
   detached: boolean;
   /** True when a directory was chosen, not merely adopted from the open file. */
   chosen: boolean;
-  /** False when the directory is gone. */
+  /** False when no directory is available to list. */
   exists: boolean;
   projects: WorkspaceProject[];
   /** Files the directory holds before the backend cut the list. */
@@ -50,7 +48,12 @@ const [view, setView] = createSignal<WorkspaceView | null>(null);
 const [recents, setRecents] = createSignal<WorkspaceEntry[]>([]);
 const [asked, setAsked] = createSignal(false);
 const [busy, setBusy] = createSignal(false);
-const [error, setError] = createSignal<string | null>(null);
+const [failure, setFailure] = createSignal<{ message: string; folder?: string } | null>(null);
+const error = () => failure()?.message ?? null;
+const failedFolder = () => failure()?.folder;
+function setError(message: string | null, folder?: string) {
+  setFailure(message === null ? null : { message, folder });
+}
 const [chooserOpen, setChooserOpen] = createSignal(false);
 
 /** The view a command answer carries, or `null` when it is not one. */
@@ -82,7 +85,7 @@ export function workspaceEntries(payload: unknown): WorkspaceEntry[] {
   return payload.filter((entry): entry is WorkspaceEntry => {
     const value = entry as Partial<WorkspaceEntry> | null;
     return !!value && typeof value.path === "string" && typeof value.name === "string";
-  }).map((entry) => ({ ...entry, exists: entry.exists !== false }));
+  });
 }
 
 /**
@@ -144,17 +147,17 @@ async function refresh(): Promise<void> {
 }
 
 /** Makes `path` (a directory, or a project file's directory) the workspace. */
-async function open(path: string): Promise<boolean> {
+async function open(path: string, kind: "folder" | "project" = "folder"): Promise<boolean> {
   setBusy(true);
   setError(null);
   try {
-    const answer = workspaceView(await invoke("workspace_open", { path }));
-    if (!answer) throw new Error("workspace_open returned no workspace");
+    const answer = workspaceView(await invoke("workspace_open", { path, folderOnly: kind === "folder" }));
+    if (!answer) throw new Error(i18n.t("workspace.unavailable"));
     setView(answer);
     await refresh();
     return true;
   } catch (e) {
-    setError(errorText(e));
+    setError(i18n.t("workspace.retryFolder") + " " + errorText(e), kind === "folder" ? path : undefined);
     return false;
   } finally {
     setBusy(false);
@@ -218,7 +221,7 @@ async function openProject(
     }
     // A rejected document must leave the conversation scope and recents alone.
     if (source === "workspace") {
-      if (!await open(path)) store.setError(error());
+      if (!await open(path, "project")) store.setError(error());
       setChooserOpen(false);
     }
     return true;
@@ -319,6 +322,7 @@ async function continueDetached(): Promise<void> {
 async function forget(path: string): Promise<void> {
   try {
     setRecents(workspaceEntries(await invoke("workspace_forget", { path })));
+    if (failedFolder() === path) setError(null);
   } catch (e) {
     setError(errorText(e));
   }
@@ -333,6 +337,7 @@ export const workspaceStore = {
   recents,
   busy,
   error,
+  failedFolder,
   chooserOpen,
   init,
   refresh,

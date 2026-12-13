@@ -1310,6 +1310,8 @@ export const es = {
   "workspace.noRecentHint": "Las carpetas que abras aparecen aquí, para empezar con un clic.",
   "workspace.projectsIn": "Proyectos en {name}",
   "workspace.noProjects": "Esta carpeta todavía no tiene archivos de proyecto.",
+  "workspace.unavailable": "Carpeta no disponible",
+  "workspace.retryFolder": "Comprueba la unidad y los permisos de la carpeta y vuelve a seleccionarla.",
   "workspace.openFolder": "Abrir carpeta…",
   "workspace.openClipProject": "Abrir proyecto de clips…",
   "workspace.newClipProject": "Nuevo proyecto de clips",
