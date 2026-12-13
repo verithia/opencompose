@@ -1,0 +1,274 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { invokeMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
+import { store } from "../../stores/project";
+import { i18n } from "../../stores/i18n";
+import { gridDivision } from "../../stores/grid";
+import { panelStore } from "../../stores/panels";
+import { ClipTimeline } from "../../components/ClipTimeline";
+import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
+import { TooltipLayer } from "../../components/Tooltip";
+
+function fixture(revision = 1) {
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
+  const part = (id: number) => ({
+    id, name: "Part " + id, preset: "Soft bells",
+    main_mix: { routes: { Explicit: [{ destination: { Bus: "Instruments" } }] } },
+    events: [{ id: id + 10, kind: { Notes: { pitches: [{ note: "C", octave: 3 + id, accidental: "Natural" }],
+      performance: { duration: { num: 1, den: 2 }, velocity: 80 } } } }],
+  });
+  const repeated = {
+    id: 4, pass: { start: at(1), end: at(3) }, muted: false, name: null as string | null,
+    content: { Shared: { name: "Phrase", id: 3 } },
+  };
+  const project = {
+    tracks: [{ id: 5, name: "Opening", placements: [repeated, { ...repeated, id: 6, name: "Overlay" }] },
+      { id: 7, name: "Empty", placements: [] }],
+    clips: [{ id: 3, name: "Phrase", content: { Instrument: { instruments: [part(1), part(2)] } } }],
+    buses: [{ id: 8, name: "Instruments" }],
+  };
+  return { ...makeSnapshot(), revision, content_epoch: revision, authored: { project, playback_gap: null } };
+}
+
+let snapshot: ReturnType<typeof fixture>;
+beforeEach(async () => {
+  snapshot = fixture();
+  i18n.setLocale("en");
+  invokeMock.mockReset();
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "get_project") return snapshot;
+    if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+    if (cmd === "clip_operation") return fixture(args.request.expected_revision + 1);
+    if (cmd === "transport_seek") return { ...TRANSPORT_STOPPED(), position_beats: args.beat };
+    throw new Error("Unexpected command: " + cmd);
+  });
+  await store.initProject();
+});
+
+afterEach(() => {
+  closeContextMenu();
+  cleanup();
+  panelStore.closeSidebar();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const edits = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_operation").map(([, args]) => args.request);
+const placement = (id: number) => document.querySelector<HTMLButtonElement>('[data-placement="' + id + '"]')!;
+function pointer(el: EventTarget, type: string, x: number, y = 10) {
+  const event = new MouseEvent("pointer" + type, { bubbles: true, clientX: x, clientY: y });
+  Object.defineProperty(event, "pointerId", { value: 5 });
+  el.dispatchEvent(event);
+}
+
+it("keeps empty rows, combined instruments and keyboard access to an overlapping placement", async () => {
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /><TooltipLayer /></>);
+  expect(root.container.querySelectorAll(".clip-row")).toHaveLength(2);
+  expect(root.getByText("Empty")).toBeVisible();
+  expect(placement(4).querySelectorAll("path")).toHaveLength(2);
+  fireEvent.focusIn(placement(4));
+  expect(await screen.findByText(/Phrase · 2 placements/)).toBeVisible();
+  expect(screen.getAllByText(/Soft bells · out1 → Instruments/)).toHaveLength(2);
+  fireEvent.keyDown(placement(4), { key: "F10", shiftKey: true });
+  fireEvent.click(await screen.findByText(/Overlay · .*#6/));
+  expect(placement(6)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(6)).toHaveFocus();
+  fireEvent.dblClick(placement(6));
+  expect(panelStore.sidebarTab()).toBe("dsl");
+  expect(panelStore.sidebarOpen()).toBe(true);
+  expect(edits()).toEqual([]);
+});
+
+it("seeks on ruler release and on the keyboard, respecting a cancelled drag", async () => {
+  const root = render(() => <ClipTimeline />);
+  const ruler = root.getByRole("slider");
+  pointer(ruler, "down", 0);
+  pointer(window, "move", 84);
+  fireEvent.keyDown(window, { key: "Escape" });
+  pointer(window, "up", 84);
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "transport_seek")).toHaveLength(0);
+  pointer(ruler, "down", 0);
+  pointer(window, "move", 28);
+  pointer(window, "up", 56);
+  await waitFor(() => expect(store.transport().position_beats).toBe(2));
+  fireEvent.keyDown(ruler, { key: "ArrowRight" });
+  await waitFor(() => expect(store.transport().position_beats).toBe(2 + 1 / gridDivision()));
+  expect(edits()).toEqual([]);
+});
+
+it("moves only on release, targets the authored ID and preserves a vertical move's expression", async () => {
+  snapshot = fixture();
+  snapshot.authored.project.tracks[0].placements[0].pass.start.authored = "1:1+0s";
+  await store.initProject();
+  const root = render(() => <ClipTimeline />);
+  const band = root.container.querySelector('[data-clip-row="7"] .clip-band');
+  Object.defineProperty(document, "elementFromPoint", { value: () => band, configurable: true });
+  try {
+    pointer(placement(4), "down", 10);
+    pointer(window, "move", 10, 49);
+    expect(edits()).toEqual([]);
+    pointer(window, "up", 10, 49);
+    expect(edits()).toEqual([{ action: "move", placement_id: 4, track_id: 7, start: "1:1+0s", expected_revision: 1 }]);
+    await waitFor(() => expect(store.documentRevision()).toBe(2));
+  } finally {
+    Reflect.deleteProperty(document, "elementFromPoint");
+  }
+});
+
+it("keeps a draft or a same-ID replacement safe from a pending move", async () => {
+  const root = render(() => <ClipTimeline />);
+  const band = root.container.querySelector(".clip-band");
+  Object.defineProperty(document, "elementFromPoint", { value: () => band, configurable: true });
+  try {
+    for (const replace of [false, true]) {
+      pointer(placement(4), "down", 0);
+      pointer(window, "move", 50);
+      expect(root.container.querySelector(".clip-drop")).toBeVisible();
+      if (replace) await store.initProject();
+      else store.editDraft("pending");
+      pointer(window, "up", 50);
+      store.editDraft(store.dslSource());
+      expect(edits()).toEqual([]);
+    }
+  } finally {
+    Reflect.deleteProperty(document, "elementFromPoint");
+  }
+});
+
+it("discards a preview released outside a band or over a sticky row header", () => {
+  const root = render(() => <ClipTimeline />);
+  const band = root.container.querySelector('[data-clip-row="7"] .clip-band');
+  const gutter = root.container.querySelector('[data-clip-row="7"] .clip-gutter span');
+  const footer = root.container.querySelector(".clip-footer");
+  let hit = band;
+  Object.defineProperty(document, "elementFromPoint", { value: () => hit, configurable: true });
+  try {
+    for (const release of [null, footer, gutter]) {
+      hit = band;
+      pointer(placement(4), "down", 0);
+      pointer(window, "move", 28, 48);
+      expect(root.container.querySelector(".clip-drop")).toBeVisible();
+      // Scrolling can change the hit under a stationary captured pointer.
+      hit = release;
+      pointer(window, "up", 28, 48);
+      expect(root.container.querySelector(".clip-drop")).toBeNull();
+      expect(edits()).toEqual([]);
+    }
+  } finally {
+    Reflect.deleteProperty(document, "elementFromPoint");
+  }
+});
+
+it("resolves both row and snapped time from release without a final pointermove", async () => {
+  const root = render(() => <ClipTimeline />);
+  const band = root.container.querySelector('[data-clip-row="7"] .clip-band');
+  Object.defineProperty(document, "elementFromPoint", {
+    value: (_x: number, y: number) => y > 40 ? band : placement(6), configurable: true,
+  });
+  try {
+    pointer(placement(4), "down", 0);
+    pointer(window, "move", 28);
+    expect(root.container.querySelector('[data-clip-row="5"] .clip-drop')).toBeVisible();
+    pointer(window, "up", 56, 48);
+    const division = gridDivision();
+    expect(edits()).toEqual([{ action: "move", placement_id: 4, track_id: 7,
+      start: 2 * division + "/" + division + "q", expected_revision: 1 }]);
+    await waitFor(() => expect(store.documentRevision()).toBe(2));
+  } finally {
+    Reflect.deleteProperty(document, "elementFromPoint");
+  }
+});
+
+it("makes only the selected shared placement unique through the domain operation", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const original = placement(6);
+  fireEvent.keyDown(original, { key: "F10", shiftKey: true });
+  fireEvent.click(await screen.findByText(i18n.t("arrangement.unique")));
+  const field = screen.getByRole("textbox");
+  fireEvent.input(field, { target: { value: "Variant" } });
+  const committed = fixture(2);
+  const project = committed.authored.project;
+  project.clips.push({ ...project.clips[0], name: "Variant", id: 9 });
+  project.tracks[0].placements[1].content.Shared = { name: "Variant", id: 9 };
+  invokeMock.mockResolvedValueOnce(committed);
+  fireEvent.submit(field.closest("form")!);
+  expect(edits()).toEqual([{ action: "make_unique", name: "Variant", placement_id: 6, expected_revision: 1 }]);
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(store.selectedPlacementId()).toBe(6);
+  expect(original.isConnected).toBe(false);
+  expect(store.authoredRows()[0].placements[1].clipId).toBe(9);
+  expect(placement(6)).toHaveFocus();
+});
+
+async function submitMove() {
+  const original = placement(4);
+  fireEvent.keyDown(original, { key: "F10", shiftKey: true });
+  fireEvent.click(await screen.findByText(i18n.t("dsl.move")));
+  const field = screen.getByRole("textbox");
+  fireEvent.input(field, { target: { value: "101:1" } });
+  const committed = fixture(2);
+  committed.authored.project.tracks[0].placements[0].pass = {
+    start: { bar: 101, beat: 1, subdivision: 0, authored: "101:1" },
+    end: { bar: 103, beat: 1, subdivision: 0, authored: "103:1" },
+  };
+  let finish!: () => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(committed); }));
+  fireEvent.submit(field.closest("form")!);
+  expect(edits()).toEqual([{ action: "move", placement_id: 4, track_id: 5, start: "101:1", expected_revision: 1 }]);
+  expect(original).toHaveFocus();
+  return { original, finish };
+}
+
+it("reveals and refocuses a keyboard move beyond the mounted range after commit", async () => {
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.click(root.getByLabelText("Zoom in"));
+  const { original, finish } = await submitMove();
+  finish();
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(original.isConnected).toBe(false);
+  expect(store.authoredRows()[0].placements.find(p => p.id === 4)?.start).toBe(400);
+  expect(root.container.querySelector(".clip-scroll")!.scrollLeft).toBeGreaterThan(0);
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(placement(4)).toHaveFocus();
+});
+
+it.each(["toolbar", "other placement", "new document"])("leaves focus with %s during a delayed move", async target => {
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const move = vi.spyOn(store, "movePlacement");
+  const { finish, original } = await submitMove();
+  const toolbar = root.getByLabelText("Zoom in");
+  if (target === "new document") {
+    snapshot = fixture();
+    await store.initProject();
+  } else if (target === "toolbar") toolbar.focus();
+  else placement(6).focus();
+  finish();
+  await move.mock.results[0].value;
+  expect(store.documentRevision()).toBe(target === "new document" ? 1 : 2);
+  expect(original.isConnected).toBe(false);
+  expect(placement(4)).not.toHaveFocus();
+  if (target === "toolbar") expect(toolbar).toHaveFocus();
+});
+
+it("bounds overscan, keeps zoom anchored and remounts the whole arrangement on fit", async () => {
+  snapshot = fixture();
+  const row = snapshot.authored.project.tracks[0];
+  row.placements.push({ ...row.placements[0], id: 11, pass: {
+    start: { bar: 101, beat: 1, subdivision: 0, authored: "101:1" },
+    end: { bar: 103, beat: 1, subdivision: 0, authored: "103:1" },
+  } });
+  await store.initProject();
+  const root = render(() => <ClipTimeline />);
+  const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
+  expect(placement(11)).toBeVisible();
+  fireEvent.wheel(viewport, { metaKey: true, deltaY: -1, clientX: 100 });
+  expect(viewport.scrollLeft).toBeCloseTo(20);
+  for (let i = 0; i < 6; i++) fireEvent.click(root.getByLabelText("Zoom in"));
+  expect(placement(11)).toBeNull();
+  viewport.scrollLeft = 0;
+  fireEvent.scroll(viewport);
+  expect(placement(4)).toBeVisible();
+  fireEvent.click(root.getByLabelText(i18n.t("command.view.zoomToFit")));
+  expect(placement(11)).toBeVisible();
+  expect(viewport.scrollLeft).toBe(0);
+});

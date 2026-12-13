@@ -29,6 +29,16 @@ pub struct ClipDocument {
     pub playback_gap: Option<PlaybackGap>,
 }
 
+impl ClipDocument {
+    /// Resolve the UI's media reference against the authored score, even when
+    /// a different feature has prevented this document from being lowered.
+    pub(crate) fn references_sample(&self, file: &str) -> bool {
+        self.project.definitions().any(|clip| {
+            matches!(&clip.content, authored::ClipContent::Sample(source) if source.sample == file)
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlaybackGap {
     pub code: String,
@@ -677,6 +687,7 @@ fn clip_command(name: &str) -> bool {
                 | "set_monitor_mono"
                 | "reset_meter_clip"
                 | "set_spectrum"
+                | "audio_clip_peaks"
                 | "audio_file_preview"
                 | "preview_saved_audition"
                 | "open_saved_audition_render"

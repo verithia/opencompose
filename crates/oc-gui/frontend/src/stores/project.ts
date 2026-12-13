@@ -2,15 +2,17 @@ import { captureParameterAdmission, type ParameterRequestOwner } from "./paramet
 /**
  * Global project store — SolidJS signals wrapping the project state.
  */
-import { createSignal, createMemo } from "solid-js";
+import { batch, createSignal, createMemo } from "solid-js";
 import { createStore } from "solid-js/store";
 import type { BarBeat, ExportSettings, ProjectSnapshot, Project, ClipGroup, Track, Phrase, Pattern, TempoPoint, TimeSigPoint } from "../types/project";
 import type { RenderAudioRequest, RenderAudioResult } from "../types/export";
 import type { LibraryListing, LibraryPatch } from "./api";
 import * as api from "./api";
+import { resetPeaks } from "./audioPeaks";
 import { log } from "./log";
 import { invalidatePluginPanelCache } from "./pluginParamsCache";
-import { createProjectClock } from "../utils/projectClock";
+import { clipRows } from "../utils/clipRows";
+import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
 import { i18n } from "./i18n";
@@ -48,6 +50,10 @@ const emptyProject: Project = {
 
 const [project, setProject] = createStore<Project>(emptyProject);
 const [authored, setAuthored] = createSignal<ProjectSnapshot["authored"]>();
+const authoredRows = createMemo(() => {
+  const doc = authored();
+  return doc ? clipRows(doc.project, projectClock(project.properties)) : [];
+});
 const [documentRevision, setDocumentRevision] = createSignal(-1);
 const [dslSource, setDslSource] = createSignal("");
 const [filePath, setFilePath] = createSignal<string | null>(null);
@@ -290,7 +296,7 @@ function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): 
 const pendingSaveReplies: Array<() => void> = [];
 // Only the newest edit can own the surviving document after a failed load.
 // Keep its origin with that snapshot so a newer rewrite cannot inherit it.
-type SnapshotOrigin = "movePlacement";
+type SnapshotOrigin = "placementEdit";
 let editDuringLoad: { snapshot: ProjectSnapshot; origin?: SnapshotOrigin } | null = null;
 // An external Save As can follow native installation before the Open reply.
 // Only that installation may claim the newer path and any subsequent edits.
@@ -428,28 +434,33 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     const next = snap.project.properties.audio_clips?.[index];
     if (replacing || previous?.name !== next?.name) gainEnvelopeWindow.close();
   }
-  setProject(snap.project);
-  // The store merges top-level keys, so a list the backend omits when it is
-  // empty would survive from the previous project. Clear those two explicitly.
-  setProject("groups", snap.project.groups ?? []);
-  setProject("markers", snap.project.markers ?? []);
-  const selectedPreset = selectedPresetNameValue();
-  if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
-    setSelectedPresetName(null);
-  }
-  // A source reparse can assign a deleted placement's ID to another use.
-  // A typed move preserves identities even when it rewrites the source.
-  const placement = selectedPlacementId();
-  const tracks = snap.authored?.project.tracks ?? [];
-  const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
-  if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
-    setSelectedPlacementId(firstPlacement);
-  } else if (origin !== "movePlacement" && snap.dsl_source !== dslSource()) {
-    setSelectedPlacementId(null);
-  } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
-    setSelectedPlacementId(firstPlacement);
-  }
-  setAuthored(snap.authored);
+  // Publish the clock and authored rows together. A new meter may reject
+  // positions that belong to the previous document.
+  batch(() => {
+    setProject(snap.project);
+    // The store merges top-level keys, so a list the backend omits when it is
+    // empty would survive from the previous project. Clear those two explicitly.
+    setProject("groups", snap.project.groups ?? []);
+    setProject("markers", snap.project.markers ?? []);
+    const selectedPreset = selectedPresetNameValue();
+    if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
+      setSelectedPresetName(null);
+    }
+    // A source reparse can assign a deleted placement's ID to another use.
+    // A typed placement edit preserves identities even when it rewrites the source.
+    const placement = selectedPlacementId();
+    const tracks = snap.authored?.project.tracks ?? [];
+    const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
+    if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
+      setSelectedPlacementId(firstPlacement);
+    } else if (origin !== "placementEdit" && snap.dsl_source !== dslSource()) {
+      setSelectedPlacementId(null);
+    } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
+      setSelectedPlacementId(firstPlacement);
+    }
+    if (replacing || snap.file_path !== filePath()) resetPeaks();
+    setAuthored(snap.authored);
+  });
   setDocumentRevision(appliedRevision);
   setDslSource(snap.dsl_source);
   if (!replacing && dslDraft()?.generation === documentIdentity().generation &&
@@ -812,6 +823,7 @@ async function saveFile(path?: string): Promise<boolean> {
       else if (saved.revision === appliedRevision) setDirty(false);
     }
     const from = currentPath === saved.path ? previousPath : currentPath;
+    if (filePath() !== saved.path) resetPeaks();
     setFilePath(saved.path);
     noteDocumentPath(saved.path);
     rekeyStoredLoop(from, saved.path);
@@ -897,17 +909,26 @@ async function restoreFromRecovery(path: string): Promise<boolean> {
   }
 }
 
-async function movePlacement(placement: number, track: number, start: string, expected: number) {
+function movePlacement(placement: number, track: number, start: string, expected: number) {
+  return placementEdit(expected, () => api.movePlacement(placement, track, start, expected));
+}
+
+function makePlacementUnique(placement: number, name: string, expected: number) {
+  return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
+}
+
+async function placementEdit(expected: number, submit: () => Promise<ProjectSnapshot>) {
+  if (dslDraft()) return false;
   if (documentLoadPending !== null || expected !== documentRevision()) return false;
   const generation = documentIdentity().generation;
   let snapshot: ProjectSnapshot;
   try {
-    snapshot = await api.movePlacement(placement, track, start, expected);
+    snapshot = await submit();
   } catch (error) {
     if (documentLoadPending !== null || generation !== documentIdentity().generation) return false;
     throw error;
   }
-  return generation === documentIdentity().generation && applyWithUndo(snapshot, "movePlacement");
+  return generation === documentIdentity().generation && applyWithUndo(snapshot, "placementEdit");
 }
 
 async function applyDraft() {
@@ -1994,6 +2015,7 @@ export const store = {
   // State
   project,
   authored,
+  authoredRows,
   documentRevision,
   dslSource,
   dslDraft,
@@ -2049,6 +2071,7 @@ export const store = {
   newClipProject: (path: string) => clipProject(path, true),
   openClipFile: (path: string) => clipProject(path, false),
   movePlacement,
+  makePlacementUnique,
   moveProject,
   setProjectName,
   openFile,
