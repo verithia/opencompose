@@ -35,9 +35,19 @@ impl Project {
         if let Some(l) = self.controls.links.first() {
             return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
         }
+        // A pass may end in rests or contain no notes after a slip. Its
+        // authored end still counts towards the arrangement's written length.
+        let mut instrument_ends = BTreeMap::<ClipId, Rational>::new();
         for occurrence in &plan.occurrences {
             if matches!(occurrence.clip.content, ClipContent::Sample(_)) {
                 continue;
+            }
+            if matches!(occurrence.clip.content, ClipContent::Instrument(_)) {
+                let end = occurrence.window.end;
+                instrument_ends
+                    .entry(occurrence.clip.id)
+                    .and_modify(|last| *last = (*last).max(end))
+                    .or_insert(end);
             }
             let p = occurrence.placement;
             let f = &p.fades;
@@ -54,7 +64,12 @@ impl Project {
             output
                 .presets
                 .push(preset(key, instance.preset, &mut plan.budget)?);
-            output.tracks.push(track(key, instance, &mut plan.budget)?);
+            let end = *instrument_ends
+                .get(&instance.clip.id)
+                .ok_or(LowerError::InvalidProject)?;
+            output
+                .tracks
+                .push(track(key, instance, end, &mut plan.budget)?);
         }
         let samples = media::samples(&plan, &mut output)?;
         let nodes = mixer::project(self, &mut plan, &mut output, &samples)?;
@@ -165,7 +180,12 @@ fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score:
     })
 }
 
-fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::Track> {
+fn track(
+    key: &str,
+    instance: &Instance,
+    end: Rational,
+    budget: &mut Budget,
+) -> Result<score::Track> {
     let entry = instance.instrument;
     if entry
         .events
@@ -178,7 +198,12 @@ fn track(key: &str, instance: &Instance, budget: &mut Budget) -> Result<score::T
     let mut phrase = score::Phrase {
         name: key.into(),
         playlist_lane: None,
-        time_range: None,
+        // Scheduled note starts are absolute quarters, even for a first
+        // placement late in the song. Keep the phrase origin at zero.
+        time_range: Some(score::TimeRange {
+            start: Position::from_quarters(Rational::zero()),
+            end: Position::from_quarters(end),
+        }),
         events: vec![],
         pedals: vec![],
         hairpins: vec![],

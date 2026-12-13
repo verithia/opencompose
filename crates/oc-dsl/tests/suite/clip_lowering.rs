@@ -38,6 +38,32 @@ fn windows_intersect_crossing_notes_and_shorten_only_the_final_pass() {
 }
 
 #[test]
+fn instrument_extent_keeps_a_silent_loop_tail_and_absolute_note_positions() {
+    let doc = fixture(
+        "@2 C4 q",
+        "[2 - 6], offset: q, loop: 9q\n  clip: a [0 - 1]\n  clip: a [15 - 19], mute",
+    );
+    let score = doc.lower().unwrap();
+    let phrase = &score.tracks[0].phrases[0];
+    let clock = oc_dsl::timing::ProjectClock::new(&score.properties).unwrap();
+    let range = phrase.time_range.as_ref().unwrap();
+    assert_eq!(clock.quarter_notes_at(&range.start).unwrap(), 0.0);
+    assert_eq!(
+        phrase
+            .events
+            .iter()
+            .map(|note| note.start_beat)
+            .collect::<Vec<_>>(),
+        [3.0, 7.0]
+    );
+    // The short last pass ends exactly where its first note would start.
+    assert_eq!(
+        oc_dsl::arrangement::content_end_quarter(&score).unwrap(),
+        11.0
+    );
+}
+
+#[test]
 fn ambiguous_symbols_and_percent_escapes_cannot_merge_instances() {
     let keys = [
         instance_key("a.b", "c"),
