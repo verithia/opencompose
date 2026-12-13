@@ -15,7 +15,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-li
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
-import { guidePages, onboardingStore } from "../../stores/onboarding";
+import { guidePages, onboardingStore, type GuidePage } from "../../stores/onboarding";
+import { LOGO_MARK } from "../../stores/branding";
+import markSvg from "../../assets/logo/mark.svg?raw";
 import { guideInstall } from "../../stores/onboardingInstall";
 import { Onboarding } from "../../components/Onboarding";
 import { i18n } from "../../stores/i18n";
@@ -258,13 +260,55 @@ function answer(platform: string, summary: LocalContentSummary | Promise<LocalCo
   });
 }
 
+const markUrl = "data:image/svg+xml;base64," + btoa(String.fromCharCode(...new TextEncoder().encode(markSvg)));
+
+/** innerHTML loses the live selection. The standalone document also has no
+ * server for the relative URL of the alpha mask. Preserve both in the copy. */
+function captureMarkup(container: HTMLElement, expected: GuidePage) {
+  const live = container.querySelector("select")!;
+  expect(live.value).toBe(expected);
+  const copy = container.cloneNode(true) as HTMLElement;
+  const options = copy.querySelector("select")!.options;
+  for (const option of options) option.defaultSelected = option.index === live.selectedIndex;
+  const mark = copy.querySelector<HTMLElement>(".onboarding-brand-mark")!;
+  expect(mark.style.maskImage).toContain(LOGO_MARK);
+  const mask = `url("${markUrl}")`;
+  mark.style.setProperty("mask-image", mask);
+  mark.style.setProperty("-webkit-mask-image", mask);
+  return copy.innerHTML;
+}
+
+async function renderCapture(page: import("@playwright/test").Page, container: HTMLElement, expected: GuidePage) {
+  const captured = await page.evaluate(async ({ html, url }) => {
+    document.body.innerHTML = html;
+    const mark = document.querySelector<HTMLElement>(".onboarding-brand-mark")!;
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const select = document.querySelector("select")!;
+    return {
+      page: select.value,
+      position: select.selectedIndex,
+      heading: document.querySelector(".onboarding-title")!.textContent,
+      logo: getComputedStyle(mark).maskImage.includes(url) && mark.offsetWidth > 0 && mark.offsetHeight > 0,
+    };
+  }, { html: captureMarkup(container, expected), url: markUrl });
+  expect(captured).toEqual({
+    page: expected,
+    position: container.querySelector("select")!.selectedIndex,
+    heading: container.querySelector(".onboarding-title")!.textContent,
+    logo: true,
+  });
+}
+
 async function shoot(container: HTMLElement, theme: string, name: string, checks: (page: import("@playwright/test").Page) => Promise<string[]>) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 1600 } });
   try {
     await page.setContent(`<!doctype html><html data-theme="${theme}"><head>
       <meta charset="utf-8"><style>${stylesheet} html,body{margin:0}
       *,*::before,*::after{animation:none!important;transition:none!important}</style></head>
-      <body>${container.innerHTML}</body></html>`);
+      <body></body></html>`);
+    await renderCapture(page, container, container.querySelector(".onboarding-scan") ? "scan" : "picks");
     expect(await checks(page)).toEqual([]);
     await page.screenshot({ path: path.join(SHOT_DIR, `onboarding-${name}.png`), fullPage: true });
   } finally {
@@ -639,8 +683,8 @@ describe("localized lessons at high interface scale", () => {
           const select = screen.getByRole("combobox", { name: i18n.t("guide.jump") });
           for (const value of guidePages) {
             fireEvent.change(select, { target: { value } });
-            const errors = await page.evaluate(html => {
-              document.body.innerHTML = html;
+            await renderCapture(page, fixture.container, value);
+            const errors = await page.evaluate(() => {
               const issue: string[] = [];
               const root = document.querySelector<HTMLElement>(".onboarding-backdrop")!;
               const content = root.querySelector<HTMLElement>(".guide-content")!;
@@ -659,7 +703,7 @@ describe("localized lessons at high interface scale", () => {
                 if (bounds.top < 0 || bounds.bottom > innerHeight) issue.push(selector);
               }
               return issue;
-            }, fixture.container.innerHTML);
+            });
             expect(errors, value).toEqual([]);
           }
         } finally {
