@@ -791,6 +791,7 @@ fn replace_project_unchecked(
     // with the value it is replacing.
     inner.project_lock = next_lock;
     install_document_with(inner, project, dsl_source, preload);
+    inner.document_start = inner.revision;
     inner.attach_history();
     Ok(snapshot(inner))
 }
@@ -839,10 +840,11 @@ pub(crate) fn install_document_with(
     log::info!("gui: preload_project {:?}", started.elapsed());
 }
 
-/// Renaming a project can keep its revision, so both values identify the
-/// document a queued save is allowed to capture. An untitled path is explicit.
+/// Repeated saves can keep both path and revision. The publication epoch
+/// pins a queued save to the exact source its caller observed.
 #[derive(Clone)]
 pub(crate) struct SaveSource {
+    pub(crate) save_epoch: u64,
     pub(crate) revision: u64,
     pub(crate) path: Option<PathBuf>,
 }
@@ -858,6 +860,7 @@ pub async fn save_file(
     path: Option<String>,
     expected_revision: u64,
     expected_path: Option<PathBuf>,
+    expected_save_epoch: u64,
     app: tauri::AppHandle,
 ) -> Result<SavedFile, ProjectError> {
     let handle = app.clone();
@@ -869,6 +872,7 @@ pub async fn save_file(
             Some(SaveSource {
                 revision: expected_revision,
                 path: expected_path,
+                save_epoch: expected_save_epoch,
             }),
         )
     })
@@ -900,6 +904,7 @@ pub(crate) struct SaveRequest {
     /// project, whose recovery copies are keyed by absence of a path.
     pub(crate) old_path: Option<PathBuf>,
     pub(crate) save_path: PathBuf,
+    save_epoch: u64,
     pub(crate) revision: u64,
     relocated: bool,
     /// How the project's stores follow the file when the save gives it a new
@@ -926,6 +931,7 @@ impl SaveRequest {
 pub struct SavedFile {
     pub(crate) path: String,
     pub(crate) published: bool,
+    pub(crate) save_epoch: u64,
     /// The destination directory moved, so the graph needs re-pointing.
     #[serde(skip)]
     pub(crate) repointed: bool,
@@ -947,9 +953,11 @@ fn snapshot_for_save_at(
     source: Option<SaveSource>,
 ) -> Result<SaveRequest, ProjectError> {
     let mut inner = state.lock_inner();
-    if source
-        .is_some_and(|source| source.revision != inner.revision || source.path != inner.file_path)
-    {
+    if source.is_some_and(|source| {
+        source.revision != inner.revision
+            || source.path != inner.file_path
+            || source.save_epoch != inner.save_epoch
+    }) {
         return Err(ProjectError::save_changed());
     }
     // A preview is not the document: never write either side to disk.
@@ -988,6 +996,7 @@ fn snapshot_for_save_at(
         project: inner.project.clone(),
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
+        save_epoch: inner.save_epoch,
         save_path,
         revision: inner.revision,
         relocated: false,
@@ -1017,20 +1026,27 @@ pub(crate) fn write_save_with_library(
         request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
         return Ok(());
     }
-    let prepared = crate::project_resources::save_with_assets(
+    stage_score(request, library)?.publish()
+}
+
+fn stage_score(
+    request: &mut SaveRequest,
+    library: &Path,
+) -> Result<crate::project_resources::StagedFile, String> {
+    let prepared = crate::project_resources::stage_score(
         &request.project,
         &request.dsl_source,
         request.old_path.as_deref(),
         &request.save_path,
         Some(library),
     )?;
-    if let Some((project, source)) = prepared {
+    if let Some((project, source)) = prepared.rewritten {
         request.project = project;
         request.dsl_source = source;
         request.relocated = true;
     }
     request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
-    Ok(())
+    Ok(prepared.file)
 }
 
 /// Publish a written save onto the live document.
@@ -1043,19 +1059,21 @@ pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Optio
     publish_locked(&mut state.lock_inner(), request)
 }
 
+fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
+    inner.revision == request.revision
+        && inner.file_path == request.old_path
+        && inner.save_epoch == request.save_epoch
+        && inner.transaction.is_none()
+        && !inner.previewing()
+        && (!has_active_take(inner)
+            || inner.file_path.as_deref().and_then(Path::parent) == request.save_path.parent())
+}
+
 fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Option<bool> {
-    if inner.revision != request.revision
-        || inner.file_path != request.old_path
-        || inner.transaction.is_some()
-        || inner.previewing()
-    {
+    if !can_publish(inner, request) {
         return None;
     }
-    if has_active_take(inner)
-        && inner.file_path.as_deref().and_then(Path::parent) != request.save_path.parent()
-    {
-        return None;
-    }
+    inner.save_epoch = inner.save_epoch.saturating_add(1);
     if request.relocated {
         inner.project = request.project.clone();
         inner.dsl_source = request.dsl_source.clone();
@@ -1117,22 +1135,30 @@ pub(crate) fn save_captured(
     mut request: SaveRequest,
     state: &AppState,
 ) -> Result<SavedFile, ProjectError> {
-    let published = {
-        // Keep heavy score preparation outside the document lock. Clip saves
-        // publish the exact authored bytes under the same lock as automatic
-        // writes. An older request cannot clear a newer revision's recovery.
-        if request.authored.is_none() {
-            write_save(&mut request).map_err(ProjectError::other)?;
-        }
+    let (published, save_epoch) = {
+        // Prepare and sync the score off-lock. Only the atomic replacement
+        // shares the publication check with the live document.
+        let staged = if request.authored.is_none() {
+            Some(
+                stage_score(&mut request, super::patch::preset_library().dir())
+                    .map_err(ProjectError::other)?,
+            )
+        } else {
+            None
+        };
         let mut inner = state.lock_inner();
-        if request.authored.is_some() {
-            if inner.revision != request.revision
-                || inner.file_path != request.old_path
-                || inner.transaction.is_some()
-                || inner.previewing()
-            {
-                return Err(ProjectError::save_changed());
-            }
+        // A distinct destination can keep a copy. A stale save must never
+        // overwrite the original or a file another save made active.
+        if !can_publish(&inner, &request)
+            && (staged.is_none()
+                || !request.changes_path()
+                || inner.file_path.as_ref() == Some(&request.save_path))
+        {
+            return Err(ProjectError::save_changed());
+        }
+        if let Some(file) = staged {
+            file.publish().map_err(ProjectError::other)?;
+        } else {
             write_save(&mut request).map_err(ProjectError::other)?;
         }
         let published = publish_locked(&mut inner, &mut request);
@@ -1146,7 +1172,14 @@ pub(crate) fn save_captured(
         {
             log::warn!("autosave: {error}");
         }
-        published
+        (
+            published,
+            if published.is_some() {
+                inner.save_epoch
+            } else {
+                request.save_epoch
+            },
+        )
     };
     if let Some(pending) = request.pending.take() {
         let report = pending.run();
@@ -1159,8 +1192,10 @@ pub(crate) fn save_captured(
         .saturating_add(u64::from(request.relocated && published.is_some()));
     let saved_snapshot = if request.relocated && published.is_some() {
         let inner = state.lock_inner();
-        (inner.revision == revision && inner.file_path.as_ref() == Some(&request.save_path))
-            .then(|| snapshot(&inner))
+        (inner.revision == revision
+            && inner.save_epoch == save_epoch
+            && inner.file_path.as_ref() == Some(&request.save_path))
+        .then(|| snapshot(&inner))
     } else {
         None
     };
@@ -1169,6 +1204,7 @@ pub(crate) fn save_captured(
     Ok(SavedFile {
         path: request.save_path.display().to_string(),
         published: published.is_some(),
+        save_epoch,
         repointed: published.unwrap_or(false),
         revision,
         snapshot: saved_snapshot,
@@ -1265,6 +1301,7 @@ pub(crate) fn move_project_inner(
                 ProjectError::other(format!("Cannot move the project: {error}"))
             })?;
             inner.file_path = Some(to.clone());
+            inner.save_epoch = inner.save_epoch.saturating_add(1);
             inner.project_lock = Some(next_lock);
             let pending = crate::project_data::PendingRelocation {
                 from: from.clone(),

@@ -53,17 +53,22 @@ pub fn write_new(path: &Path, source: &str) -> Result<(), String> {
 
 /// Publish DSL last, so a failed Save As does not replace a valid saved project.
 pub fn save(project: &Project, source: &str, old: Option<&Path>, new: &Path) -> Result<(), String> {
-    save_with_assets(project, source, old, new, None).map(|_| ())
+    stage_score(project, source, old, new, None)?.file.publish()
 }
 
-/// Save a project and copy its assets.
-pub fn save_with_assets(
+pub(crate) struct StagedScore {
+    pub(crate) file: StagedFile,
+    pub(crate) rewritten: Option<(Project, String)>,
+}
+
+/// Copy the assets and sync the score without replacing the destination.
+pub(crate) fn stage_score(
     project: &Project,
     source: &str,
     old: Option<&Path>,
     new: &Path,
     library: Option<&Path>,
-) -> Result<Option<(Project, String)>, String> {
+) -> Result<StagedScore, String> {
     if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Refusing to save through a project symlink".into());
     }
@@ -108,8 +113,10 @@ pub fn save_with_assets(
         None
     };
     let source = rewritten.as_ref().map_or(source, |(_, text)| text);
-    publish_text(collection, &destination, new, source)?;
-    Ok(rewritten)
+    Ok(StagedScore {
+        file: stage_text(collection, &destination, new, source)?,
+        rewritten,
+    })
 }
 
 /// A lowered score omits muted and unplaced clips. Collect their media too.
@@ -153,16 +160,43 @@ pub(crate) fn save_clips(
             collection.declare(&declaration)?;
         }
     }
-    publish_text(collection, &destination, new, source)
+    stage_text(collection, &destination, new, source)?.publish()
 }
 
-fn publish_text(
+/// Own the temporary file and copied assets until the document accepts the write.
+pub(crate) struct StagedFile {
+    temporary: PathBuf,
+    target: PathBuf,
+    collected: Option<Collected>,
+}
+
+impl StagedFile {
+    pub(crate) fn publish(mut self) -> Result<(), String> {
+        std::fs::rename(&self.temporary, &self.target).map_err(|e| e.to_string())?;
+        if let Some(collected) = self.collected.take() {
+            for warning in collected.warnings {
+                log::warn!("save as: {warning}");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(collected) = &self.collected {
+            let _ = std::fs::remove_file(&self.temporary);
+            rollback(&collected.created);
+        }
+    }
+}
+
+fn stage_text(
     collection: Collection,
     destination: &Path,
     new: &Path,
     source: &str,
-) -> Result<(), String> {
-    let collected = publish_collection(collection, destination, new)?;
+) -> Result<StagedFile, String> {
     let parent = new
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -172,30 +206,26 @@ fn publish_text(
         .map_err(|e| e.to_string())?
         .as_nanos();
     let temporary = parent.join(format!(".ocp-save-{}-{stamp}.tmp", std::process::id()));
-    let result = (|| -> Result<(), String> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|e| e.to_string())?;
-        file.write_all(source.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&temporary, new).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            for warning in &collected.warnings {
-                log::warn!("save as: {warning}");
-            }
-        }
-        Err(_) => {
-            let _ = std::fs::remove_file(&temporary);
+    let collected = publish_collection(collection, destination, new)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| {
             rollback(&collected.created);
-        }
-    }
-    result
+            error.to_string()
+        })?;
+    let staged = StagedFile {
+        temporary,
+        target: new.to_owned(),
+        collected: Some(collected),
+    };
+    let result = file
+        .write_all(source.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    result.map_err(|error| error.to_string())?;
+    Ok(staged)
 }
 
 fn relative(path: &Path) -> Result<(), String> {

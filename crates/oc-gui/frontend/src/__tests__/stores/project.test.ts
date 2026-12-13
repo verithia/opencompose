@@ -370,7 +370,7 @@ describe("saveFile", () => {
     expect(store.dirty()).toBe(true);
     expect(store.error()).toBe(i18n.t("project.inUse"));
 
-    invokeMock.mockResolvedValueOnce({ ...makeSavedFile(edited.file_path), revision: edited.revision });
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile(edited.file_path), revision: edited.revision, save_epoch: 2 });
     expect(await store.saveFile()).toBe(true);
     expectInvoked("save_file", { path: null, expectedRevision: edited.revision, expectedPath: edited.file_path });
     expect(store.dirty()).toBe(false);

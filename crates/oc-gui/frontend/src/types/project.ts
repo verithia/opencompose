@@ -851,6 +851,10 @@ export type ParamValue =
 export type ParameterTargetStamp = string & { readonly __parameterTargetStamp: unique symbol };
 
 export interface ProjectSnapshot {
+  /** Revision at installation, stable through edits and saves. */
+  document_start?: number;
+  /** Successful saves and moves advance this even when the content is unchanged. */
+  save_epoch?: number;
   authored?: {
     project: {
       tracks: { id: number; name: string; placements: { id: number; name?: string | null }[] }[];

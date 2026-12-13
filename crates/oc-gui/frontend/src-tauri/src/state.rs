@@ -1375,6 +1375,10 @@ pub struct AppStateInner {
     pub project: Project,
     pub dsl_source: String,
     pub file_path: Option<PathBuf>,
+    /// Installation revision, stable through saves and edits.
+    pub(crate) document_start: u64,
+    /// Successful saves and moves can leave both path and revision unchanged.
+    pub(crate) save_epoch: u64,
     /// The lock held while this project is the open document.
     pub project_lock: Option<crate::process_lock::ProcessLock>,
     /// The lock held while a conversation is the panel's open one.
@@ -1573,6 +1577,8 @@ impl AppState {
                 project,
                 dsl_source,
                 file_path: None,
+                document_start: 0,
+                save_epoch: 0,
                 project_lock: None,
                 session_lock: None,
                 session_id: crate::autosave::new_session_id(),

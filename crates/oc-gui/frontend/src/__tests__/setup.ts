@@ -132,7 +132,7 @@ export function makeSnapshot(overrides?: Partial<Project>): ProjectSnapshot {
 
 /** A published save may also carry a snapshot with collected resource paths. */
 export function makeSavedFile(path: string, snapshot: ProjectSnapshot | null = null): Awaited<ReturnType<typeof saveFile>> {
-  return { path, published: true, revision: snapshot?.revision ?? 0, snapshot };
+  return { path, published: true, save_epoch: snapshot?.save_epoch ?? 1, revision: snapshot?.revision ?? 0, snapshot };
 }
 
 /** A native audition reports its state through the transport snapshot. */

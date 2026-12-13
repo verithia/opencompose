@@ -1744,8 +1744,14 @@ fn external_project_notification(
     caller: &str,
     result: &Value,
 ) -> Option<Value> {
+    let saved = tool == "project_save"
+        && result["path"]["published"] == true
+        && result["path"]["save_epoch"].as_u64() == Some(inner.save_epoch)
+        && result["path"]["revision"]
+            .as_u64()
+            .is_some_and(|revision| revision >= inner.document_start);
     if !crate::state::is_external_caller(caller)
-        || !is_mutation_tool(tool)
+        || !(is_mutation_tool(tool) || saved)
         || inner.transaction.is_some()
         || result.get("ok").and_then(Value::as_bool) == Some(false)
     {
@@ -3139,6 +3145,7 @@ fn project_save_source(state: &AppState, args: &Value) -> Result<commands::SaveS
     let inner = state.lock_inner();
     Ok(commands::SaveSource {
         revision: expected.unwrap_or(inner.revision),
+        save_epoch: inner.save_epoch,
         path: inner.file_path.clone(),
     })
 }
@@ -3418,6 +3425,7 @@ fn dispatch_tool(
                 request.path,
                 source.revision,
                 source.path,
+                source.save_epoch,
                 app.clone(),
             ))?)
         }
@@ -8252,6 +8260,38 @@ providers:
   @phrase bed [1:1 - 3:1]
     C3 w mp
 "#;
+
+    #[test]
+    fn external_save_notifies_the_desktop_of_the_published_path_and_later_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
+        state.lock_inner().file_path = Some(dir.path().join("first.ocp"));
+        let path = dir.path().join("second.ocp");
+        let saved =
+            commands::save_document(Some(path.display().to_string()), &state, None).unwrap();
+        let revision = saved.revision;
+        let result = project_save_result(saved).unwrap();
+        let mut inner = state.lock_inner();
+        let notify = |inner: &crate::state::AppStateInner| {
+            external_project_notification(inner, "project_save", HTTP_BATCH_OWNER, &result)
+        };
+        let event = notify(&inner).unwrap();
+        assert_eq!(event["replaces_document"], false);
+        assert_eq!(event["snapshot"]["file_path"], path.display().to_string());
+        assert_eq!(event["snapshot"]["revision"], revision);
+        assert_eq!(event["snapshot"]["save_epoch"], 1);
+        inner.bump_revision();
+        inner.dirty = true;
+        let edited = notify(&inner).unwrap();
+        assert_eq!(edited["snapshot"]["revision"], revision + 1);
+        assert_eq!(edited["snapshot"]["dirty"], true);
+        assert_eq!(
+            edited["snapshot"]["document_start"],
+            event["snapshot"]["document_start"]
+        );
+        inner.document_start = inner.revision;
+        assert!(notify(&inner).is_none());
+    }
 
     #[test]
     fn external_project_notifications_publish_only_successful_committed_external_mutations() {

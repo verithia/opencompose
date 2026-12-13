@@ -265,6 +265,8 @@ let snapshotEpoch = 0;
  * such a reply can arrive after a newer edit or a newer document.
  */
 let appliedRevision = -1;
+let appliedSaveEpoch = 0;
+let documentStart: number | undefined;
 const [parameterTargetStamp, setParameterTargetStamp] = createSignal<import("../types/project").ParameterTargetStamp | null>(null);
 
 // A cancelled picker or failed load must keep the draft. Discard only the
@@ -289,15 +291,38 @@ function finishDocumentLoad(): void {
   for (const resume of pendingSaveReplies.splice(0)) resume();
 }
 
-/** Withdraw a load that failed or was superseded before it applied a snapshot. */
-function cancelDocumentLoad(loadEpoch: number): void {
-  if (documentLoadPending === loadEpoch) {
-    const edit = editDuringLoad;
-    finishDocumentLoad();
-    discardOnLoad = null;
-    // Restore the revision before any deferred save resumes and clears dirty.
-    if (edit) applyWithUndo(edit);
+/** A failed Open can hide committed edits even before they reach applySnapshot. */
+async function cancelDocumentLoad(loadEpoch: number, reconcile = true): Promise<void> {
+  if (documentLoadPending !== loadEpoch) return;
+  if (reconcile) {
+    try {
+      const live = await api.getProject();
+      if (documentLoadPending !== loadEpoch) return;
+      if (documentStart !== undefined && live.document_start !== undefined && live.document_start > documentStart) {
+        // A superseded load installed a replacement before the winning load failed.
+        applySnapshot(live, loadEpoch);
+        void restoreLoopForProject(live.file_path);
+        void refreshUndoState();
+        return;
+      }
+      rememberEdit(live);
+    } catch (error) {
+      log.warn("project", `Could not refresh the surviving project: ${String(error)}`);
+    }
   }
+  if (documentLoadPending !== loadEpoch) return;
+  const edit = editDuringLoad;
+  finishDocumentLoad();
+  discardOnLoad = null;
+  if (edit) applyWithUndo(edit);
+}
+
+function rememberEdit(snap: ProjectSnapshot): void {
+  if (documentStart !== undefined && snap.document_start !== undefined && snap.document_start !== documentStart) return;
+  const revision = editDuringLoad?.revision ?? appliedRevision;
+  const epoch = editDuringLoad?.save_epoch ?? appliedSaveEpoch;
+  if (Number.isFinite(snap.revision) && (snap.revision > revision ||
+      (snap.revision === revision && (snap.save_epoch ?? 0) > epoch))) editDuringLoad = snap;
 }
 
 /** Record the path the open document lives at; the document itself is unchanged. */
@@ -353,10 +378,7 @@ const [activePanel, setActivePanel] = createSignal<
 function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
   const replacing = documentLoadPending !== null;
   if (replacing && loadEpoch !== documentLoadPending) {
-    if (loadEpoch === undefined && Number.isFinite(snap.revision)
-        && snap.revision > (editDuringLoad?.revision ?? appliedRevision)) {
-      editDuringLoad = snap;
-    }
+    if (loadEpoch === undefined) rememberEdit(snap);
     log.warn("project", `Snapshot revision ${snap.revision} could not apply during a document load`);
     return false;
   }
@@ -366,6 +388,13 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
     log.warn("project", `Ignored snapshot revision ${revision}; the document is at ${appliedRevision}`);
     return false;
   }
+  if (!replacing && ((snap.save_epoch !== undefined && snap.save_epoch < appliedSaveEpoch) ||
+      (documentStart !== undefined && snap.document_start !== undefined && snap.document_start !== documentStart))) return false;
+  if (replacing) documentStart = snap.document_start;
+  else if ((snap.save_epoch ?? 0) > appliedSaveEpoch && snap.file_path !== filePath()) {
+    rekeyStoredLoop(filePath(), snap.file_path);
+  }
+  appliedSaveEpoch = snap.save_epoch ?? (replacing ? 0 : appliedSaveEpoch);
   appliedRevision = replacing ? revision : Math.max(appliedRevision, revision);
   setParameterTargetStamp(typeof snap.parameter_target_stamp === "string" && snap.parameter_target_stamp.length > 0
     ? snap.parameter_target_stamp : null);
@@ -411,8 +440,15 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
 
 /** External events follow backend transaction boundaries and own their history. */
 function applyExternalSnapshot(snap: ProjectSnapshot, replacesDocument = false): boolean {
-  if (documentLoadPending !== null || !Number.isFinite(snap.revision) || snap.revision <= appliedRevision) return false;
-  if (!replacesDocument && snap.file_path !== filePath()) return false;
+  if (!Number.isFinite(snap.revision) || snap.revision < appliedRevision) return false;
+  const published = !replacesDocument && documentStart !== undefined && snap.document_start === documentStart
+    && (snap.save_epoch ?? 0) > appliedSaveEpoch;
+  if (!published && snap.revision === appliedRevision) return false;
+  if (!replacesDocument && !published && snap.file_path !== filePath()) return false;
+  if (documentLoadPending !== null) {
+    if (!replacesDocument) rememberEdit(snap);
+    return false;
+  }
   let loadEpoch: number | undefined;
   if (replacesDocument) {
     loadEpoch = ++projectLoadEpoch;
@@ -562,7 +598,7 @@ async function initProject() {
   } catch (e) {
     // No snapshot arrived, so the previous document is still open and the next
     // edit must count as an edit.
-    cancelDocumentLoad(loadEpoch);
+    await cancelDocumentLoad(loadEpoch, false);
     if (loadEpoch === projectLoadEpoch) setError(projectError(e));
   }
   finally { if (loadEpoch === projectLoadEpoch) setLoading(false); }
@@ -618,7 +654,7 @@ async function installNewProject(create: () => Promise<ProjectSnapshot>): Promis
     return true;
   } catch (e) {
     // No snapshot arrived, so the previous document is still open.
-    cancelDocumentLoad(loadEpoch);
+    await cancelDocumentLoad(loadEpoch);
     if (loadEpoch === projectLoadEpoch) setError(projectError(e));
     return false;
   }
@@ -658,7 +694,7 @@ async function openFile(path: string) {
   } catch (e) {
     // A refused open leaves the current document in place, so the next edit is
     // an edit and not a load.
-    cancelDocumentLoad(loadEpoch);
+    await cancelDocumentLoad(loadEpoch);
     if (loadEpoch === projectLoadEpoch) setError(projectError(e));
   }
   finally { if (loadEpoch === projectLoadEpoch) setLoading(false); }
@@ -708,7 +744,8 @@ async function saveFile(path?: string): Promise<boolean> {
     const previousPath = filePath();
     const epochAtStart = snapshotEpoch;
     const revision = appliedRevision;
-    const saved = await api.saveFile(target, revision, previousPath);
+    const expectedSaveEpoch = appliedSaveEpoch;
+    const saved = await api.saveFile(target, revision, previousPath, expectedSaveEpoch);
     if (!saved.published) {
       if (current() && sequence === saveSequence) setError(i18n.t("project.saveCopyOnly"));
       return false;
@@ -719,10 +756,11 @@ async function saveFile(path?: string): Promise<boolean> {
     if (generation !== documentIdentity().generation || sequence < publishedSave) return false;
     // A newer request may fail, so only another publication supersedes an
     // accepted path. A later edit owns its text and dirty flag independently.
-    if (saved.revision < revision) return false;
+    if (saved.revision < revision || saved.save_epoch <= expectedSaveEpoch || saved.save_epoch < appliedSaveEpoch) return false;
     const currentPath = filePath();
     if (snapshotEpoch !== epochAtStart && currentPath !== previousPath && currentPath !== saved.path) return false;
     publishedSave = sequence;
+    appliedSaveEpoch = saved.save_epoch;
     const retainedError = current() && sequence === saveSequence ? null : error();
     if (snapshotEpoch === epochAtStart) {
       if (saved.snapshot) applySnapshot(saved.snapshot);
@@ -805,7 +843,7 @@ async function restoreFromRecovery(path: string): Promise<boolean> {
     return true;
   } catch (e) {
     // The copy was not applied, so the current document keeps its identity.
-    cancelDocumentLoad(loadEpoch);
+    await cancelDocumentLoad(loadEpoch);
     if (loadEpoch === projectLoadEpoch) recoveryStore.setError(String(e));
     return false;
   } finally {
@@ -1214,6 +1252,12 @@ function documentRequestOwner(): () => boolean {
     && documentIdentity().generation === generation;
 }
 
+/** A committed edit survives a failed Open even when its reply arrives after the refresh. */
+function captureDocumentEdit() {
+  const generation = documentIdentity().generation;
+  return (snap: ProjectSnapshot) => generation === documentIdentity().generation && applyWithUndo(snap);
+}
+
 function parameterRequestOwner(): ParameterRequestOwner {
   const document = documentRequestOwner();
   const stamp = parameterTargetStamp();
@@ -1308,10 +1352,10 @@ async function refreshLibrary(): Promise<string | null> {
 async function renamePreset(name: string, newName: string): Promise<string | null> {
   const ownsRequest = documentRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
+  const adopt = captureDocumentEdit();
   try {
     const snap = await api.renamePreset(name, newName);
-    if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
-    applyWithUndo(snap);
+    if (!adopt(snap)) return i18n.t("synth.ui.ownerChanged");
     return null;
   } catch (e) {
     if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
@@ -1329,10 +1373,10 @@ async function duplicatePreset(
 ): Promise<string | null> {
   const ownsRequest = documentRequestOwner();
   if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
+  const adopt = captureDocumentEdit();
   try {
     const snap = await api.duplicatePreset(name, newName, reassign);
-    if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
-    applyWithUndo(snap);
+    if (!adopt(snap)) return i18n.t("synth.ui.ownerChanged");
     return null;
   } catch (e) {
     if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
@@ -1692,11 +1736,9 @@ async function setPictureClock(clock: Parameters<typeof api.setPictureClock>[0],
 async function setAudioClipPlayback(
   clipIndex: number, playback: api.AudioClipPlayback, expectedRevision = appliedRevision,
 ) {
-  const owner = documentRequestOwner();
+  const adopt = captureDocumentEdit();
   try {
-    const snapshot = await api.setAudioClipPlayback(clipIndex, playback, expectedRevision);
-    // A project opened while this edit was in flight owns the document now.
-    if (owner()) applyWithUndo(snapshot);
+    adopt(await api.setAudioClipPlayback(clipIndex, playback, expectedRevision));
     return null;
   } catch (error) {
     return String(error);

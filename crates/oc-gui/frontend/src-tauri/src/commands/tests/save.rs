@@ -137,6 +137,7 @@ fn save_as_checks_the_callers_revision_before_writing() {
     let (dir, state) = saved_state("save-as-stale");
     let target = dir.path().join("stale.ocp");
     let source = SaveSource {
+        save_epoch: 0,
         revision: state.lock_inner().revision,
         path: Some(dir.path().join("song.ocp")),
     };
@@ -155,6 +156,7 @@ fn save_as_publishes_a_new_name_without_repointing_playback() {
     let target = dir.path().join("Étude.ocp");
     let revision = state.lock_inner().revision;
     let source = SaveSource {
+        save_epoch: state.lock_inner().save_epoch,
         revision,
         path: Some(dir.path().join("song.ocp")),
     };
@@ -168,7 +170,7 @@ fn save_as_publishes_a_new_name_without_repointing_playback() {
     assert_eq!(
         serde_json::to_value(&saved).unwrap(),
         serde_json::json!({
-            "path": target, "published": true, "revision": revision, "snapshot": null
+            "path": target, "published": true, "save_epoch": 2, "revision": revision, "snapshot": null
         })
     );
 }
@@ -183,6 +185,7 @@ fn save_as_rejects_a_worker_admitted_after_a_newer_rename_at_the_same_revision()
                 inner.file_path = None;
             }
             SaveSource {
+                save_epoch: inner.save_epoch,
                 revision: inner.revision,
                 path: inner.file_path.clone(),
             }
@@ -210,6 +213,125 @@ fn save_as_rejects_a_worker_admitted_after_a_newer_rename_at_the_same_revision()
 }
 
 #[test]
+fn a_newer_publication_invalidates_queued_saves_even_at_the_same_path() {
+    for round_trip in [false, true] {
+        let (dir, state) = saved_state("save-publication-order");
+        let source = SaveSource {
+            revision: state.lock_inner().revision,
+            path: Some(dir.path().join("song.ocp")),
+            save_epoch: 0,
+        };
+        if round_trip {
+            save_document(
+                Some(dir.path().join("middle.ocp").display().to_string()),
+                &state,
+                None,
+            )
+            .unwrap();
+        }
+        let latest = save_document(
+            round_trip.then(|| dir.path().join("song.ocp").display().to_string()),
+            &state,
+            None,
+        )
+        .unwrap();
+        assert_eq!(latest.revision, source.revision);
+        assert_eq!(latest.save_epoch, if round_trip { 2 } else { 1 });
+        let delayed = dir.path().join("delayed.ocp");
+        assert!(matches!(
+            save_document(
+                Some(delayed.display().to_string()),
+                &state,
+                Some(source.clone())
+            ),
+            Err(crate::commands::ProjectError::SaveChanged { .. })
+        ));
+        assert!(!delayed.exists());
+        let inner = state.lock_inner();
+        assert_eq!(inner.file_path, source.path);
+        assert_eq!(inner.save_epoch, latest.save_epoch);
+        assert!(!inner.dirty);
+    }
+}
+
+#[test]
+fn a_newer_publication_keeps_a_captured_save_as_a_separate_copy() {
+    let (dir, state) = saved_state("save-publication-captured");
+    let target = dir.path().join("copied.ocp");
+    let captured = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let latest = save_document(None, &state, None).unwrap();
+    assert_eq!(latest.revision, captured.revision);
+    let copy = save_captured(captured, &state).unwrap();
+    assert!(!copy.published);
+    assert!(target.is_file());
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_ref(), Some(&dir.path().join("song.ocp")));
+    assert_eq!(inner.save_epoch, latest.save_epoch);
+    assert!(!inner.dirty);
+}
+
+#[test]
+fn a_failed_save_does_not_supersede_a_valid_request() {
+    let (dir, state) = saved_state("save-failed-request");
+    let source = SaveSource {
+        revision: state.lock_inner().revision,
+        path: Some(dir.path().join("song.ocp")),
+        save_epoch: 0,
+    };
+    let invalid = dir.path().join("missing").join("other.ocp");
+    assert!(
+        save_document(
+            Some(invalid.display().to_string()),
+            &state,
+            Some(source.clone())
+        )
+        .is_err()
+    );
+    let saved = save_document(None, &state, Some(source)).unwrap();
+    assert!(saved.published);
+    assert_eq!(saved.save_epoch, 1);
+}
+
+#[test]
+fn stale_in_place_score_cannot_replace_a_newer_save() {
+    let (dir, state) = saved_state("save-staged-score");
+    let path = dir.path().join("song.ocp");
+    let old = snapshot_for_save(None, &state).unwrap();
+    let expected = {
+        let mut inner = state.lock_inner();
+        inner.project.properties.tempo = 141.0;
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.bump_revision();
+        inner.dirty = true;
+        inner.dsl_source.clone()
+    };
+    let latest = save_document(None, &state, None).unwrap();
+    let delayed = save_captured(old, &state);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    assert!(matches!(
+        delayed,
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".ocp-save-")
+    }));
+    {
+        let inner = state.lock_inner();
+        assert_eq!(inner.file_path.as_ref(), Some(&path));
+        assert_eq!(inner.save_epoch, latest.save_epoch);
+        assert_eq!(inner.revision, latest.revision);
+        assert!(!inner.dirty);
+    }
+    let next = save_document(None, &state, None).unwrap();
+    assert!(next.published);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+}
+
+#[test]
 fn save_as_losing_the_path_race_only_writes_a_copy() {
     let (dir, state) = saved_state("save-as-race");
     let first = dir.path().join("first.ocp");
@@ -223,7 +345,7 @@ fn save_as_losing_the_path_race_only_writes_a_copy() {
     assert_eq!(
         serde_json::to_value(&copy).unwrap(),
         serde_json::json!({
-            "path": first, "published": false, "revision": revision, "snapshot": null
+            "path": first, "published": false, "save_epoch": 0, "revision": revision, "snapshot": null
         })
     );
 }
@@ -400,7 +522,7 @@ fn an_edit_during_the_write_keeps_the_newer_document_dirty() {
     assert_eq!(
         serde_json::to_value(&copy).unwrap(),
         serde_json::json!({
-            "path": target, "published": false, "revision": revision, "snapshot": null
+            "path": target, "published": false, "save_epoch": 0, "revision": revision, "snapshot": null
         })
     );
 

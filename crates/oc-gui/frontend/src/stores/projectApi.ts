@@ -83,11 +83,12 @@ export interface SavedFile {
   path: string;
   /** False when the write succeeded but the open document did not accept it. */
   published: boolean;
+  save_epoch: number;
   revision: number;
   snapshot: ProjectSnapshot | null;
 }
-export const saveFile = (path: string | undefined, expectedRevision: number, expectedPath: string | null) =>
-  invoke<SavedFile>("save_file", { path: path ?? null, expectedRevision, expectedPath });
+export const saveFile = (path: string | undefined, expectedRevision: number, expectedPath: string | null, expectedSaveEpoch: number) =>
+  invoke<SavedFile>("save_file", { path: path ?? null, expectedRevision, expectedPath, expectedSaveEpoch });
 /** The operator answered Don't Save: the document must not reach the file. */
 export const discardUnsaved = () => invoke<ProjectSnapshot>("discard_unsaved");
 /** Check whether quitting needs a save decision or an active take. */

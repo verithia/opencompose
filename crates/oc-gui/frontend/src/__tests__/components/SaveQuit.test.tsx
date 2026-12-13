@@ -203,7 +203,7 @@ describe("Save and Quit", () => {
     await waitFor(() => expect(container.querySelector(".quit-btn-cancel")).toBeEnabled());
     expect(order).not.toContain("quit_now");
     expect(invokeMock).toHaveBeenCalledWith("save_file", {
-      path: "/copy.ocp", expectedPath: null, expectedRevision: 0,
+      path: "/copy.ocp", expectedPath: null, expectedRevision: 0, expectedSaveEpoch: 0,
     });
     expect(store.dirty()).toBe(true);
     expect(windowMock.setTitle).not.toHaveBeenCalledWith(expect.stringContaining("copy.ocp"));

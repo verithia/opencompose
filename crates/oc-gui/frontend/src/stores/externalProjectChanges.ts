@@ -35,11 +35,14 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
   void listen<ExternalProjectChange>("agent_project_changed", ({ payload }) => {
     if (!alive) return;
     if (ready) store.applyExternalSnapshot(payload.snapshot, payload.replaces_document);
-    else if (!pending || payload.snapshot.revision > pending.snapshot.revision) {
+    else if (!pending || payload.snapshot.revision > pending.snapshot.revision ||
+      (payload.snapshot.revision === pending.snapshot.revision &&
+        (payload.snapshot.save_epoch ?? 0) > (pending.snapshot.save_epoch ?? 0))) {
       pending = {
         ...payload,
         replaces_document: payload.replaces_document || !!pending?.replaces_document
-          && pending.snapshot.file_path === payload.snapshot.file_path,
+          && (pending.snapshot.file_path === payload.snapshot.file_path ||
+            (pending.snapshot.document_start !== undefined && pending.snapshot.document_start === payload.snapshot.document_start)),
       };
     }
   }).then(release => {

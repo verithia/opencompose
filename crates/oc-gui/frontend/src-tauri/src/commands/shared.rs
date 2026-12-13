@@ -25,6 +25,10 @@ pub fn project_root(inner: &crate::state::AppStateInner) -> Option<PathBuf> {
 /// Project document and its UI state.
 pub struct ProjectSnapshot {
     #[serde(default)]
+    pub document_start: u64,
+    #[serde(default)]
+    pub save_epoch: u64,
+    #[serde(default)]
     pub content_epoch: u64,
     #[serde(default)]
     pub transaction_id: Option<u64>,
@@ -83,6 +87,8 @@ where
 
 pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
     ProjectSnapshot {
+        document_start: inner.document_start,
+        save_epoch: inner.save_epoch,
         content_epoch: inner.content_epoch,
         transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
         authored: inner.authored.clone(),
