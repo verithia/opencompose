@@ -1308,14 +1308,16 @@ impl AudioState {
                     )
                 })
                 .unwrap_or((false, false, false));
-            let load_error = self.render_thread.as_ref().and_then(|rt| rt.load_error());
+            let playback_error = self.render_thread.as_ref().and_then(|rt| {
+                rt.poll_transport_error(self.pending_start.map(|start| start.request))
+            });
             if (loaded && self.load_queued) || waiting_for_clip {
                 self.load_queued &= !loaded;
                 if let Some(pending) = self.pending_start.as_mut() {
                     pending.started = std::time::Instant::now();
                 }
             }
-            self.poll_stream_state(ready, load_error);
+            self.poll_stream_state(ready, playback_error);
         }
         // A rejected start can restore a parked cursor during this very poll.
         if let Some(frame) = self.parked_cursor.map(ParkedCursor::frame) {
