@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use super::support::{TempDir, state_with_project};
 
 use crate::commands::project::{
-    needs_repoint, publish_save, save_document, save_file_inner, snapshot_for_save,
-    warm_preload_if_current, write_save, write_save_with_library,
+    SaveSource, needs_repoint, publish_save, save_captured, save_document, save_file_inner,
+    snapshot_for_save, warm_preload_if_current, write_save, write_save_with_library,
 };
 
 const SONG: &str = "@project \"Save\"\n  tempo: 120\n";
@@ -30,7 +30,7 @@ fn a_plain_save_leaves_playback_alone() {
     let (dir, state) = saved_state("save-in-place");
     let path = dir.path().join("song.ocp");
     // The first save establishes where the document and its resources live.
-    let first = save_document(None, &state).unwrap();
+    let first = save_document(None, &state, None).unwrap();
     assert_eq!(Path::new(&first.path), path);
     assert_eq!(
         state.lock_inner().audio.resource_root.as_deref(),
@@ -42,7 +42,7 @@ fn a_plain_save_leaves_playback_alone() {
         let mut inner = state.lock_inner();
         inner.audio.render_dirty = false;
     }
-    let saved = save_document(None, &state).unwrap();
+    let saved = save_document(None, &state, None).unwrap();
     assert!(!saved.repointed, "the resource directory did not move");
     let inner = state.lock_inner();
     assert!(
@@ -118,7 +118,7 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
     write_save_with_library(&mut request, library.path()).unwrap();
     assert_eq!(publish_save(&state, &mut request), Some(true));
     drop(library);
-    let save_again = save_document(None, &state).unwrap();
+    let save_again = save_document(None, &state, None).unwrap();
     assert_eq!(save_again.path, target.display().to_string());
     let saved = std::fs::read_to_string(&target).unwrap();
     assert!(saved.contains("tempo: 120 // Keep this comment"));
@@ -132,16 +132,418 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
     assert_eq!(state.lock_inner().dsl_source, saved);
 }
 
+#[test]
+fn save_as_checks_the_callers_revision_before_writing() {
+    let (dir, state) = saved_state("save-as-stale");
+    let target = dir.path().join("stale.ocp");
+    let source = SaveSource {
+        save_epoch: 0,
+        revision: state.lock_inner().revision,
+        path: Some(dir.path().join("song.ocp")),
+    };
+    state.lock_inner().bump_revision();
+    let Err(error) = save_document(Some(target.display().to_string()), &state, Some(source)) else {
+        panic!("a stale request cannot write the current document");
+    };
+    assert_eq!(serde_json::to_value(error).unwrap()["kind"], "save_changed");
+    assert!(!target.exists());
+}
+
+#[test]
+fn save_as_publishes_a_new_name_without_repointing_playback() {
+    let (dir, state) = saved_state("save-as-name");
+    save_document(None, &state, None).unwrap();
+    let target = dir.path().join("Étude.ocp");
+    let revision = state.lock_inner().revision;
+    let source = SaveSource {
+        save_epoch: state.lock_inner().save_epoch,
+        revision,
+        path: Some(dir.path().join("song.ocp")),
+    };
+    let saved = save_document(Some(target.display().to_string()), &state, Some(source)).unwrap();
+    assert!(!saved.repointed);
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&target));
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        state.lock_inner().dsl_source
+    );
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap(),
+        serde_json::json!({
+            "path": target, "published": true, "save_epoch": 2, "revision": revision, "snapshot": null
+        })
+    );
+}
+
+#[test]
+fn save_as_rejects_a_worker_admitted_after_a_newer_rename_at_the_same_revision() {
+    for untitled in [false, true] {
+        let (dir, state) = saved_state("save-as-admission");
+        let source = {
+            let mut inner = state.lock_inner();
+            if untitled {
+                inner.file_path = None;
+            }
+            SaveSource {
+                save_epoch: inner.save_epoch,
+                revision: inner.revision,
+                path: inner.file_path.clone(),
+            }
+        };
+        let older = dir.path().join("older.ocp");
+        let newer = dir.path().join("newer.ocp");
+        let saved = save_document(
+            Some(newer.display().to_string()),
+            &state,
+            Some(source.clone()),
+        )
+        .unwrap();
+        assert!(saved.published);
+        assert_eq!(saved.revision, source.revision);
+        let delayed = save_document(Some(older.display().to_string()), &state, Some(source));
+        assert!(matches!(
+            delayed,
+            Err(crate::commands::ProjectError::SaveChanged { .. })
+        ));
+        assert!(!older.exists());
+        let inner = state.lock_inner();
+        assert_eq!(inner.file_path.as_ref(), Some(&newer));
+        assert!(!inner.dirty);
+    }
+}
+
+#[test]
+fn a_newer_publication_invalidates_queued_saves_even_at_the_same_path() {
+    for round_trip in [false, true] {
+        let (dir, state) = saved_state("save-publication-order");
+        let source = SaveSource {
+            revision: state.lock_inner().revision,
+            path: Some(dir.path().join("song.ocp")),
+            save_epoch: 0,
+        };
+        if round_trip {
+            save_document(
+                Some(dir.path().join("middle.ocp").display().to_string()),
+                &state,
+                None,
+            )
+            .unwrap();
+        }
+        let latest = save_document(
+            round_trip.then(|| dir.path().join("song.ocp").display().to_string()),
+            &state,
+            None,
+        )
+        .unwrap();
+        assert_eq!(latest.revision, source.revision);
+        assert_eq!(latest.save_epoch, if round_trip { 2 } else { 1 });
+        let delayed = dir.path().join("delayed.ocp");
+        assert!(matches!(
+            save_document(
+                Some(delayed.display().to_string()),
+                &state,
+                Some(source.clone())
+            ),
+            Err(crate::commands::ProjectError::SaveChanged { .. })
+        ));
+        assert!(!delayed.exists());
+        let inner = state.lock_inner();
+        assert_eq!(inner.file_path, source.path);
+        assert_eq!(inner.save_epoch, latest.save_epoch);
+        assert!(!inner.dirty);
+    }
+}
+
+#[test]
+fn a_newer_publication_keeps_a_captured_save_as_a_separate_copy() {
+    let (dir, state) = saved_state("save-publication-captured");
+    let target = dir.path().join("copied.ocp");
+    let captured = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let latest = save_document(None, &state, None).unwrap();
+    assert_eq!(latest.revision, captured.revision);
+    let copy = save_captured(captured, &state).unwrap();
+    assert!(!copy.published);
+    assert!(target.is_file());
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_ref(), Some(&dir.path().join("song.ocp")));
+    assert_eq!(inner.save_epoch, latest.save_epoch);
+    assert!(!inner.dirty);
+}
+
+#[test]
+fn a_failed_save_does_not_supersede_a_valid_request() {
+    let (dir, state) = saved_state("save-failed-request");
+    let source = SaveSource {
+        revision: state.lock_inner().revision,
+        path: Some(dir.path().join("song.ocp")),
+        save_epoch: 0,
+    };
+    let invalid = dir.path().join("missing").join("other.ocp");
+    assert!(
+        save_document(
+            Some(invalid.display().to_string()),
+            &state,
+            Some(source.clone())
+        )
+        .is_err()
+    );
+    let saved = save_document(None, &state, Some(source)).unwrap();
+    assert!(saved.published);
+    assert_eq!(saved.save_epoch, 1);
+}
+
+#[test]
+fn stale_in_place_score_cannot_replace_a_newer_save() {
+    let (dir, state) = saved_state("save-staged-score");
+    let path = dir.path().join("song.ocp");
+    let old = snapshot_for_save(None, &state).unwrap();
+    let expected = {
+        let mut inner = state.lock_inner();
+        inner.project.properties.tempo = 141.0;
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.bump_revision();
+        inner.dirty = true;
+        inner.dsl_source.clone()
+    };
+    let latest = save_document(None, &state, None).unwrap();
+    let delayed = save_captured(old, &state);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    assert!(matches!(
+        delayed,
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".ocp-save-")
+    }));
+    {
+        let inner = state.lock_inner();
+        assert_eq!(inner.file_path.as_ref(), Some(&path));
+        assert_eq!(inner.save_epoch, latest.save_epoch);
+        assert_eq!(inner.revision, latest.revision);
+        assert!(!inner.dirty);
+    }
+    let next = save_document(None, &state, None).unwrap();
+    assert!(next.published);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+}
+
+#[test]
+fn overlapping_copy_only_writes_keep_the_newest_revision_per_destination() {
+    check_overlapping_copies("copy.ocp", "copy.ocp");
+}
+
+#[test]
+fn missing_case_variants_follow_the_destination_filesystem() {
+    check_overlapping_copies("copy.ocp", "Copy.ocp");
+    check_overlapping_copies("Copy.ocp", "copy.ocp");
+}
+
+fn check_overlapping_copies(older_name: &str, newer_name: &str) {
+    for newest_first in [true, false] {
+        let (dir, state) = saved_state("overlapping-copies");
+        let target = dir.path().join(older_name);
+        let newer_target = dir.path().join(newer_name);
+        let separate = dir.path().join("other.ocp");
+        let capture =
+            |path: &Path| snapshot_for_save(Some(path.display().to_string()), &state).unwrap();
+        let edit = |tempo| {
+            let mut inner = state.lock_inner();
+            inner.project.properties.tempo = tempo;
+            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.bump_revision();
+            inner.dirty = true;
+        };
+        let old = capture(&target);
+        let independent = capture(&separate);
+        let original = independent.dsl_source.clone();
+        edit(141.0);
+        let newer = capture(&newer_target);
+        let expected = newer.dsl_source.clone();
+        edit(155.0);
+        assert!(!target.exists() && !newer_target.exists());
+        let (first, last) = if newest_first {
+            (newer, old)
+        } else {
+            (old, newer)
+        };
+        assert!(!save_captured(first, &state).unwrap().published);
+        // The first write is the only file created since capture. The volume
+        // decides whether both spellings now resolve to that file.
+        let same_file = last.save_path.exists();
+        let result = save_captured(last, &state);
+        assert_eq!(std::fs::read_to_string(&newer_target).unwrap(), expected);
+        if !same_file {
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        }
+        if newest_first && same_file {
+            assert!(matches!(
+                result,
+                Err(crate::commands::ProjectError::SaveChanged { .. })
+            ));
+        } else {
+            assert!(!result.unwrap().published);
+        }
+        assert!(!save_captured(independent, &state).unwrap().published);
+        assert_eq!(std::fs::read_to_string(separate).unwrap(), original);
+        let inner = state.lock_inner();
+        assert_eq!(inner.save_epoch, 0);
+        assert_eq!(inner.file_path.as_ref(), Some(&dir.path().join("song.ocp")));
+        assert_eq!(inner.project.properties.tempo, 155.0);
+        assert!(inner.dirty);
+    }
+}
+
+#[test]
+fn a_failed_replacement_does_not_disqualify_an_earlier_copy() {
+    let (dir, state) = saved_state("failed-copy");
+    let target = dir.path().join("copy.ocp");
+    let old = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let expected = old.dsl_source.clone();
+    state.lock_inner().bump_revision();
+    let newer = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    state.lock_inner().bump_revision();
+    std::fs::create_dir(&target).unwrap();
+    assert!(save_captured(newer, &state).is_err());
+    std::fs::remove_dir(&target).unwrap();
+    assert!(!save_captured(old, &state).unwrap().published);
+    assert_eq!(std::fs::read_to_string(target).unwrap(), expected);
+    assert_eq!(state.lock_inner().save_epoch, 0);
+}
+
+fn check_stale_alias(source_alias: bool, spelling: &str) {
+    let (dir, state) = saved_state("aliased-save");
+    std::fs::create_dir(dir.path().join("tmp")).unwrap();
+    let target = dir.path().join(if source_alias {
+        "song.ocp"
+    } else {
+        "other.ocp"
+    });
+    let disk = "@project \"Disk\"\n  tempo: 134\n";
+    std::fs::write(&target, disk).unwrap();
+    let alias = dir.path().join(spelling);
+    if spelling == "Other.ocp" && !alias.exists() {
+        // A case-sensitive filesystem treats a different case as a new file.
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), disk);
+    let old = snapshot_for_save(Some(alias.display().to_string()), &state).unwrap();
+    let active = if source_alias {
+        dir.path().join("third.ocp")
+    } else {
+        target.clone()
+    };
+    std::fs::write(&active, disk).unwrap();
+    crate::commands::open_project(&mut state.lock_inner(), disk, Some(active.clone())).unwrap();
+    let result = save_captured(old, &state);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), disk);
+    assert!(matches!(
+        result,
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&active));
+}
+
+#[test]
+fn stale_alias_of_the_newly_opened_target_preserves_its_bytes() {
+    check_stale_alias(false, "tmp/../other.ocp");
+}
+
+#[test]
+fn stale_alias_of_the_original_file_is_not_a_separate_copy() {
+    check_stale_alias(true, "tmp/../song.ocp");
+}
+
+#[test]
+fn stale_alias_with_different_case_preserves_the_open_file() {
+    check_stale_alias(false, "Other.ocp");
+}
+
+#[test]
+fn stale_copy_after_same_directory_move_cannot_replace_the_moved_file() {
+    let (dir, state) = saved_state("save-after-move");
+    let disk = "@project \"Before edit\"\n  tempo: 110\n";
+    std::fs::write(dir.path().join("song.ocp"), disk).unwrap();
+    state.lock_inner().dirty = true;
+    let target = dir.path().join("moved.ocp");
+    let old = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let (moved, _) = crate::commands::move_project_inner(&state, target.clone()).unwrap();
+    assert_eq!(moved.revision, old.revision);
+    assert_eq!(moved.save_epoch, 1);
+    let next = dir.path().join("next.ocp");
+    std::fs::write(&next, SONG).unwrap();
+    crate::commands::open_project(&mut state.lock_inner(), SONG, Some(next.clone())).unwrap();
+    let result = save_captured(old, &state);
+    assert_eq!(std::fs::read_to_string(target).unwrap(), disk);
+    assert!(matches!(
+        result,
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&next));
+}
+
+#[test]
+fn stale_copy_cannot_replace_a_newer_save_after_opening_another_project() {
+    let (dir, state) = saved_state("save-then-open");
+    let target = dir.path().join("newer.ocp");
+    let old = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let expected = {
+        let mut inner = state.lock_inner();
+        inner.project.properties.tempo = 141.0;
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.bump_revision();
+        inner.dirty = true;
+        inner.dsl_source.clone()
+    };
+    let latest = save_document(Some(target.display().to_string()), &state, None).unwrap();
+    assert!(latest.published);
+    let next = dir.path().join("other.ocp");
+    std::fs::write(&next, SONG).unwrap();
+    crate::commands::open_project(&mut state.lock_inner(), SONG, Some(next.clone())).unwrap();
+    let delayed = save_captured(old, &state);
+    assert_eq!(std::fs::read_to_string(target).unwrap(), expected);
+    assert!(matches!(
+        delayed,
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_ref(), Some(&next));
+    assert_eq!(inner.save_epoch, latest.save_epoch);
+    assert!(!inner.dirty);
+}
+
+#[test]
+fn save_as_losing_the_path_race_only_writes_a_copy() {
+    let (dir, state) = saved_state("save-as-race");
+    let first = dir.path().join("first.ocp");
+    let second = dir.path().join("second.ocp");
+    let request = snapshot_for_save(Some(first.display().to_string()), &state).unwrap();
+    let revision = request.revision;
+    save_document(Some(second.display().to_string()), &state, None).unwrap();
+    let copy = save_captured(request, &state).unwrap();
+    assert!(first.is_file());
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&second));
+    assert_eq!(
+        serde_json::to_value(&copy).unwrap(),
+        serde_json::json!({
+            "path": first, "published": false, "save_epoch": 0, "revision": revision, "snapshot": null
+        })
+    );
+}
+
 /// Save As into another directory moves the resources playback reads.
 #[test]
 fn save_as_points_playback_at_the_copied_resources() {
     let (dir, state) = saved_state("save-as-root");
-    save_document(None, &state).unwrap();
+    save_document(None, &state, None).unwrap();
     let moved = dir.path().join("copy");
     std::fs::create_dir_all(&moved).unwrap();
     let target = moved.join("song.ocp");
 
-    let saved = save_document(Some(target.display().to_string()), &state).unwrap();
+    let saved = save_document(Some(target.display().to_string()), &state, None).unwrap();
 
     assert!(
         saved.repointed,
@@ -216,7 +618,7 @@ fn check_save_as_before_warm_up(edit: Option<GraphEdit>) {
         inner.audio.enable_simulated_output();
         inner.audio.sample_rate = 8000;
     }
-    let saved = save_document(None, &state).unwrap();
+    let saved = save_document(None, &state, None).unwrap();
     assert!(warm_preload_if_current(&state, saved.revision));
     let playback = {
         let inner = state.lock_inner();
@@ -227,7 +629,7 @@ fn check_save_as_before_warm_up(edit: Option<GraphEdit>) {
     assert_eq!(playback.project_loads.load(Ordering::Acquire), 1);
 
     let target = copy.join("song.ocp");
-    let saved = save_document(Some(target.display().to_string()), &state).unwrap();
+    let saved = save_document(Some(target.display().to_string()), &state, None).unwrap();
     assert!(saved.repointed);
     assert!(copy.join(media).is_file());
     std::fs::rename(&original, dir.path().join("removed-source")).unwrap();
@@ -286,7 +688,7 @@ fn an_edit_during_the_write_keeps_the_newer_document_dirty() {
     }
 
     // The save captures revision R and starts writing.
-    let mut request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
 
     // The user edits while the file is being written: revision R + 1.
     {
@@ -299,10 +701,13 @@ fn an_edit_during_the_write_keeps_the_newer_document_dirty() {
 
     // The write finishes with the content it captured; publishing it is refused
     // because the document it describes is no longer the live one.
-    write_save(&mut request).unwrap();
-    assert!(
-        publish_save(&state, &mut request).is_none(),
-        "a save that raced an edit must not publish"
+    let revision = request.revision;
+    let copy = save_captured(request, &state).unwrap();
+    assert_eq!(
+        serde_json::to_value(&copy).unwrap(),
+        serde_json::json!({
+            "path": target, "published": false, "save_epoch": 0, "revision": revision, "snapshot": null
+        })
     );
 
     let inner = state.lock_inner();
@@ -312,7 +717,7 @@ fn an_edit_during_the_write_keeps_the_newer_document_dirty() {
         inner.file_path, None,
         "the newer document keeps its own identity"
     );
-    assert_eq!(inner.revision, request.revision + 1);
+    assert_eq!(inner.revision, revision + 1);
 
     // The file on disk is the captured revision — the one the save reports —
     // and the edit is only in memory.
@@ -424,7 +829,7 @@ fn bus_route_edit_saves_and_reopens_with_derived_routes() {
         )
         .unwrap();
     }
-    let saved = save_document(None, &state).unwrap();
+    let saved = save_document(None, &state, None).unwrap();
     let text = std::fs::read_to_string(&saved.path).unwrap();
     assert!(text.contains("routes: [master, hall]"), "{text}");
     let reopened = oc_dsl::parse(&text).unwrap();

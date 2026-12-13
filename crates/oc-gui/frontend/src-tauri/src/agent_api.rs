@@ -1558,6 +1558,9 @@ impl From<crate::commands::ProjectError> for ToolError {
             crate::commands::ProjectError::ProjectInUse { message } => {
                 Self::new("project_in_use", message)
             }
+            crate::commands::ProjectError::SaveChanged { message } => {
+                Self::new("save_changed", message)
+            }
             crate::commands::ProjectError::Project { message } => message.into(),
         }
     }
@@ -1741,8 +1744,14 @@ fn external_project_notification(
     caller: &str,
     result: &Value,
 ) -> Option<Value> {
+    let saved = tool == "project_save"
+        && result["path"]["published"] == true
+        && result["path"]["save_epoch"].as_u64() == Some(inner.save_epoch)
+        && result["path"]["revision"]
+            .as_u64()
+            .is_some_and(|revision| revision >= inner.document_start);
     if !crate::state::is_external_caller(caller)
-        || !is_mutation_tool(tool)
+        || !(is_mutation_tool(tool) || saved)
         || inner.transaction.is_some()
         || result.get("ok").and_then(Value::as_bool) == Some(false)
     {
@@ -3128,6 +3137,29 @@ fn dispatch_audition(
     )?)
 }
 
+fn project_save_source(state: &AppState, args: &Value) -> Result<commands::SaveSource, ToolError> {
+    let expected =
+        crate::tool_registry::arguments::RevisionGuard::decode(ToolId::ProjectSave, args)
+            .map_err(|error| error.to_string())?
+            .expected();
+    let inner = state.lock_inner();
+    Ok(commands::SaveSource {
+        revision: expected.unwrap_or(inner.revision),
+        save_epoch: inner.save_epoch,
+        path: inner.file_path.clone(),
+    })
+}
+
+fn project_save_result(saved: commands::SavedFile) -> Result<Value, ToolError> {
+    if !saved.published {
+        return Err(ToolError::new(
+            "save_copy_only",
+            "The file was written, but the open project could not adopt the save. Try saving again.",
+        ));
+    }
+    Ok(json!({ "path": saved }))
+}
+
 fn dispatch_tool(
     app: &AppHandle,
     tool: &str,
@@ -3379,8 +3411,12 @@ fn dispatch_tool(
             if request.clips == Some(true) {
                 return open_clip(app, id, args, request.path, false);
             }
+            let expected = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
+                .map_err(|error| error.to_string())?
+                .expected()
+                .unwrap_or_else(|| state(app).lock_inner().revision);
             to_value(
-                block_on(commands::open_file(request.path, app.clone()))
+                block_on(commands::open_file(request.path, expected, app.clone()))
                     .map_err(ToolError::from)?,
             )
         }
@@ -3388,9 +3424,14 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::project_mutation::ProjectSaveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            Ok(
-                json!({ "path": block_on(commands::save_file(request.path, app.clone())).map_err(ToolError::from)? }),
-            )
+            let source = project_save_source(&state(app), args)?;
+            project_save_result(block_on(commands::save_file(
+                request.path,
+                source.revision,
+                source.path,
+                source.save_epoch,
+                app.clone(),
+            ))?)
         }
         ToolId::ProjectSetTempo
         | ToolId::ProjectSetName
@@ -4267,6 +4308,52 @@ fn dispatch_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_save_honors_the_optional_callers_revision_at_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.ocp");
+        let state = AppState::new();
+        let revision = state.lock_inner().revision;
+        let args = json!({"expected_revision": revision});
+        state.lock_inner().bump_revision();
+        let source = project_save_source(&state, &args).unwrap();
+        let refused =
+            commands::save_document(Some(path.display().to_string()), &state, Some(source));
+        assert!(matches!(
+            refused,
+            Err(commands::ProjectError::SaveChanged { .. })
+        ));
+        assert!(!path.exists());
+        assert!(project_save_source(&state, &json!({"expected_revision": -1})).is_err());
+
+        for args in [json!({}), json!({"expected_revision": null})] {
+            let source = project_save_source(&state, &args).unwrap();
+            assert_eq!(source.revision, revision + 1);
+            let saved =
+                commands::save_document(Some(path.display().to_string()), &state, Some(source))
+                    .unwrap();
+            assert!(saved.published);
+        }
+    }
+
+    #[test]
+    fn project_save_reports_only_published_paths_as_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        let path = dir.path().join("first.ocp").display().to_string();
+        let captured = commands::snapshot_for_save(Some(path), &state).unwrap();
+        state.lock_inner().bump_revision();
+        let copy = commands::save_captured(captured, &state).unwrap();
+        assert_eq!(
+            project_save_result(copy).unwrap_err().kind,
+            Some("save_copy_only")
+        );
+
+        let target = dir.path().join("second.ocp").display().to_string();
+        let saved = commands::save_document(Some(target.clone()), &state, None).unwrap();
+        assert_eq!(project_save_result(saved).unwrap()["path"]["path"], target);
+    }
 
     fn tools() -> Vec<Value> {
         mcp_tools()
@@ -5917,7 +6004,7 @@ providers:
         for entry in tools() {
             let name = entry["name"].as_str().unwrap();
             let property = &entry["inputSchema"]["properties"]["expected_revision"];
-            if is_mutation_tool(name) || guarded_exports.contains(&name) {
+            if is_mutation_tool(name) || guarded_exports.contains(&name) || name == "project_save" {
                 assert_eq!(property["type"], "integer", "{name}");
             } else {
                 assert!(
@@ -8177,6 +8264,38 @@ providers:
   @phrase bed [1:1 - 3:1]
     C3 w mp
 "#;
+
+    #[test]
+    fn external_save_notifies_the_desktop_of_the_published_path_and_later_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
+        state.lock_inner().file_path = Some(dir.path().join("first.ocp"));
+        let path = dir.path().join("second.ocp");
+        let saved =
+            commands::save_document(Some(path.display().to_string()), &state, None).unwrap();
+        let revision = saved.revision;
+        let result = project_save_result(saved).unwrap();
+        let mut inner = state.lock_inner();
+        let notify = |inner: &crate::state::AppStateInner| {
+            external_project_notification(inner, "project_save", HTTP_BATCH_OWNER, &result)
+        };
+        let event = notify(&inner).unwrap();
+        assert_eq!(event["replaces_document"], false);
+        assert_eq!(event["snapshot"]["file_path"], path.display().to_string());
+        assert_eq!(event["snapshot"]["revision"], revision);
+        assert_eq!(event["snapshot"]["save_epoch"], 1);
+        inner.bump_revision();
+        inner.dirty = true;
+        let edited = notify(&inner).unwrap();
+        assert_eq!(edited["snapshot"]["revision"], revision + 1);
+        assert_eq!(edited["snapshot"]["dirty"], true);
+        assert_eq!(
+            edited["snapshot"]["document_start"],
+            event["snapshot"]["document_start"]
+        );
+        inner.document_start = inner.revision;
+        assert!(notify(&inner).is_none());
+    }
 
     #[test]
     fn external_project_notifications_publish_only_successful_committed_external_mutations() {

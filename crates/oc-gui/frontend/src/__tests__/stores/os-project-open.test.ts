@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { createRoot, createSignal } from "solid-js";
-import { invokeMock, listenMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
+import { invokeMock, listenMock, makeSavedFile, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { mountOsProjectOpen } from "../../stores/osProjectOpen";
 import { store } from "../../stores/project";
 
@@ -18,7 +18,7 @@ beforeEach(async () => {
       return true;
     }
     if (command === "get_transport_state") return TRANSPORT_STOPPED();
-    if (command === "save_file") { if (failSave) throw new Error("Save failed"); return { path: "/music/current.ocp", snapshot: null }; }
+    if (command === "save_file") { if (failSave) throw new Error("Save failed"); return makeSavedFile("/music/current.ocp"); }
     if (command === "open_file") {
       if (failOpen) throw new Error("Open failed");
       return {...makeSnapshot({ name: "Opened" }), file_path: (args as { path: string }).path};
@@ -46,7 +46,7 @@ describe("OS project delivery", () => {
     mount(new Promise<void>(resolve => { finish = resolve; }));
     await Promise.resolve(); wake(); expect(opened()).toHaveLength(0); finish();
     await vi.waitFor(() => expect(opened()).toHaveLength(1));
-    expect(opened()[0][1]).toEqual({path:"/music/cold.ocp"});
+    expect(opened()[0][1]).toEqual({path:"/music/cold.ocp", expectedRevision: 0});
     await vi.waitFor(() => expect(pending).toHaveLength(0));
   });
   it("handles warm notifications once and ignores current-document delivery", async () => {

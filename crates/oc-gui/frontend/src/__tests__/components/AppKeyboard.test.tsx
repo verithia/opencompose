@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, fireEvent } from "@solidjs/testing-library";
-import { invokeMock, makeSnapshot, makeTrack, TRANSPORT_PLAYING, TRANSPORT_STOPPED, expectInvoked, saveDialogMock } from "../setup";
+import { invokeMock, makeSavedFile, makeSnapshot, makeTrack, TRANSPORT_PLAYING, TRANSPORT_STOPPED, expectInvoked, saveDialogMock } from "../setup";
 import { store } from "../../stores/project";
 import { panelStore } from "../../stores/panels";
 import { uiScaleStore } from "../../stores/uiScale";
@@ -98,7 +98,7 @@ describe("App keyboard shortcuts", () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "take_startup_project") return null;
       if (cmd === "scan_plugins") return [];
-      if (cmd === "save_file") return { path: "/new/copy.ocp", snapshot: null };
+      if (cmd === "save_file") return makeSavedFile("/new/copy.ocp");
       return { ...makeSnapshot(), file_path: "/old/project.ocp" };
     });
     saveDialogMock.mockResolvedValueOnce("/new/copy.ocp");

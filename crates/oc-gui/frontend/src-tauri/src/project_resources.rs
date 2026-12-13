@@ -53,17 +53,22 @@ pub fn write_new(path: &Path, source: &str) -> Result<(), String> {
 
 /// Publish DSL last, so a failed Save As does not replace a valid saved project.
 pub fn save(project: &Project, source: &str, old: Option<&Path>, new: &Path) -> Result<(), String> {
-    save_with_assets(project, source, old, new, None).map(|_| ())
+    stage_score(project, source, old, new, None)?.file.publish()
 }
 
-/// Save a project and copy its assets.
-pub fn save_with_assets(
+pub(crate) struct StagedScore {
+    pub(crate) file: StagedFile,
+    pub(crate) rewritten: Option<(Project, String)>,
+}
+
+/// Copy the assets and sync the score without replacing the destination.
+pub(crate) fn stage_score(
     project: &Project,
     source: &str,
     old: Option<&Path>,
     new: &Path,
     library: Option<&Path>,
-) -> Result<Option<(Project, String)>, String> {
+) -> Result<StagedScore, String> {
     if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Refusing to save through a project symlink".into());
     }
@@ -108,8 +113,10 @@ pub fn save_with_assets(
         None
     };
     let source = rewritten.as_ref().map_or(source, |(_, text)| text);
-    publish_text(collection, &destination, new, source)?;
-    Ok(rewritten)
+    Ok(StagedScore {
+        file: stage_text(collection, &destination, new, source)?,
+        rewritten,
+    })
 }
 
 /// A lowered score omits muted and unplaced clips. Collect their media too.
@@ -153,16 +160,61 @@ pub(crate) fn save_clips(
             collection.declare(&declaration)?;
         }
     }
-    publish_text(collection, &destination, new, source)
+    stage_text(collection, &destination, new, source)?.publish()
 }
 
-fn publish_text(
+/// Own the temporary file and copied assets until the document accepts the write.
+pub(crate) struct StagedFile {
+    temporary: PathBuf,
+    target: PathBuf,
+    collected: Option<Collected>,
+    // Drop rolls back new files before the descriptors release their directories.
+    _resource_locks: Vec<std::fs::File>,
+}
+
+impl StagedFile {
+    pub(crate) fn publish(mut self) -> Result<(), String> {
+        std::fs::rename(&self.temporary, &self.target).map_err(|e| e.to_string())?;
+        if let Some(collected) = self.collected.take() {
+            for warning in collected.warnings {
+                log::warn!("save as: {warning}");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(collected) = &self.collected {
+            let _ = std::fs::remove_file(&self.temporary);
+            rollback(&collected.created);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_STAGE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+fn stage_text(
     collection: Collection,
     destination: &Path,
     new: &Path,
     source: &str,
-) -> Result<(), String> {
-    let collected = publish_collection(collection, destination, new)?;
+) -> Result<StagedFile, String> {
+    let account = crate::process_lock::ProcessLock::account_data().map_err(|e| e.to_string())?;
+    stage_text_in(collection, destination, new, source, &account)
+}
+
+fn stage_text_in(
+    collection: Collection,
+    destination: &Path,
+    new: &Path,
+    source: &str,
+    account: &Path,
+) -> Result<StagedFile, String> {
     let parent = new
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -172,30 +224,64 @@ fn publish_text(
         .map_err(|e| e.to_string())?
         .as_nanos();
     let temporary = parent.join(format!(".ocp-save-{}-{stamp}.tmp", std::process::id()));
-    let result = (|| -> Result<(), String> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|e| e.to_string())?;
-        file.write_all(source.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&temporary, new).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            for warning in &collected.warnings {
-                log::warn!("save as: {warning}");
-            }
-        }
-        Err(_) => {
-            let _ = std::fs::remove_file(&temporary);
-            rollback(&collected.created);
+    // Project locks are reentrant within one process. A separate description
+    // protects all names in this directory from adopting uncommitted media.
+    // A clip save can already own the document lock, so never wait here.
+    use crate::private_fs::{LockMode, LockWait};
+    let locks = crate::process_lock::ProcessLock::shared_directory(account);
+    if locks.symlink_metadata().is_ok_and(|entry| !entry.is_dir()) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
+    }
+    crate::private_fs::ensure_dir(&locks).map_err(|e| e.to_string())?;
+    // A nested project can refer to the same sample through a shorter
+    // relative path. Reserve each directory that receives media as well.
+    let mut directories =
+        std::collections::BTreeSet::from([crate::project_data::path_key(destination)]);
+    for path in collection.files.keys() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            directories.insert(crate::project_data::path_key(&destination.join(parent)));
         }
     }
-    result
+    let mode = if collection.files.is_empty() {
+        LockMode::Shared
+    } else {
+        LockMode::Exclusive
+    };
+    let mut resource_locks = Vec::with_capacity(directories.len());
+    for key in directories {
+        let guard = crate::private_fs::lock(
+            &locks.join(format!("resources-{key}.lock")),
+            mode,
+            LockWait::NoWait,
+        )
+        .map_err(|e| e.to_string())?;
+        resource_locks.push(guard);
+    }
+    let collected = publish_collection(collection, destination, new)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| {
+            rollback(&collected.created);
+            error.to_string()
+        })?;
+    let staged = StagedFile {
+        temporary,
+        target: new.to_owned(),
+        collected: Some(collected),
+        _resource_locks: resource_locks,
+    };
+    let result = file
+        .write_all(source.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    result.map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    if let Some(after) = AFTER_STAGE.take() {
+        after();
+    }
+    Ok(staged)
 }
 
 fn relative(path: &Path) -> Result<(), String> {
@@ -1120,6 +1206,140 @@ mod tests {
     }
 
     const KIT_SOURCE: &str = "@project \"Kit\"\n  tempo: 120\n  time_signature: 4/4\n@kit basic\n  pad kick | note: C2\n  pad snare | note: D2\n  layer kick | low: 1, high: 127, sample: \"media/kick.wav\"\n  layer snare | low: 1, high: 127, sample: \"media/snare.wav\"\n@track drums | instrument: drums/drumkit, preset: basic\n  @pattern beat [1:1 - 1:2]\n    kick 1:0 ff\n    snare 1:1 ff\n";
+
+    #[test]
+    fn separate_profiles_cannot_adopt_uncommitted_media() {
+        const CHILD: &str = "OC_TEST_SAVE_FOLDER";
+        const ACCOUNT: &str = "OC_TEST_SAVE_ACCOUNT";
+        let kit = oc_dsl::parse(KIT_SOURCE).unwrap();
+        if let Some(folder) = std::env::var_os(CHILD) {
+            let folder = PathBuf::from(folder);
+            let account = PathBuf::from(std::env::var_os(ACCOUNT).unwrap());
+            let old = folder.join("old/song.ocp");
+            let target = folder.join("new/other.ocp");
+            let (destination, media) = prepare_collection(&kit, Some(&old), &target).unwrap();
+            if let Ok(staged) = stage_text_in(media, &destination, &target, KIT_SOURCE, &account) {
+                staged.publish().unwrap();
+            }
+            return;
+        }
+        let f = Fixture::new();
+        std::fs::create_dir(f.old().join("media")).unwrap();
+        write_sample(&f.old().join("media/kick.wav"));
+        write_sample(&f.old().join("media/snare.wav"));
+        let staged = stage_score(&kit, KIT_SOURCE, Some(&f.source()), &f.target(), None).unwrap();
+        let second = f.new_dir().join("other.ocp");
+        let account = crate::process_lock::ProcessLock::account_data().unwrap();
+        let publish = || {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "project_resources::tests::separate_profiles_cannot_adopt_uncommitted_media",
+                ])
+                .env(CHILD, &f.0)
+                .env(ACCOUNT, &account)
+                .env("OPENCOMPOSE_CONFIG_DIR", f.0.join("profile"))
+                .status()
+                .unwrap();
+            assert!(result.success());
+        };
+        publish();
+        drop(staged);
+        assert!(
+            !second.exists(),
+            "the other project adopted media that rollback removes"
+        );
+        assert!(!f.new_dir().join("media/kick.wav").exists());
+        publish();
+        let winner = oc_dsl::parse(&std::fs::read_to_string(second).unwrap()).unwrap();
+        assert!(oc_dsl::media::missing(&winner, &f.new_dir()).is_empty());
+        assert_eq!(render(&winner, f.new_dir()), render(&kit, f.old()));
+    }
+
+    #[test]
+    fn nested_destinations_cannot_adopt_each_others_staged_samples() {
+        for nested_first in [false, true] {
+            let f = Fixture::new();
+            let samples = f.old().join("media");
+            std::fs::create_dir(&samples).unwrap();
+            write_sample(&samples.join("kick.wav"));
+            write_sample(&samples.join("snare.wav"));
+            let nested = f.new_dir().join("media");
+            if nested_first {
+                std::fs::create_dir(&nested).unwrap();
+            }
+            let stage = |inside| {
+                let (text, old, target) = if inside {
+                    (
+                        KIT_SOURCE.replace("media/", ""),
+                        samples.join("source.ocp"),
+                        nested.join("other.ocp"),
+                    )
+                } else {
+                    (KIT_SOURCE.to_string(), f.source(), f.target())
+                };
+                let kit = oc_dsl::parse(&text).unwrap();
+                stage_score(&kit, &text, Some(&old), &target, None)
+            };
+            let first = stage(nested_first).unwrap();
+            let contender = stage(!nested_first).and_then(|next| next.file.publish());
+            drop(first);
+            let winner = if nested_first {
+                f.target()
+            } else {
+                nested.join("other.ocp")
+            };
+            if contender.is_ok() {
+                let reopened = oc_dsl::parse(&std::fs::read_to_string(&winner).unwrap()).unwrap();
+                assert!(oc_dsl::media::missing(&reopened, winner.parent().unwrap()).is_empty());
+            }
+            assert!(contender.is_err());
+            assert!(!winner.exists());
+            assert!(!nested.join("kick.wav").exists());
+            stage(!nested_first).unwrap().file.publish().unwrap();
+            let reopened = oc_dsl::parse(&std::fs::read_to_string(&winner).unwrap()).unwrap();
+            assert!(oc_dsl::media::missing(&reopened, winner.parent().unwrap()).is_empty());
+            assert_eq!(
+                std::fs::read(nested.join("kick.wav")).unwrap(),
+                std::fs::read(samples.join("kick.wav")).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn staged_media_cannot_be_adopted_before_commit_or_rollback() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.old().join("media")).unwrap();
+        write_sample(&f.old().join("media/kick.wav"));
+        write_sample(&f.old().join("media/snare.wav"));
+        let kit = oc_dsl::parse(KIT_SOURCE).unwrap();
+        let stage = |target: &Path| stage_score(&kit, KIT_SOURCE, Some(&f.source()), target, None);
+        let first = stage(&f.target()).unwrap();
+        let sample = f.new_dir().join("media/kick.wav");
+        assert!(sample.is_file());
+        let other = f.new_dir().join("other.ocp");
+        for target in [f.target(), other.clone()] {
+            assert!(stage(&target).is_err());
+            assert!(!target.exists());
+        }
+        // Independent folders can publish while this one is reserved.
+        let separate = Fixture::new();
+        stage(&separate.target()).unwrap().file.publish().unwrap();
+        drop(first);
+        assert!(!sample.exists());
+        assert!(oc_dsl::media::missing(&kit, &separate.new_dir()).is_empty());
+
+        // A failed replacement gives up the reservation and its own assets.
+        std::fs::create_dir(&other).unwrap();
+        assert!(stage(&other).unwrap().file.publish().is_err());
+        assert!(!sample.exists());
+        stage(&f.target()).unwrap().file.publish().unwrap();
+        // A later failed writer reuses the winner's assets and leaves them intact.
+        assert!(stage(&other).unwrap().file.publish().is_err());
+        let winner = oc_dsl::parse(&std::fs::read_to_string(f.target()).unwrap()).unwrap();
+        assert!(oc_dsl::media::missing(&winner, &f.new_dir()).is_empty());
+        assert_eq!(render(&winner, f.new_dir()), render(&kit, f.old()));
+    }
 
     #[test]
     fn a_relative_kit_moves_its_layer_samples_and_still_renders() {

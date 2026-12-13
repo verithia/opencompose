@@ -7,7 +7,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import {
-  invokeMock, makeSnapshot, openDialogMock, saveDialogMock,
+  invokeMock, makeSavedFile, makeSnapshot, openDialogMock, saveDialogMock,
 } from "./setup";
 import { store } from "../stores/project";
 import { recoveryStore } from "../stores/recovery";
@@ -43,7 +43,7 @@ function mockBackend(options: {
       return { ...makeSnapshot({ name: "Opened" }), file_path: NEW_PATH };
     }
     if (cmd === "new_project_at") return { ...makeSnapshot({ name: "Fresh" }), file_path: "/songs/Fresh.ocp" };
-    if (cmd === "save_file") return options.save ? options.save() : { path: OLD_PATH, snapshot: null };
+    if (cmd === "save_file") return options.save ? options.save() : makeSavedFile(OLD_PATH);
     if (cmd === "list_recoveries") return options.recoveries ? options.recoveries() : [];
     if (cmd === "set_loop_region") return { enabled: false, start_beats: null, end_beats: null };
     if (cmd === "workspace_open") {
@@ -127,6 +127,20 @@ describe("the Open guard", () => {
     expect(calls.indexOf("save_file")).toBeLessThan(calls.indexOf("open_file"));
     expect(calls.indexOf("save_file")).toBeGreaterThan(-1);
     expect(overlay(view.container)).not.toBeInTheDocument();
+  });
+
+  it("keeps the open guard when the backend only wrote a copy", async () => {
+    mockBackend({
+      project: dirtySnapshot,
+      save: () => ({ ...makeSavedFile(OLD_PATH), published: false }),
+    });
+    await store.initProject();
+    const proceed = store.confirmDiscardChanges();
+    await store.saveForUnsavedPrompt();
+    expect(store.unsavedPrompt()).not.toBeNull();
+    expect(store.dirty()).toBe(true);
+    store.answerUnsavedPrompt("cancel");
+    expect(await proceed).toBe(false);
   });
 
   it("keeps the prompt open and aborts the open when Save fails", async () => {

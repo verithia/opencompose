@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Show } from "solid-js";
 import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
-import { askDialogMock, invokeMock, makeSnapshot, openStepGroups } from "./setup";
+import { askDialogMock, invokeMock, makeSavedFile, makeSnapshot, openStepGroups } from "./setup";
 import { store } from "../stores/project";
 import { AiPanel } from "../components/AiPanel";
 import { WorkspaceChooserDialog } from "../components/WorkspaceChooser";
@@ -1113,6 +1113,23 @@ describe("conversation switcher", () => {
     await waitFor(() => expect(document.querySelector(".ai-session-scope-path")?.textContent).toBe("/Users/me/songs"));
     expect(rowTitles()).toEqual(["in songs"]);
     expect(aiSession.open()).toBeNull();
+  });
+
+  it("keeps the active conversation when Save As only writes a copy", async () => {
+    backend.projectPath = "/songs/first.ocp";
+    backend.sessions = [session({ id: "s1", title: "in songs", workspace: "/songs" })];
+    backend.conversations = { s1: CONVERSATION };
+    await mountPanel();
+    await openSwitcher();
+    fireEvent.click(document.querySelector(".ai-session-row-title") as HTMLElement);
+    await waitFor(() => expect(toolRows()).toHaveLength(1));
+    const current = aiSession.open();
+    expect(current).not.toBeNull();
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile("/other/copy.ocp"), published: false });
+    expect(await store.saveFile("/other/copy.ocp")).toBe(false);
+    expect(workspaceStore.scopePath()).toBe("/songs");
+    expect(aiSession.open()).toBe(current);
+    expect(toolRows()).toHaveLength(1);
   });
 
   it("moves to another directory's conversations and drops the transcript it showed", async () => {

@@ -29,6 +29,30 @@ fn edit() -> UndoEdit {
 }
 
 #[test]
+fn stale_clip_save_as_refuses_before_writing() {
+    let (dir, state) = opened();
+    let target = dir.path().join("copy.ocp");
+    let request = commands::snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    state
+        .lock_inner()
+        .commit_clip(
+            Candidate::parse(SONG.replace("C4 q", "D4 q")).unwrap(),
+            edit(),
+            request.revision,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        commands::save_captured(request, &state),
+        Err(commands::ProjectError::SaveChanged { .. })
+    ));
+    assert!(!target.exists());
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_ref(), Some(&dir.path().join("Clip.ocp")));
+    assert!(inner.dirty);
+}
+
+#[test]
 fn clip_workspace_keeps_source_and_journal_across_save_reopen_and_rewind() {
     let (dir, state) = opened();
     let path = dir.path().join("Clip.ocp");
@@ -653,7 +677,7 @@ fn clip_workspace_save_as_reopens_with_only_the_copied_assets() {
 
     let copy = tempfile::tempdir().unwrap();
     let file = copy.path().join("Copy.ocp");
-    let saved = commands::save_document(Some(file.display().to_string()), &state).unwrap();
+    let saved = commands::save_document(Some(file.display().to_string()), &state, None).unwrap();
     assert!(saved.repointed);
     drop(state);
     original.close().unwrap();

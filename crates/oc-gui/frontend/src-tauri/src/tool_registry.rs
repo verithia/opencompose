@@ -640,7 +640,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
     ];
     for entry in &mut tools {
-        if entry.mutation {
+        if entry.mutation || entry.id == ToolId::ProjectSave {
             entry.schema["properties"]["expected_revision"] =
                 arguments::RevisionGuard::property_schema();
         }

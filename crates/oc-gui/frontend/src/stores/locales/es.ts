@@ -1286,6 +1286,8 @@ export const es = {
   "ai.sessions.detached": "Sin carpeta de trabajo",
   "ai.sessions.inUse": "Otro proceso de OpenCompose tiene abierta esta conversación.",
   "project.inUse": "Otro proceso de OpenCompose tiene abierto este proyecto. El proyecto actual permanece abierto.",
+  "project.saveChanged": "El proyecto cambió antes de que se pudiera guardar. Vuelve a guardarlo.",
+  "project.saveCopyOnly": "OpenCompose escribió el archivo, pero no pudo marcar el proyecto abierto como guardado. Vuelve a guardarlo.",
   "ai.sessions.empty": "Esta carpeta de trabajo aún no tiene conversaciones guardadas.",
   "ai.sessions.rename": "Renombrar",
   "ai.sessions.renameOf": "Renombrar {title}",

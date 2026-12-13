@@ -76,10 +76,20 @@ export const previewShow = (side: "base" | "proposal") =>
 export const previewAccept = () => invoke<ProjectSnapshot>("preview_accept");
 export const previewCancel = () => invoke<ProjectSnapshot>("preview_cancel");
 export const previewState = () => invoke<PreviewState | null>("preview_state");
-export const openFile = (path: string) => invoke<ProjectSnapshot>("open_file", { path });
+export const openFile = (path: string, expectedRevision: number) =>
+  invoke<ProjectSnapshot>("open_file", { path, expectedRevision });
 /** Give the project another file; its history and backup move with it. */
 export const moveProject = (to: string) => invoke<ProjectSnapshot>("move_project", { to });
-export const saveFile = (path?: string) => invoke<{ path: string; snapshot: ProjectSnapshot | null }>("save_file", { path: path ?? null });
+export interface SavedFile {
+  path: string;
+  /** False when the write succeeded but the open document did not accept it. */
+  published: boolean;
+  save_epoch: number;
+  revision: number;
+  snapshot: ProjectSnapshot | null;
+}
+export const saveFile = (path: string | undefined, expectedRevision: number, expectedPath: string | null, expectedSaveEpoch: number) =>
+  invoke<SavedFile>("save_file", { path: path ?? null, expectedRevision, expectedPath, expectedSaveEpoch });
 /** The operator answered Don't Save: the document must not reach the file. */
 export const discardUnsaved = () => invoke<ProjectSnapshot>("discard_unsaved");
 /** Check whether quitting needs a save decision or an active take. */

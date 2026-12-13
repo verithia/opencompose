@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
-import { invokeMock, listenMock, makeSnapshot, saveDialogMock, TRANSPORT_STOPPED } from "../setup";
+import { invokeMock, listenMock, makeSavedFile, makeSnapshot, saveDialogMock, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import App from "../../App";
 import { DslEditor } from "../../components/DslEditor";
@@ -28,7 +28,7 @@ function mockCommands(overrides: Record<string, () => unknown> = {}) {
       const project = overrides.get_project?.() as { dirty: boolean } | undefined;
       return { dirty: project?.dirty ?? true, recording: false };
     }
-    if (cmd === "save_file") return { path: "/old/song.ocp", snapshot: null };
+    if (cmd === "save_file") return makeSavedFile("/old/song.ocp");
     if (cmd === "discard_unsaved") {
       return { ...makeSnapshot(), file_path: "/old/song.ocp", dirty: false };
     }
@@ -112,7 +112,7 @@ describe("Save and Quit", () => {
     let finish!: () => void;
     mockCommands({
       take_startup_project: () => null,
-      save_file: () => new Promise(resolve => { finish = () => resolve({ path: "/old/song.ocp", snapshot: null }); }),
+      save_file: () => new Promise(resolve => { finish = () => resolve(makeSavedFile("/old/song.ocp")); }),
     });
     const { container } = await requestQuit();
     fireEvent.click(container.querySelector(".quit-btn-save")!);
@@ -188,6 +188,27 @@ describe("Save and Quit", () => {
     cleanup();
     finish(release);
     await waitFor(() => expect(release).toHaveBeenCalledOnce());
+  });
+
+  it("keeps the quit guard and window title when only a copy was written", async () => {
+    mockCommands({
+      take_startup_project: () => null,
+      get_project: () => ({ ...makeSnapshot(), file_path: null, dirty: true }),
+      save_file: () => ({ ...makeSavedFile("/copy.ocp"), published: false }),
+    });
+    saveDialogMock.mockResolvedValueOnce("/copy.ocp");
+    const { container } = await requestQuit();
+    fireEvent.click(container.querySelector(".quit-btn-save")!);
+    await waitFor(() => expect(order).toContain("save_file"));
+    await waitFor(() => expect(container.querySelector(".quit-btn-cancel")).toBeEnabled());
+    expect(order).not.toContain("quit_now");
+    expect(invokeMock).toHaveBeenCalledWith("save_file", {
+      path: "/copy.ocp", expectedPath: null, expectedRevision: 0, expectedSaveEpoch: 0,
+    });
+    expect(store.dirty()).toBe(true);
+    expect(windowMock.setTitle).not.toHaveBeenCalledWith(expect.stringContaining("copy.ocp"));
+    expect(container.querySelector(".quit-overlay")).toBeInTheDocument();
+    fireEvent.click(container.querySelector(".quit-btn-cancel")!);
   });
 
   it("stays open after a rejected save and closes only after a successful retry", async () => {

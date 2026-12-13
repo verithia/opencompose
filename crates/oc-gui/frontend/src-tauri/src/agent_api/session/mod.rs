@@ -401,7 +401,8 @@ impl Client<'_> {
         let mut saved = self.checked_destination(binding)?;
         let next = crate::project_data::content_sha256_bytes(inner.dsl_source.as_bytes())
             .ok_or(Error::SaveFailed)?;
-        crate::project_persist::flush(inner).map_err(|_| Error::SaveFailed)?;
+        crate::project_persist::flush_checked(inner, saved.as_deref())
+            .map_err(|_| Error::SaveFailed)?;
         *saved = Some(next);
         inner.dirty = false;
         Ok(())

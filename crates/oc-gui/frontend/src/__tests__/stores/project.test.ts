@@ -7,7 +7,7 @@ import { i18n } from "../../stores/i18n";
 import { log } from "../../stores/log";
 import type { Project } from "../../types/project";
 import {
-  invokeMock, makeSnapshot, makeTrack, makePattern, makeNote, makeEffect, createOwnedUndoFixture,
+  invokeMock, makeSavedFile, makeSnapshot, makeTrack, makePattern, makeNote, makeEffect, createOwnedUndoFixture,
   TRANSPORT_STOPPED, TRANSPORT_PLAYING,
   expectInvoked, getLastCallArgs,
 } from "../setup";
@@ -192,6 +192,211 @@ describe("track preview lifecycle", () => {
 });
 
 describe("saveFile", () => {
+  it("keeps the loop and dirty state on the original path for a copy-only save", async () => {
+    const original = { ...makeSnapshot(), file_path: "/old/song.ocp", dirty: true, revision: 12 };
+    invokeMock.mockResolvedValueOnce(original);
+    await store.initProject();
+    const generation = store.documentIdentity().generation;
+    const storage = {
+      getItem: vi.fn(() => JSON.stringify({ start: 2, end: 4, enabled: true })),
+      setItem: vi.fn(), removeItem: vi.fn(),
+    };
+    vi.stubGlobal("localStorage", storage);
+    try {
+      invokeMock.mockResolvedValueOnce({ ...makeSavedFile("/copy/song.ocp"), revision: 12, published: false });
+      expect(await store.saveFile("/copy/song.ocp")).toBe(false);
+      expectInvoked("save_file", { path: "/copy/song.ocp", expectedRevision: 12, expectedPath: original.file_path });
+      expect(store.documentIdentity()).toEqual({ generation, path: original.file_path });
+      expect(store.filePath()).toBe(original.file_path);
+      expect(store.dirty()).toBe(true);
+      expect(storage.removeItem).not.toHaveBeenCalled();
+      expect(storage.setItem).not.toHaveBeenCalled();
+      expect(store.error()).toBe(i18n.t("project.saveCopyOnly"));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(i18n.locales)("distinguishes a refusal before writing from a written copy in %s", async locale => {
+    const original = i18n.locale();
+    try {
+      i18n.setLocale(locale);
+      await store.initProject();
+      invokeMock.mockRejectedValueOnce({ kind: "save_changed" });
+      expect(await store.saveFile()).toBe(false);
+      const refused = store.error();
+      expect(refused).toBe(i18n.t("project.saveChanged"));
+      invokeMock.mockResolvedValueOnce({ ...makeSavedFile("/copy.ocp"), published: false });
+      expect(await store.saveFile("/copy.ocp")).toBe(false);
+      expect(store.error()).toBe(i18n.t("project.saveCopyOnly"));
+      expect(store.error()).not.toBe(refused);
+    } finally {
+      i18n.setLocale(original);
+    }
+  });
+
+  it.each(["success", "error"] as const)("ignores an older save %s after a newer Save As", async outcome => {
+    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), file_path: "/old.ocp", dirty: true });
+    await store.initProject();
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === "error" ? reject({ kind: "project_in_use" }) : resolve(makeSavedFile("/older.ocp"));
+    }));
+    const older = store.saveFile("/older.ocp");
+    invokeMock.mockResolvedValueOnce(makeSavedFile("/newer.ocp"));
+    expect(await store.saveFile("/newer.ocp")).toBe(true);
+    finish();
+    expect(await older).toBe(false);
+    expect(store.documentIdentity().path).toBe("/newer.ocp");
+    expect(store.filePath()).toBe("/newer.ocp");
+    expect(store.error()).toBeNull();
+  });
+
+  it("keeps the path the backend accepted when a racing Save As was refused", async () => {
+    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), file_path: "/old.ocp", dirty: true });
+    await store.initProject();
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve(makeSavedFile("/accepted.ocp"));
+    }));
+    const accepted = store.saveFile("/accepted.ocp");
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile("/refused.ocp"), published: false });
+    expect(await store.saveFile("/refused.ocp")).toBe(false);
+    finish();
+    expect(await accepted).toBe(true);
+    expect(store.filePath()).toBe("/accepted.ocp");
+    expect(store.error()).toBe(i18n.t("project.saveCopyOnly"));
+  });
+
+  it("rejects a reply for a revision older than the one submitted", async () => {
+    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), file_path: "/old.ocp", revision: 3, dirty: true });
+    await store.initProject();
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile("/stale.ocp"), revision: 2 });
+    expect(await store.saveFile("/stale.ocp")).toBe(false);
+    expect(store.filePath()).toBe("/old.ocp");
+    expect(store.dirty()).toBe(true);
+  });
+
+  it("keeps a later move when the save reply arrives after it", async () => {
+    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), file_path: "/old.ocp", dirty: true });
+    await store.initProject();
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve(makeSavedFile("/copy.ocp"));
+    }));
+    const saving = store.saveFile("/copy.ocp");
+    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), file_path: "/moved.ocp" });
+    expect(await store.moveProject("/moved.ocp")).toBe(true);
+    finish();
+    expect(await saving).toBe(false);
+    expect(store.filePath()).toBe("/moved.ocp");
+  });
+
+  it.each(["success", "error"] as const)("ignores a late save %s after reopening the same path", async outcome => {
+    const opened = { ...makeSnapshot(), file_path: "/same.ocp", dirty: true };
+    invokeMock.mockResolvedValueOnce(opened);
+    await store.initProject();
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === "error" ? reject({ kind: "project_in_use" }) : resolve(makeSavedFile("/other.ocp"));
+    }));
+    const saving = store.saveFile("/other.ocp");
+    invokeMock.mockResolvedValueOnce({ ...opened, dsl_source: "replacement" });
+    await store.openFile(opened.file_path);
+    finish();
+    expect(await saving).toBe(false);
+    expect(store.dslSource()).toBe("replacement");
+    expect(store.filePath()).toBe(opened.file_path);
+    expect(store.dirty()).toBe(true);
+    expect(store.error()).toBeNull();
+  });
+
+  it.each(["before", "after"])("adopts a published save delivered %s an Open fails", async order => {
+    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), file_path: "/old.ocp", dirty: true });
+    await store.initProject();
+    let publish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+      publish = () => resolve(makeSavedFile("/copy.ocp"));
+    }));
+    const saving = store.saveFile("/copy.ocp");
+    let fail!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject({ kind: "project_in_use" });
+    }));
+    const opening = store.openFile("/busy.ocp");
+    await vi.waitFor(() => expect(fail).toBeDefined());
+    if (order === "before") {
+      publish();
+      await Promise.resolve();
+      expect(store.filePath()).toBe("/old.ocp");
+    }
+    fail();
+    await opening;
+    if (order === "after") publish();
+    expect(await saving).toBe(true);
+    expect(store.filePath()).toBe("/copy.ocp");
+    expect(store.dirty()).toBe(false);
+    expect(store.error()).toBe(i18n.t("project.inUse"));
+  });
+
+  it.each(["before", "after"])("retains the edit made during Open when Save As replies %s the failure", async order => {
+    const old = { ...makeSnapshot(), file_path: "/old.ocp", dirty: true, revision: 10 };
+    const edited = { ...old, file_path: "/copy.ocp", revision: 11, dsl_source: "later edit" };
+    invokeMock.mockResolvedValueOnce(old);
+    await store.initProject();
+    const generation = store.documentIdentity().generation;
+    let publish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+      publish = () => resolve({ ...makeSavedFile(edited.file_path), revision: old.revision });
+    }));
+    const saving = store.saveFile(edited.file_path);
+    let fail!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject({ kind: "project_in_use" });
+    }));
+    const opening = store.openFile("/busy.ocp");
+    await vi.waitFor(() => expect(fail).toBeDefined());
+    if (order === "before") publish();
+    expect(store.applyAiSnapshot(edited)).toBe(false);
+    expect(store.applyAiSnapshot({ ...old, dirty: false })).toBe(false);
+    expect(store.projectRevision).toBe(old.revision);
+    fail();
+    await opening;
+    if (order === "after") publish();
+    expect(await saving).toBe(true);
+    expect(store.documentIdentity()).toEqual({ generation, path: edited.file_path });
+    expect(store.projectRevision).toBe(edited.revision);
+    expect(store.dslSource()).toBe(edited.dsl_source);
+    expect(store.dirty()).toBe(true);
+    expect(store.error()).toBe(i18n.t("project.inUse"));
+
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile(edited.file_path), revision: edited.revision, save_epoch: 2 });
+    expect(await store.saveFile()).toBe(true);
+    expectInvoked("save_file", { path: null, expectedRevision: edited.revision, expectedPath: edited.file_path });
+    expect(store.dirty()).toBe(false);
+  });
+
+  it("ignores a save failure while an open owns the next document", async () => {
+    await store.initProject();
+    let fail!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject({ kind: "project_in_use" });
+    }));
+    const saving = store.saveFile("/copy.ocp");
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ ...makeSnapshot(), file_path: "/next.ocp" });
+    }));
+    const opening = store.openFile("/next.ocp");
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    fail();
+    expect(await saving).toBe(false);
+    const error = store.error();
+    finish();
+    await opening;
+    expect(error).toBeNull();
+  });
+
   it("localizes a destination another process holds", async () => {
     await store.initProject();
     invokeMock.mockImplementation(async (cmd: string) => {
@@ -212,7 +417,7 @@ describe("saveFile", () => {
     expect(store.filePath()).toBe("/old/project.ocp");
     expect(store.dirty()).toBe(true);
     expect(store.error()).toContain("resource collision");
-    invokeMock.mockResolvedValueOnce({ path: "/new/project.ocp", snapshot: null });
+    invokeMock.mockResolvedValueOnce(makeSavedFile("/new/project.ocp"));
     expect(await store.saveFile("/new/project.ocp")).toBe(true);
     expect(store.filePath()).toBe("/new/project.ocp");
     expect(store.dirty()).toBe(false);
@@ -241,7 +446,7 @@ describe("document identity", () => {
     const afterSaveAs = documentAt("/b.ocp", true);
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "open_file") return opened;
-      if (cmd === "save_file") return { path: "/b.ocp", snapshot: null };
+      if (cmd === "save_file") return makeSavedFile("/b.ocp");
       if (cmd === "update_track_mix") return afterSaveAs;
       return TRANSPORT_STOPPED();
     });
@@ -355,7 +560,7 @@ describe("document identity", () => {
     };
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "open_file") return opened;
-      if (cmd === "save_file") return { path: "/b.ocp", snapshot };
+      if (cmd === "save_file") return makeSavedFile("/b.ocp", snapshot);
       return TRANSPORT_STOPPED();
     });
     await store.openFile("/a.ocp");
@@ -368,10 +573,10 @@ describe("document identity", () => {
     expect(store.dirty()).toBe(false);
   });
 
-  it("keeps dirty when an edit lands while the save is written", async () => {
+  it.each(["/a.ocp", "/b.ocp"])("keeps the accepted path and a later edit reported at %s", async editPath => {
     const opened = documentAt("/a.ocp");
-    const edited = documentAt("/a.ocp", true);
-    let finishSave!: (saved: { path: string; snapshot: null }) => void;
+    const edited = { ...documentAt(editPath, true), revision: opened.revision + 2, dsl_source: "newer" };
+    let finishSave!: (saved: ReturnType<typeof makeSavedFile>) => void;
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "open_file") return opened;
       if (cmd === "save_file") return new Promise(resolve => { finishSave = resolve; });
@@ -387,10 +592,13 @@ describe("document identity", () => {
     await store.updateTrackMix(1, -6);
     expect(store.dirty()).toBe(true);
 
-    finishSave({ path: "/b.ocp", snapshot: null });
+    finishSave(makeSavedFile("/b.ocp", editPath === "/a.ocp" ? null : {
+      ...documentAt("/b.ocp"), revision: opened.revision + 1, dsl_source: "collected",
+    }));
     expect(await saving).toBe(true);
 
     // The write covers the older state, so the newer edit is still unsaved.
+    expect(store.dslSource()).toBe(edited.dsl_source);
     expect(store.dirty()).toBe(true);
     expect(store.filePath()).toBe("/b.ocp");
     expect(store.documentIdentity().generation).toBe(generation);
@@ -1796,6 +2004,7 @@ describe("snapshot revisions", () => {
 
     // A reply issued before the open describes the document being replaced.
     expect(store.applyAiSnapshot(atRevision(8, { name: "Stale during load" }))).toBe(false);
+    expect(store.applyAiSnapshot(atRevision(10, { name: "New edit during load" }))).toBe(false);
     expect(store.project.name).toBe("Old document");
 
     finishOpen(reopened);

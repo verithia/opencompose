@@ -302,14 +302,8 @@ export default function App() {
     try {
       if (!await finishQuitTake()) return;
       if (saveChanges) {
-        if (store.filePath()) {
-          if (!await store.saveFile()) return;
-        } else {
-          const { save } = await import("@tauri-apps/plugin-dialog");
-          const path = await save({ filters: [{ name: "OpenCompose", extensions: ["ocp"] }] });
-          if (!path || !await store.saveFile(path as string)) return;
-        }
-        if (store.dirty()) return;
+        const saved = store.filePath() ? await store.saveFile() : await store.saveAsFile();
+        if (!saved || store.dirty()) return;
       } else if (!await store.discardUnsaved()) return;
       await leave();
     } catch (error) {
