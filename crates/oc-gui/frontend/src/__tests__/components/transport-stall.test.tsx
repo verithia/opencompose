@@ -276,6 +276,28 @@ describe("arrangement display clock", () => {
     expect(display().pixels).toBeCloseTo(end * 48);
   });
 
+  it("adopts each external seek once, including the origin and consecutive seeks", async () => {
+    sample = { ...at(0.8), first_block: trace(800) };
+    await store.play();
+    sample = { ...at(0), first_block: trace(0, 2, "seek") };
+    await vi.advanceTimersByTimeAsync(50);
+    expect(display()).toEqual({ beats: 0, pixels: 0, time: "0:00.0", position: "1:1:0" });
+    sample = { ...at(0.7), first_block: trace(5, 3, "seek") };
+    await vi.advanceTimersByTimeAsync(50);
+    expect(display().beats).toBe(1.4);
+    sample = { ...at(0.6), first_block: trace(1, 4, "seek") };
+    await vi.advanceTimersByTimeAsync(50);
+    expect(display().beats).toBe(1.2);
+    await vi.advanceTimersByTimeAsync(42);
+    const before = display();
+    sample = { ...at(0.59), first_block: trace(51, 4, "seek") };
+    await vi.advanceTimersByTimeAsync(8);
+    expect(display()).toEqual(before);
+    sample = { ...at(0.59), first_block: trace(2, 5, "lane_unmute") };
+    await vi.advanceTimersByTimeAsync(50);
+    expect(display()).toEqual(before);
+  });
+
   it("honors commands immediately even with an older poll outstanding", async () => {
     sample = at(4);
     await store.play();

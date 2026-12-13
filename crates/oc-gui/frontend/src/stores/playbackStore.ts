@@ -119,6 +119,11 @@ export function createPlaybackStore(
     const previous = transport();
     const clock = transportClock();
     if (!clock || !running(previous) || !running(state)) return false;
+    // A seek issued outside this window has no local command epoch. Its
+    // trace persists across polls, so only the new start moves the cursor.
+    const from = previous.first_block;
+    const to = state.first_block;
+    if (to?.path === "seek" && to.seq > 0 && (from?.path !== to.path || from.seq !== to.seq)) return false;
     const displayed = smoothPositionBeats();
     if (state.position_beats >= displayed) return true;
     // A larger discontinuity can be a seek from another controller. Allow
@@ -134,8 +139,6 @@ export function createPlaybackStore(
       const toEnd = Math.max(0, end - previous.position_seconds);
       // Only captures from the same start share a time origin. Otherwise
       // the previous request and this reply bound the possible sample gap.
-      const from = previous.first_block;
-      const to = state.first_block;
       const sameStart = from && to && from.seq > 0 && from.seq === to.seq && from.path === to.path
         && Number.isFinite(to.since_start_ms) && from.since_start_ms >= 0 && to.since_start_ms > from.since_start_ms;
       const gapMs = sameStart ? to.since_start_ms - from.since_start_ms : maxSampleGapMs;
