@@ -672,14 +672,33 @@ impl From<BindingMismatch> for AiError {
 /// state line and one round of results still fit.
 const PREPARED_WIRE_ROWS: usize = 96;
 
-pub(crate) fn validate_saved_project(expected: &Path, actual: Option<&Path>) -> Result<(), String> {
+/// A saved request names a file, not a workspace override. Only the host's
+/// selected root can authorize a conversation for a nested project.
+pub(crate) fn validate_saved_project(
+    expected: &Path,
+    actual: Option<&Path>,
+    workspace: Option<&Path>,
+    store: &Store,
+    meta: &SessionMeta,
+) -> Result<(), String> {
     let expected = expected.canonicalize().map_err(|error| error.to_string())?;
     let actual = actual
         .ok_or("No project is open")?
         .canonicalize()
         .map_err(|error| error.to_string())?;
-    if expected != actual {
+    if expected != actual || !actual.is_file() {
         return Err("The saved turn belongs to another project".into());
+    }
+    let root = workspace
+        .ok_or("No workspace is open")?
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if !root.is_dir() || !actual.starts_with(&root) || !store.matches_workspace(meta, &root) {
+        return Err("The saved turn belongs to another workspace".into());
+    }
+    // Automatic first-turn binding only applies in the file's own folder.
+    if meta.project_path.is_none() && actual.parent() != Some(root.as_path()) {
+        return Err("A nested project requires a bound conversation".into());
     }
     Ok(())
 }
@@ -799,9 +818,6 @@ where
         .map_err(background_failure)??;
     let (project, place, facts, source, outside, history) = {
         let inner = state.lock_inner();
-        if let Some(expected) = binding.project {
-            validate_saved_project(expected, inner.file_path.as_deref())?;
-        }
         let project = project_of(None, &inner);
         let place = crate::commands::workspace::scoped_workspace(&inner, None);
         let outside = outside_changes(&meta, project.as_deref(), &inner, session_id);
@@ -814,8 +830,15 @@ where
             crate::ai::sessions::HistoryAt::of(&inner),
         )
     };
-    let key = store.workspace_key(place.as_deref());
-    if meta.workspace_key != key {
+    if let Some(expected) = binding.project {
+        validate_saved_project(
+            expected,
+            project.as_deref(),
+            place.as_deref(),
+            &store,
+            &meta,
+        )?;
+    } else if meta.workspace_key != store.workspace_key(place.as_deref()) {
         return Err("The requested conversation belongs to another workspace"
             .to_owned()
             .into());

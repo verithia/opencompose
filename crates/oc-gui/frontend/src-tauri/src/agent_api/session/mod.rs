@@ -143,8 +143,7 @@ impl Binding {
         }
         let (_, meta) = store.find(&self.session).map_err(|_| Error::Binding)?;
         if meta.id != self.session
-            || meta.workspace_key != store.workspace_key(Some(&self.workspace))
-            || meta.workspace.as_deref().map(PathBuf::from).as_ref() != Some(&self.workspace)
+            || !store.matches_workspace(&meta, &self.workspace)
             || meta.project_path != Some(BoundProject::of(&self.project))
         {
             return Err(Error::Binding);
