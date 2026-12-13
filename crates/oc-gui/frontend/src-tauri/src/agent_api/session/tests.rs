@@ -347,6 +347,155 @@ fn desktop_binding_preserves_unsaved_music_and_refuses_unapproved_or_stale_work(
     assert!(!rig.host.stopping());
 }
 
+fn placement_move(rig: &Rig, start: &str) -> Value {
+    let inner = rig.state().lock_inner();
+    let track = &inner.authored.as_ref().unwrap().project.tracks[0];
+    json!({"tool":"clip_operation","args":{
+        "action":"move","track_id":track.id.0,"placement_id":track.placements[0].id.0,
+        "start":start,"expected_revision":inner.revision,"expected_content_epoch":inner.content_epoch
+    }})
+}
+
+#[test]
+fn placement_batch_carries_real_epochs_across_a_noop_and_replays_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let rev = rig.revision();
+    let first = placement_move(&rig, "2:1");
+    let mut last = placement_move(&rig, "4:1");
+    last["args"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_content_epoch");
+    let request = json!({"action":"invoke","id":"moves","calls":[first,first,last]});
+    let reply = rig.send(request.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["revision"], rev + 1);
+    assert_eq!(rig.send(request), reply);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    {
+        let inner = rig.state().lock_inner();
+        assert_eq!(reply["content_epoch"], inner.content_epoch);
+        assert_eq!(inner.undo.undo_entries().len(), 1);
+        let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+        assert_eq!(row.placements[0].pass.start.bar, 4);
+    }
+    assert_eq!(
+        fs::read_to_string(&rig.binding.project).unwrap(),
+        rig.source()
+    );
+    assert_eq!(
+        rig.call("back", "undo", json!({"expected_revision":rev+1}))["ok"],
+        true
+    );
+    assert_eq!(rig.source(), CLIPS);
+
+    let mut invalid = placement_move(&rig, "4:1");
+    invalid["args"]["placement_id"] = json!(999);
+    let failed = rig
+        .send(json!({"action":"invoke","id":"bad","calls":[placement_move(&rig, "2:1"),invalid]}));
+    assert_eq!(failed["index"], 1, "{failed}");
+    assert_eq!(failed["tool_code"], "clip.operation");
+    assert_eq!(rig.source(), CLIPS);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), CLIPS);
+    assert_eq!(rig.revision(), rev + 2);
+    assert!(rig.state().lock_inner().undo.can_redo());
+    assert_eq!(rig.events.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn placement_batch_rejects_nonbase_epochs_and_stale_ids_after_source_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let rev = rig.revision();
+    let first = placement_move(&rig, "2:1");
+    let mut stale = placement_move(&rig, "4:1");
+    stale["args"]["expected_content_epoch"] = json!(rig.state().lock_inner().content_epoch + 1);
+    let denied = rig.send(json!({"action":"invoke","id":"stale","calls":[first,stale]}));
+    assert_eq!(denied["code"], "stale", "{denied}");
+
+    let replacement = CLIPS.replace("@track Keys", "@track Other");
+    let mixed = rig
+        .send(json!({"action":"invoke","id":"mixed","calls":[edit(CLIPS,&replacement,rev),first]}));
+    assert_eq!(mixed["index"], 1, "{mixed}");
+    assert_eq!(mixed["tool_code"], "clip.stale");
+    // The replacement can reuse both numeric IDs for a different track.
+    // Guessing its provisional epoch cannot authorize that target.
+    let guessed = rig.send(json!({"action":"invoke","id":"guessed",
+        "calls":[edit(CLIPS,&replacement,rev),stale]}));
+    assert_eq!(guessed["code"], "stale", "{guessed}");
+    let mut omitted = first;
+    omitted["args"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_content_epoch");
+    let unguarded = rig.send(json!({"action":"invoke","id":"omitted",
+        "calls":[edit(CLIPS,&replacement,rev),omitted]}));
+    assert_eq!(unguarded["tool_code"], "clip.stale", "{unguarded}");
+    assert_eq!(rig.revision(), rev);
+    assert_eq!(rig.source(), CLIPS);
+    assert!(rig.state().lock_inner().undo.undo_entries().is_empty());
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    // Start from canonical source so the inverse restores the exact base text.
+    let seed =
+        rig.send(json!({"action":"invoke","id":"seed","calls":[placement_move(&rig,"2:1")]}));
+    assert_eq!(seed["ok"], true, "{seed}");
+    let base = rig.source();
+    let away = placement_move(&rig, "4:1");
+    let back = placement_move(&rig, "2:1");
+    let mut invalid = away.clone();
+    invalid["args"]["placement_id"] = json!(999);
+    let failed = rig.send(json!({"action":"invoke","id":"failed","calls":[away,back,invalid]}));
+    assert_eq!(failed["index"], 2, "{failed}");
+    assert_eq!(failed["tool_code"], "clip.operation");
+    let assert_restored = || {
+        let inner = rig.state().lock_inner();
+        assert_eq!(inner.content_epoch, seed["content_epoch"].as_u64().unwrap());
+        assert_eq!(inner.revision, seed["revision"].as_u64().unwrap());
+        assert_eq!(inner.dsl_source, base);
+        assert_eq!(inner.undo.undo_entries().len(), 1);
+        assert!(inner.transaction.is_none());
+        assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), base);
+    };
+    assert_restored();
+
+    let job = json!({"action":"invoke","binding":rig.binding,"id":"inverse","calls":[away,back]});
+    let cancelled = rig
+        .client(
+            &|id, args, owner| {
+                let result = rig.dispatch(id, args, owner)?;
+                if args["start"] == "2:1" {
+                    assert_eq!(rig.source(), base);
+                    let cancel = rig.send(json!({"action":"cancel","id":"inverse"}));
+                    assert_eq!(cancel["cancel_requested"], true, "{cancel}");
+                }
+                Ok(result)
+            },
+            &|_| true,
+            &|_| panic!("cancelled edits cannot publish"),
+        )
+        .handle(job.to_string().as_bytes());
+    assert_eq!(cancelled["code"], "cancelled", "{cancelled}");
+    assert_eq!(rig.send(job), cancelled);
+    assert_restored();
+
+    // A successful inverse still invalidates outstanding preparations.
+    let accepted = rig.send(json!({"action":"invoke","id":"success","calls":[away,back]}));
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    assert_eq!(accepted["changed"], false);
+    assert_eq!(accepted["revision"], seed["revision"]);
+    assert_ne!(accepted["content_epoch"], seed["content_epoch"]);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn batch_rolls_back_failed_edits_and_redo_and_notifies_once_on_success() {
     let dir = tempfile::tempdir().unwrap();

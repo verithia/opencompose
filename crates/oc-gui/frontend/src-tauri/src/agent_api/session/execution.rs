@@ -107,7 +107,7 @@ struct Batch<'a> {
     state: &'a AppState,
     owner: &'a str,
     history: Option<state::UndoHistory>,
-    revision: u64,
+    base: Version,
 }
 
 impl<'a> Batch<'a> {
@@ -120,7 +120,10 @@ impl<'a> Batch<'a> {
             state,
             owner,
             history: Some(history),
-            revision: snapshot.revision,
+            base: Version {
+                revision: snapshot.revision,
+                epoch: snapshot.content_epoch,
+            },
         })
     }
 
@@ -145,9 +148,12 @@ impl Drop for Batch<'_> {
             // editor. Preserve even a redo branch discarded by an early edit.
             let mut inner = self.state.lock_inner();
             inner.undo.put_back(history);
-            inner.revision = self.revision;
+            inner.revision = self.base.revision;
+            // An inverse can clear the transaction's changed flag while
+            // advancing its epoch. Aborted terminal edits expose neither.
+            inner.content_epoch = self.base.epoch;
             if let Some(doc) = &mut inner.authored {
-                doc.project.revision = self.revision;
+                doc.project.revision = self.base.revision;
             }
         }
     }
@@ -263,9 +269,24 @@ impl Client<'_> {
         binding: &Binding,
         version: Version,
         meta: &SessionMeta,
-        calls: Vec<policy::Checked>,
+        mut calls: Vec<policy::Checked>,
     ) -> Result<Value> {
         let revision = version.revision;
+        // Only the base IDs are visible to the caller. Reject guesses at
+        // provisional epochs even when a source edit precedes the operation.
+        if calls.len() > 1
+            && calls.iter().any(|call| {
+                call.id == ToolId::ClipOperation
+                    && call
+                        .args
+                        .get("expected_content_epoch")
+                        .is_some_and(|epoch| epoch.as_u64() != Some(version.epoch))
+            })
+        {
+            return Err(Error::Stale);
+        }
+        // Only placement operations preserve target IDs across staged edits.
+        let placements = calls.len() > 1 && calls.iter().all(|c| c.id == ToolId::ClipOperation);
         let first = calls[0].id;
         let edit = first.metadata().mutation;
         let history = matches!(first, ToolId::Undo | ToolId::Redo);
@@ -288,8 +309,14 @@ impl Client<'_> {
         let mut handoff = Handoff::default();
         let mut results = Vec::new();
         let mut size = 0usize;
-        for (index, call) in calls.iter().enumerate() {
+        let mut staged_epoch = version.epoch;
+        for (index, call) in calls.iter_mut().enumerate() {
             let cancel = self.checkpoint(index, history)?;
+            if placements {
+                // The client sees only the batch base. A no-op can leave the
+                // provisional epoch unchanged, so carry it from the last result.
+                call.args["expected_content_epoch"] = json!(staged_epoch);
+            }
             super::super::guard_mutation(self.state, call.id.name(), &call.args, &owner)
                 .map_err(|_| Error::Busy)?;
             let result = if audition {
@@ -318,6 +345,9 @@ impl Client<'_> {
                 // untrusted text from an exception as a transport diagnostic.
                 return Ok(json!({"ok":false,"code":Error::ToolFailed,"index":index,
                     "tool_code":result["code"],"skill":result["skill"]}));
+            }
+            if placements {
+                staged_epoch = result["content_epoch"].as_u64().ok_or(Error::ToolFailed)?;
             }
             if edit {
                 // Mutation snapshots belong to the GUI event. The caller
