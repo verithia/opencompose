@@ -3,7 +3,7 @@ id: flip-boom-bap-chops
 title: Flip samples for boom bap
 when: Chopping a licensed loop into a boom bap phrase, resetting the bass and drums, and keeping sample seams clean.
 category: production
-version: 3
+version: 4
 tools: [sample_search, sample_pull, project_extract, edit_subtree, audio_clips_list, audition_clip_source, project_validate, audition_range]
 ---
 Read select-samples-by-role when the source is undecided. Start from an approved file or sample_search with kind "loop"
@@ -24,7 +24,7 @@ and duration_seconds up to 30 s. Hear the downbeat, candidate cuts and tail.
 ## Chop and resequence
 
 - Mark candidate cuts at phrase starts and transients. Make a small set of
-  @audio_clip regions that refer to the same file with different offsets.
+  placements of one `@clip` sample definition, each with its own `offset:`.
   Give each slice its own timeline range and check that its end fits the new
   pattern. When stretching, offset is in the stretched file's time.
 - Swap the order or repeat one fragment. Add a contrasting answer chop at
@@ -36,9 +36,9 @@ and duration_seconds up to 30 s. Hear the downbeat, candidate cuts and tail.
 ## Fit it to the beat
 
 Build a plain kick and snare around the chop accents. Use quieter ghost notes
-and listen to the pocket with hats before adding layers. Check the project
-swing_subdivision: 8th is the default; 16th moves alternate sixteenths.
-Pattern swing does not move audio clips: place the chops deliberately.
+and listen to the pocket with hats before adding layers. Place the chops
+deliberately and delay selected offbeats with explicit local positions.
+Keep swing neutral for playback. Check whether the sample already swings.
 Keep kick and bass from crowding a low note already present in the
 sample. Try a small filter or a different chop before removing all its body.
 

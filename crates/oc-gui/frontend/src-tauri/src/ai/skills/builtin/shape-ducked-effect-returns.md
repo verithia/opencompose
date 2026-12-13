@@ -3,7 +3,7 @@ id: shape-ducked-effect-returns
 title: Shape effect returns around a lead phrase
 when: Reverb or echoes should bloom between words or lead notes while staying behind the next attack, without weakening the dry part.
 category: mixing
-version: 1
+version: 2
 tools: [read_skill, tracks_list, project_extract, buses_add, buses_routes, tracks_send_add, devices_catalog, effects_add, effects_set_param, effects_set_bypass, edit_subtree, project_validate, render_range, audition_clip_source, audition_range, audio_compare]
 ---
 Hear the source without new effects. Identify space already printed into it or produced by its instrument.
@@ -18,9 +18,9 @@ Compression before reverb changes its excitation; compare a window after new inp
 Select an actual audio key from the lead when words should clear their own space.
 Use the kick as key only when the intended movement follows the drum pulse.
 A silent MIDI trigger needs a compatible shaping receiver; naming it as an audio key is not equivalent.
-Inspect devices_catalog and set the device sidechain in the effect definition through edit_subtree.
-OpenCompose mixer audio keys are post-insert but pre-fader/pre-mute: a muted audio ghost can remain a key.
-Verify the source and insert signal; MIDI-triggered shapers and normalized control followers have different contracts.
+Label the wet bus compressor `duck`. With edit_subtree, set the source output's routes, preserving existing destinations.
+For a plate bus try `routes: [master, plate: 20%, plate.fx(duck).sidechain1]` on the lead.
+Check playback support and the actual detector signal. Muting a placement can remove the key entirely.
 
 ## Shape recovery in the gap
 Start with gentle reduction and hear a phrase with both a held note and a short gap.

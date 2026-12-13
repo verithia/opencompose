@@ -57,6 +57,7 @@ const backend = {
   chat: async (): Promise<unknown> => ({ role: "assistant", content: "Done." }),
   /** The path each `ai_build_context` call asked for, in order. */
   contexts: [] as string[],
+  context: null as Promise<{ dsl_context: string }> | null,
 };
 
 function installBackend() {
@@ -75,7 +76,7 @@ function installBackend() {
       case "ai_active_turn": return null;
       case "ai_build_context": {
         backend.contexts.push(String(typed.targetPath));
-        return { dsl_context: '@project "Test Project"\n  tempo: 128\n' };
+        return backend.context ?? { dsl_context: '@project "Test Project"\n  tempo: 128\n' };
       }
       case "ai_turn_start": return runFakeTurn(typed as unknown as TurnStartArgs, {
         chat: () => {
@@ -129,6 +130,7 @@ beforeEach(() => {
   backend.hold = false;
   backend.chatCalls = 0;
   backend.contexts = [];
+  backend.context = null;
   i18n.setLocale("en");
   aiLimits.setActiveContext(null);
   resetStats();
@@ -145,6 +147,52 @@ afterEach(() => {
 });
 
 describe("the @ palette", () => {
+  it("does not launch a turn with an earlier project's context after a replacement", async () => {
+    await mount();
+    let resolve!: (context: { dsl_context: string }) => void;
+    backend.context = new Promise(done => { resolve = done; });
+    await scopeTo("turn up @ba");
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(backend.contexts).toEqual(["track:Bass"]));
+    await store.initProject();
+    resolve({ dsl_context: "earlier score" });
+    await waitFor(() => expect(document.querySelector(".ai-pending")).toBeNull());
+    expect(backend.chatCalls).toBe(0);
+    expect(input().value).toBe("turn up");
+  });
+
+  it("keeps clip requests free of score targets and explains the unavailable palette", async () => {
+    await mount();
+    await scopeTo("turn up @ba");
+    expect(chipPath()).toContain("track:Bass");
+    store.applyPreviewSnapshot({
+      ...makeSnapshot({ tracks: [makeTrack("Bass", 0), makeTrack("Pad", 1)] }),
+      revision: store.projectRevision + 1,
+      authored: {
+        project: { tracks: [{ id: 42, name: "Bass", placements: [] }], buses: [] },
+        playback_gap: null,
+      },
+    });
+    expect(chip()).toBeNull();
+    fireEvent.input(input(), { target: { value: "turn up @ba" } });
+    expect(rowPaths()).toEqual([]);
+    const notice = document.querySelector(".ai-reference-unavailable");
+    expect(notice?.getAttribute("role")).toBe("status");
+    expect(notice?.textContent).toContain(i18n.t("ai.reference.title"));
+    expect(notice?.textContent).toContain(i18n.t("palette.disabledFallback"));
+    expect(input().value).toBe("turn up @ba");
+    fireEvent.input(input(), { target: { value: "turn up the bass" } });
+    expect(document.querySelector(".ai-reference-unavailable")).toBeNull();
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(backend.chatCalls).toBe(1));
+    expect(backend.contexts).toEqual([]);
+    await waitFor(() => expect(document.querySelector(".ai-pending")).toBeNull());
+    aiSession.setQueued([{ text: "edit this one", media: [], reference: "track:Bass" }]);
+    expect(document.querySelector(".ai-queue-send")).toBeDisabled();
+    expect(document.querySelector(".ai-reference-unavailable")).toBeVisible();
+    expect(aiSession.queued()[0].reference).toBe("track:Bass");
+  });
+
   it("lists matching project paths as the draft is typed", async () => {
     await mount();
     expect(store.project.tracks.map(track => track.name)).toEqual(["Bass", "Pad"]);

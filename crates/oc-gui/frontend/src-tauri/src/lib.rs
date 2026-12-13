@@ -249,7 +249,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(state::clip_document::guard_desktop(tauri::generate_handler![
             ab_audition::get_ab_audition_state,
             startup::take_startup_project,
             open_events::peek_project_open_request,
@@ -346,6 +346,9 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::freesound_oauth::freesound_oauth_status,
             commands::freesound_oauth::freesound_oauth_sign_out,
             // Project / DSL
+            commands::clip_operation,
+            commands::clip_project,
+            commands::update_clip_source,
             commands::new_project_at,
             commands::open_file,
             commands::save_file,
@@ -747,7 +750,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             quit_intent::discard_unsaved,
             quit_intent::prepare_quit,
             quit_intent::quit_now,
-        ])
+        ]))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 quit_intent::intercept_window_close(window, api);

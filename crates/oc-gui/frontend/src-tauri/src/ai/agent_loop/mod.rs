@@ -115,9 +115,26 @@ impl Cancel {
 /// The document as the loop needs it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Document {
+    pub epoch: Option<u64>,
+    pub transaction_id: Option<u64>,
     pub dsl: String,
     pub revision: u64,
     pub track_count: usize,
+}
+
+impl Document {
+    pub(crate) fn capture(inner: &crate::state::AppStateInner) -> Self {
+        Self {
+            epoch: inner.authored.as_ref().map(|_| inner.content_epoch),
+            transaction_id: inner
+                .authored
+                .as_ref()
+                .and_then(|_| inner.transaction.as_ref().map(|tx| tx.id)),
+            dsl: inner.dsl_source.clone(),
+            revision: inner.revision,
+            track_count: inner.track_count(),
+        }
+    }
 }
 
 /// An applied edit: the document it left and the typed facts of what it
@@ -397,6 +414,9 @@ pub struct TurnSpec {
 /// the store is the same domain operation the panel and `/call` use.
 pub trait Host: Sync {
     /// A running turn may accept user messages without interrupting its work.
+    fn checkpoint_steering(&self) -> bool {
+        false
+    }
     fn steering(&self) -> Option<&steering::Steering> {
         None
     }
@@ -464,7 +484,7 @@ pub trait Host: Sync {
         &self,
         path: &str,
         dsl: &str,
-        expected: &str,
+        expected: &Document,
     ) -> impl Future<Output = Result<Edited, String>> + Send;
     /// A subtree's DSL, or an empty string when it is not there yet.
     fn subtree(&self, path: &str) -> impl Future<Output = String> + Send;
@@ -508,7 +528,11 @@ struct Turn<'a, H: Host> {
     spec: TurnSpec,
     cancel: Cancel,
     wire: Vec<Value>,
-    expected: String,
+    expected: Document,
+    // Only a batch opened on observed clip content may restore that base.
+    known_base_epoch: Option<u64>,
+    // Steering checkpoints survive a rollback of the next instruction.
+    committed_edits: usize,
     batch: bool,
     planned: usize,
     done: usize,
@@ -555,7 +579,7 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
             object.insert("message_meta".into(), message_meta(kind));
         }
     }
-    let expected = host.refresh().await.dsl;
+    let expected = host.refresh().await;
     let system_len = wire
         .iter()
         .take_while(|message| message["role"] == "system")
@@ -566,6 +590,8 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
         cancel,
         wire,
         expected,
+        known_base_epoch: None,
+        committed_edits: 0,
         batch: false,
         planned: 0,
         done: 0,
@@ -582,7 +608,11 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
     };
     turn.budget = wire::TokenBudget::new(
         turn.spec.context_length,
-        wire::offered_tool_tokens(turn.spec.toolsets.as_deref(), true),
+        wire::offered_tool_tokens(
+            turn.spec.toolsets.as_deref(),
+            true,
+            turn.expected.epoch.is_some(),
+        ),
     )
     .map(|budget| {
         budget.for_compaction(
@@ -603,11 +633,26 @@ pub async fn run_turn<H: Host>(host: &H, spec: TurnSpec, cancel: Cancel) -> Turn
 
 impl<H: Host> Turn<'_, H> {
     async fn rounds(&mut self) -> Result<Ending, Ending> {
+        let mut observation: Option<(Value, Document)> = None;
         for round in 0..MAX_TOOL_ROUNDS {
             self.stop_if_cancelled()?;
             self.deliver_steering(steering::Boundary::Continue).await?;
             self.compact_saved().await?;
             self.fit_wire()?;
+            // A native reply can contain several calls. Its author has not
+            // seen the reads from that reply until this next request, and
+            // compaction may have removed the observation altogether.
+            if let Some((row, mut document)) = observation.take()
+                && self.wire.contains(&row)
+            {
+                // A read proves content, never ownership. Our own batch may
+                // have opened or closed since that read. Keep its current stamp
+                // and require the observed source, revision and epoch at edit.
+                if document.epoch.is_some() {
+                    document.transaction_id = self.expected.transaction_id.filter(|_| self.batch);
+                }
+                self.expected = document;
+            }
             let reply = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Err(Ending::Cancelled),
@@ -703,7 +748,8 @@ impl<H: Host> Turn<'_, H> {
                     tool: call.name.clone(),
                 });
                 let ran = self.run_call(call).await?;
-                self.finish_call(call, native, ran, &mut deliveries).await?;
+                self.finish_call(call, native, ran, &mut deliveries, &mut observation)
+                    .await?;
                 if self.cancel.is_cancelled() {
                     self.in_flight = Some(call.name.clone());
                     return Err(Ending::Cancelled);
@@ -751,6 +797,37 @@ impl<H: Host> Turn<'_, H> {
             .unwrap_or_default();
         if pending.is_empty() {
             return Ok(false);
+        }
+        // A steering row is a rewind anchor. Its document must already
+        // have a real journal position when the session records the row.
+        if self.batch && self.host.checkpoint_steering() {
+            let observed = self.host.refresh().await == self.expected;
+            let result = self.host.commit_batch().await;
+            if !matches!(&result,Err(e) if e.failure==CommitFailure::Commit) {
+                self.batch = false;
+            }
+            if let Err(error) = result {
+                for row in pending {
+                    let _ = row
+                        .receipt
+                        .send(Err(steering::Undelivered::Save(error.message.clone())));
+                }
+                return Err(Ending::Failed(AiError::new("session_save", error.message)));
+            }
+            self.committed_edits = self.edits;
+            self.known_base_epoch = None;
+            // An empty batch can close on a user's unseen change. Advance
+            // only the stamp of the exact working copy this turn edited.
+            let live = self.host.refresh().await;
+            if observed
+                && self.expected.dsl == live.dsl
+                && live.transaction_id.is_none()
+                && ((live.revision == self.expected.revision && live.epoch == self.expected.epoch)
+                    || (live.revision == self.expected.revision.saturating_add(1)
+                        && live.epoch == self.expected.epoch.map(|epoch| epoch.wrapping_add(1))))
+            {
+                self.expected = live;
+            }
         }
         let messages: Vec<Value> = pending.iter().map(|row| row.message.clone()).collect();
         let result = self
@@ -889,6 +966,12 @@ impl<H: Host> Turn<'_, H> {
         }
     }
 
+    fn bind_batch(&mut self, live: &Document) {
+        // A begin receipt proves ownership, not that the model has read the base.
+        self.expected.transaction_id = live.transaction_id;
+        self.known_base_epoch = (self.expected == *live).then_some(live.epoch).flatten();
+    }
+
     /// Opens the turn's batch before its first edit.
     async fn open_batch(&mut self) -> Result<(), Value> {
         if self.batch {
@@ -899,6 +982,10 @@ impl<H: Host> Turn<'_, H> {
             .await
             .map_err(|error| crate::ai::skill_hints::refusal(&error))?;
         self.batch = true;
+        if self.expected.epoch.is_some() {
+            let live = self.host.refresh().await;
+            self.bind_batch(&live);
+        }
         Ok(())
     }
 
@@ -1025,6 +1112,7 @@ impl<H: Host> Turn<'_, H> {
                 if paired && self.spec.audio.is_none() {
                     value["listening"] = json!({ "status": "unsupported" });
                 }
+                ran.failed = value.get("ok").and_then(Value::as_bool) == Some(false);
                 ran.result = value;
                 ran.changes = changes;
             }
@@ -1203,7 +1291,7 @@ impl<H: Host> Turn<'_, H> {
                 false,
             ));
         };
-        if self.host.refresh().await.dsl != self.expected {
+        if self.host.refresh().await != self.expected {
             return Ok((
                 json!({ "error": "Project changed during request; retry on the current project." }),
                 None,
@@ -1213,10 +1301,10 @@ impl<H: Host> Turn<'_, H> {
         }
         if let Err(errors) = self.host.validate_edit(path, dsl).await {
             return Ok((
-                json!({ "valid": false, "errors": errors }),
+                json!({ "valid": false, "errors": errors, "tool_failed":true }),
                 None,
-                false,
                 true,
+                false,
             ));
         }
         let before = self.host.subtree(path).await;
@@ -1265,10 +1353,11 @@ impl<H: Host> Turn<'_, H> {
                 changes,
                 warnings,
             }) => {
-                self.expected = document.dsl.clone();
+                self.expected = document.clone();
                 let mut result = json!({
                     "status": "applied", "applied": true, "path": path,
                     "revision": document.revision, "track_count": document.track_count,
+                    "content_epoch":document.epoch,"provisional":document.transaction_id.is_some(),
                 });
                 if !warnings.is_empty() {
                     result["warnings"] = json!(warnings);
@@ -1307,7 +1396,7 @@ impl<H: Host> Turn<'_, H> {
                 "error": format!("the edit did not validate and could not be undone: {error}"),
             }));
         }
-        self.expected = self.host.refresh().await.dsl;
+        self.expected = self.host.refresh().await;
         Some(json!({
             "undone": true,
             "error": format!("the edit did not validate and was undone: {}", errors.join("; ")),
@@ -1334,6 +1423,7 @@ impl<H: Host> Turn<'_, H> {
         native: bool,
         ran: Ran,
         deliveries: &mut Vec<Value>,
+        observation: &mut Option<(Value, Document)>,
     ) -> Result<(), Ending> {
         let name = call.name.as_str();
         let Ran {
@@ -1346,8 +1436,37 @@ impl<H: Host> Turn<'_, H> {
             rows,
         } = ran;
         let transaction = TRANSACTION_TOOLS.contains(&name);
-        if result["revision"].is_u64() {
-            self.expected = self.host.refresh().await.dsl;
+        let mut observed = None;
+        if !failed
+            && !declined
+            && let Some(revision) = result["revision"].as_u64()
+        {
+            let live = self.host.refresh().await;
+            if revision == live.revision
+                && (live.epoch.is_none() || result["content_epoch"].as_u64() == live.epoch)
+            {
+                if name == "transaction_begin" {
+                    self.bind_batch(&live);
+                } else if transaction && live.epoch.is_some() {
+                    // Rolling back closes the batch even when the model never
+                    // saw its starting document. Only a known base is safe.
+                    if name == "transaction_rollback" && live.epoch == self.known_base_epoch {
+                        *observation = None;
+                        self.expected = live;
+                    } else {
+                        self.expected.transaction_id = None;
+                    }
+                } else if mutates || transaction {
+                    *observation = None;
+                    self.expected = live;
+                } else if matches!(
+                    name,
+                    "project_get" | "project_dsl" | "project_extract" | "project_context"
+                ) && live != self.expected
+                {
+                    observed = Some(live);
+                }
+            }
         }
         self.done += 1;
         let edited = mutates && !failed && !transaction && !declined;
@@ -1358,8 +1477,11 @@ impl<H: Host> Turn<'_, H> {
         if transaction && !failed && !declined && !deferred {
             self.batch = name == "transaction_begin";
             if !self.batch {
-                self.edits = 0;
+                self.known_base_epoch = None;
                 rolled_back = name == "transaction_rollback";
+                if rolled_back {
+                    self.edits = self.committed_edits;
+                }
             }
         }
         let shaped = if (mutates || name == "project_get") && !failed && !declined {
@@ -1395,9 +1517,12 @@ impl<H: Host> Turn<'_, H> {
             message[FULL_RESULT] = json!(text);
         }
         self.push(vec![message]).await?;
+        if let (Some(row), Some(document)) = (self.wire.last(), observed) {
+            *observation = Some((row.clone(), document));
+        }
         if rolled_back {
             deliveries.push(host_notice(
-                "Host transaction rollback: every project edit this turn made before the rollback was reverted. Earlier successful results in this turn describe intermediate states, not the current project.",
+                "The host rolled back the current batch. Edits committed before a steering message remain in the project. Read the current project before editing again.",
             ));
         }
         let source = name == "audition_clip_source";

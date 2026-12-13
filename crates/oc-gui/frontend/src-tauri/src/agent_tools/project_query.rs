@@ -27,7 +27,7 @@ typed_arguments! {
         /// Optional user instruction
         pub instruction: Option<String>,
     }
-    /// Validate a DSL replacement without applying it, including that every preset `file:` it names exists. Path grammar is described by `read_skill dsl-subtree-paths`.
+    /// Validate a DSL replacement without applying it. In a clip project, inspect playback_gap separately from validity and verify media by rendering. Path grammar is described by `read_skill dsl-subtree-paths`.
     pub struct ValidateArgs => ProjectValidate {
         #[schemars(schema_with = "crate::tool_registry::arguments::subtree_path_schema")]
         pub path: String,

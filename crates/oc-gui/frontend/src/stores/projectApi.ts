@@ -101,6 +101,14 @@ export const discardRecovery = (path: string) =>
   invoke<void>("discard_recovery", { path });
 export const getDslSource = () => invoke<string>("get_dsl_source");
 export const parseDsl = (source: string) => invoke<Project>("parse_dsl", { source });
+export const clipProject = (path: string, create: boolean, expectedRevision: number) =>
+  invoke<ProjectSnapshot>("clip_project", { path, create, expectedRevision });
+export const updateClipSource = (source: string, expectedRevision: number) =>
+  invoke<ProjectSnapshot>("update_clip_source", { source, expectedRevision });
+export const movePlacement = (placement: number, track: number, start: string, expectedRevision: number) =>
+  invoke<ProjectSnapshot>("clip_operation", {
+    request: { action: "move", placement_id: placement, track_id: track, start, expected_revision: expectedRevision },
+  });
 export const updateDsl = (source: string) => invoke<ProjectSnapshot>("update_dsl", { source });
 export const previewDrumPad = (presetName: string, note: number, velocity: number | undefined, startPaused: boolean) =>
   startNativeAudio(() => invoke<void>("preview_drum_pad", { presetName, note, velocity: velocity ?? null, startPaused }));

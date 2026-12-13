@@ -100,7 +100,7 @@ pub fn local_tools() -> Vec<ToolSpec> {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "OCP subtree path, e.g. project or track:bass" },
+                    "path": { "type": "string", "description": "Clip workspace: project or typed ID from project_get. Score workspace: track:bass or project.properties." },
                     "new_dsl": { "type": "string" }
                 },
                 "required": ["path", "new_dsl"],
@@ -269,8 +269,11 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Report agent version, platform, plugin formats, and audio devices.",
         ),
         // project
+        arguments::tool::<crate::agent_tools::clips::ClipOperation>(
+            "In a clip workspace, move a placement or make its clip unique. Use expected_revision and placement_id from project_get. Move takes track_id and start, make_unique takes name. Refresh target IDs after editing.",
+        ),
         arguments::tool::<crate::agent_tools::project_query::GetArgs>(
-            "Return the full project snapshot (AST, DSL, path, dirty flag, track count).",
+            "Inspect revision, owners and track count. Clip projects expose authored.project, typed targets and authored.playback_gap. Read exact source with project_dsl.",
         ),
         arguments::tool::<crate::agent_tools::misc::AudioClipsListArgs>(
             "List audio clips with their zero-based indices, media paths, timeline ranges, playback settings, and project revision.",
@@ -343,7 +346,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Build a context for generating a new track, phrase, or preset.",
         ),
         arguments::tool::<crate::agent_tools::project_query::ValidateArgs>(
-            "Validate a DSL replacement without applying it, including that every preset `file:` it names exists. Path grammar is described by `read_skill dsl-subtree-paths`.",
+            "Validate a DSL replacement without applying it. In a clip project, inspect playback_gap separately from validity and verify media by rendering. Path grammar is described by `read_skill dsl-subtree-paths`.",
         ),
         arguments::tool::<crate::agent_tools::project_mutation::EditArgs>(
             "Apply one complete DSL subtree replacement. Returns the new snapshot and a diff; path grammar is described by `read_skill dsl-subtree-paths`.",
@@ -745,7 +748,7 @@ mod tests {
     #[test]
     fn mcp_surface_is_pinned() {
         let tools = mcp_tools();
-        assert_eq!(tools.len(), 128);
+        assert_eq!(tools.len(), 129);
         assert_eq!(tools[0]["name"], "system_capabilities");
         for tool in &tools {
             let mut keys: Vec<_> = tool.as_object().unwrap().keys().cloned().collect();
@@ -1678,12 +1681,12 @@ mod tests {
             }
         }
         assert_eq!(enabled, panel_daw_names().len());
-        assert_eq!(enabled + excluded, 128);
-        assert_eq!(enabled, 100);
+        assert_eq!(enabled + excluded, catalog().len());
+        assert_eq!(enabled, 101);
         assert_eq!(excluded, 28);
         let unique: std::collections::HashSet<_> = panel_daw_names().into_iter().collect();
-        assert_eq!(unique.len(), 100);
-        assert_eq!(panel_tools_for(None).len(), 103);
+        assert_eq!(unique.len(), enabled);
+        assert_eq!(panel_tools_for(None).len(), enabled + local_tools().len());
     }
 
     /// The panel loop groups a turn by opening one transaction around its

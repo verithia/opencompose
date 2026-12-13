@@ -41,7 +41,7 @@ agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 
 ## The catalog
 
-<!-- tool-registry: mcp=128 panel=100 -->
+<!-- tool-registry: mcp=129 panel=101 -->
 
 The catalog has one entry per MCP tool. The built-in panel adds three
 panel-local tools whose handlers live in the agent loop and not in `dispatch`:
@@ -63,6 +63,63 @@ guesses the name of a track, preset, pattern, bus, section, marker, effect or
 phrase, it searches with the words it knows. It gets back a bounded list of hits,
 each with an addressable `path`; for sections and markers the `path` points
 into `sections`.
+
+## Clip projects
+
+Both readers use `.ocp`. Select **New clip project** or **Open clip project**
+for the clip workspace. Ordinary New and Open use the score reader. A parser
+failure never retries under the other reader. In an external client set
+`clips: true` on `project_new` or `project_open`, with an absolute path and
+the current revision. A new clip project starts empty. The panel edits the
+open document.
+
+1. Read `project_get` for `workspace`, `revision`, `content_epoch`,
+   `authored.project`, `targets` and `authored.playback_gap`. Use
+   `project_dsl` for the exact source. IDs are local to this document and
+   structural text changes can assign fresh IDs. Refresh them after edits.
+2. Choose a `path` from the targets. The supported kinds are `clip`,
+   `placement`, `instrument`, `preset`, `effect`, `track` and `bus`.
+   `project_extract` takes this path, for example `clip:2` when the current
+   ID is 2. Use `project` for a complete replacement.
+3. Editing a shared definition updates every use. To change one placement,
+   call `clip_operation` with `action: "make_unique"`, `name`, `placement_id`,
+   `expected_revision` and `expected_content_epoch`. Read the copied
+   definition's ID before editing it. To move a placement, use
+   `action: "move"` with `track_id` and `start` such as `3:1` in place of
+   `name`. This moves one whole placement including its repeats.
+4. Validate the replacement with `project_validate` using `path` and `dsl`.
+   Check `valid` and inspect the diagnostic span on failure. In the panel,
+   propose `edit_subtree` with `path` and `new_dsl`. Check `applied`.
+   External clients use `project_edit` with `path`, `dsl`, `expected_revision`
+   and the full current source as `expected_dsl`. Inspect the tool result
+   even when the transport accepted the request.
+5. A valid clip can still have a `playback_gap`. Resolve it before rendering.
+   Compare the same window before and after the edit using distinct paths.
+   Save the returned paths and `clip_evidence`. Check levels with
+   `audio_analyze` and use `audition_range` for a listening excerpt.
+
+A complete replacement for `project` follows. The track plays two passes.
+
+```ocp
+@project "First pass"
+  tempo: 110
+@preset keys | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - voice | preset: keys
+    C4 q
+    @2 [E4 G4] h mf
+@track Keys
+  clip: line [1:1 - 2:1], x2
+```
+
+The clip workspace uses the source editor and its placement control. Score-only
+arrangement gestures, recording, score effects commands and import tools are
+unavailable. The panel groups clip edits in a batch and offers `undo`.
+External clients can also call `redo` outside a batch. A read in the same
+model reply as an edit cannot refresh a stale proposal. Read the current
+project and use that result in the next reply. `GET /ai/tools` applies the same workspace and tool set filters
+as the panel. The full MCP catalog remains discoverable. A score-only request
+against a clip document returns a refusal.
 
 ## What the panel may call
 
@@ -110,8 +167,11 @@ excluded tool stays excluded even when a set names it.
 A skill is a short reference note the model reads when it needs it. The bundled
 skills are compiled in, and `~/.opencompose/ai/skills/<id>.md` adds your own; a
 user skill may not redefine a bundled id. The index carries no note bodies.
-`list_skills` returns the id, title, category and version of each skill and the
-tools it mentions, and `read_skill` returns one note.
+`list_skills` returns each skill’s ID, title, category, version, source and
+guidance on when to read it. `read_skill` returns the note and its referenced
+panel tools. In a clip project, this list respects the workspace and the
+panel’s selected toolsets. Shared notes flag steps to skip when their tools
+are unavailable.
 
 When a refusal is one that a bundled skill explains, the answer carries
 `"skill": "<id>"` beside the error, so the caller can read the note on how to do

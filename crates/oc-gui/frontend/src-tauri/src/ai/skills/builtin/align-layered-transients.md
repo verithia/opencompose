@@ -3,13 +3,13 @@ id: align-layered-transients
 title: Align layered transients
 when: Layered kicks, parallel drums or doubled transients lose weight, smear, or produce a flam when combined.
 category: mixing
-version: 4
+version: 5
 tools: [audio_clips_list, audio_clip_set_placement, tracks_list, project_extract, edit_subtree, project_validate, render_range, audition_range, audio_analyze, audio_compare]
 ---
 Choose several real hits and decide which layer owns attack, body or texture.
 Inspect source, trim, placement, inserts, routing, gain and pan before moving it.
-For tools, read tracks_list/project_extract and edit the track mix subtree to
-change polarity while preserving other fields. Polarity changes sign, not time.
+Use project_extract to inspect the sample definition. Set `invert: true` on an independent
+copy to test polarity without changing timing. Preserve all other fields.
 
 ## Diagnose the layer in the actual phrase
 Hear each layer and their sum with raw gain fixed. A first click can align
@@ -27,10 +27,9 @@ Larger peaks or RMS do not prove a better sound; compare articulation and weight
 Use audio_compare with listen: true on matching 0.4–8 second summed passages.
 Inspect delivered match/channel support. Hear one clear attack, useful body
 and no flam, then compare the chosen version with the bass and full kit.
-Read audio_clips_list for current clip index, start_seconds and revision.
-Move a whole clip with audio_clip_set_placement using signed nudge_ms or
-absolute start_seconds. Changing source offset trims media instead; retain
-attack and duration unless trimming is intended. Recheck notes and loop return.
+Read the current placement and revision. Move both range endpoints equally to shift a
+whole placement. An offset skips processed media and can remove the attack. Preserve
+the intended duration and recheck the first note and loop return.
 
 If gain/polarity/routing appears wrong, use a small disposable control:
 duplicate one dry lane with identical media, placement, processing, gain and

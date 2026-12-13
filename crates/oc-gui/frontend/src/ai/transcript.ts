@@ -157,7 +157,8 @@ export function stopStalled(seconds: number): boolean {
 function failedResult(content: string): boolean {
   try {
     const value = JSON.parse(content);
-    return value !== null && typeof value === "object" && "error" in value;
+    return value !== null && typeof value === "object"
+      && ("error" in value || value.valid === false || value.ok === false || value.tool_failed === true);
   } catch {
     return false;
   }
@@ -196,9 +197,34 @@ export function exposedThinking(message: WireMessage): string {
     : typeof message.reasoning === "string" ? message.reasoning : "";
 }
 
+/** Only the host's call tag authorizes folding a standalone JSON envelope.
+ * Keep mixed prose and malformed envelopes visible as supplied. */
+function textCallTag(message: WireMessage) {
+  const meta = message.message_meta;
+  const tag = meta?.text_call;
+  if (meta?.version !== 1 || !tag || typeof tag.id !== "string" || !tag.id
+    || typeof tag.tool !== "string" || !tag.tool) return null;
+  return tag;
+}
+
+function standaloneCall(message: WireMessage, content: string): ToolCall | null {
+  const tag = textCallTag(message);
+  if (message.message_meta?.kind !== "assistant" || !tag) return null;
+  const { id, tool } = tag;
+  const text = content.trim();
+  const fenced = /^```(?:json)?([\s\S]*)```$/i.exec(text);
+  try {
+    const body = JSON.parse(fenced?.[1] ?? text);
+    if (body?.tool !== tool || !body.args || typeof body.args !== "object" || Array.isArray(body.args)) return null;
+    return { id, type: "function", function: { name: tool, arguments: JSON.stringify(body.args) } };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The saved conversation as transcript rows. A tool result is joined to its call
- * by id, and on a wire without native tool calling by call order. Every row
+ * by id, and on a legacy wire without a call tag by call order. Every row
  * names the wire message it came from, so a rewind cuts at the message rather
  * than at the row: rows hide envelopes and delivery messages. `start` is the
  * page's offset in the whole view, so a row from any page keeps the absolute
@@ -217,12 +243,13 @@ export function restoredTranscript(messages: WireMessage[] | null | undefined, s
       ...(message.dsl_sha ? { dslSha: message.dsl_sha } : {}),
     };
     if (message.role === "assistant") {
-      const calls = message.tool_calls ?? [];
+      const textCall = standaloneCall(message, content);
+      const calls = textCall ? [textCall] : message.tool_calls ?? [];
       for (const call of calls) byId.set(call.id, call);
       pending = [...calls];
       const reasoning = exposedThinking(message);
       if (reasoning) rows.push({ role: "assistant", content: "", reasoning, wireIndex, ...snapshot });
-      if (content.trim()) rows.push({ role: "assistant", content, wireIndex, ...snapshot });
+      if (!textCall && content.trim()) rows.push({ role: "assistant", content, wireIndex, ...snapshot });
       continue;
     }
     if (message.role === "tool") {
@@ -280,7 +307,19 @@ export function restoredTranscript(messages: WireMessage[] | null | undefined, s
       continue;
     }
     if (kind === "application_result") {
-      rows.push({ ...toolRowOf(pending.shift(), content.startsWith(APPLICATION_RESULT) ? content.slice(APPLICATION_RESULT.length) : content, message.changes), wireIndex, ...snapshot });
+      const tag = textCallTag(message);
+      const paired = tag ? byId.get(tag.id) : pending.shift();
+      // A page can begin with the result, without the round that supplied its arguments.
+      const call: ToolCall | undefined = tag && paired?.function.name !== tag.tool
+        ? { id: tag.id, type: "function", function: { name: tag.tool, arguments: "" } }
+        : paired;
+      const payload = content.startsWith(APPLICATION_RESULT) ? content.slice(APPLICATION_RESULT.length) : content;
+      rows.push({
+        ...toolRowOf(call, payload, message.changes),
+        wireIndex,
+        ...(message.result_sha ? { resultSha: message.result_sha } : {}),
+        ...snapshot,
+      });
       continue;
     }
     rows.push({
@@ -308,7 +347,8 @@ export function savedWireIndex(row: ChatMessage, saved: WireMessage[] | null | u
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
     if (call) {
-      if (message.tool_call_id === call) return index;
+      if (message.tool_call_id === call || (message.message_meta?.kind === "application_result"
+        && message.message_meta.text_call?.id === call)) return index;
       continue;
     }
     if (message.role !== row.role) continue;

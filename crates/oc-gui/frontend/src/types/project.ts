@@ -851,6 +851,15 @@ export type ParamValue =
 export type ParameterTargetStamp = string & { readonly __parameterTargetStamp: unique symbol };
 
 export interface ProjectSnapshot {
+  authored?: {
+    project: {
+      tracks: { id: number; name: string; placements: { id: number; name?: string | null }[] }[];
+      buses: unknown[];
+    };
+    playback_gap: { code: string; message: string } | null;
+  };
+  content_epoch?: number;
+  transaction_id?: number | null;
   /** Ephemeral opaque backend authority for parameter interaction admission. */
   parameter_target_stamp: ParameterTargetStamp | null;
   project: Project;

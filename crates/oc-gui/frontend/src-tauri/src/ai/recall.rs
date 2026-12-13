@@ -139,7 +139,7 @@ fn moved_since(
 }
 
 /// [`recall`] over its parts.
-fn recall_in(
+pub(crate) fn recall_in(
     requests: &Requests,
     state: &AppState,
     store: &Store,
@@ -222,8 +222,13 @@ fn recall_with(
                 None => return Ok(RecallOutcome::refused(RecallRefusal::PositionCleared)),
             },
         };
+        // A user undo can land at or before the recorded level while the
+        // dialog is open. A stale confirmation must not cut the conversation.
+        let token = RecallToken::of(&inner);
+        if (request.confirmed || request.token.is_some()) && request.token != Some(token) {
+            return Ok(RecallOutcome::refused(RecallRefusal::EditsChanged));
+        }
         if applied > level {
-            let token = RecallToken::of(&inner);
             if !request.confirmed {
                 let entries =
                     inner
@@ -247,18 +252,16 @@ fn recall_with(
                 if !others.is_empty() {
                     return Ok(RecallOutcome::NeedsConfirmation { others, token });
                 }
-            } else if request.token != Some(token) {
-                // The person confirmed a history that has since moved. Undoing
-                // it would apply a different set of edits than the dialog named.
-                return Ok(RecallOutcome::refused(RecallRefusal::EditsChanged));
             }
             // Everything the move touches, so a failed cut puts it back
             // exactly: both history stacks, the project, its text and the
             // dirty flag.
             before = Some((
                 inner.project.clone(),
+                inner.authored.clone(),
                 inner.dsl_source.clone(),
                 inner.dirty,
+                inner.discard_pending,
                 inner.undo.take_copy(),
             ));
             inner.restore_level(level)?;
@@ -270,23 +273,26 @@ fn recall_with(
     // was chosen, so a compaction in between cannot move it.
     let cut_result = (|| {
         if request.undo_edits
-            && point
-                .history_at
-                .as_ref()
-                .is_some_and(|position| position.at.is_none())
-            && !recall_root_matches(store, session_id, &point.message, &inner.project)?
+            && (inner.authored.is_some()
+                || point
+                    .history_at
+                    .as_ref()
+                    .is_some_and(|position| position.at.is_none()))
+            && !recall_root_matches(store, session_id, &point.message, &inner)?
         {
             return Err(CutFailure::PositionCleared);
         }
         cut(store, &point)
     })();
     if let Err(error) = cut_result {
-        if let Some((project, source, dirty, history)) = before {
+        if let Some((project, authored, source, dirty, discard_pending, history)) = before {
+            inner.authored = authored;
             inner.project = project;
             inner.undo.put_back(history);
             inner.resync_after_history();
             inner.dsl_source = source;
             inner.dirty = dirty;
+            inner.discard_pending = discard_pending;
         }
         return match error {
             CutFailure::ConversationChanged => {
@@ -332,11 +338,15 @@ fn recall_root_matches(
     store: &Store,
     session_id: &str,
     message: &Value,
-    project: &oc_dsl::ast::Project,
+    inner: &crate::state::AppStateInner,
 ) -> Result<bool, String> {
     let Some(sha) = message["dsl_sha"].as_str() else {
         return Ok(false);
     };
+    if inner.authored.is_some() {
+        return Ok(store.dsl_version(session_id, sha)? == inner.dsl_source);
+    }
+    let project = &inner.project;
     let expected = crate::commands::installed_project(&store.dsl_version(session_id, sha)?)?;
     let actual = crate::commands::installed_project(&oc_dsl::serialize(project))?;
     Ok(expected == actual)
@@ -676,6 +686,47 @@ mod tests {
             3,
             "the conversation is whole"
         );
+    }
+
+    #[test]
+    fn stale_confirmation_cannot_cut_a_conversation_after_undo_reaches_or_passes_the_target() {
+        for undo_count in [1, 2] {
+            let (_root, store, id, state, _path) = fixture();
+            let requests = Requests::default();
+            apply_edit(&state, "@project \"Recall\"\n  tempo: 160\n");
+            let request = RecallRequest {
+                index: 2,
+                undo_edits: true,
+                confirmed: false,
+                token: None,
+            };
+            let RecallOutcome::NeedsConfirmation { token, .. } =
+                recall_in(&requests, &state, &store, &id, request).unwrap()
+            else {
+                panic!("the user edit requires confirmation")
+            };
+            for _ in 0..undo_count {
+                state.lock_inner().undo_step().unwrap();
+            }
+            let before = store.view(&id).unwrap();
+            let source = state.lock_inner().dsl_source.clone();
+            let outcome = recall_in(
+                &requests,
+                &state,
+                &store,
+                &id,
+                RecallRequest {
+                    index: 2,
+                    undo_edits: true,
+                    confirmed: true,
+                    token: Some(token),
+                },
+            )
+            .unwrap();
+            assert_eq!(refused(outcome), RecallRefusal::EditsChanged);
+            assert_eq!(store.view(&id).unwrap(), before);
+            assert_eq!(state.lock_inner().dsl_source, source);
+        }
     }
 
     #[test]

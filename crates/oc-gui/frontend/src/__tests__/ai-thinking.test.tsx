@@ -52,7 +52,8 @@ describe("the waiting row's phases", () => {
 
   it("names the tool while a round runs one", () => {
     mountLive(() => ({ ...BASE, lastTool: "render_range" }));
-    expect(label()).toBe("Running render_range");
+    expect(label()).toBe("Render in progress");
+    expect(thinkingPhase({ ...BASE, preparingTool: "read_skill", lastTool: "clip_operation" })).toBe("tool");
     expect(row()!.dataset.phase).toBe("tool");
   });
 

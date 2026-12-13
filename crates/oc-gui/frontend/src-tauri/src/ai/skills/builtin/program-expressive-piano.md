@@ -3,7 +3,7 @@ id: program-expressive-piano
 title: Program expressive piano textures
 when: A piano part sounds like static chord blocks, its melody is buried, or pedal and note releases blur the harmony.
 category: instruments
-version: 1
+version: 2
 tools: [read_skill, presets_list, project_extract, edit_subtree, project_validate, render_compat_report, audition_range, audio_analyze]
 ---
 Choose the piano's job: foreground melody, rhythmic accompaniment or quiet
@@ -29,7 +29,8 @@ Check reachable register and note density when the part represents one player.
 
 ## Pedal and release
 Hear the dry note release before adding pedal or room effects.
-Use written pedal down and pedal up marks when sustained resonance is wanted.
+Use `cc64 127` and `cc64 0` for editable sustain. Controller events block playback.
+For an audible study use a copy with explicit note lengths and check the release timing.
 Compare a clean change with repedaling around the next chord attack.
 Keep intentional common-tone overlap; clear resonance that obscures a new bass
 or melody. A chord boundary is a place to listen, not an automatic full cut.

@@ -166,6 +166,7 @@ impl AppStateInner {
         edit: UndoEdit,
         apply: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.require_score()?;
         self.refuse_in_preview()?;
         if !self.undo.is_owned_gesture_active(token) {
             return Err("Undo gesture is no longer active for this document".into());

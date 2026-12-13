@@ -1,0 +1,672 @@
+use super::*;
+use crate::{
+    commands,
+    state::{AppState, UndoScope},
+};
+use std::fs;
+
+const SONG: &str = "// étude\n@project \"Duet\"\n@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip line\n  - voice | preset: keys\n    C4 q\n@track row\n  clip: line [0 - 1], name: first\n  clip: line [1 - 2], name: second\n";
+
+fn opened() -> (tempfile::TempDir, AppState) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Clip.ocp"),
+            Candidate::parse(SONG.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    (dir, state)
+}
+
+fn edit() -> UndoEdit {
+    UndoEdit::new("Edit", UndoScope::Project)
+}
+
+#[test]
+fn clip_workspace_keeps_source_and_journal_across_save_reopen_and_rewind() {
+    let (dir, state) = opened();
+    let path = dir.path().join("Clip.ocp");
+    let source = SONG.replace("C4 q", "D4 q");
+    {
+        let mut inner = state.lock_inner();
+        let rev = inner.revision;
+        inner
+            .commit_clip(Candidate::parse(source.clone()).unwrap(), edit(), rev, None)
+            .unwrap();
+        assert!(inner.require_playback().is_ok());
+        assert_eq!(inner.undo.applied_level(), 1);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, SONG);
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, source);
+    }
+    let mut save = commands::snapshot_for_save(None, &state).unwrap();
+    commands::write_save_with_library(&mut save, dir.path()).unwrap();
+    commands::publish_save(&state, &mut save).unwrap();
+    drop(state);
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let next = Candidate::parse(fs::read_to_string(&path).unwrap()).unwrap();
+    commands::install_clip_project(&mut inner, path, next, false).unwrap();
+    assert_eq!(inner.dsl_source, source);
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.restore_level(0).unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[test]
+fn switching_clip_projects_writes_the_outgoing_typed_journal_before_install() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let first = dir.path().join("Clip.ocp");
+    let updated = SONG.replace("C4 q", "E4 q");
+    let revision = inner.revision;
+    inner
+        .commit_clip(
+            Candidate::parse(updated.clone()).unwrap(),
+            edit(),
+            revision,
+            None,
+        )
+        .unwrap();
+    fs::write(&first, &updated).unwrap();
+    assert!(inner.history_due());
+    commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Other.ocp"),
+        Candidate::parse("@project \"Other\"\n".into()).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(inner.undo.applied_level(), 0);
+    let next = Candidate::parse(fs::read_to_string(&first).unwrap()).unwrap();
+    commands::install_clip_project(&mut inner, first, next, false).unwrap();
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, updated);
+}
+
+#[test]
+fn switching_score_to_clips_and_back_keeps_the_score_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Score.ocp");
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let source = oc_dsl::serialize(&commands::new_project_document("Score".into()));
+    fs::write(&path, &source).unwrap();
+    commands::open_project(&mut inner, &source, Some(path.clone())).unwrap();
+    let old = inner.project.clone();
+    inner.project.name = Some("Renamed".into());
+    commands::resync_with_undo(&mut inner, old, edit()).unwrap();
+    fs::write(&path, &inner.dsl_source).unwrap();
+    assert!(inner.history_due());
+    commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Clip.ocp"),
+        Candidate::parse(SONG.into()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    commands::open_project(&mut inner, &saved, Some(path)).unwrap();
+    assert!(inner.authored.is_none());
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.project.name.as_deref(), Some("Score"));
+}
+
+#[test]
+fn clip_workspace_refuses_stale_or_unrecordable_edits_and_score_writers() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let revision = inner.revision;
+    let candidate = || Candidate::parse(SONG.replace("C4", "D4")).unwrap();
+    assert!(
+        inner
+            .commit_clip(candidate(), edit(), revision + 1, None)
+            .is_err()
+    );
+    assert!(Candidate::parse("@track t | instrument: piano/acoustic_grand".into()).is_err());
+    inner.set_history_encoding_failure_for_test(true);
+    assert!(
+        inner
+            .commit_clip(candidate(), edit(), revision, None)
+            .is_err()
+    );
+    let score = inner.project.clone();
+    inner.project.tracks.clear();
+    assert!(commands::resync_with_undo(&mut inner, score.clone(), edit()).is_err());
+    assert_eq!(inner.project, score);
+    assert_eq!(inner.revision, revision);
+    assert_eq!(inner.dsl_source, SONG);
+    assert_eq!(inner.undo.applied_level(), 0);
+    assert!(!inner.dirty);
+    assert!(!clip_command("move_clip"));
+    assert!(!clip_command("apply_plugin_state"));
+    assert!(!clip_command("start_recording"));
+}
+
+#[test]
+fn clip_workspace_retains_unplayable_edits_and_rejects_stale_preparation() {
+    let (_dir, state) = opened();
+    let revision = state.lock_inner().revision;
+    let source = SONG.replace("name: second", "name: second, fade_in: 0.1s");
+    let next = Candidate::parse(source.clone()).unwrap();
+    assert_eq!(
+        next.document.playback_gap.as_ref().unwrap().code,
+        "not_yet_playable"
+    );
+    state
+        .lock_inner()
+        .commit_clip(next, edit(), revision, None)
+        .unwrap();
+    assert!(!commands::warm_preload_if_current(&state, revision));
+    assert!(!commands::warm_preload_if_current(&state, revision + 1));
+    assert!(commands::capture_offline_snapshot(&state, None, &Default::default()).is_err());
+    let gap = state.lock_inner().require_playback().unwrap_err();
+    assert_eq!(commands::play_inner(&state).unwrap_err(), gap);
+    assert!(state.lock_inner().audio.render_thread.is_none());
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, source);
+    inner.undo_step().unwrap();
+    assert!(inner.require_playback().is_ok());
+}
+
+#[test]
+fn transaction_receipts_count_authored_tracks_even_without_playback() {
+    let (_dir, state) = opened();
+    let revision = state.lock_inner().revision;
+    let next =
+        Candidate::parse(SONG.replace("name: second", "name: second, fade_in: 0.1s")).unwrap();
+    state
+        .lock_inner()
+        .commit_clip(next, edit(), revision, None)
+        .unwrap();
+    for finish in [
+        crate::agent_api::transaction_commit,
+        crate::agent_api::transaction_rollback,
+    ] {
+        let begin = crate::agent_api::transaction_begin(&state, None, "agent").unwrap();
+        let result = finish(&state, "agent").unwrap();
+        assert_eq!(result["track_count"], 1);
+        assert_eq!(result["content_epoch"], begin["content_epoch"]);
+        assert!(result["content_epoch"].is_u64());
+    }
+}
+
+#[test]
+fn clip_workspace_batch_stages_one_entry_checks_owner_and_preserves_redo_on_rollback() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let rev = inner
+        .begin_transaction("turn".into(), "agent".into())
+        .unwrap();
+    let candidate = |note: &str| Candidate::parse(SONG.replace("C4", note)).unwrap();
+    assert!(
+        inner
+            .commit_clip(candidate("D4"), edit(), rev, None)
+            .is_err()
+    );
+    for note in ["D4", "F4"] {
+        inner
+            .commit_clip(candidate(note), edit(), rev, Some("agent"))
+            .unwrap();
+    }
+    assert_eq!(inner.undo.applied_level(), 0);
+    inner.commit_transaction().unwrap();
+    assert_eq!(inner.undo.applied_level(), 1);
+    assert_eq!(inner.revision, rev + 1);
+    inner.undo_step().unwrap();
+    let rev = inner
+        .begin_transaction("turn".into(), "agent".into())
+        .unwrap();
+    inner
+        .commit_clip(candidate("G4"), edit(), rev, Some("agent"))
+        .unwrap();
+    inner.rollback_transaction().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG.replace("C4", "F4"));
+}
+
+#[test]
+fn clip_workspace_save_as_walks_unplaced_definitions_and_rolls_back_assets() {
+    let (dir, state) = opened();
+    let source = "@clip unused | sample: \"take.wav\", reverse: true\n";
+    let next = Candidate::parse(source.into()).unwrap();
+    {
+        let mut inner = state.lock_inner();
+        let revision = inner.revision;
+        inner.commit_clip(next, edit(), revision, None).unwrap();
+    }
+    fs::write(dir.path().join("take.wav"), b"original").unwrap();
+    let target = dir.path().join("other");
+    fs::create_dir_all(&target).unwrap();
+    let file = target.join("song.ocp");
+    let mut save = commands::snapshot_for_save(Some(file.display().to_string()), &state).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(commands::write_save_with_library(&mut save, dir.path()).is_err());
+    assert!(!target.join("take.wav").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Clip.ocp")).unwrap(),
+        SONG
+    );
+    fs::remove_dir(&file).unwrap();
+    commands::write_save_with_library(&mut save, dir.path()).unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), source);
+    assert_eq!(fs::read(target.join("take.wav")).unwrap(), b"original");
+}
+
+#[test]
+fn clip_workspace_a_failed_tool_cannot_publish_an_unsaved_user_edit() {
+    let (dir, state) = opened();
+    {
+        let mut inner = state.lock_inner();
+        let rev = inner.revision;
+        inner
+            .commit_clip(
+                Candidate::parse(SONG.replace("C4", "A4")).unwrap(),
+                edit(),
+                rev,
+                None,
+            )
+            .unwrap();
+    }
+    crate::project_persist::after_tool(
+        &state,
+        "project_edit",
+        &mut serde_json::json!({"ok":false}),
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Clip.ocp")).unwrap(),
+        SONG
+    );
+}
+
+#[test]
+fn clip_workspace_save_as_requires_unused_sampler_paths() {
+    let (dir, _) = opened();
+    let source = r#"@preset s | source: builtin, plugin: "builtin.sampler", params: {sampler.sample_file: "tone.wav"}
+"#;
+    let project = authored::parse(source).unwrap();
+    let old = dir.path().join("Clip.ocp");
+    let target = dir.path().join("other");
+    fs::create_dir_all(&target).unwrap();
+    let file = target.join("song.ocp");
+    let save = || crate::project_resources::save_clips(&project, source, Some(&old), &file);
+    assert!(save().is_err());
+    assert!(!file.exists());
+    fs::write(dir.path().join("tone.wav"), b"original").unwrap();
+    save().unwrap();
+    assert_eq!(fs::read(target.join("tone.wav")).unwrap(), b"original");
+}
+
+fn clip_tool(state: &AppState, tool: &str, args: serde_json::Value) -> serde_json::Value {
+    let id = crate::tool_registry::ToolId::parse(tool).unwrap();
+    crate::agent_tools::clips::dispatch(state, id, &args, "agent").unwrap()
+}
+
+#[test]
+fn stale_revision_cannot_edit_a_matching_source_after_undo() {
+    use serde_json::json;
+    let (_dir, state) = opened();
+    let stale = state.lock_inner().revision;
+    let source = SONG.replace("C4 q", "D4 q");
+    let args = json!({"path":"project","expected_revision":stale,"expected_dsl":SONG,"dsl":source});
+    assert_eq!(clip_tool(&state, "project_edit", args.clone())["ok"], true);
+    let mut inner = state.lock_inner();
+    inner.undo_step().unwrap();
+    let revision = inner.revision;
+    assert_eq!(inner.dsl_source, SONG);
+    drop(inner);
+    let refusal = clip_tool(&state, "project_edit", args);
+    let inner = state.lock_inner();
+    assert_eq!(refusal["code"], "clip.stale");
+    assert_eq!(inner.revision, revision);
+    assert_eq!(inner.undo.applied_level(), 0);
+    assert_eq!(inner.dsl_source, SONG);
+}
+
+#[test]
+fn an_isolated_placement_keeps_ids_across_source_edits_history_trim_and_reopen() {
+    use serde_json::json;
+    let (dir, state) = opened();
+    let path = dir.path().join("Clip.ocp");
+    let (source, placement, clip) = {
+        let inner = state.lock_inner();
+        let doc = inner.authored.as_ref().unwrap();
+        let placement = doc.project.tracks[0].placements[1].id;
+        let shared = doc.project.clips[0].id;
+        let revision = inner.revision;
+        drop(inner);
+        let first = clip_tool(
+            &state,
+            "project_extract",
+            json!({"path":format!("clip:{}",shared.0)}),
+        );
+        assert_eq!(first["owner"]["affected_placements"], 2);
+        let isolated = clip_tool(
+            &state,
+            "clip_operation",
+            json!({
+                "action":"make_unique","placement_id":placement.0,"expected_revision":revision,"name":"solo"
+            }),
+        );
+        assert_eq!(isolated["ok"], true, "{isolated}");
+        let clip = state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .clips
+            .last()
+            .unwrap()
+            .id;
+        assert_ne!(clip, shared);
+        let path = format!("clip:{}", clip.0);
+        let second = clip_tool(&state, "project_extract", json!({"path":path}));
+        assert_eq!(second["owner"]["affected_placements"], 1);
+        let draft = second["dsl_text"].as_str().unwrap().replace("C4", "D4");
+        let (source, revision) = {
+            let inner = state.lock_inner();
+            (inner.dsl_source.clone(), inner.revision)
+        };
+        let edited = clip_tool(
+            &state,
+            "project_edit",
+            json!({"path":path,"dsl":draft,"expected_dsl":source,"expected_revision":revision}),
+        );
+        let mut inner = state.lock_inner();
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(inner.dsl_source.matches("D4").count(), 1);
+        assert_eq!(inner.dsl_source.matches("C4").count(), 1);
+        let project = &inner.authored.as_ref().unwrap().project;
+        assert_eq!(project.tracks[0].placements[1].id, placement);
+        assert_eq!(project.clips.last().unwrap().id, clip);
+        inner.try_sync_history().unwrap();
+        inner.undo.clear_older(0).unwrap();
+        crate::project_persist::flush(&mut inner).unwrap();
+        (inner.dsl_source.clone(), placement, clip)
+    };
+    drop(state);
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    commands::install_clip_project(
+        &mut inner,
+        path.clone(),
+        Candidate::parse(fs::read_to_string(path).unwrap()).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(inner.dsl_source, source);
+    let project = &inner.authored.as_ref().unwrap().project;
+    assert_eq!(project.tracks[0].placements[1].id, placement);
+    assert_eq!(project.clips.last().unwrap().id, clip);
+}
+
+#[test]
+fn returning_to_the_clip_base_restores_ids_but_retains_provisional_undo() {
+    use serde_json::json;
+    let (_dir, state) = opened();
+    let (placement, revision) = {
+        let inner = state.lock_inner();
+        (
+            inner.authored.as_ref().unwrap().project.tracks[0].placements[1].id,
+            inner.revision,
+        )
+    };
+    let unique = clip_tool(
+        &state,
+        "clip_operation",
+        json!({"action":"make_unique","placement_id":placement.0,"expected_revision":revision,"name":"solo"}),
+    );
+    assert_eq!(unique["ok"], true);
+    let mut inner = state.lock_inner();
+    let base = inner.dsl_source.clone();
+    let typed = inner.authored.as_ref().unwrap().project.clone();
+    let parsed = Candidate::parse(base.clone()).unwrap();
+    assert_ne!(
+        parsed.document.project.tracks[0].placements[1].id,
+        placement
+    );
+    let rev = inner
+        .begin_transaction("turn".into(), "agent".into())
+        .unwrap();
+    // Distinguish provisional undo from the published step back to SONG.
+    let provisional = SONG.replace("C4", "G4");
+    inner
+        .commit_clip(
+            Candidate::parse(provisional.clone()).unwrap(),
+            edit(),
+            rev,
+            Some("agent"),
+        )
+        .unwrap();
+    inner
+        .commit_clip(parsed, edit(), rev, Some("agent"))
+        .unwrap();
+    assert_eq!(inner.authored.as_ref().unwrap().project, typed);
+    assert!(!inner.transaction.as_ref().unwrap().changed);
+    drop(inner);
+    let stale = clip_tool(
+        &state,
+        "clip_operation",
+        json!({"action":"move","track_id":typed.tracks[0].id.0,"placement_id":placement.0,"expected_revision":rev,"start":"3:1"}),
+    );
+    assert_eq!(stale["code"], "clip.stale");
+    let mut inner = state.lock_inner();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, provisional);
+    inner.commit_transaction().unwrap();
+    assert_eq!(inner.revision, rev + 1);
+    assert_eq!(inner.undo.applied_level(), 2);
+    let predecessor = inner.undo.clip_predecessor().unwrap();
+    drop(inner);
+    let recovered = Candidate::recover(base.clone(), Some(&predecessor)).unwrap();
+    assert_eq!(recovered.document.project, typed);
+    let unrelated = Candidate::recover(SONG.into(), Some(&predecessor)).unwrap();
+    assert_eq!(unrelated.source, SONG);
+    let mut inner = state.lock_inner();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, base);
+    assert_eq!(
+        inner.authored.as_ref().unwrap().project.tracks[0].placements[1].id,
+        placement
+    );
+}
+
+#[test]
+fn a_staged_agent_edit_refuses_a_reopened_batch_or_intervening_provisional_change() {
+    use crate::agent_tools::clips::ClipInput;
+    for reopen in [true, false] {
+        let (_dir, state) = opened();
+        let input = {
+            let mut inner = state.lock_inner();
+            inner
+                .begin_transaction("one".into(), "agent".into())
+                .unwrap();
+            ClipInput::capture(&inner).unwrap()
+        };
+        let next =
+            Candidate::parse_edit(SONG.replace("C4", "E4"), &input.document.project).unwrap();
+        let mut inner = state.lock_inner();
+        let revision = inner.revision;
+        if reopen {
+            inner.rollback_transaction().unwrap();
+            inner
+                .begin_transaction("two".into(), "agent".into())
+                .unwrap();
+        } else {
+            inner
+                .commit_clip(
+                    Candidate::parse(SONG.replace("C4", "D4")).unwrap(),
+                    edit(),
+                    revision,
+                    Some("agent"),
+                )
+                .unwrap();
+            inner.undo_step().unwrap();
+        }
+        assert_eq!(inner.revision, revision);
+        assert_eq!(inner.dsl_source, SONG);
+        let refusal = input.commit(&mut inner, next, "agent").unwrap_err();
+        assert_eq!(refusal.code, "clip.stale");
+        assert_eq!(inner.dsl_source, SONG);
+        assert_eq!(inner.undo.applied_level(), 0);
+    }
+}
+
+#[test]
+fn clip_batch_undo_and_approval_require_the_exact_provisional_document() {
+    use crate::ai::agent_loop::Document;
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let before = inner.revision;
+    let source = SONG.replace("C4", "D4");
+    inner
+        .commit_clip(
+            Candidate::parse(source.clone()).unwrap(),
+            edit(),
+            before,
+            None,
+        )
+        .unwrap();
+    let base = inner
+        .begin_transaction("batch".into(), "agent".into())
+        .unwrap();
+    let capture = Document {
+        dsl: source.clone(),
+        revision: base,
+        epoch: Some(inner.content_epoch),
+        transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
+        track_count: 1,
+    };
+    inner
+        .commit_clip(
+            Candidate::parse(SONG.replace("C4", "G4")).unwrap(),
+            edit(),
+            base,
+            Some("agent"),
+        )
+        .unwrap();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+    assert_eq!(inner.revision, base);
+    drop(inner);
+    assert!(
+        crate::agent_tools::clips::apply_proposal(&state, "project", SONG, &capture, "agent")
+            .is_err()
+    );
+    let mut inner = state.lock_inner();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.rollback_transaction().unwrap();
+    assert_eq!(inner.dsl_source, source);
+    assert_eq!(inner.undo.applied_level(), 1);
+}
+
+#[test]
+fn clip_validation_preserves_byte_offsets_separately_from_the_located_message() {
+    use serde_json::json;
+    let (_dir, state) = opened();
+    let result = clip_tool(
+        &state,
+        "project_validate",
+        json!({"path":"project","dsl":"@clip ???"}),
+    );
+    assert_eq!(result["code"], "authored.expected");
+    assert_eq!(result["error"], "Line 1, column 7 — expected a name");
+    assert_eq!(result["diagnostic"]["span"], json!({"start":6,"end":9}));
+}
+
+#[test]
+fn unsupported_clip_position_uses_its_authored_meter() {
+    use serde_json::json;
+    for beats in [3, 5] {
+        let (_dir, state) = opened();
+        let mut inner = state.lock_inner();
+        let source = SONG
+            .replace("@preset", &format!("  time_signature: {beats}/4\n@preset"))
+            .replace("name: second", "name: second, fade_in: 0.1s");
+        let rev = inner.revision;
+        inner
+            .commit_clip(Candidate::parse(source).unwrap(), edit(), rev, None)
+            .unwrap();
+        assert!(inner.require_playback().is_err());
+        assert_eq!(inner.project.properties.time_signature.numerator, beats);
+        let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+        let mut args = json!({"expected_revision":inner.revision,"action":"move","track_id":row.id.0,"placement_id":row.placements[0].id.0,"start":format!("2:{}", beats+1)});
+        drop(inner);
+        let invalid = clip_tool(&state, "clip_operation", args.clone());
+        assert_eq!(invalid["ok"], false, "{invalid}");
+        args["start"] = json!(format!("2:{beats}"));
+        let moved = clip_tool(&state, "clip_operation", args);
+        assert_eq!(moved["ok"], true, "{moved}");
+        assert!(state.lock_inner().require_playback().is_err());
+    }
+}
+
+#[test]
+fn clip_workspace_save_as_reopens_with_only_the_copied_assets() {
+    let (original, state) = opened();
+    let source = r#"@kit drums
+  pad kick | note: C2
+  layer kick | low: 1, high: 127, sample: "media/kick.wav"
+@preset keys | source: vst3, plugin: "keys", create_from: file("media/keys.vstpreset")
+  state: "media/keys.ocstate"
+  effects:
+    - plugin("room"): state_file="media/room.bin"
+@track takes
+  @clip muted [0 - 1], mute | sample: "media/take.wav"
+"#;
+    let assets = [
+        "media/kick.wav",
+        "media/keys.vstpreset",
+        "media/keys.ocstate",
+        "media/room.bin",
+        "media/take.wav",
+    ];
+    fs::create_dir(original.path().join("media")).unwrap();
+    for path in assets {
+        fs::write(original.path().join(path), path).unwrap();
+    }
+    {
+        let next = Candidate::parse(source.into()).unwrap();
+        let mut inner = state.lock_inner();
+        let revision = inner.revision;
+        inner.commit_clip(next, edit(), revision, None).unwrap();
+    }
+
+    let copy = tempfile::tempdir().unwrap();
+    let file = copy.path().join("Copy.ocp");
+    let saved = commands::save_document(Some(file.display().to_string()), &state).unwrap();
+    assert!(saved.repointed);
+    drop(state);
+    original.close().unwrap();
+
+    let reopened = AppState::new();
+    let mut inner = reopened.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let candidate = Candidate::parse(fs::read_to_string(&file).unwrap()).unwrap();
+    commands::install_clip_project(&mut inner, file, candidate, false).unwrap();
+    assert_eq!(inner.dsl_source, source);
+    let root = inner.audio.resource_root.as_deref().unwrap();
+    assert_eq!(root, copy.path());
+    for path in assets {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), path);
+    }
+}

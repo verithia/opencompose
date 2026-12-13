@@ -3,7 +3,7 @@ id: comp-vocal-takes
 title: Comp vocal takes
 when: Selecting and joining recorded vocal passes into one lead without losing phrasing, breaths, or clean seams.
 category: recording
-version: 1
+version: 2
 tools: [project_extract, edit_subtree, project_validate, audition_range]
 ---
 Keep the source recordings. Choose a whole take for the lead's emotional arc,
@@ -18,17 +18,17 @@ each phrase and the end of the previous phrase before choosing a replacement.
   stops. Expand Takes and audition individual rows against the arrangement.
 - Take solo is session-only. Select the intended span on the take row to make a
   document edit, then inspect the comp row. Earlier unused passes may stay muted.
-- For a proposed text edit, inspect the whole project for the top-level audio
-  clips. Preserve each source file, take number and group. Confirm each chosen
+- For a proposed text edit, inspect sample definitions and placements.
+  Preserve each source file and placement's take and take_group. Confirm each chosen
   segment is audible and competing passes stay muted over the same range.
 
 ## Make the seams disappear
 
 Join in a quiet gap or steady sound away from a consonant or pitch change when
-possible. If the edit clicks, try a short overlap and equal-power crossfade.
-The comp gesture does not add fades. Set crossfade lengths to match the overlap
-when using the clip's crossfade field, which acts on both ends of a clip.
-Check the other end too. If matching clip copies sum audibly, change the seam.
+possible. If the edit clicks, try a short overlap and complementary placement
+fades. Use `fade_out:` on the outgoing take and `fade_in:` on the incoming one.
+The explicit crossfade field blocks playback. Check both ends of each pass.
+If matching clip copies sum audibly, change the seam.
 
 Audition a continuous sentence across the join, then the adjacent musical phrase.
 Listen for repeated consonants, missing inhalations, room-tone jumps and a

@@ -284,13 +284,47 @@ describe("the turn in flight", () => {
     await mount();
     await typeAndSend("describe the mix");
 
-    await waitFor(() => expect(phase()).toBe("Running tracks_list"));
+    await waitFor(() => expect(phase()).toBe("Track list in progress"));
     tool.resolve({ tracks: [] });
     // The result landed, so the row goes back to waiting for the answer.
     await waitFor(() => expect(phase()).toContain("Waiting for deepseek-v4-flash/deepseek-flash"));
 
     pending.resolve({ role: "assistant", content: "Done." });
     await waitFor(() => expect(pendingRow()).toBeNull());
+  });
+
+  it("matches active text calls to their receipts and keeps the folded phase current", async () => {
+    const pending = held();
+    backend.chat = () => pending.promise;
+    const view = await mount();
+    await startTurn("move a clip");
+    const call = backend.chatCalls[0] as unknown as TurnStartArgs;
+    const send = (event: Parameters<typeof emitTurnEvent>[2]) => emitTurnEvent(call.requestId, call.sessionId, event);
+    const text_call = { id: "move", tool: "clip_operation" };
+    send({ type: "message", message: {
+      role: "assistant", message_meta: { version: 1, kind: "assistant", text_call },
+      thinking: [{ text: "Move one clip." }],
+      content: JSON.stringify({ tool: text_call.tool, args: { action: "move", placement_id: 8, expected_revision: 2 } }),
+    } });
+    const group = view.container.querySelector<HTMLDetailsElement>(".ai-step-group")!;
+    group.open = false;
+    fireEvent(group, new Event("toggle"));
+    send({ type: "running", call_id: text_call.id, tool: text_call.tool });
+    const status = () => pendingRow()?.querySelector(".ai-thinking-label")?.textContent;
+    expect(status()).toBe("Clip edit in progress");
+    expect(group.textContent).toContain("Clip edit in progress");
+    expect(group.open).toBe(false);
+    send({ type: "message", message: { role: "tool", tool_call_id: "older", content: "{}" } });
+    expect(status()).toBe("Clip edit in progress");
+    send({ type: "message", message: {
+      role: "user", message_meta: { version: 1, kind: "application_result", text_call },
+      content: '{"ok":true,"revision":3,"placement_id":8}',
+    } });
+    expect(status()).toContain("Waiting for");
+    expect(group.textContent).not.toContain("in progress");
+    pending.resolve({ role: "assistant", content: "Done." });
+    await waitFor(() => expect(pendingRow()).toBeNull());
+    expect(group.textContent).toContain("Clip edit");
   });
 
   it("says it is stopping once Stop is pressed, and clears when the turn settles", async () => {
@@ -893,6 +927,20 @@ describe("provider reasoning channel", () => {
     await waitFor(() => expect(pendingRow()).toBeNull());
     openStepGroups(view.container);
     expect(view.container.querySelector(".ai-step-group")?.textContent).toContain("Inspect the available drum samples.");
+  });
+
+  it("honors a redacted saved block even when an earlier preview streamed", async () => {
+    backend.chat = async () => {
+      const call = backend.chatCalls.at(-1)! as unknown as TurnStartArgs;
+      call.onThinking!.onmessage("Transient preview");
+      return { role: "assistant", content: "Ready.", thinking: [{ redacted: "private", text: "withheld" }] };
+    };
+    const view = await mount();
+    await typeAndSend("review");
+    await waitFor(() => expect(answers().at(-1)?.textContent).toContain("Ready."));
+    openStepGroups(view.container);
+    expect(view.container.querySelector(".ai-messages")!.textContent).not.toMatch(/Transient preview|withheld|private/);
+    expect(view.container.querySelector(".ai-step-group")).toBeNull();
   });
 
   it("keeps supplied reasoning separate from answer and exposes full details", async () => {

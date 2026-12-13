@@ -3,7 +3,7 @@ id: program-dnb-drum-phrases
 title: Program drum and bass drum phrases
 when: A fast breakbeat lacks clear anchors, ghost-note motion or a convincing fill and return.
 category: percussion
-version: 1
+version: 2
 tools: [read_skill, devices_catalog, tracks_list, project_extract, edit_subtree, project_validate, audition_range, audio_analyze]
 ---
 Choose a specific reference feel before programming. State whether the tempo
@@ -13,7 +13,7 @@ Read assemble-a-sampled-drum-kit for actual pads, layers and choke behavior.
 ## Establish the anchors
 For a basic two-step control in 4/4, put the snare on beats 2 and 4.
 Try kick hits on beat 1 and the second eighth of beat 3, then hear the loop.
-Use writing-notes for exact pad and beat/subdivision syntax.
+Use writing-notes for kit pad names and clip-local hit positions.
 This is one starting pattern, not a definition of every drum and bass style.
 Compare one displaced kick or missing accent while keeping the snare reference.
 A half-time variant changes the heard backbeat; do not infer it from BPM alone.
@@ -25,7 +25,7 @@ Keep a useful two-hit gesture intact before splitting every transient.
 Read chop-jungle-breaks when the groove comes from recorded break slices.
 Check the tail before and after a slice; two hats can carry different snare
 spill and are not interchangeable merely because their labels match.
-Choose eighth or sixteenth swing deliberately and avoid swinging an already
+Delay selected offbeats using explicit local positions. Avoid shifting an already
 swung source again. Move only the attacks that need relative timing changes.
 
 ## Develop two or four bars

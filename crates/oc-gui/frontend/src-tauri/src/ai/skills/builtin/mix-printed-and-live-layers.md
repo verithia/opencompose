@@ -3,7 +3,7 @@ id: mix-printed-and-live-layers
 title: Mix loops, printed audio and live instruments together
 when: Sample loops fight newly programmed drums, bass or synths, or the same effects seem to be applied twice.
 category: mixing
-version: 1
+version: 2
 tools: [read_skill, tracks_list, project_extract, audio_clips_list, audition_clip_source, edit_subtree, project_validate, render_range, audition_range, audio_analyze]
 ---
 Inventory what the print already contains before adding layers. A full
@@ -22,14 +22,14 @@ Check whether printed reverb, saturation or compression is being repeated
 on its track, group or master. A dry control must actually exclude baked FX;
 turning off current inserts does not remove effects inside the file.
 For a live or synthesized voice, inspect instrument and per-part effects too.
-Separate these from track inserts and shared returns with controlled bypasses.
+Separate these from preset inserts and shared returns with controlled bypasses.
 If a stage is unavailable or already printed, keep its contribution uncertain.
 Maintain the original routing when comparing one change. Avoid normalizing
 every source independently and then calling the resulting balance preserved.
 
 ## Keep the pocket
 Hear several shared hits and gaps at the final tempo. Use placement for a
-consistent offset and sparse warp for drift; preserve intentional swing.
+consistent offset and aligned slices for drift. Preserve intentional swing.
 Do not align the first peaks of different sounds blindly. Compare attack
 and body separately with align-layered-transients when low weight disappears.
 For kick/bass overlap, first try source length, note gaps or complementary

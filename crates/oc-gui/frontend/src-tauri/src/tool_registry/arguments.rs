@@ -202,7 +202,7 @@ macro_rules! empty_arguments {
 pub(crate) use empty_arguments;
 
 /// The shared description of a subtree path does not replace domain parsing.
-pub const SUBTREE_PATH_DESCRIPTION: &str = "DSL subtree path: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.";
+pub const SUBTREE_PATH_DESCRIPTION: &str = "Clip workspace: project or clip:<id>, track:<id>, placement:<id>, instrument:<id>, preset:<id>, bus:<id>, effect:<id> from project_get. Score workspace: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable in the score workspace: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.";
 
 /// Schema for a subtree-path argument.
 pub fn subtree_path_schema(

@@ -33,6 +33,7 @@ pub(crate) async fn compaction_summary<R: tauri::Runtime>(
         send(
             p,
             TurnRequest {
+                clips: false,
                 messages: compaction_request(input),
                 use_tools: false,
                 toolsets: None,
@@ -126,6 +127,7 @@ pub(crate) async fn compaction_summary_with_credential(
         send_http(
             provider,
             TurnRequest {
+                clips: false,
                 messages: compaction_request(input),
                 use_tools: false,
                 toolsets: None,

@@ -2377,6 +2377,26 @@ button:disabled {
   list-style: none;
 }
 
+.workspace-project-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(45%);
+  gap: 5px;
+}
+
+.workspace-project-clip {
+  min-width: 0;
+  padding: 4px 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.workspace-project-clip:hover:not(:disabled) { border-color: var(--border-light); color: var(--text-primary); }
+.workspace-project-list button:focus-visible { outline-offset: -2px; }
+
 .workspace-project {
   display: flex;
   align-items: center;
@@ -2514,6 +2534,7 @@ button:disabled {
 }
 
 .workspace-error {
+  overflow-wrap: anywhere;
   padding: 6px 8px;
   border: 1px solid var(--stop-red, #ef4444);
   border-radius: 4px;

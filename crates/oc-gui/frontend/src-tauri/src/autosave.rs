@@ -389,10 +389,40 @@ pub fn write_copy(
 
 /// Every recovery copy of `project_path`, newest first. A missing directory is
 /// an empty list, not an error.
+#[cfg(test)]
 pub fn list_copies(
     root: &Path,
     project_path: Option<&Path>,
     session: &str,
+) -> Result<Vec<RecoveryEntry>, String> {
+    copies_for(root, project_path, session, false)
+}
+
+fn recovery_title(source: &str, clips: bool) -> Result<Option<String>, String> {
+    if clips {
+        return crate::state::clip_document::Candidate::parse(source.into())
+            .map(|candidate| candidate.document.project.name)
+            .map_err(|e| e.message);
+    }
+    oc_dsl::parse(source)
+        .map(|p| p.name)
+        .map_err(|e| e.to_string())
+}
+
+fn recovery_source(path: &Path) -> Result<String, String> {
+    let limit = oc_dsl::source_map::SourceLimits::default()
+        .document
+        .max_encoded_bytes;
+    String::from_utf8(oc_audio::bounded_file::read_regular_state_file(
+        path, limit,
+    )?)
+    .map_err(|e| e.to_string())
+}
+fn copies_for(
+    root: &Path,
+    project_path: Option<&Path>,
+    session: &str,
+    clips: bool,
 ) -> Result<Vec<RecoveryEntry>, String> {
     let keys = candidate_keys(project_path, session);
     if let Some(path) = project_path {
@@ -427,12 +457,15 @@ pub fn list_copies(
             }
             let path = entry.path();
             let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            let source = std::fs::read_to_string(&path).ok();
-            let parsed = source.as_deref().and_then(|text| oc_dsl::parse(text).ok());
+            let source = recovery_source(&path).ok();
+            let parsed = source
+                .as_deref()
+                .and_then(|text| recovery_title(text, clips).ok());
             let newer_than_disk = stamp.is_none_or(|stamp| saved_at_ms > stamp);
             let project_name = parsed
                 .as_ref()
-                .and_then(|project| project.name.clone())
+                .cloned()
+                .flatten()
                 .unwrap_or_else(|| name.to_string_lossy().into_owned());
             let restore_disabled_reason = if source.is_none() || parsed.is_none() {
                 Some(UNREADABLE.to_string())
@@ -458,7 +491,7 @@ pub fn list_copies(
 
 /// The content the last durable write replaced, as a recovery entry. `None`
 /// when the project has no path or keeps no previous version.
-pub fn backup_entry(project_path: Option<&Path>) -> Option<RecoveryEntry> {
+fn backup_entry(project_path: Option<&Path>, clips: bool) -> Option<RecoveryEntry> {
     let project_path = project_path?;
     let path = crate::project_persist::backup_path(project_path);
     let meta = std::fs::metadata(&path).ok()?;
@@ -471,11 +504,14 @@ pub fn backup_entry(project_path: Option<&Path>) -> Option<RecoveryEntry> {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or_default();
-    let source = std::fs::read_to_string(&path).ok();
-    let parsed = source.as_deref().and_then(|text| oc_dsl::parse(text).ok());
+    let source = recovery_source(&path).ok();
+    let parsed = source
+        .as_deref()
+        .and_then(|text| recovery_title(text, clips).ok());
     let project_name = parsed
         .as_ref()
-        .and_then(|project| project.name.clone())
+        .cloned()
+        .flatten()
         .or_else(|| {
             project_path
                 .file_stem()
@@ -486,7 +522,7 @@ pub fn backup_entry(project_path: Option<&Path>) -> Option<RecoveryEntry> {
         // A backup that cannot be read is still listed: ignoring it would hide
         // the only copy of the previous version.
         None => Some(format!("{BACKUP_UNREADABLE}: the file could not be read.")),
-        Some(text) => oc_dsl::parse(&text)
+        Some(text) => recovery_title(&text, clips)
             .err()
             .map(|error| format!("{BACKUP_UNREADABLE}: {error}")),
     };
@@ -502,13 +538,22 @@ pub fn backup_entry(project_path: Option<&Path>) -> Option<RecoveryEntry> {
 }
 
 /// Every copy of `project_path` plus its previous version, newest first.
+#[cfg(test)]
 pub fn list_entries(
     root: &Path,
     project_path: Option<&Path>,
     session: &str,
 ) -> Result<Vec<RecoveryEntry>, String> {
-    let mut entries = list_copies(root, project_path, session)?;
-    entries.extend(backup_entry(project_path));
+    entries_for(root, project_path, session, false)
+}
+fn entries_for(
+    root: &Path,
+    project_path: Option<&Path>,
+    session: &str,
+    clips: bool,
+) -> Result<Vec<RecoveryEntry>, String> {
+    let mut entries = copies_for(root, project_path, session, clips)?;
+    entries.extend(backup_entry(project_path, clips));
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.saved_at_ms));
     Ok(entries)
 }
@@ -699,6 +744,10 @@ fn restore_request(
     root: &Path,
     path: &Path,
 ) -> Result<RestoreRequest, String> {
+    // A backup restore writes a safety copy before parsing. Neither side of a
+    // preview nor a provisional batch belongs in the recovery store.
+    inner.refuse_in_preview()?;
+    inner.refuse_in_transaction()?;
     let project_path = inner.file_path.clone();
     let previous = project_path
         .as_deref()
@@ -725,7 +774,7 @@ fn restore_request(
 /// runs without the document lock, so a restore does not stall the editor,
 /// the meters or the transport. The caller re-checks the revision before it
 /// replaces the document.
-fn load_restore(request: &RestoreRequest) -> Result<oc_dsl::ast::Project, String> {
+fn restore_source(request: &RestoreRequest) -> Result<String, String> {
     let name = request
         .path
         .file_name()
@@ -750,15 +799,18 @@ fn load_restore(request: &RestoreRequest) -> Result<oc_dsl::ast::Project, String
             log::error!("autosave: {reason}");
             reason
         })?;
-        let source = std::fs::read_to_string(&request.path)
-            .map_err(|error| format!("Could not restore {name}: {error}. The file is kept."))?;
-        return oc_dsl::parse(&source)
-            .map_err(|error| format!("Could not restore {name}: {error}. The file is kept."));
     }
-    let source = std::fs::read_to_string(&request.path)
-        .map_err(|error| format!("Could not restore {name}: {error}. The backup is kept."))?;
-    oc_dsl::parse(&source)
+    recovery_source(&request.path)
         .map_err(|error| format!("Could not restore {name}: {error}. The backup is kept."))
+}
+
+fn load_restore(request: &RestoreRequest) -> Result<oc_dsl::ast::Project, String> {
+    oc_dsl::parse(&restore_source(request)?).map_err(|error| {
+        format!(
+            "Could not restore {}: {error}. The backup is kept.",
+            request.path.display()
+        )
+    })
 }
 
 /// Delete one copy; the caller confirms with the user first.
@@ -842,7 +894,8 @@ pub fn tick(
     now: Instant,
     saved_at_ms: u64,
 ) -> Result<Option<PathBuf>, String> {
-    if !inner.dirty || inner.transaction.is_some() {
+    // The timer releases the lock between its due check and this write.
+    if !inner.dirty || inner.transaction.is_some() || inner.previewing() {
         return Ok(None);
     }
     let Some(started) = inner.autosave_at else {
@@ -935,7 +988,12 @@ pub fn spawn(app: tauri::AppHandle) {
 #[tauri::command]
 pub fn list_recoveries(state: State<'_, AppState>) -> Result<Vec<RecoveryEntry>, String> {
     let inner = state.lock_inner();
-    list_entries(&app_root(), inner.file_path.as_deref(), &inner.session_id)
+    entries_for(
+        &app_root(),
+        inner.file_path.as_deref(),
+        &inner.session_id,
+        inner.authored.is_some(),
+    )
 }
 
 #[tauri::command]
@@ -949,9 +1007,39 @@ pub fn discard_recovery(path: String, state: State<'_, AppState>) -> Result<(), 
     )
 }
 
-/// Load one copy through the normal project-load path, so undo, previews and
-/// caches behave exactly as they do for an opened file. The copy is kept, and
-/// the restored project is dirty: only a save retires the backup.
+/// A newer accepted load supersedes this recovery even before it publishes
+/// a new revision. Keep the gate through installation, in the same order as
+/// project replacement. Save As can also change the path without an edit.
+fn commit_clip_recovery(
+    state: &AppState,
+    load_epoch: u64,
+    request: &RestoreRequest,
+    next: crate::state::clip_document::Candidate,
+) -> Result<crate::commands::ProjectSnapshot, String> {
+    let current = state
+        .project_load_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *current != load_epoch {
+        return Err("Project load superseded by a newer request".into());
+    }
+    let mut inner = state.lock_inner();
+    if inner.file_path != request.project_path {
+        return Err(WRONG_PROJECT.into());
+    }
+    inner.commit_clip(
+        next,
+        crate::state::UndoEdit::new("Restore clip document", crate::state::UndoScope::Project),
+        request.revision,
+        None,
+    )?;
+    let mut snapshot = crate::commands::snapshot(&inner);
+    snapshot.restored_from = Some(request.path.display().to_string());
+    Ok(snapshot)
+}
+
+/// Restore a clip document as one undoable edit. Score projects use the
+/// replacement path. Only a save retires the recovery copy.
 #[tauri::command]
 pub async fn restore_recovery(
     path: String,
@@ -959,10 +1047,28 @@ pub async fn restore_recovery(
     state: State<'_, AppState>,
 ) -> Result<crate::commands::ProjectSnapshot, String> {
     let load_epoch = crate::commands::begin_project_load(&state);
-    let request = {
+    let (request, clips) = {
         let inner = state.lock_inner();
-        restore_request(&inner, &app_root(), Path::new(&path))?
+        (
+            restore_request(&inner, &app_root(), Path::new(&path))?,
+            inner
+                .authored
+                .as_ref()
+                .map(|_| inner.undo.clip_predecessor()),
+        )
     };
+    if let Some(predecessor) = clips {
+        let (request, next) = crate::commands::shared::run_blocking(move || {
+            let next = crate::state::clip_document::Candidate::recover(
+                restore_source(&request)?,
+                predecessor.as_deref(),
+            )
+            .map_err(|e| e.message)?;
+            Ok((request, next))
+        })
+        .await?;
+        return commit_clip_recovery(&state, load_epoch, &request, next);
+    }
     // The safety copy and the parse run on the blocking pool without the
     // document lock; only the capture above and the check below take it.
     let (project, request) = crate::commands::shared::run_blocking(move || {
@@ -1068,6 +1174,114 @@ mod tests {
             inner.autosave_digest = digest(&request.dsl_source);
         }
         Ok((project, path.display().to_string()))
+    }
+
+    #[test]
+    fn clip_recovery_checks_load_order_path_and_revision_before_one_undoable_edit() {
+        use crate::state::clip_document::Candidate;
+
+        let fixture = Fixture::new();
+        let state = AppState::new();
+        let path = fixture.0.join("song.ocp");
+        let source = "@project \"Song\"\n@clip take | sample: \"take.wav\"\n";
+        let recovered = source.replace("take.wav", "another.wav");
+        std::fs::write(&path, source).unwrap();
+        let request = {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                path.clone(),
+                Candidate::parse(source.into()).unwrap(),
+                false,
+            )
+            .unwrap();
+            let entry = write_copy(
+                &fixture.0,
+                Some(&path),
+                None,
+                &inner.session_id,
+                &recovered,
+                above_file(&path),
+            )
+            .unwrap();
+            restore_request(&inner, &fixture.0, Path::new(&entry.path)).unwrap()
+        };
+        let load = || Candidate::parse(restore_source(&request).unwrap()).unwrap();
+        let first = crate::commands::begin_project_load(&state);
+        let next = load();
+        let current = crate::commands::begin_project_load(&state);
+        assert!(commit_clip_recovery(&state, first, &request, next).is_err());
+
+        // Save As repoints the project without advancing the document revision.
+        state.lock_inner().file_path = Some(fixture.0.join("elsewhere.ocp"));
+        assert!(commit_clip_recovery(&state, current, &request, load()).is_err());
+        {
+            let mut inner = state.lock_inner();
+            inner.file_path = Some(path.clone());
+            assert_eq!(inner.revision, request.revision);
+            assert_eq!(inner.dsl_source, source);
+            assert!(!inner.dirty);
+            assert_eq!(inner.undo.total_levels(), 0);
+        }
+        let result = commit_clip_recovery(&state, current, &request, load()).unwrap();
+        assert_eq!(result.dsl_source, recovered);
+        assert!(result.dirty);
+        assert_eq!(result.restored_from.as_deref(), request.path.to_str());
+        let mut inner = state.lock_inner();
+        assert_eq!(inner.undo.applied_level(), 1);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, source);
+        drop(inner);
+
+        // Undo restores the original bytes under a distinct revision.
+        assert!(commit_clip_recovery(&state, current, &request, load()).is_err());
+        let mut inner = state.lock_inner();
+        assert_eq!(inner.undo.applied_level(), 0);
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, recovered);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+    }
+
+    #[test]
+    fn due_tick_and_backup_restore_exclude_preview_and_batch_content() {
+        let fixture = Fixture::new();
+        let (path, project, source) = fixture.project("preview");
+        let backup = crate::project_persist::backup_path(&path);
+        let mut inner = inner_for(&project, &source, &path);
+        let start = Instant::now();
+        inner.autosave_at = Some(start);
+        let check = |inner: &mut crate::state::AppStateInner| {
+            assert!(restore_request(inner, &fixture.0, &backup).is_err());
+            assert!(
+                tick(inner, &fixture.0, start + INTERVAL, 1)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(inner.autosave_at, Some(start));
+            assert!(
+                list_copies(&fixture.0, Some(&path), &inner.session_id)
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+        inner.preview = Some(crate::preview::PreviewSession {
+            base_project: project.clone(),
+            base_dsl: source.clone(),
+            proposal_project: project,
+            proposal_dsl: source,
+            subtree_dsl: String::new(),
+            side: crate::preview::PreviewSide::Proposal,
+            target_path: "project".into(),
+            highlight: crate::preview::PreviewHighlight::default(),
+            base_dirty: true,
+        });
+        check(&mut inner);
+        inner.preview = None;
+        inner
+            .begin_transaction("Edit".into(), "agent".into())
+            .unwrap();
+        check(&mut inner);
     }
 
     #[test]

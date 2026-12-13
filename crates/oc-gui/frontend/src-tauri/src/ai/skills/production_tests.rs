@@ -1,7 +1,7 @@
 //! Production examples stay executable at the typed tool boundary.
 
 use super::{curriculum, read};
-use crate::agent_tools::{audio_analysis::CompareArgs, audio_clip::AudioClipSetPlaybackArgs};
+use crate::agent_tools::audio_analysis::CompareArgs;
 use crate::tool_registry::arguments::ToolArguments;
 
 fn example(id: &str) -> serde_json::Value {
@@ -12,21 +12,18 @@ fn example(id: &str) -> serde_json::Value {
 
 #[test]
 fn the_loop_fit_example_uses_a_duration_ratio_without_changing_the_trim() {
-    let args = AudioClipSetPlaybackArgs::decode(&example("fit-loops-with-pitch-and-time"))
-        .expect("the taught request matches the production argument schema");
-    assert_eq!(args.clip_index, 0);
-    let update: crate::commands::AudioClipPlayback = args.playback.into();
-    assert_eq!(update.tempo_follow, Some(false));
-    assert_eq!(
-        update.stretch_mode,
-        Some(oc_dsl::ast::StretchMode::Percussive)
-    );
+    let exercise =
+        super::tests::authored_example(&read("fit-loops-with-pitch-and-time").unwrap().body);
+    let oc_dsl::authored::ClipContent::Sample(update) = &exercise.document.project.clips[0].content
+    else {
+        panic!("not a sample")
+    };
+    assert!(update.source_range.is_none());
     // Four source beats must occupy four destination beats, not the inverse.
     let source_seconds = 4.0 * 60.0 / 100.0;
     let target_seconds = 4.0 * 60.0 / 128.0;
     assert!((source_seconds * update.stretch.unwrap() - target_seconds).abs() < 1e-9);
-    assert!(update.stretch_to.is_none());
-    assert!(update.warp_markers.is_none());
+    assert!(update.warp.is_empty());
     assert!(update.pitch.is_none());
 }
 
@@ -117,46 +114,109 @@ fn every_skill_a_body_tells_the_model_to_read_is_bundled() {
 }
 
 #[test]
-fn taught_detector_routes_parse_into_distinct_silent_device_inputs() {
-    use oc_device_schema::{PortKind, find_device};
-    use oc_dsl::ast::RouteKind;
-
+fn detector_routes_target_a_real_device_input() {
     let skill = read("route-groups-and-returns").unwrap();
-    let routes: Vec<_> = skill
-        .body
-        .split('`')
-        .filter(|part| part.starts_with("route: "))
-        .collect();
-    assert_eq!(routes.len(), 2);
-    for route in routes {
-        let source = format!(
-            "@project\n  tempo: 120\n  time_signature: 4/4\n\n\
-             @track vocal | instrument: synth/lead\n\n\
-             @control_source env | from: track(vocal), attack: 5ms, release: 120ms\n\n\
-             @bus wet\n  routes: [master]\n  effects:\n    - compression: threshold=-24dB\n  {route}\n"
-        );
-        let project = oc_dsl::parse(&source).expect("the taught route parses");
-        oc_dsl::validate(&project).expect("the declared source and effect resolve");
-        let edge = &project.buses[0].input_routes[0];
-        let (source_name, port_kind) = match edge.kind {
-            RouteKind::Audio => ("vocal", PortKind::Audio),
-            RouteKind::Control => ("env", PortKind::Control),
-            RouteKind::Midi => unreachable!("the skill teaches audio and control keys only"),
-        };
-        assert_eq!(edge.source, source_name);
-        assert_eq!(edge.target, "compression");
+    let exercise = super::tests::authored_example(&skill.body);
+    assert!(
+        exercise.document.playback_gap.is_none(),
+        "{:?}",
+        exercise.document.playback_gap
+    );
+    let unsupported = exercise.source.replace("bass.fx(duck)", "bass.fx(absent)");
+    assert!(crate::state::clip_document::Candidate::parse(unsupported).is_err());
+}
+
+#[test]
+fn every_bundled_clip_exercise_is_a_complete_document() {
+    let mut count = 0;
+    for entry in super::list() {
+        let body = read(&entry.id).unwrap().body;
+        for (_, rest) in body.match_indices("```ocp\n").map(|(i, _)| (i, &body[i..])) {
+            super::tests::authored_example(rest);
+            count += 1;
+        }
+    }
+    assert!(count >= 8);
+}
+
+#[test]
+fn kit_pad_hits_and_named_outputs_are_different_operations() {
+    let kit = read("assemble-a-sampled-drum-kit").unwrap();
+    let main = super::tests::authored_example(&kit.body);
+    assert!(main.document.playback_gap.is_none());
+    let split = main
+        .source
+        .replace("@track", "  - drums.kick | routes: [master]\n@track");
+    let exercise = crate::state::clip_document::Candidate::parse(split).unwrap();
+    assert_eq!(
+        exercise.document.playback_gap.unwrap().code,
+        "not_yet_playable"
+    );
+}
+
+#[test]
+fn a_missing_send_destination_reports_the_original_location() {
+    let skill = read("write-mix-automation").unwrap();
+    let source = super::tests::authored_example(&skill.body).source;
+    let invalid = source.replace("routes: [room]", "routes: [unknown]");
+    let refusal = crate::state::clip_document::Candidate::parse(invalid.clone()).unwrap_err();
+    let span = refusal.span.unwrap();
+    assert!(invalid[span.start()..span.end()].contains("unknown"));
+}
+
+#[test]
+fn the_routing_example_keeps_the_kick_out_of_the_bass_sum() {
+    use crate::state::clip_document::Candidate;
+    use oc_device_schema::{PortKind, find_device};
+    use oc_dsl::{address::RouteEntry, authored::lowering::instance_key};
+
+    let exercise = super::tests::authored_example(&read("route-groups-and-returns").unwrap().body);
+    let score = &exercise.score;
+    let bus = |name: &str| score.buses.iter().find(|b| b.name == name).unwrap();
+    let mix = |name: &str| {
+        let key = instance_key("groove", name);
+        &score.tracks.iter().find(|t| t.name == key).unwrap().mix
+    };
+    let duck = &bus("bass").effects[0];
+    assert_eq!(duck.label.as_deref(), Some("duck"));
+    let device = find_device(duck.effect_type.device_id().unwrap()).unwrap();
+    for kind in [PortKind::Audio, PortKind::Control] {
         assert!(
-            find_device("compression")
-                .unwrap()
+            device
                 .ports
                 .iter()
-                .any(|port| port.kind == port_kind && !port.sums)
+                .any(|port| port.kind == kind && !port.sums)
         );
-
-        let unsupported = source
-            .replace("- compression:", "- gate:")
-            .replace("-> compression", "-> gate");
-        let gate_project = oc_dsl::parse(&unsupported).unwrap();
-        assert!(oc_dsl::validate(&gate_project).is_err());
     }
+
+    let kick = mix("kick");
+    let [direct, key] = kick.sends.as_slice() else {
+        panic!("expected only a master feed and a detector send")
+    };
+    assert_eq!(
+        bus(&direct.target).route_entries,
+        [RouteEntry::plain_name("master")]
+    );
+    assert_eq!(duck.sidechain_source.as_ref(), Some(&key.target));
+    let sink = kick.output.as_deref().unwrap();
+    assert!(bus(sink).mute);
+    assert_eq!(
+        bus(&key.target).route_entries,
+        [RouteEntry::plain_name(sink)]
+    );
+    assert_eq!(mix("bass").sends.len(), 1);
+    assert_eq!(mix("bass").sends[0].target, "bass");
+
+    let invalid = exercise.source.replace("sidechain1", "sidechain2");
+    assert_eq!(
+        Candidate::parse(invalid).unwrap_err().code,
+        "authored.sidechain_input"
+    );
+    let control = format!(
+        "{}\n@control_source env | from: clip(groove).kick.out(main)\n",
+        exercise.source
+    );
+    let document = Candidate::parse(control).unwrap().document;
+    let gap = document.playback_gap.unwrap();
+    assert_eq!(gap.form.as_deref(), Some("ClipControlTap"));
 }

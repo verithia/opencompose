@@ -601,12 +601,28 @@
   color: var(--text-secondary);
 }
 
+/* The group's overflow clips the global focus ring outside the summary. */
+.ai-step-group > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .ai-step-label {
+  display: grid;
   min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.ai-step-failed { color: var(--stop-red); }
+.ai-step-activities {
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ai-step-group > summary:focus-visible .ai-step-activities,
+.ai-step-group[open] .ai-step-activities { white-space: normal; }
 
 .ai-step-group > .ai-message {
   padding-left: 7px;

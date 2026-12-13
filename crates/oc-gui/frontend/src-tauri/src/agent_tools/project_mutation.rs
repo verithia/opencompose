@@ -27,6 +27,8 @@ typed_arguments! {
         pub path: String,
         /// Optional starter content; "starter" is the only template
         pub template: Option<String>,
+        /// Choose a strict clip document with true. Omitted selects the score workspace.
+        pub clips: Option<bool>,
     }
     /// Set the project tempo in BPM (20-999).
     pub struct SetTempoArgs => ProjectSetTempo {
@@ -42,6 +44,8 @@ typed_arguments! {
     pub struct ProjectOpenArgs => ProjectOpen {
         /// Absolute path to an .ocp file
         pub path: String,
+        /// Choose the strict clip reader with true. Omitted selects the score workspace.
+        pub clips: Option<bool>,
     }
     /// Save the project. Omit path to save to the current file.
     pub struct ProjectSaveArgs => ProjectSave {
@@ -61,7 +65,7 @@ typed_arguments! {
         pub path: String,
         /// Complete replacement DSL
         pub dsl: String,
-        /// Optional optimistic-concurrency guard; defaults to current DSL
+        /// Full project_dsl text. Required with expected_revision for clip documents.
         pub expected_dsl: Option<String>,
     }
 }

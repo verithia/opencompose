@@ -450,6 +450,12 @@ fn route(app: &AppHandle, request: &Request, token: &str) -> (u16, String) {
         }
         return handle_ai_turn(app, &request.body);
     }
+    if request.method == "GET" && path == "/ai/tools" && authorized(&request.headers, token) {
+        return (
+            200,
+            panel_tools_body_for(&request.path, state(app).lock_inner().authored.is_some()),
+        );
+    }
     route_with(
         request,
         token,
@@ -519,6 +525,10 @@ where
 /// `?toolsets=a,b` narrows to those sets; no query keeps the whole surface,
 /// the same default the panel's own call has.
 fn panel_tools_body(path: &str) -> String {
+    panel_tools_body_for(path, false)
+}
+
+fn panel_tools_body_for(path: &str, clips: bool) -> String {
     let selection = path.split_once('?').and_then(|(_, query)| {
         let raw = query.split('&').find_map(|pair| {
             let (key, value) = pair.split_once('=')?;
@@ -531,7 +541,8 @@ fn panel_tools_body(path: &str) -> String {
                 .collect::<Vec<_>>(),
         )
     });
-    json!({ "tools": crate::tool_registry::panel_tools_for(selection.as_deref()) }).to_string()
+    json!({ "tools":crate::agent_tools::clips::panel_tools(selection.as_deref(),clips) })
+        .to_string()
 }
 
 /// `POST /ai/complete`: one provider turn through the same encoder the panel
@@ -892,6 +903,10 @@ async fn complete_turn(
         let (mut turn, _notices) =
             crate::ai::request_from_wire(&entry, outbound.clone(), request.tools, None)
                 .map_err(|error| AiError::new("request", error.message))?;
+        if app.is_some_and(|app| state(app).lock_inner().authored.is_some()) {
+            turn.tools
+                .retain(|tool| crate::agent_tools::clips::offers(&tool.name));
+        }
         if let Some(max_tokens) = request.max_tokens {
             turn.max_tokens = max_tokens;
         }
@@ -1261,38 +1276,40 @@ pub fn transaction_begin(
     owner: &str,
 ) -> Result<Value, String> {
     let label = label.unwrap_or_else(|| "agent transaction".to_string());
-    let revision = state.begin_transaction(label.clone(), owner.to_string())?;
+    let snapshot = state.begin_owned_transaction(label.clone(), owner.to_string())?;
     Ok(json!({
         "active": true,
         "label": label,
         "owner": owner,
-        "revision": revision,
+        "revision": snapshot.revision,
+        "content_epoch": snapshot.content_epoch,
     }))
 }
 
 pub fn transaction_commit(state: &AppState, owner: &str) -> Result<Value, String> {
     guard_batch_owner(state, owner)?;
-    let (label, revision) = state.commit_transaction()?;
-    let inner = state.lock_inner();
+    let (label, snapshot, publish) = state.commit_owned_transaction(Some(owner))?;
     Ok(json!({
         "committed": true,
+        "publish":publish,
         "label": label,
-        "revision": revision,
-        "dirty": inner.dirty,
-        "track_count": inner.project.tracks.len(),
+        "revision": snapshot.revision,
+        "content_epoch": snapshot.content_epoch,
+        "dirty": snapshot.dirty,
+        "track_count": snapshot.track_count,
     }))
 }
 
 pub fn transaction_rollback(state: &AppState, owner: &str) -> Result<Value, String> {
     guard_batch_owner(state, owner)?;
-    let (label, revision) = state.rollback_transaction()?;
-    let inner = state.lock_inner();
+    let (label, snapshot) = state.rollback_owned_transaction(Some(owner))?;
     Ok(json!({
         "rolled_back": true,
         "label": label,
-        "revision": revision,
-        "dirty": inner.dirty,
-        "track_count": inner.project.tracks.len(),
+        "revision": snapshot.revision,
+        "content_epoch": snapshot.content_epoch,
+        "dirty": snapshot.dirty,
+        "track_count": snapshot.track_count,
     }))
 }
 
@@ -1422,6 +1439,7 @@ pub fn dispatch(
         args,
         caller,
         DispatchOptions {
+            toolsets: None,
             install_policy: InstallPolicy::External,
             attach_changes: false,
             reply_projection: ReplyProjection::Snapshot,
@@ -1437,6 +1455,7 @@ pub(crate) fn dispatch_panel(
     tool: &str,
     args: &Value,
     caller: &str,
+    toolsets: Option<&[String]>,
 ) -> Result<crate::ai::agent_loop::Dispatched, String> {
     dispatch_with_policy(
         app,
@@ -1444,6 +1463,7 @@ pub(crate) fn dispatch_panel(
         args,
         caller,
         DispatchOptions {
+            toolsets,
             install_policy: InstallPolicy::Panel,
             attach_changes: true,
             reply_projection: ReplyProjection::AgentReceipt,
@@ -1535,7 +1555,7 @@ fn dispatch_with_policy(
     tool: &str,
     args: &Value,
     caller: &str,
-    options: DispatchOptions,
+    options: DispatchOptions<'_>,
 ) -> Result<crate::ai::agent_loop::Dispatched, ToolError> {
     let tool = tool.replace('.', "_");
     let state = state(app);
@@ -1551,6 +1571,9 @@ fn dispatch_with_policy(
         options.reply_projection,
     )?;
     drop(acting);
+    if tool == "read_skill" && state.lock_inner().authored.is_some() {
+        crate::agent_tools::reference::scope_clip_skill(&mut result, options.toolsets);
+    }
     let published = published_revision(&result);
     let changes = tool_changes(&state, baseline.as_ref(), published);
     // A call that published a document leaves the project file stale, and the
@@ -1610,7 +1633,18 @@ fn guard_mutation(state: &AppState, tool: &str, args: &Value, caller: &str) -> R
     }
     let revision = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
         .map_err(|error| error.to_string())?;
-    state.lock_inner().check_revision(revision.expected())
+    let inner = state.lock_inner();
+    if inner.authored.is_some()
+        && matches!(
+            id,
+            ToolId::ProjectEdit | ToolId::ClipOperation | ToolId::Undo | ToolId::Redo
+        )
+    {
+        // The clip adapter checks the revision while committing and returns
+        // the expected, actual and targeted identities in its refusal.
+        return Ok(());
+    }
+    inner.check_revision(revision.expected())
 }
 
 /// The read-only skill tools answer from the loader alone. `/call`, `/mcp` and
@@ -2888,6 +2922,25 @@ fn conversation_audio_source(
     Ok((path, false))
 }
 
+fn open_clip(
+    app: &AppHandle,
+    id: ToolId,
+    args: &Value,
+    path: String,
+    create: bool,
+) -> Result<Value, ToolError> {
+    let expected = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
+        .map_err(|e| e.to_string())?
+        .expected()
+        .ok_or("Clip projects require expected_revision")?;
+    to_value(block_on(commands::clip_project(
+        path,
+        create,
+        expected,
+        app.clone(),
+    ))?)
+}
+
 fn dispatch_tool(
     app: &AppHandle,
     tool: &str,
@@ -2897,7 +2950,11 @@ fn dispatch_tool(
     reply_projection: ReplyProjection,
 ) -> Result<Value, ToolError> {
     let id = ToolId::parse(tool).ok_or_else(|| format!("unknown tool '{tool}'"))?;
+    if let Some(result) = crate::agent_tools::clips::dispatch(&state(app), id, args, caller) {
+        return Ok(result);
+    }
     match id {
+        ToolId::ClipOperation => Err("Open a clip project first.".into()),
         ToolId::ListSkills | ToolId::ReadSkill => dispatch_skill(id, args)
             .ok_or_else(|| format!("No reference handler for '{}'", id.name()))?
             .map_err(ToolError::from),
@@ -3112,6 +3169,12 @@ fn dispatch_tool(
             let request = crate::agent_tools::project_mutation::ProjectNewArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             crate::agent_tools::project_mutation::validate_new_project_path(&request.path)?;
+            if request.clips == Some(true) {
+                if request.template.is_some() {
+                    return Err("Clip projects require an empty starting document.".into());
+                }
+                return open_clip(app, id, args, request.path, true);
+            }
             to_value(
                 block_on(commands::new_project_at(
                     request.path,
@@ -3125,6 +3188,9 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::project_mutation::ProjectOpenArgs::decode(args)
                 .map_err(|error| error.to_string())?;
+            if request.clips == Some(true) {
+                return open_clip(app, id, args, request.path, false);
+            }
             to_value(
                 block_on(commands::open_file(request.path, app.clone()))
                     .map_err(ToolError::from)?,
@@ -5437,7 +5503,7 @@ providers:
         keys.sort_unstable();
         assert_eq!(keys, ["body", "id", "title", "tools", "version"]);
         assert!(read["body"].as_str().unwrap().contains("subtree"));
-        assert_eq!(read["tools"][0], "project_extract");
+        assert_eq!(read["tools"][0], "project_get");
         assert!(
             dispatch_skill(ToolId::ReadSkill, &json!({}))
                 .unwrap()
@@ -6041,6 +6107,7 @@ providers:
             "buses_mix",
             "buses_remove",
             "buses_routes",
+            "clip_operation",
             "content_libraries",
             "content_library_register",
             "content_library_remove",

@@ -3,7 +3,7 @@ id: measure-and-compare
 title: Measure and compare
 when: You changed a mix or a sound and need evidence that it moved in the intended direction.
 category: analysis
-version: 10
+version: 11
 tools: [render_range, audition_clip_source, audition_range, audio_analyze, audio_compare, analyze_notes, tracks_list]
 ---
 Pick one musical decision; keep the render window, rate, track subset and tail allowance identical.
@@ -11,10 +11,10 @@ For a keyed bus, use render_range with bus and omit tracks so its detector keeps
 Hear that saved bus path with audition_clip_source before comparing the complete mix.
 Use distinct absolute WAV paths in an existing folder for `before` and `after`.
 
-1. render_range({path: before, start_bar: 9, end_bar: 17})
-2. audio_analyze({path: before}) to retain the baseline.
-3. Make one bounded edit and render the same window to `after`.
-4. audio_compare({reference: before, candidate: after})
+1. render_range({path: before, start_bar: 9, end_bar: 17}) and audio_analyze({path: before}).
+2. Make one bounded edit and render the same window to `after`. Retain both returned paths, revisions and bounds.
+3. Check pre_encode for clipping and inspect silence, disconnected sends and muted placements before comparing.
+4. audio_compare({reference: before, candidate: after, duration: 4, listen: true, listening_only: true})
 
 Before editing, name a specific audible fault and its time, the suspected cause and the expected change; report uncertainty if no fault is identifiable.
 Read authored notes directly. analyze_notes estimates external pitch and timing; it is not authoritative MIDI and its default search starts at 65 Hz.

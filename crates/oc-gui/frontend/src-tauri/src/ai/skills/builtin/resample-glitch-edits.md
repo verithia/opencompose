@@ -3,7 +3,7 @@ id: resample-glitch-edits
 title: Resample and sequence glitch edits
 when: Turn a print into glitch edits, IDM or deconstructed club fragments, or shape continuous noise into rhythmic pulses.
 category: production
-version: 4
+version: 5
 tools: [project_extract, edit_subtree, project_validate, audition_range, render_range, tracks_list, audio_analyze, audio_compare]
 ---
 Pick a gesture that should remain recognizable: an attack, pitched answer, vowel or noisy decay. Keep the dry source and
@@ -29,8 +29,8 @@ ticks, move the cut or adjust its fade before dulling the entire source.
 ## Give the edits a larger rhythm
 Keep one downbeat or backbeat recognizable while a short burst changes subdivision or pitch. Answer a sustained texture
 with a clipped gesture, then leave a gap that makes the next attack matter. For a continuous noise source, shape
-gain_envelope pulses around the groove instead of adding more hits. Use ramps that remove clicks without softening the
-intended accent; keep warp and pitch fixed during this comparison. Compare the burst version with dense edits across the
+volume pulses on a dedicated bus with a placed automation clip. Source gain envelopes prevent playback. Use ramps
+to remove clicks without softening the accent. Keep pitch fixed. Compare the burst version with dense edits across the
 whole phrase and keep the clearer intended contrast.
 
 ## Hear the phrase, not only the slice
@@ -39,10 +39,7 @@ listening_only: true for matched listening of corresponding short passages. Hear
 competing part, and in the full groove over two repeats. If the edit loses its anchor, reduce one burst or restore a gap
 before adding another layer.
 
-For note-owned stepped tuning on `builtin.open_synth`, write `pitch_curve="0:0,0.125:700,0.25:-500,1:0"
-pitch_curve_mode="step"`. Points use quarters:cents, hold their value to the next point, and target one voice without
-changing its original key. Use at most 1024 ordered points, -9600..9600 cents, and an optional `pitch_curve_horizon` up
-to 256 quarters when a release tail needs later updates. Do not add `pitch_curve_tension` in step mode. For a granular
-source, active grains follow these updates only when its prepared patch selects `pitch_mode: "follow"`; the default
-samples pitch at spawn. Render and listen to the transition, including its tail, rather than assuming a score mutation
-proves the sound.
+For stepped tuning compare a retriggered phrase with separate pitched sample definitions.
+Try a base pitch, a fifth up, a fourth down, then a return to the original pitch.
+Keep the onset grid fixed. Place the variants independently and check each attack and release.
+Per-note expression curves can prevent playback. Use an approved print when continuous pitch motion matters.

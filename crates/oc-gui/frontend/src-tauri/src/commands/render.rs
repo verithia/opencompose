@@ -16,8 +16,11 @@ use oc_host::clap_instance::ClapInstance;
 
 use crate::state::AppState;
 
+mod range_files;
+
 use super::audition_scratch::ScratchRender;
 use super::plugin_host::{collect_plugin_render_warnings, ensure_clap_instances_ready};
+use range_files::RangeFiles;
 
 // ============================================================================
 // Audio / Transport
@@ -311,6 +314,7 @@ fn fork_offline_plugin_instances_with_cancel(
     state: &AppState,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<OfflinePluginSnapshot, String> {
+    state.lock_inner().require_playback()?;
     let native_job = state.native_jobs.register(cancel)?;
     let warnings = ensure_clap_instances_ready(state);
     if !warnings.is_empty() {
@@ -318,6 +322,7 @@ fn fork_offline_plugin_instances_with_cancel(
     }
     let (mut snapshot, plans) = {
         let inner = state.lock_inner();
+        inner.require_playback()?;
         let warnings = collect_plugin_render_warnings(&inner.project);
         if !warnings.is_empty() {
             return Err(warnings.join("; "));
@@ -1361,6 +1366,8 @@ pub struct RangeRequest {
 
 #[derive(Debug, Serialize)]
 pub struct RangeRenderResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_evidence: Option<ClipEvidence>,
     pub path: String,
     pub start_s: f64,
     pub end_s: f64,
@@ -1379,6 +1386,17 @@ pub struct RangeRenderResult {
     pub window: Option<&'static str>,
     /// The bus whose return this file contains, when one was requested.
     pub bus: Option<String>,
+}
+
+/// Binds an excerpt to the working document that actually rendered it.
+/// The original output and the conversation's compressed copy may differ.
+#[derive(Debug, Serialize)]
+pub struct ClipEvidence {
+    revision: u64,
+    content_epoch: u64,
+    provisional: bool,
+    dsl_sha: String,
+    output_sha256: Option<String>,
 }
 
 /// Resolve a seconds pair or a notated bar pair (`end_bar` exclusive) through
@@ -1414,7 +1432,9 @@ pub fn render_range(
     request: RangeRequest,
     state: &AppState,
 ) -> Result<RangeRenderResult, String> {
-    render_window(Some(output_path), request, None, state).map(|(result, _, _)| result)
+    Ok(stage_window(Some(output_path), request, None, state)?
+        .publish(false)?
+        .rendered)
 }
 
 /// The agent-facing range render: the narrow-window guard runs before the
@@ -1433,10 +1453,10 @@ pub fn render_range_for_agent(
     };
     state.window_guard().admit(revision, window_s, bar_s)?;
     match bus.as_deref() {
-        Some(bus) => {
-            render_window(Some(output_path), request, Some(bus), state).map(|(result, _, _)| result)
-        }
         None => render_range(output_path, request, state),
+        Some(bus) => Ok(stage_window(Some(output_path), request, Some(bus), state)?
+            .publish(false)?
+            .rendered),
     }
 }
 
@@ -1452,14 +1472,87 @@ fn bar_seconds(project: &ast::Project) -> Option<f64> {
     (end > start).then_some(end - start)
 }
 
-/// The one range renderer both tools share: writes the master (and stems) and
-/// returns the mix samples so an inline listening clip need not re-read them.
-fn render_window(
+enum RangeOutput {
+    Files(RangeFiles),
+    Scratch(ScratchRender),
+}
+
+struct StagedWindow<'a> {
+    state: &'a AppState,
+    rendered: RangeRenderResult,
+    samples: Vec<f32>,
+    output: RangeOutput,
+    grid: crate::render_grid::RenderGrid,
+    revision: u64,
+    epoch: u64,
+    cache: RenderCache,
+    _render_guard: std::sync::MutexGuard<'a, ()>,
+    native_job: crate::native_jobs::NativeJobGuard,
+}
+
+#[derive(Debug)]
+struct PublishedWindow {
+    rendered: RangeRenderResult,
+    source_render: Option<String>,
+    source_render_unavailable: bool,
+}
+
+impl StagedWindow<'_> {
+    fn publish(mut self, archive_handoff: bool) -> Result<PublishedWindow, String> {
+        // Prepare the immutable archive copy before the same commit decision
+        // as the explicit output. An implicit audition already owns its copy.
+        let source = if archive_handoff && matches!(self.output, RangeOutput::Files(_)) {
+            stage_audition_source(&self.samples, self.rendered.sample_rate, &self.grid).map(Some)
+        } else {
+            Ok(None)
+        };
+
+        let inner = self.state.lock_inner();
+        if self.native_job.cancel_token().is_cancelled() {
+            return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
+        }
+        if inner.revision != self.revision || inner.content_epoch != self.epoch {
+            return Err("The project changed during rendering. Render the new revision.".into());
+        }
+        let retained = match self.output {
+            RangeOutput::Scratch(scratch) => {
+                let path = scratch.publish(archive_handoff)?;
+                self.rendered.path = path.display().to_string();
+                Ok(archive_handoff.then_some(path))
+            }
+            RangeOutput::Files(ref mut files) => {
+                files.publish()?;
+                source.and_then(|source| source.map(|scratch| scratch.publish(true)).transpose())
+            }
+        };
+        drop(inner);
+        if !self.cache.is_dirty() || self.cache.has_bounded_range() {
+            self.state
+                .store_range_cache(self.epoch, self.rendered.sample_rate, self.cache);
+        }
+        let (source_render, source_render_unavailable) = match retained {
+            Ok(path) => (path.map(|path| path.display().to_string()), false),
+            Err(error) => {
+                log::warn!("audition source handoff unavailable: {error}");
+                (None, true)
+            }
+        };
+        Ok(PublishedWindow {
+            rendered: self.rendered,
+            source_render,
+            source_render_unavailable,
+        })
+    }
+}
+
+/// Render, encode and fingerprint the mix and stems without holding the
+/// document lock. An audition also prepares its inline clip before publishing.
+fn stage_window<'a>(
     output_path: Option<String>,
     request: RangeRequest,
     bus: Option<&str>,
-    state: &AppState,
-) -> Result<(RangeRenderResult, Vec<f32>, Option<ScratchRender>), String> {
+    state: &'a AppState,
+) -> Result<StagedWindow<'a>, String> {
     if let (Some(start), Some(end)) = (request.start_s, request.end_s)
         && (!start.is_finite() || !end.is_finite() || start < 0.0)
     {
@@ -1487,7 +1580,17 @@ fn render_window(
 
     let plugins = fork_offline_plugin_instances(state)?;
     let cancel = plugins.native_job.cancel_token();
-    let (project, sample_rate, soundfont_path, resource_root, mut instances, epoch, start, end) = {
+    let (
+        project,
+        sample_rate,
+        soundfont_path,
+        resource_root,
+        mut instances,
+        epoch,
+        mut evidence,
+        start,
+        end,
+    ) = {
         let inner = state.lock_inner();
         plugins.validate(&inner)?;
         if let Some(tracks) = &request.tracks {
@@ -1515,6 +1618,13 @@ fn render_window(
             resource_root,
             instances,
             inner.content_epoch,
+            inner.authored.as_ref().map(|_| ClipEvidence {
+                revision: inner.revision,
+                content_epoch: inner.content_epoch,
+                provisional: inner.transaction.is_some(),
+                dsl_sha: crate::ai::sessions::dsl_digest(&inner.dsl_source),
+                output_sha256: None,
+            }),
             start,
             end,
         )
@@ -1536,7 +1646,7 @@ fn render_window(
     }
     let tracks = request.tracks.clone();
 
-    let _render_guard = state.lock_range_render();
+    let render_guard = state.lock_range_render();
     let mut export_spec = EncodeSpec::for_project(&project, sample_rate);
     if request.float_wav {
         export_spec.container = ast::ExportContainer::Wav;
@@ -1597,14 +1707,27 @@ fn render_window(
         None => None,
     };
     cache.clear_render_controls();
-    let scratch = scratch_bytes.map(ScratchRender::reserve).transpose()?;
-    let output = output_path
-        .as_deref()
-        .map(Path::new)
-        .or_else(|| scratch.as_ref().map(ScratchRender::path))
-        .ok_or("Missing range output path")?;
+    let grid = crate::render_grid::RenderGrid::from_project(&project);
+    let (mut destination, staged) = match (output_path.as_deref(), scratch_bytes) {
+        (Some(path), None) => {
+            let mut files = RangeFiles::new(Path::new(path))?;
+            let staged = files.stage(Path::new(path));
+            (RangeOutput::Files(files), staged)
+        }
+        (None, Some(bytes)) => {
+            let scratch = ScratchRender::reserve(bytes)?;
+            let staged = scratch.path().to_owned();
+            (RangeOutput::Scratch(scratch), staged)
+        }
+        _ => return Err("Missing range output path".into()),
+    };
+    let output = output_path.as_deref().map(Path::new).unwrap_or(&staged);
     let audio = tapped.as_deref().unwrap_or(&rendered.audio);
-    let pre_encode = oc_engine::encode::encode_to_file(output, &export_spec, audio)?.into();
+    let pre_encode = oc_engine::encode::encode_to_file(&staged, &export_spec, audio)?.into();
+    crate::render_grid::write(&staged, &grid);
+    if let Some(captured) = &mut evidence {
+        captured.output_sha256 = crate::project_data::content_sha256(&staged);
+    }
 
     let mut stem_files = Vec::new();
     for (index, name, buffer) in &rendered.stems {
@@ -1619,7 +1742,16 @@ fn render_window(
                 .unwrap_or("stem"),
         ));
         stem_spec.container = ast::ExportContainer::Wav;
-        let pre_encode = oc_engine::encode::encode_to_file(&path, &stem_spec, buffer)?.into();
+        if cancel.is_cancelled() {
+            return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
+        }
+        let RangeOutput::Files(files) = &mut destination else {
+            return Err("Stems require an explicit output path".into());
+        };
+        let staged_stem = files.stage(&path);
+        let pre_encode =
+            oc_engine::encode::encode_to_file(&staged_stem, &stem_spec, buffer)?.into();
+        crate::render_grid::write(&staged_stem, &grid);
         stem_files.push(RangeStemFile {
             track_index: *index,
             name: name.clone(),
@@ -1630,19 +1762,10 @@ fn render_window(
             pre_encode,
         });
     }
-    // The analysis grid follows the WAV: `analyze_notes` gets a path, not the
-    // project that produced it.
-    let grid = crate::render_grid::RenderGrid::from_project(&project);
-    crate::render_grid::write(output, &grid);
-    for stem in &stem_files {
-        crate::render_grid::write(std::path::Path::new(&stem.path), &grid);
-    }
-    if !cache.is_dirty() || cache.has_bounded_range() {
-        state.store_range_cache(epoch, sample_rate, cache);
-    }
-
-    Ok((
-        RangeRenderResult {
+    Ok(StagedWindow {
+        state,
+        rendered: RangeRenderResult {
+            clip_evidence: evidence,
             path: output.display().to_string(),
             start_s: start_sample as f64 / f64::from(sample_rate),
             end_s: end_sample as f64 / f64::from(sample_rate),
@@ -1663,9 +1786,15 @@ fn render_window(
             }),
             bus: tapped_bus.map(str::to_owned),
         },
-        rendered.audio,
-        scratch,
-    ))
+        samples: rendered.audio,
+        output: destination,
+        grid,
+        revision: plugins.revision,
+        epoch,
+        cache,
+        _render_guard: render_guard,
+        native_job: plugins.native_job,
+    })
 }
 
 // ============================================================================
@@ -1694,6 +1823,8 @@ pub struct AuditionAudio {
 
 #[derive(Debug, Serialize)]
 pub struct AuditionRangeResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_evidence: Option<ClipEvidence>,
     pub path: String,
     /// Immutable full-rate source reserved for the conversation archive.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1740,31 +1871,23 @@ fn audition_range_with_handoff(
     archive_handoff: bool,
 ) -> Result<AuditionRangeResult, String> {
     request.stems = false;
-    let (mut rendered, samples, scratch) = render_window(output_path, request, None, state)?;
+    let staged = stage_window(output_path, request, None, state)?;
     // A provider that takes one channel cannot hear a stereo clip, so the
     // request is narrowed to what the surface accepts and the result says so.
-    let (clip, channels, truncated) =
-        audition_clip(&samples, rendered.sample_rate, channel, target_rate)?;
+    let (clip, channels, truncated) = audition_clip(
+        &staged.samples,
+        staged.rendered.sample_rate,
+        channel,
+        target_rate,
+    )?;
     let bytes = oc_engine::wav::pcm_wav_bytes(&clip, target_rate, channels)?;
-    let implicit = scratch.is_some();
-    if let Some(scratch) = scratch {
-        rendered.path = scratch.publish(archive_handoff)?.display().to_string();
-    }
-    let retained = if !archive_handoff {
-        Ok(None)
-    } else if implicit {
-        Ok(Some(PathBuf::from(&rendered.path)))
-    } else {
-        retain_audition_source(&samples, rendered.sample_rate, Path::new(&rendered.path)).map(Some)
-    };
-    let (source_render, source_render_unavailable) = match retained {
-        Ok(path) => (path.map(|path| path.display().to_string()), false),
-        Err(error) => {
-            log::warn!("audition source handoff unavailable: {error}");
-            (None, true)
-        }
-    };
+    let PublishedWindow {
+        rendered,
+        source_render,
+        source_render_unavailable,
+    } = staged.publish(archive_handoff)?;
     Ok(AuditionRangeResult {
+        clip_evidence: rendered.clip_evidence,
         path: rendered.path,
         source_render,
         source_render_unavailable,
@@ -1786,11 +1909,11 @@ fn audition_range_with_handoff(
     })
 }
 
-fn retain_audition_source(
+fn stage_audition_source(
     samples: &[f32],
     sample_rate: u32,
-    output: &Path,
-) -> Result<PathBuf, String> {
+    grid: &crate::render_grid::RenderGrid,
+) -> Result<ScratchRender, String> {
     let bytes = u64::try_from(samples.len())
         .ok()
         .and_then(|count| count.checked_mul(4))
@@ -1798,10 +1921,8 @@ fn retain_audition_source(
         .ok_or("Audition source exceeds its storage bound")?;
     let scratch = ScratchRender::reserve(bytes)?;
     oc_engine::wav::write_stereo_f32_wav(scratch.path(), samples, sample_rate)?;
-    if let Some(grid) = crate::render_grid::read(output) {
-        crate::render_grid::write(scratch.path(), &grid);
-    }
-    scratch.publish(true)
+    crate::render_grid::write(scratch.path(), grid);
+    Ok(scratch)
 }
 
 #[derive(Debug, Serialize)]

@@ -8,8 +8,11 @@ panel additionally applies its exclusion policy; the range render, audition,
 analysis, compare, transaction and plugin program/state tools are enabled in
 the panel.
 
-The MCP catalog has 127 tools. The panel enables 99 of them and adds its local
-`edit_subtree`, `plan_update` and `ask_user` tools, for 102 panel tools.
+The registry defines 129 MCP tools. The panel enables 101 of them and adds its
+local `edit_subtree`, `plan_update` and `ask_user` tools. Tool sets and the
+active workspace narrow that maximum of 104. See the [clip workflow](agent-surface.md#clip-projects)
+for the clip editor's available operations. The score examples below use the
+ordinary score workspace.
 
 Use `effects_set_bypass` for a reversible comparison of an existing insert.
 Read its original bypass state and chain index with `project_extract`. Pass
@@ -696,6 +699,27 @@ have different sample rates or different frame counts. Passing
 to the reference rate, compare the aligned overlap) and records a warning.
 
 ## 4. Transactions — one revision, one undo entry
+
+A clip project groups panel edits by user instruction. When a steering message
+arrives, the loop commits the preceding batch and saves the file before
+recording the message and its history position. The running turn continues
+and its next edit opens a fresh batch. A failed save is reported and the new
+instruction has no rewind position. A rewind checks both the position and the
+exact source captured for that message before cutting the conversation.
+
+During a clip transaction, `content_epoch` changes for each working edit.
+Pass it as `expected_content_epoch` to `clip_operation` along with the base
+`expected_revision`. Approval of a local replacement is tied to the captured
+source, revision, epoch and transaction. A declined, invalid or stale proposal
+does not create an undo step. An empty clip batch leaves a dirty user file
+alone. Opening a different project requires closing the current transaction.
+
+Range results from a clip project carry `clip_evidence` with the source digest,
+revision, epoch, provisional flag and original file digest when available.
+The transcript may also retain a compressed copy. Compare `pre_encode` peaks,
+clipping, duration and the actual audio over matching windows. A null peak
+indicates silence. An unavailable or truncated audition cannot establish what
+the full mix sounded like.
 
 `transaction_begin` snapshots the project, DSL text, dirty flag, file path and
 undo mark, and returns the base revision. `transaction_commit` keeps the batch,

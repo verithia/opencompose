@@ -42,6 +42,7 @@ use crate::midi_live::MidiLive;
 // ============================================================================
 
 mod automation_history;
+pub(crate) mod clip_document;
 mod history_journal;
 mod undo_gestures;
 pub(crate) use history_journal::JournalHome;
@@ -98,6 +99,9 @@ pub(crate) fn entry_changes(
     inverse: &[u8],
     properties: &oc_dsl::ast::ProjectProperties,
 ) -> oc_dsl::change::ChangeSet {
+    if let Some(changes) = clip_document::entry_changes(forward, inverse) {
+        return changes;
+    }
     match (
         compressed::decode_patch(forward),
         compressed::decode_patch(inverse),
@@ -678,6 +682,11 @@ impl UndoStack {
             .collect::<Result<Vec<_>, _>>()?;
         diff::apply_patches(project, &patches)
             .map_err(|reason| format!("could not restore history: {reason}"))?;
+        self.move_cursor(level);
+        Ok(self.undo.last().map(|entry| entry.tag.clone()))
+    }
+
+    fn move_cursor(&mut self, level: usize) {
         while self.undo.len() > level {
             let entry = self.undo.pop().expect("history length was checked");
             self.redo.push(UndoEntry {
@@ -697,7 +706,6 @@ impl UndoStack {
         self.merge_base = None;
         self.invalidate_gestures();
         self.dirty = true;
-        Ok(self.undo.last().map(|entry| entry.tag.clone()))
     }
 
     /// Ordered history of the in-memory window: applied entries oldest first,
@@ -1077,6 +1085,31 @@ pub struct RangeCacheEntry {
     pub cache: RenderCache,
 }
 
+/// Facts captured under the same lock as the transaction transition.
+pub(crate) struct TransactionSnapshot {
+    pub revision: u64,
+    pub content_epoch: u64,
+    pub dirty: bool,
+    pub track_count: usize,
+}
+
+impl AppStateInner {
+    pub(crate) fn track_count(&self) -> usize {
+        self.authored
+            .as_ref()
+            .map_or(self.project.tracks.len(), |d| d.project.tracks.len())
+    }
+
+    fn transaction_snapshot(&self) -> TransactionSnapshot {
+        TransactionSnapshot {
+            revision: self.revision,
+            content_epoch: self.content_epoch,
+            dirty: self.dirty,
+            track_count: self.track_count(),
+        }
+    }
+}
+
 impl AppState {
     /// Lock the inner state, recovering from mutex poisoning.
     pub fn lock_inner(&self) -> MutexGuard<'_, AppStateInner> {
@@ -1188,8 +1221,22 @@ impl AppState {
     }
 
     /// Open a batch and keep its pre-transaction render aside for a rollback.
+    #[cfg(test)]
     pub fn begin_transaction(&self, label: String, owner: String) -> Result<u64, String> {
-        let base = self.lock_inner().begin_transaction(label, owner)?;
+        self.begin_owned_transaction(label, owner)
+            .map(|snapshot| snapshot.revision)
+    }
+
+    pub(crate) fn begin_owned_transaction(
+        &self,
+        label: String,
+        owner: String,
+    ) -> Result<TransactionSnapshot, String> {
+        let base = {
+            let mut inner = self.lock_inner();
+            inner.begin_transaction(label, owner)?;
+            inner.transaction_snapshot()
+        };
         let current = self.lock_range_cache().take();
         *self.lock_range_cache_hold() = current;
         Ok(base)
@@ -1204,20 +1251,53 @@ impl AppState {
     }
 
     /// Close a batch, publishing it; the pre-transaction render is now stale.
+    #[cfg(test)]
     pub fn commit_transaction(&self) -> Result<(String, u64), String> {
+        self.commit_owned_transaction(None)
+            .map(|(label, snapshot, _)| (label, snapshot.revision))
+    }
+    pub(crate) fn commit_owned_transaction(
+        &self,
+        owner: Option<&str>,
+    ) -> Result<(String, TransactionSnapshot, bool), String> {
         let committed = {
             let mut inner = self.lock_inner();
-            let committed = inner.commit_transaction()?;
+            let batch = inner.transaction.as_ref().ok_or("no active transaction")?;
+            if owner.is_some_and(|owner| owner != batch.owner) {
+                return Err("The transaction owner changed".into());
+            }
+            let publish = inner.authored.is_none() || batch.changed;
+            let (label, _) = inner.commit_transaction()?;
             inner.sync_history();
-            committed
+            (label, inner.transaction_snapshot(), publish)
         };
         *self.lock_range_cache_hold() = None;
         Ok(committed)
     }
 
     /// Restore the pre-transaction project and its render.
+    #[cfg(test)]
     pub fn rollback_transaction(&self) -> Result<(String, u64), String> {
-        let rolled_back = self.lock_inner().rollback_transaction()?;
+        self.rollback_owned_transaction(None)
+            .map(|(label, snapshot)| (label, snapshot.revision))
+    }
+    pub(crate) fn rollback_owned_transaction(
+        &self,
+        owner: Option<&str>,
+    ) -> Result<(String, TransactionSnapshot), String> {
+        let rolled_back = {
+            let mut inner = self.lock_inner();
+            if let Some(owner) = owner
+                && inner
+                    .transaction
+                    .as_ref()
+                    .is_none_or(|batch| batch.owner != owner)
+            {
+                return Err("The transaction owner changed".into());
+            }
+            let (label, _) = inner.rollback_transaction()?;
+            (label, inner.transaction_snapshot())
+        };
         let held = self.lock_range_cache_hold().take();
         *self.lock_range_cache() = held;
         Ok(rolled_back)
@@ -1242,6 +1322,7 @@ pub enum WorkspaceChoice {
 }
 
 pub struct AppStateInner {
+    pub authored: Option<clip_document::ClipDocument>,
     pub project: Project,
     pub dsl_source: String,
     pub file_path: Option<PathBuf>,
@@ -1359,6 +1440,12 @@ pub struct MixerTouch {
 /// Pre-transaction snapshot. Rollback restores the project, DSL text, dirty
 /// flag, path and undo history; commit squashes the batch into one undo entry.
 pub struct ProjectTransaction {
+    authored: Option<clip_document::ClipDocument>,
+    clip_entry: Option<UndoEntry>,
+    // Previous staged states and the number of undo steps taken before
+    // the batch. The published cursor stays put until commit.
+    clip_steps: Vec<Vec<u8>>,
+    clip_undos: usize,
     pub(crate) id: u64,
     pub(crate) handoff_media: Vec<crate::commands::HandoffMedia>,
     project: Project,
@@ -1377,7 +1464,7 @@ pub struct ProjectTransaction {
     /// Content epoch at `begin`; a rollback restores it so the held render fits.
     base_epoch: u64,
     /// Set by the first mutation inside the batch; the commit owns the bump.
-    changed: bool,
+    pub(crate) changed: bool,
 }
 
 impl AppState {
@@ -1431,6 +1518,7 @@ impl AppState {
             audition,
             ab: crate::ab_audition::AbController::new(),
             inner: Mutex::new(AppStateInner {
+                authored: None,
                 project,
                 dsl_source,
                 file_path: None,
@@ -1485,10 +1573,16 @@ impl AppStateInner {
         self.audition_epoch.fetch_add(1, Ordering::SeqCst);
         self.content_epoch = self.content_epoch.wrapping_add(1);
         if let Some(transaction) = &mut self.transaction {
+            if let Some(doc) = &mut self.authored {
+                doc.project.revision = self.revision;
+            }
             transaction.changed = true;
             return;
         }
         self.revision = self.revision.saturating_add(1);
+        if let Some(doc) = &mut self.authored {
+            doc.project.revision = self.revision;
+        }
     }
 
     pub(crate) fn invalidate_parameter_owners(&mut self) {
@@ -1512,11 +1606,17 @@ impl AppStateInner {
             .as_deref()
             .and_then(std::path::Path::parent)
             .map(std::path::Path::to_path_buf);
-        oc_dsl::instruments::apply_defaults(&mut self.project);
-        self.dsl_source = oc_dsl::serialize(&self.project);
+        if self.authored.is_none() {
+            oc_dsl::instruments::apply_defaults(&mut self.project);
+            self.dsl_source = oc_dsl::serialize(&self.project);
+        } else {
+            self.audio.reset_project();
+        }
         self.dirty = true;
         self.audio.mark_dirty();
-        self.audio.preload_project(&self.project);
+        if self.require_playback().is_ok() {
+            self.audio.preload_project(&self.project);
+        }
         self.bump_revision();
     }
 
@@ -1525,7 +1625,15 @@ impl AppStateInner {
     /// restores the history the batch found.
     pub fn undo_step(&mut self) -> Result<String, String> {
         self.refuse_in_preview()?;
+        if self.authored.is_some() && self.transaction.is_some() {
+            return self.undo_clip_step();
+        }
         self.ensure_history_window(true)?;
+        if self.authored.is_some() {
+            let label = self.undo.undo.last().ok_or("Nothing to undo")?.tag.clone();
+            self.restore_clip_level(self.undo.applied_level() - 1)?;
+            return Ok(label);
+        }
         let below_mark = self
             .transaction
             .as_ref()
@@ -1549,6 +1657,11 @@ impl AppStateInner {
             return Err("commit or roll back the active transaction before redo".into());
         }
         self.ensure_history_window(false)?;
+        if self.authored.is_some() {
+            let label = self.undo.redo.last().ok_or("Nothing to redo")?.tag.clone();
+            self.restore_clip_level(self.undo.applied_level() + 1)?;
+            return Ok(label);
+        }
         let mut project = self.project.clone();
         let label = self.undo.redo(&mut project)?;
         self.project = project;
@@ -1566,6 +1679,9 @@ impl AppStateInner {
             );
         }
         self.sync_history();
+        if self.authored.is_some() {
+            return self.restore_clip_level(level);
+        }
         let mut project = self.project.clone();
         self.undo.restore_undo_level(level, &mut project)?;
         self.project = project;
@@ -1575,6 +1691,13 @@ impl AppStateInner {
 
     /// The project an open batch started from. The commit leaves the document
     /// as it is, so the batch is described from this base to the document.
+    pub(crate) fn clip_batch_changes(&self) -> Option<oc_dsl::change::ChangeSet> {
+        let base = self.transaction.as_ref()?.authored.as_ref()?;
+        let current = self.authored.as_ref()?;
+        let changes = clip_document::changes(&base.project, &current.project);
+        (!changes.is_empty()).then_some(changes)
+    }
+
     pub(crate) fn transaction_base_project(&self) -> Option<&Project> {
         self.transaction
             .as_ref()
@@ -1594,6 +1717,10 @@ impl AppStateInner {
         }
         let base_revision = self.revision;
         self.transaction = Some(ProjectTransaction {
+            authored: self.authored.clone(),
+            clip_entry: None,
+            clip_steps: vec![],
+            clip_undos: 0,
             id: NEXT_TRANSACTION_ID.fetch_add(1, Ordering::Relaxed),
             handoff_media: Vec::new(),
             project: self.project.clone(),
@@ -1618,16 +1745,25 @@ impl AppStateInner {
             .transaction
             .take()
             .ok_or_else(|| "no active project transaction".to_string())?;
-        self.undo.squash_since(
-            transaction.undo_mark,
-            transaction.project,
-            &self.project,
-            UndoEdit::new(transaction.label.clone(), UndoScope::Project)
-                .by(Author::from_caller(&transaction.owner)),
-        );
+        if self.authored.is_some() {
+            if let Some(entry) = transaction.clip_entry.take() {
+                self.undo.push_clip_entry(entry);
+            }
+        } else {
+            self.undo.squash_since(
+                transaction.undo_mark,
+                transaction.project,
+                &self.project,
+                UndoEdit::new(transaction.label.clone(), UndoScope::Project)
+                    .by(Author::from_caller(&transaction.owner)),
+            );
+        }
         if transaction.changed {
             self.revision = self.revision.saturating_add(1);
             self.audition_epoch.fetch_add(1, Ordering::SeqCst);
+            if let Some(doc) = &mut self.authored {
+                doc.project.revision = self.revision;
+            }
             // The published state is a new content key, not the batch's last edit.
             self.content_epoch = self.content_epoch.wrapping_add(1);
         }
@@ -1644,6 +1780,10 @@ impl AppStateInner {
             .take()
             .ok_or_else(|| "no active project transaction".to_string())?;
         self.audio.retire_owned_effect_touches();
+        self.authored = transaction.authored;
+        if self.authored.is_some() {
+            self.audio.reset_project();
+        }
         self.project = transaction.project;
         self.dsl_source = transaction.dsl_source;
         self.dirty = transaction.dirty;
@@ -1665,7 +1805,9 @@ impl AppStateInner {
             .and_then(std::path::Path::parent)
             .map(std::path::Path::to_path_buf);
         self.audio.mark_dirty();
-        self.audio.preload_project(&self.project);
+        if self.require_playback().is_ok() {
+            self.audio.preload_project(&self.project);
+        }
         if transaction.changed {
             self.bump_revision();
             // The restored project is the pre-batch state, so its render fits again.

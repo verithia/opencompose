@@ -247,11 +247,7 @@ impl AppHost {
     fn document(&self) -> Document {
         let state = self.state();
         let inner = state.lock_inner();
-        Document {
-            dsl: inner.dsl_source.clone(),
-            revision: inner.revision,
-            track_count: inner.project.tracks.len(),
-        }
+        Document::capture(&inner)
     }
 
     /// Publishes the document. The panel running the turn hears every change;
@@ -287,6 +283,9 @@ impl AppHost {
 }
 
 impl Host for AppHost {
+    fn checkpoint_steering(&self) -> bool {
+        self.state().lock_inner().authored.is_some()
+    }
     fn steering(&self) -> Option<&super::steering::Steering> {
         Some(&self.steering)
     }
@@ -309,9 +308,11 @@ impl Host for AppHost {
                 stats
             }
         };
+        let clips = self.state().lock_inner().authored.is_some();
         let reply = crate::ai_service::send(
             self.provider.clone(),
             TurnRequest {
+                clips,
                 messages: Value::Array(wire.to_vec()),
                 use_tools: true,
                 toolsets: self.toolsets.as_deref(),
@@ -370,6 +371,9 @@ impl Host for AppHost {
         self.blocking(move |app| {
             let state = app.state::<AppState>();
             let inner = state.lock_inner();
+            if inner.authored.is_some() {
+                return inner.clip_batch_changes();
+            }
             let base = inner.transaction_base_project()?;
             crate::agent_api::describe_edit(base, &inner.project)
         })
@@ -387,8 +391,14 @@ impl Host for AppHost {
         }
         let (tool, args, owner) = (tool.to_owned(), args.clone(), self.owner.clone());
         let stop = cancel.flag();
+        let toolsets = self.toolsets.clone();
         let result = self
             .blocking(move |app| {
+                if !crate::agent_tools::clips::offers(&tool)
+                    && app.state::<AppState>().lock_inner().authored.is_some()
+                {
+                    return Err(crate::state::clip_document::SCORE_ONLY.into());
+                }
                 if tool == "separate_stems" {
                     return crate::agent_api::separate_stems_cancellable(&args, Some(&stop)).map(
                         |value| Dispatched {
@@ -397,7 +407,7 @@ impl Host for AppHost {
                         },
                     );
                 }
-                crate::agent_api::dispatch_panel(&app, &tool, &args, &owner)
+                crate::agent_api::dispatch_panel(&app, &tool, &args, &owner, toolsets.as_deref())
             })
             .await;
         let result = result
@@ -620,8 +630,7 @@ impl Host for AppHost {
         let result = self
             .blocking(move |app| {
                 let state = app.state::<AppState>();
-                let inner = state.lock_inner();
-                crate::commands::validate_edit_in_project(&inner, dsl, path)
+                crate::commands::validate_agent_edit(&state, dsl, path)
             })
             .await
             .map_err(|error| vec![error])?;
@@ -632,18 +641,46 @@ impl Host for AppHost {
         }
     }
 
-    async fn apply_edit(&self, path: &str, dsl: &str, expected: &str) -> Result<Edited, String> {
+    async fn apply_edit(
+        &self,
+        path: &str,
+        dsl: &str,
+        expected: &Document,
+    ) -> Result<Edited, String> {
         let (path, dsl, expected) = (path.to_owned(), dsl.to_owned(), expected.to_owned());
         let owner = self.owner.clone();
+        if expected.epoch.is_some() {
+            let edited = self
+                .blocking(move |app| {
+                    let _acting = crate::edit_history::act_as(
+                        crate::edit_history::Author::from_caller(&owner),
+                    );
+                    let state = app.state::<AppState>();
+                    crate::agent_tools::clips::apply_proposal(
+                        &state, &path, &dsl, &expected, &owner,
+                    )
+                })
+                .await??;
+            self.publish();
+            return Ok(edited);
+        }
         let (snapshot, changes, warnings) = self
             .blocking(move |app| {
                 let _acting =
                     crate::edit_history::act_as(crate::edit_history::Author::from_caller(&owner));
                 let state = app.state::<AppState>();
                 let mut inner = state.lock_inner();
+                if inner.revision != expected.revision || inner.dsl_source != expected.dsl {
+                    return Err(
+                        "Project changed during approval. Read it again before editing.".into(),
+                    );
+                }
+                if inner.authored.is_some() {
+                    return Err("The document changed during approval.".into());
+                }
                 let before = inner.project.clone();
                 let snapshot =
-                    crate::commands::apply_edit_to_project(&mut inner, dsl, path, expected)?;
+                    crate::commands::apply_edit_to_project(&mut inner, dsl, path, expected.dsl)?;
                 let changes = crate::agent_api::describe_edit(&before, &inner.project);
                 let warnings = oc_dsl::ai::introduced_authoring_warnings(&before, &inner.project);
                 Ok::<_, String>((snapshot, changes, warnings))
@@ -652,6 +689,8 @@ impl Host for AppHost {
         self.publish();
         Ok(Edited {
             document: Document {
+                epoch: snapshot.authored.as_ref().map(|_| snapshot.content_epoch),
+                transaction_id: snapshot.authored.as_ref().and(snapshot.transaction_id),
                 dsl: snapshot.dsl_source,
                 revision: snapshot.revision,
                 track_count: snapshot.track_count,
@@ -664,6 +703,14 @@ impl Host for AppHost {
     async fn subtree(&self, path: &str) -> String {
         let state = self.state();
         let inner = state.lock_inner();
+        if let Some(input) = crate::agent_tools::clips::ClipInput::capture(&inner) {
+            drop(inner);
+            return input
+                .extract(path)
+                .ok()
+                .and_then(|v| v["dsl_text"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+        }
         oc_dsl::ops::extract(&inner.project, path)
             .map(|extract| extract.dsl_text)
             .unwrap_or_default()
@@ -674,6 +721,10 @@ impl Host for AppHost {
         self.blocking(move |app| {
             let state = app.state::<AppState>();
             let inner = state.lock_inner();
+            if inner.authored.is_some() {
+                drop(inner);
+                return Ok(crate::commands::clip_errors(after));
+            }
             crate::commands::introduced_by_change(&inner, &before, &after)
         })
         .await?
@@ -869,16 +920,15 @@ async fn run_claimed(
         .map(|lease| lease.update().incarnation)
         .ok_or_else(|| AiError::new("accounting_request", "The turn has no accounting owner"))?;
     let messages = Value::Array(start.messages.clone());
-    let tool_tokens = super::wire::offered_tool_tokens(start.toolsets.as_deref(), true);
+    let clips = app.state::<AppState>().lock_inner().authored.is_some();
+    let tool_tokens = super::wire::offered_tool_tokens(start.toolsets.as_deref(), true, clips);
     let permission = Store::config()
         .find(&start.session_id)
         .map(|(_, meta)| meta.permission)
         .unwrap_or_default();
     let permission = turn_permission(attended, permission);
-    let surface = crate::ai::host_notice::ToolSurface {
-        names: super::wire::offered_tool_names(start.toolsets.as_deref()),
-        permission,
-    };
+    let names = super::wire::offered_tool_names(start.toolsets.as_deref(), clips);
+    let surface = crate::ai::host_notice::ToolSurface { names, permission };
     // Preparation closes any round a dead turn left open, saves the new user
     // message with its snapshot, and compacts when the window needs it.
     let prepared = crate::commands::prepare_turn_for(

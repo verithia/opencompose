@@ -1,15 +1,8 @@
-import { createSignal, createMemo, createEffect, on, onCleanup, Show } from "solid-js";
+import { createSignal, createMemo, createEffect, on, Show, For } from "solid-js";
 import { store } from "../stores/project";
 import { highlightOcp } from "../editor/highlight";
 import { useTooltip } from "./Tooltip";
 import { i18n } from "../stores/i18n";
-
-/**
- * The unsaved draft survives a panel switch: the editor unmounts whenever the
- * sidebar shows another tab, and losing typed DSL without a word is not a
- * cancel the user asked for.
- */
-let rememberedDraft: { base: string; source: string } | null = null;
 
 /**
  * DSL code editor with syntax highlighting.
@@ -20,36 +13,51 @@ let rememberedDraft: { base: string; source: string } | null = null;
 export function DslEditor() {
   let textareaRef: HTMLTextAreaElement | undefined;
   let preRef: HTMLPreElement | undefined;
-  const restoredDraft = rememberedDraft && rememberedDraft.base === store.dslSource()
-    ? rememberedDraft.source
-    : store.dslSource();
-  const [localSource, setLocalSource] = createSignal(restoredDraft);
+  const generation = () => store.documentIdentity().generation;
+  const localSource = () => store.dslDraft()?.source ?? store.dslSource();
   const [parseError, setParseError] = createSignal<string | null>(null);
   const [applying, setApplying] = createSignal(false);
+  const dirty = () => store.dslDraft() !== null;
+  const stale = store.staleDraft;
+  createEffect(on([store.dslDraft, generation, store.documentRevision], () => setParseError(null)));
 
-  // Sync from store -> local only when the project itself changes; the effect
-  // also runs on mount, which must not discard a remembered draft.
-  let lastStoreSource = store.dslSource();
-  createEffect(on(store.dslSource, (source) => {
-    if (source === lastStoreSource) return;
-    lastStoreSource = source;
-    rememberedDraft = null;
-    setLocalSource(source);
+  const placements = () => (store.authored()?.project.tracks ?? []).flatMap(track =>
+    track.placements.map(placement => ({ id: placement.id, track: track.id,
+      label: track.name + " / " + (placement.name || "#" + placement.id) })));
+  const [selected, setSelected] = createSignal<number>();
+  const selectedItem = () => placements().find(entry => entry.id === selected());
+  const [motion, setMotion] = createSignal<{ start: string; id: number; track: number; revision: number; generation: number }>();
+  // A position typed for one use must never migrate to another placement,
+  // even when the newly opened document happens to reuse the same IDs.
+  createEffect(on([generation, store.documentRevision, store.authored], () => {
+    setMotion(undefined);
+    setSelected(placements()[0]?.id);
   }));
-
-  onCleanup(() => {
-    rememberedDraft = localSource() === store.dslSource()
-      ? null
-      : { base: store.dslSource(), source: localSource() };
-  });
-
-  const dirty = () => localSource() !== store.dslSource();
-
-  const apply = async () => {
-    if (!dirty() || applying()) return;
+  const prepareMove = (start: string) => {
+    const item = selectedItem();
+    setMotion(item && { start, id: item.id, track: item.track, revision: store.documentRevision(), generation: generation() });
+  };
+  const move = async () => {
+    const item = motion();
+    if (dirty() || !item?.start.trim() || applying() || item.generation !== generation()
+        || item.revision !== store.documentRevision() || item.id !== selectedItem()?.id) return;
     setApplying(true);
     try {
-      await store.updateDsl(localSource());
+      await store.movePlacement(item.id, item.track, item.start.trim(), item.revision);
+      setMotion(undefined);
+      setParseError(null);
+    } catch (err) {
+      setParseError(String(err));
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const apply = async () => {
+    if (!dirty() || applying() || stale()) return;
+    setApplying(true);
+    try {
+      await store.applyDraft();
       setParseError(null);
     } catch (err) {
       setParseError(String(err));
@@ -71,20 +79,18 @@ export function DslEditor() {
 
   const handleInput = (e: InputEvent) => {
     const source = (e.target as HTMLTextAreaElement).value;
-    setLocalSource(source);
-    rememberedDraft = { base: store.dslSource(), source };
+    store.editDraft(source);
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Tab") {
+    if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
       e.preventDefault();
       const textarea = textareaRef!;
       const start = textarea.selectionStart;
       const end = textarea.selectionEnd;
       const value = textarea.value;
       const newValue = value.substring(0, start) + "  " + value.substring(end);
-      setLocalSource(newValue);
-      rememberedDraft = { base: store.dslSource(), source: newValue };
+      store.editDraft(newValue);
       requestAnimationFrame(() => {
         textarea.selectionStart = textarea.selectionEnd = start + 2;
       });
@@ -100,35 +106,18 @@ export function DslEditor() {
     <div class="dsl-editor-panel">
       <div class="dsl-editor-toolbar">
         <span style={{ "font-size": "var(--font-size-sm)", color: "var(--text-secondary)" }}>
-          {i18n.t("dsl.source")}
+          {i18n.t(store.authored() ? "dsl.clipSource" : "dsl.source")}
         </span>
         <Show when={dirty()}>
           <span class="dsl-editor-modified">{i18n.t("dsl.modified")}</span>
         </Show>
         <span style={{ flex: "1" }} />
-        {parseError() && (
-          <span
-            class="selectable dsl-editor-error"
-            role="alert"
-            style={{
-              "font-size": "var(--font-size-xs)",
-              color: "var(--stop-red)",
-              "max-width": "400px",
-              overflow: "hidden",
-              "text-overflow": "ellipsis",
-              "white-space": "nowrap",
-            }}
-            {...useTooltip(() => parseError()!)}
-          >
-            {parseError()}
-          </span>
-        )}
         <button
           type="button"
           class="toolbar-btn text-btn dsl-apply"
           aria-label={i18n.t("dsl.apply")}
           classList={{ active: dirty() }}
-          disabled={!dirty() || applying()}
+          disabled={!dirty() || applying() || stale()}
           onClick={() => void apply()}
           title={dirty() ? undefined : i18n.t("dsl.noChanges")}
           {...useTooltip(() => dirty() ? i18n.t("dsl.applyHint") : i18n.t("dsl.noChanges"))}
@@ -137,6 +126,31 @@ export function DslEditor() {
         </button>
       </div>
 
+      <Show when={parseError()}>
+        <div class="selectable dsl-editor-error" role="alert" tabIndex={0}>{parseError()}</div>
+      </Show>
+      <Show when={stale()}>
+        <div class="dsl-clip-tools" role="status">
+          {i18n.t("dsl.stale")}
+          <button type="button" class="toolbar-btn text-btn" onClick={() => store.editDraft(store.dslSource())}>{i18n.t("dsl.reload")}</button>
+        </div>
+      </Show>
+      <Show when={store.authored()?.playback_gap}>
+        {gap => <div class="dsl-clip-tools" role="status">{i18n.t("dsl.unavailable")} {gap().message}</div>}
+      </Show>
+      <Show when={placements().length > 0}>
+        <form class="dsl-clip-tools" onSubmit={event => { event.preventDefault(); void move(); }}>
+          <select aria-label={i18n.t("dsl.placement")} disabled={dirty() || applying()}
+            onChange={event => { setMotion(undefined); setSelected(Number(event.currentTarget.value)); }}>
+            <For each={placements()}>{item => <option value={item.id} selected={selected() === item.id}>{item.label}</option>}</For>
+          </select>
+          <input aria-label={i18n.t("dsl.start")} placeholder="3:1" value={motion()?.start ?? ""} disabled={dirty() || applying()}
+            onInput={event => prepareMove(event.currentTarget.value)} />
+          <button type="submit" class="toolbar-btn text-btn" disabled={dirty() || applying() || !motion()?.start.trim()}>
+            {i18n.t("dsl.move")}
+          </button>
+        </form>
+      </Show>
       <div class="dsl-editor-container">
         {/* Highlighted layer (behind) */}
         <pre
@@ -155,17 +169,7 @@ export function DslEditor() {
           onScroll={syncScroll}
           spellcheck={false}
           aria-label={i18n.t("dsl.source")}
-          placeholder={`// Type or paste OpenCompose DSL here...
-@project "My Song"
-  tempo: 120
-  time_signature: 4/4
-  key: C major
-
-@track piano | instrument: piano/acoustic_grand
-  @phrase intro [1:1:0 - 4:4:0]
-    C4  q   mf
-    E4  q   mf  articulation=legato
-    G4  h   f`}
+          placeholder={'@project "…"\n  tempo: 120'}
         />
       </div>
     </div>

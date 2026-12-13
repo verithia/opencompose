@@ -3,7 +3,7 @@ id: program-independent-pitch-gestures
 title: Program independent pitch gestures
 when: A virtual instrument needs one note to bend without moving a sustained drone, another chord tone, or a different note's articulation.
 category: orchestration
-version: 2
+version: 3
 tools: [devices_catalog, presets_list, project_extract, edit_subtree, project_validate, render_compat_report, audition_range, render_range]
 ---
 ## Establish the intended movement
@@ -13,16 +13,16 @@ phrase or instrument. Derive the target from that evidence before assigning
 cents. Identify which voice must stay fixed when another voice bends.
 
 ## Test the route in isolation
-For OpenSynth, configure a project MPE zone such as
-`mpe: { lower: 2-8, bend_range: 2 }` when a two-semitone range suits the test.
+Inspect the active preset's bend range. For a two-semitone test use
+`bend_range: 2` on the preset and check all instruments that share it.
 Set the controller's bend range to match for live input. Use two sustained
 overlapping notes in the same patch. Give one note a clear positive test bend,
 for example `C4 q mf bend=100ct`, and leave the other unbent. Check the
 interpreter and patch on the actual output path before writing the real phrase.
 With a clean sine patch, play C4 and A4 together and bend only A4 by 100
 cents. Check for the fixed C4 near 262 Hz and the bent pitch near 466 Hz.
-The DSL's `bend=` accepts nonnegative cents. For a downwards gesture, check
-the supported input or automation path and verify it in the rendered result.
+Use cents for the test. Controller events and per-note expression curves can
+prevent playback. Confirm readiness before promising an audible result.
 For a hosted instrument, verify its MPE support independently. If the patch
 can only bend a whole channel, use separate instrument tracks for the fixed
 and moving voices where that routing gives the required result.

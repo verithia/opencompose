@@ -106,7 +106,8 @@ impl SavedTurn {
                 // The panel surface `/ai/complete` offers when it sends tools,
                 // counted as the window it takes.
                 tool_tokens: if tools {
-                    crate::ai::agent_loop::wire::offered_tool_tokens(None, false)
+                    let clips = app.state::<AppState>().lock_inner().authored.is_some();
+                    crate::ai::agent_loop::wire::offered_tool_tokens(None, false, clips)
                 } else {
                     0
                 },

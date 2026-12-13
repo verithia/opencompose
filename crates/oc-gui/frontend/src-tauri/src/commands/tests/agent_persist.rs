@@ -378,6 +378,82 @@ fn exit_flushes_pending_history_entries() {
 }
 
 #[test]
+fn stranded_clip_batch_recovery_publishes_only_when_the_turn_edited() {
+    use crate::ai::agent_loop::Document;
+    use crate::commands::{install_clip_project, recover_panel_batch};
+    use crate::state::clip_document::Candidate;
+
+    const BASE: &str = include_str!("../../../../src/ai/clip-example.ocp");
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Clip.ocp");
+        let state = AppState::new();
+        let owner = crate::state::turn_batch_owner("interrupted", "conversation");
+        let user = BASE.replace("C4 q", "D4 q");
+        let agent = BASE.replace("C4 q", "G4 q");
+        let expected = {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            install_clip_project(
+                &mut inner,
+                path.clone(),
+                Candidate::parse(BASE.into()).unwrap(),
+                true,
+            )
+            .unwrap();
+            let revision = inner.revision;
+            inner
+                .commit_clip(
+                    Candidate::parse(user.clone()).unwrap(),
+                    UndoEdit::new("User", UndoScope::Project),
+                    revision,
+                    None,
+                )
+                .unwrap();
+            assert!(inner.dirty);
+            inner
+                .begin_transaction("turn".into(), owner.clone())
+                .unwrap();
+            Document::capture(&inner)
+        };
+        if changed {
+            crate::agent_tools::clips::apply_proposal(&state, "project", &agent, &expected, &owner)
+                .unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BASE);
+        let recovered = recover_panel_batch(&state).unwrap().unwrap();
+        assert!(recovered.unsaved.is_none());
+        assert!(recovered.snapshot.authored.is_some());
+        assert!(state.batch_owner().is_none());
+        assert!(recover_panel_batch(&state).unwrap().is_none());
+        if !changed {
+            assert_eq!(recovered.snapshot.dsl_source, user);
+            assert!(recovered.snapshot.dirty);
+            assert_eq!(recovered.snapshot.revision, expected.revision);
+            assert_eq!(state.lock_inner().undo.applied_level(), 1);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), BASE);
+            assert!(!backup_path(&path).exists());
+            continue;
+        }
+        assert_eq!(recovered.snapshot.dsl_source, agent);
+        assert_eq!(recovered.snapshot.revision, expected.revision + 1);
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), BASE);
+        drop(state);
+        let reopened = AppState::new();
+        let mut inner = reopened.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let saved = Candidate::parse(std::fs::read_to_string(&path).unwrap()).unwrap();
+        install_clip_project(&mut inner, path, saved, false).unwrap();
+        assert_eq!(inner.dsl_source, agent);
+        assert_eq!(inner.undo.applied_level(), 2);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, user);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, BASE);
+    }
+}
+
+#[test]
 fn a_batch_a_dead_turn_left_open_is_committed_and_the_file_saves() {
     let fixture = Fixture::new("agent-batch-recover");
     let baseline = fixture.state.lock_inner().dsl_source.clone();

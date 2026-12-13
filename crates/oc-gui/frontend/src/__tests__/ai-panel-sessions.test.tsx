@@ -146,6 +146,7 @@ const backend = {
   confirmationToken: { applied: 4, newest: 99 },
   /** Saved rows whose message recorded no history position, as `session:index`. */
   missingPositions: new Set<string>(),
+  snapshot: null as Promise<unknown> | null,
   /** The request and conversation of the most recent turn start. */
   lastTurn: null as { requestId: string; sessionId: string } | null,
   /** The turn the backend reports running, if any. */
@@ -176,6 +177,7 @@ function installBackend() {
       case "get_transport_state": return { playing: backend.transportPlaying, native_monitoring: backend.nativeMonitoring, live_synth_sounding: backend.liveSynthSounding };
       case "ai_tools": return [];
       case "ai_build_context": return { dsl_context: '@project "Test Project"\n  tempo: 128\n' };
+      case "sessions_snapshot": return backend.snapshot ?? {};
       case "ai_turn_start": {
         backend.lastTurn = { requestId: String(typed.requestId), sessionId: String(typed.sessionId) };
         return runFakeTurn(typed as unknown as TurnStartArgs, { chat: async () => backend.chat() });
@@ -384,6 +386,7 @@ beforeEach(() => {
   backend.needsConfirmation = false;
   backend.confirmationToken = { applied: 4, newest: 99 };
   backend.missingPositions = new Set();
+  backend.snapshot = null;
   backend.lastTurn = null;
   backend.active = null;
   backend.compactedSessions = [];
@@ -899,7 +902,9 @@ describe("conversation switcher", () => {
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_open", { id: "s1" }));
     const pending = held();
     backend.chat = () => pending.promise;
+    await waitFor(() => expect(aiSession.open()).toBe("s1"));
     fireEvent.input(input(), { target: { value: "Listen to the mix" } });
+    await waitFor(() => expect(sendButton()).toBeEnabled());
     fireEvent.click(sendButton());
     await waitFor(() => expect(backend.lastTurn).toBeTruthy());
     const args = backend.lastTurn!;
@@ -1291,6 +1296,60 @@ describe("conversation switcher", () => {
 });
 
 describe("the draft and the open conversation outlive the panel", () => {
+  it("keeps text and media in the sending conversation if its snapshot arrives after a switch", async () => {
+    backend.sessions.push(session({ id: "s2", title: "second" }));
+    aiSession.setOpen("s1");
+    await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    const switchTo = async (title: string) => {
+      await openSwitcher();
+      fireEvent.click([...document.querySelectorAll(".ai-session-row-title")].find(row => row.textContent === title)!);
+      await waitFor(() => expect(openTitle()).toBe(title));
+    };
+    const snapshot = held();
+    backend.snapshot = snapshot.promise;
+    const media: MediaAttachment[] = [{ kind: "audio", name: "take.wav", path: "/tmp/take.wav", mime: "audio/wav", bytes: 10, duration_secs: 1, sha256: "a".repeat(64) }];
+    aiSession.setAttachments(media);
+    fireEvent.input(input(), { target: { value: "Use this take" } });
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_snapshot", { id: "s1", dsl: store.dslSource() }));
+    await switchTo("second");
+    expect(input().value).toBe("");
+    expect(aiSession.attachments()).toEqual([]);
+    fireEvent.input(input(), { target: { value: "Other draft" } });
+    snapshot.resolve({ sha: "b".repeat(64) });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(backend.lastTurn).toBeNull();
+    expect(messagesOf("user")).toHaveLength(0);
+    expect(input().value).toBe("Other draft");
+    await switchTo("intro idea");
+    expect(input().value).toBe("Use this take");
+    expect(aiSession.attachments()).toEqual(media);
+  });
+
+  it("guards both Send and Enter while preparing a snapshot and drops stale project sends", async () => {
+    aiSession.setOpen("s1");
+    await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    const snapshot = held();
+    backend.snapshot = snapshot.promise;
+    fireEvent.input(input(), { target: { value: "One instruction" } });
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_snapshot", { id: "s1", dsl: store.dslSource() }));
+    expect(sendButton()).toBeDisabled();
+    fireEvent.keyDown(input(), { key: "Enter" });
+    fireEvent.click(sendButton());
+    expect(invokeMock.mock.calls.filter(([command]) => command === "sessions_snapshot")).toHaveLength(1);
+    store.applyPreviewSnapshot({ ...makeSnapshot(), revision: store.projectRevision + 1 });
+    snapshot.resolve({ sha: "c".repeat(64) });
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+    expect(backend.lastTurn).toBeNull();
+    expect(input().value).toBe("One instruction");
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(backend.lastTurn?.sessionId).toBe("s1"));
+    expect(invokeMock.mock.calls.filter(([command]) => command === "ai_turn_start")).toHaveLength(1);
+  });
+
   it("keeps the draft across an unmount and clears it when another conversation opens", async () => {
     const first = await mountPanel();
     fireEvent.input(input(), { target: { value: "half a sentence" } });

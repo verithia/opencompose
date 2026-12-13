@@ -178,6 +178,7 @@ pub(crate) fn create_project_in(
             Some(ProjectText {
                 source,
                 parsed: project.clone(),
+                authored: None,
             })
         }
         None => None,
@@ -225,6 +226,7 @@ pub(crate) fn create_starter_project_in(
     let text = Some(ProjectText {
         source,
         parsed: project.clone(),
+        authored: None,
     });
     match replace_project_unchecked(inner, project, Some(path.clone()), false, text, true) {
         Ok(snapshot) => {
@@ -236,6 +238,159 @@ pub(crate) fn create_starter_project_in(
             Err(error)
         }
     }
+}
+
+/// Clip projects always enter through the authored reader, even when
+/// the document is empty or has no currently playable placements.
+#[tauri::command]
+pub async fn clip_project(
+    path: String,
+    create: bool,
+    expected_revision: u64,
+    app: tauri::AppHandle,
+) -> Result<ProjectSnapshot, ProjectError> {
+    let state = app.state::<AppState>();
+    state.ensure_writable().map_err(ProjectError::other)?;
+    state.refuse_in_transaction().map_err(ProjectError::other)?;
+    let load_epoch = begin_project_load(&state);
+    let path = PathBuf::from(path);
+    let input = path.clone();
+    let candidate = run_blocking(move || {
+        use crate::state::clip_document::Candidate;
+        if create {
+            let name = input
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned());
+            Candidate::from_project(oc_dsl::authored::Project {
+                name,
+                version: Some(oc_dsl::DSL_VERSION.into()),
+                ..Default::default()
+            })
+            .map_err(|e| e.message)
+        } else {
+            let bytes = oc_audio::bounded_file::read_regular_state_file(
+                &input,
+                oc_dsl::source_map::SourceLimits::default()
+                    .document
+                    .max_encoded_bytes,
+            )?;
+            let source = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            Candidate::parse(source).map_err(|e| e.message)
+        }
+    })
+    .await
+    .map_err(ProjectError::other)?;
+    save_before_replacement(&app);
+    let result = dispatch_replacement(app.clone(), load_epoch, move |inner| {
+        inner
+            .check_revision(Some(expected_revision))
+            .map_err(ProjectError::other)?;
+        install_clip_project(inner, path, candidate, create)?;
+        Ok(())
+    })
+    .await?;
+    warm_preload_later(&app, result.revision);
+    Ok(result)
+}
+
+pub(crate) fn install_clip_project(
+    inner: &mut AppStateInner,
+    path: PathBuf,
+    candidate: crate::state::clip_document::Candidate,
+    create: bool,
+) -> Result<ProjectSnapshot, ProjectError> {
+    inner.refuse_in_preview().map_err(ProjectError::other)?;
+    refuse_project_change(inner).map_err(ProjectError::other)?;
+    let _lock = acquire_project_lock(&path)?;
+    if create {
+        crate::project_resources::claim_new(&path).map_err(ProjectError::other)?;
+        if let Err(error) = crate::project_resources::write_new(&path, &candidate.source) {
+            let _ = std::fs::remove_file(&path);
+            return Err(ProjectError::other(error));
+        }
+    }
+    let text = ProjectText {
+        source: candidate.source,
+        parsed: candidate.score.clone(),
+        authored: Some(candidate.document),
+    };
+    let result = replace_project_unchecked(
+        inner,
+        candidate.score,
+        Some(path.clone()),
+        false,
+        Some(text),
+        create,
+    );
+    if create {
+        if result.is_ok() {
+            finish_new_project_file(inner, &path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn update_clip_source(
+    source: String,
+    expected_revision: u64,
+    state: State<'_, AppState>,
+) -> Result<ProjectSnapshot, String> {
+    let previous = {
+        let inner = state.lock_inner();
+        inner.refuse_in_transaction()?;
+        if inner.revision != expected_revision {
+            return Err("The document changed. Reload before applying.".into());
+        }
+        inner
+            .authored
+            .as_ref()
+            .ok_or("Open a clip project first.")?
+            .project
+            .clone()
+    };
+    let next = run_blocking(move || {
+        crate::state::clip_document::Candidate::parse_edit(source, &previous).map_err(|e| e.message)
+    })
+    .await?;
+    let mut inner = state.lock_inner();
+    inner.commit_clip(
+        next,
+        UndoEdit::new("Clip source", UndoScope::Project),
+        expected_revision,
+        None,
+    )?;
+    Ok(snapshot(&inner))
+}
+
+#[tauri::command]
+pub async fn clip_operation(
+    request: crate::agent_tools::clips::ClipOperation,
+    state: State<'_, AppState>,
+) -> Result<ProjectSnapshot, String> {
+    let revision = request.expected_revision.0;
+    let (project, epoch) = {
+        let inner = state.lock_inner();
+        inner.refuse_in_transaction()?;
+        (
+            request.capture(&inner).map_err(|error| error.message)?,
+            inner.content_epoch,
+        )
+    };
+    let next = run_blocking(move || request.stage(project).map_err(|error| error.message)).await?;
+    let mut inner = state.lock_inner();
+    if epoch != inner.content_epoch {
+        return Err("The document changed. Reload before applying.".into());
+    }
+    inner.commit_clip(
+        next,
+        UndoEdit::new("Placement edit", UndoScope::Project),
+        revision,
+        None,
+    )?;
+    Ok(snapshot(&inner))
 }
 
 /// Open a project file.
@@ -294,6 +449,7 @@ pub async fn open_file(
 pub(crate) struct ProjectText {
     pub(crate) source: String,
     pub(crate) parsed: Project,
+    pub(crate) authored: Option<crate::state::clip_document::ClipDocument>,
 }
 
 /// Parse a project file's text and add the version an older file omits.
@@ -307,7 +463,14 @@ pub(crate) fn parse_project_source(source: String) -> Result<(Project, ProjectTe
     if project.ocp_version.is_none() {
         project.ocp_version = Some(oc_dsl::DSL_VERSION.to_string());
     }
-    Ok((project, ProjectText { source, parsed }))
+    Ok((
+        project,
+        ProjectText {
+            source,
+            parsed,
+            authored: None,
+        },
+    ))
 }
 
 /// The document a project text installs as: the parse with the added version
@@ -447,7 +610,8 @@ pub(crate) fn warm_preload_later(app: &tauri::AppHandle, revision: u64) {
 pub(crate) fn warm_preload_if_current(state: &AppState, revision: u64) -> bool {
     let mut inner = state.lock_inner();
     // Play may already have queued the current graph.
-    if inner.revision != revision
+    if inner.require_playback().is_err()
+        || inner.revision != revision
         || !inner.audio.render_dirty
         || !inner.audio.automatic_preload_allowed()
     {
@@ -544,13 +708,19 @@ fn replace_project_unchecked(
     inner.plugin_automation_gestures.clear();
     inner.plugin_param_cache.clear();
     oc_host::param_edit::clear_param_edit_buses();
-    oc_dsl::instruments::apply_defaults(&mut project);
+    // The journal head pairs the outgoing text with its typed document.
+    // Write it before adopting any part of the incoming document.
+    inner.sync_history();
+    inner.authored = text.as_ref().and_then(|t| t.authored.clone());
+    if inner.authored.is_none() {
+        oc_dsl::instruments::apply_defaults(&mut project);
+    }
     // Keep the file's text when it still describes the installed document, so
     // comments and hand formatting survive a save. An injected default or an
     // added version makes the two differ: the source is then regenerated from
     // the AST and the file stays valid.
     let dsl_source = match text {
-        Some(text) if text.parsed == project => text.source,
+        Some(text) if text.authored.is_some() || text.parsed == project => text.source,
         _ => oc_dsl::serialize(&project),
     };
     inner.file_path = path;
@@ -561,8 +731,6 @@ fn replace_project_unchecked(
     inner.exit_ready = false;
     inner.autosave_at = None;
     inner.autosave_digest = 0;
-    // The outgoing document's history is complete on disk before it goes.
-    inner.sync_history();
     inner.undo.clear();
     inner.history_move = None;
     inner.transaction = None;
@@ -615,7 +783,7 @@ pub(crate) fn install_document_with(
         .as_deref()
         .and_then(std::path::Path::parent)
         .map(std::path::Path::to_path_buf);
-    if !preload {
+    if !preload || inner.require_playback().is_err() {
         return;
     }
     // Build the graph and pre-render the opening lookahead off the UI thread,
@@ -662,6 +830,7 @@ pub fn save_file_inner(path: Option<String>, state: &AppState) -> Result<String,
 
 /// A save captured under the document lock, written without it.
 pub(crate) struct SaveRequest {
+    authored: Option<oc_dsl::authored::Project>,
     pub(crate) project: Project,
     pub(crate) dsl_source: String,
     /// The path the document had when it was captured; `None` for an untitled
@@ -739,6 +908,7 @@ pub(crate) fn snapshot_for_save(
     // A Save As copies the history from disk, so the disk must be current.
     inner.sync_history();
     Ok(SaveRequest {
+        authored: inner.authored.as_ref().map(|d| d.project.clone()),
         project: inner.project.clone(),
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
@@ -761,6 +931,16 @@ pub(crate) fn write_save_with_library(
     request: &mut SaveRequest,
     library: &Path,
 ) -> Result<(), String> {
+    if let Some(document) = &request.authored {
+        crate::project_resources::save_clips(
+            document,
+            &request.dsl_source,
+            request.old_path.as_deref(),
+            &request.save_path,
+        )?;
+        request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
+        return Ok(());
+    }
     let prepared = crate::project_resources::save_with_assets(
         &request.project,
         &request.dsl_source,
@@ -784,11 +964,18 @@ pub(crate) fn write_save_with_library(
 /// older revision and the newer document must stay dirty. Otherwise returns
 /// whether the destination moved playback's resource root.
 pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Option<bool> {
-    let mut inner = state.lock_inner();
-    if inner.revision != request.revision || inner.transaction.is_some() {
+    publish_locked(&mut state.lock_inner(), request)
+}
+
+fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Option<bool> {
+    if inner.revision != request.revision
+        || inner.file_path != request.old_path
+        || inner.transaction.is_some()
+        || inner.previewing()
+    {
         return None;
     }
-    if has_active_take(&inner)
+    if has_active_take(inner)
         && inner.file_path.as_deref().and_then(Path::parent) != request.save_path.parent()
     {
         return None;
@@ -847,21 +1034,37 @@ pub(crate) fn save_document(
 ) -> Result<SavedFile, ProjectError> {
     let _timer = oc_diag::perf_counter("cmd.save_file.ms").map(oc_diag::Timer::start);
     let mut request = snapshot_for_save(path, state)?;
-    // The write runs unlocked; the session key is part of the recovery store's
-    // identity, so capture it with the snapshot.
-    let session = state.lock_inner().session_id.clone();
-    write_save(&mut request).map_err(ProjectError::other)?;
-    // A clean save makes the recovery copies obsolete, including any written
-    // while the project had no path yet.
-    if let Err(error) = crate::autosave::clear_saved(
-        &crate::autosave::app_root(),
-        &request.save_path,
-        request.old_path.is_none(),
-        &session,
-    ) {
-        log::warn!("autosave: {error}");
-    }
-    let published = publish_save(state, &mut request);
+    let published = {
+        // Keep heavy score preparation outside the document lock. Clip saves
+        // publish the exact authored bytes under the same lock as automatic
+        // writes. An older request cannot clear a newer revision's recovery.
+        if request.authored.is_none() {
+            write_save(&mut request).map_err(ProjectError::other)?;
+        }
+        let mut inner = state.lock_inner();
+        if request.authored.is_some() {
+            if inner.revision != request.revision
+                || inner.file_path != request.old_path
+                || inner.transaction.is_some()
+                || inner.previewing()
+            {
+                return Err(ProjectError::other("The clip project changed during save."));
+            }
+            write_save(&mut request).map_err(ProjectError::other)?;
+        }
+        let published = publish_locked(&mut inner, &mut request);
+        if published.is_some()
+            && let Err(error) = crate::autosave::clear_saved(
+                &crate::autosave::app_root(),
+                &request.save_path,
+                request.old_path.is_none(),
+                &inner.session_id,
+            )
+        {
+            log::warn!("autosave: {error}");
+        }
+        published
+    };
     if let Some(pending) = request.pending.take() {
         let report = pending.run();
         state
@@ -1098,6 +1301,7 @@ pub(crate) fn update_dsl_inner(
     inner: &mut AppStateInner,
 ) -> Result<(ProjectSnapshot, Option<PathBuf>), String> {
     inner.refuse_in_preview()?;
+    inner.require_score()?;
     let mut new_project = oc_dsl::parse(&source).map_err(|e| format!("{}", e))?;
     oc_dsl::instruments::apply_defaults(&mut new_project);
     let old_project = std::mem::replace(&mut inner.project, new_project);

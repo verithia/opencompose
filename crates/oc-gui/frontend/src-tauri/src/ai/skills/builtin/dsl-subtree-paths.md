@@ -3,46 +3,39 @@ id: dsl-subtree-paths
 title: DSL subtree paths
 when: Before extracting or replacing any subtree, or when a path fails with an unknown segment or an unsupported replace path.
 category: editing
-version: 1
-tools: [project_extract, project_validate, edit_subtree, project_diff, sections_list, sections_add, sections_set, sections_remove]
+version: 3
+tools: [project_get, project_extract, project_validate, edit_subtree, project_diff, clip_operation, audition_range]
 ---
-A subtree path is not a file path and not a JSON pointer. It is a dot-separated
-list of segments; anything else fails with `Unknown path segment: <part>`.
-Names match exactly; a name with a dot cannot be addressed, since the split on
-`.` happens first.
+Start with `project_get` and keep the revision.
+In a score project, use exact names or zero-based track indices, for example
+`track:bass`, `track:0.mix`, `bus:room` or `project.properties`. Validate the score text at that path.
+Only a clip project has `authored.project`. Use its IDs for the clip paths and operations below.
+Use the returned IDs even when several items share a display name.
 
-## Paths
+For `Unknown path segment:`, `Unsupported replace path` or `Invalid track child for replace`, check the workspace. Score paths use a different grammar. Refresh IDs and extract before retrying.
 
-- `project` — the whole file.
-- `project.properties` (or `properties`) — tempo, key, time signature.
-- `track:<name>` or `track:<index>` — one track; the index is 0-based.
-- `track:<ref>.phrase:<ref>`, `.mix`, `.effects`, `.automation` — one child.
-- `bus:<name>`, `preset:<name>`, `pattern:<name>`, `master`, `sections`.
+## Pick the clip project owner
+- `project` is the complete authored document. Use it to add related definitions and placements together.
+- `track:<id>` is a timeline row. `placement:<id>` selects one use on that row.
+- `clip:<id>` owns shared music, sample processing or automation.
+- `instrument:<id>` owns one part inside a clip, including its events and main mix.
+- `preset:<id>` owns the shared sound and insert chains. `bus:<id>` owns a return.
+- `effect:<id>` selects an insert. Check the chain owner before changing a shared effect.
 
-## What can be replaced
-`edit_subtree` and `project_validate` accept every path above.
+## Change one use
+Pass `expected_revision`, `expected_content_epoch` and `placement_id` from the latest inspection to `clip_operation`. The epoch advances for provisional edits too.
+For a later entrance, choose `action: "move"` with destination `track_id` and `start`.
+Moving the row assignment preserves the routing.
+For different notes on the second use, choose `action: "make_unique"` and a fresh `name`.
+Read the IDs again and edit the copied definition. Check the first use as a control.
+A copied clip can still reference the same preset. A repeated placement plays the same music each pass.
+To change just one pass, separate it into its own placement first.
 
-- `project` takes a complete document, `@project` header included: patterns,
-  clips, sections, automation, audio clips and `swing:`/`tempo:` at once. It
-  must name at least one track. Prefer it when several level-1 blocks change.
-- `pattern:<name>` takes one `@pattern` block and creates the name when it is
-  new, so a pattern plus a `clip:` line is two edits at most (or one `project`).
-- `sections` takes every `@section` block; an empty replacement is refused, so
-  removing one goes through `sections_remove`.
-- `track:<ref>.automation` takes that track's `automation:` lines only.
-- `project.properties` takes only the `key: value` lines, no header.
-
-A single-node replacement holds only that node, and a named selector must match
-it; edit several nodes in a transaction. Any other path fails with
-`Unsupported replace path` or `Invalid track child for replace`.
-
-## Order of work
-1. `project_extract(path)`: read the exact text you are about to replace, then
-   build the replacement in that shape (a level-1 block for a track/preset/bus,
-   only the child block for a phrase/mix/effects).
-2. `project_validate(path, dsl)` or `edit_subtree(path, new_dsl)`. Trust the
-   result: `pending_user_confirmation` awaits a user, `applied` is done.
-3. `project_diff` against the old text when the replacement is large.
-
-Never build a path from a track name you have not seen: call `tracks_list` or
-`project_extract("project")` first; a guess returns `Track '<name>' not found`.
+## Validate and apply
+1. Read `project_extract` with the chosen `path`. Preserve unrelated text in a replacement of the same shape.
+2. For a large change inspect `project_diff` with `old_dsl` and `new_dsl` before applying.
+3. Give `project_validate` the `path` and replacement `dsl`. Correct any reported source location and retry.
+4. In the panel send `edit_subtree` the same `path` and the validated text as `new_dsl`. Wait for the result.
+5. Respect a decline. On a stale revision, refresh the IDs and source before reconsidering the change.
+6. Read back the result. Check `authored.playback_gap` separately from validity.
+7. For playable changes compare the same `audition_range` before and after the edit.

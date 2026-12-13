@@ -44,6 +44,7 @@ struct World {
     turn_changes: Option<oc_dsl::change::ChangeSet>,
     /// Someone else edits the project while this tool runs.
     edit_elsewhere_on: Option<String>,
+    clip_edit_during_send: Option<String>,
     /// The model's input window in tokens; 0 when unknown.
     context_length: u64,
     hold_compaction: bool,
@@ -53,7 +54,10 @@ struct World {
     warning_once: Option<String>,
 }
 
+mod clip_workflow;
+
 struct Fake {
+    clips: Option<crate::state::AppState>,
     world: Mutex<World>,
     store: Store,
     session: String,
@@ -84,6 +88,7 @@ impl Fake {
         let store = Store::new(root.path().join("sessions"));
         let session = store.create(None, None, Some("Fixture"), None).unwrap().id;
         Self {
+            clips: None,
             world: Mutex::new(World {
                 replies: replies.into_iter().map(Ok).collect(),
                 dsl: "@project".into(),
@@ -151,10 +156,35 @@ impl Fake {
 }
 
 impl Host for Fake {
+    fn checkpoint_steering(&self) -> bool {
+        self.clips.is_some()
+    }
+
+    async fn record_steering(&self, messages: &[Value]) -> Result<Vec<Value>, String> {
+        if let Some(state) = &self.clips {
+            let inner = state.lock_inner();
+            return steering::record(
+                &self.store,
+                &self.session,
+                messages,
+                None,
+                &inner.dsl_source,
+                inner.file_path.as_deref(),
+                crate::ai::sessions::HistoryAt::of(&inner).as_ref(),
+            );
+        }
+        self.record(messages).await
+    }
+
     fn steering(&self) -> Option<&steering::Steering> {
         Some(&self.steering)
     }
     async fn begin_batch(&self, label: &str) -> Result<(), String> {
+        if let Some(state) = &self.clips {
+            return state
+                .begin_transaction(label.into(), self.owner())
+                .map(|_| ());
+        }
         if let Some(refusal) = self.world().binding_refusal.clone() {
             return Err(refusal);
         }
@@ -173,6 +203,10 @@ impl Host for Fake {
     }
 
     async fn commit_batch(&self) -> Result<(), CommitError> {
+        if let Some(state) = &self.clips {
+            self.world().committed += 1;
+            return host::commit_batch_and_save(state, &self.owner());
+        }
         let failure = self.world().commit_failure;
         if let Some(failure) = failure {
             // A save failure is a commit that landed and a file that did not.
@@ -193,6 +227,9 @@ impl Host for Fake {
     async fn send(&self, wire: &[Value], _round: usize) -> Result<Value, AiError> {
         let mut world = self.world();
         world.sent.push(wire.to_vec());
+        if let Some(source) = world.clip_edit_during_send.take() {
+            self.edit_during_send(source);
+        }
         if world.steer_on_send == Some(world.sent.len()) {
             world.steer_on_send = None;
             // The fake reads no receipt; the loop's delivery is checked on the wire.
@@ -219,6 +256,10 @@ impl Host for Fake {
             world.edit_elsewhere_on = None;
             world.revision += 1;
             world.dsl = format!("@project r{}", world.revision);
+        }
+        if let Some(state) = &self.clips {
+            drop(world);
+            return self.call_clips(state, tool, args);
         }
         let result = match tool {
             "transaction_begin" => {
@@ -337,8 +378,13 @@ impl Host for Fake {
     }
 
     async fn refresh(&self) -> Document {
+        if let Some(state) = &self.clips {
+            return Document::capture(&state.lock_inner());
+        }
         let world = self.world();
         Document {
+            epoch: None,
+            transaction_id: None,
             dsl: world.dsl.clone(),
             revision: world.revision,
             track_count: 1,
@@ -346,6 +392,14 @@ impl Host for Fake {
     }
 
     async fn validate_edit(&self, _path: &str, dsl: &str) -> Result<(), Vec<String>> {
+        if let Some(state) = &self.clips {
+            let checked = crate::commands::validate_agent_edit(state, dsl.into(), _path.into());
+            return if checked.valid {
+                Ok(())
+            } else {
+                Err(checked.errors)
+            };
+        }
         let errors = self.errors_of(dsl);
         if errors.is_empty() {
             Ok(())
@@ -354,9 +408,23 @@ impl Host for Fake {
         }
     }
 
-    async fn apply_edit(&self, _path: &str, dsl: &str, expected: &str) -> Result<Edited, String> {
+    async fn apply_edit(
+        &self,
+        _path: &str,
+        dsl: &str,
+        expected: &Document,
+    ) -> Result<Edited, String> {
+        if let Some(state) = &self.clips {
+            return crate::agent_tools::clips::apply_proposal(
+                state,
+                _path,
+                dsl,
+                expected,
+                &self.owner(),
+            );
+        }
         let mut world = self.world();
-        if world.dsl != expected {
+        if world.dsl != expected.dsl || world.revision != expected.revision {
             return Err("changed".into());
         }
         if world.batch.is_none() {
@@ -365,13 +433,15 @@ impl Host for Fake {
         world.revision += 1;
         world.dsl = dsl.to_owned();
         // A fixture document that parses is described like the app's.
-        let changes = match (oc_dsl::parse(expected), oc_dsl::parse(dsl)) {
+        let changes = match (oc_dsl::parse(&expected.dsl), oc_dsl::parse(dsl)) {
             (Ok(before), Ok(after)) => crate::agent_api::describe_edit(&before, &after),
             _ => None,
         };
         let warnings = world.warning_once.take().into_iter().collect();
         Ok(Edited {
             document: Document {
+                epoch: None,
+                transaction_id: None,
                 dsl: world.dsl.clone(),
                 revision: world.revision,
                 track_count: 1,
@@ -382,6 +452,13 @@ impl Host for Fake {
     }
 
     async fn subtree(&self, _path: &str) -> String {
+        if let Some(state) = &self.clips {
+            let input = crate::agent_tools::clips::ClipInput::capture(&state.lock_inner()).unwrap();
+            return input.extract(_path).unwrap()["dsl_text"]
+                .as_str()
+                .unwrap()
+                .into();
+        }
         "old".into()
     }
 
@@ -747,7 +824,7 @@ fn the_round_cap_commits_and_closes_with_real_results() {
 
 #[test]
 fn context_share_reports_each_threshold_once_and_only_above_it() {
-    let fixed = crate::ai::agent_loop::wire::offered_tool_tokens(None, true);
+    let fixed = crate::ai::agent_loop::wire::offered_tool_tokens(None, true, false);
     let mut second = round(&[]);
     second["tool_calls"] = json!(
         (0..3)
@@ -792,7 +869,7 @@ fn context_share_reports_each_threshold_once_and_only_above_it() {
 
 #[test]
 fn a_context_share_below_the_threshold_stays_silent() {
-    let fixed = crate::ai::agent_loop::wire::offered_tool_tokens(None, true);
+    let fixed = crate::ai::agent_loop::wire::offered_tool_tokens(None, true, false);
     let fake = Fake::new(vec![
         round(&[("a", "project_get")]),
         json!({"role":"assistant","content":"ok"}),
@@ -953,6 +1030,7 @@ fn an_invalid_replacement_never_reaches_the_person() {
     block_on(fake.run(SessionPermission::RequireApproval));
     assert!(fake.world().asked.is_empty());
     assert_eq!(fake.results()[0].1["valid"], false);
+    assert_eq!(fake.results()[0].1["tool_failed"], true);
     assert!(fake.world().batch.is_none() && fake.world().committed == 0);
 }
 
@@ -1185,7 +1263,7 @@ fn a_reply_after_cancel_is_saved_and_none_of_its_calls_run() {
             &self,
             path: &str,
             dsl: &str,
-            expected: &str,
+            expected: &Document,
         ) -> Result<Edited, String> {
             self.0.apply_edit(path, dsl, expected).await
         }
@@ -1414,7 +1492,7 @@ fn a_call_quoted_in_a_native_model_s_answer_never_runs() {
 
 #[test]
 fn a_reported_input_past_the_window_stops_the_turn_before_the_next_send() {
-    let window = wire::offered_tool_tokens(None, true) + 5_000;
+    let window = wire::offered_tool_tokens(None, true, false) + 5_000;
     let mut first = round(&[("a", "project_get")]);
     // The estimate of this small wire is far below the window; the provider's
     // own count for it is not.

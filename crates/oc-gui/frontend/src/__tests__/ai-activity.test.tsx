@@ -22,6 +22,23 @@ describe("concise AI activity", () => {
     expect(i18n.t("ai.header.providerSettings")).not.toBe("Provider settings");
     expect(i18n.t("ai.role.system")).not.toBe("System");
   });
+  it("separates clip requests, validation receipts and playback readiness", () => {
+    i18n.setLocale("en");
+    const move = { name: "clip_operation", args: '{"action":"move","placement_id":0,"expected_revision":2}' };
+    const unique = { name: move.name, args: '{"action":"make_unique","placement_id":9,"name":"private"}' };
+    expect(activitySummary(move)).toBe("Move clip #0");
+    expect(activitySummary(unique, '{"ok":true,"placement_id":11,"playback_gap":"unsupported"}'))
+      .toBe("Make clip #11 independent · Playback unavailable");
+    expect(activitySummary({ name: move.name, args: "{" })).toBe("Clip edit");
+    expect(activitySummary({ name: move.name, args: '{"action":"move","placement_id":-3}' })).toBe("Clip edit");
+    const check = { name: "project_validate" };
+    expect(activitySummary(check, '{"ok":true}')).toBe("Project check");
+    expect(activitySummary(check, '{"ok":true,"valid":true}')).toBe("Validation passed");
+    expect(activitySummary(check, '{"valid":false,"error":"x"}')).toBe("Validation failed");
+    expect(activitySummary(check, '{"valid":true,"playback_gap":"unsupported"}'))
+      .toBe("Validation passed · Playback unavailable");
+  });
+
   it("names a mutating tool row from its typed changes", () => {
     const changes = { changes: [{ kind: "track_added" as const, track: "keys" }], more: 0 };
     i18n.setLocale("en");
@@ -175,6 +192,13 @@ describe("tool preparation activity", () => {
     const view = render(() => <AiThinking loading partial="" approval={false} lastTool={null} identity="test" preparingTool="sample_search" />);
     expect(view.container.querySelector(".ai-thinking")?.getAttribute("data-phase")).toBe("preparing");
     expect(view.container.textContent).toContain(preparingActivity("sample_search"));
+  });
+  it.each(i18n.locales)("uses specific preparation labels in %s", locale => {
+    i18n.setLocale(locale);
+    expect(preparingActivity("functions.clip_operation")).toBe(i18n.t("ai.preparing.clip"));
+    expect(preparingActivity("project_validate")).toBe(i18n.t("ai.preparing.check"));
+    expect(preparingActivity("audition_range")).toBe(i18n.t("ai.preparing.audition"));
+    expect(preparingActivity("render_range")).toBe(i18n.t("ai.preparing.render"));
   });
   it("recognizes leading text-protocol calls before arguments are complete", () => {
     expect(preparingToolFromText('{"tool":"edit_subtree","args":{"dsl":"')).toBe("edit_subtree");

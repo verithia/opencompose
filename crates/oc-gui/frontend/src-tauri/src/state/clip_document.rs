@@ -1,0 +1,729 @@
+//! A clip workspace owns its source and identities. Only a checked, disposable
+//! playback projection reaches the engine. History stores the typed document
+//! alongside the exact source because parsing fresh text assigns fresh IDs.
+mod identities;
+use super::{AppStateInner, UndoEdit, UndoEntry, UndoStack, fresh_entry_id};
+use oc_dsl::{
+    ast,
+    authored::{
+        self,
+        lowering::LowerError,
+        validation::{Finding, Severity},
+    },
+    source_map::{ByteSpan, SourceLimits},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{Read, Write},
+    time::SystemTime,
+};
+
+pub(crate) const SCORE_ONLY: &str =
+    "This operation edits a score. Use a clip document edit instead.";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipDocument {
+    pub project: authored::Project,
+    /// None means the engine can attempt preparation. Resource loading and
+    /// rendering are separate checks and can still fail.
+    pub playback_gap: Option<PlaybackGap>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlaybackGap {
+    pub code: String,
+    pub owner: Option<String>,
+    pub form: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Issue {
+    pub code: &'static str,
+    pub message: String,
+    pub span: Option<ByteSpan>,
+    pub related: Box<[ByteSpan]>,
+    pub owner: Option<String>,
+    pub hint: Box<str>,
+}
+
+impl Issue {
+    fn located(mut self, source: &str) -> Self {
+        if let Some(prefix) = self.span.and_then(|span| source.get(..span.start())) {
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = prefix
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                + 1;
+            self.message = format!("Line {line}, column {column} — {}", self.message);
+        }
+        self
+    }
+
+    pub fn refusal(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            span: None,
+            related: Box::default(),
+            owner: None,
+            hint: Box::default(),
+        }
+    }
+}
+impl From<authored::Diagnostic> for Issue {
+    fn from(value: authored::Diagnostic) -> Self {
+        Self {
+            code: value.code(),
+            message: value.kind.to_string(),
+            span: Some(value.span),
+            related: Box::default(),
+            owner: None,
+            hint: value.hint().into(),
+        }
+    }
+}
+impl From<Finding> for Issue {
+    fn from(value: Finding) -> Self {
+        Self {
+            code: value.code(),
+            message: value.to_string(),
+            hint: value.hint().into(),
+            span: value.span,
+            related: value.related.into(),
+            owner: Some(value.owner),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Candidate {
+    pub document: ClipDocument,
+    pub score: ast::Project,
+    pub source: String,
+    pub warnings: Vec<Issue>,
+}
+
+impl Candidate {
+    pub fn parse(source: String) -> Result<Self, Issue> {
+        let (project, warnings) = Self::read(&source)?;
+        Ok(Self::prepare(project, source, warnings))
+    }
+
+    /// Restore identities when the copy exactly matches a typed predecessor.
+    /// The recovery worker owns the bytes. Ordinary edits never decode history.
+    pub(crate) fn recover(source: String, predecessor: Option<&[u8]>) -> Result<Self, Issue> {
+        if let Some(bytes) = predecessor
+            && let Ok(saved) = decode(bytes)
+            && saved.source == source
+        {
+            return Ok(saved);
+        }
+        Self::parse(source)
+    }
+
+    fn read(source: &str) -> Result<(authored::Project, Vec<Issue>), Issue> {
+        let input = authored::parse_bytes(source.as_bytes(), Default::default())
+            .map_err(|error| Issue::from(error).located(source))?;
+        let report = authored::validation::diagnostics(&input);
+        let mut warnings: Vec<_> = report
+            .hints
+            .iter()
+            .map(|hint| Issue {
+                code: hint.kind.authored_code(),
+                message: hint.hint.clone(),
+                hint: hint.hint.clone().into(),
+                span: Some(hint.span),
+                related: Box::default(),
+                owner: None,
+            })
+            .collect();
+        for finding in report.findings {
+            if finding.severity() == Severity::Error {
+                return Err(Issue::from(finding).located(source));
+            }
+            warnings.push(finding.into());
+        }
+        Ok((input.project, warnings))
+    }
+
+    pub(crate) fn parse_edit(source: String, previous: &authored::Project) -> Result<Self, Issue> {
+        let (parsed, warnings) = Self::read(&source)?;
+        let project = identities::reconcile(previous, &parsed).unwrap_or(parsed);
+        Ok(Self::prepare(project, source, warnings))
+    }
+
+    pub fn from_project(project: authored::Project) -> Result<Self, Issue> {
+        let source = authored::serialize_checked(&project)?;
+        let (parsed, warnings) = Self::read(&source)?;
+        if authored::serialize(&parsed) != source {
+            return Err(Issue::refusal(
+                "authored.roundtrip",
+                "Cannot reopen this edit without changing the document",
+            ));
+        }
+        Ok(Self::prepare(project, source, warnings))
+    }
+
+    fn prepare(project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
+        let (score, playback_gap) = match project.lower() {
+            Ok(score) => (score, None),
+            Err(error) => {
+                let (code, owner, form) = match &error {
+                    LowerError::NotYetPlayable { owner, form } => (
+                        "not_yet_playable",
+                        Some(owner.clone()),
+                        Some(format!("{form:?}")),
+                    ),
+                    _ => ("lowering_failed", None, None),
+                };
+                let gap = PlaybackGap {
+                    code: code.into(),
+                    owner,
+                    form,
+                    message: error.to_string(),
+                };
+                // The UI still needs a title and a transport clock. There is
+                // deliberately no earlier score to start or export.
+                let mut shell =
+                    crate::commands::new_project_document(project.name.clone().unwrap_or_default());
+                shell.properties = project.properties();
+                (shell, Some(gap))
+            }
+        };
+        Self {
+            document: ClipDocument {
+                project,
+                playback_gap,
+            },
+            score,
+            source,
+            warnings,
+        }
+    }
+}
+
+const HEADER: &[u8] = b"OC-CLIP\x01";
+
+fn encode(project: &authored::Project, source: &str) -> Result<Vec<u8>, String> {
+    let mut output = flate2::write::ZlibEncoder::new(HEADER.to_vec(), flate2::Compression::fast());
+    let bytes = serde_json::to_vec(&(project, source)).map_err(|e| e.to_string())?;
+    let limits = SourceLimits::default().document;
+    if bytes.len() > limits.max_decoded_bytes {
+        return Err("Clip history entry exceeds the document limit".into());
+    }
+    output.write_all(&bytes).map_err(|e| e.to_string())?;
+    let result = output.finish().map_err(|e| e.to_string())?;
+    if result.len() > limits.max_encoded_bytes {
+        return Err("Compressed history entry exceeds the document limit".into());
+    }
+    Ok(result)
+}
+
+pub(super) const HEAD_PREFIX: &str = "oc-clip-history-v1:";
+pub(super) fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, String> {
+    use base64::Engine;
+    let data = encode(&doc.project, source)?;
+    Ok(format!(
+        "{HEAD_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(data)
+    ))
+}
+
+pub(super) fn decode_head(head: &str) -> Result<Candidate, String> {
+    use base64::Engine;
+    let raw = head
+        .strip_prefix(HEAD_PREFIX)
+        .ok_or("Incompatible history")?;
+    if raw.len() > SourceLimits::default().document.max_encoded_bytes * 2 {
+        return Err("Clip history exceeds size limit".into());
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map_err(|error| error.to_string())?;
+    decode(&data)
+}
+
+fn decode(bytes: &[u8]) -> Result<Candidate, String> {
+    let limits = SourceLimits::default().document;
+    let data = bytes
+        .strip_prefix(HEADER)
+        .ok_or("Expected a clip history entry")?;
+    if bytes.len() > limits.max_encoded_bytes {
+        return Err("Clip history entry is too large".into());
+    }
+    let mut plain = vec![];
+    flate2::read::ZlibDecoder::new(data)
+        .take(limits.max_decoded_bytes as u64 + 1)
+        .read_to_end(&mut plain)
+        .map_err(|e| e.to_string())?;
+    if plain.len() > limits.max_decoded_bytes {
+        return Err("Clip history entry is too large".into());
+    }
+    let (project, source): (authored::Project, String) =
+        serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+    let (parsed, warnings) = Candidate::read(&source).map_err(|e| e.message)?;
+    if authored::serialize_checked(&project).map_err(|e| e.to_string())?
+        != authored::serialize(&parsed)
+    {
+        return Err("Clip history source and document disagree".into());
+    }
+    Ok(Candidate::prepare(project, source, warnings))
+}
+
+pub(super) fn entry_changes(forward: &[u8], inverse: &[u8]) -> Option<oc_dsl::change::ChangeSet> {
+    if !forward.starts_with(HEADER) {
+        return None;
+    }
+    let after = decode(forward).ok()?;
+    let before = decode(inverse).ok()?;
+    Some(changes(&before.document.project, &after.document.project))
+}
+
+/// Use authored owners for history, including projects that cannot lower.
+/// A shared definition can affect several tracks. Report each one once.
+pub(crate) fn changes(
+    before: &authored::Project,
+    after: &authored::Project,
+) -> oc_dsl::change::ChangeSet {
+    use oc_dsl::change::{Change, ChangeSet, MAX_CHANGES};
+    use std::collections::{BTreeMap, BTreeSet};
+    let old: BTreeMap<_, _> = before.tracks.iter().map(|row| (&row.name, row)).collect();
+    let new: BTreeMap<_, _> = after.tracks.iter().map(|row| (&row.name, row)).collect();
+    let old_clips: BTreeMap<_, _> = before.clips.iter().map(|clip| (&clip.name, clip)).collect();
+    let changed: BTreeSet<_> = after
+        .clips
+        .iter()
+        .filter(|clip| old_clips.get(&clip.name).copied() != Some(*clip))
+        .map(|clip| &clip.name)
+        .collect();
+    let mut changes = vec![];
+    for row in &before.tracks {
+        if !new.contains_key(&row.name) {
+            changes.push(Change::TrackRemoved {
+                track: row.name.clone(),
+            });
+        }
+    }
+    for row in &after.tracks {
+        let track = row.name.clone();
+        let Some(prior) = old.get(&track) else {
+            changes.push(Change::TrackAdded { track });
+            continue;
+        };
+        let uses_changed=row.placements.iter().any(|p|matches!(&p.content,authored::PlacedContent::Shared(r) if changed.contains(&r.name)));
+        if prior.placements != row.placements || uses_changed {
+            changes.push(Change::ClipsEdited { track, span: None });
+        } else if *prior != row {
+            changes.push(Change::TrackChanged { track });
+        }
+    }
+    if before.clock != after.clock || before.export != after.export {
+        changes.push(Change::ProjectSettings);
+    }
+    if before.name != after.name {
+        changes.push(Change::ProjectRenamed {
+            from: before.name.clone(),
+            to: after.name.clone(),
+        });
+    }
+    if before.master != after.master {
+        changes.push(Change::MasterChanged);
+    }
+    for bus in &after.buses {
+        if before
+            .buses
+            .iter()
+            .any(|prior| prior.name == bus.name && prior != bus)
+        {
+            changes.push(Change::BusChanged {
+                bus: bus.name.clone(),
+            });
+        }
+    }
+    for preset in &after.presets {
+        if before
+            .presets
+            .iter()
+            .any(|prior| prior.name == preset.name && prior != preset)
+        {
+            changes.push(Change::PresetChanged {
+                preset: preset.name.clone(),
+            });
+        }
+    }
+    let more = changes.len().saturating_sub(MAX_CHANGES) as u32;
+    changes.truncate(MAX_CHANGES);
+    ChangeSet { changes, more }
+}
+
+impl UndoStack {
+    pub(super) fn clip_entry(
+        &self,
+        before: (&ClipDocument, &str),
+        after: (&ClipDocument, &str),
+        edit: UndoEdit,
+    ) -> Result<UndoEntry, String> {
+        #[cfg(test)]
+        if self.fail_encode {
+            return Err("History encoding failed".into());
+        }
+        let forward = encode(&after.0.project, after.1)?;
+        let inverse = encode(&before.0.project, before.1)?;
+        Ok(UndoEntry {
+            id: fresh_entry_id(),
+            author: edit.author.unwrap_or_else(crate::edit_history::acting),
+            cause: edit.cause,
+            forward,
+            inverse,
+            tag: edit.tag,
+            scopes: edit.scopes,
+            timestamp: SystemTime::now(),
+        })
+    }
+
+    pub(super) fn push_clip_entry(&mut self, entry: UndoEntry) {
+        self.invalidate_gestures();
+        self.merge_base = None;
+        self.undo.push(entry);
+        self.cap_unjournaled();
+        self.drop_redo();
+    }
+
+    pub(crate) fn clip_predecessor(&self) -> Option<Vec<u8>> {
+        self.undo.last().map(|entry| entry.inverse.clone())
+    }
+
+    pub(super) fn clip_head(&self) -> Result<Option<Candidate>, String> {
+        self.undo
+            .last()
+            .or_else(|| self.redo.last())
+            .map(|entry| decode(&entry.forward))
+            .transpose()
+    }
+
+    fn clip_level(&mut self, level: usize) -> Result<Candidate, String> {
+        if level > self.total_levels() || level == self.applied_level() {
+            return Err("No such history step".into());
+        }
+        let end = self.below + self.undo.len() + self.redo.len();
+        if level < self.below || level > end {
+            if self.is_dirty() {
+                return Err("History is not synchronized".into());
+            }
+            let journal = self.journal.as_ref().ok_or("No history journal")?;
+            let index = level.saturating_sub(1);
+            let row = journal
+                .read_range(index..index + 1)
+                .map_err(|e| e.to_string())?
+                .pop()
+                .ok_or("Missing history entry")?;
+            let candidate = decode(if level == 0 {
+                &row.inverse
+            } else {
+                &row.forward
+            })?;
+            self.reload_window(level).map_err(|e| e.to_string())?;
+            self.dirty = true;
+            return Ok(candidate);
+        }
+        let local = level - self.below;
+        let entry = if local < self.undo.len() {
+            &self.undo[local]
+        } else {
+            &self.redo[self.redo.len() - (local - self.undo.len())]
+        };
+        let candidate = decode(&entry.inverse)?;
+        self.move_cursor(local);
+        Ok(candidate)
+    }
+}
+
+impl AppStateInner {
+    pub(crate) fn require_score(&self) -> Result<(), String> {
+        if self.authored.is_some() {
+            Err(SCORE_ONLY.into())
+        } else {
+            Ok(())
+        }
+    }
+    pub(crate) fn require_playback(&self) -> Result<(), String> {
+        if let Some(gap) = self.authored.as_ref().and_then(|d| d.playback_gap.as_ref()) {
+            return Err(gap.message.clone());
+        }
+        Ok(())
+    }
+    /// Returning to the base cancels publication, but a previous preparation
+    /// is still stale even though the source and revision match again.
+    pub(crate) fn clip_batch_edited(&self) -> bool {
+        self.transaction
+            .as_ref()
+            .is_some_and(|batch| batch.base_epoch != self.content_epoch)
+    }
+
+    pub(crate) fn commit_clip(
+        &mut self,
+        mut next: Candidate,
+        edit: UndoEdit,
+        expected: u64,
+        owner: Option<&str>,
+    ) -> Result<(), String> {
+        self.refuse_in_preview()?;
+        let current = self.authored.as_ref().ok_or("Expected a clip document")?;
+        if expected != self.revision {
+            return Err("Document revision changed".into());
+        }
+        if let Some(batch) = &self.transaction
+            && Some(batch.owner.as_str()) != owner
+        {
+            return Err("Another editor owns the active transaction".into());
+        }
+        if self.dsl_source == next.source {
+            return Ok(());
+        }
+        // Comments and formatting never replace the established identities.
+        if authored::serialize(&current.project) == authored::serialize(&next.document.project) {
+            next.document = current.clone();
+            next.score = self.project.clone();
+        }
+        let before = match &self.transaction {
+            Some(batch) => (
+                batch.authored.as_ref().ok_or("Workspace changed")?,
+                batch.dsl_source.as_str(),
+            ),
+            None => (current, self.dsl_source.as_str()),
+        };
+        // Encode both sides first. Even inside a turn the latest candidate
+        // always has a complete, publishable undo entry.
+        let entry = self
+            .undo
+            .clip_entry(before, (&next.document, &next.source), edit)?;
+        if let Some(batch) = &mut self.transaction {
+            let step = batch.clip_entry.as_ref().map_or_else(
+                || entry.inverse.clone(),
+                |previous| previous.forward.clone(),
+            );
+            let budget = SourceLimits::default().document.max_decoded_bytes;
+            if step.len() + batch.clip_steps.iter().map(Vec::len).sum::<usize>() > budget {
+                return Err("Finish this transaction before making more edits.".into());
+            }
+            batch.clip_steps.push(step);
+            batch.clip_entry = Some(entry);
+        } else {
+            self.undo.push_clip_entry(entry);
+        }
+        self.install_clip(next);
+        Ok(())
+    }
+    pub(super) fn undo_clip_step(&mut self) -> Result<String, String> {
+        let batch = self.transaction.as_mut().ok_or("no active transaction")?;
+        let previous = batch.clip_steps.last();
+        let index = self.undo.undo.len().checked_sub(batch.clip_undos + 1);
+        let base = index.and_then(|index| self.undo.undo.get(index));
+        let bytes = previous
+            .or_else(|| base.map(|entry| &entry.inverse))
+            .ok_or("Nothing to undo")?;
+        let candidate = decode(bytes)?;
+        let entry = self.undo.clip_entry(
+            (
+                batch.authored.as_ref().ok_or("Workspace changed")?,
+                &batch.dsl_source,
+            ),
+            (&candidate.document, &candidate.source),
+            UndoEdit::new(batch.label.clone(), super::UndoScope::Project)
+                .by(crate::edit_history::Author::from_caller(&batch.owner)),
+        )?;
+        if batch.clip_steps.pop().is_none() {
+            batch.clip_undos += 1;
+        }
+        batch.clip_entry = Some(entry);
+        let label = batch.label.clone();
+        self.install_clip(candidate);
+        Ok(label)
+    }
+
+    pub(super) fn install_clip(&mut self, next: Candidate) {
+        // An inverse proposal and an undo can both return to the base. Preserve
+        // its identities and leave earlier provisional steps available to undo.
+        if let Some(batch) = &mut self.transaction
+            && next.source == batch.dsl_source
+        {
+            self.authored = batch.authored.clone();
+            self.project = batch.project.clone();
+            batch.clip_entry = None;
+        } else {
+            self.authored = Some(next.document);
+            self.project = next.score;
+        }
+        self.dsl_source = next.source;
+        self.resync_after_history();
+        if let Some(batch) = &mut self.transaction
+            && batch.clip_entry.is_none()
+        {
+            batch.changed = false;
+            self.dirty = batch.dirty;
+        }
+    }
+    pub(super) fn restore_clip_level(&mut self, level: usize) -> Result<(), String> {
+        if self.transaction.is_some() {
+            return Err("Finish the clip transaction before moving history".into());
+        }
+        if level == self.undo.applied_level() {
+            return Ok(());
+        }
+        let candidate = self.undo.clip_level(level)?;
+        self.install_clip(candidate);
+        Ok(())
+    }
+}
+
+/// Refuse score commands before native gestures, imports or recording can
+/// start. Publication also checks the document under the state lock.
+pub(crate) fn guard_desktop<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    use tauri::Manager;
+    move |invoke| {
+        let name = invoke.message.command();
+        if !clip_command(name)
+            && invoke
+                .message
+                .webview()
+                .state::<super::AppState>()
+                .lock_inner()
+                .authored
+                .is_some()
+        {
+            invoke.resolver.reject(SCORE_ONLY);
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
+fn clip_command(name: &str) -> bool {
+    name.starts_with("sessions_")
+        || name.starts_with("workspace")
+        || name.starts_with("history_")
+        || (name.starts_with("ai_")
+            && !matches!(
+                name,
+                "ai_apply_edit" | "ai_build_context" | "ai_build_generate_context"
+            ))
+        || matches!(
+            name,
+            "set_loop_region"
+                | "set_punch_region"
+                | "set_click"
+                | "set_input_io"
+                | "set_input_monitor"
+                | "set_audio_io"
+                | "set_midi_config"
+                | "set_midi_record_settings"
+                | "local_content_summary"
+                | "local_content_listing"
+                | "local_content_scan"
+                | "project_compatibility_report"
+                | "network_settings"
+                | "network_diagnose"
+                | "network_save"
+                | "network_test"
+                | "preferences_export"
+                | "preferences_import"
+                | "set_performance_settings"
+                | "list_library_patches"
+                | "list_patch_preferences"
+                | "set_patch_favorite"
+                | "plugin_index_status"
+                | "open_folder_privacy_settings"
+                | "storage_scan"
+                | "open_storage_folder"
+                | "export_diagnostics"
+                | "reveal_diagnostics"
+                | "clip_project"
+                | "update_clip_source"
+                | "clip_operation"
+                | "new_project_at"
+                | "open_file"
+                | "save_file"
+                | "move_project"
+                | "get_project"
+                | "get_dsl_source"
+                | "get_undo_state"
+                | "list_recoveries"
+                | "restore_recovery"
+                | "discard_recovery"
+                | "diff_dsl"
+                | "get_transport_state"
+                | "transport_play"
+                | "transport_seek"
+                | "transport_stop"
+                | "transport_pause"
+                | "transport_mute"
+                | "transport_unmute"
+                | "render_offline"
+                | "render_audio"
+                | "render_stems"
+                | "cancel_export"
+                | "export_target_exists"
+                | "export_capabilities"
+                | "reveal_export"
+                | "get_ab_audition_state"
+                | "project_build_progress"
+                | "meter_snapshot"
+                | "set_monitor_mono"
+                | "reset_meter_clip"
+                | "set_spectrum"
+                | "audio_file_preview"
+                | "preview_saved_audition"
+                | "open_saved_audition_render"
+                | "stop_audition"
+                | "pause_audition"
+                | "resume_audition"
+                | "claim_web_audio"
+                | "release_web_audio"
+                | "get_audio_io"
+                | "get_audio_config"
+                | "list_audio_devices"
+                | "list_audio_io"
+                | "get_midi_activity"
+                | "get_midi_config"
+                | "list_midi_ports"
+                | "devices_catalog"
+                | "device_presets"
+                | "plugin_catalog"
+                | "plugin_search"
+                | "poll_plugin_host_events"
+                | "poll_plugin_gui_closed"
+                | "soundfonts_list"
+                | "sound_packs_list"
+                | "list_content_libraries"
+                | "local_sample_search"
+                | "local_sample_preview"
+                | "sample_market_search"
+                | "sample_preview"
+                | "sample_market_providers"
+                | "preview_state"
+                | "session_audio_settings"
+                | "session_audio_save"
+                | "load_ai_config"
+                | "save_ai_config"
+                | "app_info"
+                | "take_startup_project"
+                | "peek_project_open_request"
+                | "acknowledge_project_open_request"
+                | "open_url"
+                | "reveal_path"
+                | "storage_report"
+                | "performance_facts"
+                | "discard_unsaved"
+                | "prepare_quit"
+                | "quit_now"
+        )
+}
+
+#[cfg(test)]
+mod tests;

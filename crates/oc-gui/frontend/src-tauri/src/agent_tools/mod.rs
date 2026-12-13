@@ -3,6 +3,7 @@
 pub mod audio_analysis;
 pub mod audio_clip;
 pub mod bus;
+pub mod clips;
 pub mod content;
 pub mod device;
 pub mod effects;
