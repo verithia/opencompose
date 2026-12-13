@@ -168,6 +168,8 @@ pub(crate) struct StagedFile {
     temporary: PathBuf,
     target: PathBuf,
     collected: Option<Collected>,
+    // Drop runs rollback before this descriptor releases the directory.
+    _resource_lock: std::fs::File,
 }
 
 impl StagedFile {
@@ -206,6 +208,24 @@ fn stage_text(
         .map_err(|e| e.to_string())?
         .as_nanos();
     let temporary = parent.join(format!(".ocp-save-{}-{stamp}.tmp", std::process::id()));
+    // Project locks are reentrant within one process. A separate description
+    // protects all names in this directory from adopting uncommitted media.
+    // A clip save can already own the document lock, so never wait here.
+    use crate::private_fs::{LockMode, LockWait};
+    let locks = crate::project_data::locks_root();
+    crate::private_fs::ensure_dir(&locks).map_err(|e| e.to_string())?;
+    let key = crate::project_data::path_key(destination);
+    let mode = if collection.files.is_empty() {
+        LockMode::Shared
+    } else {
+        LockMode::Exclusive
+    };
+    let resource_lock = crate::private_fs::lock(
+        &locks.join(format!("resources-{key}.lock")),
+        mode,
+        LockWait::NoWait,
+    )
+    .map_err(|e| e.to_string())?;
     let collected = publish_collection(collection, destination, new)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -219,6 +239,7 @@ fn stage_text(
         temporary,
         target: new.to_owned(),
         collected: Some(collected),
+        _resource_lock: resource_lock,
     };
     let result = file
         .write_all(source.as_bytes())
@@ -1150,6 +1171,41 @@ mod tests {
     }
 
     const KIT_SOURCE: &str = "@project \"Kit\"\n  tempo: 120\n  time_signature: 4/4\n@kit basic\n  pad kick | note: C2\n  pad snare | note: D2\n  layer kick | low: 1, high: 127, sample: \"media/kick.wav\"\n  layer snare | low: 1, high: 127, sample: \"media/snare.wav\"\n@track drums | instrument: drums/drumkit, preset: basic\n  @pattern beat [1:1 - 1:2]\n    kick 1:0 ff\n    snare 1:1 ff\n";
+
+    #[test]
+    fn staged_media_cannot_be_adopted_before_commit_or_rollback() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.old().join("media")).unwrap();
+        write_sample(&f.old().join("media/kick.wav"));
+        write_sample(&f.old().join("media/snare.wav"));
+        let kit = oc_dsl::parse(KIT_SOURCE).unwrap();
+        let stage = |target: &Path| stage_score(&kit, KIT_SOURCE, Some(&f.source()), target, None);
+        let first = stage(&f.target()).unwrap();
+        let sample = f.new_dir().join("media/kick.wav");
+        assert!(sample.is_file());
+        let other = f.new_dir().join("other.ocp");
+        for target in [f.target(), other.clone()] {
+            assert!(stage(&target).is_err());
+            assert!(!target.exists());
+        }
+        // Independent folders can publish while this one is reserved.
+        let separate = Fixture::new();
+        stage(&separate.target()).unwrap().file.publish().unwrap();
+        drop(first);
+        assert!(!sample.exists());
+        assert!(oc_dsl::media::missing(&kit, &separate.new_dir()).is_empty());
+
+        // A failed replacement gives up the reservation and its own assets.
+        std::fs::create_dir(&other).unwrap();
+        assert!(stage(&other).unwrap().file.publish().is_err());
+        assert!(!sample.exists());
+        stage(&f.target()).unwrap().file.publish().unwrap();
+        // A later failed writer reuses the winner's assets and leaves them intact.
+        assert!(stage(&other).unwrap().file.publish().is_err());
+        let winner = oc_dsl::parse(&std::fs::read_to_string(f.target()).unwrap()).unwrap();
+        assert!(oc_dsl::media::missing(&winner, &f.new_dir()).is_empty());
+        assert_eq!(render(&winner, f.new_dir()), render(&kit, f.old()));
+    }
 
     #[test]
     fn a_relative_kit_moves_its_layer_samples_and_still_renders() {

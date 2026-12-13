@@ -1147,12 +1147,14 @@ pub(crate) fn save_captured(
             None
         };
         let mut inner = state.lock_inner();
-        // A distinct destination can keep a copy. A stale save must never
-        // overwrite the original or a file another save made active.
+        // A distinct destination can keep a copy. After another publication,
+        // an existing target might hold a newer save even if it is no longer open.
         if !can_publish(&inner, &request)
             && (staged.is_none()
                 || !request.changes_path()
-                || inner.file_path.as_ref() == Some(&request.save_path))
+                || inner.file_path.as_ref() == Some(&request.save_path)
+                || (inner.save_epoch != request.save_epoch
+                    && request.save_path.try_exists().unwrap_or(true)))
         {
             return Err(ProjectError::save_changed());
         }

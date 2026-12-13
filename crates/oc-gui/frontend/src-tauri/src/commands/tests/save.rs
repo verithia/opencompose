@@ -332,6 +332,36 @@ fn stale_in_place_score_cannot_replace_a_newer_save() {
 }
 
 #[test]
+fn stale_copy_cannot_replace_a_newer_save_after_opening_another_project() {
+    let (dir, state) = saved_state("save-then-open");
+    let target = dir.path().join("newer.ocp");
+    let old = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let expected = {
+        let mut inner = state.lock_inner();
+        inner.project.properties.tempo = 141.0;
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.bump_revision();
+        inner.dirty = true;
+        inner.dsl_source.clone()
+    };
+    let latest = save_document(Some(target.display().to_string()), &state, None).unwrap();
+    assert!(latest.published);
+    let next = dir.path().join("other.ocp");
+    std::fs::write(&next, SONG).unwrap();
+    crate::commands::open_project(&mut state.lock_inner(), SONG, Some(next.clone())).unwrap();
+    let delayed = save_captured(old, &state);
+    assert_eq!(std::fs::read_to_string(target).unwrap(), expected);
+    assert!(matches!(
+        delayed,
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_ref(), Some(&next));
+    assert_eq!(inner.save_epoch, latest.save_epoch);
+    assert!(!inner.dirty);
+}
+
+#[test]
 fn save_as_losing_the_path_race_only_writes_a_copy() {
     let (dir, state) = saved_state("save-as-race");
     let first = dir.path().join("first.ocp");

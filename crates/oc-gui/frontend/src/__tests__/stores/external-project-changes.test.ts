@@ -45,7 +45,7 @@ describe("external project synchronization", () => {
     expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(["get_undo_state"]);
   });
 
-  it.each(["external", "playback", "rename"])("reconciles a withheld %s edit when Open fails", async kind => {
+  it.each(["external", "playback", "rename", "refresh-only"])("reconciles a %s edit when Open fails", async kind => {
     const loaded = { ...snapshot(10), document_start: 8, save_epoch: 2 };
     const edited = { ...loaded, ...snapshot(11, "Surviving edit"), dirty: true };
     let live = loaded;
@@ -72,7 +72,7 @@ describe("external project synchronization", () => {
     if (pending) {
       finishEdit();
       await pending;
-    } else {
+    } else if (kind === "external") {
       expect(store.applyExternalSnapshot(edited)).toBe(false);
     }
     expect(store.projectRevision).toBe(10);
