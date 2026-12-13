@@ -290,70 +290,143 @@ fn publish(
     }
     // Bytes already on disk are the durable record: a second exit event, or an
     // edit that changed nothing, must not rewrite the file.
-    let previous = std::fs::read(path).ok();
+    let previous = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if expected.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
+            crate::project_resources::save(project, source, Some(path), path)
+                .map_err(|error| format!("could not write the project file: {error}"))?;
+            return Ok(Published::Bytes(source.len()));
+        }
+        Err(error) => return Err(format!("could not read the previous project: {error}")),
+    };
     if expected.is_some()
-        && previous
-            .as_deref()
-            .and_then(crate::project_data::content_sha256_bytes)
-            .as_deref()
-            != expected
+        && crate::project_data::content_sha256_bytes(&previous).as_deref() != expected
     {
         return Err("The project file changed before saving.".into());
     }
-    if previous.as_deref() == Some(source.as_bytes()) {
+    if previous == source.as_bytes() {
         return Ok(Published::Current);
     }
-    if let Some(previous) = previous {
-        replace_file(&backup_path(path), &previous)
-            .map_err(|error| format!("could not keep the previous content: {error}"))?;
-    }
-    if let Some(expected) = expected {
-        let staged =
-            crate::project_resources::stage_score(project, source, Some(path), path, None)?;
+    let staged = crate::project_resources::stage_score(project, source, Some(path), path, None)
+        .map_err(|error| format!("could not stage the project file: {error}"))?;
+    with_backup(&backup_path(path), &previous, || {
         // A standalone host owns the original bytes only. Rechecking after
-        // sync narrows the race with external editors but cannot exclude them.
-        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
-            || crate::project_data::content_sha256(path).as_deref() != Some(expected)
+        // both syncs narrows the race with external editors but cannot exclude them.
+        if expected.is_some()
+            && (!path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                || crate::project_data::content_sha256(path).as_deref() != expected)
         {
             return Err("The project file changed before saving.".into());
         }
-        staged.file.publish()?;
-    } else {
-        crate::project_resources::save(project, source, Some(path), path)
-            .map_err(|error| format!("could not write the project file: {error}"))?;
-    }
+        staged.file.publish()
+    })?;
     Ok(Published::Bytes(source.len()))
 }
 
-/// Replace `path` through a temporary file beside it, so a failure leaves
-/// neither a partial backup nor a temporary file.
-///
-/// Unlike `private_fs::write_atomic`, this never changes the mode of the
-/// directory: that directory is the operator's, not ours.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+fn backup_temp(path: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let temporary = parent.join(format!(".ocp-bak-{}-{nanos}.tmp", std::process::id()));
-    let outcome = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if outcome.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    tempfile::Builder::new()
+        .prefix(".ocp-bak-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+}
+
+/// Retain the actual directory entry until the project write succeeds.
+fn park_backup(path: &Path) -> std::io::Result<Option<tempfile::TempPath>> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(entry) if !entry.is_file() => {
+            return Err(std::io::Error::other("the backup is not a regular file"));
+        }
+        Ok(_) => {}
     }
-    outcome
+    let parked = backup_temp(path)?.into_temp_path();
+    std::fs::rename(path, &parked)?;
+    Ok(Some(parked))
+}
+
+/// A competing writer can claim the path while a backup is parked. Keep
+/// both files in that case and report where the recovery copy remains.
+fn restore_backup(parked: tempfile::TempPath, path: &Path) -> Result<(), String> {
+    if let Err(error) = parked.persist_noclobber(path) {
+        let retained = error.path.keep().map_err(|e| e.to_string())?;
+        return Err(format!(
+            "could not restore the backup: {} (retained at {})",
+            error.error,
+            retained.display()
+        ));
+    }
+    Ok(())
+}
+
+fn withdraw_backup(path: &Path, installed: &std::fs::File, bytes: &[u8]) -> Result<(), String> {
+    let original = installed.metadata().map_err(|error| error.to_string())?;
+    let ours = |candidate: &Path| {
+        let Ok(meta) = candidate.symlink_metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != original.len() || meta.len() != bytes.len() as u64 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != (original.dev(), original.ino()) {
+                return false;
+            }
+        }
+        std::fs::read(candidate).is_ok_and(|current| current == bytes)
+    };
+    // Recheck the entry after moving it aside. A replacement between the
+    // first check and the rename belongs to its writer and must survive.
+    if ours(path)
+        && let Some(parked) = park_backup(path).map_err(|error| error.to_string())?
+        && !ours(&parked)
+    {
+        restore_backup(parked, path)?;
+    }
+    Ok(())
+}
+
+/// Two filenames cannot be committed in one rename. Finish both staged
+/// writes before rotating the backup, and undo that rotation on refusal.
+fn with_backup(
+    path: &Path,
+    bytes: &[u8],
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let prepare = || -> std::io::Result<_> {
+        let mut staged = backup_temp(path)?;
+        staged.write_all(bytes)?;
+        staged.as_file().sync_all()?;
+        let prior = park_backup(path)?;
+        Ok((staged, prior))
+    };
+    let (staged, prior) =
+        prepare().map_err(|e| format!("could not keep the previous content: {e}"))?;
+    let mut reason = match staged.persist_noclobber(path) {
+        Err(error) => format!("could not keep the previous content: {error}"),
+        Ok(installed) => {
+            let Err(mut reason) = publish() else {
+                return Ok(());
+            };
+            if let Err(error) = withdraw_backup(path, &installed, bytes) {
+                reason.push_str(&format!(". Backup rollback failed: {error}"));
+            }
+            reason
+        }
+    };
+    if let Some(prior) = prior
+        && let Err(error) = restore_backup(prior, path)
+    {
+        reason.push_str(&format!(". {error}"));
+    }
+    Err(reason)
 }
 
 fn report_write(path: &Path, bytes: usize) {
@@ -392,3 +465,31 @@ fn record(line: String) {
 
 #[cfg(not(test))]
 fn record(_line: String) {}
+
+#[cfg(test)]
+mod backup_tests {
+    #[test]
+    fn backup_rollback_preserves_an_unrelated_writers_replacement() {
+        for replace in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("song.ocp.bak");
+            std::fs::write(&path, b"Previous recovery point").unwrap();
+            let result = super::with_backup(&path, b"Original", || {
+                assert_eq!(std::fs::read(&path).unwrap(), b"Original");
+                if replace {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                std::fs::write(&path, b"External").unwrap();
+                Err("failed project publication".into())
+            });
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"External");
+            let other = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|entry| *entry != path)
+                .unwrap();
+            assert_eq!(std::fs::read(other).unwrap(), b"Previous recovery point");
+        }
+    }
+}

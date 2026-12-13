@@ -1022,10 +1022,20 @@ fn desktop_open_replaces_clean_score_and_clip() {
 }
 
 fn changed_during_staging(clips: bool, replace: bool) {
+    for existing in [false, true] {
+        changed_with_backup(clips, replace, existing);
+    }
+}
+
+fn changed_with_backup(clips: bool, replace: bool, existing: bool) {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), clips, None);
     let original = rig.binding.project.clone();
     let before = fs::read(&original).unwrap();
+    let backup = crate::project_persist::backup_path(&original);
+    if existing {
+        fs::write(&backup, b"Earlier recovery point").unwrap();
+    }
     let moved = dir.path().join("moved.ocp");
     let from = original.clone();
     let to = moved.clone();
@@ -1046,6 +1056,11 @@ fn changed_during_staging(clips: bool, replace: bool) {
     assert_eq!(result["code"], "save_failed", "{result}");
     assert_eq!(result["changed"], true);
     assert!(rig.state().lock_inner().dirty);
+    if existing {
+        assert_eq!(fs::read(&backup).unwrap(), b"Earlier recovery point");
+    } else {
+        assert!(!backup.exists());
+    }
     let edited = rig.source();
     assert_ne!(edited.as_bytes(), before);
     if replace {
@@ -1057,6 +1072,7 @@ fn changed_during_staging(clips: bool, replace: bool) {
         true
     );
     assert_eq!(fs::read_to_string(original).unwrap(), edited);
+    assert_eq!(fs::read(backup).unwrap(), before);
     assert!(!rig.state().lock_inner().dirty);
 }
 

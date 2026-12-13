@@ -659,6 +659,102 @@ fn a_publish_does_not_hold_the_document_lock() {
     );
 }
 
+fn check_refused_backup<T>(block: impl Fn(&Fixture) -> T) {
+    for existing in [true, false] {
+        let fixture = Fixture::new("backup-refused");
+        let baseline = fixture.bytes();
+        let edited = set_mute(&fixture.state, true);
+        if existing {
+            std::fs::write(fixture.backup(), b"Earlier recovery point").unwrap();
+        }
+        let names = fixture.names();
+        let guard = block(&fixture);
+        let saved = flush_state(&fixture.state);
+        drop(guard);
+        assert!(saved.is_err());
+        assert_eq!(fixture.bytes(), baseline);
+        assert_eq!(fixture.names(), names);
+        if existing {
+            assert_eq!(
+                std::fs::read(fixture.backup()).unwrap(),
+                b"Earlier recovery point"
+            );
+        }
+        assert!(fixture.state.lock_inner().dirty);
+        assert_eq!(flush_state(&fixture.state).unwrap(), Some(edited.len()));
+        assert_eq!(fixture.bytes(), edited.as_bytes());
+        assert_eq!(std::fs::read(fixture.backup()).unwrap(), baseline);
+    }
+}
+
+#[test]
+fn resource_contention_preserves_the_previous_backup() {
+    check_refused_backup(|fixture| {
+        use crate::private_fs::{LockMode, LockWait};
+        use crate::process_lock::ProcessLock;
+        let root = ProcessLock::shared_directory(&ProcessLock::account_data().unwrap());
+        crate::private_fs::ensure_dir(&root).unwrap();
+        let key = crate::project_data::path_key(fixture.dir.path());
+        crate::private_fs::lock(
+            &root.join(format!("resources-{key}.lock")),
+            LockMode::Exclusive,
+            LockWait::NoWait,
+        )
+        .unwrap()
+    });
+}
+
+#[test]
+fn failed_project_rename_preserves_the_previous_backup() {
+    check_refused_backup(|fixture| {
+        let folder = fixture.dir.path().to_owned();
+        crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
+            let temporary = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".ocp-save-")
+                })
+                .unwrap();
+            std::fs::remove_file(temporary).unwrap();
+        })));
+    });
+}
+
+#[test]
+fn backup_directory_conflict_refuses_the_write_without_changing_the_project() {
+    let fixture = Fixture::new("backup-directory");
+    let baseline = fixture.bytes();
+    set_mute(&fixture.state, true);
+    std::fs::create_dir(fixture.backup()).unwrap();
+    let names = fixture.names();
+    assert!(flush_state(&fixture.state).is_err());
+    assert_eq!(fixture.bytes(), baseline);
+    assert_eq!(fixture.names(), names);
+    assert!(fixture.backup().is_dir());
+    assert!(fixture.state.lock_inner().dirty);
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_symlink_conflict_refuses_the_write_without_changing_the_project() {
+    let fixture = Fixture::new("backup-link");
+    let baseline = fixture.bytes();
+    set_mute(&fixture.state, true);
+    let other = fixture.dir.path().join("unrelated");
+    std::fs::write(&other, b"Other file").unwrap();
+    std::os::unix::fs::symlink(&other, fixture.backup()).unwrap();
+    let names = fixture.names();
+    assert!(flush_state(&fixture.state).is_err());
+    assert_eq!(fixture.bytes(), baseline);
+    assert_eq!(fixture.names(), names);
+    assert_eq!(std::fs::read_link(fixture.backup()).unwrap(), other);
+    assert_eq!(std::fs::read(other).unwrap(), b"Other file");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_failed_write_leaves_no_temp_file_and_logs_the_reason() {
