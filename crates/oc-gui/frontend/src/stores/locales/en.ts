@@ -2532,6 +2532,8 @@ export const en = {
     "workspace.noRecentHint": "Folders you open appear here, so the next session starts in one click.",
     "workspace.projectsIn": "Projects in {name}",
     "workspace.noProjects": "This folder has no project files yet.",
+    "workspace.unavailable": "Folder unavailable",
+    "workspace.retryFolder": "Check the drive and folder permissions, then choose the folder again.",
     "workspace.openFolder": "Open folder…",
     "workspace.newScoreProject": "New score project",
     "workspace.openScoreProject": "Open score project…",

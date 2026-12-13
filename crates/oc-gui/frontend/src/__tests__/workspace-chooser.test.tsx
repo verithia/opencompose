@@ -191,6 +191,7 @@ describe("the start surface", () => {
     // The file's directory becomes the workspace only after the file opens.
     await settled();
     expect(backend.opened).toEqual(["/Users/me/songs", "/Users/me/songs/b.ocp"]);
+    expect(invokeMock).toHaveBeenCalledWith("workspace_open", { path: "/Users/me/songs/b.ocp", folderOnly: false });
   });
 
   it("opens the folder the picker returns", async () => {
@@ -201,6 +202,7 @@ describe("the start surface", () => {
     fireEvent.click(view.container.querySelector(".workspace-action-open-folder")!);
     await waitFor(() => expect(backend.opened).toEqual(["/Users/me/sketches"]));
     expect(openDialogMock.mock.calls[0][0]).toMatchObject({ directory: true, multiple: false });
+    expect(invokeMock).toHaveBeenCalledWith("workspace_open", { path: "/Users/me/sketches", folderOnly: true });
   });
 
   it("offers to create the first project of a folder that has none", async () => {
@@ -472,18 +474,45 @@ describe("the start surface", () => {
     expect(backend.forgotten).toEqual(["/Users/me/songs"]);
   });
 
-  it("marks a remembered folder that is gone", async () => {
-    backend.recents[0] = { ...backend.recents[0], exists: false };
+  it("only checks a recent folder when selected and lets the user retry without losing scope", async () => {
+    backend.path = "/Users/me/sketches";
+    backend.chosen = true;
     await workspaceStore.init();
-    const view = render(() => <WorkspaceChooser />);
+    const surface = render(() => <WorkspaceChooser />);
+    expect(backend.opened).toEqual([]);
+    expect(workspaceStore.recents()[0]).not.toHaveProperty("exists");
+    expect(surface.container.querySelector(".workspace-recent-missing")).toBeNull();
 
-    await waitFor(() =>
-      expect(recentRows()[0].querySelector(".workspace-recent-missing")?.textContent).toBe("not found"));
-    expect(recentRows()[1].querySelector(".workspace-recent-missing")).toBeFalsy();
-    // The row still offers the way out of the list.
+    invokeMock.mockRejectedValueOnce(new Error("Permission denied"));
+    fireEvent.click(recentRows()[0].querySelector(".workspace-recent-open")!);
+    await settled();
+    expect(invokeMock).toHaveBeenCalledWith("workspace_open", { path: "/Users/me/songs", folderOnly: true });
+    expect(workspaceStore.scopePath()).toBe("/Users/me/sketches");
+    expect(recentNames()).toEqual(["songs", "sketches"]);
+    expect(recentRows()[0].querySelector(".workspace-recent-missing")?.textContent).toBe("Folder unavailable");
+    expect(recentRows()[1].querySelector(".workspace-recent-missing")).toBeNull();
+    expect(surface.getByRole("alert").textContent).toContain(i18n.t("workspace.retryFolder"));
+    expect(surface.getByRole("alert").textContent).toContain("Permission denied");
+
+    fireEvent.click(recentRows()[0].querySelector(".workspace-recent-open")!);
+    await settled();
+    expect(workspaceStore.scopePath()).toBe("/Users/me/songs");
+    expect(projectNames()).toEqual(["a.ocp", "b.ocp"]);
+    expect(surface.queryByRole("alert")).toBeNull();
+    expect(surface.container.querySelector(".workspace-recent-missing")).toBeNull();
+  });
+
+  it("lets the user forget a missing folder after an unsuccessful open", async () => {
+    await workspaceStore.init();
+    const surface = render(() => <WorkspaceChooser />);
+    invokeMock.mockRejectedValueOnce(new Error("No such file or directory"));
+    fireEvent.click(recentRows()[0].querySelector(".workspace-recent-open")!);
+    await settled();
+    expect(workspaceStore.startSurface()).toBe(true);
+    expect(recentNames()).toEqual(["songs", "sketches"]);
     fireEvent.click(recentRows()[0].querySelector(".workspace-recent-forget")!);
-    await waitFor(() => expect(backend.forgotten).toEqual(["/Users/me/songs"]));
-    expect(view.container.querySelector(".workspace-recent-missing")).toBeFalsy();
+    await waitFor(() => expect(recentNames()).toEqual(["sketches"]));
+    expect(surface.queryByRole("alert")).toBeNull();
   });
 
   it("marks a current workspace whose folder is gone", async () => {
@@ -493,7 +522,8 @@ describe("the start surface", () => {
     await workspaceStore.init();
     const view = render(() => <WorkspaceChooser />);
 
-    expect(view.container.querySelector(".workspace-missing")?.textContent).toBe("not found");
+    expect(view.container.querySelector(".workspace-missing")?.textContent).toBe("Folder unavailable");
+    expect(view.container.querySelector(".workspace-empty")?.textContent).toBe(i18n.t("workspace.retryFolder"));
   });
 
   it("says how many project files the list cut", async () => {

@@ -2556,6 +2556,8 @@ export const zhHans = {
   "workspace.noRecentHint": "打开过的文件夹会出现在这里，下次一步就能进去。",
   "workspace.projectsIn": "{name} 中的工程",
   "workspace.noProjects": "这个文件夹还没有工程文件。",
+  "workspace.unavailable": "文件夹不可用",
+  "workspace.retryFolder": "请检查驱动器连接和文件夹权限，然后重新选择文件夹。",
   "workspace.openFolder": "打开文件夹…",
   "workspace.newScoreProject": "新建乐谱工程",
   "workspace.openScoreProject": "打开乐谱工程…",

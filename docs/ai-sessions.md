@@ -171,10 +171,10 @@ A directory lists at most **200** project files; when it holds more, the section
 label shows the count it kept and the count it found, as in `Projects in songs
 (200/240)`. The extra files stay reachable through **Open project file…**.
 
-The recents remember whether each directory still exists. A folder that was
-deleted is still listed so it can be forgotten, and its row says `not found`;
-the current workspace says so too when its directory is gone. Opening such a row
-reports the failure in the chooser instead of pretending it worked.
+The chooser lists remembered folders without checking their contents. Selecting
+one checks that you can list it. If the folder is missing or access is denied,
+the current workspace and the order of recent folders stay unchanged. Restore
+access and select the folder again, or forget it to remove just that entry.
 
 Conversations follow the scope the command layer computes: a **chosen** folder
 always scopes them, and without one the directory of the open project file does,

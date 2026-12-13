@@ -2556,6 +2556,8 @@ export const zhHant = {
   "workspace.noRecentHint": "開啟過的資料夾會出現在這裡，下次一步就能進去。",
   "workspace.projectsIn": "{name} 中的工程",
   "workspace.noProjects": "這個資料夾還沒有工程檔。",
+  "workspace.unavailable": "資料夾無法使用",
+  "workspace.retryFolder": "請檢查磁碟機連線與資料夾權限，再重新選取資料夾。",
   "workspace.openFolder": "開啟資料夾…",
   "workspace.newScoreProject": "新增樂譜專案",
   "workspace.openScoreProject": "開啟樂譜專案…",
