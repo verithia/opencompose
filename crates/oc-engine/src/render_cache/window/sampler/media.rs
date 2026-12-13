@@ -6,69 +6,51 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use md5::{Digest, Md5};
+use std::hash::{BuildHasher, Hasher, RandomState};
 
 #[derive(PartialEq, Eq)]
 struct Stamp {
     len: u64,
     modified: SystemTime,
-    version: Version,
-}
-
-#[derive(PartialEq, Eq)]
-enum Version {
-    #[cfg(unix)]
-    File {
-        device: u64,
-        inode: u64,
-        changed: i64,
-        nanos: i64,
-    },
-    Content([u8; 16]),
+    content: u64,
 }
 
 impl Stamp {
-    fn read(path: &Path, stopped: &dyn Fn() -> bool) -> Option<Self> {
+    fn read(
+        path: &Path,
+        budget: &mut u64,
+        hash: &RandomState,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<Self> {
         let meta = path.metadata().ok()?;
         if !meta.is_file() || stopped() {
             return None;
         }
         let len = meta.len();
         let modified = meta.modified().ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            // A rename changes the inode, an in-place write changes ctime
-            // even when an importer restores the original modification time.
-            if meta.ctime_nsec() != 0 {
-                return Some(Self {
-                    len,
-                    modified,
-                    version: Version::File {
-                        device: meta.dev(),
-                        inode: meta.ino(),
-                        changed: meta.ctime(),
-                        nanos: meta.ctime_nsec(),
-                    },
-                });
-            }
-        }
-        // Non-Unix targets and whole-second ctimes lack that evidence.
-        // They pay one bounded streaming read per distinct sample per request.
+        // Reserve the entire file before opening it. This cap is shared by
+        // all distinct files in all lanes, including undecoded SFZ regions.
+        *budget = budget.checked_sub(len)?;
+        let content = content_stamp(path, len, hash, stopped)?;
         Some(Self {
             len,
             modified,
-            version: Version::Content(content_stamp(path, len, stopped)?),
+            content,
         })
     }
 }
 
-fn content_stamp(path: &Path, len: u64, stopped: &dyn Fn() -> bool) -> Option<[u8; 16]> {
-    if len > super::MAX_ASSET_BYTES as u64 {
-        return None;
-    }
+// Even fractional Unix change times can be shared by consecutive writes.
+// Recheck the actual bytes with a process-local, keyed cache fingerprint.
+// Read exact chunks so short reads never change the hasher's input framing.
+fn content_stamp(
+    path: &Path,
+    len: u64,
+    hash: &RandomState,
+    stopped: &dyn Fn() -> bool,
+) -> Option<u64> {
     let mut file = std::fs::File::open(path).ok()?;
-    let mut hash = Md5::new();
+    let mut hash = hash.build_hasher();
     let mut bytes = [0; 32 * 1024];
     let mut left = len as usize;
     while left > 0 {
@@ -77,10 +59,10 @@ fn content_stamp(path: &Path, len: u64, stopped: &dyn Fn() -> bool) -> Option<[u
         }
         let count = bytes.len().min(left);
         file.read_exact(&mut bytes[..count]).ok()?;
-        hash.update(&bytes[..count]);
+        hash.write(&bytes[..count]);
         left -= count;
     }
-    (file.read(&mut bytes[..1]).ok()? == 0).then(|| hash.finalize().into())
+    (file.read(&mut bytes[..1]).ok()? == 0).then(|| hash.finish())
 }
 
 struct Entry {
@@ -91,6 +73,8 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Media {
     entries: HashMap<PathBuf, Entry>,
+    fingerprint: RandomState,
+    file_bytes: u64,
 }
 
 impl Media {
@@ -116,7 +100,9 @@ impl Media {
             let bytes = key.checked_mul(2)?.checked_add(size_of::<Entry>())?;
             *remaining = remaining.checked_sub(bytes)?;
             let index = u32::try_from(self.entries.len()).ok()?;
-            let stamp = Stamp::read(path, stopped)?;
+            let mut budget = (super::MAX_ASSET_BYTES as u64).checked_sub(self.file_bytes)?;
+            let stamp = Stamp::read(path, &mut budget, &self.fingerprint, stopped)?;
+            self.file_bytes += stamp.len;
             self.entries.insert(path.to_owned(), Entry { index, stamp });
             indices.push(index);
         }
@@ -124,8 +110,11 @@ impl Media {
     }
 
     pub(super) fn current(&self, stopped: &dyn Fn() -> bool) -> bool {
+        let mut budget = self.file_bytes;
         self.entries.iter().all(|(path, entry)| {
-            !stopped() && Stamp::read(path, stopped).as_ref() == Some(&entry.stamp)
+            !stopped()
+                && Stamp::read(path, &mut budget, &self.fingerprint, stopped).as_ref()
+                    == Some(&entry.stamp)
         })
     }
 
@@ -160,15 +149,40 @@ mod tests {
     }
 
     #[test]
+    fn sampler_windows_refuse_aggregate_fingerprint_overflow_before_second_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one");
+        let other = dir.path().join("other");
+        std::fs::write(&one, b"123").unwrap();
+        std::fs::write(&other, b"456").unwrap();
+        let mut media = Media {
+            file_bytes: super::super::MAX_ASSET_BYTES as u64 - 5,
+            ..Media::default()
+        };
+        let mut room = 8192;
+        media
+            .register([one.as_path(); 2].into_iter(), &mut room, &|| false)
+            .unwrap();
+        assert_eq!(media.file_bytes, super::super::MAX_ASSET_BYTES as u64 - 2);
+        assert!(
+            media
+                .register([other.as_path()].into_iter(), &mut room, &|| false)
+                .is_none()
+        );
+        assert!(media.index(&other).is_none());
+    }
+
+    #[test]
     fn sampler_windows_content_stamp_checks_cancel_and_file_length() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sample");
         std::fs::write(&path, b"pcm").unwrap();
-        let first = content_stamp(&path, 3, &|| false).unwrap();
-        assert!(content_stamp(&path, 3, &|| true).is_none());
-        assert!(content_stamp(&path, 2, &|| false).is_none());
-        assert!(content_stamp(&path, 4, &|| false).is_none());
+        let hash = RandomState::new();
+        let first = content_stamp(&path, 3, &hash, &|| false).unwrap();
+        assert!(content_stamp(&path, 3, &hash, &|| true).is_none());
+        assert!(content_stamp(&path, 2, &hash, &|| false).is_none());
+        assert!(content_stamp(&path, 4, &hash, &|| false).is_none());
         std::fs::write(&path, b"new").unwrap();
-        assert_ne!(first, content_stamp(&path, 3, &|| false).unwrap());
+        assert_ne!(first, content_stamp(&path, 3, &hash, &|| false).unwrap());
     }
 }
