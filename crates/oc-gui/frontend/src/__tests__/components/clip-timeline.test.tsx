@@ -273,7 +273,7 @@ it("bounds overscan, keeps zoom anchored and remounts the whole arrangement on f
   expect(viewport.scrollLeft).toBe(0);
 });
 
-it("keeps actual keyboard focus across a jump and eagerly paints the destination", async () => {
+async function scrollAwayFromFocus() {
   snapshot = fixture();
   const row = snapshot.authored.project.tracks[0];
   const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
@@ -282,7 +282,7 @@ it("keeps actual keyboard focus across a jump and eagerly paints the destination
     { ...row.placements[0], id: 12, pass: { start: at(102), end: at(103) } },
   );
   await store.initProject();
-  const root = render(() => <ClipTimeline />);
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
   const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
   for (let i = 0; i < 6; i++) fireEvent.click(root.getByLabelText("Zoom in"));
   viewport.scrollLeft = 0;
@@ -294,6 +294,37 @@ it("keeps actual keyboard focus across a jump and eagerly paints the destination
   first.focus();
   viewport.scrollLeft = left;
   fireEvent.scroll(viewport);
+  return { first, viewport };
+}
+
+it.each(["menu", "move prompt", "outside click"])("manages the offscreen opener during %s dismissal", async surface => {
+  const { first } = await scrollAwayFromFocus();
+  fireEvent.keyDown(first, { key: "F10", shiftKey: true });
+  const menu = await screen.findByRole("menu");
+  expect(menu).toHaveFocus();
+  expect(placement(4)).toBe(first);
+  if (surface === "move prompt") {
+    fireEvent.click(screen.getByText(i18n.t("dsl.move")));
+    const field = screen.getByRole("textbox");
+    expect(field).toHaveFocus();
+    expect(placement(4)).toBe(first);
+    fireEvent.keyDown(field, { key: "Escape" });
+  } else if (surface === "outside click") {
+    const toolbar = screen.getByLabelText("Zoom in");
+    pointer(toolbar, "down", 50);
+    toolbar.focus();
+    await Promise.resolve();
+    expect(toolbar).toHaveFocus();
+  } else fireEvent.keyDown(menu, { key: "Escape" });
+  await Promise.resolve();
+  if (surface !== "outside click") expect(first).toHaveFocus();
+  placement(11).focus();
+  expect(placement(4)).toBeNull();
+  expect(edits()).toEqual([]);
+});
+
+it("keeps actual keyboard focus across a jump and eagerly paints the destination", async () => {
+  const { first, viewport } = await scrollAwayFromFocus();
   expect(placement(4)).toBe(first);
   expect(first).toHaveFocus();
   expect(placement(6)).toBeNull();

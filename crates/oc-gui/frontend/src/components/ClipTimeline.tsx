@@ -13,7 +13,7 @@ import { createTimelineViewport } from "../utils/timelineViewport";
 import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
 import { TextPromptDialog } from "./TextPromptDialog";
 import { ClipThumbnail } from "./ClipThumbnail";
-import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { isContextMenuOpen, openContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useTooltip } from "./Tooltip";
 import "./ClipTimeline.css";
 
@@ -83,6 +83,15 @@ export function ClipTimeline() {
   const [follow, setFollow] = createSignal(true);
   const [pending, setPending] = createSignal(false);
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
+  const [menuOpener, setMenuOpener] = createSignal<ClipRowPlacement>();
+  // Both surfaces move focus away from the button. On close they clear their
+  // state before restoring focus, so keep the opener through that handoff.
+  createEffect(() => {
+    if (!menuOpener() || isContextMenuOpen() || prompt()) return;
+    queueMicrotask(() => {
+      if (!isContextMenuOpen() && !prompt()) setMenuOpener(undefined);
+    });
+  });
   const [ghost, setGhost] = createSignal<{ row: number; start: number; duration: number }>();
   const [seeking, setSeeking] = createSignal<number>();
   const cursor = () => store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats;
@@ -307,6 +316,7 @@ export function ClipTimeline() {
     })));
     items.push({ type: "separator" }, { type: "info", rows: details(row, p) });
     openContextMenu({ x, y, items });
+    setMenuOpener(p);
   }
 
   const details = (row: ClipRow, p: ClipRowPlacement) => clipInfo(row, p, clock(), uses().get(p.clipId)!);
@@ -380,8 +390,8 @@ export function ClipTimeline() {
           const visible = createMemo(() => {
             const left = (origin() - available() / 2) / scale();
             const right = (origin() + 2 * available()) / scale();
-            const active = focused(), held = dragging();
-            return ordered.filter(p => p === active || p === held || (p.end >= left && p.start <= right));
+            const active = focused(), held = dragging(), opener = menuOpener();
+            return ordered.filter(p => p === active || p === held || p === opener || (p.end >= left && p.start <= right));
           }, [], { equals: (a, b) => a.length === b.length && a.every((p, i) => p === b[i]) });
           return <div class="clip-row" data-clip-row={row.id} ref={el => visibility.observe(el, setNearby)}
             style={{ "--row-ink": row.color || "var(--track-color-" + (index() % 8) + ")" }}>
