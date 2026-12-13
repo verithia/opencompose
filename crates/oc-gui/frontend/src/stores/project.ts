@@ -192,6 +192,7 @@ let patchLoadSeq = 0;
 /** Newest track-preset change; same rule for the pattern and mixer pickers. */
 let trackPresetSeq = 0;
 
+const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
 const [selectedTrackIndex, setSelectedTrackIndex] = createSignal<number | null>(null);
 const [selectedPresetNameValue, setSelectedPresetName] = createSignal<string | null>(null);
 const selectedPresetName = () => {
@@ -379,7 +380,7 @@ const [activePanel, setActivePanel] = createSignal<
  *
  * Returns whether the snapshot was adopted.
  */
-function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
+function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, edit?: "movePlacement"): boolean {
   const replacing = documentLoadPending !== null;
   if (replacing && loadEpoch !== documentLoadPending) {
     if (loadEpoch === undefined) rememberEdit(snap);
@@ -424,6 +425,18 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
   const selectedPreset = selectedPresetNameValue();
   if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
     setSelectedPresetName(null);
+  }
+  // A source reparse can assign a deleted placement's ID to another use.
+  // A typed move preserves identities even when it rewrites the source.
+  const placement = selectedPlacementId();
+  const tracks = snap.authored?.project.tracks ?? [];
+  const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
+  if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
+    setSelectedPlacementId(firstPlacement);
+  } else if (edit !== "movePlacement" && snap.dsl_source !== dslSource()) {
+    setSelectedPlacementId(null);
+  } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
+    setSelectedPlacementId(firstPlacement);
   }
   setAuthored(snap.authored);
   setDocumentRevision(appliedRevision);
@@ -499,9 +512,9 @@ function clampTrackPicks(count: number): void {
   }
 }
 
-function applyWithUndo(snap: ProjectSnapshot): boolean {
+function applyWithUndo(snap: ProjectSnapshot, edit?: "movePlacement"): boolean {
   // A refused snapshot changed nothing, so there is no history to repaint.
-  if (!applySnapshot(snap)) return false;
+  if (!applySnapshot(snap, undefined, edit)) return false;
   // Undo is now managed by the backend — no frontend push needed.
   // Refresh undo state for UI display.
   refreshUndoState();
@@ -877,7 +890,7 @@ async function movePlacement(placement: number, track: number, start: string, ex
   if (documentLoadPending !== null || expected !== documentRevision()) return false;
   const generation = documentIdentity().generation;
   const snapshot = await api.movePlacement(placement, track, start, expected);
-  return generation === documentIdentity().generation && applyWithUndo(snapshot);
+  return generation === documentIdentity().generation && applyWithUndo(snapshot, "movePlacement");
 }
 
 async function applyDraft() {
@@ -1998,6 +2011,7 @@ export const store = {
   selectedTrackIndex,
   selectedTrack,
   selectedPresetName,
+  selectedPlacementId,
   selectedPatternName,
   selectedPattern,
   editorSelection,
@@ -2189,6 +2203,7 @@ export const store = {
   setExportSettings,
   restoreFromRecovery,
   setSelectedTrackIndex,
+  setSelectedPlacementId,
   setSelectedPresetName,
   setSelectedPatternName,
   setEditorSelection,

@@ -187,7 +187,7 @@ const moves = () => invokeMock.mock.calls.filter(([command]) => command === "cli
 
 it("keeps the same placement and keyboard focus across consecutive moves", async () => {
   const { form, select, position, move, revision } = prepareSecondMove();
-  invokeMock.mockResolvedValueOnce(twoUses(revision + 1));
+  invokeMock.mockResolvedValueOnce({ ...twoUses(revision + 1), dsl_source: "moved" });
   move.focus();
   fireEvent.click(move);
   await vi.waitFor(() => expect(position).toBeEnabled());
@@ -208,6 +208,67 @@ it("keeps the same placement and keyboard focus across consecutive moves", async
     ["clip_operation", { request: { action: "move", placement_id: 33, track_id: 7, start: "4:1", expected_revision: revision } }],
     ["clip_operation", { request: { action: "move", placement_id: 33, track_id: 7, start: "5:1", expected_revision: revision + 1 } }],
   ]);
+});
+
+it("requires a new choice when a source edit reuses a deleted placement's ID", async () => {
+  const revision = store.projectRevision + 1;
+  const initial = twoUses(revision);
+  initial.authored.project.tracks[0].placements.push({ id: 45, name: "Third" });
+  store.applyPreviewSnapshot(initial);
+  const view = render(() => <DslEditor />);
+  const form = view.container.querySelector("form")!;
+  const select = form.querySelector("select")!;
+  const position = form.querySelector("input")!;
+  const source = view.container.querySelector("textarea")!;
+  fireEvent.change(select, { target: { value: "33" } });
+  fireEvent.input(position, { target: { value: "4:1" } });
+
+  const edited = twoUses(revision + 1);
+  edited.authored.project.tracks[0].placements[1].name = "Third";
+  edited.dsl_source = "First and Third";
+  fireEvent.input(source, { target: { value: edited.dsl_source } });
+  invokeMock.mockResolvedValueOnce(edited);
+  fireEvent.click(view.container.querySelector(".dsl-apply")!);
+  await vi.waitFor(() => expect(select).toBeEnabled());
+  expect(invokeMock).toHaveBeenCalledWith("update_clip_source", { source: edited.dsl_source, expectedRevision: revision });
+  expect(select).toHaveValue("");
+  expect(position).toHaveValue("");
+  expect(position).toBeDisabled();
+  fireEvent.submit(form);
+  expect(moves()).toHaveLength(0);
+
+  fireEvent.change(select, { target: { value: "33" } });
+  fireEvent.input(position, { target: { value: "5:1" } });
+  invokeMock.mockResolvedValueOnce({ ...edited, revision: revision + 2 });
+  fireEvent.submit(form);
+  await vi.waitFor(() => expect(position).toBeEnabled());
+  expect(moves()).toEqual([["clip_operation", {
+    request: { action: "move", placement_id: 33, track_id: 7, start: "5:1", expected_revision: revision + 1 },
+  }]]);
+});
+
+it.each([false, true])("checks placement identity across panel switches (source changed=%s)", async changed => {
+  const { view, revision } = prepareSecondMove();
+  view.unmount();
+  const snapshot = twoUses(revision + 1);
+  if (changed) snapshot.dsl_source = "rewritten";
+  store.applyAiSnapshot(snapshot);
+  const restored = render(() => <DslEditor />);
+  const form = restored.container.querySelector("form")!;
+  const position = form.querySelector("input")!;
+  expect(position).toHaveValue("");
+  expect(form.querySelector("select")).toHaveValue(changed ? "" : "33");
+  if (changed) {
+    expect(position).toBeDisabled();
+    return;
+  }
+  fireEvent.input(position, { target: { value: "6:1" } });
+  invokeMock.mockResolvedValueOnce(twoUses(revision + 2));
+  fireEvent.submit(form);
+  await vi.waitFor(() => expect(position).toBeEnabled());
+  expect(moves()).toEqual([["clip_operation", {
+    request: { action: "move", placement_id: 33, track_id: 7, start: "6:1", expected_revision: revision + 1 },
+  }]]);
 });
 
 it("keeps the rejected position available for correction without retrying", async () => {
