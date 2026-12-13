@@ -29,6 +29,24 @@ fn edit() -> UndoEdit {
 }
 
 #[test]
+fn authored_snapshot_duration_tracks_timed_loops_and_empty_arrangements() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let song = SONG.replace("@preset", "  tempo: 120\n    @2 60\n@preset");
+    let looped = song.replace("[1 - 2]", "[1 - 3], loop: 3.25s");
+    let empty = song.split_once("@track").unwrap().0.to_owned() + "@track row\n";
+    // Two quarters at 120 BPM take one second. The loop starts half a
+    // second in, crosses the tempo change and lasts 3.25 seconds.
+    for (source, seconds) in [(song, 1.0), (looped, 3.75), (empty, 0.0)] {
+        let next = Candidate::parse(source).unwrap();
+        assert!(next.document.playback_gap.is_none());
+        let revision = inner.revision;
+        inner.commit_clip(next, edit(), revision, None).unwrap();
+        assert_eq!(commands::snapshot(&inner).duration_seconds, seconds);
+    }
+}
+
+#[test]
 fn stale_clip_save_as_refuses_before_writing() {
     let (dir, state) = opened();
     let target = dir.path().join("copy.ocp");
