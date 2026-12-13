@@ -3,11 +3,13 @@ import { loadPeaks, peakGeneration, peaksFor, peaksMissing } from "../stores/aud
 import { pitchToMidi, type AutomationPoint, type BarBeat, type Pitch } from "../types/project";
 import { lanePolyline, valueToY } from "../utils/automationRow";
 import type { Sample } from "../utils/clipInfo";
-import { clipPosition, clipSeconds, seconds, type Decimal } from "../utils/clipRows";
+import { clipPosition, clipSeconds, seconds, type ClipRowPlacement, type Decimal } from "../utils/clipRows";
 import type { ProjectClock } from "../utils/projectClock";
 import { selectPeakLevel, waveformColumns } from "../utils/waveform";
 
 interface Props {
+  /** Immutable snapshot identity for a placement remounted after scrolling. */
+  placement?: ClipRowPlacement;
   data: unknown;
   kind: "notes" | "sample" | "automation";
   file?: string;
@@ -208,6 +210,10 @@ function samplePath(data: Sample, props: Props, span: number) {
   return path + "H0Z";
 }
 
+// A new snapshot replaces the placement objects. Cache only pure, unscaled
+// geometry; media peaks have their own reactive invalidation and request queue.
+const paths = new WeakMap<ClipRowPlacement, { clock: ProjectClock; strokes: Stroke[] }>();
+
 export function ClipThumbnail(props: Props) {
   const id = "clip-thumb-" + createUniqueId();
   createEffect(() => {
@@ -216,11 +222,18 @@ export function ClipThumbnail(props: Props) {
   const strokes = createMemo<Stroke[]>(() => {
     const span = Math.min(props.duration, props.pass);
     if (!(span > 0) || !props.data) return [];
-    if (props.kind === "notes") return notePaths(props.data as Instrument, props, span);
-    if (props.kind === "sample" && !canDrawSample(props)) return [];
-    const d = props.kind === "sample" ? samplePath(props.data as Sample, props, span)
-      : automationPath(props.data as Automation, props, span);
-    return d ? [{ d, color: "currentColor" }] : [];
+    if (props.kind === "sample") {
+      if (!canDrawSample(props)) return [];
+      const d = samplePath(props.data as Sample, props, span);
+      return d ? [{ d, color: "currentColor" }] : [];
+    }
+    const { placement, clock } = props;
+    const cached = placement && paths.get(placement);
+    if (cached?.clock === clock) return cached.strokes;
+    const strokes = props.kind === "notes" ? notePaths(props.data as Instrument, props, span)
+      : [{ d: automationPath(props.data as Automation, props, span), color: "currentColor" }].filter(s => s.d);
+    if (placement) paths.set(placement, { clock, strokes });
+    return strokes;
   });
   const repeats = () => props.pass > 0 && props.duration > props.pass ? props.duration / props.pass : 1;
   const ink = () => <For each={strokes()}>{stroke =>

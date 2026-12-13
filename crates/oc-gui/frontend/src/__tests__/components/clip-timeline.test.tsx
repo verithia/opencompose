@@ -272,3 +272,94 @@ it("bounds overscan, keeps zoom anchored and remounts the whole arrangement on f
   expect(placement(11)).toBeVisible();
   expect(viewport.scrollLeft).toBe(0);
 });
+
+it("keeps actual keyboard focus across a jump and eagerly paints the destination", async () => {
+  snapshot = fixture();
+  const row = snapshot.authored.project.tracks[0];
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
+  row.placements.push(
+    { ...row.placements[0], id: 11, pass: { start: at(101), end: at(105) } },
+    { ...row.placements[0], id: 12, pass: { start: at(102), end: at(103) } },
+  );
+  await store.initProject();
+  const root = render(() => <ClipTimeline />);
+  const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
+  for (let i = 0; i < 6; i++) fireEvent.click(root.getByLabelText("Zoom in"));
+  viewport.scrollLeft = 0;
+  fireEvent.scroll(viewport);
+  const first = placement(4);
+  const left = parseFloat(first.style.width) * 50;
+  expect(placement(11)).toBeNull();
+  store.setSelectedPlacementId(6);
+  first.focus();
+  viewport.scrollLeft = left;
+  fireEvent.scroll(viewport);
+  expect(placement(4)).toBe(first);
+  expect(first).toHaveFocus();
+  expect(placement(6)).toBeNull();
+  for (const id of [11, 12]) expect(placement(id).querySelectorAll("path")).toHaveLength(2);
+  placement(11).focus();
+  expect(placement(4)).toBeNull();
+  expect(placement(11)).toHaveFocus();
+
+  const held = placement(12);
+  pointer(held, "down", 50);
+  viewport.scrollLeft = 0;
+  fireEvent.scroll(viewport);
+  expect(placement(12)).toBe(held);
+  expect(placement(11)).toHaveFocus();
+  pointer(window, "cancel", 50);
+  expect(placement(12)).toBeNull();
+  expect(placement(11)).toHaveFocus();
+  expect(edits()).toEqual([]);
+});
+
+it("spreads aligned entries across scroll steps and preserves overlapping ruler nodes", async () => {
+  snapshot = fixture();
+  const [row] = snapshot.authored.project.tracks;
+  const [part] = snapshot.authored.project.clips[0].content.Instrument.instruments;
+  const events = part.events;
+  const readEvents = vi.fn(() => events);
+  Object.defineProperty(part, "events", { get: readEvents });
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
+  snapshot.authored.project.tracks = Array.from({ length: 8 }, (_, i) => ({
+    ...row, id: 20 + i, placements: [
+      { ...row.placements[0], id: 40 + i, pass: { start: at(41), end: at(43) } },
+      { ...row.placements[0], id: 60 + i, pass: { start: at(99), end: at(101) } },
+    ],
+  }));
+  await store.initProject();
+  const root = render(() => <ClipTimeline />);
+  const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
+  expect(readEvents).toHaveBeenCalled();
+  readEvents.mockClear();
+  for (let i = 0; i < 9; i++) fireEvent.wheel(viewport, { ctrlKey: true, deltaY: -1, clientX: 0 });
+  const tick = root.getByRole("slider").querySelectorAll("span")[32];
+  const x = parseFloat(tick.style.left) * 40 / 32;
+  const widthRead = vi.fn(() => 1024);
+  Object.defineProperty(viewport, "clientWidth", { get: widthRead });
+  let mounted = 0;
+  for (let left = 0; left < x; left += 64) {
+    viewport.scrollLeft = left;
+    fireEvent.scroll(viewport);
+    const entries = viewport.querySelectorAll(".clip-picture");
+    if (left >= x - 1024) expect(entries).toHaveLength(8);
+    expect(entries.length - mounted).toBeLessThan(8);
+    mounted = entries.length;
+  }
+  expect(tick.isConnected).toBe(true);
+  expect(mounted).toBe(8);
+  expect(widthRead).not.toHaveBeenCalled();
+  expect(readEvents).not.toHaveBeenCalled();
+  expect(placement(40).querySelectorAll("path")).toHaveLength(2);
+  snapshot = fixture(2);
+  snapshot.authored.project.tracks[0].placements[0].id = 40;
+  snapshot.authored.project.clips[0].content.Instrument.instruments.pop();
+  await store.initProject();
+  expect(placement(40).querySelectorAll("path")).toHaveLength(1);
+  root.unmount();
+  const scrollRead = vi.fn(() => 0);
+  Object.defineProperty(viewport, "scrollLeft", { get: scrollRead });
+  fireEvent.scroll(viewport);
+  expect(scrollRead).not.toHaveBeenCalled();
+});
