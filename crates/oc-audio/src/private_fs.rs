@@ -182,6 +182,43 @@ pub fn ensure_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Read a bounded credential from an owner-only directory. Check both the
+/// directory entry and the opened object so links cannot redirect discovery.
+pub fn read_private(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if !config_root::private_metadata(&parent.symlink_metadata()?, true)
+        || !config_root::private_metadata(&path.symlink_metadata()?, false)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let file =
+        crate::bounded_file::BoundedRegularFile::open(path, limit).map_err(io::Error::other)?;
+    if !config_root::private_metadata(file.metadata(), false) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    file.read().map_err(io::Error::other)
+}
+
+#[cfg(test)]
+#[test]
+fn credential_reads_require_private_bounded_regular_files() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("endpoint");
+    write_atomic(&path, b"123").unwrap();
+    assert_eq!(read_private(&path, 3).unwrap(), b"123");
+    assert!(read_private(&path, 2).is_err());
+    assert!(read_private(root.path(), 3).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let second = root.path().join("alias");
+        symlink(&path, &second).unwrap();
+        assert!(read_private(&second, 3).is_err());
+        std::fs::set_permissions(path.clone(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_private(&path, 3).is_err());
+    }
+}
+
 /// Reapply private file permissions, mode 0600 on Unix.
 pub fn repair_file_mode(path: &Path) {
     #[cfg(unix)]

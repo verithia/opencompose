@@ -155,7 +155,7 @@ fn validate_location(path: &Path, container: Option<&Path>) -> Result<(), Config
     Ok(())
 }
 
-fn private_metadata(metadata: &std::fs::Metadata, directory: bool) -> bool {
+pub(super) fn private_metadata(metadata: &std::fs::Metadata, directory: bool) -> bool {
     if if directory {
         !metadata.is_dir()
     } else {

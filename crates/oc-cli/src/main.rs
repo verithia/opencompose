@@ -18,6 +18,7 @@ mod plugin_migration;
 mod project;
 mod sample;
 mod samples;
+mod session;
 
 use oc_cli::plugin_index;
 use oc_cli::plugin_install;
@@ -46,6 +47,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Work with one explicitly bound local project and conversation.
+    Session(session::Session),
     /// Validate built-in effect parameters/routing using DSP, without rendering audio.
     ValidateBuiltinEffects {
         #[arg(value_name = "FILE")]
@@ -814,7 +817,14 @@ fn apply_simd_override() {
 /// module has been loaded the process leaves without running it.
 fn main() {
     if let Err(error) = oc_audio::private_fs::initialize_config_root_from_env() {
-        eprintln!("Configuration profile: {error}");
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "session")
+        {
+            println!("{}", serde_json::json!({"ok":false,"code":"configuration"}));
+        } else {
+            eprintln!("Configuration profile: {error}");
+        }
         oc_host::exit_process(1);
     }
 
@@ -869,14 +879,28 @@ fn run() -> Result<()> {
     }
     // `ocp` doubles as the isolated scan helper when no dedicated helper
     // binary sits beside it, so intercept that mode before clap parses argv.
-    let args: Vec<String> = std::env::args().collect();
-    if args
-        .iter()
-        .any(|arg| arg == oc_host::scanner::HELPER_MODE_ARG)
+    let cli = if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "session")
     {
-        return oc_host::scanner::run_helper_cli(&args).map_err(anyhow::Error::msg);
-    }
-    let cli = Cli::parse();
+        match Cli::try_parse() {
+            Ok(cli) => cli,
+            Err(error) if error.use_stderr() => {
+                println!("{}", serde_json::json!({"ok":false,"code":"arguments"}));
+                oc_host::exit_process(2);
+            }
+            Err(error) => error.exit(),
+        }
+    } else {
+        let args: Vec<String> = std::env::args().collect();
+        if args
+            .iter()
+            .any(|arg| arg == oc_host::scanner::HELPER_MODE_ARG)
+        {
+            return oc_host::scanner::run_helper_cli(&args).map_err(anyhow::Error::msg);
+        }
+        Cli::parse()
+    };
     apply_simd_override();
     let log_directory = oc_audio::private_fs::explicit_config_dir().map(|root| root.join("logs"));
     let log_path = oc_diag::init_with_options(oc_diag::InitOptions {
@@ -894,6 +918,12 @@ fn run() -> Result<()> {
     let _report_on_exit = ReportOnExit;
 
     match cli.command {
+        Commands::Session(session) => {
+            if !session.print() {
+                oc_host::exit_process(1);
+            }
+            return Ok(());
+        }
         Commands::ResolvePlugin { id } => {
             use oc_host::{PluginFormat, find_plugin_info};
             #[cfg(target_os = "macos")]
