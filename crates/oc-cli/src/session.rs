@@ -40,8 +40,12 @@ enum Action {
     Start {
         #[arg(long)]
         title: Option<String>,
-        #[arg(long)]
+        /// Explicitly select the clip reader (the default).
+        #[arg(long, conflicts_with = "score")]
         clips: bool,
+        /// Open an existing score project with the score reader.
+        #[arg(long)]
+        score: bool,
         /// Permit reversible edits subject to the saved session permission.
         #[arg(long)]
         allow_edits: bool,
@@ -276,7 +280,7 @@ fn canonical(path: Option<&Path>, shutdown: bool) -> Result<PathBuf> {
 }
 
 impl Session {
-    fn run(self) -> Result<Value> {
+    fn run(self, launch: impl FnOnce(Option<PathBuf>, Value) -> Result<Value>) -> Result<Value> {
         if matches!(self.command, Action::Discover) {
             return Endpoint::read()?.post(&json!({"action":"discover"}));
         }
@@ -291,6 +295,7 @@ impl Session {
         if let Action::Start {
             title,
             clips,
+            score,
             allow_edits,
             host_bin,
         } = self.command
@@ -303,7 +308,8 @@ impl Session {
             {
                 return Err("arguments");
             }
-            return start(
+            let clips = clips || !score;
+            return launch(
                 host_bin,
                 json!({"workspace":workspace,"project":project,"session":self.session,
                 "title":title,"clips":clips,"allow_edits":allow_edits}),
@@ -353,7 +359,7 @@ impl Session {
 
     pub fn print(self) -> bool {
         let value = self
-            .run()
+            .run(start)
             .unwrap_or_else(|code| json!({"ok":false,"code":code}));
         println!("{value}");
         value["ok"] == true
@@ -599,6 +605,54 @@ mod tests {
                 server.join().unwrap();
             });
         }
+    }
+
+    #[test]
+    fn session_start_selects_one_reader_in_the_existing_launch_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let project = workspace.join("song.ocp");
+        std::fs::write(&project, "@project Song").unwrap();
+        let parse = |flags: &[&str]| {
+            let args = [
+                "ocp",
+                "session",
+                "start",
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "--project",
+                project.to_str().unwrap(),
+            ];
+            crate::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied()))
+        };
+
+        for (reader, clips) in [
+            (None, true),
+            (Some("--clips"), true),
+            (Some("--score"), false),
+        ] {
+            for (binding, reopen) in [("--title", false), ("--session", true)] {
+                let mut flags = vec![binding, "demo"];
+                flags.extend(reader);
+                let crate::Commands::Session(session) = parse(&flags).unwrap().command else {
+                    panic!()
+                };
+                // Capture the exact request before a child or listener is created.
+                let request = session.run(|_, request| Ok(request)).unwrap();
+                assert_eq!(
+                    request,
+                    json!({
+                        "workspace":workspace, "project":project, "clips":clips,
+                        "title":(!reopen).then_some("demo"), "session":reopen.then_some("demo"),
+                        "allow_edits":false,
+                    })
+                );
+            }
+        }
+        assert!(matches!(
+            parse(&["--title", "demo", "--clips", "--score"]),
+            Err(error) if error.kind() == clap::error::ErrorKind::ArgumentConflict
+        ));
     }
 
     #[test]
