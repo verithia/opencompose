@@ -2887,6 +2887,8 @@ button:disabled {
 }
 
 .language-prompt {
+  max-height: 100%;
+  overflow-y: auto;
   width: min(460px, 100%);
   padding: 26px 24px 20px;
   background: var(--bg-float);
