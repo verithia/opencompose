@@ -1,6 +1,7 @@
 /**
  * Parametric EQ band model and summed response; shapes map 1:1 to `dynamic_eq::BandKind`.
  */
+import { DEVICE_CATALOG } from "../data/deviceCatalog.gen";
 import {
   DEFAULT_SAMPLE_RATE,
   MAX_FREQ,
@@ -12,6 +13,8 @@ import {
 } from "./biquad";
 
 const FILTER_RATE_CEILING = 0.49;
+const Q_RANGE = DEVICE_CATALOG.devices.find((device) => device.id === "dynamic-eq")!
+  .params.find((param) => param.id === "band1_q")!;
 
 export type ParametricShape =
   | "bell"
@@ -35,6 +38,7 @@ export interface ParametricBand {
   shape: ParametricShape;
   freq: number;
   q: number;
+  widthOctaves?: number;
   /** Number of second-order sections when the band is a low or high cut. */
   cutSections?: number;
   gainDb: number;
@@ -130,12 +134,23 @@ export function bandResponseDb(
   );
 }
 
+export function shapeUsesBandwidth(shape: ParametricShape): boolean {
+  return shape === "bell" || shape === "notch" || shape === "band_pass";
+}
+
 function bandSections(band: ParametricBand, sampleRate: number, dynamicRange: boolean) {
   const count = isCutShape(band.shape) ? band.cutSections ?? 1 : 1;
   const gain = band.dynamic && dynamicRange ? band.gainDb + band.rangeDb : band.gainDb;
   const shape = SHAPE_TO_BIQUAD[band.shape];
+  // Match the renderer's bilinear bandwidth conversion at the oversampled rate.
+  let q = band.q;
+  if (band.widthOctaves && band.widthOctaves > 0 && shapeUsesBandwidth(band.shape)) {
+    const omega = 2 * Math.PI * Math.min(Math.max(band.freq, MIN_FREQ), sampleRate * FILTER_RATE_CEILING) / sampleRate;
+    const inverseQ = 2 * Math.sinh(0.5 * Math.LN2 * band.widthOctaves * omega / Math.sin(omega));
+    q = Math.max(Q_RANGE.min, Math.min(Q_RANGE.max, 1 / inverseQ));
+  }
   if (count === 1) {
-    return [designBiquad(shape, band.freq, band.q, gain, sampleRate, FILTER_RATE_CEILING)];
+    return [designBiquad(shape, band.freq, q, gain, sampleRate, FILTER_RATE_CEILING)];
   }
   const scale = Math.pow(Math.SQRT2 * band.q, 1 / count);
   return Array.from({ length: count }, (_, index) => {

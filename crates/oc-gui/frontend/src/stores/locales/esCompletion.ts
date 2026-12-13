@@ -328,6 +328,8 @@ export const esCompletion = {
   "device.peq.bandSidechain": "Activación externa",
   "device.peq.bypass": "Bypass",
   "device.peq.channel": "Canal de la banda",
+  "device.peq.bandwidth": "Ancho de banda",
+  "device.peq.bandwidthHint": "Ajusta el ancho en octavas. Usa cero para ajustar Q.",
   "device.peq.enable": "Activar banda",
   "device.peq.gr": "Reducción de ganancia",
   "device.peq.hint": "Arrastra el nodo para ajustar frecuencia y ganancia. Usa la rueda para Q y Alt al arrastrar para ajustar el rango dinámico. Haz doble clic para restablecer.",

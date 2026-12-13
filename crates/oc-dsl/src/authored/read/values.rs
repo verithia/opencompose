@@ -234,6 +234,14 @@ pub(super) fn value<'s>(lengths: &mut LengthSpellings, s: &'s str) -> Read<'s, V
     if s.ends_with("st") {
         return Ok(Value::Semitones(unit(s, "st")?));
     }
+    // Preserve the device's octave unit through lowering. Match before cents.
+    let octaves = oc_device_schema::ParamUnit::Octaves
+        .definition()
+        .write_suffix;
+    if s.ends_with(octaves) {
+        unit(s, octaves)?;
+        return Ok(Value::Text(s.to_owned()));
+    }
     if s.ends_with("ct") {
         return Ok(Value::Cents(unit(s, "ct")?));
     }

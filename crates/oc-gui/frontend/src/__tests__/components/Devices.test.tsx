@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import {
   TRANSPORT_STOPPED,
   chooseDropdown,
@@ -10,6 +11,7 @@ import {
   makeTrack,
 } from "../setup";
 import { store } from "../../stores/project";
+import { audioIoStore } from "../../stores/audioIo";
 import { EffectsRack } from "../../components/EffectsRack";
 import { DevicePanel } from "../../components/DevicePanel";
 import { FALLBACK_DEVICES } from "../../devices/catalog";
@@ -940,6 +942,83 @@ describe("DevicePanel", () => {
         (call) => call.paramName === "band1_channel" && call.paramValue === "mid",
       )).toBe(true);
     });
+  });
+
+  it("shows the saved octave bandwidth and scrolls that bandwidth on the node", async () => {
+    const { container } = render(() => dynamicHarness([
+      ["band1_enabled", { Bool: true }],
+      ["band1_width", { String: "1.25oct" }],
+    ]));
+    const node = container.querySelector('[data-peq-node="band1"]') as HTMLElement;
+    fireEvent.click(node);
+    const bandwidth = container.querySelector('[data-peq-field="band1_width"]') as HTMLInputElement;
+    expect(bandwidth.value).toBe("1.25");
+    expect(container.querySelector('[data-peq-field="band1_q"]')).toBeNull();
+    fireEvent.wheel(node, { deltaY: -100 });
+    await vi.waitFor(() => {
+      expect(setParamCalls().some(
+        (call) => call.paramName === "band1_width" && call.paramValue === `${1.25 * Math.exp(-0.15)}oct`,
+      )).toBe(true);
+    }, { timeout: 1000 });
+    expect(setParamCalls().some((call) => call.paramName === "band1_q")).toBe(false);
+    fireEvent.click(container.querySelector('[data-peq-reset="band1"]') as HTMLElement);
+    await vi.waitFor(() => {
+      expect(setParamCalls().some(
+        (call) => call.paramName === "band1_width" && call.paramValue === "0oct",
+      )).toBe(true);
+    });
+  });
+
+  it("does not round a narrow positive width to Q mode", async () => {
+    const { container } = render(() => dynamicHarness([
+      ["band1_enabled", { Bool: true }],
+      ["band1_width", { String: "0.0003oct" }],
+    ]));
+    fireEvent.click(container.querySelector('[data-peq-node="band1"]') as HTMLElement);
+    const input = container.querySelector('[data-peq-field="band1_width"]') as HTMLInputElement;
+    expect(input.value).toBe("0.0003");
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "0.0004" } });
+    await vi.waitFor(() => {
+      expect(setParamCalls().some(
+        (call) => call.paramName === "band1_width" && call.paramValue === "0.0004oct",
+      )).toBe(true);
+    });
+  });
+
+  it.each([-100, 100])("preserves narrow positive bandwidth on wheel delta %i", async (deltaY) => {
+    const { container } = render(() => dynamicHarness([
+      ["band1_enabled", { Bool: true }],
+      ["band1_width", { String: "0.0003oct" }],
+    ]));
+    const node = container.querySelector('[data-peq-node="band1"]') as HTMLElement;
+    fireEvent.wheel(node, { deltaY });
+    const expected = 0.0003 * Math.exp(deltaY * 0.0015);
+    await vi.waitFor(() => {
+      expect(setParamCalls().some(
+        (call) => call.paramName === "band1_width" && call.paramValue === `${expected}oct`,
+      )).toBe(true);
+    });
+  });
+
+  it("redraws an octave-bandwidth curve when the output sample rate changes", () => {
+    const [rate, setRate] = createSignal(44_100);
+    const openedRate = vi.spyOn(audioIoStore, "rateValue").mockImplementation(rate);
+    try {
+      const { container } = render(() => dynamicHarness([
+        ["band1_enabled", { Bool: true }],
+        ["band1_freq", { Frequency: 13_000 }],
+        ["band1_gain", { Db: 6 }],
+        ["band1_width", { Number: 1.25 }],
+      ]));
+      const path = () => container.querySelector(".peq-curve")?.getAttribute("d");
+      const original = path();
+      expect(original).toBeTruthy();
+      setRate(48_000);
+      expect(path()).not.toBe(original);
+    } finally {
+      openedRate.mockRestore();
+    }
   });
 
   it("shows hover and selection states on band nodes", async () => {

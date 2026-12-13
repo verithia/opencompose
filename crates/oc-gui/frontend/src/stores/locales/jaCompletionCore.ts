@@ -733,6 +733,8 @@ export const jaCompletionCore = {
   "device.peq.channel": "バンドのチャンネル",
   "device.peq.type": "バンドの種類",
   "device.peq.slope": "カットの傾き",
+  "device.peq.bandwidth": "帯域幅",
+  "device.peq.bandwidthHint": "帯域幅をオクターブで設定します。0 にすると Q を使います。",
   "device.peq.enable": "バンドを有効にする",
   "device.peq.bypass": "バイパス",
   "device.peq.view": "表示するチャンネル",

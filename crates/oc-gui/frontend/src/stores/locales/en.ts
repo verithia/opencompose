@@ -1460,6 +1460,8 @@ export const en = {
   "device.peq.channel": "Band channel",
   "device.peq.type": "Band type",
   "device.peq.slope": "Cut slope",
+  "device.peq.bandwidth": "Bandwidth",
+  "device.peq.bandwidthHint": "Set bandwidth in octaves. Set it to zero to use Q.",
   "device.peq.enable": "Enable band",
   "device.peq.bypass": "Bypass",
   "device.peq.view": "Curve channel view",

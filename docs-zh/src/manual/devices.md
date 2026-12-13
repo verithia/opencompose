@@ -131,6 +131,7 @@ Passive EQ（`passive_eq`）包含以下部分：
 Dynamic EQ（`dynamic_eq`）有十二个相同的频段槽位，外加专用的高低切。
 
 - 每个频段有 `enabled`、`solo`、`channel`（`stereo`、`mid`、`side`、`left`、`right`）、`type`（`bell`、`low_shelf`、`high_shelf`、`low_cut`、`high_cut`、`notch`、`band_pass`）、`freq`、`q` 和 `gain`，还可以设置 `dynamic`、`threshold`、`range`、`attack`、`release` 和 `sidechain`。
+- 峰值、陷波和带通频段可用八度指定带宽，例如 `band1_width=1.25oct` 或 `band1_width=1.25`。默认值为 0，表示使用 Q。带宽大于 0 且不超过 8 八度时，设备会根据实际处理采样率（含过采样）计算 Q，并将其限制在 0.1 到 20 之间。片段文档中，指定正带宽时应省略同一频段的 Q。旧乐谱若同时设置了两者，带宽归零后会恢复原有 Q。
 - 一条侧链供给所有打开了 `sidechain` 开关的频段。频段的 `channel` 决定它处理哪一部分信号。
 - 切滤波器有 `low_cut_enabled`、`low_cut_freq` 和 `low_cut_q`，`high_cut` 也有同样三项。
 - `auto_gain` 补偿电平。

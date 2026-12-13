@@ -1479,6 +1479,8 @@ export const zhHans = {
 "device.peq.channel": "频段声道",
 "device.peq.type": "频段类型",
 "device.peq.slope": "截止斜率",
+"device.peq.bandwidth": "带宽",
+"device.peq.bandwidthHint": "按八度设置带宽。设为 0 时使用 Q。",
 "device.peq.enable": "启用频段",
 "device.peq.bypass": "旁通",
 "device.peq.view": "曲线声道视图",

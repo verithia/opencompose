@@ -439,6 +439,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band1_width",
+          "name": "Band 1 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
+          "steps": null
+        },
+        {
           "id": "band1_gain",
           "name": "Band 1 Gain",
           "unit": "dB",
@@ -605,6 +615,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "max": 20.0,
           "default": 1.0,
           "curve": "log",
+          "steps": null
+        },
+        {
+          "id": "band2_width",
+          "name": "Band 2 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
           "steps": null
         },
         {
@@ -777,6 +797,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band3_width",
+          "name": "Band 3 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
+          "steps": null
+        },
+        {
           "id": "band3_gain",
           "name": "Band 3 Gain",
           "unit": "dB",
@@ -943,6 +973,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "max": 20.0,
           "default": 1.0,
           "curve": "log",
+          "steps": null
+        },
+        {
+          "id": "band4_width",
+          "name": "Band 4 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
           "steps": null
         },
         {
@@ -1115,6 +1155,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band5_width",
+          "name": "Band 5 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
+          "steps": null
+        },
+        {
           "id": "band5_gain",
           "name": "Band 5 Gain",
           "unit": "dB",
@@ -1281,6 +1331,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "max": 20.0,
           "default": 1.0,
           "curve": "log",
+          "steps": null
+        },
+        {
+          "id": "band6_width",
+          "name": "Band 6 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
           "steps": null
         },
         {
@@ -1453,6 +1513,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band7_width",
+          "name": "Band 7 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
+          "steps": null
+        },
+        {
           "id": "band7_gain",
           "name": "Band 7 Gain",
           "unit": "dB",
@@ -1619,6 +1689,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "max": 20.0,
           "default": 1.0,
           "curve": "log",
+          "steps": null
+        },
+        {
+          "id": "band8_width",
+          "name": "Band 8 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
           "steps": null
         },
         {
@@ -1791,6 +1871,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band9_width",
+          "name": "Band 9 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
+          "steps": null
+        },
+        {
           "id": "band9_gain",
           "name": "Band 9 Gain",
           "unit": "dB",
@@ -1957,6 +2047,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "max": 20.0,
           "default": 1.0,
           "curve": "log",
+          "steps": null
+        },
+        {
+          "id": "band10_width",
+          "name": "Band 10 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
           "steps": null
         },
         {
@@ -2129,6 +2229,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "steps": null
         },
         {
+          "id": "band11_width",
+          "name": "Band 11 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
+          "steps": null
+        },
+        {
           "id": "band11_gain",
           "name": "Band 11 Gain",
           "unit": "dB",
@@ -2295,6 +2405,16 @@ export const DEVICE_CATALOG: DevicesCatalog = {
           "max": 20.0,
           "default": 1.0,
           "curve": "log",
+          "steps": null
+        },
+        {
+          "id": "band12_width",
+          "name": "Band 12 Bandwidth",
+          "unit": "oct",
+          "min": 0.0,
+          "max": 8.0,
+          "default": 0.0,
+          "curve": "linear",
           "steps": null
         },
         {

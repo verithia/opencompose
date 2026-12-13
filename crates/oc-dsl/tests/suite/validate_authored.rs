@@ -1261,3 +1261,58 @@ fn warnings_never_hide_an_error_or_move_the_first_excess_site() {
         }
     }
 }
+
+#[test]
+fn dynamic_eq_width_checks_authored_fields_before_defaults() {
+    let source = |params: &str| format!("@bus wet\n  effects:\n    - dynamic_eq: {params}");
+    for params in [
+        "band1_q=2",
+        "band1_width=1.25oct, band2_q=2",
+        "band1_type=notch, band1_width=\"1.25oct\"",
+        "band12_width=8, band12_type=band_pass",
+        "band2_q=2, band2_width=0",
+    ] {
+        let text = source(params);
+        let doc = parse_document(&text).unwrap();
+        assert!(validate(&doc).is_empty(), "{params}");
+        assert!(doc.project.validate().is_empty(), "{params}");
+        assert_eq!(parse(&serialize(&doc.project)).unwrap(), doc.project);
+        parse(&text).unwrap().lower().unwrap();
+    }
+    for (params, token, domain) in [
+        (
+            "band1_width=1oct, band1_q=1",
+            "1oct",
+            ValueDomain::DynamicEqWidthWithQ,
+        ),
+        (
+            "band1_q=2, band1_width=2",
+            "2",
+            ValueDomain::DynamicEqWidthWithQ,
+        ),
+        (
+            "band1_width=8.01oct",
+            "8.01oct",
+            ValueDomain::DynamicEqWidth,
+        ),
+        ("band1_width=-1", "-1", ValueDomain::DynamicEqWidth),
+        ("band1_width=1Hz", "1Hz", ValueDomain::DynamicEqWidth),
+        (
+            "band1_width=1, band1_type=low_cut",
+            "1",
+            ValueDomain::DynamicEqWidth,
+        ),
+        ("low_cut_width=1", "1", ValueDomain::DynamicEqWidth),
+        ("band13_width=1", "1", ValueDomain::DynamicEqWidth),
+    ] {
+        let f = one(&source(params), "authored.invalid_value", "wet", token);
+        assert!(
+            matches!(
+                parse(&source(params)).unwrap().lower(),
+                Err(lowering::LowerError::InvalidProject)
+            ),
+            "{params}"
+        );
+        assert!(matches!(f.kind, FindingKind::InvalidValue {domain: d, ..} if d == domain));
+    }
+}
