@@ -312,15 +312,17 @@ mod tests {
         let root = scratch.dir("Library");
         scratch.file("Library/Held/Piano.wav", b"");
         let held = root.join("Held");
-        // Every read is held, the way a consent prompt holds each folder it is
-        // asked about. A notice is decided by a wall clock, and a busy machine
-        // can only make a read answer later than the fixture asked, never
-        // earlier, so holding both reads past the notice announces both folders
-        // every time. Holding one of them would leave the other's notice to the
-        // scheduler: an unheld read of a two-entry folder occasionally misses a
-        // 20 ms notice on a loaded runner and reports a wait that never happened.
-        let mut reader = reader_with(|directory, limit| {
-            std::thread::sleep(Duration::from_millis(150));
+        // Release a listing only after its wait has been reported. A fixed
+        // sleep can finish before a descheduled receiver polls its deadline.
+        let (answer, prompts) = std::sync::mpsc::channel();
+        let prompts = Mutex::new(prompts);
+        let mut reader = reader_with(move |directory, limit| {
+            let prompt = prompts
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(directory, prompt);
             list_directory(directory, limit)
         });
         let events = Mutex::new(Vec::new());
@@ -331,6 +333,7 @@ mod tests {
             &|event| {
                 if let WalkEvent::Waiting(directory) = event {
                     events.lock().unwrap().push(directory.to_path_buf());
+                    answer.send(directory.to_path_buf()).unwrap();
                 }
             },
         );
