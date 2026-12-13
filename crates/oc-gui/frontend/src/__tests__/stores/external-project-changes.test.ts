@@ -191,6 +191,67 @@ describe("external project synchronization", () => {
     expect(store.error()).toBeNull();
   });
 
+  it.each(["success", "edited", "failure", "different"])("matches a Save As received before the Open reply to its installation (%s)", async outcome => {
+    await mount();
+    const start = { ...snapshot(10), document_start: 8, save_epoch: 1 };
+    const opened = { ...snapshot(11, "Opened", "/B.ocp"), document_start: 11, save_epoch: 1 };
+    const saved = { ...opened, file_path: "/C.ocp", save_epoch: 2 };
+    const edited = { ...saved, ...snapshot(12, "Edited", "/C.ocp"), dirty: true };
+    const other = { ...snapshot(13, "Other", "/D.ocp"), document_start: 13, save_epoch: 2 };
+    invokeMock.mockResolvedValueOnce(start);
+    await store.initProject();
+    const generation = store.documentIdentity().generation;
+    let finish!: () => void;
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "get_project") return start;
+      if (command === "set_loop_region") return {
+        start_beats: args.startBeats, end_beats: args.endBeats, enabled: args.enabled,
+      };
+      if (command === "open_file") return new Promise((resolve, reject) => {
+        finish = () => outcome === "failure" ? reject({ kind: "project_in_use" })
+          : resolve(outcome === "different" ? other : opened);
+      });
+      if (command === "get_transport_state") return TRANSPORT_STOPPED();
+      if (command === "get_undo_state") return { can_undo: true, can_redo: false };
+    });
+    const opening = store.openFile(outcome === "different" ? "/D.ocp" : "/B.ocp");
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    if (outcome === "edited") emit({ snapshot: edited, replaces_document: false });
+    emit({ snapshot: saved, replaces_document: false });
+    expect(store.filePath()).toBe(start.file_path);
+    const region = JSON.stringify({ start: 2, end: 4, enabled: true });
+    const loops = new Map([["opencompose.loop:/B.ocp", region]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => loops.get(key),
+      setItem: (key: string, value: string) => loops.set(key, value),
+      removeItem: (key: string) => loops.delete(key),
+    });
+    try {
+      finish();
+      await opening;
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const adopted = outcome === "success" || outcome === "edited";
+    expect(loops.get(adopted ? "opencompose.loop:/C.ocp" : "opencompose.loop:/B.ocp")).toBe(region);
+    if (adopted) expect(invokeMock).toHaveBeenCalledWith("set_loop_region", {
+      startBeats: 2, endBeats: 4, enabled: true,
+    });
+    const expected = outcome === "failure" ? start : outcome === "different" ? other : outcome === "edited" ? edited : saved;
+    expect(store.documentIdentity()).toEqual({ generation: generation + Number(outcome !== "failure"), path: expected.file_path });
+    expect(store.filePath()).toBe(expected.file_path);
+    expect(store.projectRevision).toBe(expected.revision);
+    expect(store.project.name).toBe(expected.project.name);
+    expect(store.dirty()).toBe(expected.dirty);
+    if (adopted) {
+      invokeMock.mockResolvedValueOnce({ ...makeSavedFile("/C.ocp"), revision: expected.revision, save_epoch: 3 });
+      expect(await store.saveFile()).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith("save_file", {
+        path: null, expectedPath: "/C.ocp", expectedRevision: expected.revision, expectedSaveEpoch: 2,
+      });
+    }
+  });
+
   it.each([false, true])("adopts an external Save As with a later edit arriving first: %s", async editFirst => {
     await mount();
     const start = { ...snapshot(10), document_start: 8, save_epoch: 2 };

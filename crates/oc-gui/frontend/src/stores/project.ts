@@ -284,10 +284,14 @@ function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): 
 const pendingSaveReplies: Array<() => void> = [];
 // Only the newest edit can own the surviving document after a failed load.
 let editDuringLoad: ProjectSnapshot | null = null;
+// An external Save As can follow native installation before the Open reply.
+// Only that installation may claim the newer path and any subsequent edits.
+const savesDuringLoad = new Map<number, ProjectSnapshot>();
 
 function finishDocumentLoad(): void {
   documentLoadPending = null;
   editDuringLoad = null;
+  savesDuringLoad.clear();
   for (const resume of pendingSaveReplies.splice(0)) resume();
 }
 
@@ -301,7 +305,7 @@ async function cancelDocumentLoad(loadEpoch: number, reconcile = true): Promise<
       if (documentStart !== undefined && live.document_start !== undefined && live.document_start > documentStart) {
         // A superseded load installed a replacement before the winning load failed.
         applySnapshot(live, loadEpoch);
-        void restoreLoopForProject(live.file_path);
+        void restoreLoopForProject(filePath());
         void refreshUndoState();
         return;
       }
@@ -369,9 +373,9 @@ const [activePanel, setActivePanel] = createSignal<
  *
  * `loadEpoch` marks the snapshot of the load that owns the next document: a
  * load may install a document whose revision is lower than the one it replaced,
- * so its snapshot replaces the floor instead of being compared with it. While a
- * load is in flight every other reply describes the document being replaced and
- * is refused. Keep the newest edit only in case the load fails.
+ * so its snapshot replaces the floor instead of being compared with it.
+ * During a load, hold edits for the current document in case the load fails
+ * and match external saves to the installation returned by the load.
  *
  * Returns whether the snapshot was adopted.
  */
@@ -381,6 +385,13 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
     if (loadEpoch === undefined) rememberEdit(snap);
     log.warn("project", `Snapshot revision ${snap.revision} could not apply during a document load`);
     return false;
+  }
+  if (replacing && snap.document_start !== undefined) {
+    const saved = savesDuringLoad.get(snap.document_start);
+    if (saved && saved.revision >= snap.revision && (saved.save_epoch ?? 0) > (snap.save_epoch ?? 0)) {
+      if (snap.file_path !== saved.file_path) rekeyStoredLoop(snap.file_path, saved.file_path);
+      snap = saved;
+    }
   }
   // A reply without a revision (an old command, a stub) cannot move the floor.
   const revision = Number.isFinite(snap.revision) ? snap.revision : appliedRevision;
@@ -441,6 +452,15 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number): boolean {
 /** External events follow backend transaction boundaries and own their history. */
 function applyExternalSnapshot(snap: ProjectSnapshot, replacesDocument = false): boolean {
   if (!Number.isFinite(snap.revision) || snap.revision < appliedRevision) return false;
+  if (documentLoadPending !== null && !replacesDocument && snap.document_start !== undefined
+      && snap.document_start !== documentStart && (snap.save_epoch ?? 0) > appliedSaveEpoch) {
+    const pending = savesDuringLoad.get(snap.document_start);
+    if (!pending || (snap.save_epoch ?? 0) > (pending.save_epoch ?? 0)
+        || (snap.save_epoch === pending.save_epoch && snap.revision > pending.revision)) {
+      savesDuringLoad.set(snap.document_start, snap);
+    }
+    return false;
+  }
   const published = !replacesDocument && documentStart !== undefined && snap.document_start === documentStart
     && (snap.save_epoch ?? 0) > appliedSaveEpoch;
   if (!published && snap.revision === appliedRevision) return false;
@@ -594,7 +614,7 @@ async function initProject() {
     setEditorSelection(null);
     setBlockSelection([]);
     setClipClipboard(null);
-    void restoreLoopForProject(snap.file_path);
+    void restoreLoopForProject(filePath());
   } catch (e) {
     // No snapshot arrived, so the previous document is still open and the next
     // edit must count as an edit.
@@ -643,7 +663,7 @@ async function installNewProject(create: () => Promise<ProjectSnapshot>): Promis
     const snap = await create();
     if (loadEpoch !== projectLoadEpoch) return false;
     applySnapshot(snap, loadEpoch);
-    void restoreLoopForProject(snap.file_path);
+    void restoreLoopForProject(filePath());
     clearUndoHistory();
     setSelectedTrackIndex(null);
     setEditorSelection(null);
@@ -685,9 +705,9 @@ async function openFile(path: string) {
       "project",
       `gui: open ipc=${Math.round(fetched - started)}ms apply=${Math.round(applied - fetched)}ms`,
     );
-    void restoreLoopForProject(snap.file_path);
+    void restoreLoopForProject(filePath());
     clearUndoHistory();
-    setSelectedTrackIndex(snap.project.tracks.length > 0 ? 0 : null);
+    setSelectedTrackIndex(project.tracks.length > 0 ? 0 : null);
     setEditorSelection(null);
     setBlockSelection([]);
     setClipClipboard(null);
@@ -830,9 +850,9 @@ async function restoreFromRecovery(path: string): Promise<boolean> {
     const snap = await api.restoreRecovery(path);
     if (loadEpoch !== projectLoadEpoch) return false;
     applySnapshot(snap, loadEpoch);
-    void restoreLoopForProject(snap.file_path);
+    void restoreLoopForProject(filePath());
     clearUndoHistory();
-    setSelectedTrackIndex(snap.project.tracks.length > 0 ? 0 : null);
+    setSelectedTrackIndex(project.tracks.length > 0 ? 0 : null);
     setEditorSelection(null);
     setBlockSelection([]);
     setClipClipboard(null);
