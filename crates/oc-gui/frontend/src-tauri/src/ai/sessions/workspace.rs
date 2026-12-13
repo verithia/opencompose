@@ -181,42 +181,56 @@ impl Store {
     }
 
     pub fn workspaces_on_disk(&self) -> Vec<StoredWorkspace> {
-        let paths = self.workspace_paths();
         self.workspace_keys()
             .into_iter()
-            .map(|key| {
-                let dir = self.root.join(&key);
-                let mut sessions = 0;
-                let mut touched = std::fs::metadata(dir.join(WORKSPACE_FILE))
-                    .and_then(|meta| meta.modified())
-                    .ok();
-                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if !is_valid_id(&name) {
-                        continue;
-                    }
-                    sessions += 1;
-                    let modified = std::fs::metadata(entry.path().join(MESSAGES_FILE))
-                        .or_else(|_| std::fs::metadata(entry.path().join(META_FILE)))
-                        .and_then(|meta| meta.modified())
-                        .ok();
-                    touched = touched.max(modified);
-                }
-                StoredWorkspace {
-                    path: paths.get(&key).map(PathBuf::from),
-                    bytes: crate::project_data::dir_bytes(&dir),
-                    key,
-                    sessions,
-                    touched,
-                }
-            })
+            .map(|key| self.stored_workspace(key))
             .collect()
+    }
+
+    fn stored_workspace(&self, key: String) -> StoredWorkspace {
+        let dir = self.root.join(&key);
+        let record = dir.join(WORKSPACE_FILE);
+        let path = std::fs::read(&record)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<WorkspaceRecord>(&bytes).ok())
+            .and_then(|record| record.workspace.map(PathBuf::from));
+        let mut sessions = 0;
+        let mut touched = record.metadata().and_then(|meta| meta.modified()).ok();
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if !is_valid_id(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            sessions += 1;
+            // A title change updates metadata without changing the transcript.
+            for file in [META_FILE, MESSAGES_FILE] {
+                match entry
+                    .path()
+                    .join(file)
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                {
+                    Ok(time) => touched = touched.map(|previous| previous.max(time)),
+                    Err(error)
+                        if file == MESSAGES_FILE
+                            && error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => touched = None,
+                }
+            }
+        }
+        StoredWorkspace {
+            path,
+            bytes: crate::project_data::dir_bytes(&dir),
+            key,
+            sessions,
+            touched,
+        }
     }
 
     pub fn remove_workspace_guarded(
         &self,
         key: &str,
         guard: &dyn Fn(&str) -> Result<(), SessionError>,
+        recheck: &dyn Fn(&StoredWorkspace) -> bool,
     ) -> Result<u64, SessionError> {
         if !is_valid_key(key) || key == DETACHED_KEY {
             return Err("not a workspace of conversations".to_owned().into());
@@ -227,7 +241,8 @@ impl Store {
         // gone. A conversation another process has open refuses the whole
         // removal instead of deleting it under that process.
         let mut locks = Vec::new();
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(&dir).map_err(|error| format!("sessions: {error}"))? {
+            let entry = entry.map_err(|error| format!("sessions: {error}"))?;
             let name = entry.file_name().to_string_lossy().to_string();
             if !is_valid_id(&name) {
                 continue;
@@ -244,7 +259,14 @@ impl Store {
                 Err(error) => return Err(format!("sessions: {error}").into()),
             }
         }
-        let bytes = crate::project_data::dir_bytes(&dir);
+        let current = self.stored_workspace(key.to_owned());
+        if current.sessions != locks.len() || !recheck(&current) {
+            return Err(SessionError::new(
+                SessionErrorKind::Conflict,
+                "The workspace changed during cleanup.",
+            ));
+        }
+        let bytes = current.bytes;
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
