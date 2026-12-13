@@ -5,7 +5,7 @@
  * and Browse sit outside it, so a large interface scale cannot push them off
  * screen. Labels hide before controls do.
  */
-import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js";
 import { Portal } from "solid-js/web";
 import { store } from "../stores/project";
 import { panelStore } from "../stores/panels";
@@ -153,28 +153,68 @@ export function Toolbar() {
   const clickCountInReason = () =>
     clickStore.countInAvailable() ? "" : i18n.t("toolbar.countInNeedsArm");
 
-  const toggleTimeSignature = () => {
-    if (!timeSigOpen()) {
-      setNumeratorDraft(store.project.properties.time_signature.numerator);
-      setDenominatorDraft(store.project.properties.time_signature.denominator);
+  type ClockTarget = ReturnType<typeof store.clockTarget>;
+  let tempoInput!: HTMLInputElement;
+  let meterButton!: HTMLButtonElement;
+  let tempoTarget: ClockTarget | undefined;
+  let meterTarget: ClockTarget | undefined;
+  const [pendingClock, setPendingClock] = createSignal<ClockTarget>();
+  const clockBusy = () => pendingClock()?.generation === store.documentIdentity().generation;
+  const readOnly = (kind: "tempo" | "meter") => clockBusy()
+    ? i18n.t("toolbar.clockApplying") : store.clockReadOnly(kind);
+  const tempo = () => store.authored() ? projectClock(store.project.properties).tempoAt(0)
+    : store.project.properties.tempo;
+  const meter = () => store.authored() ? projectClock(store.project.properties).meterAtBar(1)
+    : store.project.properties.time_signature;
+
+  // The new document can have the very same BPM as the previous one, so
+  // the input's value binding alone cannot discard a half-typed edit.
+  createEffect(on([store.documentIdentity, store.documentRevision, store.dslDraft], () => {
+    setTimeSigOpen(false);
+    tempoInput.value = String(tempo());
+    meterTarget = undefined;
+  }, { defer: true }));
+
+  const submitClock = async (target: ClockTarget, save: () => Promise<void>) => {
+    setPendingClock(target);
+    try { await save(); }
+    finally { if (pendingClock() === target) setPendingClock(undefined); }
+  };
+  const applyTempo = () => {
+    const value = tempoInput.valueAsNumber;
+    const target = tempoTarget ?? store.clockTarget();
+    tempoTarget = undefined;
+    // The field displays the committed value until publication succeeds.
+    tempoInput.value = String(tempo());
+    if (readOnly("tempo") || value === tempo()) return;
+    if (!Number.isFinite(value) || value < Number(tempoInput.min) || value > Number(tempoInput.max)) {
+      store.setError(i18n.t("toolbar.clockTempoRange", { min: tempoInput.min, max: tempoInput.max }));
+      return;
     }
-    setTimeSigOpen((open) => !open);
+    void submitClock(target, () => store.setTempo(value, target));
   };
 
-  const meterDraftValid = () => {
-    const numerator = Math.trunc(numeratorDraft());
-    const denominator = Math.trunc(denominatorDraft());
-    return Number.isInteger(numerator) && numerator >= 1 && numerator <= 32
-      && METER_DENOMINATORS.includes(denominator);
+  const toggleTimeSignature = () => {
+    if (readOnly("meter")) return;
+    if (!timeSigOpen()) {
+      meterTarget = store.clockTarget();
+      setNumeratorDraft(meter().numerator);
+      setDenominatorDraft(meter().denominator);
+    }
+    setTimeSigOpen((open) => !open);
+    if (timeSigOpen()) timeSigMenuRef?.querySelector("input")?.focus();
   };
+
+  const meterDraftValid = () => Number.isInteger(numeratorDraft()) && numeratorDraft() >= 1
+    && numeratorDraft() <= 32 && METER_DENOMINATORS.includes(denominatorDraft());
 
   const applyTimeSignature = (event: Event) => {
     event.preventDefault();
-    const numerator = Math.trunc(numeratorDraft());
-    const denominator = Math.trunc(denominatorDraft());
-    if (!meterDraftValid()) return;
+    const target = meterTarget;
+    if (!target || readOnly("meter") || !meterDraftValid()) return;
     setTimeSigOpen(false);
-    store.setTimeSignature(numerator, denominator);
+    meterButton.focus();
+    void submitClock(target, () => store.setTimeSignature(numeratorDraft(), denominatorDraft(), target));
   };
 
   // Both render buttons open the one export dialog; it owns the options.
@@ -566,27 +606,45 @@ export function Toolbar() {
           type="number"
           class="tempo-input"
           aria-label={i18n.t("toolbar.tempo")}
-          value={store.project.properties.tempo}
-          min="20"
-          max="999"
+          ref={tempoInput}
+          value={tempo()}
+          min={store.authored() ? 1 : 20}
+          max={store.authored() ? 400 : 999}
           step="1"
-          onChange={(e) => {
-            const v = parseFloat(e.currentTarget.value);
-            if (v >= 20 && v <= 999) store.setTempo(v);
+          readOnly={!!readOnly("tempo")}
+          aria-description={readOnly("tempo") ?? undefined}
+          title={readOnly("tempo") ?? undefined}
+          onFocus={() => { tempoTarget = store.clockTarget(); }}
+          onInput={() => { tempoTarget ??= store.clockTarget(); }}
+          onChange={applyTempo}
+          onKeyDown={(e) => {
+            if (e.key !== "Escape" && e.key !== "Enter") return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.key === "Enter") applyTempo();
+            else {
+              tempoTarget = undefined;
+              tempoInput.value = String(tempo());
+            }
+            tempoInput.blur();
           }}
-          {...useTooltip(() => i18n.t("toolbar.tempo"))}
+          {...useTooltip(() => readOnly("tempo") ?? i18n.t("toolbar.tempo"))}
         />
         <span class="tempo-unit">BPM</span>
         <div class="time-sig-menu" ref={timeSigMenuRef}>
           <button
             class="time-sig-display"
+            ref={meterButton}
+            aria-disabled={!!readOnly("meter")}
+            aria-description={readOnly("meter") ?? undefined}
+            title={readOnly("meter") ?? undefined}
             classList={{ active: timeSigOpen() }}
             onClick={toggleTimeSignature}
-            {...useTooltip(() => i18n.t("toolbar.timeSignature"))}
+            {...useTooltip(() => readOnly("meter") ?? i18n.t("toolbar.timeSignature"))}
             aria-haspopup="dialog"
             aria-expanded={timeSigOpen()}
           >
-            {store.project.properties.time_signature.numerator}/{store.project.properties.time_signature.denominator}
+            {meter().numerator}/{meter().denominator}
           </button>
           <Show when={timeSigOpen()}>
             <form
@@ -595,7 +653,12 @@ export function Toolbar() {
               aria-label={i18n.t("toolbar.timeSignature")}
               onSubmit={applyTimeSignature}
               onKeyDown={(e) => {
-                if (e.key === "Escape") setTimeSigOpen(false);
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  setTimeSigOpen(false);
+                  meterButton.focus();
+                }
               }}
             >
               <div class="time-sig-fields">
@@ -607,7 +670,7 @@ export function Toolbar() {
                     max="32"
                     step="1"
                     value={numeratorDraft()}
-                    onInput={(e) => setNumeratorDraft(parseInt(e.currentTarget.value, 10) || 0)}
+                    onInput={(e) => setNumeratorDraft(e.currentTarget.valueAsNumber)}
                   />
                 </label>
                 <span class="time-sig-slash">/</span>
@@ -627,7 +690,8 @@ export function Toolbar() {
                 </button>
               </div>
               <p class="time-sig-hint" classList={{ error: !meterDraftValid() }} role={meterDraftValid() ? undefined : "alert"}>
-                {meterDraftValid() ? i18n.t("toolbar.timeSignatureHint") : i18n.t("toolbar.timeSignatureInvalid")}
+                {meterDraftValid() ? i18n.t(store.authored() ? "toolbar.clipMeterHint" : "toolbar.timeSignatureHint")
+                  : i18n.t("toolbar.timeSignatureInvalid")}
               </p>
             </form>
           </Show>
