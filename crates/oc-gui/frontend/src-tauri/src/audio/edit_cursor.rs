@@ -126,7 +126,7 @@ impl AudioState {
             generation: self.settles,
             position_seconds: frame as f64 / f64::from(self.sample_rate),
             position_beats: beats,
-            build: crate::build_progress::snapshot(),
+            build: self.current_build(),
         })
     }
 }

@@ -1338,7 +1338,7 @@ impl AudioState {
                 status: self.transport_status.clone(),
                 warming,
                 prepared,
-                build: crate::build_progress::snapshot(),
+                build: self.current_build(),
                 audition: None,
                 audition_active,
                 native_monitoring: false,
@@ -1394,7 +1394,7 @@ impl AudioState {
                 status: self.transport_status.clone(),
                 warming,
                 prepared,
-                build: crate::build_progress::snapshot(),
+                build: self.current_build(),
                 audition: None,
                 audition_active,
                 native_monitoring: false,
@@ -1431,7 +1431,7 @@ impl AudioState {
                 status: self.transport_status.clone(),
                 warming,
                 prepared,
-                build: crate::build_progress::snapshot(),
+                build: self.current_build(),
                 audition: None,
                 audition_active,
                 native_monitoring: false,
@@ -1457,7 +1457,7 @@ impl AudioState {
                 status: self.transport_status.clone(),
                 warming,
                 prepared,
-                build: crate::build_progress::snapshot(),
+                build: self.current_build(),
                 audition: None,
                 audition_active,
                 native_monitoring: false,
@@ -1495,9 +1495,22 @@ impl AudioState {
         Some(trace.snapshot())
     }
 
+    /// A retired worker command can enter its build scope after the edit.
+    /// Its progress belongs to the old document until a fresh load is queued.
+    pub(crate) fn current_build(&self) -> Option<crate::build_progress::BuildSnapshot> {
+        if self.render_dirty {
+            return None;
+        }
+        self.render_thread.as_ref()?.current_build()
+    }
+
     /// Warm-up progress from the render thread: (warming, prepared, total frames).
     fn warm_flags(&self) -> (bool, bool, u64) {
         use crate::render_thread::{WARM_BUILDING, WARM_READY};
+        if self.render_dirty && self.parked_cursor.is_some() {
+            let end = self.arrangement_seconds.unwrap_or_default() * f64::from(self.sample_rate);
+            return (false, false, end.round() as u64);
+        }
         match self.render_thread.as_ref() {
             Some(rt) => {
                 let state = rt.playback.warm_state.load(Ordering::Acquire);
@@ -2366,6 +2379,8 @@ impl AudioState {
         self.render_thread = None;
         self.playback = None;
         self.render_cache = None;
+        self.arrangement_seconds = None;
+        self.build_floor = crate::build_progress::retire();
         self.render_dirty = true;
         self.load_queued = false;
     }
@@ -2704,6 +2719,38 @@ impl AudioState {
             return project.clone();
         };
         take_solo_project(project, track, *take)
+    }
+
+    /// A clip edit changes the graph within the same document. Keep the worker
+    /// and device alive. While idle, Play is the next consumer of the new
+    /// graph, so a series of edits needs only one plug-in initialization.
+    pub(crate) fn refresh_clip_graph(&mut self, project: &Project) {
+        if self.track_preview.is_some() {
+            self.stop();
+        } else {
+            self.stop_audition();
+        }
+        self.mark_dirty();
+        if self.playback_state == PlaybackState::Playing && self.automatic_preload_allowed() {
+            self.preload_project(project);
+            // A valid clip document may still require an offline renderer.
+            // Only a queued replacement can take over from the playing graph.
+            if !self.render_dirty {
+                return;
+            }
+        }
+        if self.playback_state == PlaybackState::Playing {
+            // The old document cannot continue playing when a new load is deferred.
+            self.pause();
+        }
+        // The previous worker may still finish a load. Pin the transport to
+        // its requested position and publish only the new document's extent.
+        if self.parked_cursor.is_none() {
+            self.parked_cursor = Some(ParkedCursor::Seek(self.timeline_cursor_frame()));
+        }
+        self.build_floor = crate::build_progress::retire();
+        self.settle_cursor_on(project);
+        self.retime_loop_on(&project.properties);
     }
 
     /// Eagerly build the project in the background and pre-render the opening

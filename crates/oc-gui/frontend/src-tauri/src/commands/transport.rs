@@ -831,13 +831,14 @@ pub fn set_punch_region(
 
 /// What the render thread is preparing right now.
 ///
-/// The status chip polls this while a build runs: `get_transport_state` only
-/// covers playback, and a structural edit made while stopped still rebuilds
-/// every instrument.
+/// The status chip polls separately from playback. A deferred edit must
+/// not present the previous project's preparation as current progress.
 // Off the main thread: see `crate::status_polls`.
 #[tauri::command(async)]
-pub fn project_build_progress() -> Option<crate::build_progress::BuildSnapshot> {
-    crate::build_progress::snapshot()
+pub fn project_build_progress(
+    state: State<AppState>,
+) -> Option<crate::build_progress::BuildSnapshot> {
+    state.try_lock_inner()?.audio.current_build()
 }
 
 // Off the main thread: see `crate::status_polls`.
