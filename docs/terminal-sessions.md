@@ -23,8 +23,8 @@ work=$(mktemp -d)
 export OPENCOMPOSE_CONFIG_DIR="$work/profile"
 cp crates/oc-gui/frontend/src/ai/clip-example.ocp "$work/song.ocp"
 ready=$(ocp session start --workspace "$work" --project "$work/song.ocp" \
-    --title Sketch --clips --allow-edits) || exit 1
-printf '%s\n' "$ready" | jq '{version,protocol,mode,session,revision}'
+    --title Sketch --allow-edits) || exit 1
+printf '%s\n' "$ready" | jq '{version,protocol,mode,session,revision,clips}'
 ocp session discover
 
 # Pin all later requests to the selection you made.
@@ -42,8 +42,13 @@ echo '{"id":"dsl-subtree-paths"}' | session call read_skill --id paths
 echo '{}' | session call project_get --id inspect
 ```
 
-Supply an existing project inside the workspace. Use `--clips` for a clip
-document and omit it for a score. The host uses the selected reader only.
+Supply an existing project inside the workspace. By default, `session start`
+opens a clip project. Existing scripts can still specify `--clips`. For a
+score, add `--score` every time you start the host, including when reopening
+a conversation. The flags are mutually exclusive. The host uses only the
+selected reader and stops if parsing fails. Check the returned `clips` field
+before editing. It is `true` for a clip project and `false` for a score.
+
 Use `--title NAME` to create a conversation. To reopen one, replace
 `--title Sketch` with `--session "$conversation"` in the same profile and
 capture the new host ID. Omit `--allow-edits` for read-only project access.
