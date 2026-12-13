@@ -15,25 +15,26 @@ const kit = { ...piano, source: "builtin", plugin: "builtin.drumkit", program: n
 const child = { ...piano, source: null, program: null, extends: "Parent" };
 
 async function openProject(project: Partial<Project>, rejectAdd = false) {
-  const before = makeSnapshot(project);
-  let added = false;
+  const history = [makeSnapshot(project)];
   invokeMock.mockImplementation(async (command, args) => {
+    const before = history.at(-1)!;
     switch (command) {
       case "get_project": return before;
       case "scan_plugins": return [];
       case "track_latency_readout": return null;
-      case "get_undo_state": return { can_undo: added, can_redo: false };
+      case "get_undo_state": return { can_undo: history.length > 1, can_redo: false };
       case "history_undo":
-        added = false;
-        return { status: "applied", snapshot: before };
+        history.pop();
+        return { status: "applied", snapshot: history.at(-1) };
       case "add_track": {
         if (rejectAdd) throw new Error("refused");
         const track = {
           ...makeTrack(args.name, before.track_count), preset: args.preset,
           instrument: { category: args.instrumentCategory, name: args.instrumentName },
         };
-        added = true;
-        return makeSnapshot({ ...before.project, tracks: [...before.project.tracks, track] });
+        const next = makeSnapshot({ ...before.project, tracks: [...before.project.tracks, track] });
+        history.push(next);
+        return next;
       }
       default: throw new Error(`Unexpected command: ${command}`);
     }
@@ -121,6 +122,35 @@ describe.each(["button", "mixer"])("creating a preset track by %s", (gesture) =>
     expect(store.undoState().canUndo).toBe(false);
   });
 
+  it("numbers the new track independently of its preset and undoes only the addition", async () => {
+    const originals = [makeTrack("Piano", 0), makeTrack("Piano 2", 1)];
+    const view = await openProject({ tracks: originals });
+    add(view);
+    await waitFor(() => expect(store.project.tracks).toHaveLength(3));
+    expect(edits()).toEqual([["add_track", { name: "Piano 3", preset: "Piano 1", ...grand }]]);
+    expect(store.project.tracks[2]).toMatchObject({ name: "Piano 3", preset: "Piano 1" });
+    await store.undo();
+    expect(store.project.tracks).toEqual(originals);
+    expect(store.undoState().canUndo).toBe(false);
+  });
+
+  it.each(["pending", "applied"])("keeps repeated additions distinct while the first edit is %s", async state => {
+    const view = await openProject({});
+    add(view);
+    if (state === "applied") await waitFor(() => expect(store.project.tracks).toHaveLength(1));
+    else expect(store.project.tracks).toHaveLength(0);
+    add(view);
+    await waitFor(() => expect(store.project.tracks).toHaveLength(2));
+    expect(edits()).toEqual([
+      ["add_track", { name: "Piano", preset: "Piano 1", ...grand }],
+      ["add_track", { name: "Piano 2", preset: "Piano 1", ...grand }],
+    ]);
+    await store.undo();
+    expect(store.project.tracks).toMatchObject([{ name: "Piano", preset: "Piano 1" }]);
+    await store.undo();
+    expect(store.project.tracks).toHaveLength(0);
+  });
+
   it("leaves no track or history entry when the edit fails", async () => {
     const view = await openProject({}, true);
     add(view);
@@ -128,6 +158,8 @@ describe.each(["button", "mixer"])("creating a preset track by %s", (gesture) =>
     expect(edits()).toEqual([["add_track", { name: "Piano", preset: piano.name, ...grand }]]);
     expect(store.project.tracks).toHaveLength(0);
     expect(store.undoState().canUndo).toBe(false);
+    add(view);
+    expect(edits()[1]).toEqual(["add_track", { name: "Piano", preset: piano.name, ...grand }]);
   });
 
   it("keeps the exact preset name and ignores unrelated drum assignments", async () => {
