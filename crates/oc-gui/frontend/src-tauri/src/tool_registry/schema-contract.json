@@ -59,10 +59,52 @@
     "name": "clip_operation"
   },
   {
-    "description": "Inspect revision, owners and track count. Clip projects expose authored.project, typed targets and authored.playback_gap. Read exact source with project_dsl.",
+    "description": "Start with view summary for counts, revision and content_epoch. Clip pages require expected_revision and expected_content_epoch from summary. Repeat with next_offset until null. Omit view for the full snapshot, which can be very large.",
     "inputSchema": {
       "additionalProperties": false,
-      "properties": {},
+      "properties": {
+        "expected_revision": {
+          "description": "Revision returned by summary. Required on every page.",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "expected_content_epoch": {
+          "description": "Content epoch returned by summary. Required on every page, including inside a batch.",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "owner_id": {
+          "description": "Optional owner ID. Track for placements, clip for instruments or points, instrument for events, instrument or sample clip or bus for outputs and routes.",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Zero-based offset in the filtered result. Continue with next_offset.",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "limit": {
+          "description": "Maximum rows on a page. Defaults to 20. The byte budget may return fewer.",
+          "minimum": 1.0,
+          "type": "integer",
+          "maximum": 50.0
+        },
+        "view": {
+          "enum": [
+            "full",
+            "summary",
+            "targets",
+            "placements",
+            "instruments",
+            "outputs",
+            "routes",
+            "events",
+            "automation",
+            "points"
+          ],
+          "type": "string"
+        }
+      },
       "required": [],
       "type": "object"
     },
@@ -1329,7 +1371,7 @@
     "name": "project_diff"
   },
   {
-    "description": "Search the open project by name before guessing one: tracks, presets, patterns, buses, sections, markers, effects and phrases. Case-insensitive tokens match names and meaningful labels such as an instrument, effect type or section label. Read-only. Returns bounded hits with one addressable `path` per hit, section and marker included.",
+    "description": "Find addressable owners in the open project. Clips support clip, placement, instrument, track, preset, bus and effect. Scores support track, preset, bus, effect, pattern, section, marker and phrase.",
     "inputSchema": {
       "additionalProperties": false,
       "definitions": {
@@ -1343,12 +1385,15 @@
             "section",
             "marker",
             "effect",
-            "phrase"
+            "phrase",
+            "clip",
+            "placement",
+            "instrument"
           ],
           "type": "string"
         }
       },
-      "description": "Search the open project for tracks, presets, patterns, buses, sections, markers, effects and phrases by name, label or type. Case-insensitive. Returns addressable paths.",
+      "description": "Find addressable owners in the open project. Clips support clip, placement, instrument, track, preset, bus and effect. Scores support track, preset, bus, effect, pattern, section, marker and phrase.",
       "properties": {
         "kinds": {
           "description": "Restrict the result set to these object kinds.",

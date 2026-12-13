@@ -1640,3 +1640,53 @@ fn placement_comments_on_desktop_and_direct_agent_edits_use_the_same_source() {
     assert!(rig.source().contains("clip: solo [3:1"));
     assert_eq!(rig.source().matches("//").count(), 4);
 }
+
+#[test]
+fn clip_inspection_pages_follow_session_policy_and_expire_after_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    let schema = rig.send(json!({"action":"schema","tool":"project_get"}));
+    assert!(
+        schema["tool"]["inputSchema"]["properties"]["view"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("summary"))
+    );
+    let schema = rig.send(json!({"action":"schema","tool":"project_search"}));
+    let kinds = schema["tool"]["inputSchema"]["definitions"]["ProjectSearchKind"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(kinds.contains(&json!("placement")));
+    assert!(!kinds.contains(&json!("phrase")));
+    rig.host.edits = false;
+    let skill = rig.call("read-only", "read_skill", json!({"id":"dsl-subtree-paths"}));
+    let tools = skill["result"]["tools"].as_array().unwrap();
+    assert!(!tools.contains(&json!("clip_operation")));
+    assert!(!tools.contains(&json!("edit_subtree")));
+    assert!(tools.contains(&json!("project_get")));
+    assert!(
+        !skill["result"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("make_unique")
+    );
+    let summary = rig.call("overview", "project_get", json!({"view":"summary"}));
+    let stamp = &summary["result"];
+    assert_eq!(stamp["workspace"], "clips");
+    let mut args = json!({"view":"events","expected_revision":stamp["revision"],"expected_content_epoch":stamp["content_epoch"],"limit":1});
+    let first = rig.call("one", "project_get", args.clone());
+    assert_eq!(first["result"]["next_offset"], 1, "{first}");
+    assert!(first.to_string().len() < receipt::MAX_RESULT);
+    assert_eq!(rig.call("one", "project_get", args.clone()), first);
+    args["offset"] = first["result"]["next_offset"].clone();
+    let last = rig.call("two", "project_get", args.clone());
+    assert_eq!(last["result"]["items"][0]["index"], 1);
+    assert!(last["result"]["next_offset"].is_null());
+    rig.host.edits = true;
+    let next = CLIPS.replace("C4 q", "G4 q");
+    let changed = rig
+        .send(json!({"action":"invoke","id":"change","calls":[edit(CLIPS,&next,rig.revision())]}));
+    assert_eq!(changed["ok"], true, "{changed}");
+    let stale = rig.call("old-page", "project_get", args);
+    assert_eq!(stale["tool_code"], "clip.stale", "{stale}");
+}

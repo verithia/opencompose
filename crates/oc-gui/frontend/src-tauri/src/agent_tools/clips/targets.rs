@@ -15,18 +15,8 @@ pub(super) struct Hit {
 }
 
 pub(super) fn targets(project: &Project) -> Vec<Hit> {
-    let mut uses = BTreeMap::new();
-    for placement in project.tracks.iter().flat_map(|t| &t.placements) {
-        let id = match &placement.content {
-            PlacedContent::Shared(r) => r.id,
-            PlacedContent::Inline(c) => Some(c.id),
-        };
-        if let Some(id) = id {
-            *uses.entry(id).or_insert(0usize) += 1;
-        }
-    }
     let mut hits = Vec::new();
-    let mut add = |kind, id, name: &str, affected_placements| {
+    visit(project, |kind, id, name, affected_placements, _| {
         hits.push(Hit {
             kind,
             id,
@@ -34,49 +24,101 @@ pub(super) fn targets(project: &Project) -> Vec<Hit> {
             name: name.into(),
             affected_placements,
         });
-    };
+    });
+    hits
+}
+
+pub(super) fn direct_uses(kind: &str, parent: Option<(&str, u64)>, count: usize) -> Option<usize> {
+    let routed = kind == "bus" || matches!(parent, Some(("bus" | "master", _)));
+    (!routed).then_some(count)
+}
+
+/// Walk declaration order without copying unrelated names or entire subtrees.
+pub(super) fn visit(
+    project: &Project,
+    mut add: impl FnMut(&'static str, u64, &str, usize, Option<(&'static str, u64)>),
+) {
+    let mut uses = BTreeMap::new();
+    let mut inline = BTreeMap::new();
+    for placement in project.tracks.iter().flat_map(|t| &t.placements) {
+        let id = match &placement.content {
+            PlacedContent::Shared(r) => r.id,
+            PlacedContent::Inline(c) => {
+                inline.insert(c.id, ("placement", placement.id.0));
+                Some(c.id)
+            }
+        };
+        if let Some(id) = id {
+            *uses.entry(id).or_insert(0usize) += 1;
+        }
+    }
     let mut presets = BTreeMap::new();
     for clip in project.definitions() {
         let count = uses.get(&clip.id).copied().unwrap_or_default();
-        add("clip", clip.id.0, &clip.name, count);
+        add(
+            "clip",
+            clip.id.0,
+            &clip.name,
+            count,
+            inline.get(&clip.id).copied(),
+        );
         if let ClipContent::Instrument(body) = &clip.content {
+            // Two parts sharing one preset still affect each placement once.
+            let mut seen = std::collections::BTreeSet::new();
             for part in &body.instruments {
-                add("instrument", part.id.0, &part.name, count);
-                *presets.entry(&part.preset).or_insert(0usize) += count;
+                add(
+                    "instrument",
+                    part.id.0,
+                    &part.name,
+                    count,
+                    Some(("clip", clip.id.0)),
+                );
+                if seen.insert(&part.preset) {
+                    *presets.entry(&part.preset).or_insert(0usize) += count;
+                }
             }
         }
     }
     for track in &project.tracks {
-        add("track", track.id.0, &track.name, track.placements.len());
+        add(
+            "track",
+            track.id.0,
+            &track.name,
+            track.placements.len(),
+            None,
+        );
         for placement in &track.placements {
             add(
                 "placement",
                 placement.id.0,
                 placement.name.as_deref().unwrap_or(""),
                 1,
+                Some(("track", track.id.0)),
             );
         }
     }
     for preset in &project.presets {
         let count = presets.get(&preset.name).copied().unwrap_or_default();
-        add("preset", preset.id.0, &preset.name, count);
+        add("preset", preset.id.0, &preset.name, count, None);
         for effect in preset.effects.iter().flat_map(|out| &out.chain) {
             add(
                 "effect",
                 effect.id.0,
                 effect.label.as_deref().unwrap_or(""),
                 count,
+                Some(("preset", preset.id.0)),
             );
         }
     }
     for bus in &project.buses {
-        add("bus", bus.id.0, &bus.name, 0);
+        add("bus", bus.id.0, &bus.name, 0, None);
         for effect in &bus.effects {
             add(
                 "effect",
                 effect.id.0,
                 effect.label.as_deref().unwrap_or(""),
                 0,
+                Some(("bus", bus.id.0)),
             );
         }
     }
@@ -87,10 +129,10 @@ pub(super) fn targets(project: &Project) -> Vec<Hit> {
                 effect.id.0,
                 effect.label.as_deref().unwrap_or(""),
                 0,
+                Some(("master", 0)),
             );
         }
     }
-    hits
 }
 
 fn block(lines: &[Line<'_>], start: usize) -> Option<Range<usize>> {
@@ -187,4 +229,34 @@ pub(crate) fn replacement(
         ));
     }
     Ok(candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{agent_tools::clips, state::AppState, tool_registry::ToolId};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn search_does_not_report_unused_buses_or_overrun_the_panel() {
+        let state = AppState::new();
+        let mut text = String::from("@project Search\n");
+        for i in 0..50 {
+            text.push_str(&format!("@bus room{i}{}\n", "a".repeat(160)));
+        }
+        state.lock_inner().authored = Some(Candidate::parse(text).unwrap().document);
+        let hits = clips::dispatch(
+            &state,
+            ToolId::ProjectSearch,
+            &json!({"query":"room","limit":50,"kinds":["bus"]}),
+            "agent",
+        )
+        .unwrap();
+        assert_eq!(
+            hits["results"][0].get("affected_placements"),
+            Some(&Value::Null)
+        );
+        assert_eq!(hits["truncated"], true);
+        assert!(hits.to_string().len() <= crate::ai::agent_loop::wire::MAX_SENT_CHARS);
+    }
 }

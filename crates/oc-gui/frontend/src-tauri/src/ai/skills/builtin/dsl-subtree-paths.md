@@ -3,13 +3,21 @@ id: dsl-subtree-paths
 title: DSL subtree paths
 when: Before extracting or replacing any subtree, or when a path fails with an unknown segment or an unsupported replace path.
 category: editing
-version: 3
+version: 4
 tools: [project_get, project_extract, project_validate, edit_subtree, project_diff, clip_operation, audition_range]
 ---
-Start with `project_get` and keep the revision.
+Start with `project_get` and `{"view":"summary"}`. Keep the revision and content epoch.
+In a clip workspace request `{"view":"targets","expected_revision":7,"expected_content_epoch":12}`, replacing both numbers with the summary values.
+Pass each `next_offset` as `offset` until it is null. Refresh the summary on a stale page.
+Filter `placements` by track ID, `instruments` and `points` by clip ID, or `events` by instrument ID using `owner_id`.
+Read `automation` for point owners. Inspect `outputs` and `routes` by instrument, sample clip or bus ID.
+Match extra instrument outputs to their routes by `output_id`. Labels can be
+abbreviated. Extract `clip:<clip_id>` for the exact output declaration, since
+the instrument's own subtree excludes its sibling declarations.
+Labels may be shortened. For an oversized row, extract the exact owner. An empty request returns the full snapshot and can be very large.
 In a score project, use exact names or zero-based track indices, for example
 `track:bass`, `track:0.mix`, `bus:room` or `project.properties`. Validate the score text at that path.
-Only a clip project has `authored.project`. Use its IDs for the clip paths and operations below.
+Only a full clip snapshot has `authored.project`. Use its IDs for the clip paths and operations below.
 Use the returned IDs even when several items share a display name.
 
 For `Unknown path segment:`, `Unsupported replace path` or `Invalid track child for replace`, check the workspace. Score paths use a different grammar. Refresh IDs and extract before retrying.
@@ -37,5 +45,5 @@ To change just one pass, separate it into its own placement first.
 3. Give `project_validate` the `path` and replacement `dsl`. Correct any reported source location and retry.
 4. In the panel send `edit_subtree` the same `path` and the validated text as `new_dsl`. Wait for the result.
 5. Respect a decline. On a stale revision, refresh the IDs and source before reconsidering the change.
-6. Read back the result. Check `authored.playback_gap` separately from validity.
+6. Read back the result. Check the summary’s `playback_gap` separately from validity.
 7. For playable changes compare the same `audition_range` before and after the edit.

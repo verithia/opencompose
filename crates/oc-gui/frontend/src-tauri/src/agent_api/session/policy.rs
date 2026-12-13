@@ -119,6 +119,7 @@ fn excluded(id: ToolId) -> &'static [&'static str] {
 
 fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Value {
     let mut value = spec.panel_wire();
+    crate::agent_tools::project_query::scope_schema(&mut value, clips);
     let decision = access(spec.id, meta, clips, edits);
     value["available"] = json!(decision.is_ok());
     value["reason"] = json!(decision.err());

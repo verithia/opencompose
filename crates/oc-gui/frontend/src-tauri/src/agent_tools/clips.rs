@@ -20,6 +20,7 @@ use oc_dsl::{
 use serde_json::{Value, json};
 
 mod splice;
+mod inspect;
 mod targets;
 pub(crate) use splice::isolate;
 pub(crate) use targets::replacement;
@@ -203,6 +204,9 @@ pub(crate) fn panel_tools(selection: Option<&[String]>, clips: bool) -> Vec<Valu
     if clips {
         tools.retain(|tool| tool["name"].as_str().is_some_and(offers));
     }
+    for tool in &mut tools {
+        super::project_query::scope_schema(tool, clips);
+    }
     tools
 }
 
@@ -345,9 +349,20 @@ fn execute(
     }
     match id {
         ToolId::ProjectGet => {
-            return Ok(
-                json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"workspace":"clips","authored":doc,"targets":targets::targets(project),"dirty":inner.dirty,"track_count":project.tracks.len()}),
-            );
+            let request = query::GetArgs::decode(args).map_err(invalid)?;
+            let view = request.check(inner.revision, inner.content_epoch).map_err(|code| {
+                Issue::refusal(code, "Read project_get with view summary and pass its revision and content_epoch to each valid page.")
+            })?;
+            if view != query::View::Full {
+                return inspect::read(&inner, doc, view, &request);
+            }
+            let authored = serde_json::to_value(doc).map_err(|_| Issue::refusal(
+                "clip.snapshot_range",
+                "A value cannot be represented exactly in the full JSON snapshot. Use summary and the target pages, or request project_dsl for exact text.",
+            ))?;
+            let mut reply = json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"workspace":"clips","authored":null,"targets":targets::targets(project),"dirty":inner.dirty,"track_count":project.tracks.len()});
+            reply["authored"] = authored;
+            return Ok(reply);
         }
         ToolId::ProjectDsl => {
             return Ok(
@@ -356,27 +371,51 @@ fn execute(
         }
         ToolId::ProjectSearch => {
             let args = SearchArgs::decode(args).map_err(invalid)?;
-            if args.query.is_empty()
-                || args.query.chars().count() > oc_dsl::search::MAX_QUERY_CHARS
-                || args.kinds.is_some()
+            let kinds = args
+                .kinds
+                .as_ref()
+                .map(|kinds| {
+                    kinds
+                        .iter()
+                        .map(|k| {
+                            k.clip_name().ok_or_else(|| {
+                                Issue::refusal("clip.search", "Choose a clip project search kind.")
+                            })
+                        })
+                        .collect::<Result<std::collections::HashSet<_>, _>>()
+                })
+                .transpose()?;
+            if args.query.is_empty() || args.query.chars().count() > oc_dsl::search::MAX_QUERY_CHARS
             {
-                return Err(Issue::refusal(
-                    "clip.search",
-                    "Use a short query without score kind filters.",
-                ));
+                return Err(Issue::refusal("clip.search", "Use a short search query."));
             }
             let key = args.query.to_lowercase();
-            let hits: Vec<_> = targets::targets(project)
-                .into_iter()
-                .filter(|hit| hit.name.to_lowercase().contains(&key) || hit.path.contains(&key))
-                .take(
-                    args.limit
-                        .map_or(oc_dsl::search::DEFAULT_LIMIT, |n| n as usize)
-                        .clamp(1, oc_dsl::search::MAX_LIMIT),
-                )
-                .collect();
+            let limit = args
+                .limit
+                .map_or(oc_dsl::search::DEFAULT_LIMIT, |n| n as usize)
+                .clamp(1, oc_dsl::search::MAX_LIMIT);
+            let mut hits = Vec::new();
+            let mut truncated = false;
+            let mut remaining = crate::ai::agent_loop::wire::MAX_SENT_CHARS - 512;
+            targets::visit(project, |kind, id, name, count, parent| {
+                if truncated || kinds.as_ref().is_some_and(|kinds| !kinds.contains(kind)) {
+                    return;
+                }
+                let path = format!("{kind}:{id}");
+                if name.to_lowercase().contains(&key) || path.contains(&key) {
+                    let hit = json!({"kind":kind,"id":id,"path":path,"name":inspect::label(name),
+                        "affected_placements":targets::direct_uses(kind, parent, count)});
+                    let bytes = hit.to_string().len() + 1;
+                    if hits.len() == limit || bytes > remaining {
+                        truncated = true;
+                        return;
+                    }
+                    remaining -= bytes;
+                    hits.push(hit);
+                }
+            });
             return Ok(
-                json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"results":hits,"count":hits.len()}),
+                json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"results":hits,"count":hits.len(),"truncated":truncated}),
             );
         }
         ToolId::Undo | ToolId::Redo => {

@@ -61,6 +61,38 @@ pub(crate) fn scope_clip_skill(skill: &mut Value, selection: Option<&[String]>) 
     filter_clip_tools(skill, &names);
 }
 
+/// The terminal has no panel-local subtree editor. Supply instructions
+/// only for the tools admitted by this conversation and host.
+pub(crate) fn terminal_clip_skill(skill: &mut Value, names: &std::collections::BTreeSet<&str>) {
+    if skill["id"] == "dsl-subtree-paths" {
+        if let Some(body) = skill["body"].as_str() {
+            let mut text = body
+                .split("## Change one use")
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            if names.contains("clip_operation") {
+                text.push_str("Use clip_operation with placement_id, expected_revision and expected_content_epoch. Choose move with track_id and start or make_unique with a fresh name. Refresh the IDs after editing.\n");
+            }
+            if names.contains("project_validate") {
+                text.push_str("Validate the replacement path and dsl with project_validate.\n");
+            }
+            if names.contains("project_edit") && names.contains("project_dsl") {
+                text.push_str("For project_edit pass path, dsl, expected_revision and the exact project_dsl text as expected_dsl.\n");
+                if let Some(tools) = skill["tools"].as_array_mut() {
+                    tools.push(serde_json::json!("project_edit"));
+                    tools.push(serde_json::json!("project_dsl"));
+                }
+            }
+            skill["body"] = Value::String(text.trim_end().to_owned());
+        }
+        if let Some(tools) = skill["tools"].as_array_mut() {
+            tools.retain(|tool| tool.as_str().is_some_and(|name| names.contains(name)));
+        }
+    }
+    filter_clip_tools(skill, names);
+}
+
 fn filter_clip_tools(skill: &mut Value, names: &std::collections::BTreeSet<&str>) {
     let mut unavailable = std::collections::BTreeSet::new();
     if let Some(tools) = skill.get_mut("tools").and_then(Value::as_array_mut) {
