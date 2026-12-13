@@ -6,7 +6,7 @@ use oc_dsl::{
     ast::{self, AutomationLane, AutomationPoint, ControllerKind, ParamValue, PitchBendValue},
     authored::{
         ClipContent, EventKind, PlacedContent, PlacementId, Project,
-        lowering::{Instance, Schedule},
+        lowering::{Instance, Schedule, ScorePurpose},
     },
     controller::BendInterval,
     position::Position,
@@ -61,7 +61,7 @@ pub fn for_export(
             );
         }
     }
-    let mut score = match document.lower() {
+    let mut score = match document.lower_for(ScorePurpose::FullPerformance) {
         Ok(score) => score,
         Err(oc_dsl::authored::lowering::LowerError::NotYetPlayable {
             form: oc_dsl::error::PlaybackGap::ControllerEvent,
@@ -186,7 +186,7 @@ fn with_controllers(document: &Project, plan: &Schedule<'_>, ppq: u16) -> Result
                 .retain(|e| !matches!(e.kind, EventKind::Controller(_)));
         }
     }
-    let mut score = notes.lower()?;
+    let mut score = notes.lower_for(ScorePurpose::FullPerformance)?;
     for track in &mut score.tracks {
         if let Some(instance) = plan.instances.get(&track.name) {
             add_lanes(track, instance, ppq)?;

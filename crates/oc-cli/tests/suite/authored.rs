@@ -195,6 +195,18 @@ fn authored_validity_is_separate_from_playback_preflight() {
 }
 
 #[test]
+fn playback_preflight_checks_overlapping_keys_when_reconnected() {
+    let temp = tempfile::tempdir().unwrap();
+    let held = SOURCE.replace("C4 q v=95", "@0 C4 h\n      @1 C4 h");
+    for (routes, playable) in [("[]", true), ("[master]", false)] {
+        let source = held.replace("channel: 1", &format!("channel: 1, routes: {routes}"));
+        fs::write(temp.path().join("held.ocp"), source).unwrap();
+        run(temp.path(), &["check", "held.ocp"], true);
+        run(temp.path(), &["validate", "held.ocp"], playable);
+    }
+}
+
+#[test]
 fn overlapping_writers_are_reported_before_playback_and_before_any_publication() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

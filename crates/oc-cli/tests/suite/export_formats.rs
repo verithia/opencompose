@@ -97,6 +97,35 @@ fn export_midi_uses_the_same_smf_writer_as_midi_export() {
 }
 
 #[test]
+fn disconnected_audio_routes_keep_midi_notes_with_and_without_controllers() {
+    let dir = temp_dir("midi-disconnected");
+    let ocp = dir.join("song.ocp");
+    for (name, controller) in [("notes.mid", ""), ("controller.mid", "    @0 cc1 64\n")] {
+        let output = dir.join(name);
+        std::fs::write(
+            &ocp,
+            format!(
+                r#"@preset p | source: soundfont, program: 80
+@clip riff
+  - x | preset: p, routes: []
+{controller}    @0 C4 q
+@track row
+  clip: riff [0 - 1]"#
+            ),
+        )
+        .unwrap();
+        let result = run(&["midi", "export", path(&ocp), "--out", path(&output)]);
+        assert!(result.status.success(), "{}", stderr(&result));
+        let bytes = std::fs::read(output).unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        assert!(smf.tracks.iter().flatten().any(|e| matches!(e.kind,
+            TrackEventKind::Midi { message: MidiMessage::NoteOn { key, vel }, .. }
+            if key.as_int() == 60 && vel.as_int() > 0
+        )));
+    }
+}
+
+#[test]
 fn export_midi_requires_an_output_path() {
     let dir = temp_dir("midi-no-output");
     let ocp = dir.join("song.ocp");

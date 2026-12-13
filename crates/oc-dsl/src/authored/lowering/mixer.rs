@@ -339,11 +339,18 @@ fn send(target: String, source: Option<score::SendSource>) -> score::Send {
     }
 }
 
+fn has_destination(mix: &OutputMix) -> bool {
+    // Omission sends to master. Even a sidechain-only or zero-level send
+    // retains the voice, regardless of the current fader or mute state.
+    !matches!(&mix.routes, AuthoredRoutes::Explicit(routes) if routes.is_empty())
+}
+
 pub(super) fn project(
     input: &Project,
     plan: &mut Schedule,
     output: &mut score::Project,
     samples: &BTreeMap<String, &OutputMix>,
+    purpose: ScorePurpose,
 ) -> Result<Nodes> {
     let mut mixer = Mixer::default();
     let presets = input
@@ -389,19 +396,21 @@ pub(super) fn project(
     let default_mix = OutputMix::default();
     for track in &mut output.tracks {
         let key = &track.name;
-        let Some(instance) = plan.instances.get(key) else {
+        let Some(instance) = plan.instances.get_mut(key) else {
             continue;
         };
         let ClipContent::Instrument(c) = &instance.clip.content else {
             unreachable!()
         };
         let mut has_extra = false;
+        let mut connected_extra = false;
         for o in c
             .outputs
             .iter()
             .filter(|o| o.instrument == instance.instrument.id)
         {
             has_extra = true;
+            connected_extra |= has_destination(&o.mix);
             let unsupported = || gap(o.selector.canonical_text(), PlaybackGap::OutputSelector);
             let OutputSelector::Output(number) = o.selector else {
                 return Err(unsupported());
@@ -431,15 +440,24 @@ pub(super) fn project(
                 .sends
                 .push(send(mixer.buses[index].name.clone(), Some(source)));
         }
-        if has_extra && instance.instrument.main_mix.is_none() {
-            track.mix.output = Some(mixer.sink()?);
-            continue;
-        }
-        let mix = instance
+        let main = instance
             .instrument
             .main_mix
             .as_ref()
-            .unwrap_or(&default_mix);
+            .or((!has_extra).then_some(&default_mix));
+        if purpose == ScorePurpose::Playback
+            && !connected_extra
+            && !main.is_some_and(has_destination)
+        {
+            // Keep the routing graph and automation receivers. Prune both
+            // sides of the note-to-span mapping before checking ownership.
+            track.phrases[0].events.clear();
+            instance.events.clear();
+        }
+        let Some(mix) = main else {
+            track.mix.output = Some(mixer.sink()?);
+            continue;
+        };
         let chain = chain(instance.preset, &OutputSelector::Main, &mut plan.budget)?;
         if !chain.is_empty() {
             let index = mixer.stage()?;

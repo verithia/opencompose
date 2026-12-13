@@ -5,7 +5,8 @@ use anyhow::{Result, anyhow, bail, ensure};
 use oc_dsl::{
     ast::{self, VocalTune, VocalTuneNote},
     authored::{
-        self, ClipContent, ClipOffset, PlacedContent, Project, SampleClip, lowering::instance_key,
+        self, ClipContent, ClipOffset, PlacedContent, Project, SampleClip,
+        lowering::{ScorePurpose, instance_key},
     },
     position::Position,
     units::ExactDecimal,
@@ -364,12 +365,12 @@ pub fn apply(
 
 /// The engine's tune coordinates are relative to the measured window.
 /// Only a single untrimmed, unwarped placement shares original-file time.
-pub fn render(project: &Project) -> Result<ast::Project> {
+pub fn render(project: &Project, purpose: ScorePurpose) -> Result<ast::Project> {
     if !project
         .definitions()
         .any(|c| matches!(&c.content,ClipContent::Sample(s) if s.tune.is_some()))
     {
-        return Ok(project.lower()?);
+        return Ok(project.lower_for(purpose)?);
     }
     let mut playback = project.clone();
     let mut tunes = Vec::new();
@@ -415,7 +416,7 @@ pub fn render(project: &Project) -> Result<ast::Project> {
         }
         tunes.push((instance_key(&c.name, "sample"), tune(&c.name, &settings)));
     }
-    let mut score = playback.lower()?;
+    let mut score = playback.lower_for(purpose)?;
     let mut clips = HashMap::new();
     for clip in score.audio_clips_mut() {
         clips

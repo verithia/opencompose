@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use oc_audio::bounded_file::{read_regular_state_file, read_state_bytes};
 use oc_dsl::{
     ast,
-    authored::{self, Project},
+    authored::{self, Project, lowering::ScorePurpose},
     diff::compressed::{self, CodecLimits},
 };
 use std::{io::Write, path::Path};
@@ -27,7 +27,7 @@ pub fn read(input: &Path) -> Result<Project> {
     checked(&bytes(input)?)
 }
 
-pub fn render(input: &Path) -> Result<(ast::Project, Option<Project>)> {
+pub fn render(input: &Path, purpose: ScorePurpose) -> Result<(ast::Project, Option<Project>)> {
     let data = bytes(input)?;
     if data.starts_with(b"OCPC") || (!data.is_empty() && b"OCPC".starts_with(&data)) {
         return Ok((
@@ -36,7 +36,7 @@ pub fn render(input: &Path) -> Result<(ast::Project, Option<Project>)> {
         ));
     }
     let project = checked(&data)?;
-    let score = crate::samples::render(&project)?;
+    let score = crate::samples::render(&project, purpose)?;
     declared_media(&project, &score, input)?;
     Ok((score, Some(project)))
 }
@@ -216,7 +216,11 @@ fn preflight(document: &Project, project: &ast::Project, input: &Path) -> Result
 }
 
 pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
-    preflight(document, &crate::samples::render(document)?, input)
+    preflight(
+        document,
+        &crate::samples::render(document, ScorePurpose::Playback)?,
+        input,
+    )
 }
 
 pub use diagnostics::check;
