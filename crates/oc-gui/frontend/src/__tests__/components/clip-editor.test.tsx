@@ -827,6 +827,38 @@ it("keeps the selected part and named port on an attached move, then rejects a r
   expect(store.selectedClipPart()).toBeUndefined();
 });
 
+it("keeps the second placement displayed after an inverse, a no-op and repeated terminal changes", async () => {
+  invokeMock.mockResolvedValueOnce(song(10, 2));
+  await store.initProject();
+  render(() => <ClipEditor />);
+  const placement = screen.getByLabelText("Placement");
+  fireEvent.change(placement, { target: { value: "4" } });
+  fireEvent.click(button(/^Groove/));
+  const check = (bar: number) => {
+    expect(store.selectedPlacementId()).toBe(4);
+    expect(button(/^Groove/)).toHaveAttribute("aria-pressed", "true");
+    expect(placement).toHaveValue("4");
+    expect(placement).toHaveDisplayValue(`2 · Phrases · Repeat · ${bar}:1:0`);
+  };
+  const inverse = song(10, 2, 22);
+  expect(store.applyExternalSnapshot(inverse)).toBe(true);
+  expect(store.applyExternalSnapshot(inverse)).toBe(false);
+  check(2);
+  const mute = song(11, 2, 24);
+  mute.dsl_source += " muted";
+  Object.assign(mute.authored.project.tracks[0].placements[1], { muted: true });
+  expect(store.applyExternalSnapshot(mute, false, { ...base, content_epoch: 22 })).toBe(true);
+  check(2);
+  expect(store.applyExternalSnapshot(song(12, 2, 26), false, { ...base, revision: 11, content_epoch: 24 })).toBe(true);
+  check(2);
+  expect(store.applyExternalSnapshot(song(13, 3, 28), false, { ...base, revision: 12, content_epoch: 26 })).toBe(true);
+  check(3);
+  store.setSelectedPlacementId(3);
+  expect(placement).toHaveValue("3");
+  store.setSelectedPlacementId(4);
+  check(3);
+});
+
 it.each(["mute", "move batch"])("keeps an attached %s through adjacent Undo and Redo", async action => {
   const muted = action === "mute";
   // Each changed operation and the final publication advance the content epoch.
@@ -851,6 +883,7 @@ it.each(["mute", "move batch"])("keeps an attached %s through adjacent Undo and 
     expect(store.authoredRows()[0].placements[1]).toMatchObject({
       start: !muted && applied ? 12 : 8, muted: muted && applied,
     });
+    expect(screen.getByLabelText("Placement")).toHaveValue("4");
     expect(store.selectedPlacementId()).toBe(4);
     expect(store.selectedClipPart()).toMatchObject({ placement: 4, clip: 2, part: 11, output: "port:Hats" });
     expect(button(/^Hats/)).toHaveAttribute("aria-pressed", "true");
