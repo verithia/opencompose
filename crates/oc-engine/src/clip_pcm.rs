@@ -143,7 +143,7 @@ pub(crate) struct Spool {
     file: Mutex<File>,
     frames: usize,
     byte_offset: u64,
-    scratch: Option<ScratchLease>,
+    scratch: Option<TemporarySpool>,
     _named_pin: Option<File>,
 }
 
@@ -797,7 +797,12 @@ impl PlaybackPins {
             .filter_map(Weak::upgrade)
             .filter_map(|pin| match &pin.pcm {
                 ClipPcm::Spooled(spool) if spool.scratch.is_some() => {
-                    Some((pin.bytes as u64).saturating_add(spool.byte_offset))
+                    let overhead = spool
+                        .scratch
+                        .as_ref()
+                        .and_then(|s| s.stage.as_ref())
+                        .map_or(spool.byte_offset, |stage| stage.metadata.bytes);
+                    Some((pin.bytes as u64).saturating_add(overhead))
                 }
                 _ => None,
             })
@@ -878,10 +883,50 @@ impl PlaybackPins {
     }
 }
 
+struct TemporarySpool {
+    // Keep the extra bytes charged even if publication fails and the caller
+    // continues reading the private file through its original descriptor.
+    stage: Option<Box<SpoolStage>>,
+    _source: ScratchLease,
+}
+
+struct SpoolStage {
+    path: Option<tempfile::TempPath>,
+    metadata: ScratchLease,
+}
+
+impl SpoolStage {
+    fn open(
+        dir: &Path,
+        source: &mut ScratchLease,
+        publishing: &ScratchDisk,
+        header: u64,
+    ) -> Option<(File, Box<Self>)> {
+        // Metadata has its own quota. A PCM stream that just fits the source
+        // budget must remain playable even when there is no room to cache it.
+        if source.volume_credit < header {
+            return None;
+        }
+        let metadata = publishing.reserve_on_volume(dir, header).ok()?;
+        let (mut file, path) = source.stage_pcm().ok()?.into_parts();
+        file.seek(SeekFrom::Start(header)).ok()?;
+        source.volume_credit -= header;
+        Some((
+            file,
+            Box::new(Self {
+                path: Some(path),
+                metadata,
+            }),
+        ))
+    }
+}
+
 /// Holds only a short prefix in memory, then appends decoded packets to disk.
 pub(crate) struct PcmBuilder<'a> {
     memory: Vec<f32>,
     disk: Option<(BufWriter<File>, ScratchLease)>,
+    publication: Option<(&'a ScratchDisk, u64)>,
+    stage: Option<Box<SpoolStage>>,
     spill: Option<(&'a Path, usize, &'a ScratchDisk)>,
     frames: usize,
 }
@@ -891,9 +936,17 @@ impl<'a> PcmBuilder<'a> {
         Self {
             memory: Vec::new(),
             disk: None,
+            publication: None,
+            stage: None,
             spill,
             frames: 0,
         }
+    }
+
+    /// Only native decodes may promote their spill to a persistent cache file.
+    pub(crate) fn with_staged_header(mut self, pool: &'a ScratchDisk, header: u64) -> Self {
+        self.publication = Some((pool, header));
+        self
     }
 
     pub(crate) fn append(&mut self, samples: &[f32]) -> Result<(), ClipPreparationError> {
@@ -905,13 +958,18 @@ impl<'a> PcmBuilder<'a> {
                 let buffered = writer.buffer().len() as u64;
                 lease.grow_spool(scratch, dir, size, buffered)?;
             } else {
-                let lease = scratch.reserve_on_volume(dir, size)?;
+                let mut lease = scratch.reserve_on_volume(dir, size)?;
                 // A 1,152-frame stereo decoder packet exceeds the default
                 // buffer. Coalesce packets without delaying lease accounting.
-                let mut writer = BufWriter::with_capacity(
-                    256 * 1024,
-                    tempfile::tempfile_in(dir).map_err(spool_error)?,
-                );
+                let file = if let Some((pool, header)) = self.publication
+                    && let Some((file, stage)) = SpoolStage::open(dir, &mut lease, pool, header)
+                {
+                    self.stage = Some(stage);
+                    file
+                } else {
+                    tempfile::tempfile_in(dir).map_err(spool_error)?
+                };
+                let mut writer = BufWriter::with_capacity(256 * 1024, file);
                 writer
                     .write_all(bytemuck::cast_slice(&self.memory))
                     .map_err(spool_error)?;
@@ -936,7 +994,18 @@ impl<'a> PcmBuilder<'a> {
                 let file = writer
                     .into_inner()
                     .map_err(|failure| spool_error(failure.into_error()))?;
-                Ok(ClipPcm::temporary_file(file, self.frames, 0, lease))
+                let offset = self.stage.as_ref().map_or(0, |stage| stage.metadata.bytes);
+                let scratch = TemporarySpool {
+                    stage: self.stage,
+                    _source: lease,
+                };
+                Ok(ClipPcm::file_backing(
+                    file,
+                    self.frames,
+                    offset,
+                    Some(scratch),
+                    None,
+                ))
             }
             None => Ok(ClipPcm::Resident(Arc::new(self.memory))),
         }
@@ -956,14 +1025,18 @@ impl ClipPcm {
         byte_offset: u64,
         lease: ScratchLease,
     ) -> Self {
-        Self::file_backing(file, frames, byte_offset, Some(lease), None)
+        let scratch = TemporarySpool {
+            stage: None,
+            _source: lease,
+        };
+        Self::file_backing(file, frames, byte_offset, Some(scratch), None)
     }
 
     fn file_backing(
         file: File,
         frames: usize,
         byte_offset: u64,
-        scratch: Option<ScratchLease>,
+        scratch: Option<TemporarySpool>,
         named_pin: Option<File>,
     ) -> Self {
         // Some targets allocate their native mutex on the first lock.
@@ -977,6 +1050,36 @@ impl ClipPcm {
             scratch,
             _named_pin: named_pin,
         }))
+    }
+
+    /// Promote only fresh, uniquely owned native spools. A second handle lets
+    /// a failed publication keep serving PCM without relying on a pathname.
+    pub(crate) fn staged_file(
+        &mut self,
+        dir: &Path,
+        publishing: &ScratchDisk,
+        metadata_bytes: u64,
+    ) -> Result<Option<tempfile::NamedTempFile>, ClipPreparationError> {
+        let Self::Spooled(spool) = self else {
+            return Ok(None);
+        };
+        let Some(spool) = Arc::get_mut(spool) else {
+            return Ok(None);
+        };
+        let Some(stage) = spool.scratch.as_mut().and_then(|s| s.stage.as_mut()) else {
+            return Ok(None);
+        };
+        let Some(path) = stage.path.take() else {
+            return Ok(None);
+        };
+        // The native spool has grown since the header reservation.
+        stage.metadata.volume_credit = 0;
+        stage
+            .metadata
+            .grow_spool(publishing, dir, metadata_bytes, 0)?;
+        let file = spool.file.get_mut().unwrap_or_else(|e| e.into_inner());
+        let handle = file.try_clone().map_err(spool_error)?;
+        Ok(Some(tempfile::NamedTempFile::from_parts(handle, path)))
     }
 
     pub(crate) fn pinned(self, pin: Option<&PlaybackPin>) -> Self {
@@ -1108,6 +1211,10 @@ impl ClipPcm {
             }
             Self::Resident(samples) => visit(0, &samples[source * 2..(source + frames) * 2])?,
             Self::Spooled(spool) => {
+                // The backing file can contain peak metadata after the PCM.
+                if frames > spool.frames.saturating_sub(source) {
+                    return Err("Read past the end of clip PCM".into());
+                }
                 let mut file = spool
                     .file
                     .lock()

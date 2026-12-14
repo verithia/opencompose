@@ -82,7 +82,7 @@ fn state_file_path_prefers_format_specific_alias() {
 
     assert_eq!(
         resolve_state_file_path(&params, "vst3statefile"),
-        Some("/tmp/specific.vstpreset")
+        Some((2, "/tmp/specific.vstpreset"))
     );
 }
 
@@ -101,7 +101,7 @@ fn state_file_path_falls_back_to_generic_aliases() {
 
     assert_eq!(
         resolve_state_file_path(&params, "clapstatefile"),
-        Some("/tmp/plugin.state")
+        Some((1, "/tmp/plugin.state"))
     );
 }
 
@@ -122,7 +122,10 @@ fn state_hex_prefers_format_specific_alias() {
         ),
     ];
 
-    assert_eq!(resolve_state_hex(&params, "clapstatehex"), Some("0a ff"));
+    assert_eq!(
+        resolve_state_hex(&params, "clapstatehex"),
+        Some((2, "0a ff"))
+    );
     let context = oc_host::PluginStateContext::new(
         oc_host::PluginFormat::Clap,
         Some("clap:channel"),

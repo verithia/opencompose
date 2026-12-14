@@ -1,6 +1,7 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
+import type { ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
 import { clipInfo, destination, level, port, positionLabel, routes } from "../utils/clipInfo";
 import { outputs, outputEffects, portKey, type Mix, type Output, type Part, type Preset, type Score, type Send } from "../utils/clipMusic";
@@ -101,6 +102,13 @@ export function ClipEditor() {
       (pick?.placement === item()?.id && pick?.name === voice.part.name);
     return (same && voice.ports.find(p => portKey(p.selector) === pick?.output)) || voice.ports[0];
   });
+  // A named reference edits its definition by default. The local override
+  // belongs to one placement and survives inspection of other parts or ports.
+  const defaultScope = (): ClipScope => item()?.shared ? "linked" : "occurrence";
+  const [scope, setScope] = createSignal<ClipScope>(defaultScope());
+  createEffect(on(createMemo(() =>
+    [item()?.id, item()?.clipId, item()?.shared, store.documentIdentity().generation].join("/")),
+    () => setScope(defaultScope())));
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   let editor!: HTMLDivElement;
   function selectPart(part: Part, output?: Output) {
@@ -143,6 +151,13 @@ export function ClipEditor() {
             <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
           </select>
         </Show>
+        <Show when={uses().length > 1 && selected()}>
+          <select aria-label={t("clipEditor.scope")} value={scope()}
+            onChange={e => setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence")}>
+            <option value="occurrence">{t("clipEditor.single")}</option>
+            <option value="linked">{t("clipEditor.linked", { n: uses().length })}</option>
+          </select>
+        </Show>
         <Show when={selected()}>{voice => <span class="ce-active">{voice().part.name} · {portName(output()!)}</span>}</Show>
       </>}</Show>
       <button type="button" onClick={showClipSource}>{t("arrangement.editSource")}</button>
@@ -178,17 +193,19 @@ export function ClipEditor() {
         <section class="ce-parts" aria-label={t("clipEditor.instrument")}>
           <header>{t("clipEditor.instrumentCount", { n: instruments().length })}</header>
           <div class="ce-list" onKeyDown={navigate}>
-            <For each={instruments()}>{voice => {
-              const active = () => selected() === voice;
-              const source = () => sourceName(voice.preset);
+            {/* Local names survive isolation. Preserve focused buttons across refreshed snapshots. */}
+            <For each={instruments().map(v => v.part.name)}>{(name, index) => {
+              const voice = () => instruments()[index()];
+              const active = () => selected() === voice();
+              const source = () => sourceName(voice().preset);
               return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
-                onClick={() => { if (!active()) selectPart(voice.part); }}
-                {...useTooltip(() => ({ title: voice.part.name, subtitle: voice.part.preset + " · " + source(),
-                  rows: voice.ports.map(out => ({ label: portName(out), value: [level(out.mix.gain),
-                    outputEffects(voice.preset, out.selector).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) }))}>
-                <strong>{voice.part.name}</strong>
-                <span>{[voice.part.preset, source()].filter(Boolean).join(" · ")}</span>
-                <Show when={voice.ports.length > 1}><small>{t("clipEditor.outputs", { n: voice.ports.length })}</small></Show>
+                onClick={() => { if (!active()) selectPart(voice().part); }}
+                {...useTooltip(() => ({ title: name, subtitle: voice().part.preset + " · " + source(),
+                  rows: voice().ports.map(out => ({ label: portName(out), value: [level(out.mix.gain),
+                    outputEffects(voice().preset, out.selector).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) }))}>
+                <strong>{name}</strong>
+                <span>{[voice().part.preset, source()].filter(Boolean).join(" · ")}</span>
+                <Show when={voice().ports.length > 1}><small>{t("clipEditor.outputs", { n: voice().ports.length })}</small></Show>
               </button>;
             }}</For>
           </div>
@@ -199,17 +216,19 @@ export function ClipEditor() {
             <Show when={output()}>{out => <div class="ce-single">{portName(out())} · {level(out().mix.gain)}</div>}</Show>
           }>
             <div class="ce-list" onKeyDown={navigate}>
-              <For each={selected()?.ports}>{out =>
-                <button type="button" aria-pressed={output() === out} tabIndex={output() === out ? 0 : -1}
-                  title={portName(out)} onClick={() => selectPart(selected()!.part, out)}>
-                  <span>{portName(out)}</span><span>{level(out.mix.gain)}</span>
-                </button>
-              }</For>
+              <For each={selected()?.ports.map(out => portKey(out.selector))}>{(key, index) => {
+                const out = () => selected()!.ports[index()];
+                const active = () => portKey(output()!.selector) === key;
+                return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
+                  title={portName(out())} onClick={() => selectPart(selected()!.part, out())}>
+                  <span>{portName(out())}</span><span>{level(out().mix.gain)}</span>
+                </button>;
+              }}</For>
             </div>
           </Show>
           <Show when={output()}>{out => <OutputMix output={out()} preset={selected()?.preset} />}</Show>
         </section>
-        <Show when={selected()}>{voice => <ClipRoll part={voice().part} preset={voice().preset} step={score()?.step}
+        <Show when={selected()}>{voice => <ClipRoll placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
       </Show>
     </div>
