@@ -77,6 +77,7 @@ afterEach(() => {
 const button = (name: RegExp) => screen.getByRole("button", { name });
 it("keeps one local performance and its note selection across audio outputs", () => {
   render(() => <><ClipEditor /><TooltipLayer /></>);
+  expect(screen.getByRole("region", { name: "Instruments · 2" })).toBeVisible();
   const roll = screen.getByRole("group", { name: "Piano roll" });
   expect(within(roll).getByLabelText("MIDI channel")).toHaveValue("6");
   expect(within(roll).getAllByRole("button", { name: / · Clip position / })).toHaveLength(3);

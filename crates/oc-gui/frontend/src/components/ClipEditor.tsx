@@ -190,11 +190,13 @@ export function ClipEditor() {
           }</For>
         </div>
       }>
-        <section class="ce-parts" aria-label={t("clipEditor.instrument")}>
+        <section class="ce-parts" aria-label={t("clipEditor.instrumentCount", { n: instruments().length })}>
           <header>
             <button type="button" aria-label={t("clipEditor.addInstrument")} title={t("clipEditor.addInstrument")}
               disabled={picker.blocked()} onClick={e => addInstrument(e.currentTarget)}>+</button>
-            {t("clipEditor.instrumentCount", { n: instruments().length })}
+            <span class="ce-part-count" aria-hidden="true" title={t("clipEditor.instrumentCount", { n: instruments().length })}>
+              <span>{t("clipEditor.instruments")}</span>{instruments().length}
+            </span>
           </header>
           <div class="ce-list" onKeyDown={navigate}>
             {/* Local names survive isolation. Preserve focused buttons across refreshed snapshots. */}

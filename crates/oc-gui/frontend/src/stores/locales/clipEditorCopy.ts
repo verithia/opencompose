@@ -14,6 +14,7 @@ const rows = {
   "clipEditor.synthKit": ["Built-in · 7 synthesized pads", "内置 · 7 个合成鼓垫", "內建 · 7 個合成鼓墊", "内蔵 · 7 つの合成パッド", "Integrado · 7 pads sintetizados"],
   "clipEditor.linkedAdd": ["Add to all {n} placements", "添加到全部 {n} 个实例", "新增至全部 {n} 個實例", "全 {n} 配置に追加", "Añadir a las {n} instancias"],
   "clipEditor.instrument": ["Instrument", "乐器", "樂器", "楽器", "Instrumento"],
+  "clipEditor.instruments": ["Instruments", "乐器", "樂器", "楽器", "Instrumentos"],
   "clipEditor.instrumentCount": ["Instruments · {n}", "乐器 · {n}", "樂器 · {n}", "楽器 · {n}", "Instrumentos · {n}"],
   "clipEditor.preFx": ["PRE FX", "效果前", "效果前", "FX 前", "PRE FX"],
   "clipEditor.scope": ["Edit scope", "编辑范围", "編輯範圍", "編集範囲", "Ámbito de edición"],
