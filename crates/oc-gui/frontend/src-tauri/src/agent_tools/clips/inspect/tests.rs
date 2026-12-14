@@ -141,6 +141,61 @@ fn discovery_follows_authored_ids_and_selected_outputs() {
 }
 
 #[test]
+fn preset_effect_counts_follow_each_selected_output_in_targets_and_search() {
+    for (mix, left, right, expected) in [
+        ("", "out2", "out2", json!([1, 2, 0, null])),
+        ("", "room", "room", json!([1, null, null, null])),
+        (", vol: 0dB", "out2", "room", json!([3, 2, null, null])),
+    ] {
+        let state = from_source(format!(
+            r#"@preset keys | source: clap, plugin: "sine"
+  effects:
+    out(main):
+      - trimMain | gain: gain=1dB
+    out(2):
+      - trimTwo | gain: gain=2dB
+    out(3):
+      - trimThree | gain: gain=3dB
+    out("Overhead"):
+      - trimNamed | gain: gain=4dB
+@clip single
+  - voice | preset: keys
+    C4 q
+@clip pair
+  - left | preset: keys{mix}
+    D4 q
+  - right | preset: keys
+    E4 q
+  - left.{left}
+  - right.{right}
+@track Keys
+  clip: single [0 - 4]
+  clip: pair [4 - 8]
+  clip: pair [8 - 12]
+"#
+        ));
+        let targets = page(&state, "targets", None);
+        let search = clips::dispatch(
+            &state,
+            ToolId::ProjectSearch,
+            &json!({"query":"trim","kinds":["effect"]}),
+            "agent",
+        )
+        .unwrap();
+        for rows in [&targets["items"], &search["results"]] {
+            let counts: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["kind"] == "effect")
+                .map(|row| row.get("affected_placements").unwrap())
+                .collect();
+            assert_eq!(json!(counts), expected, "{left} and {right}");
+        }
+    }
+}
+
+#[test]
 fn stale_or_unstamped_pages_never_fall_back_to_full_reads() {
     let state = state();
     let mut args = json!({"view":"placements"});

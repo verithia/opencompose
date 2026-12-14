@@ -1,9 +1,12 @@
 //! Resolve a live typed ID through the parser's declaration map for the
 //! exact same source. An operation can allocate IDs out of source order.
 use super::{Candidate, Issue};
-use oc_dsl::authored::{self, ClipContent, Line, PlacedContent, Project};
+use oc_dsl::authored::{self, ClipContent, Line, OutputSelector, PlacedContent, Project};
 use serde::Serialize;
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 #[derive(Serialize)]
 pub(super) struct Hit {
@@ -16,27 +19,90 @@ pub(super) struct Hit {
 
 pub(super) fn targets(project: &Project) -> Vec<Hit> {
     let mut hits = Vec::new();
-    visit(project, |kind, id, name, affected_placements, _| {
+    visit(project, |kind, id, name, count, _| {
         hits.push(Hit {
             kind,
             id,
             path: format!("{kind}:{id}"),
             name: name.into(),
-            affected_placements,
+            // Full snapshots keep the integer count of uses of the owner.
+            affected_placements: count.owner,
         });
     });
     hits
 }
 
-pub(super) fn direct_uses(kind: &str, parent: Option<(&str, u64)>, count: usize) -> Option<usize> {
+pub(super) struct Count {
+    owner: usize,
+    selected: Option<usize>,
+}
+
+impl From<usize> for Count {
+    fn from(owner: usize) -> Self {
+        Self {
+            owner,
+            selected: Some(owner),
+        }
+    }
+}
+
+pub(super) fn direct_uses(kind: &str, parent: Option<(&str, u64)>, count: Count) -> Option<usize> {
     let routed = kind == "bus" || matches!(parent, Some(("bus" | "master", _)));
-    (!routed).then_some(count)
+    if routed { None } else { count.selected }
+}
+
+#[derive(Default)]
+struct PortUses {
+    selected: usize,
+    also_named: usize,
+}
+
+#[derive(Default)]
+struct PresetUses {
+    total: usize,
+    named: usize,
+    ports: BTreeMap<u32, PortUses>,
+}
+
+fn port(selector: &OutputSelector) -> Option<u32> {
+    match selector {
+        OutputSelector::Main => Some(1),
+        OutputSelector::Output(index) => Some(*index),
+        OutputSelector::Port(_) => None,
+    }
+}
+
+impl PresetUses {
+    fn record(&mut self, placements: usize, mut outputs: BTreeSet<Option<u32>>) {
+        self.total += placements;
+        let named = if outputs.remove(&None) { placements } else { 0 };
+        self.named += named;
+        for index in outputs.into_iter().flatten() {
+            let uses = self.ports.entry(index).or_default();
+            uses.selected += placements;
+            uses.also_named += named;
+        }
+    }
+
+    fn selected(&self, selector: &OutputSelector) -> Option<usize> {
+        if self.total == 0 {
+            return Some(0);
+        }
+        let index = port(selector)?;
+        let uses = self.ports.get(&index);
+        // Named extra ports cannot select main. For any other port the
+        // device map matters only if it could add another placement.
+        if index != 1 && self.named > uses.map_or(0, |u| u.also_named) {
+            return None;
+        }
+        Some(uses.map_or(0, |u| u.selected))
+    }
 }
 
 /// Walk declaration order without copying unrelated names or entire subtrees.
 pub(super) fn visit(
     project: &Project,
-    mut add: impl FnMut(&'static str, u64, &str, usize, Option<(&'static str, u64)>),
+    mut add: impl FnMut(&'static str, u64, &str, Count, Option<(&'static str, u64)>),
 ) {
     let mut uses = BTreeMap::new();
     let mut inline = BTreeMap::new();
@@ -52,30 +118,42 @@ pub(super) fn visit(
             *uses.entry(id).or_insert(0usize) += 1;
         }
     }
-    let mut presets = BTreeMap::new();
+    let mut presets = BTreeMap::<_, PresetUses>::new();
     for clip in project.definitions() {
         let count = uses.get(&clip.id).copied().unwrap_or_default();
         add(
             "clip",
             clip.id.0,
             &clip.name,
-            count,
+            count.into(),
             inline.get(&clip.id).copied(),
         );
         if let ClipContent::Instrument(body) = &clip.content {
             // Two parts sharing one preset still affect each placement once.
-            let mut seen = std::collections::BTreeSet::new();
+            let mut extra = BTreeMap::<_, Vec<_>>::new();
+            for out in &body.outputs {
+                extra
+                    .entry(out.instrument)
+                    .or_default()
+                    .push(port(&out.selector));
+            }
+            let mut selected = BTreeMap::<_, BTreeSet<_>>::new();
             for part in &body.instruments {
                 add(
                     "instrument",
                     part.id.0,
                     &part.name,
-                    count,
+                    count.into(),
                     Some(("clip", clip.id.0)),
                 );
-                if seen.insert(&part.preset) {
-                    *presets.entry(&part.preset).or_insert(0usize) += count;
+                let ports = selected.entry(&part.preset).or_default();
+                if part.main_mix.is_some() || !extra.contains_key(&part.id) {
+                    ports.insert(Some(1));
                 }
+                ports.extend(extra.remove(&part.id).unwrap_or_default());
+            }
+            for (preset, ports) in selected {
+                presets.entry(preset).or_default().record(count, ports);
             }
         }
     }
@@ -84,7 +162,7 @@ pub(super) fn visit(
             "track",
             track.id.0,
             &track.name,
-            track.placements.len(),
+            track.placements.len().into(),
             None,
         );
         for placement in &track.placements {
@@ -92,32 +170,38 @@ pub(super) fn visit(
                 "placement",
                 placement.id.0,
                 placement.name.as_deref().unwrap_or(""),
-                1,
+                1.into(),
                 Some(("track", track.id.0)),
             );
         }
     }
     for preset in &project.presets {
-        let count = presets.get(&preset.name).copied().unwrap_or_default();
-        add("preset", preset.id.0, &preset.name, count, None);
-        for effect in preset.effects.iter().flat_map(|out| &out.chain) {
-            add(
-                "effect",
-                effect.id.0,
-                effect.label.as_deref().unwrap_or(""),
-                count,
-                Some(("preset", preset.id.0)),
-            );
+        let uses = presets.remove(&preset.name).unwrap_or_default();
+        add("preset", preset.id.0, &preset.name, uses.total.into(), None);
+        for output in &preset.effects {
+            let selected = uses.selected(&output.selector);
+            for effect in &output.chain {
+                add(
+                    "effect",
+                    effect.id.0,
+                    effect.label.as_deref().unwrap_or(""),
+                    Count {
+                        owner: uses.total,
+                        selected,
+                    },
+                    Some(("preset", preset.id.0)),
+                );
+            }
         }
     }
     for bus in &project.buses {
-        add("bus", bus.id.0, &bus.name, 0, None);
+        add("bus", bus.id.0, &bus.name, 0.into(), None);
         for effect in &bus.effects {
             add(
                 "effect",
                 effect.id.0,
                 effect.label.as_deref().unwrap_or(""),
-                0,
+                0.into(),
                 Some(("bus", bus.id.0)),
             );
         }
@@ -128,7 +212,7 @@ pub(super) fn visit(
                 "effect",
                 effect.id.0,
                 effect.label.as_deref().unwrap_or(""),
-                0,
+                0.into(),
                 Some(("master", 0)),
             );
         }
