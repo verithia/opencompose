@@ -67,6 +67,15 @@ impl RequestWarnings {
     }
 }
 
+/// Legacy renders only log offline service failures. A scoped pass must
+/// retain the failure as well, even if every plugin returned valid PCM.
+pub(crate) fn offline_failure(message: String) {
+    log::warn!("{message}");
+    if current().is_some() {
+        push(message);
+    }
+}
+
 /// Capture the caller's binding before spawning a full-render worker.
 pub(crate) fn worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let request = current();

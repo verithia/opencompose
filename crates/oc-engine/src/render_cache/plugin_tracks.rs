@@ -208,7 +208,7 @@ pub(super) fn render_tracks_via_clap(
         instance.flush_params();
     }
 
-    while sample_pos < total {
+    while warmup.has_block(sample_pos, total)? {
         crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
         // Queue all events that fall inside this processing block, preserving
         // their sample offset within the block.
@@ -312,7 +312,7 @@ pub(super) fn render_tracks_via_au(
     let mut performance_idx = 0;
     let mut sample_pos: u64 = 0;
     let total = total_samples as u64;
-    while sample_pos < total {
+    while warmup.has_block(sample_pos, total)? {
         crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
         let remaining = total - sample_pos;
         let block_transport = transport.at_sample(transport.sample_pos + sample_pos);
@@ -406,7 +406,7 @@ pub(super) fn render_tracks_via_lv2(
     let mut event_idx = 0;
     let mut sample_pos: u64 = 0;
     let total = total_samples as u64;
-    while sample_pos < total {
+    while warmup.has_block(sample_pos, total)? {
         crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
         let remaining = total - sample_pos;
         let block_transport = transport.at_sample(transport.sample_pos + sample_pos);

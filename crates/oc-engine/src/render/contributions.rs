@@ -5,7 +5,9 @@ use crate::render_cancel::{CancelToken, RenderError};
 
 /// Render additive pre-master contributions and the ordinary finished mix.
 /// `pcm_budget` limits the estimated bytes of retained interleaved planes
-/// and principal graph buffers. It excludes device state and decoded assets.
+/// and principal graph buffers, including delay lines and loudness scratch.
+/// It excludes device state, decoded assets and allocator overhead. Conservative
+/// estimates may refuse a pass whose realized peak would fit.
 /// The written span is checked before native preparation. Reported device
 /// tails and PDC are checked again as soon as they are known. Supply fresh
 /// request-owned CLAP instances keyed by the full performance preset names.
@@ -42,8 +44,14 @@ pub fn render_authored_contributions(
             .lower_with_contributions()
             .map_err(|e| RenderError::Message(e.to_string()))?;
         let score = &export.score;
-        let capture = Capture::plan(score, &export.contributions, pcm_budget, cancel.clone())
-            .map_err(RenderError::Message)?;
+        let capture = Capture::plan(
+            score,
+            &export.contributions,
+            sample_rate,
+            pcm_budget,
+            cancel.clone(),
+        )
+        .map_err(RenderError::Message)?;
         let end = oc_dsl::arrangement::content_end_quarter(score).map_err(RenderError::Message)?;
         let clock =
             oc_dsl::timing::ProjectClock::new(&score.properties).map_err(RenderError::Message)?;
@@ -244,6 +252,14 @@ mod tests {
             render().unwrap_err()
         });
         assert!(matches!(error, RenderError::Message(_)));
+        assert_eq!(request.messages(), ["using default patch"]);
+        let service = crate::render_warnings::RequestWarnings::default();
+        let result = service.run(|| {
+            crate::render_warnings::offline_failure("offline service".into());
+            render()
+        });
+        assert!(matches!(result, Err(RenderError::Message(_))));
+        assert_eq!(service.messages(), ["offline service"]);
         assert_eq!(request.messages(), ["using default patch"]);
         assert!(render().is_ok());
     }

@@ -1199,6 +1199,23 @@ impl EffectChain {
         }
     }
 
+    /// A failed contribution pass must still end processing on the audio
+    /// worker and return the chain to its owner. Legacy workers unwind as usual.
+    pub(crate) fn run_offline_worker(
+        &mut self,
+        capturing: bool,
+        process: impl FnOnce(&mut Self),
+    ) -> std::thread::Result<()> {
+        let result = if capturing {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process(self)))
+        } else {
+            process(self);
+            Ok(())
+        };
+        self.end_processing();
+        result
+    }
+
     /// Total serial latency of all effects in this chain, in sample frames.
     pub fn latency_samples(&self) -> u32 {
         self.effects.iter().fold(0_u32, |total, effect| {
@@ -2038,6 +2055,7 @@ impl AudioGraph {
             false,
             GraphLiveInputs::default(),
             None,
+            &|_| Ok(()),
         )
         .expect("legacy graph construction")
     }
@@ -2101,6 +2119,7 @@ impl AudioGraph {
             true,
             live,
             resource_root,
+            &|_| Ok(()),
         )
     }
 
@@ -2111,6 +2130,7 @@ impl AudioGraph {
         checked: bool,
         live: GraphLiveInputs,
         resource_root: Option<&Path>,
+        before_pdc: &dyn Fn(&Self) -> Result<(), String>,
     ) -> Result<Self, String> {
         // Authoritative render entry points reject resolution errors. Preserve
         // this legacy infallible graph API for already-validated callers.
@@ -2402,6 +2422,7 @@ impl AudioGraph {
             preset_macros,
             prepared: None,
         };
+        before_pdc(&graph)?;
         graph.refresh_latency_compensation();
         for index in 0..project.tracks.len() {
             for (_, bus, envelope) in
@@ -3584,7 +3605,11 @@ impl AudioGraph {
                 let workers = bus_workers.min(sources.len()).max(1);
                 let group = sources.len().div_ceil(workers).max(1);
                 let sample_rate = self.sample_rate;
-                std::thread::scope(|scope| {
+                #[cfg(feature = "plugin-host")]
+                let capturing = contributions.is_some();
+                #[cfg(not(feature = "plugin-host"))]
+                let capturing = false;
+                let failed = std::thread::scope(|scope| {
                     let service_main = offline_main_is_active();
                     let mut main_owned_handles = Vec::new();
                     for chunk in sources.chunks_mut(group) {
@@ -3593,42 +3618,50 @@ impl AudioGraph {
                         let run = crate::render_warnings::worker(move || {
                             for (_, _, bus) in chunk.iter_mut() {
                                 let _chain_stage = crate::stage_log::stage("bus chain");
-                                bus.chain.process_with_lookup(
-                                    &mut bus.buffer,
-                                    sidechain_taps,
-                                    controls,
-                                    sample_rate,
-                                    transport,
-                                );
-                                // Release native per-thread state on its owner,
-                                // including a frontier containing just one bus.
-                                bus.chain.end_processing();
+                                bus.chain.run_offline_worker(capturing, |chain| {
+                                    chain.process_with_lookup(
+                                        &mut bus.buffer,
+                                        sidechain_taps,
+                                        controls,
+                                        sample_rate,
+                                        transport,
+                                    );
+                                })?;
                             }
+                            Ok(())
                         });
                         let handle = scope.spawn(run);
-                        if service_main {
+                        if service_main || capturing {
                             main_owned_handles.push(handle);
                         }
                     }
                     let mut failed = None;
                     for handle in main_owned_handles {
-                        while !handle.is_finished() {
+                        while service_main && !handle.is_finished() {
                             if let Err(error) = service_offline_main() {
-                                log::warn!("CLAP bus main service: {error}");
+                                crate::render_warnings::offline_failure(format!(
+                                    "CLAP bus main service: {error}"
+                                ));
                             }
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
-                        if let Err(error) = handle.join() {
+                        if let Err(error) = handle.join().and_then(|result| result) {
                             failed.get_or_insert(error);
                         }
                     }
-                    if let Some(error) = failed {
-                        std::panic::resume_unwind(error);
-                    }
+                    failed
                 });
                 for (index, name, bus) in sources {
                     completed[index] = true;
                     self.bus_chains.insert(name, bus);
+                }
+                if let Some(error) = failed {
+                    #[cfg(feature = "plugin-host")]
+                    if let Some(capture) = contributions.as_deref_mut() {
+                        capture.worker_failed();
+                        return;
+                    }
+                    std::panic::resume_unwind(error);
                 }
                 // Never sum a later ready node ahead of an earlier dependent
                 // one. This keeps every destination's floating-point fan-in,

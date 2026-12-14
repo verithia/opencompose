@@ -1015,6 +1015,16 @@ impl ClapInstance {
         &self.plugin_id
     }
 
+    /// Activation rate of this instance, in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Bundle path supplied when loading this instance.
+    pub fn bundle_path(&self) -> &std::path::Path {
+        &self.bundle_path
+    }
+
     pub fn tail_samples(&self) -> u32 {
         self.plugin_tail_samples().unwrap_or(0)
     }

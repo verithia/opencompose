@@ -8,6 +8,7 @@ use oc_dsl::authored::{
 };
 use std::collections::BTreeMap;
 
+mod budget;
 mod plan;
 
 /// A shared output remains indivisible for its whole active lifetime.
@@ -99,6 +100,10 @@ pub(crate) struct Capture {
     helper: Option<MasterSum>,
     budget: usize,
     estimated_planes: usize,
+    source_frames: usize,
+    source_planes: usize,
+    program_frames: Option<usize>,
+    normalization_rate: Option<u32>,
     cancel: Option<CancelToken>,
     reference: Vec<f32>,
     magnitude: Vec<f64>,
@@ -110,6 +115,12 @@ pub(crate) struct Capture {
 const BLOCK: usize = 8192;
 
 impl Capture {
+    pub(super) fn worker_failed(&mut self) {
+        let failure = "Contribution bus worker panicked";
+        self.error = Some(failure);
+        crate::render_warnings::offline_failure(failure.into());
+    }
+
     fn stopped(&self) -> bool {
         self.error.is_some() || crate::render_cancel::stopped(self.cancel.as_ref())
     }

@@ -10,7 +10,13 @@ pub(super) struct WarmupOptions<'a> {
 }
 
 impl WarmupOptions<'_> {
-    #[cfg(any(target_os = "macos", test))]
+    /// Recheck after warmup, before queueing events for every native call,
+    /// and after the final partial block.
+    pub(super) fn has_block(self, position: u64, end: u64) -> Result<bool, String> {
+        self.check_cancel()?;
+        Ok(position < end)
+    }
+
     fn check_cancel(self) -> Result<(), String> {
         if crate::render_cancel::stopped(self.cancel) {
             return Err(crate::render_cancel::cancelled());
@@ -184,6 +190,28 @@ mod tests {
         let deadline = WarmupDeadline::at(0.0, Instant::now()).unwrap();
         assert_eq!(
             wait_until(deadline, Some(&cancel)),
+            Err(crate::render_cancel::cancelled())
+        );
+    }
+
+    #[test]
+    fn cancellation_after_warmup_prevents_the_next_hosted_block() {
+        let cancel = CancelToken::new();
+        let options = WarmupOptions {
+            seconds: 0.0,
+            cancel: Some(&cancel),
+        };
+        wait(options).unwrap();
+        assert_eq!(options.has_block(0, 129), Ok(true));
+        assert_eq!(options.has_block(128, 129), Ok(true));
+        assert_eq!(options.has_block(129, 129), Ok(false));
+        cancel.cancel();
+        assert_eq!(
+            options.has_block(128, 129),
+            Err(crate::render_cancel::cancelled())
+        );
+        assert_eq!(
+            options.has_block(129, 129),
             Err(crate::render_cancel::cancelled())
         );
     }

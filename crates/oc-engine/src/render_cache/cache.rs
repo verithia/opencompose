@@ -134,6 +134,25 @@ impl RenderCache {
         // identity: a changed split makes every cached source buffer stale.
         let lanes = crate::source_lanes::plan(project)?;
         let lane_project = lanes.tracks();
+        if self.contributions.is_some() {
+            super::clap_prepare::verify_contribution_owners(
+                lane_project,
+                sample_rate,
+                plugin_instances.iter().map(|(key, owner)| {
+                    (
+                        key.as_str(),
+                        owner.plugin_id(),
+                        owner.bundle_path(),
+                        owner.sample_rate(),
+                        owner.is_processing(),
+                    )
+                }),
+                |selector| {
+                    find_plugin_info(selector, PluginFormat::Clap)
+                        .map(|info| (info.id, PathBuf::from(info.path)))
+                },
+            )?;
+        }
         super::clap_prepare::prepare_clap_render_owners(
             lane_project,
             plugin_instances,
@@ -529,8 +548,8 @@ impl RenderCache {
         let total_samples = usize::try_from(total_frames)
             .map_err(|_| "instrument tail render length exceeds platform size".to_string())?;
 
-        if let Some(capture) = &self.contributions {
-            capture.admit(total_samples)?;
+        if let Some(capture) = &mut self.contributions {
+            capture.admit_sources(total_samples, num_lanes, &[], &[])?;
         }
         // Split events by source lane. Interpretation runs over the lane
         // project, so its track index is already a lane index.
@@ -1376,19 +1395,32 @@ impl RenderCache {
                 })
                 .collect();
             let source_start = std::time::Instant::now();
-            let rendered = render_builtin_tracks_parallel(
-                jobs,
-                BuiltinRenderContext {
-                    total_samples,
-                    start_sample: scope.window().map_or(0, |scope| scope.start_sample),
-                    sample_rate,
-                    tempo: lane_project.properties.tempo,
-                    resource_root: self.resource_root.as_deref(),
-                    clock: &clock,
-                    cancel: cancel.as_ref(),
-                    worker_options,
-                },
-            )?;
+            let render = || {
+                render_builtin_tracks_parallel(
+                    jobs,
+                    BuiltinRenderContext {
+                        total_samples,
+                        start_sample: scope.window().map_or(0, |scope| scope.start_sample),
+                        sample_rate,
+                        tempo: lane_project.properties.tempo,
+                        resource_root: self.resource_root.as_deref(),
+                        clock: &clock,
+                        cancel: cancel.as_ref(),
+                        worker_options,
+                    },
+                )
+            };
+            let rendered = if self.contributions.is_some() {
+                // Built-in workers use implicit scoped joins. A panic reaches
+                // this point only after every worker has returned.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)).map_err(|_| {
+                    let failure = "Contribution instrument worker panicked";
+                    crate::render_warnings::offline_failure(failure.into());
+                    failure
+                })?
+            } else {
+                render()
+            }?;
             crate::stage_log::push("builtin synth tracks", source_start);
             let proofs: Vec<_> = rendered
                 .iter()
@@ -1426,6 +1458,9 @@ impl RenderCache {
                     .ok_or("Source insert render length overflow")
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(capture) = &mut self.contributions {
+            capture.admit_sources(total_samples, num_lanes, &extra_frames, &[])?;
+        }
         let source_transport = project_transport(project, timeline_start, sample_rate);
         crate::source_lanes::process_source_inserts(
             crate::source_lanes::SourceInsertLanes {
@@ -1445,6 +1480,11 @@ impl RenderCache {
         let mut parent_latencies = vec![0u32; num_tracks];
         for (lane, &target) in targets.iter().enumerate() {
             parent_latencies[target] = parent_latencies[target].max(lane_latencies[lane]);
+        }
+        if let Some(capture) = &mut self.contributions {
+            // Include post-processing latency before shifting main, auxiliary
+            // or clip audio, even if a device changed its report during DSP.
+            capture.admit_sources(total_samples, num_lanes, &extra_frames, &parent_latencies)?;
         }
         for (lane, buffer) in lane_buffers.iter_mut().enumerate() {
             if let Some(buffer) = buffer {
@@ -1690,6 +1730,14 @@ impl RenderCache {
             })
             .collect();
         let mixer_project = crate::graph::graph_document(project);
+        if let Some(capture) = &self.contributions {
+            return capture.graph(
+                &mixer_project,
+                sample_rate,
+                &latencies,
+                self.resource_root.as_deref(),
+            );
+        }
         AudioGraph::try_from_project_with_resources(
             &mixer_project,
             sample_rate,
@@ -1862,6 +1910,7 @@ impl RenderCache {
             let fx_set: std::collections::HashSet<usize> = fx_indices.iter().copied().collect();
             let track_chains = std::mem::take(&mut graph.track_chains);
             let mut returned = Vec::with_capacity(track_chains.len());
+            let capturing = self.contributions.is_some();
             let mut worker_panicked = false;
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
@@ -1875,9 +1924,10 @@ impl RenderCache {
                     let sample_rate = graph.sample_rate;
                     let transport = project_transport(project, timeline_start, sample_rate);
                     let run = crate::render_warnings::worker(move || {
-                        chain.process_with_transport(buffer, sample_rate, Some(transport));
-                        chain.end_processing();
-                        (index, chain)
+                        let result = chain.run_offline_worker(capturing, |chain| {
+                            chain.process_with_transport(buffer, sample_rate, Some(transport));
+                        });
+                        (index, chain, result)
                     });
                     handles.push(scope.spawn(run));
                 }
@@ -1886,12 +1936,17 @@ impl RenderCache {
                         // CLI owns the main loop while track effects run in
                         // parallel. GUI workers have no offline-main scope.
                         if let Err(error) = oc_host::clap_main::service_offline_main() {
-                            log::warn!("CLAP offline main service: {error}");
+                            crate::render_warnings::offline_failure(format!(
+                                "CLAP offline main service: {error}"
+                            ));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     match handle.join() {
-                        Ok(chain) => returned.push(chain),
+                        Ok((index, chain, result)) => {
+                            worker_panicked |= result.is_err();
+                            returned.push((index, chain));
+                        }
                         Err(_) => worker_panicked = true,
                     }
                 }
@@ -1899,7 +1954,11 @@ impl RenderCache {
             returned.sort_unstable_by_key(|(index, _)| *index);
             graph.track_chains = returned.into_iter().map(|(_, chain)| chain).collect();
             if worker_panicked {
-                return Err("Render refused: a track effect worker panicked".into());
+                let failure = "Render refused: a track effect worker panicked";
+                if self.contributions.is_some() {
+                    crate::render_warnings::offline_failure(failure.into());
+                }
+                return Err(failure.into());
             }
         }
         for chain in &mut graph.track_chains {

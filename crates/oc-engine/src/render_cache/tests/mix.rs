@@ -616,7 +616,7 @@ fn contributions_keep_the_hosted_state_and_share_one_render_across_routes() {
         })
     });
     cache.capture_contributions(
-        Capture::plan(&export.score, &export.contributions, 1 << 24, None).unwrap(),
+        Capture::plan(&export.score, &export.contributions, 8000, 1 << 24, None).unwrap(),
     );
     let (mix, mut cache) = render_full_for_export_with_options_and_cache(
         &export.score,
@@ -664,7 +664,8 @@ fn contributions_recheck_declared_tails_and_refuse_short_hosted_pairs_before_pad
         PROBED.store(false, Ordering::Relaxed);
         RENDERED.store(false, Ordering::Relaxed);
         let mut cache = RenderCache::new();
-        let capture = Capture::plan(&export.score, &export.contributions, 1 << 22, None).unwrap();
+        let capture =
+            Capture::plan(&export.score, &export.contributions, 8000, 1 << 22, None).unwrap();
         capture.admit(20_000).unwrap();
         cache.capture_contributions(capture);
         if long_tail {

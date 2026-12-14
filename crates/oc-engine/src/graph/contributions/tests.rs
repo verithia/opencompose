@@ -21,7 +21,8 @@ fn render(
     let expected =
         build().mix_processed_with_workers(&mut input.clone(), None, None, &HashMap::new(), 1);
     let mut graph = build();
-    let mut capture = Capture::plan(&export.score, &export.contributions, 1 << 20, None).unwrap();
+    let mut capture =
+        Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
     capture.prepare(&mut graph, 64, 64).unwrap();
     let mix = graph
         .mix_offline(
@@ -112,7 +113,8 @@ fn non_unity_helper_and_corrupt_taps_fail_closed() {
     let export = doc.lower_with_contributions().unwrap();
     let mut graph =
         AudioGraph::try_from_project_with_source_latencies(&export.score, RATE, &[0]).unwrap();
-    let mut capture = Capture::plan(&export.score, &export.contributions, 1 << 20, None).unwrap();
+    let mut capture =
+        Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
     assert!(capture.admit(usize::MAX).is_err());
     let bus = capture.helper.as_ref().unwrap().name.clone();
     graph.bus_chains.get_mut(&bus).unwrap().gain = 0.5;
@@ -153,7 +155,8 @@ fn grouped_roundoff_is_bounded_and_a_corrupt_plane_is_rejected() {
     let export = doc.lower_with_contributions().unwrap();
     let mut graph =
         AudioGraph::try_from_project_with_source_latencies(&export.score, RATE, &[0]).unwrap();
-    let mut capture = Capture::plan(&export.score, &export.contributions, 1 << 20, None).unwrap();
+    let mut capture =
+        Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
     capture.prepare(&mut graph, 64, 64).unwrap();
     let expected = pulse(3, 0.25, -0.125);
     capture.direct(0, &expected);
@@ -173,7 +176,8 @@ fn missing_or_corrupt_terminal_never_publishes_a_reference() {
     let export = doc.lower_with_contributions().unwrap();
     let mut graph =
         AudioGraph::try_from_project_with_source_latencies(&export.score, RATE, &[0]).unwrap();
-    let mut capture = Capture::plan(&export.score, &export.contributions, 1 << 20, None).unwrap();
+    let mut capture =
+        Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
     capture.prepare(&mut graph, 64, 64).unwrap();
     let expected = pulse(0, 0.25, -0.125);
     capture.direct(0, &pulse(0, f32::from_bits(0.25_f32.to_bits() + 1), -0.125));
@@ -207,7 +211,8 @@ fn additional_port_contributes_without_its_unselected_main_or_detector() {
     // Feed the prepared graph synthetic port buffers, without loading a host.
     let mut graph =
         AudioGraph::try_from_project_with_source_latencies(&export.score, RATE, &[0, 0]).unwrap();
-    let mut capture = Capture::plan(&export.score, &export.contributions, 1 << 20, None).unwrap();
+    let mut capture =
+        Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
     capture.prepare(&mut graph, 64, 64).unwrap();
     let mut inputs = vec![pulse(0, 1.0, 0.25), pulse(0, 0.5, -0.5)];
     // A requested output cannot silently disappear. Other silent terminals
@@ -265,7 +270,7 @@ fn silence_cannot_hide_a_missing_or_duplicated_live_tap() {
             AudioGraph::try_from_project_with_source_latencies(&export.score, RATE, &[0, 0])
                 .unwrap();
         let mut capture =
-            Capture::plan(&export.score, &export.contributions, 1 << 20, None).unwrap();
+            Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
         capture.prepare(&mut graph, 64, 64).unwrap();
         let helper = capture.helper.as_ref().unwrap();
         let name = helper.name.clone();
@@ -327,7 +332,8 @@ fn a_stale_contribution_graph_refuses_before_consuming_the_input() {
         .unwrap();
     let mut graph =
         AudioGraph::try_from_project_with_source_latencies(&export.score, RATE, &[0]).unwrap();
-    let mut capture = Capture::plan(&export.score, &export.contributions, 1 << 20, None).unwrap();
+    let mut capture =
+        Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
     capture.prepare(&mut graph, 64, 64).unwrap();
     graph.routing[0].direct_to_master = false;
     let mut inputs = vec![pulse(0, 0.125, -0.25)];
@@ -356,7 +362,7 @@ fn master_helper_requires_every_distinct_input_after_coalescing() {
         let mut graph =
             AudioGraph::try_from_project_with_source_latencies(&export.score, RATE, &[0]).unwrap();
         let mut capture =
-            Capture::plan(&export.score, &export.contributions, 1 << 20, None).unwrap();
+            Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
         let name = capture.helper.as_ref().unwrap().name.clone();
         let sends = &mut graph.routing[0].sends;
         assert_eq!(sends.iter().filter(|s| s.bus == name).count(), 2);
@@ -382,11 +388,12 @@ fn budget_includes_full_route_scratch_and_actual_delay_storage() {
     // Source, wet/sink/helper buses, two owners, helper replay, master,
     // reference, double-precision norm, two route buffers and send buffer.
     let bytes = 14 * 64 * 2 * size_of::<f32>();
-    let small = Capture::plan(&export.score, &export.contributions, bytes - 1, None).unwrap();
+    let small = Capture::plan(&export.score, &export.contributions, RATE, bytes - 1, None).unwrap();
     assert!(small.admit(64).is_err());
     let mut graph =
         AudioGraph::try_from_project_with_source_latencies(&export.score, RATE, &[0]).unwrap();
-    let mut capture = Capture::plan(&export.score, &export.contributions, bytes, None).unwrap();
+    let mut capture =
+        Capture::plan(&export.score, &export.contributions, RATE, bytes, None).unwrap();
     capture.prepare(&mut graph, 64, 64).unwrap();
     assert!(graph.prepared.as_ref().unwrap().parallel.is_none());
     let input = vec![0.0; 128];
@@ -414,7 +421,8 @@ fn budget_includes_full_route_scratch_and_actual_delay_storage() {
     let mut graph =
         AudioGraph::try_from_project_with_source_latencies(&dry.score, RATE, &[0, 4]).unwrap();
     // Two sources, two owners and four common planes fit. The delay does not.
-    let mut capture = Capture::plan(&dry.score, &dry.contributions, 8 * 64 * 8, None).unwrap();
+    let mut capture =
+        Capture::plan(&dry.score, &dry.contributions, RATE, 8 * 64 * 8, None).unwrap();
     capture.admit(64).unwrap();
     assert!(capture.prepare(&mut graph, 64, 64).is_err());
     assert!(capture.reference.is_empty());
@@ -460,7 +468,7 @@ fn device_preparation_failure_or_changed_latency_refuses_capture_before_dsp() {
             .effects
             .push(Box::new(Probe { refuse, latency: 0 }));
         let mut capture =
-            Capture::plan(&export.score, &export.contributions, 1 << 20, None).unwrap();
+            Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
         assert!(capture.prepare(&mut graph, 64, 64).is_err());
         assert_eq!(
             graph.master_chain.latency_samples(),
@@ -489,4 +497,136 @@ fn independent_rows_keep_their_owners_and_channels_across_a_large_fan_in() {
         assert_eq!(plane(&result, owner).samples, expected);
     }
     assert_eq!(result.peak_error, 0.0);
+}
+
+#[test]
+fn source_growth_and_first_delay_plan_require_admission_before_allocation() {
+    let export = parse(
+        r#"@track a
+  @clip x [0 - 1] | sample: "a.wav"
+@track b
+  @clip y [0 - 1] | sample: "b.wav""#,
+    )
+    .unwrap()
+    .lower_with_contributions()
+    .unwrap();
+    // Eight ordinary planes plus two source Vec growth margins.
+    let mut capture = Capture::plan(
+        &export.score,
+        &export.contributions,
+        RATE,
+        10 * 64 * 8,
+        None,
+    )
+    .unwrap();
+    capture.admit_sources(60, 2, &[0, 4], &[0, 0]).unwrap();
+    // Even if the next phase asks for fewer frames, the extended sources
+    // remain live when PDC allocates its first delay lines.
+    assert!(capture.admit_sources(60, 2, &[0, 5], &[]).is_err());
+    assert!(capture.admit_sources(60, 2, &[0, 4], &[1, 0]).is_err());
+    assert!(capture.admit_sources(60, 3, &[], &[]).is_err());
+    assert!(capture.admit_sources(60, 2, &[u64::MAX], &[]).is_err());
+    assert_eq!(capture.source_frames, 64);
+    capture.graph(&export.score, RATE, &[0, 0], None).unwrap();
+    assert!(capture.graph(&export.score, RATE, &[0, 1], None).is_err());
+    assert!(capture.reference.is_empty());
+}
+
+#[test]
+fn loudness_admission_includes_retained_planes_and_the_48k_meter() {
+    let export = parse(
+        r#"@track a
+  @clip x [0 - 1] | sample: "a.wav"
+@master | loudness: -14LUFS"#,
+    )
+    .unwrap()
+    .lower_with_contributions()
+    .unwrap();
+    let plan = |rate, budget| {
+        Capture::plan(&export.score, &export.contributions, rate, budget, None).unwrap()
+    };
+    let frames = 8000;
+    let input_rate_bytes = plan(48_000, usize::MAX).admit(frames).unwrap();
+    let meter_bytes = plan(8000, usize::MAX).admit(frames).unwrap();
+    assert!(meter_bytes > input_rate_bytes);
+    // Six principal stereo planes plus four concurrent resampled f64
+    // buffers, even before the limiter and channel copies.
+    assert!(meter_bytes >= (frames * 6 + 48_000 * 4) * 8);
+    assert!(plan(8000, input_rate_bytes).admit(frames).is_err());
+    assert!(plan(8000, meter_bytes - 1).admit(frames).is_err());
+    assert!(plan(8000, meter_bytes).admit(frames).is_ok());
+    assert!(plan(8000, usize::MAX).admit(usize::MAX).is_err());
+}
+
+#[test]
+fn a_panicking_bus_worker_ends_on_its_owner_and_refuses_the_pass() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Fault {
+        owner: Option<std::thread::ThreadId>,
+        ended: Arc<AtomicBool>,
+    }
+    impl AudioEffect for Fault {
+        fn process(&mut self, _: &mut [f32], _: u32) {
+            self.owner = Some(std::thread::current().id());
+            panic!("synthetic offline fault");
+        }
+        fn end_processing(&mut self) {
+            self.ended.store(
+                self.owner == Some(std::thread::current().id()),
+                Ordering::Release,
+            );
+        }
+        fn set_param(&mut self, _: &str, _: f64) {}
+        fn get_param(&self, _: &str) -> Option<f64> {
+            None
+        }
+        fn reset(&mut self) {}
+        fn name(&self) -> &str {
+            "fault"
+        }
+    }
+    let export = parse(
+        r#"@bus a
+@bus b
+@track row
+  @clip clip [0 - 1] | sample: "a.wav", routes: [a, b]"#,
+    )
+    .unwrap()
+    .lower_with_contributions()
+    .unwrap();
+    let mut capture =
+        Capture::plan(&export.score, &export.contributions, RATE, 1 << 20, None).unwrap();
+    let mut graph = capture.graph(&export.score, RATE, &[0], None).unwrap();
+    let ended = Arc::new(AtomicBool::new(false));
+    let count = graph.bus_chains.len();
+    let bus = &export.score.buses[0].name;
+    graph
+        .bus_chains
+        .get_mut(bus)
+        .unwrap()
+        .chain
+        .effects
+        .push(Box::new(Fault {
+            owner: None,
+            ended: ended.clone(),
+        }));
+    capture.prepare(&mut graph, 64, 64).unwrap();
+    assert!(graph.parallel_bus_barriers(4).is_some());
+    let warnings = crate::render_warnings::RequestWarnings::default();
+    warnings.run(|| {
+        let mut input = [pulse(0, 1.0, 1.0)];
+        let _ = graph.mix_offline(
+            &mut input,
+            None,
+            None,
+            &HashMap::new(),
+            4,
+            Some(&mut capture),
+        );
+    });
+    assert_eq!(graph.bus_chains.len(), count);
+    assert!(ended.load(Ordering::Acquire));
+    assert!(!warnings.is_empty());
+    assert!(capture.check().is_err());
+    assert!(!capture.verified);
 }

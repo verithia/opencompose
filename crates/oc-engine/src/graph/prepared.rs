@@ -452,7 +452,7 @@ impl AudioGraph {
     /// Re-run after structural edits or an effect's reported latency changes.
     /// A sample-rate change requires rebuilding the graph's devices first.
     pub fn prepare(&mut self, max_frames: usize) -> Result<(), PreparationError> {
-        self.prepare_with(max_frames, PreparedGraph::new)
+        self.prepare_with(max_frames, PreparedGraph::new, false)
     }
 
     /// One-shot contribution passes run offline bus workers. Building the
@@ -460,13 +460,14 @@ impl AudioGraph {
     /// scratch buffer for each bus with an incoming route.
     #[cfg(feature = "plugin-host")]
     pub(super) fn prepare_capture(&mut self, max_frames: usize) -> Result<(), PreparationError> {
-        self.prepare_with(max_frames, PreparedGraph::offline)
+        self.prepare_with(max_frames, PreparedGraph::offline, true)
     }
 
     fn prepare_with(
         &mut self,
         max_frames: usize,
         compile: fn(&Self, usize) -> Result<PreparedGraph, PreparationError>,
+        fixed_pdc: bool,
     ) -> Result<(), PreparationError> {
         let max_samples = max_frames
             .checked_mul(2)
@@ -509,7 +510,15 @@ impl AudioGraph {
             self.key_plan = key_plan;
             self.invalidate_latency_plan();
         }
-        self.refresh_latency_compensation();
+        if fixed_pdc {
+            // One-shot captures pre-admitted the original delay lines. Never
+            // allocate a new plan on a device reporting different latency.
+            if self.current_latency_signature() != self.latency_signature {
+                return Err(PreparationError::LatencyChanged);
+            }
+        } else {
+            self.refresh_latency_compensation();
+        }
         self.prepared = Some(compile(self, max_samples)?);
         Ok(())
     }

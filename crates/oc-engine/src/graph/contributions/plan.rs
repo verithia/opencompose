@@ -65,6 +65,7 @@ impl Capture {
     pub(crate) fn plan(
         score: &Project,
         map: &ContributionMap,
+        sample_rate: u32,
         budget: usize,
         cancel: Option<CancelToken>,
     ) -> Result<Self, String> {
@@ -153,7 +154,8 @@ impl Capture {
         let estimated_planes = [
             2 * usize::from(!score.buses.is_empty()),
             usize::from(has_sends),
-            keys,
+            keys, // prepared signal taps
+            keys, // reusable, aligned detector inputs
             score.tracks.len(),
             score.buses.len(),
             aux,
@@ -171,6 +173,18 @@ impl Capture {
             helper,
             budget,
             estimated_planes,
+            source_frames: 0,
+            source_planes: score
+                .tracks
+                .len()
+                .checked_add(aux)
+                .ok_or("contribution source count overflow")?,
+            program_frames: None,
+            normalization_rate: score
+                .master
+                .as_ref()
+                .and_then(|m| m.loudness_target)
+                .map(|_| sample_rate),
             cancel,
             reference: Vec::new(),
             magnitude: Vec::new(),
@@ -180,47 +194,17 @@ impl Capture {
         })
     }
 
-    pub(crate) fn admit(&self, frames: usize) -> Result<usize, String> {
-        self.admit_with_delays(frames, 0)
-    }
-
-    fn admit_with_delays(&self, frames: usize, delay_samples: usize) -> Result<usize, String> {
-        let bytes = frames
-            .checked_mul(2)
-            .and_then(|n| n.checked_mul(self.estimated_planes))
-            .and_then(|n| n.checked_add(delay_samples))
-            .and_then(|n| n.checked_mul(size_of::<f32>()))
-            .ok_or("contribution PCM size overflow")?;
-        if bytes > self.budget {
-            return Err(format!(
-                "contribution PCM estimate {bytes} exceeds budget {}",
-                self.budget
-            ));
-        }
-        Ok(bytes)
-    }
-
     pub(crate) fn prepare(
         &mut self,
         graph: &mut AudioGraph,
         render_frames: usize,
         output_frames: usize,
     ) -> Result<(), String> {
-        let delays = |graph: &AudioGraph| {
-            graph
-                .direct_delays
-                .iter()
-                .chain(graph.send_delays.values())
-                .chain(graph.aux_send_delays.values())
-                .chain(graph.bus_route_delays.values())
-                .try_fold(0usize, |n, delay| n.checked_add(delay.buffer.len()))
-                .ok_or("contribution delay size overflow")
-        };
-        self.admit_with_delays(render_frames, delays(graph)?)?;
+        self.admit_graph(graph, render_frames)?;
         if crate::render_cancel::stopped(self.cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
         }
-        // Bind the taps only after device preparation refreshes the PDC plan.
+        // Bind the taps only after device preparation confirms the PDC plan.
         // Never silently truncate a changed horizon or resize a live graph.
         let latency = (
             graph.pre_master_latency_samples(),
@@ -237,7 +221,6 @@ impl Capture {
         {
             return Err("contribution latency changed during preparation".into());
         }
-        self.admit_with_delays(render_frames, delays(graph)?)?;
         if graph.routing.len() != self.direct.len() || output_frames > render_frames {
             return Err("contribution score and graph disagree".into());
         }
