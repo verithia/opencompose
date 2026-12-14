@@ -10,9 +10,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Version {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Version {
     revision: u64,
+    document_start: u64,
+    #[serde(rename = "content_epoch")]
     epoch: u64,
 }
 
@@ -20,7 +22,8 @@ impl Version {
     pub(super) fn of(inner: &AppStateInner) -> Self {
         Self {
             revision: inner.revision,
-            epoch: inner.content_epoch,
+            document_start: inner.document_start,
+            epoch: inner.published_content_epoch(),
         }
     }
 }
@@ -107,7 +110,7 @@ struct Batch<'a> {
     state: &'a AppState,
     owner: &'a str,
     history: Option<state::UndoHistory>,
-    base: Version,
+    base: state::TransactionSnapshot,
 }
 
 impl<'a> Batch<'a> {
@@ -120,10 +123,7 @@ impl<'a> Batch<'a> {
             state,
             owner,
             history: Some(history),
-            base: Version {
-                revision: snapshot.revision,
-                epoch: snapshot.content_epoch,
-            },
+            base: snapshot,
         })
     }
 
@@ -151,7 +151,7 @@ impl Drop for Batch<'_> {
             inner.revision = self.base.revision;
             // An inverse can clear the transaction's changed flag while
             // advancing its epoch. Aborted terminal edits expose neither.
-            inner.content_epoch = self.base.epoch;
+            inner.content_epoch = self.base.content_epoch;
             if let Some(doc) = &mut inner.authored {
                 doc.project.revision = self.base.revision;
             }
@@ -211,7 +211,9 @@ impl Client<'_> {
             if Version::of(&inner) != version {
                 return Err(Error::Stale);
             }
-        } else if inner.revision != version.revision {
+        } else if inner.revision != version.revision
+            || inner.document_start != version.document_start
+        {
             return Err(Error::Stale);
         }
         Ok(inner)
@@ -292,8 +294,12 @@ impl Client<'_> {
         let history = matches!(first, ToolId::Undo | ToolId::Redo);
         let audition = first == ToolId::AuditionRange;
         let owner = state::terminal_owner(&binding.session);
-        if edit && !(self.ready)(revision) {
-            return Err(Error::PendingDraft);
+        if edit {
+            let ready = (self.ready)(version);
+            self.checkpoint(0, false)?;
+            if !ready {
+                return Err(Error::PendingDraft);
+            }
         }
         let writing = edit.then(|| self.state.terminal_edit());
         drop(self.checked_document(binding, version, meta, false)?);

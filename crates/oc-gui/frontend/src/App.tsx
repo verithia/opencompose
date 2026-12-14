@@ -1,4 +1,4 @@
-import { mountExternalProjectChanges, terminalAttached } from "./stores/externalProjectChanges";
+import { mountExternalProjectChanges, retryTerminalRefresh, terminalAttached, terminalEditing, terminalRefreshNeeded } from "./stores/externalProjectChanges";
 import { hasQueuedProject, mountOsProjectOpen } from "./stores/osProjectOpen";
 import { mountNativeMenu } from "./stores/nativeMenu";
 import { ClipDetailView } from "./components/ClipDetailView";
@@ -79,6 +79,14 @@ import type { MidiImportResult } from "./stores/midi";
 const setupCommands = new Set(["view.uiScaleUp", "view.uiScaleDown", "view.uiScaleReset"]);
 
 export default function App() {
+  // Only the label is delayed. Even very short writes protect their inputs.
+  const writing = createMemo(terminalEditing);
+  const [showWriter, setShowWriter] = createSignal(false);
+  createEffect(() => {
+    if (!writing()) { setShowWriter(false); return; }
+    const timer = window.setTimeout(() => setShowWriter(true), 150);
+    onCleanup(() => window.clearTimeout(timer));
+  });
   // Asked once per machine; the stored choice is what later launches read.
   const [languageChosen, setLanguageChosen] = createSignal(i18n.hasStoredLocale());
   const [startupChecked, setStartupChecked] = createSignal(false);
@@ -635,7 +643,13 @@ export default function App() {
               title={store.authored() ? undefined : i18n.t("status.renameProjectHint")}
               onDblClick={() => { if (!store.authored()) setRenameProject(store.project.name ?? ""); }}
             >
-              <Show when={terminalAttached()}>
+              <Show when={terminalRefreshNeeded()}>
+                <button class="status-chip" onClick={retryTerminalRefresh}>{i18n.t("status.terminalRetry")}</button>
+              </Show>
+              <Show when={showWriter() && !terminalRefreshNeeded()}>
+                <span role="status">{i18n.t("status.terminalWriting")} </span>
+              </Show>
+              <Show when={terminalAttached() && !showWriter() && !terminalRefreshNeeded()}>
                 <span title={i18n.t("history.author.client", { owner: "ocp" })}>[ocp] </span>
               </Show>
               {store.project.name ?? i18n.t("status.untitled")}

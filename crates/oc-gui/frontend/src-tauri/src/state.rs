@@ -1135,6 +1135,14 @@ impl AppStateInner {
             .map_or(self.project.tracks.len(), |d| d.project.tracks.len())
     }
 
+    /// A desktop refresh can race a newly opened batch. Its provisional
+    /// epoch can roll back, so only advertise the last published base.
+    pub(crate) fn published_content_epoch(&self) -> u64 {
+        self.transaction
+            .as_ref()
+            .map_or(self.content_epoch, |batch| batch.base_epoch)
+    }
+
     fn transaction_snapshot(&self) -> TransactionSnapshot {
         TransactionSnapshot {
             revision: self.revision,

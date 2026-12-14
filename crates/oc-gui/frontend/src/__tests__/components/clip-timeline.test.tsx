@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
-import { invokeMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
+import { mountExternalProjectChanges } from "../../stores/externalProjectChanges";
+import { invokeMock, listenMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { gridDivision } from "../../stores/grid";
@@ -117,6 +118,37 @@ it("moves only on release, targets the authored ID and preserves a vertical move
   } finally {
     Reflect.deleteProperty(document, "elementFromPoint");
   }
+});
+
+it("blocks late placement drags, old menu actions and the picker shortcut during a bound edit", async () => {
+  invokeMock.mockResolvedValueOnce({ ...snapshot, document_start: 1 });
+  await store.initProject();
+  listenMock.mockClear();
+  onTestFinished(mountExternalProjectChanges(Promise.resolve()));
+  await Promise.resolve();
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const check = listenMock.mock.calls.find(([event]) => event === "terminal_edit_check")![1];
+  const reply = "terminal-ready-" + "a".repeat(64);
+  let finish!: () => void;
+  fireEvent.keyDown(placement(6), { key: "F10", shiftKey: true });
+  const move = await screen.findByText(i18n.t("dsl.move"));
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(null); }));
+  check({ payload: { reply, revision: 1, content_epoch: 1, document_start: 1 } });
+  expect(invokeMock).toHaveBeenCalledWith("terminal_edit_answer", { reply, accept: true });
+  fireEvent.click(move);
+  expect(screen.queryByRole("textbox")).toBeNull();
+  fireEvent.keyDown(placement(6), { key: "Tab" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  pointer(placement(4), "down", 10);
+  pointer(window, "move", 90);
+  pointer(window, "up", 90);
+  expect(store.selectedPlacementId()).toBe(6);
+  expect(edits()).toEqual([]);
+  finish();
+  await waitFor(() => expect(root.container.querySelector(".clip-arrangement")).not.toHaveAttribute("aria-busy", "true"));
+  fireEvent.keyDown(placement(6), { key: "F10", shiftKey: true });
+  fireEvent.click(await screen.findByText(i18n.t("dsl.move")));
+  expect(screen.getByRole("textbox")).toBeVisible();
 });
 
 it("keeps a draft or a same-ID replacement safe from a pending move", async () => {

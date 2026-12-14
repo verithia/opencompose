@@ -18,6 +18,8 @@ use std::{
 };
 use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 
+mod desktop_permit;
+
 const CLIPS: &str = include_str!("../../../../src/ai/clip-example.ocp");
 const SCORE: &str = "@project \"Score\"\n  tempo: 120\n";
 struct Rig {
@@ -88,7 +90,7 @@ impl Rig {
         self.with_check(body, &|_| true)
     }
 
-    fn with_check(&self, mut body: Value, ready: &dyn Fn(u64) -> bool) -> Value {
+    fn with_check(&self, mut body: Value, ready: &dyn Fn(execution::Version) -> bool) -> Value {
         if body.get("binding").is_none()
             && !matches!(body["action"].as_str(), Some("discover" | "ready"))
         {
@@ -123,7 +125,7 @@ impl Rig {
     fn client<'a>(
         &'a self,
         dispatch: &'a dyn Fn(ToolId, &Value, &str) -> Result<Value>,
-        ready: &'a dyn Fn(u64) -> bool,
+        ready: &'a dyn Fn(execution::Version) -> bool,
         notify: &'a dyn Fn(Value) -> bool,
     ) -> Client<'a> {
         Client {

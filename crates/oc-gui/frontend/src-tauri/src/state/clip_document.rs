@@ -740,6 +740,7 @@ fn clip_command(name: &str) -> bool {
                 | "open_file"
                 | "save_file"
                 | "move_project"
+                | "terminal_edit_answer"
                 | "get_project"
                 | "get_dsl_source"
                 | "get_undo_state"
