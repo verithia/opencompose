@@ -395,7 +395,12 @@ impl Client<'_> {
         let epoch = inner.content_epoch;
         let mut warning = None;
         if changed {
-            inner.sync_history();
+            // A clip batch already settled its head at commit. The document
+            // guard still excludes other writers. Retry a failed sync here,
+            // and always settle Undo/Redo, which ran outside a batch.
+            if history || inner.authored.is_none() || inner.history_due() {
+                inner.sync_history();
+            }
             if self.flush_standalone(binding, &mut inner).is_err() {
                 warning = Some(Error::SaveFailed);
             }

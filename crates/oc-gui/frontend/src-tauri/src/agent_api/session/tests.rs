@@ -1983,6 +1983,134 @@ fn placement_toggle(rig: &Rig, action: &str) -> Value {
     request
 }
 
+// A repeated encoding can yield identical bytes and no filesystem write.
+// Count the work in the same thread as the synchronous terminal request.
+#[track_caller]
+fn with_head_encodings<T>(expected: usize, action: impl FnOnce() -> T) -> T {
+    use crate::state::clip_document::HEAD_ENCODINGS;
+    let before = HEAD_ENCODINGS.get();
+    let result = action();
+    assert_eq!(HEAD_ENCODINGS.get() - before, expected);
+    result
+}
+
+#[test]
+fn terminal_clip_history_encodes_one_head_per_change_and_none_for_a_clean_batch() {
+    use crate::edit_history::journal;
+    for desktop in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let _root = journal::test_root(dir.path().join("history"));
+        let mut rig = with_head_encodings(1, || Rig::new(dir.path(), true, None));
+        if desktop {
+            rig.as_desktop();
+        }
+        let check_cursor = |level| {
+            let saved = journal::Journal::open(&rig.binding.project).unwrap();
+            assert!(saved.head().is_some());
+            assert_eq!((saved.len(), saved.applied()), (1, level));
+        };
+        let mute = placement_toggle(&rig, "mute");
+        let request = json!({"action":"invoke","id":"change","calls":[mute,mute]});
+        let reply = with_head_encodings(1, || rig.send(request.clone()));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["changed"], true);
+        check_cursor(1);
+        assert_eq!(with_head_encodings(0, || rig.send(request)), reply);
+        let edited = rig.source();
+        let mute = placement_toggle(&rig, "mute");
+        let unmute = placement_toggle(&rig, "unmute");
+        for (id, calls) in [("same", json!([mute])), ("inverse", json!([unmute, mute]))] {
+            let result = with_head_encodings(0, || {
+                rig.send(json!({"action":"invoke","id":id,"calls":calls}))
+            });
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["changed"], false);
+            assert_eq!(result["revision"], reply["revision"]);
+            assert_eq!(
+                result["content_epoch"] == reply["content_epoch"],
+                id == "same"
+            );
+            assert_eq!(rig.source(), edited);
+            assert_eq!(rig.state().lock_inner().undo.applied_level(), 1);
+        }
+        for (op, expected, level) in [("undo", CLIPS, 0), ("redo", edited.as_str(), 1)] {
+            let result = with_head_encodings(1, || {
+                rig.call(op, op, json!({"expected_revision":rig.revision()}))
+            });
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(rig.source(), expected);
+            check_cursor(level);
+        }
+    }
+}
+
+#[test]
+fn terminal_clip_history_retries_a_failed_head_at_publication_and_on_the_next_noop() {
+    use crate::edit_history::journal;
+    let dir = tempfile::tempdir().unwrap();
+    let _root = journal::test_root(dir.path().join("history"));
+    let rig = Rig::new(dir.path(), true, None);
+    // Refuse atomic state replacement after the entry itself can be appended.
+    let state = journal::dir_for(&rig.binding.project).join("state.json");
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    let mute = |id: &str| {
+        rig.send(json!({"action":"invoke","id":id,"calls":[placement_toggle(&rig, "mute")]}))
+    };
+    let reply = with_head_encodings(2, || mute("blocked"));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["changed"], true);
+    assert!(rig.state().lock_inner().history_due());
+    fs::remove_dir(&state).unwrap();
+    let retry = with_head_encodings(1, || mute("retry"));
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(retry["changed"], false);
+    assert!(state.is_file());
+    assert!(!rig.state().lock_inner().history_due());
+    assert_eq!(with_head_encodings(0, || mute("clean"))["ok"], true);
+    let id = rig.binding.session.clone();
+    let edited = rig.source();
+    assert_eq!(
+        rig.send(json!({"action":"shutdown","proof":rig.host.proof}))["shutdown"],
+        true
+    );
+    drop(rig);
+    let reopened = Rig::new(dir.path(), true, Some(id));
+    assert_eq!(reopened.source(), edited);
+    assert_eq!(reopened.state().lock_inner().undo.applied_level(), 1);
+    let undo = reopened.call(
+        "undo",
+        "undo",
+        json!({"expected_revision":reopened.revision()}),
+    );
+    assert_eq!(undo["ok"], true, "{undo}");
+    assert_eq!(reopened.source(), CLIPS);
+}
+
+#[test]
+fn terminal_clip_history_retries_the_first_head_even_without_entries() {
+    use crate::edit_history::journal;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let _root = journal::test_root(dir.path().join("fresh"));
+    let fresh = journal::Journal::open(&rig.binding.project).unwrap();
+    let state = fresh.dir().join("state.json");
+    {
+        let mut inner = rig.state().lock_inner();
+        inner.undo.attach_journal(fresh).unwrap();
+        fs::create_dir(&state).unwrap();
+        assert!(inner.try_sync_history().is_err());
+        fs::remove_dir(&state).unwrap();
+    }
+    let result = with_head_encodings(1, || {
+        rig.send(json!({"action":"invoke","id":"retry","calls":[placement_toggle(&rig,"unmute")]}))
+    });
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["changed"], false);
+    assert!(state.is_file());
+    assert!(!rig.state().lock_inner().history_due());
+}
+
 #[test]
 fn placement_mute_persists_once_per_change_without_rewriting_the_shared_definition() {
     let dir = tempfile::tempdir().unwrap();

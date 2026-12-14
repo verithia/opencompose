@@ -304,9 +304,16 @@ fn encode(project: &authored::Project, source: &str) -> Result<Vec<u8>, String> 
     Ok(result)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HEAD_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) const HEAD_PREFIX: &str = "oc-clip-history-v1:";
 pub(super) fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, String> {
     use base64::Engine;
+    #[cfg(test)]
+    HEAD_ENCODINGS.set(HEAD_ENCODINGS.get() + 1);
     let data = encode(&doc.project, source)?;
     Ok(format!(
         "{HEAD_PREFIX}{}",

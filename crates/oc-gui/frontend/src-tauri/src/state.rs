@@ -1318,8 +1318,13 @@ impl AppState {
                 return Err("The transaction owner changed".into());
             }
             let publish = inner.authored.is_none() || batch.changed;
+            let unchanged_terminal_clip = !publish && terminal_caller(&batch.owner);
             let (label, _) = inner.commit_transaction()?;
-            inner.sync_history();
+            // Returning to the clip base restores its exact text and IDs.
+            // Only the preparation epoch can advance, outside the journal.
+            if !unchanged_terminal_clip || inner.history_due() {
+                inner.sync_history();
+            }
             (label, inner.transaction_snapshot(), publish)
         };
         *self.lock_range_cache_hold() = None;
