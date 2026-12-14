@@ -52,7 +52,6 @@ pub(crate) fn lock(path: &Path, mode: LockMode, wait: LockWait) -> io::Result<st
 
 #[cfg(unix)]
 fn lock_file(file: &std::fs::File, mode: LockMode, wait: LockWait) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     let mode = match mode {
         LockMode::Shared => libc::LOCK_SH,
         LockMode::Exclusive => libc::LOCK_EX,
@@ -60,6 +59,19 @@ fn lock_file(file: &std::fs::File, mode: LockMode, wait: LockWait) -> io::Result
         LockWait::Wait => 0,
         LockWait::NoWait => libc::LOCK_NB,
     };
+    flock(file, mode)
+}
+
+/// Release this open file description's reservation even when another
+/// descriptor still refers to it. The stable lock file stays in place.
+#[cfg(unix)]
+pub(crate) fn unlock(file: &std::fs::File) -> io::Result<()> {
+    flock(file, libc::LOCK_UN)
+}
+
+#[cfg(unix)]
+fn flock(file: &std::fs::File, mode: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
     loop {
         // SAFETY: The borrowed File keeps this descriptor open through the call.
         if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
