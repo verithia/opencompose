@@ -2085,6 +2085,8 @@ fn intel_vst3_insert_stream_matches_offline_and_rewind() {
 
 #[test]
 fn native_vst2_streaming_routes_the_typed_pair_and_the_auxiliary_return() {
+    oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
+        .expect("test application executor");
     let project = vst2_multi_output_project("test.fixture.vst2.multi");
     let pcm = first_streamed_plugin_test_frames(project, None);
     let (left, right) = (pcm[0], pcm[1]);
