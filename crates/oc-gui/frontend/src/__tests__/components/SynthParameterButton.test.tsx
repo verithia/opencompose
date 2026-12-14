@@ -178,6 +178,23 @@ describe("rotary pointer ownership", () => {
     } finally { window.removeEventListener("pointerup", parentRelease, true); }
   });
 
+  it("keeps the last held position across hover and secondary-only moves", () => {
+    const positions = vi.fn();
+    const f = fixture("Cutoff", { onDragStart: () => true, onDragPosition: positions });
+    pointer(f.trigger, "pointerdown", 9, 200);
+    pointer(window, "pointermove", 9, 50, { buttons: 0 });
+    expect(positions).not.toHaveBeenCalled();
+    pointer(window, "pointermove", 9, 120, { shiftKey: true });
+    pointer(window, "pointermove", 9, 10, { buttons: 2 });
+    pointer(window, "pointermove", 9, 104);
+    pointer(window, "pointermove", 9, 300, { buttons: 0 });
+    pointer(window, "pointerup", 9, 300);
+    expect(positions).toHaveBeenCalledTimes(2);
+    expect(positions.mock.calls[0][0]).toBeCloseTo(0.55);
+    expect(positions.mock.calls[1][0]).toBeCloseTo(0.65);
+    expect(f.popup.hidden).toBe(true);
+  });
+
   it("ignores another pointer and uses the captured origin with fine adjustment", () => {
     const positions = vi.fn();
     const cancel = vi.fn();

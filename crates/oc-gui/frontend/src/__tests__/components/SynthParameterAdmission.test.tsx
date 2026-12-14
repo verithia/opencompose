@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { synthPointer } from "../helpers/synthRange";
 import { OpenSynthEditor } from "../../components/OpenSynthEditor";
 import { store } from "../../stores/project";
 import { resetAutomationWriteForTests, setAutomationWriteArmed } from "../../stores/automationWrite";
@@ -80,8 +81,8 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); resetAutomationWriteForTests(); });
 
 describe("synth discrete parameter admission", () => {
-  it.each(["pointerup", "pointercancel"] as const)(
-    "previews a linked macro until %s and saves only on release", async event => {
+  it.each(["pointerup", "pointercancel", "lostpointercapture"] as const)(
+    "ignores hover before %s and saves the last held macro value only on release", async event => {
       current = { ...current, revision: current.revision + 1, project: { ...current.project,
         properties: { ...current.project.properties, control_links: [{
           name: "echo", source: { kind: "preset_macro", preset: "Lead", index: 8 },
@@ -92,20 +93,17 @@ describe("synth discrete parameter admission", () => {
       mount();
       fireEvent.click(screen.getByRole("button", { name: /open.*mod/i }));
       const knob = document.getElementById("open-synth-macro-8-button")!;
-      const pointer = (target: HTMLElement | Window, type: string, clientY: number) => {
-        const event = new MouseEvent(type, { bubbles: true, button: 0, clientY });
-        Object.defineProperty(event, "pointerId", { value: 7 });
-        fireEvent(target, event);
-      };
-      pointer(knob, "pointerdown", 100);
+      synthPointer(knob, "pointerdown", 7, 100);
       expect(calls("begin_preset_macro_preview")).toHaveLength(1);
-      pointer(window, "pointermove", 20);
+      synthPointer(window, "pointermove", 7, 20);
       await vi.waitFor(() => expect(calls("update_preset_macro_preview")).toHaveLength(1));
       expect(calls("update_preset_macro_preview")[0][1])
         .toMatchObject({ preset: "Lead", index: 8, value: 0.5, token: "macro-preview-1" });
       expect(calls("set_preset_param_owned")).toHaveLength(0);
-      pointer(window, event, 20);
+      synthPointer(window, "pointermove", 7, 140, { buttons: 0 });
+      synthPointer(event === "lostpointercapture" ? knob : window, event, 7, 140);
       await vi.waitFor(() => expect(calls("end_preset_macro_preview")).toHaveLength(1));
+      expect(calls("update_preset_macro_preview")).toHaveLength(1);
       const committed = event === "pointerup";
       expect(calls("end_preset_macro_preview")[0][1]).toMatchObject({ committed });
       expect(calls("set_preset_param_owned")).toHaveLength(committed ? 1 : 0);
