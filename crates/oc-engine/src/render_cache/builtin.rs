@@ -127,7 +127,7 @@ pub(super) fn render_builtin_tracks_parallel(
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
+            let run = crate::render_warnings::worker(|| {
                 loop {
                     if crate::render_cancel::stopped(cancel) {
                         break;
@@ -189,6 +189,7 @@ pub(super) fn render_builtin_tracks_parallel(
                     *results[index].lock().unwrap() = Some(rendered);
                 }
             });
+            scope.spawn(run);
         }
     });
 

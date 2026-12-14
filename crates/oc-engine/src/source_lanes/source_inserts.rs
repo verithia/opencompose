@@ -131,7 +131,7 @@ pub(crate) fn process_source_inserts(
             let queue = &queue;
             let stop = &stop;
             let options = &options;
-            handles.push(scope.spawn(move || {
+            let run = crate::render_warnings::worker(move || {
                 loop {
                     if stop.load(Ordering::Acquire) || crate::render_cancel::stopped(options.cancel)
                     {
@@ -155,7 +155,8 @@ pub(crate) fn process_source_inserts(
                         return Some(Failure { lane, error });
                     }
                 }
-            }));
+            });
+            handles.push(scope.spawn(run));
         }
         let mut failures = Vec::new();
         for handle in handles {

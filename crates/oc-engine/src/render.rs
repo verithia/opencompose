@@ -20,12 +20,15 @@ use serde::Serialize;
 use crate::analysis;
 use crate::dsp::AudioEffect;
 use crate::dsp::limiter::Limiter;
+mod contributions;
 #[path = "render/stem_publication.rs"]
 mod stem_publication;
 use crate::encode::{self, EncodeReport, EncodeSpec};
 use crate::graph::AudioGraph;
+pub use crate::graph::contributions::{Contribution, ContributionOwner, ContributionRender};
 use crate::interpret::{self, InterpretSettings};
 use crate::soundfont::SoundFontRenderer;
+pub use contributions::render_authored_contributions;
 use oc_host::clap_instance::ClapInstance;
 
 /// Request-owned configuration shared by mix, stem, and track-tap renders.
@@ -573,6 +576,24 @@ pub fn render_full_for_export_with_options(
     )
 }
 
+fn validate_export_bounds(
+    cache: &mut crate::render_cache::RenderCache,
+    options: &RenderOptions<'_>,
+) -> Result<(), crate::render_cancel::RenderError> {
+    use crate::render_cancel::RenderError;
+    if !options.output_gain_db.is_finite() || options.output_gain_db > 0.0 {
+        return Err(RenderError::Message(
+            "Per-track offline output gain must be finite and non-positive".into(),
+        ));
+    }
+    cache
+        .set_minimum_duration(options.minimum_duration_seconds)
+        .map_err(RenderError::Message)?;
+    cache
+        .set_pre_roll_seconds(options.pre_roll_seconds)
+        .map_err(RenderError::Message)
+}
+
 /// Render with a fresh cache carrying explicitly prepared external metadata.
 /// The caller supplies no prior render state. All standard render options are
 /// configured here, and `render_full` rebuilds the audio through the same path
@@ -587,32 +608,21 @@ pub fn render_full_for_export_with_options_and_cache(
     #[cfg(all(feature = "plugin-host", target_os = "macos", target_arch = "aarch64"))]
     let _bridge_scope =
         oc_host::vst2_bridge::BridgeScope::enter(oc_host::vst2_bridge::BridgeMode::Offline);
+    validate_export_bounds(&mut cache, &options)?;
     let RenderOptions {
         sample_rate,
         output_gain_db,
         resource_root,
-        minimum_duration_seconds,
-        pre_roll_seconds,
         cancel,
         progress,
         workers,
+        ..
     } = options;
     use crate::render_cancel::{CancelToken, RenderError};
 
-    if !output_gain_db.is_finite() || output_gain_db > 0.0 {
-        return Err(RenderError::Message(
-            "Per-track offline output gain must be finite and non-positive".into(),
-        ));
-    }
     cache.set_worker_options(workers);
     cache.set_pattern_previews(false);
-    cache
-        .set_minimum_duration(minimum_duration_seconds)
-        .map_err(RenderError::Message)?;
     cache.set_resource_root(resource_root.map(Path::to_path_buf));
-    cache
-        .set_pre_roll_seconds(pre_roll_seconds)
-        .map_err(RenderError::Message)?;
     if let Some(token) = &cancel {
         cache.set_cancel_token(token.clone());
     }

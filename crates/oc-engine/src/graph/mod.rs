@@ -19,6 +19,8 @@ use crate::touch;
 use oc_audio::{AudioProcessContext, AudioProcessInput, PluginTransport};
 use oc_dsl::ast::{Project, SoloMode};
 use oc_dsp::simd;
+#[cfg(feature = "plugin-host")]
+pub(crate) mod contributions;
 mod control_source;
 mod effect_automation;
 mod gain_automation;
@@ -629,6 +631,8 @@ struct EffectInputs<'a> {
 struct PreparedMixOptions<'a> {
     transport: Option<&'a PluginTransport>,
     stems: Option<&'a mut StemCapture>,
+    #[cfg(feature = "plugin-host")]
+    contributions: Option<&'a mut contributions::Capture>,
     aux_buffers: &'a HashMap<(usize, usize), Vec<f32>>,
     bus_workers: usize,
     /// Persistent workers for streaming blocks; offline passes use `bus_workers`.
@@ -3085,6 +3089,8 @@ impl AudioGraph {
             PreparedMixOptions {
                 transport: transport.as_ref(),
                 stems,
+                #[cfg(feature = "plugin-host")]
+                contributions: None,
                 aux_buffers,
                 bus_workers,
                 block_workers,
@@ -3097,6 +3103,66 @@ impl AudioGraph {
         output
     }
 
+    /// An authored export prepares its graph once. A fallback preparation
+    /// could change effect latency after assigning the contribution taps.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn mix_offline(
+        &mut self,
+        track_buffers: &mut [Vec<f32>],
+        transport: Option<PluginTransport>,
+        stems: Option<&mut StemCapture>,
+        aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
+        bus_workers: usize,
+        contributions: Option<&mut contributions::Capture>,
+    ) -> Result<Vec<f32>, PreparationError> {
+        let Some(capture) = contributions else {
+            return Ok(self.mix_processed_with_workers(
+                track_buffers,
+                transport,
+                stems,
+                aux_buffers,
+                bus_workers,
+            ));
+        };
+        let samples = track_buffers.iter().map(Vec::len).max().unwrap_or(0);
+        if samples == 0 {
+            return Ok(Vec::new());
+        }
+        let prepared = self
+            .prepared
+            .as_ref()
+            .ok_or(PreparationError::NotPrepared)?;
+        prepared.preflight(self, track_buffers, aux_buffers, samples)?;
+        // A missing port would silently drop its signal while the terminal
+        // sum still agreed with the resulting incomplete mix.
+        for (index, route) in self.routing.iter().enumerate() {
+            if !route.mute
+                && route.aux_sends.iter().any(|send| {
+                    aux_buffers
+                        .get(&(index, send.pair))
+                        .is_none_or(|pcm| pcm.len() != samples)
+                })
+            {
+                return Err(PreparationError::InvalidBuffer);
+            }
+        }
+        let mut prepared = self.prepared.take().ok_or(PreparationError::NotPrepared)?;
+        self.mix_prepared(
+            track_buffers,
+            PreparedMixOptions {
+                transport: transport.as_ref(),
+                stems,
+                contributions: Some(capture),
+                aux_buffers,
+                bus_workers,
+                block_workers: None,
+                samples,
+            },
+            &mut prepared,
+        );
+        Ok(prepared.master)
+    }
+
     fn mix_prepared(
         &mut self,
         track_buffers: &mut [Vec<f32>],
@@ -3106,6 +3172,8 @@ impl AudioGraph {
         let PreparedMixOptions {
             transport,
             mut stems,
+            #[cfg(feature = "plugin-host")]
+            mut contributions,
             aux_buffers,
             bus_workers,
             block_workers,
@@ -3278,6 +3346,19 @@ impl AudioGraph {
                     &mut prepared.send_buffer,
                     &mut bus.buffer,
                 );
+                #[cfg(feature = "plugin-host")]
+                if let Some(capture) = contributions.as_deref_mut() {
+                    capture.send(
+                        (i, send_index),
+                        if envelope.is_some() {
+                            &prepared.send_buffer
+                        } else {
+                            track_buf
+                        },
+                        send_pan_gains(send.pan, width),
+                        send.amount as f32,
+                    );
+                }
             }
 
             // Apply volume and pan
@@ -3337,6 +3418,19 @@ impl AudioGraph {
                     &mut prepared.send_buffer,
                     &mut bus.buffer,
                 );
+                #[cfg(feature = "plugin-host")]
+                if let Some(capture) = contributions.as_deref_mut() {
+                    capture.send(
+                        (i, send_index),
+                        if envelope.is_some() {
+                            &prepared.send_buffer
+                        } else {
+                            track_buf
+                        },
+                        send_pan_gains(send.pan, width),
+                        send.amount as f32,
+                    );
+                }
             }
 
             // Route pre-FX plugin auxiliary outputs. These bypass the track
@@ -3374,6 +3468,10 @@ impl AudioGraph {
             if route.direct_to_master {
                 if let Some(delay) = self.direct_delays.get_mut(i) {
                     delay.process(track_buf);
+                }
+                #[cfg(feature = "plugin-host")]
+                if let Some(capture) = contributions.as_deref_mut() {
+                    capture.direct(i, track_buf);
                 }
                 if let Some(capture) = stems.as_deref_mut() {
                     if capture.capture_master_inputs {
@@ -3446,7 +3544,7 @@ impl AudioGraph {
                     for chunk in sources.chunks_mut(group) {
                         let sidechain_taps = &prepared.taps;
                         let controls = &prepared.controls;
-                        let handle = scope.spawn(move || {
+                        let run = crate::render_warnings::worker(move || {
                             for (_, _, bus) in chunk.iter_mut() {
                                 let _chain_stage = crate::stage_log::stage("bus chain");
                                 bus.chain.process_with_lookup(
@@ -3461,6 +3559,7 @@ impl AudioGraph {
                                 bus.chain.end_processing();
                             }
                         });
+                        let handle = scope.spawn(run);
                         if service_main {
                             main_owned_handles.push(handle);
                         }
@@ -3522,6 +3621,8 @@ impl AudioGraph {
                             &mut prepared.routed,
                             &mut master_buf,
                             &mut stems,
+                            #[cfg(feature = "plugin-host")]
+                            contributions.as_deref_mut(),
                         );
                     }
                     self.bus_chains.insert(plan.name.clone(), source);
@@ -3571,12 +3672,18 @@ impl AudioGraph {
                         &mut prepared.routed,
                         &mut master_buf,
                         &mut stems,
+                        #[cfg(feature = "plugin-host")]
+                        contributions.as_deref_mut(),
                     );
                 }
             }
         }
 
         drop(bus_stage);
+        #[cfg(feature = "plugin-host")]
+        if let Some(capture) = contributions {
+            capture.verify(&master_buf);
+        }
         self.finish_master(&mut master_buf, prepared, transport, ramp_frames, stems);
         prepared.master = master_buf;
     }

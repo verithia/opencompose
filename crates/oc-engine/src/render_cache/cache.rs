@@ -529,6 +529,9 @@ impl RenderCache {
         let total_samples = usize::try_from(total_frames)
             .map_err(|_| "instrument tail render length exceeds platform size".to_string())?;
 
+        if let Some(capture) = &self.contributions {
+            capture.admit(total_samples)?;
+        }
         // Split events by source lane. Interpretation runs over the lane
         // project, so its track index is already a lane index.
         let mut events_by_track: Vec<Vec<&MidiEvent>> = vec![Vec::new(); num_lanes];
@@ -1303,6 +1306,24 @@ impl RenderCache {
             }
         }
 
+        if self.contributions.is_some() {
+            // Check each multi-output source before lane folding, latency
+            // alignment or tail padding can conceal a missing or short pair.
+            let expected = Some(total_samples * 2);
+            for &lane in clap_tracks.iter().chain(&vst2_tracks).chain(&vst3_tracks) {
+                if lane_buffers[lane].as_ref().map(Vec::len) != expected
+                    || self.aux_pairs[targets[lane]]
+                        .iter()
+                        .any(|&pair| lane_aux.get(&(lane, pair)).map(Vec::len) != expected)
+                {
+                    return Err(format!(
+                        "incomplete hosted output on track '{}'",
+                        lane_project.tracks[lane].name
+                    ));
+                }
+            }
+        }
+
         // Built-in synth tracks are independent; render them on all cores.
         let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
         if !builtin_tracks.is_empty() {
@@ -1736,6 +1757,14 @@ impl RenderCache {
             .map_err(|error| error.to_string())?;
         let mix_start = std::time::Instant::now();
         let layout = MixLayout::new(&graph, sample_rate, total_samples, &self.track_source_tails)?;
+        if let Some(capture) = &mut self.contributions {
+            capture.prepare(&mut graph, layout.render_total, layout.output_total)?;
+            let prepared =
+                MixLayout::new(&graph, sample_rate, total_samples, &self.track_source_tails)?;
+            if prepared.output_total != layout.output_total {
+                return Err("contribution tail changed during preparation".into());
+            }
+        }
         log::info!(
             target: "oc_engine::render_clock",
             "offline mix clock: timeline_start_frame={timeline_start} sample_rate={sample_rate} \
@@ -1845,11 +1874,12 @@ impl RenderCache {
                     }
                     let sample_rate = graph.sample_rate;
                     let transport = project_transport(project, timeline_start, sample_rate);
-                    handles.push(scope.spawn(move || {
+                    let run = crate::render_warnings::worker(move || {
                         chain.process_with_transport(buffer, sample_rate, Some(transport));
                         chain.end_processing();
                         (index, chain)
-                    }));
+                    });
+                    handles.push(scope.spawn(run));
                 }
                 for handle in handles {
                     while oc_host::clap_main::offline_main_is_active() && !handle.is_finished() {
@@ -1937,7 +1967,7 @@ impl RenderCache {
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
         }
-        let mut master_buf = graph.mix_processed_with_workers(
+        let mixed = graph.mix_offline(
             &mut track_bufs,
             Some(project_transport(
                 project,
@@ -1947,6 +1977,7 @@ impl RenderCache {
             stems.as_mut(),
             aux_buffers,
             worker_options.workers(),
+            self.contributions.as_deref_mut(),
         );
         for bus in graph.bus_chains.values_mut() {
             bus.chain.end_processing();
@@ -1958,6 +1989,10 @@ impl RenderCache {
             return Err(crate::render_cancel::cancelled());
         }
 
+        let mut master_buf = mixed.map_err(|error| error.to_string())?;
+        if let Some(capture) = &self.contributions {
+            capture.check()?;
+        }
         // A full pass is the only one that classifies the pan law; a window
         // inherits those widths so its result cannot depend on its own bounds.
         if selection.is_none() {

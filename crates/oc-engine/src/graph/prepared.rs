@@ -228,7 +228,13 @@ fn same_inputs(chain: &EffectChain, prepared: &[(Option<String>, Option<String>)
 
 impl PreparedGraph {
     pub(super) fn new(graph: &AudioGraph, max_samples: usize) -> Result<Self, PreparationError> {
-        let mut prepared = Self {
+        let mut prepared = Self::offline(graph, max_samples)?;
+        prepared.parallel = Some(super::parallel::ParallelPlan::new(graph, &prepared.buses));
+        Ok(prepared)
+    }
+
+    fn offline(graph: &AudioGraph, max_samples: usize) -> Result<Self, PreparationError> {
+        Ok(Self {
             max_samples,
             sample_rate: graph.sample_rate,
             master: sample_capacity(max_samples)?,
@@ -329,9 +335,7 @@ impl PreparedGraph {
             master_latency: graph.master_chain.latency_samples(),
             latency_invalidated: graph.latency_signature.is_empty(),
             parallel: None,
-        };
-        prepared.parallel = Some(super::parallel::ParallelPlan::new(graph, &prepared.buses));
-        Ok(prepared)
+        })
     }
 
     pub(super) fn preflight(
@@ -448,6 +452,22 @@ impl AudioGraph {
     /// Re-run after structural edits or an effect's reported latency changes.
     /// A sample-rate change requires rebuilding the graph's devices first.
     pub fn prepare(&mut self, max_frames: usize) -> Result<(), PreparationError> {
+        self.prepare_with(max_frames, PreparedGraph::new)
+    }
+
+    /// One-shot contribution passes run offline bus workers. Building the
+    /// unused streaming worker plan would reserve another full-length
+    /// scratch buffer for each bus with an incoming route.
+    #[cfg(feature = "plugin-host")]
+    pub(super) fn prepare_capture(&mut self, max_frames: usize) -> Result<(), PreparationError> {
+        self.prepare_with(max_frames, PreparedGraph::offline)
+    }
+
+    fn prepare_with(
+        &mut self,
+        max_frames: usize,
+        compile: fn(&Self, usize) -> Result<PreparedGraph, PreparationError>,
+    ) -> Result<(), PreparationError> {
         let max_samples = max_frames
             .checked_mul(2)
             .filter(|samples| *samples <= isize::MAX as usize / std::mem::size_of::<f32>())
@@ -490,7 +510,7 @@ impl AudioGraph {
             self.invalidate_latency_plan();
         }
         self.refresh_latency_compensation();
-        self.prepared = Some(PreparedGraph::new(self, max_samples)?);
+        self.prepared = Some(compile(self, max_samples)?);
         Ok(())
     }
 
@@ -583,6 +603,8 @@ impl AudioGraph {
             PreparedMixOptions {
                 transport,
                 stems: None,
+                #[cfg(feature = "plugin-host")]
+                contributions: None,
                 aux_buffers: aux,
                 bus_workers: 1,
                 block_workers: workers.filter(|workers| workers.parallelism() > 1),
@@ -629,14 +651,19 @@ impl AudioGraph {
         routed: &mut Vec<f32>,
         master: &mut [f32],
         stems: &mut Option<&mut StemCapture>,
+        #[cfg(feature = "plugin-host")] mut contributions: Option<&mut contributions::Capture>,
     ) {
-        for route in &plan.routes {
+        for (_index, route) in plan.routes.iter().enumerate() {
             routed.clear();
             routed.extend_from_slice(source);
             if let Some(delay) = self.bus_route_delays.get_mut(&route.delay_key) {
                 delay.process(routed);
             }
             if route.target == "master" {
+                #[cfg(feature = "plugin-host")]
+                if let Some(capture) = contributions.as_deref_mut() {
+                    capture.bus(&plan.name, _index, routed);
+                }
                 if let Some(capture) = stems.as_deref_mut() {
                     if capture.capture_master_inputs {
                         capture

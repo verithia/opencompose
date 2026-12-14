@@ -227,11 +227,12 @@ pub fn prepare_parallel_with_options<'a>(
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
+            let run = crate::render_warnings::worker(|| {
                 while let Some(preset) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
                     trim_db(preset);
                 }
             });
+            scope.spawn(run);
         }
     });
 }

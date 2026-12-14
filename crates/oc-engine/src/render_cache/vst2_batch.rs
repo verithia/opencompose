@@ -113,7 +113,7 @@ fn render_inner(
         for (index, group) in prepared.into_iter().enumerate() {
             let worker_stop = stop.clone();
             let first_failure = first_failure.clone();
-            workers.push(scope.spawn(move || {
+            let run = crate::render_warnings::worker(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     (group.render)(&worker_stop)
                 }))
@@ -128,7 +128,8 @@ fn render_inner(
                     worker_stop.cancel();
                 }
                 result
-            }));
+            });
+            workers.push(scope.spawn(run));
         }
         let mut results = Vec::with_capacity(workers.len());
         for worker in workers {
