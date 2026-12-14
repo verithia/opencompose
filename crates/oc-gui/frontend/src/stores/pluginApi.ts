@@ -345,6 +345,7 @@ export const localContentListing = () => invoke<LocalContentSummary>("local_cont
 /** Why the backend refused a folder change; matches `FolderErrorCode` in Rust. */
 export type FolderErrorCode =
   | "not_a_directory"
+  | "access_denied"
   | "already_searched"
   | "not_listed"
   | "too_many"
@@ -354,6 +355,7 @@ export type FolderErrorCode =
 
 const FOLDER_ERROR_CODES: readonly FolderErrorCode[] = [
   "not_a_directory",
+  "access_denied",
   "already_searched",
   "not_listed",
   "too_many",

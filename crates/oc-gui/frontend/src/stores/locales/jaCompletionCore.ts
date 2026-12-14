@@ -190,6 +190,7 @@ export const jaCompletionCore = {
   "folders.originHint.environment": "CLAP_PATH や VST3_PATH などの変数で指定されています。変更するには変数を変更してください。",
   "folders.originHint.hostSettings": "ほかの音楽アプリのプラグイン設定で指定されています。そのアプリで変更してください。",
   "folders.originHint.managed": "OpenCompose からインストールしたサウンドパックはここに保存されます。",
+  "folders.error.accessDenied": "アクセスが拒否されました。フォルダーのアクセス権を確認してから、もう一度追加してください。",
   "folders.error.notADirectory": "そのフォルダーは存在しません。",
   "folders.error.alreadySearched": "そのフォルダーはすでに検索対象です。",
   "folders.error.notListed": "そのフォルダーはもう一覧にありません。",

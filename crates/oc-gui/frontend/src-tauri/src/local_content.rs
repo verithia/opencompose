@@ -755,6 +755,8 @@ pub async fn local_content_scan(
 pub enum FolderErrorCode {
     /// The path does not exist or is not a folder.
     NotADirectory,
+    /// Access to the selected folder or its contents was denied.
+    AccessDenied,
     /// The folder is searched already.
     AlreadySearched,
     /// The folder is not one the user added.
@@ -782,11 +784,12 @@ impl From<oc_host::plugin_folders::FolderError> for FolderChangeError {
         use oc_host::plugin_folders::FolderError;
         let code = match &error {
             FolderError::NotADirectory(_) => FolderErrorCode::NotADirectory,
+            FolderError::AccessDenied(_) => FolderErrorCode::AccessDenied,
             FolderError::AlreadySearched(_) => FolderErrorCode::AlreadySearched,
             FolderError::NotListed(_) => FolderErrorCode::NotListed,
             FolderError::TooMany => FolderErrorCode::TooMany,
             FolderError::Invalid(_) => FolderErrorCode::Invalid,
-            FolderError::Io(_) => FolderErrorCode::Failed,
+            FolderError::Inspect(_) | FolderError::Io(_) => FolderErrorCode::Failed,
         };
         Self {
             code,
@@ -800,6 +803,7 @@ impl From<content_library::LibraryError> for FolderChangeError {
         use content_library::LibraryErrorKind;
         let code = match error.kind {
             LibraryErrorKind::NotFound => FolderErrorCode::NotADirectory,
+            LibraryErrorKind::AccessDenied => FolderErrorCode::AccessDenied,
             LibraryErrorKind::AlreadyRegistered => FolderErrorCode::AlreadySearched,
             LibraryErrorKind::NoInstruments | LibraryErrorKind::NoSounds => {
                 FolderErrorCode::NoSounds
@@ -1335,6 +1339,14 @@ mod tests {
     fn a_refused_folder_change_carries_a_stable_code() {
         use oc_host::plugin_folders::FolderError;
         let wire = |error: FolderChangeError| serde_json::to_value(error).unwrap()["code"].clone();
+        assert_eq!(
+            wire(FolderError::AccessDenied(PathBuf::from("/p")).into()),
+            "access_denied"
+        );
+        assert_eq!(
+            wire(FolderError::Inspect("timeout".into()).into()),
+            "failed"
+        );
         assert_eq!(wire(FolderError::TooMany.into()), "too_many");
         assert_eq!(
             wire(FolderError::AlreadySearched(PathBuf::from("/p")).into()),

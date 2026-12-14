@@ -432,6 +432,7 @@ export const zhHant = {
   "folders.originHint.environment": "由 CLAP_PATH 或 VST3_PATH 等變數指定。若要變更，請修改相應變數。",
   "folders.originHint.hostSettings": "在其他音樂軟體的外掛設定中指定。請在該軟體中變更。",
   "folders.originHint.managed": "從 OpenCompose 安裝的音色包儲存在這裡。",
+  "folders.error.accessDenied": "存取遭拒。請檢查資料夾權限，然後重新加入該資料夾。",
   "folders.error.notADirectory": "該資料夾不存在。",
   "folders.error.alreadySearched": "該資料夾已在搜尋範圍內。",
   "folders.error.notListed": "該資料夾已不在你的清單中。",

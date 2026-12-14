@@ -5,8 +5,8 @@
 //! Store's installed check and the first-run summary) reads it through
 //! [`folders`], so a folder added once is searched everywhere.
 
-use std::fmt;
 use std::path::{Path, PathBuf};
+use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +31,10 @@ struct FolderFile {
 pub enum FolderError {
     /// The path is not an existing directory.
     NotADirectory(PathBuf),
+    /// Permission to inspect the selected directory was denied.
+    AccessDenied(PathBuf),
+    /// Inspecting the selected directory failed for another reason.
+    Inspect(String),
     /// The folder is already searched, either as a user or a standard folder.
     AlreadySearched(PathBuf),
     /// The folder is not in the user's list.
@@ -48,11 +52,12 @@ impl FolderError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotADirectory(_) => "not_a_directory",
+            Self::AccessDenied(_) => "access_denied",
             Self::AlreadySearched(_) => "already_searched",
             Self::NotListed(_) => "not_listed",
             Self::TooMany => "too_many",
             Self::Invalid(_) => "invalid",
-            Self::Io(_) => "io",
+            Self::Inspect(_) | Self::Io(_) => "io",
         }
     }
 }
@@ -61,6 +66,12 @@ impl fmt::Display for FolderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotADirectory(path) => write!(f, "'{}' is not a folder", path.display()),
+            Self::AccessDenied(path) => {
+                write!(f, "permission denied inspecting '{}'", path.display())
+            }
+            Self::Inspect(reason) => {
+                write!(f, "cannot inspect the selected plugin folder: {reason}")
+            }
             Self::AlreadySearched(path) => {
                 write!(f, "'{}' is already searched for plugins", path.display())
             }
@@ -157,11 +168,28 @@ fn same_folder(left: &Path, right: &Path) -> bool {
 }
 
 fn add_to(file: &Path, folder: &Path, standard: &[PathBuf]) -> Result<Vec<PathBuf>, FolderError> {
-    let folder = folder
-        .canonicalize()
-        .ok()
-        .filter(|path| path.is_dir())
-        .ok_or_else(|| FolderError::NotADirectory(folder.to_path_buf()))?;
+    add_with(file, folder, standard, |folder| {
+        let path = folder.canonicalize()?;
+        if !std::fs::metadata(&path)?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(path)
+    })
+}
+
+fn add_with(
+    file: &Path,
+    folder: &Path,
+    standard: &[PathBuf],
+    resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
+) -> Result<Vec<PathBuf>, FolderError> {
+    let folder = resolve(folder).map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied => FolderError::AccessDenied(folder.to_path_buf()),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            FolderError::NotADirectory(folder.to_path_buf())
+        }
+        _ => FolderError::Inspect(error.to_string()),
+    })?;
     let mut folders = load(file)?;
     if folders
         .iter()
@@ -227,6 +255,26 @@ mod tests {
     fn a_missing_file_is_an_empty_list() {
         let scratch = Scratch::new("missing");
         assert_eq!(load(&scratch.file()), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_denied_plugin_folder_can_be_added_again_without_losing_the_list() {
+        let scratch = Scratch::new("denied");
+        let file = scratch.file();
+        let existing = scratch.dir("Existing");
+        add_to(&file, &existing, &[]).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let chosen = scratch.dir("Chosen");
+        for (kind, code) in [
+            (io::ErrorKind::PermissionDenied, "access_denied"),
+            (io::ErrorKind::NotFound, "not_a_directory"),
+            (io::ErrorKind::TimedOut, "io"),
+        ] {
+            let error = add_with(&file, &chosen, &[], |_| Err(kind.into())).unwrap_err();
+            assert_eq!(error.code(), code);
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+        assert_eq!(add_to(&file, &chosen, &[]).unwrap(), vec![existing, chosen]);
     }
 
     #[test]
