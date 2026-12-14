@@ -5188,11 +5188,26 @@ fn an_expired_preroll_releases_a_note_that_started_before_the_cursor() {
 #[test]
 fn a_loop_seam_read_is_always_one_published_pair() {
     use super::*;
+    use std::sync::mpsc;
+
     let pair = Arc::new(AtomicPair::new());
     pair.store(Some(LoopRegion { start: 0, end: 1 }));
+    // Confirm a distinct publication before the uninterrupted stress run.
+    // Dropping either endpoint releases its peer if the other thread panics.
+    let checkpoint = LoopRegion {
+        start: 40_002,
+        end: 40_003,
+    };
+    let (published, ready) = mpsc::channel();
+    let (resume, held) = mpsc::channel();
     let writer = {
         let pair = Arc::clone(&pair);
         std::thread::spawn(move || {
+            pair.store(Some(checkpoint));
+            published.send(()).unwrap();
+            if held.recv().is_err() {
+                return;
+            }
             for index in 1..=20_000_u64 {
                 pair.store(Some(LoopRegion {
                     start: index * 2,
@@ -5201,7 +5216,9 @@ fn a_loop_seam_read_is_always_one_published_pair() {
             }
         })
     };
-    let mut reads = 0;
+    ready.recv().unwrap();
+    assert_eq!(pair.load(), Some(checkpoint));
+    resume.send(()).unwrap();
     while !writer.is_finished() {
         if let Some(region) = pair.load() {
             assert_eq!(
@@ -5210,11 +5227,9 @@ fn a_loop_seam_read_is_always_one_published_pair() {
                 "a torn pair was read: {region:?}"
             );
             assert_eq!(region.start % 2, 0, "a torn pair was read: {region:?}");
-            reads += 1;
         }
     }
     writer.join().unwrap();
-    assert!(reads > 0, "the reader saw a published pair");
     assert_eq!(
         pair.load(),
         Some(LoopRegion {
