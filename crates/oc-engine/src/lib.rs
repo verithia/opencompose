@@ -69,6 +69,8 @@ pub mod block_workers;
 mod channel_plan;
 pub mod clip_lane;
 mod clip_pcm;
+#[cfg(feature = "plugin-host")]
+pub mod clip_preview;
 pub mod control_link;
 pub mod derived_cache;
 /// Engine DSP building blocks.

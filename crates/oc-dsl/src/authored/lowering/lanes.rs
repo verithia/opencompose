@@ -309,7 +309,11 @@ pub(super) fn project(
     plan: &mut Schedule,
     output: &mut score::Project,
     nodes: &mixer::Nodes,
+    preview: Option<&projection::Scope<'_>>,
 ) -> Result<()> {
+    let (input, mut horizon) = preview.map_or((input, Rational::zero()), |scope| {
+        (scope.original, scope.omitted_end)
+    });
     let local = input
         .definitions()
         .filter_map(|c| match &c.content {
@@ -343,13 +347,15 @@ pub(super) fn project(
     // Direct callers of lower() need not have validated the document.
     // Check references, effect selectors and point domains before treating
     // an absent receiver as dormant. Do this at most once per lowering.
+    // A resolved preview has already validated the original document,
+    // including the receivers omitted from its disposable mixer graph.
     let valid = std::cell::LazyCell::new(|| {
-        input
-            .validate()
-            .iter()
-            .all(|finding| finding.severity() != validation::Severity::Error)
+        preview.is_some()
+            || input
+                .validate()
+                .iter()
+                .all(|finding| finding.severity() != validation::Severity::Error)
     });
-    let mut horizon = Rational::zero();
     for pass in &plan.occurrences {
         horizon = horizon.max(pass.window.end);
         let ClipContent::Automation(c) = &pass.clip.content else {

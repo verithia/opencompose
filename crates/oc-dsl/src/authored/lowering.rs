@@ -306,7 +306,9 @@ impl<'a> Instance<'a> {
 pub mod contributions;
 mod ownership;
 mod patch;
+mod projection;
 mod score_adapter;
+pub use projection::{PreviewLowerError, ResolvedPreview};
 
 mod mixer;
 

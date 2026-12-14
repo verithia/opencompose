@@ -12,7 +12,7 @@ impl Project {
     }
     /// Keep disconnected voices when a consumer reads the source performance.
     pub fn lower_for(&self, purpose: ScorePurpose) -> Result<score::Project> {
-        self.project_score(purpose, None, None)
+        self.project_score(purpose, None, None, None)
     }
     /// Keep the complete source performance and record its authored owners
     /// alongside the score. Validation precedes publication of either part.
@@ -22,6 +22,7 @@ impl Project {
             ScorePurpose::FullPerformance,
             None,
             Some(&mut contributions),
+            None,
         )?;
         Ok(ExportScore {
             score,
@@ -30,15 +31,22 @@ impl Project {
     }
     /// Supply a prepared receiver zone when the host allocates MPE notes.
     pub fn lower_with_mpe(&self, mpe: Option<score::MpeConfig>) -> Result<score::Project> {
-        self.project_score(ScorePurpose::Playback, mpe, None)
+        self.project_score(ScorePurpose::Playback, mpe, None, None)
     }
-    fn project_score(
+    pub(super) fn project_score(
         &self,
         purpose: ScorePurpose,
         mpe: Option<score::MpeConfig>,
         mut contributions: Option<&mut ContributionMap>,
+        preview: Option<&projection::Scope<'_>>,
     ) -> Result<score::Project> {
         let mut plan = self.schedule_for(contributions.as_deref_mut())?;
+        if let Some(scope) = preview {
+            // A detector can retain just one instrument in a clip. Other
+            // parts need neither a device nor an insert processing stage.
+            plan.instances
+                .retain(|_, i| !scope.excluded.contains(&i.instrument.id));
+        }
         let mut output = score::Project {
             name: self.name.clone(),
             ocp_version: self.version.clone(),
@@ -111,7 +119,7 @@ impl Project {
             purpose,
             contributions,
         )?;
-        lanes::project(self, &mut plan, &mut output, &nodes)?;
+        lanes::project(self, &mut plan, &mut output, &nodes, preview)?;
         for (i, instance) in plan.instances.values().enumerate() {
             ownership::check(&output.tracks[i], &output.presets[i], instance, mpe)?;
         }
