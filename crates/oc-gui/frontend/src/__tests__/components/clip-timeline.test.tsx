@@ -144,6 +144,7 @@ it("blocks late placement drags, old menu actions and the picker shortcut during
   pointer(window, "up", 90);
   expect(store.selectedPlacementId()).toBe(6);
   expect(edits()).toEqual([]);
+  invokeMock.mockResolvedValueOnce({ ...snapshot, document_start: 1 });
   finish();
   await waitFor(() => expect(root.container.querySelector(".clip-arrangement")).not.toHaveAttribute("aria-busy", "true"));
   fireEvent.keyDown(placement(6), { key: "F10", shiftKey: true });

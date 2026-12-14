@@ -90,7 +90,7 @@ impl Rig {
         self.with_check(body, &|_| true)
     }
 
-    fn with_check(&self, mut body: Value, ready: &dyn Fn(execution::Version) -> bool) -> Value {
+    fn with_check(&self, mut body: Value, ready: &dyn Fn(permit::Preflight) -> bool) -> Value {
         if body.get("binding").is_none()
             && !matches!(body["action"].as_str(), Some("discover" | "ready"))
         {
@@ -125,7 +125,7 @@ impl Rig {
     fn client<'a>(
         &'a self,
         dispatch: &'a dyn Fn(ToolId, &Value, &str) -> Result<Value>,
-        ready: &'a dyn Fn(execution::Version) -> bool,
+        ready: &'a dyn Fn(permit::Preflight) -> bool,
         notify: &'a dyn Fn(Value) -> bool,
     ) -> Client<'a> {
         Client {

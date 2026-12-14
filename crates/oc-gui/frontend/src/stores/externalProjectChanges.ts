@@ -12,11 +12,19 @@ const setTerminalAttached = (attached: boolean) =>
   setAttachedGeneration(attached ? store.documentIdentity().generation : undefined);
 
 type Check = TerminalEditStamp & { reply: string };
-type Grant = { generation: number; request: Check; released?: TerminalEditStamp; retry?: boolean };
+
+// Undefined is still awaiting a decision. Null confirms the vote has
+// retired without a known version, so it always needs a project read.
+type Grant = { request: Check; released?: TerminalEditStamp | null; retry?: boolean };
 
 // A granted write survives listener and panel remounts. Only a replacement
 // document or its own completion can retire it, never another client's reply.
 const [grant, setGrant] = createSignal<Grant>();
+
+function validStamp(s: Partial<TerminalEditStamp>): s is TerminalEditStamp {
+  return [s.document_start, s.content_epoch, s.revision].every(n =>
+    n !== undefined && Number.isSafeInteger(n) && n >= 0);
+}
 
 // A same-revision inverse advances only the content epoch.
 function reached(snapshot: Partial<TerminalEditStamp>, end: TerminalEditStamp) {
@@ -25,31 +33,45 @@ function reached(snapshot: Partial<TerminalEditStamp>, end: TerminalEditStamp) {
     snapshot.content_epoch !== undefined && snapshot.content_epoch >= end.content_epoch;
 }
 
+function covers(snapshot: TerminalEditStamp, floor: TerminalEditStamp) {
+  return reached(snapshot, floor) ||
+    (snapshot.document_start !== floor.document_start && snapshot.document_start > floor.revision &&
+      snapshot.document_start <= snapshot.revision);
+}
+
 function current() {
   const owner = grant();
-  if (!owner || owner.generation !== store.documentIdentity().generation) return;
-  if (owner.released && reached(store.clockTarget(), owner.released)) return;
+  if (!owner) return;
+  // A full remount creates a fresh UI generation even for the same document.
+  const live = store.clockTarget();
+  if (live.document_start !== owner.request.document_start) return;
+  if (!store.documentLoadPending && owner.released && reached(live, owner.released)) return;
   return owner;
 }
 export const terminalEditing = () => !!current();
 export const terminalRefreshNeeded = () => !!current()?.retry;
 
 async function refresh(owner: Grant) {
+  const generation = store.documentIdentity().generation;
   try {
     const snapshot = await getProject();
     if (current() !== owner) return;
-    if (snapshot.transaction_id == null && snapshot.document_start === owner.request.document_start &&
-        reached(snapshot, owner.released ?? owner.request)) {
-      store.applyExternalSnapshot(snapshot);
+    const floor = owner.released ?? owner.request;
+    // A newer installation starts at its installation revision. It may
+    // have won after the check and missed the listener. A local Open
+    // still owns its own installation and any pending draft decision.
+    const live = store.clockTarget();
+    if (!store.documentLoadPending && live.generation === generation && snapshot.transaction_id == null &&
+        validStamp(snapshot) && validStamp(live) && covers(snapshot, floor) && covers(snapshot, live)) {
+      const replaces = snapshot.document_start !== live.document_start;
+      store.applyExternalSnapshot(snapshot, replaces);
       if (current() !== owner) return;
-      // If the answer itself failed in transit, only a fresh read can
-      // establish a base. Never replay the mutation or grant.
-      if (!owner.released && !store.documentLoadPending) {
-        const live = store.clockTarget();
-        if (live.revision === snapshot.revision && live.content_epoch === snapshot.content_epoch) {
-          setGrant(undefined);
-          return;
-        }
+      // A matching no-op read has no publication event.
+      const now = store.clockTarget();
+      if (now.document_start === snapshot.document_start && now.revision === snapshot.revision &&
+          now.content_epoch === snapshot.content_epoch && store.dslSource() === snapshot.dsl_source) {
+        setGrant(undefined);
+        return;
       }
     }
   } catch (error) {
@@ -58,12 +80,35 @@ async function refresh(owner: Grant) {
   if (current() === owner) setGrant({ ...owner, retry: true });
 }
 
+async function vote(owner: Grant, accept: boolean): Promise<void> {
+  let released: TerminalEditStamp | null;
+  try {
+    released = await terminalEditAnswer(owner.request.reply, accept);
+  } catch (error) {
+    log.warn("project", String(error));
+    if (current() !== owner) return;
+    // An IPC failure may precede the writer taking its lock. A refusal
+    // with the same nonce joins the writer or retires its pending vote.
+    // Never retry a yes, or read the project before this fence completes.
+    if (accept) return vote(owner, false);
+    setGrant({ ...owner, retry: true });
+    return;
+  }
+  if (current() !== owner) return;
+  const completed = { ...owner, released };
+  setGrant(completed);
+  if (current() === completed) await refresh(completed);
+  if (!accept && store.clockTarget().document_start === owner.request.document_start)
+    store.setError(i18n.t("status.terminalUnknown"));
+}
+
 export function retryTerminalRefresh() {
   const owner = current();
   if (!owner?.retry) return;
   const checking = { ...owner, retry: false };
   setGrant(checking);
-  void refresh(checking);
+  if (checking.released === undefined) void vote(checking, false);
+  else void refresh(checking);
 }
 
 async function answer(request: Check, ready: boolean) {
@@ -72,9 +117,7 @@ async function answer(request: Check, ready: boolean) {
   const pending = current();
   if (pending?.request.reply === reply) return;
   const live = store.clockTarget();
-  const valid = [request.document_start, request.content_epoch, request.revision]
-    .every(n => Number.isSafeInteger(n) && n >= 0);
-  const accept = ready && !pending && valid && live.document_start === request.document_start &&
+  const accept = ready && !pending && validStamp(request) && live.document_start === request.document_start &&
     live.content_epoch === request.content_epoch && store.acceptsTerminalEdit(request.revision);
   if (!accept) {
     try { await terminalEditAnswer(reply, false); }
@@ -83,22 +126,9 @@ async function answer(request: Check, ready: boolean) {
   }
 
   // Disable the authored surfaces synchronously, before acknowledging.
-  const owner = { generation: live.generation, request };
+  const owner = { request };
   setGrant(owner);
-  setTerminalAttached(true);
-  let released: TerminalEditStamp | null | undefined;
-  try { released = await terminalEditAnswer(reply, true); }
-  catch (error) { log.warn("project", String(error)); }
-  if (current() !== owner) return;
-  if (released === null) {
-    setGrant(undefined);
-    return;
-  }
-  const completed = { ...owner, released };
-  setGrant(completed);
-  if (current() === completed) await refresh(completed);
-  if (!released && store.documentIdentity().generation === live.generation)
-    store.setError(i18n.t("status.terminalUnknown"));
+  await vote(owner, true);
 }
 
 export interface ExternalProjectChange {
@@ -165,7 +195,8 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
     stopWatchingDocument();
     alive = false;
     pending = undefined;
-    setTerminalAttached(false);
+    // Reinstalling listeners is not a detach. Only the attachment event,
+    // a path change or a replacement may change the badge.
     unlisten?.();
     for (const listener of terminal) void listener.then(release => release(), () => {});
   };

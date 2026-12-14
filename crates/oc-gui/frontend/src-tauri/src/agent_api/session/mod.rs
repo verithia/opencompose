@@ -435,7 +435,7 @@ struct Client<'a> {
     state: &'a AppState,
     requests: &'a Requests,
     dispatch: &'a dyn Fn(crate::tool_registry::ToolId, &Value, &str) -> Result<Value>,
-    ready: &'a dyn Fn(execution::Version) -> bool,
+    ready: &'a dyn Fn(permit::Preflight) -> bool,
     notify: &'a dyn Fn(Value) -> bool,
 }
 
@@ -686,8 +686,8 @@ pub(crate) async fn terminal_edit_answer(
     if window.label() != "main" {
         return None;
     }
-    let released = window.try_state::<Host>()?.desktop.answer(&reply, accept)?;
-    released.await.ok()
+    let mut released = window.try_state::<Host>()?.desktop.answer(&reply, accept)?;
+    released.wait().await
 }
 
 pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
@@ -711,9 +711,9 @@ pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
             )
             .map_err(|_| Error::ToolFailed)
         },
-        ready: &|version| {
+        ready: &|check| {
             host.standalone()
-                || permit.ask(version, std::time::Duration::from_secs(3), |check| {
+                || permit.ask(check, std::time::Duration::from_secs(3), |check| {
                     app.emit_to("main", "terminal_edit_check", check).is_ok()
                 })
         },

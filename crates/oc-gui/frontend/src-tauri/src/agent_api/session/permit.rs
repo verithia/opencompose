@@ -3,10 +3,19 @@
 use super::{AppState, execution::Version, make_token};
 use std::{
     cell::{Cell, OnceCell},
-    sync::{Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::sync::watch;
+
+pub(super) struct Preflight {
+    pub(super) version: Version,
+    pub(super) cancel: Arc<AtomicBool>,
+}
 
 #[derive(Clone, serde::Serialize)]
 pub(super) struct Check<'a> {
@@ -15,28 +24,45 @@ pub(super) struct Check<'a> {
     pub(super) reply: &'a str,
 }
 
+type Release = watch::Sender<Option<Version>>;
+
+pub(super) struct Completion(watch::Receiver<Option<Version>>);
+
+impl Completion {
+    pub(super) async fn wait(&mut self) -> Option<Version> {
+        self.0.changed().await.ok()?;
+        *self.0.borrow()
+    }
+}
+
 struct Pending {
     reply: String,
     deadline: Instant,
-    answer: Option<mpsc::Sender<oneshot::Sender<Version>>>,
+    answer: Option<mpsc::Sender<Release>>,
+    completion: Option<Release>,
 }
 
 #[derive(Default)]
 pub(super) struct Slot(Mutex<Option<Pending>>);
 
 impl Slot {
-    /// A refusal drops the only sender, waking the listener immediately.
-    /// A matching answer consumes its right to reply before the async wait.
-    pub(super) fn answer(&self, reply: &str, accept: bool) -> Option<oneshot::Receiver<Version>> {
-        let mut slot = self.0.lock().ok()?;
+    /// Only the first vote can admit a writer. IPC may retry after losing
+    /// its response. Even a recovery refusal must join an existing approval,
+    /// including after the preflight deadline, or it could unlock a live edit.
+    pub(super) fn answer(&self, reply: &str, accept: bool) -> Option<Completion> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let pending = slot.as_mut().filter(|p| p.reply == reply)?;
+        if let Some(release) = &pending.completion {
+            return Some(Completion(release.subscribe()));
+        }
         let answer = pending.answer.take()?;
         if !accept || Instant::now() >= pending.deadline {
             return None;
         }
-        let (release, wait) = oneshot::channel();
-        answer.send(release).ok()?;
-        Some(wait)
+        let (release, wait) = watch::channel(None);
+        answer.send(release.clone()).ok()?;
+        pending.completion = Some(release);
+        Some(Completion(wait))
     }
 
     pub(super) fn cancel_pending(&self) {
@@ -52,7 +78,7 @@ pub(super) struct Scope<'a> {
     slot: &'a Slot,
     state: &'a AppState,
     reply: OnceCell<String>,
-    release: Cell<Option<oneshot::Sender<Version>>>,
+    release: Cell<Option<Release>>,
 }
 
 impl<'a> Scope<'a> {
@@ -67,7 +93,7 @@ impl<'a> Scope<'a> {
 
     pub(super) fn ask(
         &self,
-        version: Version,
+        check: Preflight,
         timeout: Duration,
         notify: impl FnOnce(Check<'_>) -> bool,
     ) -> bool {
@@ -88,18 +114,26 @@ impl<'a> Scope<'a> {
                 reply: reply.clone(),
                 deadline,
                 answer: Some(answer),
+                completion: None,
             });
         }
-        if !notify(Check {
-            version,
-            reply: &reply,
-        }) {
+        // A cancel just before registration found no pending sender to
+        // drop. Check the same job's bit after registration, without taking
+        // the service lock. Later cancellations can wake the receiver.
+        if check.cancel.load(Ordering::Acquire)
+            || !notify(Check {
+                version: check.version,
+                reply: &reply,
+            })
+        {
             return false;
         }
         let Ok(release) = vote.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         else {
             return false;
         };
+        // With no caller left at preflight, fail closed. Once admitted,
+        // subscriber loss cannot end the reservation or cancel the writer.
         if release.is_closed() || Instant::now() >= deadline {
             return false;
         }
@@ -124,7 +158,9 @@ impl Drop for Scope<'_> {
             }
         }
         if let Some((send, version)) = released {
-            let _ = send.send(version);
+            // Remove the slot before sending. Every subscriber therefore
+            // observes the change, even when it first polls after release.
+            let _ = send.send(Some(version));
         }
     }
 }

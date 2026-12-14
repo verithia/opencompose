@@ -861,7 +861,7 @@ describe("terminal admission", () => {
     const check = await desktop();
     const release = delayAnswer();
     check("a");
-    expect(terminalAttached()).toBe(true);
+    expect(terminalAttached()).toBe(false);
     expect(terminalEditing()).toBe(true);
     check("a");
     check("b");
@@ -935,15 +935,120 @@ describe("terminal admission", () => {
     expect(terminalRefreshNeeded()).toBe(false);
   });
 
-  it("refreshes and warns without retrying a grant if its reply is lost", async () => {
+  it("reads after a duplicate yes gets null and keeps a stale or failed read locked", async () => {
     const check = await desktop();
-    invokeMock.mockRejectedValueOnce(new Error("disconnected")).mockResolvedValueOnce(next);
+    invokeMock.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("offline"));
+    check("a");
+    await vi.waitFor(() => expect(terminalRefreshNeeded()).toBe(true));
+    expect(terminalAttached()).toBe(false);
+    invokeMock.mockResolvedValueOnce({ ...doc, content_epoch: 3 });
+    retryTerminalRefresh();
+    await vi.waitFor(() => expect(terminalRefreshNeeded()).toBe(true));
+    expect(terminalEditing()).toBe(true);
+    invokeMock.mockResolvedValueOnce(next);
+    retryTerminalRefresh();
+    await vi.waitFor(() => expect(terminalEditing()).toBe(false));
+    expect(store.dslSource()).toBe(next.dsl_source);
+    expect(calls("get_project")).toHaveLength(3);
+    expect(answers()).toEqual([{ reply: token("a"), accept: true }]);
+  });
+
+  it("joins a lost reply with a refusal before reading the committed result", async () => {
+    const check = await desktop();
+    invokeMock.mockRejectedValueOnce(new Error("disconnected"));
+    const fence = delayAnswer();
     check("c");
+    await vi.waitFor(() => expect(answers()).toHaveLength(2));
+    expect(answers()).toEqual([true, false].map(accept => ({ reply: token("c"), accept })));
+    expect(calls("get_project")).toHaveLength(0);
+    expect(terminalEditing()).toBe(true);
+    expect(terminalAttached()).toBe(false);
+    invokeMock.mockResolvedValueOnce(next);
+    fence(next);
     await vi.waitFor(() => expect(store.error()).toMatch(/terminal reply/i));
     expect(terminalEditing()).toBe(false);
     expect(store.dslSource()).toBe(next.dsl_source);
     expect(calls("get_project")).toHaveLength(1);
-    expect(answers()).toHaveLength(1);
+  });
+
+  it("retries the refusal before reading if both replies failed, without resending yes", async () => {
+    const check = await desktop();
+    invokeMock.mockRejectedValueOnce(new Error("disconnected")).mockRejectedValueOnce(new Error("offline"));
+    check("e");
+    await vi.waitFor(() => expect(terminalRefreshNeeded()).toBe(true));
+    expect(calls("get_project")).toHaveLength(0);
+    const fence = delayAnswer();
+    retryTerminalRefresh();
+    retryTerminalRefresh();
+    expect(terminalEditing()).toBe(true);
+    expect(calls("get_project")).toHaveLength(0);
+    expect(answers()).toEqual([true, false, false].map(accept => ({ reply: token("e"), accept })));
+    invokeMock.mockResolvedValueOnce(doc);
+    fence(null);
+    await vi.waitFor(() => expect(terminalEditing()).toBe(false));
+    expect(calls("get_project")).toHaveLength(1);
+    expect(terminalAttached()).toBe(false);
+  });
+
+  const replacement = { ...doc, document_start: 12, revision: 12, content_epoch: 1,
+    dsl_source: "opened", file_path: "/music/new.ocp" };
+
+  it("recovers a later installation missed by the listener and preserves a late source draft", async () => {
+    const check = await desktop();
+    const release = delayAnswer();
+    check("a");
+    store.editDraft("unfinished");
+    invokeMock.mockResolvedValueOnce(next);
+    release(replacement);
+    await vi.waitFor(() => expect(terminalRefreshNeeded()).toBe(true));
+    expect(store.dslSource()).toBe(doc.dsl_source);
+    invokeMock.mockResolvedValueOnce(replacement);
+    retryTerminalRefresh();
+    await vi.waitFor(() => expect(terminalEditing()).toBe(false));
+    expect(store.filePath()).toBe(replacement.file_path);
+    expect(store.dslSource()).toBe("opened");
+    expect(store.dslDraft()?.source).toBe("unfinished");
+    expect(store.staleDraft()).toBe(true);
+    expect(terminalAttached()).toBe(false);
+    store.editDraft(store.dslSource());
+  });
+
+  it("never replaces an in-progress Open with a delayed terminal read", async () => {
+    const check = await desktop();
+    invokeMock.mockResolvedValueOnce(null);
+    const read = delayAnswer();
+    check("a");
+    await vi.waitFor(() => expect(calls("get_project")).toHaveLength(1));
+    const opened = delayAnswer();
+    const opening = store.openFile("/music/local.ocp", "score");
+    await vi.waitFor(() => expect(calls("open_file")).toHaveLength(1));
+    read(replacement);
+    await Promise.resolve();
+    expect(store.filePath()).toBe(doc.file_path);
+    expect(terminalEditing()).toBe(true);
+    opened({ ...replacement, document_start: 14, revision: 14, file_path: "/music/local.ocp" });
+    await opening;
+    expect(store.filePath()).toBe("/music/local.ocp");
+    expect(terminalEditing()).toBe(false);
+  });
+
+  it("holds a writer across a full same-document remount until its reply", async () => {
+    const check = await desktop();
+    const release = delayAnswer();
+    check("a");
+    stop!();
+    listenMock.mockClear();
+    invokeMock.mockResolvedValueOnce(doc);
+    const startup = store.initProject();
+    await mount(startup);
+    await startup;
+    expect(terminalEditing()).toBe(true);
+    expect(terminalAttached()).toBe(false);
+    invokeMock.mockResolvedValueOnce(next);
+    release(next);
+    await vi.waitFor(() => expect(terminalEditing()).toBe(false));
+    expect(store.dslSource()).toBe(next.dsl_source);
+    expect(terminalAttached()).toBe(false);
   });
 
   it("reconciles an inverse at unchanged revision without a new undo entry", async () => {
@@ -961,18 +1066,35 @@ describe("terminal admission", () => {
     const check = await desktop();
     const old = delayAnswer();
     check("a");
-    invokeMock.mockResolvedValueOnce(doc);
+    invokeMock.mockResolvedValueOnce(replacement);
     await store.initProject();
     expect(terminalEditing()).toBe(false);
     const live = delayAnswer();
-    check("b");
+    check("b", replacement);
     old(next);
     await Promise.resolve();
     expect(terminalEditing()).toBe(true);
-    live(null);
+    live(replacement);
     await vi.waitFor(() => expect(terminalEditing()).toBe(false));
-    expect(store.dslSource()).toBe(doc.dsl_source);
+    expect(store.dslSource()).toBe(replacement.dsl_source);
     expect(calls("get_project")).toHaveLength(1);
+  });
+
+  it("preserves the badge across listener remounts and never relights it for a stale vote", async () => {
+    const check = await desktop();
+    const attach = () => listenMock.mock.calls.find(([name]) => name === "terminal_attachment")![1];
+    attach()({ payload: true });
+    const release = delayAnswer();
+    check("a");
+    stop!();
+    listenMock.mockClear();
+    await mount();
+    expect(terminalAttached()).toBe(true);
+    attach()({ payload: false });
+    invokeMock.mockResolvedValueOnce(doc);
+    release(null);
+    await vi.waitFor(() => expect(terminalEditing()).toBe(false));
+    expect(terminalAttached()).toBe(false);
   });
 
   it("keeps a grant through listener replacement and permits a retry on cancellation", async () => {
@@ -986,10 +1108,10 @@ describe("terminal admission", () => {
     release(doc);
     await vi.waitFor(() => expect(terminalEditing()).toBe(false));
     const retry = listenMock.mock.calls.find(([name]) => name === "terminal_edit_check")![1];
-    invokeMock.mockResolvedValueOnce(null);
+    invokeMock.mockResolvedValueOnce(null).mockResolvedValueOnce(doc);
     retry({ payload: { ...stamp, reply: token("b") } });
     expect(answers().at(-1)).toEqual({ reply: token("b"), accept: true });
     await vi.waitFor(() => expect(terminalEditing()).toBe(false));
-    expect(calls("get_project")).toHaveLength(0);
+    expect(calls("get_project")).toHaveLength(1);
   });
 });

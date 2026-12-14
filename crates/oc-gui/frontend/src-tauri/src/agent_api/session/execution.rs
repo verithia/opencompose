@@ -295,7 +295,10 @@ impl Client<'_> {
         let audition = first == ToolId::AuditionRange;
         let owner = state::terminal_owner(&binding.session);
         if edit {
-            let ready = (self.ready)(version);
+            let ready = (self.ready)(super::permit::Preflight {
+                version,
+                cancel: self.checkpoint(0, false)?,
+            });
             self.checkpoint(0, false)?;
             if !ready {
                 return Err(Error::PendingDraft);
