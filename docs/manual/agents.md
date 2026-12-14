@@ -69,6 +69,10 @@ means the source can be saved but the current mix cannot be rendered.
 An external agent selects the clip reader with `clips: true` on `project_new`
 or `project_open`. Ask it to inspect `project_get`, extract the clip, validate
 the proposed change and compare the same listening window before and after.
+To silence one placement including all its repeats without changing other uses, use `clip_operation`
+with `action: "mute"`, the current `placement_id` and `expected_revision`.
+Use `"unmute"` to clear that flag. Track mute still applies.
+
 To change only one occurrence, have it call `clip_operation` with
 `action: "make_unique"` on that placement first. A steering message starts a
 new undo group for the next edits in the same turn.

@@ -270,7 +270,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
         // project
         arguments::tool::<crate::agent_tools::clips::ClipOperation>(
-            "In a clip workspace, move a placement or make its clip unique. Use expected_revision and placement_id from project_get. Move takes track_id and start, make_unique takes name. Refresh target IDs after editing.",
+            "In a clip workspace, move, mute or unmute one placement or make its clip unique. Use expected_revision and placement_id from project_get. Move takes track_id and start, make_unique takes name, mute and unmute take no other action fields. Refresh target IDs after editing.",
         ),
         arguments::tool::<crate::agent_tools::project_query::GetArgs>(
             "Inspect revision, owners and track count. Clip projects expose authored.project, typed targets and authored.playback_gap. Read exact source with project_dsl.",

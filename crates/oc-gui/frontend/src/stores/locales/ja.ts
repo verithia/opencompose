@@ -1560,6 +1560,8 @@ export const ja = {
   "ai.step.notes": "アシスタントのメモ",
   "ai.step.failures": "呼び出し失敗 · {failed}/{count}",
   "ai.activity.moveClip": "クリップ #{id} を移動",
+  "ai.activity.muteClip": "配置 #{id} をミュート",
+  "ai.activity.unmuteClip": "配置 #{id} のミュートを解除",
   "ai.activity.uniqueClip": "クリップ #{id} を独立したコピーにする",
   "ai.activity.playbackGap": "再生できません",
   "ai.activity.valid": "検証に合格",

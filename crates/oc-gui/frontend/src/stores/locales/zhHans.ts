@@ -2803,6 +2803,8 @@ export const zhHans = {
   "ai.step.notes": "助手说明",
   "ai.step.failures": "调用失败 · {failed}/{count}",
   "ai.activity.moveClip": "移动片段 #{id}",
+  "ai.activity.muteClip": "静音片段实例 #{id}",
+  "ai.activity.unmuteClip": "取消片段实例 #{id} 的静音",
   "ai.activity.uniqueClip": "将片段 #{id} 设为独立副本",
   "ai.activity.playbackGap": "暂时无法播放",
   "ai.activity.valid": "验证通过",

@@ -136,6 +136,11 @@ archive settings for note analysis. The `content_libraries` and
 only. They skip directory scans, alternate catalogs, SoundFont inspection
 and index lookup. Use the desktop for those tasks.
 
+A successful edit can leave a valid clip document that cannot play. In that
+case the receipt includes `playback_gap_code` for the final revision. Read
+`project_get` for details. The code does not describe intermediate batch
+steps. Absence of a gap does not guarantee that media or plug-ins are available.
+
 ## Attach to an open desktop
 
 Launch the desktop with `OPENCOMPOSE_SESSION_ATTACH=1` in its environment.
