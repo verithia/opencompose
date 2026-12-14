@@ -383,6 +383,18 @@ impl Client<'_> {
         } else {
             Value::Array(results)
         };
+        // Report only the final authored state. An intermediate edit can make
+        // an owner unavailable until the next call in the same batch.
+        let playback_gap_code = edit
+            .then(|| {
+                inner
+                    .authored
+                    .as_ref()?
+                    .playback_gap
+                    .as_ref()
+                    .map(|gap| gap.code.clone())
+            })
+            .flatten();
         let changed = edit && inner.revision != revision;
         let current = inner.revision;
         let epoch = inner.content_epoch;
@@ -393,7 +405,12 @@ impl Client<'_> {
                 warning = Some(Error::SaveFailed);
             }
         }
-        let notification = changed
+        // A clip batch can return to its original text and IDs with a new
+        // epoch. The desktop still needs the committed base for its next edit.
+        // No save, undo entry or activity record belongs to this refresh.
+        let refresh_base =
+            edit && !self.host.standalone() && inner.authored.is_some() && epoch != version.epoch;
+        let notification = (changed || refresh_base)
             .then(|| {
                 super::super::external_project_notification(&inner, first.name(), &owner, &result)
             })
@@ -422,9 +439,11 @@ impl Client<'_> {
                 result = Value::Null;
             }
         }
-        Ok(
-            json!({"ok":warning.is_none(),"code":warning,"revision":current,"content_epoch":epoch,
-            "changed":changed,"ui_synced":synchronized,"result":result}),
-        )
+        let mut receipt = json!({"ok":warning.is_none(),"code":warning,"revision":current,"content_epoch":epoch,
+            "changed":changed,"ui_synced":synchronized,"result":result});
+        if let Some(code) = playback_gap_code {
+            receipt["playback_gap_code"] = Value::String(code);
+        }
+        Ok(receipt)
     }
 }

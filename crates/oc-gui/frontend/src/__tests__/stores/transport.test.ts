@@ -181,7 +181,7 @@ describe("transport polling", () => {
     });
     const pending = kind === "solo" ? store.previewTrack(0) : store.previewPreset("Old");
     await Promise.resolve();
-    await store.openFile("/other/replacement.ocp");
+    await store.openFile("/other/replacement.ocp", "score");
     finish(kind === "solo" ? TRANSPORT_PLAYING() : undefined);
     await pending;
     await vi.advanceTimersByTimeAsync(200);
@@ -215,7 +215,7 @@ describe("transport polling", () => {
     });
     const pending = store.previewPreset("Old");
     await Promise.resolve();
-    await store.openFile("/missing.ocp");
+    await store.openFile("/missing.ocp", "score");
     failPreview(new Error("Obsolete preview error"));
     await pending;
     expect(store.error()).toBe("File unavailable");
@@ -234,7 +234,7 @@ describe("transport polling", () => {
     });
     await store.previewPreset("Old");
     await vi.advanceTimersByTimeAsync(50);
-    await store.newProjectAt("/songs/Fresh.ocp");
+    await store.newProjectAt("/songs/Fresh.ocp", "score");
     finish({ ...TRANSPORT_STOPPED(), audition: { preset: "Old", status: "error", error: "Old error" } });
     await Promise.resolve();
     expect(store.project.name).toBe("Fresh");
@@ -269,7 +269,7 @@ describe("transport polling", () => {
       return TRANSPORT_STOPPED();
     });
     const read = store.initProject();
-    await store.openFile("/newer.ocp");
+    await store.openFile("/newer.ocp", "score");
     finish(makeSnapshot({ name: "Stale" }));
     await read;
     expect(store.project.name).toBe("Newer");
@@ -347,7 +347,7 @@ describe("transport polling", () => {
         }
         return TRANSPORT_STOPPED();
       });
-      await store.openFile("/tmp/long.ocp");
+      await store.openFile("/tmp/long.ocp", "score");
       await store.play();
       expect(store.transport().duration_seconds).toBe(118.5);
       await vi.advanceTimersByTimeAsync(200);
@@ -1411,7 +1411,7 @@ describe("streamed A/B readout", () => {
     await store.compareFactoryPatches(candidate("A"), candidate("B"));
     await vi.advanceTimersByTimeAsync(200);
     if (action === "stop") await store.stop();
-    else if (action === "project") await store.newProjectAt("/songs/Fresh.ocp");
+    else if (action === "project") await store.newProjectAt("/songs/Fresh.ocp", "score");
     else await store.previewPreset("Other");
     finish(pair(false));
     await Promise.resolve(); await Promise.resolve();

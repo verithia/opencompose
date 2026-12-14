@@ -28,12 +28,12 @@ npm ci
 npm run tauri dev -- --release
 ```
 
-In the workspace chooser, select **Create starter sketch**, choose a new file
-name and press **Space** to play. The starter uses built-in instruments.
+In the workspace chooser, select **Open project file** to open a clip example
+or **New project** to start an empty clip project. For a score with built-in
+instruments, choose **Create starter sketch (score)**, enter a new file name
+and press **Space** to play. Use **Open score project** to reopen it.
 
-The desktop editor and the command line currently read different project
-formats with the same `.ocp` extension. Use the CLI for the repository
-examples. From the repository root, build it and render the
+From the repository root, build the CLI and render the
 [OpenSynth showcase](examples/opensynth_showcase.ocp).
 
 ```sh

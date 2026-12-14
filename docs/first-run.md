@@ -17,8 +17,7 @@ on this device, separately from the first-run marker.
 ## Play the same clip twice
 
 Choose **Copy example** on **Put a clip on a track** or copy the text below.
-Leave setup, choose **New clip project** on the start screen or under
-**More file actions**, and choose a new file. Open **DSL**, replace the
+Leave setup, choose **New project** on the start screen and choose a new file. Open **DSL**, replace the
 blank project's text and choose **Apply**.
 
 ```ocp
@@ -42,11 +41,13 @@ The preset `piano` uses program 0 of the bundled SoundFont. The instrument
 1. Change `F4` to `G4` in the clip and choose **Apply**. Both plays change.
 2. In **Placement**, select **Piano / reply**. Enter `3:1` in **New position**
    and choose **Move**. The first placement stays at bar 1. Bar 2 is silent.
-3. Play from the start and save the file. Use **Open clip project** to
+3. Play from the start and save the file. Use **Open project file** to
    reopen it. A pending text edit must be applied or reverted before a move.
 
-Ordinary **New project** and **Open project file** use the score editor.
-There you can open **Clips**, **Piano Roll**, **Presets** and **Mixer** in
+The desktop opens `.ocp` files as clip projects by default, including
+files opened from the operating system or passed at launch. To work with
+a score, choose **New score project** or **Open score project**.
+In a score you can open **Clips**, **Piano Roll**, **Presets** and **Mixer** in
 the bottom panel. The guide shows your current shortcuts. In a clip project,
 use **DSL** and its placement controls for these edits.
 
@@ -63,9 +64,10 @@ controls the compressor without mixing the kick into the bass.
 
 ## Find local sounds
 
-The desktop can refresh a missing or stale plugin inventory at launch.
-Browsing lessons starts no scan. **Scan this computer** waits for any
-inventory refresh and searches sound folders. If the inventory was still
+Startup uses the last saved plugin list and this build’s built-in sounds.
+**Scan this computer** checks for plugin changes and searches sound folders.
+This can request access to Documents, external drives or network locations.
+Skip the scan to keep using the current list. If the inventory was still
 updating when the counts were taken, choose **Update counts**.
 
 If the scan reports a timeout or denied access in a sound folder, the
@@ -79,7 +81,7 @@ Expand a list and scroll within it to see plugins, instruments or folders.
 Unreadable plugins carry a warning. Instruments include SoundFonts, SFZ and
 sampler files. Samples have a count only. If a resource is missing, reconnect
 its drive or use **Add plugin folder…** or **Add sound folder…**. Adding a
-folder starts a scan. **Scan again** checks every plugin, including those
+folder refreshes an existing scan. **Scan again** checks every plugin, including those
 quarantined by an earlier scan.
 
 ## Choose optional downloads
@@ -99,7 +101,7 @@ Choose **Install later** to continue offline.
 
 Inspect the size, licence and publisher before choosing **Install**. Some
 plugins open a vendor installer. Sound packs show download, verification and
-extraction progress. A successful local installation starts another scan.
+extraction progress. A successful local installation refreshes any existing scan results.
 **Skip setup** leaves a download running. Use **Cancel** on its card or in the
 editor notice and check the outcome.
 
@@ -120,9 +122,10 @@ original ending again.
 
 A terminal client can run project tools without a model. Follow
 [Run session tools from a terminal](terminal-sessions.md) to prepare matching
-builds and an isolated profile. Use `ocp session start` with `--clips` for a
-saved clip project. Leave off `--allow-edits` for read-only access. With edit
-access, the windowless host saves permitted edits to that project.
+builds and an isolated profile. `ocp session start` opens a saved clip project
+by default. Add `--score` for a score. Omit `--allow-edits` for read-only
+access. With edit access, the windowless host saves permitted edits to that
+project.
 
 To use the open document instead, launch the desktop with
 `OPENCOMPOSE_SESSION_ATTACH=1` and open a saved project in its workspace.

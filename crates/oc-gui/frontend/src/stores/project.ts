@@ -101,8 +101,10 @@ const {
   undoState,
   historyView,
   historyNotice,
+  refreshVisibleHistory,
   refreshUndoState,
   refreshHistory,
+  refreshAfterPrune,
   loadOlderHistory,
   watchHistory,
   undo,
@@ -110,7 +112,8 @@ const {
   restoreUndoLevel,
   clearUndoHistory,
 } = createUndoStore(applySnapshot, setError,
-  () => `${projectLoadEpoch}:${documentLoadPending ?? "ready"}:${appliedRevision}`);
+  () => `${projectLoadEpoch}:${loadingDocument() ? documentLoadPending : "ready"}:${documentIdentity().generation}:${documentRevision()}`,
+  () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null);
 
 const {
   loop,
@@ -204,6 +207,11 @@ let patchLoadSeq = 0;
 let trackPresetSeq = 0;
 
 const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
+// A dock change can unmount the editor. Keep only the local identities,
+// never a reference to its old document or to a rendered track.
+const [selectedClipPart, setSelectedClipPart] = createSignal<{
+  clip: number; placement: number; part: number; name: string; output?: string;
+}>();
 const [selectedTrackIndex, setSelectedTrackIndex] = createSignal<number | null>(null);
 const [selectedPresetNameValue, setSelectedPresetName] = createSignal<string | null>(null);
 const selectedPresetName = () => {
@@ -266,6 +274,7 @@ const [documentIdentity, setDocumentIdentity] = createSignal<DocumentIdentity>({
  * flag behind for the next ordinary edit.
  */
 let documentLoadPending: number | null = null;
+const [loadingDocument, setLoadingDocument] = createSignal(false);
 /** Every snapshot admitted, so a save can tell whether an edit raced its write. */
 let snapshotEpoch = 0;
 /**
@@ -278,6 +287,7 @@ let snapshotEpoch = 0;
  */
 let appliedRevision = -1;
 let appliedSaveEpoch = 0;
+const [appliedContentEpoch, setAppliedContentEpoch] = createSignal<number>();
 let documentStart: number | undefined;
 const [parameterTargetStamp, setParameterTargetStamp] = createSignal<import("../types/project").ParameterTargetStamp | null>(null);
 
@@ -289,6 +299,7 @@ let discardOnLoad: DslDraft | null = null;
 function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): void {
   discardOnLoad = discard;
   documentLoadPending = loadEpoch;
+  setLoadingDocument(true);
 }
 
 // A published save still belongs to this document if an overlapping Open
@@ -296,7 +307,7 @@ function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): 
 const pendingSaveReplies: Array<() => void> = [];
 // Only the newest edit can own the surviving document after a failed load.
 // Keep its origin with that snapshot so a newer rewrite cannot inherit it.
-type SnapshotOrigin = "placementEdit";
+type SnapshotOrigin = "placementEdit" | "clipClock";
 let editDuringLoad: { snapshot: ProjectSnapshot; origin?: SnapshotOrigin } | null = null;
 // An external Save As can follow native installation before the Open reply.
 // Only that installation may claim the newer path and any subsequent edits.
@@ -306,6 +317,7 @@ function finishDocumentLoad(): void {
   documentLoadPending = null;
   editDuringLoad = null;
   savesDuringLoad.clear();
+  setLoadingDocument(false);
   for (const resume of pendingSaveReplies.splice(0)) resume();
 }
 
@@ -333,6 +345,7 @@ async function cancelDocumentLoad(loadEpoch: number, reconcile = true): Promise<
   finishDocumentLoad();
   discardOnLoad = null;
   if (edit) applyWithUndo(edit.snapshot, edit.origin);
+  else refreshVisibleHistory();
 }
 
 function rememberEdit(snap: ProjectSnapshot, origin?: SnapshotOrigin): void {
@@ -424,6 +437,10 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     rekeyStoredLoop(filePath(), snap.file_path);
   }
   appliedSaveEpoch = snap.save_epoch ?? (replacing ? 0 : appliedSaveEpoch);
+  // A late local reply must not discard an inverse edit that has already
+  // refreshed the current clip document without changing its revision.
+  const sameClip = !replacing && snap.authored && authored() && snap.transaction_id == null
+    && revision === appliedRevision && snap.dsl_source === dslSource();
   appliedRevision = replacing ? revision : Math.max(appliedRevision, revision);
   setParameterTargetStamp(typeof snap.parameter_target_stamp === "string" && snap.parameter_target_stamp.length > 0
     ? snap.parameter_target_stamp : null);
@@ -437,6 +454,8 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   // Publish the clock and authored rows together. A new meter may reject
   // positions that belong to the previous document.
   batch(() => {
+    setAppliedContentEpoch(previous => sameClip && previous !== undefined && snap.content_epoch !== undefined
+      ? Math.max(previous, snap.content_epoch) : snap.content_epoch);
     setProject(snap.project);
     // The store merges top-level keys, so a list the backend omits when it is
     // empty would survive from the previous project. Clear those two explicitly.
@@ -452,10 +471,13 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     const tracks = snap.authored?.project.tracks ?? [];
     const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
     if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
+      setSelectedClipPart(undefined);
       setSelectedPlacementId(firstPlacement);
-    } else if (origin !== "placementEdit" && snap.dsl_source !== dslSource()) {
+    } else if (origin !== "placementEdit" && origin !== "clipClock" && snap.dsl_source !== dslSource()) {
+      setSelectedClipPart(undefined);
       setSelectedPlacementId(null);
     } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
+      setSelectedClipPart(undefined);
       setSelectedPlacementId(firstPlacement);
     }
     if (replacing || snap.file_path !== filePath()) resetPeaks();
@@ -471,6 +493,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   snapshotEpoch += 1;
   // A replacement, unlike an edit, invalidates every index-based local pick.
   noteDocument(snap);
+  refreshVisibleHistory();
   clampTrackPicks(snap.project.tracks.length);
   adoptArrangementDuration(snap.duration_seconds);
   if (snap.settled_transport) adoptSettledTransport(snap.settled_transport);
@@ -498,7 +521,19 @@ function applyExternalSnapshot(snap: ProjectSnapshot, replacesDocument = false):
   }
   const published = !replacesDocument && documentStart !== undefined && snap.document_start === documentStart
     && (snap.save_epoch ?? 0) > appliedSaveEpoch;
-  if (!published && snap.revision === appliedRevision) return false;
+  if (!published && snap.revision === appliedRevision) {
+    // A committed inverse keeps the document, source, IDs and undo stack.
+    // A later Save As can reach the desktop first without a snapshot.
+    // Advance only the edit stamp, never restore an old path or dirty flag.
+    if (replacesDocument || !authored() || !snap.authored || snap.transaction_id != null
+        || documentStart === undefined || snap.document_start !== documentStart
+        || snap.save_epoch === undefined || !Number.isSafeInteger(snap.save_epoch) || snap.save_epoch < 0
+        || (snap.save_epoch === appliedSaveEpoch && snap.file_path !== filePath())
+        || snap.dsl_source !== dslSource() || snap.content_epoch === undefined
+        || !Number.isSafeInteger(snap.content_epoch) || snap.content_epoch <= (appliedContentEpoch() ?? -1)) return false;
+    setAppliedContentEpoch(snap.content_epoch);
+    return true;
+  }
   if (!replacesDocument && !published && snap.file_path !== filePath()) return false;
   if (documentLoadPending !== null) {
     if (!replacesDocument) rememberEdit(snap);
@@ -674,14 +709,17 @@ async function moveProject(to: string): Promise<boolean> {
   }
 }
 
+export type ProjectReader = "clip" | "score";
+
 /**
  * Create the named project at `path` in one command.
  *
  * The name and the directory are part of the document before it is written, so
  * the workspace's New has no rename and no second save to sequence.
  */
-async function newProjectAt(path: string, template?: "starter"): Promise<boolean> {
-  return installNewProject(() => api.newProjectAt(path, template));
+async function newProjectAt(path: string, template: ProjectReader | "starter" = "clip"): Promise<boolean> {
+  if (template === "clip") return clipProject(path, true);
+  return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined));
 }
 
 function clipProject(path: string, create: boolean) {
@@ -723,17 +761,18 @@ async function setProjectName(name: string): Promise<boolean> {
   } catch (e) { setError(String(e)); return false; }
 }
 
-async function openFile(path: string) {
+async function openFile(path: string, reader: ProjectReader = "clip"): Promise<boolean> {
+  if (reader === "clip") return clipProject(path, false);
   const expected = Math.max(0, appliedRevision);
   const loadEpoch = await prepareProjectReplacement();
-  if (loadEpoch !== projectLoadEpoch) return;
+  if (loadEpoch !== projectLoadEpoch) return false;
   setLoading(true);
   invalidatePluginPanelCache();
   try {
     const started = performance.now();
     const snap = await api.openFile(path, expected);
     const fetched = performance.now();
-    if (loadEpoch !== projectLoadEpoch) return;
+    if (loadEpoch !== projectLoadEpoch) return false;
     applySnapshot(snap, loadEpoch);
     const applied = performance.now();
     log.info(
@@ -747,11 +786,13 @@ async function openFile(path: string) {
     setBlockSelection([]);
     setClipClipboard(null);
     void recoveryStore.checkAfterLoad();
+    return true;
   } catch (e) {
     // A refused open leaves the current document in place, so the next edit is
     // an edit and not a load.
     await cancelDocumentLoad(loadEpoch);
     if (loadEpoch === projectLoadEpoch) setError(projectError(e));
+    return false;
   }
   finally { if (loadEpoch === projectLoadEpoch) setLoading(false); }
 }
@@ -915,6 +956,14 @@ function movePlacement(placement: number, track: number, start: string, expected
 
 function makePlacementUnique(placement: number, name: string, expected: number) {
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
+}
+
+async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>) {
+  const contentEpoch = appliedContentEpoch();
+  if (documentStart === undefined || contentEpoch === undefined) return false;
+  const base = { document_start: documentStart, revision: expected,
+    content_epoch: contentEpoch, save_epoch: appliedSaveEpoch };
+  return placementEdit(expected, () => submit(base));
 }
 
 async function placementEdit(expected: number, submit: () => Promise<ProjectSnapshot>) {
@@ -1099,22 +1148,77 @@ async function extendPhraseRange(trackIndex: number, phraseIndex: number, endBar
   } catch (e) { setError(String(e)); }
 }
 
-async function setTempo(tempo: number) {
-  try {
-    const snap = await api.setTempo(tempo);
-    applyWithUndo(snap);
-  } catch (e) { setError(String(e)); }
+/** Capture the document when editing starts, before blur or popover submit. */
+function clockTarget() {
+  return {
+    generation: documentIdentity().generation, revision: documentRevision(), clips: !!authored(),
+    document_start: documentStart, content_epoch: appliedContentEpoch(), save_epoch: appliedSaveEpoch,
+  };
 }
 
-async function setTimeSignature(numerator: number, denominator: number) {
+type ClockTarget = ReturnType<typeof clockTarget>;
+
+function clockReadOnly(kind: api.ClockEdit["kind"]): string | null {
+  if (!authored()) return null;
+  if (dslDraft()) return i18n.t("toolbar.clockDraft");
+  if (documentStart === undefined || appliedContentEpoch() === undefined || projectLoading()) {
+    return i18n.t("toolbar.clockStale");
+  }
+  const p = project.properties;
+  const first = p.tempo_map?.[0];
+  const mapped = kind === "meter" ? p.time_sig_map?.[0]?.position.bar === 1
+    : first && first.position.bar === 1 && first.position.beat === 1 && first.position.subdivision === 0
+      && !first.offset_quarters;
+  return mapped ? i18n.t("toolbar.clockMapped") : null;
+}
+
+async function changeClock(edit: api.ClockEdit, target: ClockTarget) {
+  const current = () => target.generation === documentIdentity().generation && documentLoadPending === null;
+  const unchanged = () => target.revision === documentRevision() && target.clips === !!authored()
+    && target.content_epoch === appliedContentEpoch() && target.save_epoch === appliedSaveEpoch
+    && target.document_start === documentStart;
+  if (!current()) return;
+  if (!unchanged()) {
+    setError(i18n.t("toolbar.clockStale"));
+    return;
+  }
+  const reason = clockReadOnly(edit.kind);
+  if (reason) { setError(reason); return; }
   try {
-    const snap = await api.setTimeSignature(numerator, denominator);
-    applyWithUndo(snap);
-  } catch (e) { setError(String(e)); }
+    let snap: ProjectSnapshot;
+    if (target.clips) {
+      const { document_start, revision, content_epoch, save_epoch } = target;
+      if (document_start === undefined || content_epoch === undefined) return;
+      snap = await api.clipClock({ document_start, revision, content_epoch, save_epoch, edit });
+    } else {
+      snap = edit.kind === "tempo" ? await api.setTempo(edit.tempo)
+        : await api.setTimeSignature(edit.numerator, edit.denominator);
+    }
+    if (target.generation === documentIdentity().generation) applyWithUndo(snap, target.clips ? "clipClock" : undefined);
+  } catch (error) {
+    if (!current() || !unchanged()) return;
+    if (!target.clips) { setError(String(error)); return; }
+    const issue = error as { code?: string; message?: string } | null;
+    setError(issue?.code === "mapped" ? i18n.t("toolbar.clockMapped")
+      : issue?.code === "stale" ? i18n.t("toolbar.clockStale")
+      : i18n.t("toolbar.clockRefused") + " " + (issue?.message ?? String(error)));
+  }
+}
+
+function setTempo(tempo: number, target = clockTarget()) {
+  return changeClock({ kind: "tempo", tempo }, target);
+}
+
+function setTimeSignature(numerator: number, denominator: number, target = clockTarget()) {
+  return changeClock({ kind: "meter", numerator, denominator }, target);
 }
 
 /** Persist a whole map as one undo entry; an empty map reverts to project BPM. */
 async function setTempoMap(points: TempoPoint[]): Promise<boolean> {
+  if (authored()) {
+    setError(i18n.t("tempoLane.clipSource"));
+    return false;
+  }
   try {
     const snap = await api.setTempoMap(points);
     applyWithUndo(snap);
@@ -1126,6 +1230,10 @@ async function setTempoMap(points: TempoPoint[]): Promise<boolean> {
 }
 
 async function setTimeSigMap(points: TimeSigPoint[]): Promise<boolean> {
+  if (authored()) {
+    setError(i18n.t("tempoLane.clipSource"));
+    return false;
+  }
   try {
     const snap = await api.setTimeSigMap(points);
     applyWithUndo(snap);
@@ -2026,7 +2134,7 @@ export const store = {
   documentIdentity,
   parameterRequestOwner,
   parameterTargetStamp,
-  get documentLoadPending() { return documentLoadPending !== null; },
+  get documentLoadPending() { return loadingDocument(); },
   get projectRevision() { return appliedRevision; },
   buildFloor,
   dirty,
@@ -2051,6 +2159,7 @@ export const store = {
   selectedTrack,
   selectedPresetName,
   selectedPlacementId,
+  selectedClipPart,
   selectedPatternName,
   selectedPattern,
   editorSelection,
@@ -2068,10 +2177,9 @@ export const store = {
   initProject,
   initStartupProject,
   newProjectAt,
-  newClipProject: (path: string) => clipProject(path, true),
-  openClipFile: (path: string) => clipProject(path, false),
   movePlacement,
   makePlacementUnique,
+  scopedEdit,
   moveProject,
   setProjectName,
   openFile,
@@ -2102,6 +2210,7 @@ export const store = {
   redo,
   restoreUndoLevel,
   refreshHistory,
+  refreshAfterPrune,
   refreshUndoState,
   loadOlderHistory,
   watchHistory,
@@ -2113,6 +2222,8 @@ export const store = {
   applyMidiImportSnapshot,
   renameTrack,
   extendPhraseRange,
+  clockReadOnly,
+  clockTarget,
   setTempo,
   setTempoMap,
   setPictureClock,
@@ -2244,6 +2355,7 @@ export const store = {
   restoreFromRecovery,
   setSelectedTrackIndex,
   setSelectedPlacementId,
+  setSelectedClipPart,
   setSelectedPresetName,
   setSelectedPatternName,
   setEditorSelection,

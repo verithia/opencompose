@@ -478,6 +478,9 @@ pub struct Harmony {
 #[serde(deny_unknown_fields)]
 pub struct AutomationClip {
     pub target: Address,
+    /// Convert interpolated numeric input to the effect parameter's native unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_mapping: Option<crate::ast::AutomationValueMapping>,
     pub step: StepMode,
     pub smoothing: Option<ExactDecimal>,
     pub hold: bool,
@@ -697,11 +700,14 @@ pub struct LinkTarget {
 }
 
 mod lengths;
+mod mapping;
 pub use lengths::LengthSpellings;
 mod resolve;
 pub use resolve::*;
+mod clock_edit;
 mod read;
 mod syntax;
+pub use clock_edit::ClockEdit;
 pub use read::{EditSession, parse, parse_bytes, parse_document, parse_with_limits};
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
@@ -740,6 +746,7 @@ mod window;
 pub use window::WindowError;
 pub mod lowering;
 pub mod ops;
+pub mod preview;
 pub mod validation;
 /// Combined source warning and semantic diagnostic budget per document.
 pub const MAX_DIAGNOSTICS: usize = 4096;

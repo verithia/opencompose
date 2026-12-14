@@ -749,6 +749,10 @@ describe("first-run onboarding", () => {
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("plugin_folder_remove", { path: "/Volumes/Studio/Plugins" }),
     );
+    const scan = await screen.findByRole("button", { name: "Scan this computer" });
+    expect(invokeMock.mock.calls.filter(([command]) => command === "local_content_scan")).toHaveLength(2);
+    expect(screen.queryByText("VST3 2 · CLAP 1 · LV2 2")).toBeNull();
+    fireEvent.click(scan);
     expect(await screen.findByText("VST3 2 · CLAP 1")).toBeInTheDocument();
   });
 

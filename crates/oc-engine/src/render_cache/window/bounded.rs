@@ -5,6 +5,13 @@ use std::fmt::Write;
 const AUDIO_BUDGET: usize = 128 * 1024 * 1024;
 const PROJECT_TEXT_BUDGET: usize = 1024 * 1024;
 
+/// A cache owns at most one partial timeline. Both forms share every
+/// invalidation point, including capture changes and failed renders.
+pub(in crate::render_cache) enum BoundedRange {
+    Rendered(Box<BoundedPrefix>),
+    Sampler(Box<sampler::SamplerPrefix>),
+}
+
 pub(in crate::render_cache) struct BoundedPrefix {
     project: Project,
     source: Box<RenderCache>,
@@ -19,12 +26,22 @@ pub(in crate::render_cache) struct BoundedPrefix {
 
 /// Limit metadata before taking its typed, exact-equality snapshot. Debug text
 /// only limits admission size; it never identifies a project or a cache hit.
-struct MetadataBudget(usize);
+pub(super) struct MetadataBudget(pub(super) usize);
 impl std::fmt::Write for MetadataBudget {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
         self.0 = self.0.checked_sub(text.len()).ok_or(std::fmt::Error)?;
         Ok(())
     }
+}
+
+/// Position equality allows a canonical round trip in *default* meter.
+/// The wire shape also retains the actual expressions and subdivisions,
+/// which can resolve differently under another meter or lane PPQ. Keep the
+/// typed check for fields omitted from the wire representation.
+pub(super) fn same_project(saved: &Project, requested: &Project) -> bool {
+    saved == requested
+        && serde_json::to_vec(saved)
+            .is_ok_and(|wire| serde_json::to_vec(requested).is_ok_and(|other| wire == other))
 }
 
 fn eligible(project: &Project) -> bool {
@@ -126,9 +143,11 @@ impl RenderCache {
     /// A bounded result can survive an application cache handoff while the
     /// complete project remains dirty. It cannot answer a full-render request.
     pub fn has_bounded_range(&self) -> bool {
-        self.bounded_range
-            .as_ref()
-            .is_some_and(|entry| !entry.source.is_dirty())
+        match self.bounded_range.as_ref() {
+            Some(BoundedRange::Rendered(entry)) => !entry.source.is_dirty(),
+            Some(BoundedRange::Sampler(_)) => true,
+            None => false,
+        }
     }
 
     pub(in crate::render_cache) fn remember_bounded_prefix(
@@ -149,7 +168,7 @@ impl RenderCache {
             return;
         }
         source.bounded_range = None;
-        self.bounded_range = Some(BoundedPrefix {
+        self.bounded_range = Some(BoundedRange::Rendered(Box::new(BoundedPrefix {
             project: project.clone(),
             source: Box::new(source),
             end,
@@ -159,7 +178,7 @@ impl RenderCache {
             resource_root: self.resource_root.clone(),
             pre_roll: self.pre_roll_seconds,
             minimum_duration: self.minimum_duration_seconds,
-        });
+        })));
     }
 
     pub(in crate::render_cache) fn try_bounded_range(
@@ -170,8 +189,13 @@ impl RenderCache {
         instances: &HashMap<String, ClapInstance>,
         pass: RangeRenderPass<'_>,
     ) -> Result<Option<RangeRenderOutput>, String> {
-        let Some(mut entry) = self.bounded_range.take() else {
-            return Ok(None);
+        // Sampler continuations need the full-window guards before advancing.
+        let mut entry = match self.bounded_range.take() {
+            Some(BoundedRange::Rendered(entry)) => entry,
+            other => {
+                self.bounded_range = other;
+                return Ok(None);
+            }
         };
         if crate::render_cancel::stopped(self.cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
@@ -192,7 +216,7 @@ impl RenderCache {
         {
             selected = None;
         }
-        if entry.project != *project
+        if !same_project(&entry.project, project)
             || entry.source.sample_rate != rate
             || entry.soundfont != soundfont
             || entry.soundfont_stamp != native_state_stamp(soundfont).ok()
@@ -235,7 +259,7 @@ impl RenderCache {
         if crate::render_cancel::stopped(self.cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
         }
-        self.bounded_range = Some(entry);
+        self.bounded_range = Some(BoundedRange::Rendered(entry));
         Ok(Some(output))
     }
 }
@@ -324,6 +348,95 @@ mod tests {
             first.audio,
             "a subset remix cannot replace the qualified full-mix prefix"
         );
+    }
+
+    #[test]
+    fn cold_subset_keeps_its_master_for_the_same_selection_only() {
+        let project = project();
+        let mut cache = RenderCache::new();
+        let first = range(&mut cache, &project, request(Some(vec![0])));
+        assert!(!first.cache_hit);
+        assert!(first.audio.iter().any(|sample| *sample != 0.0));
+        assert!(cache.has_bounded_range());
+        assert!(cache.master_buffer().is_none());
+        let repeat = range(&mut cache, &project, request(Some(vec![0])));
+        assert!(repeat.cache_hit);
+        assert_eq!(repeat.audio, first.audio);
+        let both = range(&mut cache, &project, request(None));
+        assert!(!both.cache_hit);
+        assert_ne!(both.audio, first.audio);
+    }
+
+    #[test]
+    fn scratch_vst2_repeats_render_a_fresh_shared_group() {
+        use crate::render_cache::vst2_group::{Vst2GroupOutput, Vst2GroupRequest};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static RENDERS: AtomicUsize = AtomicUsize::new(0);
+        fn source(request: Vst2GroupRequest<'_>) -> Result<Vst2GroupOutput, String> {
+            assert_eq!(request.tracks, &[0, 1]);
+            assert_eq!(request.plugin.state.as_deref(), Some(b"voice".as_slice()));
+            assert_eq!(request.total_frames, 88_000);
+            let level = (RENDERS.fetch_add(1, Ordering::Relaxed) + 1) as f32 * 0.01;
+            Ok(Vst2GroupOutput {
+                buffers: vec![[level, level * 0.5].repeat(request.total_frames); 2],
+                aux: Default::default(),
+                latency: 0,
+            })
+        }
+
+        let project = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@preset shared
+  source: vst2
+  plugin: "test.fixture.vst2.tone"
+  params: {vst2_state_file: "voice.bin"}
+@track a | preset: shared, instrument: synth/lead
+  engine_params: {plugin_output_pair: 1}
+  @phrase a [1:1 - 2:1]
+    C4 q
+  @phrase late [8:1 - 9:1]
+    D4 q
+@track b | preset: shared, instrument: synth/lead
+  engine_params: {plugin_output_pair: 1}
+  @phrase b [1:1 - 2:1]
+    E4 q
+"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("voice.bin"), b"voice").unwrap();
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(dir.path().to_owned()));
+        cache.set_vst2_tail_probe(|_| panic!("a bounded window must skip the tail probe"));
+        cache.set_vst2_group_renderer(source);
+        let render = |cache: &mut RenderCache| {
+            cache.render_range(
+                &project,
+                Path::new("unused.sf2"),
+                8_000,
+                &mut HashMap::new(),
+                RangeRenderRequest {
+                    start_sample: 0,
+                    end_sample: 80_000,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+        };
+        let first = render(&mut cache).unwrap();
+        let second = render(&mut cache).unwrap();
+        for output in [&first, &second] {
+            assert!(!output.cache_hit);
+            assert_eq!(output.audio.len(), 160_000);
+        }
+        assert!(first.audio.iter().zip(&second.audio).any(|(a, b)| a != b));
+        assert!(!cache.has_bounded_range());
+        assert!(cache.master_buffer().is_none());
+        std::fs::remove_file(dir.path().join("voice.bin")).unwrap();
+        assert!(render(&mut cache).is_err());
+        assert_eq!(RENDERS.load(Ordering::Relaxed), 2);
     }
 
     #[test]

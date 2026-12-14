@@ -385,11 +385,13 @@ impl<'a> Context<'a> {
     }
     fn effect_ids(&self, effects: &[Effect], owner: &str, r: &mut Report) -> Check {
         for effect in effects {
+            let site = r.site(effect.id.0, owner);
+            values::dynamic_eq_widths(effect, site, r)?;
             self.assignments(
                 Device::Effect(effect.id),
                 false,
                 &effect.attributes,
-                r.site(effect.id.0, owner),
+                site,
                 r,
             )?;
         }

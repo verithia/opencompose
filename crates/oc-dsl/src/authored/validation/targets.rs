@@ -84,6 +84,7 @@ impl<'a> Context<'a> {
     pub(super) fn target(
         &self,
         a: &Address,
+        mapped: Option<(f64, f64)>,
     ) -> Result<(CanonicalTarget, Option<ValueRule>), Box<F>> {
         let bad = || Box::new(F::UnknownTarget { target: a.clone() });
         let preset = match a {
@@ -128,7 +129,12 @@ impl<'a> Context<'a> {
                 *effect = CanonicalEffect::Resolved(index);
                 match parameter {
                     CanonicalParameter::Schema(key) => {
-                        automation::validate_effect_parameter(&fx.device, key).map_err(|_| bad())?
+                        automation::validate_effect_parameter(&fx.device, key)
+                            .map_err(|_| bad())?;
+                        if let Some(bounds) = mapped {
+                            mapping::check_receiver(&fx.device, key, bounds)
+                                .map_err(|reason| Box::new(F::InvalidMapping { reason }))?;
+                        }
                     }
                     CanonicalParameter::Hosted(_)
                         if !matches!(fx.device, EffectType::Plugin(_)) =>
@@ -260,7 +266,14 @@ impl<'a> Context<'a> {
             let site = r
                 .site(clip.id.0, &clip.name)
                 .at(r.field(clip.id.0, "automation"));
-            let (target, rule) = match self.target(&a.target) {
+            let mapped = match a.mapped_bounds() {
+                Ok(bounds) => bounds,
+                Err(reason) => {
+                    r.issue(site, F::InvalidMapping { reason })?;
+                    continue;
+                }
+            };
+            let (target, rule) = match self.target(&a.target, mapped) {
                 Ok(target) => target,
                 Err(error) => {
                     r.issue(site, *error)?;

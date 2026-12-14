@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use super::OwnerAccess;
 use crate::ai::{project_instructions, sessions};
 use crate::edit_history::journal;
 
@@ -77,7 +78,7 @@ struct Found {
     touched: Option<SystemTime>,
 }
 
-fn item(found: Found, now: SystemTime) -> DataItem {
+fn item(found: Found, now: SystemTime, access: OwnerAccess) -> DataItem {
     let Found {
         kind,
         key,
@@ -86,7 +87,7 @@ fn item(found: Found, now: SystemTime) -> DataItem {
         count,
         touched,
     } = found;
-    let gone = path.as_deref().is_some_and(super::is_gone);
+    let gone = path.as_deref().is_some_and(|path| access.is_gone(path));
     DataItem {
         kind,
         key,
@@ -138,11 +139,11 @@ impl From<DataRemoveError> for String {
 }
 
 /// Every item of project data the app keeps, gone or not.
-pub fn inventory(now: SystemTime) -> Vec<DataItem> {
-    inventory_in(now, &crate::autosave::app_root())
+pub(crate) fn inventory(now: SystemTime, access: OwnerAccess) -> Vec<DataItem> {
+    inventory_in(now, &crate::autosave::app_root(), access)
 }
 
-fn inventory_in(now: SystemTime, recovery: &Path) -> Vec<DataItem> {
+fn inventory_in(now: SystemTime, recovery: &Path, access: OwnerAccess) -> Vec<DataItem> {
     let mut items = Vec::new();
     for stored in journal::list() {
         let key = stored
@@ -160,6 +161,7 @@ fn inventory_in(now: SystemTime, recovery: &Path) -> Vec<DataItem> {
                 touched: stored.touched(),
             },
             now,
+            access,
         ));
     }
     for note in project_instructions::Store::config().notes() {
@@ -173,6 +175,7 @@ fn inventory_in(now: SystemTime, recovery: &Path) -> Vec<DataItem> {
                 touched: note.modified,
             },
             now,
+            access,
         ));
     }
     for copies in crate::autosave::stored(recovery) {
@@ -186,6 +189,7 @@ fn inventory_in(now: SystemTime, recovery: &Path) -> Vec<DataItem> {
                 touched: copies.touched,
             },
             now,
+            access,
         ));
     }
     for workspace in sessions::Store::config().workspaces_on_disk() {
@@ -199,6 +203,7 @@ fn inventory_in(now: SystemTime, recovery: &Path) -> Vec<DataItem> {
                 touched: workspace.touched,
             },
             now,
+            access,
         ));
     }
     items
@@ -212,15 +217,21 @@ pub fn remove(
     open: Option<&Path>,
     busy: &dyn Fn(&str) -> bool,
 ) -> Result<u64, DataRemoveError> {
-    let found = inventory(SystemTime::now())
+    // Removing one item authorizes checking only the selected owner.
+    let found = inventory(SystemTime::now(), OwnerAccess::StoredOnly)
         .into_iter()
         .find(|item| item.kind == kind && item.key == key)
         .ok_or(DataRemoveError::NotFound)?;
-    if !found.gone {
+    let owner = found
+        .path
+        .as_deref()
+        .map(Path::new)
+        .ok_or(DataRemoveError::NotGone)?;
+    if !super::is_gone(owner) {
         return Err(DataRemoveError::NotGone);
     }
-    if let (Some(open), Some(path)) = (open, found.path.as_deref())
-        && super::canonical_path(open) == super::canonical_path(Path::new(path))
+    if let Some(open) = open
+        && super::canonical_path(open) == super::canonical_path(owner)
     {
         return Err(DataRemoveError::Open);
     }
@@ -332,7 +343,31 @@ fn remove_item(
 
 /// Remove every due item except the open project's. Answers what went.
 pub fn sweep(now: SystemTime, open: Option<&Path>, busy: &dyn Fn(&str) -> bool) -> Vec<DataItem> {
-    sweep_in(now, open, busy, &crate::autosave::app_root())
+    sweep_with(
+        now,
+        open,
+        busy,
+        &crate::autosave::app_root(),
+        OwnerAccess::BACKGROUND,
+    )
+}
+
+fn sweep_with(
+    now: SystemTime,
+    open: Option<&Path>,
+    busy: &dyn Fn(&str) -> bool,
+    recovery: &Path,
+    access: OwnerAccess,
+) -> Vec<DataItem> {
+    if let Some(removed) = access.inspect(|| sweep_in(now, open, busy, recovery)) {
+        return removed;
+    }
+    // An open owner's legacy recovery keys need canonicalization and file
+    // identity. If we cannot establish the keep set, defer that pass too.
+    if open.is_none() {
+        crate::autosave::sweep_unmarked(recovery, now, None);
+    }
+    Vec::new()
 }
 
 fn sweep_in(
@@ -343,7 +378,7 @@ fn sweep_in(
 ) -> Vec<DataItem> {
     let open = open.map(super::canonical_path);
     let mut removed = Vec::new();
-    for item in inventory_in(now, recovery) {
+    for item in inventory_in(now, recovery, OwnerAccess::Inspect) {
         if !item.due {
             continue;
         }
@@ -420,6 +455,20 @@ mod tests {
         }
     }
 
+    fn checked_sweep(
+        now: SystemTime,
+        open: Option<&Path>,
+        busy: &dyn Fn(&str) -> bool,
+    ) -> Vec<DataItem> {
+        sweep_with(
+            now,
+            open,
+            busy,
+            &crate::autosave::app_root(),
+            OwnerAccess::Inspect,
+        )
+    }
+
     fn history_for(project: &Path) {
         journal::Marker::new(project, None)
             .write(&journal::dir_for(project))
@@ -457,35 +506,39 @@ mod tests {
         std::fs::remove_file(&gone).unwrap();
 
         let now = SystemTime::now();
-        let items = inventory(now);
+        let items = inventory(now, OwnerAccess::Inspect);
         let gone_items: Vec<&DataItem> = items.iter().filter(|item| item.gone).collect();
         assert_eq!(gone_items.len(), 2, "{items:?}");
         assert!(
             gone_items.iter().all(|item| !item.due),
             "the wait has not passed"
         );
-        assert!(sweep(now, None, &|_| false).is_empty());
+        assert!(checked_sweep(now, None, &|_| false).is_empty());
 
-        let removed = sweep(now + STALE_AFTER + DAY, None, &|_| false);
+        let removed = checked_sweep(now + STALE_AFTER + DAY, None, &|_| false);
         assert_eq!(removed.len(), 2, "{removed:?}");
-        let left = inventory(now);
+        let left = inventory(now, OwnerAccess::Inspect);
         assert!(left.iter().all(|item| !item.gone));
         assert_eq!(kinds_of(&left, &live), [DataKind::History, DataKind::Note]);
     }
 
     #[test]
-    fn a_project_on_an_unmounted_volume_and_the_open_project_are_kept() {
+    fn an_unreachable_owner_and_the_open_project_are_kept() {
         let roots = roots();
-        let unmounted = PathBuf::from("/Volumes/OcTestNotMounted/song.ocp");
+        // An inaccessible ancestor makes ownership uncertain without touching
+        // a real mount. The mount-point cases use injected metadata.
+        let unavailable = roots.folder.join("offline");
+        std::fs::write(&unavailable, "not a directory").unwrap();
+        let unmounted = unavailable.join("song.ocp");
         history_for(&unmounted);
         let open = roots.folder.join("open.ocp");
         history_for(&open);
         let later = SystemTime::now() + STALE_AFTER + DAY;
-        assert!(sweep(later, Some(&open), &|_| false).is_empty());
+        assert!(checked_sweep(later, Some(&open), &|_| false).is_empty());
         assert!(journal::dir_for(&unmounted).exists());
         assert!(journal::dir_for(&open).exists());
         assert!(
-            sweep(later, None, &|_| false).len() == 1,
+            checked_sweep(later, None, &|_| false).len() == 1,
             "the open project only waits while open"
         );
     }
@@ -501,11 +554,11 @@ mod tests {
             .unwrap();
         let later = SystemTime::now() + STALE_AFTER + DAY;
         assert!(
-            sweep(later, None, &|_| false).is_empty(),
+            checked_sweep(later, None, &|_| false).is_empty(),
             "the folder is there"
         );
         std::fs::remove_dir_all(&roots.folder).unwrap();
-        let removed = sweep(later, None, &|_| false);
+        let removed = checked_sweep(later, None, &|_| false);
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].kind, DataKind::Conversations);
         assert!(store.find(&meta.id).is_err());
@@ -529,12 +582,69 @@ mod tests {
     }
 
     #[test]
+    fn passive_inventory_and_startup_preserve_every_marked_store() {
+        let roots = roots();
+        let recovery = roots._dir.path().join("recovery");
+        let folder = roots.folder.join("Documents");
+        std::fs::create_dir(&folder).unwrap();
+        let project = folder.join("song.ocp");
+        std::fs::write(&project, "saved").unwrap();
+        history_for(&project);
+        project_instructions::Store::config()
+            .save(&project, "note")
+            .unwrap();
+        let session = sessions::Store::config()
+            .create(Some(&folder), Some(&project), Some("Demo"), None)
+            .unwrap();
+        let copy =
+            crate::autosave::write_copy(&recovery, Some(&project), None, "", "unsaved", 1).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let later = SystemTime::now() + STALE_AFTER + DAY;
+        let access = OwnerAccess::StoredOnly;
+        let before = inventory_in(later, &recovery, access);
+        assert_eq!(before.len(), 4, "{before:?}");
+        assert!(before.iter().all(|item| !item.gone && !item.due));
+        for open in [Some(project.as_path()), None] {
+            let removed = sweep_with(
+                later,
+                open,
+                &|_| panic!("unexpected cleanup"),
+                &recovery,
+                access,
+            );
+            assert!(removed.is_empty());
+        }
+        assert_eq!(std::fs::read_to_string(copy.path).unwrap(), "unsaved");
+        assert!(sessions::Store::config().find(&session.id).is_ok());
+        let checked = inventory_in(later, &recovery, OwnerAccess::Inspect);
+        assert_eq!(checked.len(), 4);
+        assert!(checked.iter().all(|item| item.gone && item.due));
+    }
+
+    #[test]
+    fn passive_startup_defers_unknown_keep_keys_but_still_retires_unmarked_copies_when_closed() {
+        let roots = roots();
+        let recovery = roots.folder.join("recovery");
+        let project = roots.folder.join("draft.ocp");
+        let copy =
+            crate::autosave::write_copy(&recovery, Some(&project), None, "", "draft", 1).unwrap();
+        let key = super::super::path_key(&project);
+        std::fs::remove_file(recovery.join(format!("{key}.owner"))).unwrap();
+        let later = SystemTime::now() + STALE_AFTER + DAY;
+        let access = OwnerAccess::StoredOnly;
+        sweep_with(later, Some(&project), &|_| false, &recovery, access);
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), "draft");
+        sweep_with(later, None, &|_| false, &recovery, access);
+        assert!(!Path::new(&copy.path).exists());
+    }
+
+    #[test]
     fn a_project_restored_after_inventory_keeps_its_history() {
         let roots = roots();
         let project = roots.folder.join("restored.ocp");
         history_for(&project);
         let key = super::super::path_key(&project);
-        let item = inventory(SystemTime::now() + STALE_AFTER + DAY)
+        let item = inventory(SystemTime::now() + STALE_AFTER + DAY, OwnerAccess::Inspect)
             .into_iter()
             .find(|item| item.kind == DataKind::History && item.key == key)
             .unwrap();
@@ -554,7 +664,7 @@ mod tests {
         history_for(&project);
         let dir = journal::dir_for(&project);
         let later = SystemTime::now() + STALE_AFTER + DAY;
-        let item = inventory_in(later, &roots.folder)
+        let item = inventory_in(later, &roots.folder, OwnerAccess::Inspect)
             .into_iter()
             .find(|item| item.kind == DataKind::History && item.due)
             .unwrap();
@@ -598,7 +708,7 @@ mod tests {
         std::fs::remove_dir_all(&roots.folder).unwrap();
         let recovery = roots._dir.path().join("recovery");
         let later = SystemTime::now() + STALE_AFTER + DAY;
-        let pending = inventory_in(later, &recovery);
+        let pending = inventory_in(later, &recovery, OwnerAccess::Inspect);
         assert_eq!(pending.len(), 3);
         assert!(pending.iter().all(|item| item.due));
         for file in [&marker, &note, &meta] {
@@ -613,7 +723,11 @@ mod tests {
             assert!(remove_item(&item, &|_| false, &recovery, Some(later)).is_err());
         }
         assert!(marker.exists() && note.exists() && meta.exists());
-        assert!(inventory_in(later, &recovery).iter().all(|item| !item.due));
+        assert!(
+            inventory_in(later, &recovery, OwnerAccess::Inspect)
+                .iter()
+                .all(|item| !item.due)
+        );
     }
 
     #[test]
@@ -657,7 +771,7 @@ mod tests {
             crate::autosave::write_copy(&recovery, Some(&project), None, "", "edits", 1).unwrap();
         std::fs::remove_file(&project).unwrap();
         let later = SystemTime::now() + STALE_AFTER + DAY;
-        let item = inventory_in(later, &recovery)
+        let item = inventory_in(later, &recovery, OwnerAccess::Inspect)
             .into_iter()
             .find(|item| item.kind == DataKind::Recovery)
             .unwrap();
@@ -682,7 +796,7 @@ mod tests {
             crate::autosave::write_copy(&recovery, Some(&project), None, "", "edits", 1).unwrap();
         std::fs::remove_file(&project).unwrap();
         let later = SystemTime::now() + STALE_AFTER + DAY;
-        let item = inventory_in(later, &recovery)
+        let item = inventory_in(later, &recovery, OwnerAccess::Inspect)
             .into_iter()
             .find(|item| item.kind == DataKind::Recovery)
             .unwrap();
@@ -711,11 +825,11 @@ mod tests {
         .unwrap();
 
         let later = SystemTime::now() + STALE_AFTER + DAY;
-        assert!(sweep(later, None, &|_| false).is_empty());
+        assert!(checked_sweep(later, None, &|_| false).is_empty());
         assert!(journal::dir_for(&gone).exists());
 
         drop(foreign);
-        assert_eq!(sweep(later, None, &|_| false).len(), 1);
+        assert_eq!(checked_sweep(later, None, &|_| false).len(), 1);
         assert!(!journal::dir_for(&gone).exists());
     }
 }

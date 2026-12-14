@@ -31,18 +31,6 @@ pub struct WorkspaceEntry {
     pub path: String,
     /// When it was last opened, newest first in the list.
     pub opened: String,
-    /// Whether the directory is still there, computed by [`Registry::list`]. It
-    /// is not stored: a remembered folder can be deleted at any time.
-    #[serde(default = "present", skip_serializing_if = "absent")]
-    pub exists: bool,
-}
-
-fn present() -> bool {
-    true
-}
-
-fn absent(value: &bool) -> bool {
-    *value
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -88,12 +76,10 @@ impl Registry {
         Self::new(private_fs::config_dir().join(FILE_NAME))
     }
 
-    /// Remembered directories, newest first, each saying whether it is still there.
+    /// Reading the list at startup must not request access to remembered folders.
+    /// Only the operator's choice can establish availability.
     pub fn list(&self) -> Result<Vec<WorkspaceEntry>, String> {
         let mut entries = self.read().workspaces;
-        for entry in &mut entries {
-            entry.exists = Path::new(&entry.path).is_dir();
-        }
         entries.sort_by(|left, right| {
             right
                 .opened
@@ -111,7 +97,6 @@ impl Registry {
             name: display_name(&path),
             path: path.to_string_lossy().to_string(),
             opened: at.to_owned(),
-            exists: true,
         };
         let mut file = self.read();
         file.workspaces.retain(|known| known.path != entry.path);
@@ -125,9 +110,9 @@ impl Registry {
     /// Removes one directory from the list. A directory that is already gone can
     /// still be forgotten, by the path the list holds. Refuses anything else.
     pub fn forget(&self, dir: &Path) -> Result<(), String> {
-        let stored = canonical_dir(dir)
-            .map(|path| path.to_string_lossy().to_string())
-            .unwrap_or_else(|_| dir.to_string_lossy().to_string());
+        // Resolving the path can prompt for access or target a different entry
+        // if the original directory has been replaced by a symlink.
+        let stored = dir.to_string_lossy();
         let mut file = self.read();
         let before = file.workspaces.len();
         file.workspaces.retain(|known| known.path != stored);
@@ -284,7 +269,13 @@ mod tests {
         assert_eq!(listed[0].name, format!("songs-{:02}", MAX_RECENTS + 3));
         assert!(!listed.iter().any(|entry| entry.name == "songs-00"));
 
-        let gone = fixture.root.join("songs-05");
+        let gone = PathBuf::from(
+            &listed
+                .iter()
+                .find(|entry| entry.name == "songs-05")
+                .unwrap()
+                .path,
+        );
         registry.forget(&gone).unwrap();
         assert!(
             !registry

@@ -87,9 +87,16 @@ describe("documented panel shortcuts", () => {
     saveDialogMock.mockResolvedValueOnce("/tmp/n.ocp");
     fireEvent.keyDown(view.container, { key: "n", metaKey: true });
     await settle();
-    expectInvoked("new_project_at", { path: "/tmp/n.ocp" });
+    expectInvoked("clip_project", { path: "/tmp/n.ocp", create: true });
 
     invokeMock.mockClear();
+    openDialogMock.mockResolvedValueOnce("/tmp/o.ocp");
+    fireEvent.keyDown(view.container, { key: "o", metaKey: true });
+    await settle();
+    expectInvoked("clip_project", { path: "/tmp/o.ocp", create: false });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "open_file")).toBe(false);
+
+    openDialogMock.mockClear();
     fireEvent.keyDown(view.container, { key: "O", metaKey: true, shiftKey: true });
     await settle();
     expect(openDialogMock.mock.calls.length).toBeGreaterThan(0);

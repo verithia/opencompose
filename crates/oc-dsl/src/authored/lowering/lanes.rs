@@ -21,16 +21,44 @@ struct Binding {
 }
 
 struct Targets<'a> {
-    tracks: BTreeMap<&'a str, usize>,
+    tracks: BTreeMap<(&'a str, &'a str), usize>,
     nodes: &'a mixer::Nodes,
     inherited: BTreeMap<&'a str, Vec<usize>>,
 }
 impl Targets<'_> {
-    fn resolve(&self, a: &Address, output: &score::Project) -> Result<Vec<Binding>> {
+    // Only scheduled instruments have playback tracks. A bus, even if muted
+    // or disconnected, still owns its inserts and fader.
+    fn without_instruments(&self, address: &Address) -> bool {
+        match address {
+            Address::ClipParameter {
+                clip, instrument, ..
+            }
+            | Address::ClipOutputEffect {
+                clip, instrument, ..
+            }
+            | Address::ClipMix {
+                clip,
+                instrument: Some(instrument),
+                ..
+            } => !self
+                .tracks
+                .contains_key(&(clip.as_str(), instrument.as_str())),
+            Address::PresetParameter { preset, .. }
+            | Address::PresetOutputEffect { preset, .. } => self
+                .inherited
+                .get(preset.as_str())
+                .is_none_or(Vec::is_empty),
+            _ => false,
+        }
+    }
+
+    fn resolve(&self, clip: &AutomationClip, output: &score::Project) -> Result<Vec<Binding>> {
+        let a = &clip.target;
         let bad = || gap(a.canonical_text(), PlaybackGap::TypedAutomationLane);
         if a.selects_non_main_output() {
             return Err(gap(a.canonical_text(), PlaybackGap::OutputSelector));
         }
+        let mapped = clip.mapped_bounds().map_err(|_| bad())?;
         let parameter = || match a.parameter_identity() {
             Some(ParameterIdentity::SchemaPath(path)) => Ok(path.joined()),
             _ => Err(bad()),
@@ -64,21 +92,22 @@ impl Targets<'_> {
                 )
             };
             let slot = resolve_effect_selector(chain, selector).map_err(|_| bad())?;
+            let parameter = parameter()?;
+            if let Some(bounds) = mapped {
+                mapping::check_receiver(&chain[slot].effect_type, &parameter, bounds)
+                    .map_err(|_| bad())?;
+            }
             Ok(Binding {
                 owner,
-                parameter: format!("fx{}.{}", slot + 1, parameter()?),
+                parameter: format!("fx{}.{}", slot + 1, parameter),
             })
         };
         let gain = |owner| Binding {
             owner,
             parameter: String::new(),
         };
-        let track = |clip: &str, name: &str| {
-            self.tracks
-                .get(instance_key(clip, name).as_str())
-                .copied()
-                .ok_or_else(bad)
-        };
+        let track =
+            |clip: &str, name: &str| self.tracks.get(&(clip, name)).copied().ok_or_else(bad);
         Ok(match a {
             Address::BusEffect {
                 bus, effect: fx, ..
@@ -270,7 +299,7 @@ fn prepare(
         lfo,
         smoothing_ms: c.smoothing.map_or(0.0, |t| t.to_f64() * 1000.0),
         preserve_discontinuities: false,
-        value_mapping: None,
+        value_mapping: c.value_mapping,
         points: points.into_iter().map(|(_, p)| p).collect(),
     })
 }
@@ -287,7 +316,7 @@ pub(super) fn project(
             ClipContent::Automation(a) => match &a.target {
                 Address::ClipParameter {
                     clip, instrument, ..
-                } => Some(instance_key(clip, instrument)),
+                } => Some((clip.as_str(), instrument.as_str())),
                 _ => None,
             },
             _ => None,
@@ -298,15 +327,28 @@ pub(super) fn project(
         nodes,
         inherited: BTreeMap::new(),
     };
-    for (i, (key, instance)) in plan.instances.iter().enumerate() {
+    for (i, instance) in plan.instances.values().enumerate() {
+        let key = (
+            instance.clip.name.as_str(),
+            instance.instrument.name.as_str(),
+        );
         targets.tracks.insert(key, i);
         let ids = targets.inherited.entry(&instance.preset.name).or_default();
-        if !local.contains(key) {
+        if !local.contains(&key) {
             ids.push(i)
         }
     }
     let clock = Clock::new(&output.properties)?;
     let mut groups = BTreeMap::<Binding, Vec<Write>>::new();
+    // Direct callers of lower() need not have validated the document.
+    // Check references, effect selectors and point domains before treating
+    // an absent receiver as dormant. Do this at most once per lowering.
+    let valid = std::cell::LazyCell::new(|| {
+        input
+            .validate()
+            .iter()
+            .all(|finding| finding.severity() != validation::Severity::Error)
+    });
     let mut horizon = Rational::zero();
     for pass in &plan.occurrences {
         horizon = horizon.max(pass.window.end);
@@ -314,6 +356,12 @@ pub(super) fn project(
             continue;
         };
         if c.lfo.is_some() && pass.index != 0 {
+            continue;
+        }
+        if targets.without_instruments(&c.target) {
+            if !*valid {
+                return Err(LowerError::InvalidProject);
+            }
             continue;
         }
         let mut w = pass.window;
@@ -334,7 +382,7 @@ pub(super) fn project(
                 .ok_or(LowerError::Limit)?;
             plan.budget.payload(bytes)?;
         }
-        let receivers = targets.resolve(&c.target, output)?;
+        let receivers = targets.resolve(c, output)?;
         for binding in receivers {
             plan.budget.charge(c.points.len() + 1)?;
             let owner_len = match binding.owner {
@@ -503,6 +551,8 @@ fn effect_lane(
         reset.mode = LaneMode::Envelope;
         reset.lfo = Default::default();
         reset.smoothing_ms = 0.0;
+        // The saved base is already in the receiver's unit.
+        reset.value_mapping = None;
         reset.points = vec![point(end, base)];
         lanes.push(lane);
         lanes.push(reset);

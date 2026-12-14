@@ -3,7 +3,16 @@
 use super::window::{Clock, Window, WindowError};
 use super::*;
 use crate::{ast as score, error::PlaybackGap, units::UnitError};
+use contributions::ContributionMap;
 use std::collections::BTreeMap;
+
+/// A disconnected audio output still owns its MIDI performance and can
+/// still be requested explicitly as an isolated source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScorePurpose {
+    Playback,
+    FullPerformance,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum LowerError {
@@ -108,13 +117,20 @@ impl Project {
     /// Project the active windows, independently of playback capabilities.
     /// Ordered controller intent survives even on hosts without a receiver.
     pub fn schedule(&self) -> Result<Schedule<'_>> {
+        self.schedule_for(None)
+    }
+
+    fn schedule_for(&self, contributions: Option<&mut ContributionMap>) -> Result<Schedule<'_>> {
         self.check_session()
             .map_err(|_| LowerError::InvalidProject)?;
-        self.resolve_schedule()
+        self.resolve_schedule(contributions)
     }
 
     /// Resolve a checked snapshot into timed instances and their presets.
-    pub(super) fn resolve_schedule(&self) -> Result<Schedule<'_>> {
+    pub(super) fn resolve_schedule(
+        &self,
+        mut contributions: Option<&mut ContributionMap>,
+    ) -> Result<Schedule<'_>> {
         let clock = Clock::new(&self.properties())?;
         let limits = crate::source_map::SourceLimits::default();
         let mut plan = Schedule {
@@ -139,6 +155,9 @@ impl Project {
             }
         }
         for row in &self.tracks {
+            if let Some(map) = contributions.as_deref_mut() {
+                map.row(row);
+            }
             for p in &row.placements {
                 let clip = match &p.content {
                     PlacedContent::Inline(c) => c.as_ref(),
@@ -147,6 +166,9 @@ impl Project {
                             .ok_or(LowerError::MissingClip(p.id))?
                     }
                 };
+                if let Some(map) = contributions.as_deref_mut() {
+                    map.placement(row, p, clip);
+                }
                 if row.muted || p.muted {
                     continue;
                 }
@@ -222,6 +244,9 @@ impl Project {
                             instance.append(&clock, content.step, &occurrence, &mut plan.budget)?;
                         }
                     }
+                    if let Some(map) = contributions.as_deref_mut() {
+                        map.pass(&occurrence)?;
+                    }
                     plan.occurrences.push(occurrence);
                     index += 1;
                     at = stop;
@@ -278,6 +303,7 @@ impl<'a> Instance<'a> {
     }
 }
 
+pub mod contributions;
 mod ownership;
 mod patch;
 mod score_adapter;

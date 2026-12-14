@@ -13,8 +13,9 @@
 use serde::Serialize;
 
 pub use dynamic_eq::{
-    DYNAMIC_EQ_CENTER_FREQUENCIES, DYNAMIC_EQ_CUT_SLOPES, DYNAMIC_EQ_OUTPUT_GAIN_DB_RANGE,
-    dynamic_eq_cut_slope_code,
+    DYNAMIC_EQ_CENTER_FREQUENCIES, DYNAMIC_EQ_CUT_SLOPES, DYNAMIC_EQ_MAX_WIDTH_OCTAVES,
+    DYNAMIC_EQ_OUTPUT_GAIN_DB_RANGE, DYNAMIC_EQ_Q_RANGE, dynamic_eq_band_code,
+    dynamic_eq_cut_slope_code, dynamic_eq_supports_width,
 };
 
 pub mod allpass;
@@ -3369,7 +3370,7 @@ mod tests {
                     assert!(param["steps"].as_u64().unwrap() >= 2);
                 }
                 assert!(
-                    ["Hz", "dB", "ms", "%", "fraction", "ratio", "none"]
+                    ["Hz", "dB", "ms", "%", "fraction", "ratio", "none", "oct"]
                         .contains(&param["unit"].as_str().unwrap())
                 );
             }
@@ -3387,6 +3388,7 @@ mod tests {
             "slope",
             "freq",
             "q",
+            "width",
             "gain",
             "dynamic",
             "sidechain",
@@ -3407,6 +3409,12 @@ mod tests {
             }
             let id = format!("band{band}_freq");
             assert_eq!(device.param(&id).unwrap().default, *frequency);
+            let width = device.param(&format!("band{band}_width")).unwrap();
+            assert_eq!(width.unit, ParamUnit::Octaves);
+            assert_eq!(
+                (width.min, width.default, width.max),
+                (0.0, 0.0, DYNAMIC_EQ_MAX_WIDTH_OCTAVES)
+            );
         }
         for cut in ["low", "high"] {
             for field in ["enabled", "freq", "q", "slope"] {

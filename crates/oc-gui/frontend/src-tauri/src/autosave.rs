@@ -224,7 +224,11 @@ struct Owner {
 }
 
 fn read_owner_marker(root: &Path, key: &str) -> Option<Owner> {
-    let text = std::fs::read_to_string(owner_path(root, key)).ok()?;
+    let marker = owner_path(root, key);
+    if !marker.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(marker).ok()?;
     if let Ok(owner) = serde_json::from_str::<Owner>(&text) {
         return Some(owner);
     }
@@ -437,7 +441,12 @@ fn copies_for(
             }
         }
     }
-    sweep_except(root, SystemTime::now(), &keys, Sweep::Listing);
+    sweep_except(
+        root,
+        SystemTime::now(),
+        &keys,
+        Sweep::listing(crate::project_data::OwnerAccess::BACKGROUND),
+    );
     let stamp = file_stamp(project_path);
     let mut entries = Vec::new();
     for key in &keys {
@@ -599,6 +608,16 @@ fn newest_copy(directory: &Path) -> Option<SystemTime> {
 enum Sweep {
     Listing,
     UnmarkedOnly,
+}
+
+impl Sweep {
+    fn listing(access: crate::project_data::OwnerAccess) -> Self {
+        // A request to list this document does not authorize probing other
+        // owners. Skip them before even deriving their canonical lock key.
+        access
+            .inspect(|| Self::Listing)
+            .unwrap_or(Self::UnmarkedOnly)
+    }
 }
 
 /// Startup checks marked copies under the same lock as the owner's history.
@@ -1315,6 +1334,8 @@ mod tests {
         assert_eq!(inner.undo.applied_level(), 1);
         inner.undo_step().unwrap();
         assert_eq!(inner.dsl_source, source);
+        assert!(!inner.dirty);
+        assert!(request.path.exists());
         drop(inner);
 
         // Undo restores the original bytes under a distinct revision.
@@ -1323,6 +1344,8 @@ mod tests {
         assert_eq!(inner.undo.applied_level(), 0);
         inner.redo_step().unwrap();
         assert_eq!(inner.dsl_source, recovered);
+        assert!(inner.dirty);
+        assert!(request.path.exists());
         assert_eq!(std::fs::read_to_string(path).unwrap(), source);
     }
 
@@ -2178,6 +2201,25 @@ mod tests {
         assert_eq!(copy_key(Some(&path), "session"), old_key);
         clear_saved(&fixture.0, &path, false, "session").unwrap();
         assert!(!Path::new(&entry.path).exists());
+    }
+
+    #[test]
+    fn passive_recovery_listing_skips_marked_owners_before_deriving_locks() {
+        use crate::project_data::OwnerAccess;
+        let fixture = Fixture::new();
+        let (path, _, source) = fixture.project("old");
+        let copy = write_copy(&fixture.0, Some(&path), None, "", &source, 1).unwrap();
+        let lock = crate::project_data::project_lock_path(&path);
+        std::fs::remove_file(path).unwrap();
+        let later = SystemTime::now() + ORPHAN_AGE + Duration::from_secs(60);
+        assert!(!lock.exists());
+        let mode = Sweep::listing(OwnerAccess::StoredOnly);
+        assert!(sweep_except(&fixture.0, later, &[], mode).is_empty());
+        assert!(!lock.exists());
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), source);
+        let mode = Sweep::listing(OwnerAccess::Inspect);
+        assert_eq!(sweep_except(&fixture.0, later, &[], mode).len(), 1);
+        assert!(!Path::new(&copy.path).exists());
     }
 
     #[test]

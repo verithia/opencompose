@@ -63,6 +63,7 @@ pub struct ContentLibrary {
     /// `file` or `directory`.
     pub kind: String,
     pub added_at: u64,
+    /// Time of the last published listing. A failed retry leaves it intact.
     pub scanned_at: u64,
     /// The root disappeared after registration; the row is kept so a rescan
     /// can restore it without losing its identity.
@@ -130,6 +131,8 @@ pub struct RescanOutcome {
 pub enum LibraryErrorKind {
     /// The root does not exist.
     NotFound,
+    /// Inspecting the chosen root or reading its contents was denied.
+    AccessDenied,
     /// The root is already in the catalogue.
     AlreadyRegistered,
     /// The root holds no instrument file this scan recognises.
@@ -252,7 +255,9 @@ pub fn register(
     root: &Path,
     name: Option<&str>,
 ) -> Result<RegisterOutcome, LibraryError> {
-    register_with(catalogue_path, root, name, Contents::Instruments)
+    register_with(catalogue_path, root, name, Contents::Instruments, |path| {
+        fs::read_dir(path)
+    })
 }
 
 /// Register a sound folder the user chose. It may hold instrument files,
@@ -262,7 +267,13 @@ pub fn register_sound_folder(
     catalogue_path: &Path,
     root: &Path,
 ) -> Result<RegisterOutcome, LibraryError> {
-    register_with(catalogue_path, root, None, Contents::InstrumentsOrSamples)
+    register_with(
+        catalogue_path,
+        root,
+        None,
+        Contents::InstrumentsOrSamples,
+        |path| fs::read_dir(path),
+    )
 }
 
 fn register_with(
@@ -270,9 +281,12 @@ fn register_with(
     root: &Path,
     name: Option<&str>,
     contents: Contents,
+    read_dir: impl Fn(&Path) -> io::Result<fs::ReadDir>,
 ) -> Result<RegisterOutcome, LibraryError> {
     let _guard = write_guard();
-    let root = canonical_root(root)?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| root_error(root, error))?;
     let mut catalogue = load(catalogue_path).map_err(LibraryError::failed)?;
     if catalogue
         .libraries
@@ -293,18 +307,21 @@ fn register_with(
         Contents::InstrumentsOrSamples => LibraryErrorKind::NoSounds,
     };
     let no_instruments = |message| LibraryError::new(refusal_kind, message);
-    if root.is_file() && !is_instrument_file(&root) {
+    let metadata = fs::metadata(&root).map_err(|error| root_error(&root, error))?;
+    if metadata.is_file() && !is_instrument_file(&root) {
         return Err(no_instruments(format!(
             "'{}' is not an instrument file ({})",
             root.display(),
             INSTRUMENT_EXTENSIONS.join(", ")
         )));
     }
-    let instruments = scan_root(&root).map_err(LibraryError::failed)?;
+    let instruments = scan_root(&root, &metadata, &read_dir)
+        .map_err(registration_error)?
+        .instruments;
     let samples_only = contents == Contents::InstrumentsOrSamples
         && instruments.is_empty()
-        && root.is_dir()
-        && holds_sample(&root);
+        && metadata.is_dir()
+        && holds_sample(&root, &read_dir).map_err(registration_error)?;
     if instruments.is_empty() && !samples_only {
         let wanted = match contents {
             Contents::Instruments => "instrument files",
@@ -321,7 +338,12 @@ fn register_with(
         id: library_id(&root),
         name: library_name(&root, name),
         path: root.display().to_string(),
-        kind: if root.is_file() { "file" } else { "directory" }.to_string(),
+        kind: if metadata.is_file() {
+            "file"
+        } else {
+            "directory"
+        }
+        .to_string(),
         added_at: now,
         scanned_at: now,
         missing: false,
@@ -365,6 +387,20 @@ pub fn remove(catalogue_path: &Path, id: &str) -> Result<RemoveOutcome, LibraryE
 /// Re-scan one library (by id) or every library. Rows whose root vanished are
 /// kept and marked `missing`, so a later rescan restores them.
 pub fn rescan(catalogue_path: &Path, id: Option<&str>) -> Result<RescanOutcome, String> {
+    rescan_with(
+        catalogue_path,
+        id,
+        |path| fs::metadata(path),
+        |path| fs::read_dir(path),
+    )
+}
+
+fn rescan_with(
+    catalogue_path: &Path,
+    id: Option<&str>,
+    inspect: impl Fn(&Path) -> io::Result<fs::Metadata>,
+    read_dir: impl Fn(&Path) -> io::Result<fs::ReadDir>,
+) -> Result<RescanOutcome, String> {
     let _guard = write_guard();
     let mut catalogue = load(catalogue_path)?;
     let targets: Vec<usize> = match id {
@@ -379,25 +415,53 @@ pub fn rescan(catalogue_path: &Path, id: Option<&str>) -> Result<RescanOutcome, 
         None => (0..catalogue.libraries.len()).collect(),
     };
     let mut warnings = Vec::new();
+    let mut changed = false;
     let now = now_seconds();
     for index in targets {
         let library = &mut catalogue.libraries[index];
-        let root = PathBuf::from(&library.path);
-        match scan_root(&root) {
-            Ok(instruments) => {
-                library.instruments = instruments;
+        let root = Path::new(&library.path);
+        let warn = |reason: &str| {
+            format!(
+                "{}: incomplete rescan ({reason}), kept the previous listing",
+                library.id
+            )
+        };
+        // Only a failed lookup of the root itself can mark it missing.
+        // A child can vanish while the directory is being enumerated.
+        let metadata = match inspect(root) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                if error.kind() == io::ErrorKind::NotFound && !library.missing {
+                    library.missing = true;
+                    changed = true;
+                }
+                warnings.push(warn(&error.kind().to_string()));
+                continue;
+            }
+        };
+        if (library.kind == "file" && !metadata.is_file())
+            || (library.kind == "directory" && !metadata.is_dir())
+        {
+            warnings.push(warn("root type changed"));
+            continue;
+        }
+        match scan_root(root, &metadata, &read_dir) {
+            Ok(scan) if !scan.truncated => {
+                library.instruments = scan.instruments;
                 library.missing = false;
                 library.scanned_at = now;
+                changed = true;
             }
-            Err(error) => {
-                library.instruments.clear();
-                library.missing = true;
-                library.scanned_at = now;
-                warnings.push(format!("'{}': {error}", library.path));
-            }
+            Ok(_) => warnings.push(warn("scan limit reached")),
+            Err(error) => warnings.push(warn(&error.kind().to_string())),
         }
     }
-    let backup = commit(catalogue_path, &catalogue)?;
+    // A retry that cannot update any row must not displace the backup.
+    let backup = if changed {
+        commit(catalogue_path, &catalogue)?
+    } else {
+        None
+    };
     Ok(RescanOutcome {
         catalogue_path: catalogue_path.display().to_string(),
         backup_path: backup.map(|path| path.display().to_string()),
@@ -406,16 +470,27 @@ pub fn rescan(catalogue_path: &Path, id: Option<&str>) -> Result<RescanOutcome, 
     })
 }
 
-fn canonical_root(root: &Path) -> Result<PathBuf, LibraryError> {
-    if !root.exists() {
-        return Err(LibraryError::new(
+fn root_error(root: &Path, error: io::Error) -> LibraryError {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) {
+        return LibraryError::new(
             LibraryErrorKind::NotFound,
             format!("content library root '{}' does not exist", root.display()),
-        ));
+        );
     }
-    root.canonicalize().map_err(|error| {
-        LibraryError::failed(format!("cannot resolve '{}': {error}", root.display()))
-    })
+    registration_error(scan_error(root, error))
+}
+
+// Only errors reading the chosen content belong here. A problem with the
+// catalogue itself needs a different remedy.
+fn registration_error(error: io::Error) -> LibraryError {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        LibraryError::new(LibraryErrorKind::AccessDenied, error.to_string())
+    } else {
+        LibraryError::failed(error.to_string())
+    }
 }
 
 fn same_path(left: &str, right: &Path) -> bool {
@@ -455,24 +530,46 @@ fn now_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Default)]
+struct RootScan {
+    instruments: Vec<ContentInstrument>,
+    // A bounded discovery can populate a new row, but cannot establish
+    // that an older instrument absent from the result has disappeared.
+    truncated: bool,
+}
+
+fn scan_error(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("cannot scan '{}': {error}", path.display()),
+    )
+}
+
 /// Instrument files under one root. A file root is validated on its own; a
 /// directory root is walked with depth/entry caps.
-fn scan_root(root: &Path) -> Result<Vec<ContentInstrument>, String> {
-    if root.is_file() {
-        let instrument = scan_file(root)?;
-        return Ok(vec![instrument]);
+fn scan_root(
+    root: &Path,
+    metadata: &fs::Metadata,
+    read_dir: &impl Fn(&Path) -> io::Result<fs::ReadDir>,
+) -> io::Result<RootScan> {
+    let mut scan = RootScan::default();
+    if metadata.is_file() {
+        scan.instruments.push(scan_file(root, metadata)?);
+        return Ok(scan);
     }
-    if !root.is_dir() {
-        return Err(format!("'{}' is not a file or directory", root.display()));
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a file or directory", root.display()),
+        ));
     }
-    let mut found = Vec::new();
     let mut budget = MAX_ENTRIES;
-    walk(root, 0, &mut budget, &mut found)?;
+    walk(root, 0, &mut budget, &mut scan, read_dir)?;
     // A sampler asset's entrypoint is also a plain .sfz; keep the asset row,
     // which carries the stable name, and drop the duplicate path.
     let mut instruments: std::collections::BTreeMap<String, ContentInstrument> =
         std::collections::BTreeMap::new();
-    for instrument in found {
+    for instrument in scan.instruments {
         match instruments.get(&instrument.path) {
             Some(existing) if existing.format == "sampler_asset" => {}
             _ => {
@@ -480,37 +577,35 @@ fn scan_root(root: &Path) -> Result<Vec<ContentInstrument>, String> {
             }
         }
     }
-    let mut instruments: Vec<ContentInstrument> = instruments.into_values().collect();
-    instruments.sort_by(|left, right| {
+    scan.instruments = instruments.into_values().collect();
+    scan.instruments.sort_by(|left, right| {
         left.name
             .to_lowercase()
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.path.cmp(&right.path))
     });
-    Ok(instruments)
+    Ok(scan)
 }
 
 fn walk(
     root: &Path,
     depth: usize,
     budget: &mut usize,
-    instruments: &mut Vec<ContentInstrument>,
-) -> Result<(), String> {
-    if depth > MAX_DEPTH {
+    scan: &mut RootScan,
+    read_dir: &impl Fn(&Path) -> io::Result<fs::ReadDir>,
+) -> io::Result<()> {
+    if depth > MAX_DEPTH || *budget == 0 {
+        scan.truncated = true;
         return Ok(());
     }
-    if *budget == 0 {
-        return Ok(());
-    }
-    let entries = fs::read_dir(root)
-        .map_err(|error| format!("failed to read '{}': {error}", root.display()))?;
+    let entries = read_dir(root).map_err(|error| scan_error(root, error))?;
     for entry in entries {
         if *budget == 0 {
+            scan.truncated = true;
             return Ok(());
         }
         *budget -= 1;
-        let entry =
-            entry.map_err(|error| format!("failed to read '{}': {error}", root.display()))?;
+        let entry = entry.map_err(|error| scan_error(root, error))?;
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -519,9 +614,9 @@ fn walk(
         }
         let file_type = entry
             .file_type()
-            .map_err(|error| format!("failed to inspect '{}': {error}", path.display()))?;
+            .map_err(|error| scan_error(&path, error))?;
         if file_type.is_dir() {
-            walk(&path, depth + 1, budget, instruments)?;
+            walk(&path, depth + 1, budget, scan, read_dir)?;
             continue;
         }
         if !file_type.is_file() {
@@ -529,12 +624,13 @@ fn walk(
         }
         if name.eq_ignore_ascii_case("manifest.json") {
             if let Some(asset) = sampler_asset(&path)? {
-                instruments.push(asset);
+                scan.instruments.push(asset);
             }
             continue;
         }
         if is_instrument_file(&path) {
-            instruments.push(scan_file(&path)?);
+            let metadata = fs::metadata(&path).map_err(|error| scan_error(&path, error))?;
+            scan.instruments.push(scan_file(&path, &metadata)?);
         }
     }
     Ok(())
@@ -542,35 +638,37 @@ fn walk(
 
 /// Whether a folder holds at least one audio sample, within the same depth
 /// and entry caps as the instrument walk.
-fn holds_sample(root: &Path) -> bool {
+fn holds_sample(
+    root: &Path,
+    read_dir: &impl Fn(&Path) -> io::Result<fs::ReadDir>,
+) -> io::Result<bool> {
     let mut budget = MAX_ENTRIES;
     let mut pending = vec![(root.to_path_buf(), 0usize)];
     while let Some((directory, depth)) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = read_dir(&directory).map_err(|error| scan_error(&directory, error))?;
+        for entry in entries {
             if budget == 0 {
-                return false;
+                return Ok(false);
             }
             budget -= 1;
+            let entry = entry.map_err(|error| scan_error(&directory, error))?;
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
             let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|error| scan_error(&path, error))?;
             if file_type.is_dir() {
                 if depth < MAX_DEPTH {
                     pending.push((path, depth + 1));
                 }
             } else if file_type.is_file() && crate::local_content::is_sample_file(&path) {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 fn is_instrument_file(path: &Path) -> bool {
@@ -583,7 +681,7 @@ fn is_instrument_file(path: &Path) -> bool {
         })
 }
 
-fn scan_file(path: &Path) -> Result<ContentInstrument, String> {
+fn scan_file(path: &Path, metadata: &fs::Metadata) -> io::Result<ContentInstrument> {
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -593,15 +691,16 @@ fn scan_file(path: &Path) -> Result<ContentInstrument, String> {
         .iter()
         .any(|known| extension.eq_ignore_ascii_case(known))
     {
-        return Err(format!(
-            "'{}' is not an instrument file ({})",
-            path.display(),
-            INSTRUMENT_EXTENSIONS.join(", ")
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "'{}' is not an instrument file ({})",
+                path.display(),
+                INSTRUMENT_EXTENSIONS.join(", ")
+            ),
         ));
     }
-    let size_bytes = fs::metadata(path)
-        .map_err(|error| format!("failed to stat '{}': {error}", path.display()))?
-        .len();
+    let size_bytes = metadata.len();
     let name = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -618,9 +717,8 @@ fn scan_file(path: &Path) -> Result<ContentInstrument, String> {
 
 /// A sampler asset pack names its entrypoint in `manifest.json`; that is the
 /// instrument, and the manifest's `asset_id` is its stable name.
-fn sampler_asset(manifest_path: &Path) -> Result<Option<ContentInstrument>, String> {
-    let bytes = fs::read(manifest_path)
-        .map_err(|error| format!("failed to read '{}': {error}", manifest_path.display()))?;
+fn sampler_asset(manifest_path: &Path) -> io::Result<Option<ContentInstrument>> {
+    let bytes = fs::read(manifest_path).map_err(|error| scan_error(manifest_path, error))?;
     let value: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         // A stray manifest.json is not ours; ignore it rather than failing the
@@ -636,7 +734,7 @@ fn sampler_asset(manifest_path: &Path) -> Result<Option<ContentInstrument>, Stri
     let root = manifest_path.parent().unwrap_or(Path::new("."));
     let entrypoint = root.join(entrypoint);
     let size_bytes = fs::metadata(&entrypoint)
-        .map_err(|error| format!("sampler entrypoint '{}': {error}", entrypoint.display()))?
+        .map_err(|error| scan_error(&entrypoint, error))?
         .len();
     let name = value
         .get("asset_id")
@@ -882,6 +980,48 @@ mod tests {
     }
 
     #[test]
+    fn a_denied_sound_folder_can_be_added_again_after_either_walk() {
+        let temp = TempDir::new("add-denied");
+        let catalogue = temp.path().join("catalogue.json");
+        let root = temp.path().join("samples");
+        fs::create_dir_all(&root).unwrap();
+        write_file(&root.join("beat.wav"), b"wave");
+        assert_eq!(
+            root_error(&root, io::ErrorKind::PermissionDenied.into()).kind,
+            LibraryErrorKind::AccessDenied
+        );
+        assert_eq!(
+            root_error(&root, io::ErrorKind::TimedOut.into()).kind,
+            LibraryErrorKind::Failed
+        );
+
+        for denied_on in [1, 2] {
+            let reads = std::cell::Cell::new(0);
+            let error = register_with(
+                &catalogue,
+                &root,
+                None,
+                Contents::InstrumentsOrSamples,
+                |path| {
+                    reads.set(reads.get() + 1);
+                    if reads.get() == denied_on {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        fs::read_dir(path)
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(reads.get(), denied_on);
+            assert_eq!(error.kind, LibraryErrorKind::AccessDenied);
+            assert!(!catalogue.exists());
+            assert!(!backup_path(&catalogue).exists());
+        }
+        register_sound_folder(&catalogue, &root).unwrap();
+        assert_eq!(load(&catalogue).unwrap().libraries.len(), 1);
+    }
+
+    #[test]
     fn a_missing_root_is_refused() {
         let temp = TempDir::new("missing-root");
         let catalogue = temp.path().join("catalogue.json");
@@ -985,14 +1125,127 @@ mod tests {
         let library = temp.path().join("library");
         fake_library(&library, &["a.sf2"]);
         let catalogue = temp.path().join("catalogue.json");
-        register(&catalogue, &library, None).unwrap();
+        let prior = register(&catalogue, &library, None).unwrap().library;
         fs::remove_dir_all(&library).unwrap();
 
         let outcome = rescan(&catalogue, None).unwrap();
         assert_eq!(outcome.libraries.len(), 1, "the row must survive");
         assert!(outcome.libraries[0].missing);
-        assert!(outcome.libraries[0].instruments.is_empty());
+        assert_eq!(outcome.libraries[0].instruments, prior.instruments);
+        assert_eq!(outcome.libraries[0].scanned_at, prior.scanned_at);
         assert_eq!(outcome.warnings.len(), 1);
+        assert_eq!(load(&catalogue).unwrap().libraries, outcome.libraries);
+
+        fs::create_dir(&library).unwrap();
+        let empty = rescan(&catalogue, Some(&prior.id)).unwrap();
+        assert!(empty.warnings.is_empty());
+        assert!(!empty.libraries[0].missing);
+        assert!(empty.libraries[0].instruments.is_empty());
+        assert_eq!(load(&catalogue).unwrap().libraries, empty.libraries);
+    }
+
+    #[test]
+    fn a_failed_root_lookup_keeps_the_catalogue_and_backup_until_an_explicit_retry() {
+        let temp = TempDir::new("rescan-unavailable");
+        let catalogue = temp.path().join("catalogue.json");
+        let file = temp.path().join("piano.sf3");
+        write_file(&file, b"initial");
+        let prior = register(&catalogue, &file, None).unwrap().library;
+        let before = fs::read(&catalogue).unwrap();
+        write_file(&file, b"replacement");
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::TimedOut] {
+            let result = rescan_with(
+                &catalogue,
+                Some(&prior.id),
+                |path| {
+                    assert_eq!(path, Path::new(&prior.path));
+                    Err(kind.into())
+                },
+                |_| panic!("a refused file root is never walked"),
+            )
+            .unwrap();
+            assert_eq!(result.libraries[0], prior);
+            assert_eq!(result.warnings.len(), 1);
+            assert!(result.warnings[0].contains(&prior.id));
+            assert!(result.warnings[0].contains(&kind.to_string()));
+            assert!(!result.warnings[0].contains(&prior.path));
+            assert!(result.backup_path.is_none());
+            assert!(!backup_path(&catalogue).exists());
+            assert_eq!(fs::read(&catalogue).unwrap(), before);
+        }
+        let retry = rescan(&catalogue, Some(&prior.id)).unwrap();
+        assert!(retry.warnings.is_empty());
+        assert_eq!(retry.libraries[0].instruments[0].size_bytes, 11);
+        assert_eq!(fs::read(backup_path(&catalogue)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_partial_rescan_preserves_each_failed_library_and_refreshes_other_roots() {
+        let temp = TempDir::new("rescan-partial");
+        let catalogue = temp.path().join("catalogue.json");
+        let root = temp.path().join("first");
+        let other = temp.path().join("second");
+        fake_library(&root, &["old.sf2", "nested/strings.sfz"]);
+        fake_library(&other, &["drums.sf3"]);
+        register(&catalogue, &root, None).unwrap();
+        let healthy = register(&catalogue, &other, None).unwrap().library;
+        // Keep timestamp assertions independent of wall-clock granularity.
+        let mut saved = load(&catalogue).unwrap();
+        saved.libraries[0].scanned_at = 1;
+        commit(&catalogue, &saved).unwrap();
+        let prior = &saved.libraries[0];
+        fs::remove_file(root.join("old.sf2")).unwrap();
+        fake_library(&other, &["bells.sf2"]);
+        let canonical = Path::new(&prior.path);
+        for (blocked, kind) in [
+            (canonical.to_owned(), io::ErrorKind::PermissionDenied),
+            (canonical.join("nested"), io::ErrorKind::PermissionDenied),
+            (canonical.join("nested"), io::ErrorKind::NotFound),
+        ] {
+            let result = rescan_with(
+                &catalogue,
+                None,
+                |path| fs::metadata(path),
+                |path| {
+                    if path == blocked {
+                        Err(kind.into())
+                    } else {
+                        fs::read_dir(path)
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(result.warnings.len(), 1);
+            assert!(result.warnings[0].contains(&prior.id));
+            assert!(result.warnings[0].contains(&kind.to_string()));
+            assert_eq!(&result.libraries[0], prior);
+            assert_eq!(result.libraries[1].instruments.len(), 2);
+            assert_eq!(load(&catalogue).unwrap().libraries, result.libraries);
+        }
+        fs::remove_file(other.join("bells.sf2")).unwrap();
+        let retry = rescan(&catalogue, Some(&prior.id)).unwrap();
+        assert!(retry.warnings.is_empty());
+        assert_eq!(retry.libraries[0].id, prior.id);
+        assert_eq!(retry.libraries[0].instruments.len(), 1);
+        assert_eq!(retry.libraries[0].instruments[0].name, "strings");
+        assert_eq!(retry.libraries[1].id, healthy.id);
+        assert_eq!(retry.libraries[1].instruments.len(), 2);
+    }
+
+    #[test]
+    fn a_truncated_walk_cannot_publish_an_empty_listing() {
+        let temp = TempDir::new("rescan-depth");
+        let catalogue = temp.path().join("catalogue.json");
+        let root = temp.path().join("library");
+        fake_library(&root, &["known.sf2"]);
+        let prior = register(&catalogue, &root, None).unwrap().library;
+        let deep = (0..=MAX_DEPTH).fold(root.clone(), |path, _| path.join("level"));
+        fs::create_dir_all(&deep).unwrap();
+        fs::rename(root.join("known.sf2"), deep.join("known.sf2")).unwrap();
+        let result = rescan(&catalogue, None).unwrap();
+        assert_eq!(result.libraries[0], prior);
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.backup_path.is_none());
     }
 
     #[test]

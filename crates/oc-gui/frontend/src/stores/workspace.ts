@@ -9,7 +9,7 @@
  */
 import { createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
-import { store } from "./project";
+import { store, type ProjectReader } from "./project";
 import { i18n } from "./i18n";
 import { directoryOf } from "../ai/sessions";
 
@@ -24,8 +24,6 @@ export interface WorkspaceEntry {
   name: string;
   path: string;
   opened: string;
-  /** False when the folder is gone; the chooser marks the row. */
-  exists?: boolean;
 }
 
 /**
@@ -39,7 +37,7 @@ export interface WorkspaceView {
   detached: boolean;
   /** True when a directory was chosen, not merely adopted from the open file. */
   chosen: boolean;
-  /** False when the directory is gone. */
+  /** False when no directory is available to list. */
   exists: boolean;
   projects: WorkspaceProject[];
   /** Files the directory holds before the backend cut the list. */
@@ -50,7 +48,12 @@ const [view, setView] = createSignal<WorkspaceView | null>(null);
 const [recents, setRecents] = createSignal<WorkspaceEntry[]>([]);
 const [asked, setAsked] = createSignal(false);
 const [busy, setBusy] = createSignal(false);
-const [error, setError] = createSignal<string | null>(null);
+const [failure, setFailure] = createSignal<{ message: string; folder?: string } | null>(null);
+const error = () => failure()?.message ?? null;
+const failedFolder = () => failure()?.folder;
+function setError(message: string | null, folder?: string) {
+  setFailure(message === null ? null : { message, folder });
+}
 const [chooserOpen, setChooserOpen] = createSignal(false);
 
 /** The view a command answer carries, or `null` when it is not one. */
@@ -82,7 +85,7 @@ export function workspaceEntries(payload: unknown): WorkspaceEntry[] {
   return payload.filter((entry): entry is WorkspaceEntry => {
     const value = entry as Partial<WorkspaceEntry> | null;
     return !!value && typeof value.path === "string" && typeof value.name === "string";
-  }).map((entry) => ({ ...entry, exists: entry.exists !== false }));
+  });
 }
 
 /**
@@ -144,24 +147,22 @@ async function refresh(): Promise<void> {
 }
 
 /** Makes `path` (a directory, or a project file's directory) the workspace. */
-async function open(path: string): Promise<boolean> {
+async function open(path: string, kind: "folder" | "project" = "folder"): Promise<boolean> {
   setBusy(true);
   setError(null);
   try {
-    const answer = workspaceView(await invoke("workspace_open", { path }));
-    if (!answer) throw new Error("workspace_open returned no workspace");
+    const answer = workspaceView(await invoke("workspace_open", { path, folderOnly: kind === "folder" }));
+    if (!answer) throw new Error(i18n.t("workspace.unavailable"));
     setView(answer);
     await refresh();
     return true;
   } catch (e) {
-    setError(errorText(e));
+    setError(i18n.t("workspace.retryFolder") + " " + errorText(e), kind === "folder" ? path : undefined);
     return false;
   } finally {
     setBusy(false);
   }
 }
-
-export type ProjectReader = "score" | "clip";
 
 /** A native picker can stay open while an edit or a project replacement lands. */
 export function projectPickerTarget() {
@@ -169,13 +170,15 @@ export function projectPickerTarget() {
   const revision = store.projectRevision;
   const path = store.filePath();
   const dirty = store.dirty();
+  const draft = store.dslDraft();
   return () => !store.loading() && store.documentIdentity().generation === generation
-    && store.projectRevision === revision && store.filePath() === path && store.dirty() === dirty;
+    && store.projectRevision === revision && store.filePath() === path && store.dirty() === dirty
+    && store.dslDraft() === draft;
 }
 
 /** Both formats use .ocp. A rejected file never selects another reader. */
 async function openProject(
-  path: string | null, reader: ProjectReader = "score", source: "workspace" | "toolbar" = "workspace",
+  path: string | null, reader: ProjectReader = "clip", source: "workspace" | "toolbar" = "workspace",
 ): Promise<boolean> {
   if (busy() || store.loading()) return false;
   setBusy(true);
@@ -191,7 +194,7 @@ async function openProject(
       const current = projectPickerTarget();
       const { open: pick } = await import("@tauri-apps/plugin-dialog");
       const picked = await pick({
-        title: i18n.t(reader === "clip" ? "workspace.openClipProject" : "workspace.openProject"),
+        title: i18n.t(reader === "score" ? "workspace.openScoreProject" : "workspace.openProject"),
         filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
       });
       if (typeof picked !== "string" || !picked) return false;
@@ -199,26 +202,19 @@ async function openProject(
       path = picked;
     }
     const before = store.documentIdentity().generation;
-    let opened: boolean;
-    if (reader === "clip") {
-      opened = await store.openClipFile(path);
-    } else {
-      // Score Open resolves without a value. Only an installed snapshot advances identity.
-      await store.openFile(path);
-      opened = store.documentIdentity().generation !== before;
-    }
+    const opened = await store.openFile(path, reader);
     if (store.loading() || (store.documentIdentity().generation !== before && store.filePath() !== path)) return false;
     if (!opened) {
       const hint = reader === "score"
-        ? i18n.t("workspace.scoreOpenFailed", { action: i18n.t("workspace.openClipProject") })
+        ? i18n.t("workspace.scoreOpenFailed", { action: i18n.t("workspace.openProject") })
         : i18n.t("workspace.clipOpenFailed", {
-          action: i18n.t(source === "toolbar" ? "toolbar.openFile" : "workspace.openProject"),
+          action: i18n.t("workspace.openScoreProject"),
         });
       return report([hint, store.error()].filter(Boolean).join(" "));
     }
     // A rejected document must leave the conversation scope and recents alone.
     if (source === "workspace") {
-      if (!await open(path)) store.setError(error());
+      if (!await open(path, "project")) store.setError(error());
       setChooserOpen(false);
     }
     return true;
@@ -235,7 +231,7 @@ async function openFolder(): Promise<void> {
   if (typeof picked === "string") await open(picked);
 }
 
-function openProjectFile(reader: ProjectReader = "score", source: "workspace" | "toolbar" = "workspace") {
+function openProjectFile(reader: ProjectReader = "clip", source: "workspace" | "toolbar" = "workspace") {
   return openProject(null, reader, source);
 }
 
@@ -254,7 +250,7 @@ function freeProjectName(projects: WorkspaceProject[]): string {
  * Creates the first project in the chosen directory and opens it, so a folder
  * with no `.ocp` is a place to start rather than the end of the chooser.
  */
-async function newProjectHere(template?: "starter" | "clip"): Promise<boolean> {
+async function newProjectHere(template: "starter" | ProjectReader = "clip"): Promise<boolean> {
   const current = view();
   const dir = current?.path;
   if (busy() || store.loading() || store.filePath()) return false;
@@ -267,7 +263,7 @@ async function newProjectHere(template?: "starter" | "clip"): Promise<boolean> {
     const defaultPath = dir ? `${dir.replace(/[\\/]+$/, "")}/${name}` : name;
     const { save: pick } = await import("@tauri-apps/plugin-dialog");
     const picked = await pick({
-      title: i18n.t(template === "clip" ? "workspace.newClipProject"
+      title: i18n.t(template === "score" ? "workspace.newScoreProject"
         : template === "starter" ? "workspace.starterProject" : "workspace.newProject"),
       defaultPath,
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
@@ -285,7 +281,7 @@ async function newProjectHere(template?: "starter" | "clip"): Promise<boolean> {
     const path = /\.ocp$/i.test(picked) ? picked : `${picked}.ocp`;
     // One command creates, names and writes the project; nothing to rename or
     // save afterwards, so the document never exists under a default name.
-    const created = template === "clip" ? await store.newClipProject(path) : await store.newProjectAt(path, template);
+    const created = await store.newProjectAt(path, template);
     if (!created) {
       setError(store.error() ?? i18n.t("workspace.createFailed"));
       return false;
@@ -319,6 +315,7 @@ async function continueDetached(): Promise<void> {
 async function forget(path: string): Promise<void> {
   try {
     setRecents(workspaceEntries(await invoke("workspace_forget", { path })));
+    if (failedFolder() === path) setError(null);
   } catch (e) {
     setError(errorText(e));
   }
@@ -333,6 +330,7 @@ export const workspaceStore = {
   recents,
   busy,
   error,
+  failedFolder,
   chooserOpen,
   init,
   refresh,

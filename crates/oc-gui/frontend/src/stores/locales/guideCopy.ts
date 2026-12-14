@@ -39,11 +39,11 @@ const rows = {
   "guide.welcome.score": ["Score project shortcuts", "乐谱工程快捷键", "樂譜專案快捷鍵", "スコアプロジェクトのショートカット", "Atajos para proyectos de partitura"],
   "guide.preset.title": ["Choose an instrument preset", "选择乐器预设", "選擇樂器預設", "楽器プリセットを選ぶ", "Elige un preajuste de instrumento"],
   "guide.preset.start": [
-    "After setup, choose {newClip} on the start screen or under {menu}. Pick a new file. Open {editor} to edit the text.",
-    "退出引导后，在起始页或「{menu}」中选择「{newClip}」。指定新文件后，打开 {editor} 编辑文本。",
-    "離開指南後，在起始頁或「{menu}」中選擇「{newClip}」。指定新檔案後，開啟 {editor} 編輯文字。",
-    "設定後、開始画面か「{menu}」から「{newClip}」を選びます。新しいファイルを指定して {editor} を開き、テキストを編集します。",
-    "Tras la configuración, elige {newClip} en la pantalla inicial o en {menu}. Selecciona un archivo nuevo y abre {editor} para editar el texto."
+    "After setup, choose {newProject} on the start screen or toolbar. Pick a new file. Open {editor} to edit the text.",
+    "退出引导后，在起始页或工具栏中选择「{newProject}」。指定新文件后，打开 {editor} 编辑文本。",
+    "離開指南後，在起始頁或工具列中選擇「{newProject}」。指定新檔案後，開啟 {editor} 編輯文字。",
+    "設定後、開始画面かツールバーから「{newProject}」を選びます。新しいファイルを指定して {editor} を開き、テキストを編集します。",
+    "Tras la configuración, elige {newProject} en la pantalla inicial o en la barra de herramientas. Selecciona un archivo nuevo y abre {editor} para editar el texto."
   ],
   "guide.preset.body": [
     "An instrument preset saves a source and its settings. Name it piano and choose the bundled SoundFont, program 0. For a synth, use the built-in OpenSynth instead.",
@@ -61,11 +61,11 @@ const rows = {
   ],
   "guide.clip.title": ["Put a clip on a track", "将片段放到轨道上", "將片段放到軌道上", "クリップをトラックに置く", "Coloca un clip en una pista"],
   "guide.clip.body": [
-    "Copy this example. In a blank project created with {newClip}, replace the {editor} text and choose {apply}.",
-    "复制示例。用「{newClip}」创建空白工程，替换 {editor} 文本，然后按「{apply}」。",
-    "複製範例。用「{newClip}」建立空白專案，取代 {editor} 文字，然後按「{apply}」。",
-    "例をコピーします。「{newClip}」で作った空のプロジェクトで {editor} のテキストを置き換え、「{apply}」を押します。",
-    "Copia el ejemplo. En un proyecto vacío creado con {newClip}, sustituye el texto de {editor} y pulsa {apply}."
+    "Copy this example. In a blank project created with {newProject}, replace the {editor} text and choose {apply}.",
+    "复制示例。用「{newProject}」创建空白工程，替换 {editor} 文本，然后按「{apply}」。",
+    "複製範例。用「{newProject}」建立空白專案，取代 {editor} 文字，然後按「{apply}」。",
+    "例をコピーします。「{newProject}」で作った空のプロジェクトで {editor} のテキストを置き換え、「{apply}」を押します。",
+    "Copia el ejemplo. En un proyecto vacío creado con {newProject}, sustituye el texto de {editor} y pulsa {apply}."
   ],
   "guide.clip.result": [
     "Inside the clip line, the keys instrument plays three notes with the piano preset. The Piano track places line at bars 1 and 2.",
@@ -98,11 +98,11 @@ const rows = {
   ],
   "guide.mix.title": ["Share a reverb", "共用混响", "共用殘響", "リバーブを共有する", "Comparte una reverberación"],
   "guide.mix.start": [
-    "Try this in a separate {newClip}. Replace the {editor} text and choose {apply}.",
-    "另选「{newClip}」试用此示例。替换 {editor} 文本，然后按「{apply}」。",
-    "另選「{newClip}」試用此範例。取代 {editor} 文字，然後按「{apply}」。",
-    "別の「{newClip}」で試します。{editor} のテキストを置き換え、「{apply}」を押します。",
-    "Prueba este ejemplo aparte con {newClip}. Sustituye el texto de {editor} y pulsa {apply}."
+    "Choose {newProject} to try this example in a separate file. Replace the {editor} text and choose {apply}.",
+    "另选「{newProject}」试用此示例。替换 {editor} 文本，然后按「{apply}」。",
+    "另選「{newProject}」試用此範例。取代 {editor} 文字，然後按「{apply}」。",
+    "別の「{newProject}」で試します。{editor} のテキストを置き換え、「{apply}」を押します。",
+    "Prueba este ejemplo aparte con {newProject}. Sustituye el texto de {editor} y pulsa {apply}."
   ],
   "guide.mix.body": [
     "Master gets the dry piano. The room bus gets 25% and returns only reverb. Send another instrument to room to share the effect. Omitting routes goes to master. An empty list [] disconnects the output.",
@@ -120,6 +120,13 @@ const rows = {
     "El bombo va directo a master. Una señal aparte por la cadena lateral indica al compresor duck cuándo bajar el bajo. El bombo no se mezcla en el bus de bajo."
   ],
   "guide.scan.title": ["Find local sounds", "查找本地音色", "尋找本機音色", "手元の音源を探す", "Busca sonidos locales"],
+  "guide.discovery": [
+    "Scanning is optional. It may request access to Documents or external and network drives. Skip it to keep using the current list.",
+    "扫描是可选的，可能需要访问“文稿”、外置磁盘或网络驱动器。跳过扫描即可继续使用当前列表。",
+    "掃描是選用的，可能需要存取「文件」、外接磁碟或網路磁碟機。略過掃描即可繼續使用目前的清單。",
+    "スキャンは任意です。書類フォルダや外付け・ネットワークドライブへのアクセスを求められる場合があります。スキップすると現在の一覧を使用できます。",
+    "El análisis es opcional. Puede solicitar acceso a Documentos o a unidades externas y de red. Omítelo para seguir usando la lista actual."
+  ],
   "guide.scanNow": ["Scan this computer", "扫描此电脑", "掃描這部電腦", "このコンピューターをスキャン", "Explorar este equipo"],
   "guide.scan.body": [
     "Built-in sounds work offline. Scan for plugins, instruments and samples if you want to use your own. If a sound is missing, connect its drive or add the folder to scan again.",

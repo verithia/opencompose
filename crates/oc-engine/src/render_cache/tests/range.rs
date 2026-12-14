@@ -1637,6 +1637,87 @@ fn replacing_a_media_file_invalidates_a_subset_window() {
 }
 
 #[test]
+fn lowered_absolute_notes_admit_an_exact_cold_prefix() {
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset voice | source: builtin, plugin: "builtin.test_tone"
+@clip line
+  - part | preset: voice
+    @0 C4 1q
+    @4q E4 1q
+    @10q G4 1q
+@track row
+  clip: line [0 - 12q]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let rate = 8_000;
+    let reference = render_full(&project, rate);
+    let mut cache = RenderCache::new();
+    for (start, end, hit) in [(0, 2000, false), (16000, 18000, false), (0, 2000, true)] {
+        let window = cache
+            .render_range(
+                &project,
+                Path::new("unused.sf2"),
+                rate,
+                &mut HashMap::new(),
+                window_request(start, end, None),
+            )
+            .unwrap();
+        assert_eq!(window.cache_hit, hit);
+        assert!(window.audio.iter().any(|v| v.abs() > 0.0001));
+        assert_eq!(
+            window.audio,
+            reference[start as usize * 2..end as usize * 2]
+        );
+        assert!(cache.is_dirty());
+        assert!(cache.master_buffer().is_none());
+        assert_eq!(cache.counters.full_render_calls, 0);
+    }
+}
+
+#[test]
+fn absolute_onset_keeps_quiet_notes_and_pads_the_final_rest_like_a_full_mix() {
+    use oc_dsl::ast::{BarBeat, TimeRange};
+    let mut project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset voice | source: builtin, plugin: "builtin.test_tone"
+@clip line
+  - part | preset: voice
+    @0 C4 1q
+    @4q E4 1q
+    @10q G4 1q
+@track row
+  clip: line [0 - 12q]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let phrase = &mut project.tracks[0].phrases[0];
+    phrase.time_range = Some(TimeRange {
+        start: BarBeat::new(1, 1, 0),
+        end: BarBeat::new(4, 1, 0),
+    });
+    phrase.events[1].velocity = Some(1);
+    phrase.events[2].muted = true;
+    let full = render_full(&project, 8000);
+    let mut cache = RenderCache::new();
+    let first = sample_window(&mut cache, &project, 0, 2000).unwrap();
+    assert_eq!(first.audio, full[..4000]);
+    assert!(cache.master_buffer().is_none());
+    let quiet = sample_window(&mut cache, &project, 16_000, 17_000).unwrap();
+    assert_eq!(quiet.audio, full[32_000..34_000]);
+    assert!(quiet.audio.iter().any(|sample| *sample != 0.0));
+    assert_eq!(cache.counters.full_render_calls, 0);
+    let rest = sample_window(&mut RenderCache::new(), &project, 38_000, 39_000).unwrap();
+    assert_eq!(rest.audio, slice_stereo_range(&full, 38_000, 1000));
+    assert!(rest.audio.iter().all(|sample| *sample == 0.0));
+}
+
+#[test]
 fn cold_full_window_bounds_the_prefix_without_publishing_a_full_cache() {
     use std::sync::{Arc, Mutex};
     let rate = 8_000;
@@ -1791,7 +1872,9 @@ fn cold_full_window_falls_back_when_future_stereo_changes_earlier_pan_gains() {
             .unwrap();
     }
     writer.finalize().unwrap();
-    let project = media_project();
+    let mut project = media_project();
+    // Exercise the general fallback even when direct audio seeks are available.
+    project.tracks[0].mix.latency_offset = 64;
     let mut reference = RenderCache::new();
     reference.set_resource_root(Some(root.to_path_buf()));
     let full = reference
@@ -1935,4 +2018,473 @@ fn captured_bus_range_has_exact_length_padding_and_atomic_refusal() {
     assert!(cache.captured_bus_range("room", 0, usize::MAX).is_err());
     assert!(cache.captured_bus_range("room", 0, usize::MAX / 2).is_err());
     assert_eq!(cache.stems().unwrap().buses, before);
+}
+
+fn window_sample(root: &Path, frames: usize, gain: f32, mono_frames: usize) {
+    let mut wav = hound::WavWriter::create(
+        root.join("voice.wav"),
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 8000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for i in 0..frames {
+        let wave = gain * (i as f32 * 0.02).sin();
+        wav.write_sample(wave).unwrap();
+        wav.write_sample(if i < mono_frames { wave } else { wave * 0.7 })
+            .unwrap();
+    }
+    wav.finalize().unwrap();
+}
+
+fn window_sampler_project(root: &Path) -> Project {
+    use std::fmt::Write;
+    window_sample(root, 8000, 0.2, 0);
+    std::fs::write(
+        root.join("voice.sfz"),
+        "<region> sample=voice.wav pitch_keycenter=60",
+    )
+    .unwrap();
+    let mut source = String::from(
+        r#"@project
+  tempo: 120
+@preset sampler | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sfz_file: "voice.sfz"}
+@bus room
+  effects:
+    - reverb: decay=0.6s, mix=35%
+@master
+  effects:
+    - limiter: lookahead=2ms
+@clip line
+  - first | preset: sampler, routes: [room]
+"#,
+    );
+    for index in 0..320 {
+        writeln!(source, "    @{index}/16q C4 1/16q").unwrap();
+    }
+    source.push_str(
+        r#"  - second | preset: sampler, routes: [room]
+    @9q E4 1q
+    @19q G4 1q
+@clip fade | automation: bus(room).vol
+"#,
+    );
+    for index in 0..1280 {
+        writeln!(source, "  @{index}/64q {}%", 50 + index % 20).unwrap();
+    }
+    source.push_str(
+        r#"@track row
+  clip: line [0 - 20q]
+@track control
+  clip: fade [0 - 20q]"#,
+    );
+    oc_dsl::authored::parse(&source).unwrap().lower().unwrap()
+}
+
+fn sample_window(
+    cache: &mut RenderCache,
+    project: &Project,
+    start: u64,
+    end: u64,
+) -> Result<RangeRenderOutput, String> {
+    cache.render_range(
+        project,
+        Path::new("unused.sf2"),
+        8000,
+        &mut HashMap::new(),
+        window_request(start, end, None),
+    )
+}
+
+#[test]
+fn sampler_windows_continue_dense_notes_gain_and_latency_exactly() {
+    let root = tempfile::tempdir().unwrap();
+    let project = window_sampler_project(root.path());
+    let mut reference = RenderCache::new();
+    reference.set_resource_root(Some(root.path().into()));
+    let full = reference
+        .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+        .unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    for (start, end, hit) in [
+        (0, 3501, false),
+        (3501, 9003, false),
+        (9003, 68905, false),
+        (27101, 42591, true),
+        (0, 3501, true),
+    ] {
+        let result = sample_window(&mut cache, &project, start, end).unwrap();
+        assert_eq!(result.cache_hit, hit);
+        assert!(cache.has_bounded_range() && cache.is_dirty() && cache.master_buffer().is_none());
+        assert!(result.audio.iter().any(|v| v.abs() > 0.0001));
+        let expected = &full[start as usize * 2..end as usize * 2];
+        assert_eq!(result.audio.len(), expected.len());
+        assert_eq!(
+            result
+                .audio
+                .iter()
+                .zip(expected)
+                .position(|(a, b)| a.to_bits() != b.to_bits()),
+            None,
+            "first differing sample for {start}..{end}"
+        );
+        assert_eq!(cache.counters.full_render_calls, 0);
+    }
+    let tail = sample_window(&mut cache, &project, 79_990, 82_001).unwrap();
+    assert_eq!(tail.audio, full[159_980..164_002]);
+}
+
+#[test]
+fn sampler_windows_invalidate_nested_media_project_edits_and_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut project = window_sampler_project(root.path());
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let initial = sample_window(&mut cache, &project, 0, 2000).unwrap();
+    assert!(
+        sample_window(&mut cache, &project, 0, 2000)
+            .unwrap()
+            .cache_hit
+    );
+    window_sample(root.path(), 8001, 0.05, 0);
+    let replaced = sample_window(&mut cache, &project, 0, 2000).unwrap();
+    assert!(!replaced.cache_hit);
+    assert!(initial.audio != replaced.audio);
+    project.tracks[0].mix.volume_db = -18.0;
+    let changed = sample_window(&mut cache, &project, 0, 2000).unwrap();
+    assert!(!changed.cache_hit);
+    assert!(changed.audio != replaced.audio);
+    cache.mark_all_dirty();
+    assert!(!cache.has_bounded_range());
+    assert!(
+        !sample_window(&mut cache, &project, 0, 2000)
+            .unwrap()
+            .cache_hit
+    );
+    let token = crate::render_cancel::CancelToken::new();
+    token.cancel();
+    cache.set_cancel_token(token);
+    assert_eq!(
+        sample_window(&mut cache, &project, 0, 2000)
+            .err()
+            .as_deref(),
+        Some(crate::render_cancel::CANCELLED_MESSAGE)
+    );
+    assert!(!cache.has_bounded_range());
+}
+
+#[test]
+fn sampler_windows_require_lifetime_symmetry_before_using_mono_pan() {
+    let root = tempfile::tempdir().unwrap();
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset sampler | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sample_file: "voice.wav"}
+@clip line
+  - voice | preset: sampler
+    @0 C4 4q
+    @8q D4 1q
+@track row
+  clip: line [0 - 10q]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    for (mono_frames, reusable) in [(8000, true), (5000, false)] {
+        window_sample(root.path(), 8000, 0.2, mono_frames);
+        let mut reference = RenderCache::new();
+        reference.set_resource_root(Some(root.path().into()));
+        let full = reference
+            .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+            .unwrap();
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(root.path().into()));
+        let window = sample_window(&mut cache, &project, 0, 1000).unwrap();
+        assert_eq!(window.audio, full[..2000]);
+        assert_eq!(cache.has_bounded_range(), reusable);
+    }
+}
+
+#[test]
+fn sampler_windows_regenerate_cancelled_seek_without_reusing_partial_worker_state() {
+    let root = tempfile::tempdir().unwrap();
+    let project = window_sampler_project(root.path());
+    let mut reference = RenderCache::new();
+    reference.set_resource_root(Some(root.path().into()));
+    reference.set_worker_options(crate::render_parallel::RenderWorkerOptions::new(
+        1usize.try_into().unwrap(),
+    ));
+    let full = reference
+        .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+        .unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    cache.set_worker_options(crate::render_parallel::RenderWorkerOptions::new(
+        2usize.try_into().unwrap(),
+    ));
+    let token = crate::render_cancel::CancelToken::new();
+    let stop = token.clone();
+    cache.set_cancel_token(token);
+    cache.set_progress(Box::new(move |progress| {
+        if progress.stage == crate::render_cancel::RenderStage::Mixing && progress.fraction > 0.5 {
+            stop.cancel();
+        }
+    }));
+    assert_eq!(
+        sample_window(&mut cache, &project, 60_000, 70_000)
+            .err()
+            .as_deref(),
+        Some(crate::render_cancel::CANCELLED_MESSAGE)
+    );
+    assert!(!cache.has_bounded_range());
+    cache.clear_render_controls();
+    for (start, end, hit) in [
+        (60_000, 70_000, false),
+        (100, 500, true),
+        (69_999, 77_000, false),
+    ] {
+        let result = sample_window(&mut cache, &project, start, end).unwrap();
+        assert_eq!(result.cache_hit, hit);
+        let expected = &full[start as usize * 2..end as usize * 2];
+        assert_eq!(result.audio.len(), expected.len());
+        assert!(
+            result
+                .audio
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+}
+
+#[test]
+fn sampler_windows_keep_a_held_final_note_on_the_bounded_path() {
+    use oc_dsl::ast::{BarBeat, TimeRange};
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 8000, 0.2, 0);
+    let mut project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset sampler | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sample_file: "voice.wav"}
+@clip line
+  - voice | preset: sampler
+    @0 C4 256q
+@track row
+  clip: line [0 - 256q]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    project.tracks[0].phrases[0].time_range = Some(TimeRange {
+        start: BarBeat::new(1, 1, 0),
+        end: BarBeat::new(65, 1, 0),
+    });
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let result = sample_window(&mut cache, &project, 0, 1000).unwrap();
+    assert!(cache.has_bounded_range());
+    assert_eq!(cache.counters.full_render_calls, 0);
+    assert!(result.audio.iter().any(|v| v.abs() > 0.001));
+    assert!(
+        sample_window(&mut cache, &project, 0, 1000)
+            .unwrap()
+            .cache_hit
+    );
+}
+
+#[test]
+fn sampler_windows_recheck_replaced_and_overwritten_pcm_with_restored_mtime() {
+    let root = tempfile::tempdir().unwrap();
+    let project = window_sampler_project(root.path());
+    let path = root.path().join("voice.wav");
+    let old = std::fs::metadata(&path).unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let initial = sample_window(&mut cache, &project, 0, 2000).unwrap();
+    let mut previous = initial.audio;
+    for (rename, gain) in [(true, 0.05), (false, 0.3)] {
+        assert!(
+            sample_window(&mut cache, &project, 0, 2000)
+                .unwrap()
+                .cache_hit
+        );
+        if rename {
+            std::fs::rename(&path, root.path().join("old.wav")).unwrap();
+        }
+        window_sample(root.path(), 8000, gain, 0);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old.modified().unwrap())
+            .unwrap();
+        let new = std::fs::metadata(&path).unwrap();
+        assert_eq!(old.len(), new.len());
+        assert_eq!(old.modified().unwrap(), new.modified().unwrap());
+        let changed = sample_window(&mut cache, &project, 0, 2000).unwrap();
+        assert!(!changed.cache_hit);
+        assert!(previous != changed.audio);
+        let mut reference = RenderCache::new();
+        reference.set_resource_root(Some(root.path().into()));
+        let full = reference
+            .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+            .unwrap();
+        assert_eq!(changed.audio, full[..4000]);
+        previous = changed.audio;
+    }
+}
+
+#[test]
+fn sampler_windows_recheck_sfz_opcodes_even_with_identical_file_stamps() {
+    let root = tempfile::tempdir().unwrap();
+    let project = window_sampler_project(root.path());
+    let path = root.path().join("voice.sfz");
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let initial = sample_window(&mut cache, &project, 0, 2000).unwrap();
+    assert!(
+        sample_window(&mut cache, &project, 0, 2000)
+            .unwrap()
+            .cache_hit
+    );
+    let old = std::fs::metadata(&path).unwrap();
+    std::fs::write(&path, "<region> sample=voice.wav pitch_keycenter=72").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old.modified().unwrap())
+        .unwrap();
+    let new = std::fs::metadata(&path).unwrap();
+    assert_eq!(old.len(), new.len());
+    assert_eq!(old.modified().unwrap(), new.modified().unwrap());
+    let changed = sample_window(&mut cache, &project, 0, 2000).unwrap();
+    assert!(!changed.cache_hit);
+    assert!(initial.audio != changed.audio);
+    let mut reference = RenderCache::new();
+    reference.set_resource_root(Some(root.path().into()));
+    let full = reference
+        .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+        .unwrap();
+    assert_eq!(changed.audio, full[..4000]);
+}
+
+#[test]
+fn sampler_windows_require_exact_positions_in_project_meter_and_lane_ppq() {
+    use oc_dsl::ast::{BarBeat, GainInterpolation, ParamValue};
+    use oc_dsl::position::{PositionContext, parse_position};
+    let root = tempfile::tempdir().unwrap();
+    let mut project = window_sampler_project(root.path());
+    project.properties.time_signature.numerator = 3;
+    let gain = &mut project.buses[0].gain_automation[0];
+    gain.ppq = 48;
+    gain.interpolation = GainInterpolation::Linear;
+    gain.points.truncate(2);
+    gain.points[0].value = ParamValue::Number(0.1);
+    gain.points[1].value = ParamValue::Number(1.0);
+    for (legacy, expression) in [
+        (BarBeat::new(2, 1, 0), "4q"),
+        (BarBeat::new(1, 1, 1), "1/4q"),
+    ] {
+        project.buses[0].gain_automation[0].points[1].position = legacy;
+        let mut edited = project.clone();
+        edited.buses[0].gain_automation[0].points[1].position = parse_position(
+            expression,
+            PositionContext::Project,
+            Some(&project.properties),
+        )
+        .unwrap();
+        assert!(
+            project == edited,
+            "default meter equality must exercise the collision"
+        );
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(root.path().into()));
+        let initial = sample_window(&mut cache, &project, 0, 15000).unwrap();
+        assert!(
+            sample_window(&mut cache, &project, 0, 15000)
+                .unwrap()
+                .cache_hit
+        );
+        let result = sample_window(&mut cache, &edited, 0, 15000).unwrap();
+        assert!(!result.cache_hit);
+        assert!(initial.audio != result.audio, "{expression}");
+        let mut reference = RenderCache::new();
+        reference.set_resource_root(Some(root.path().into()));
+        let full = reference
+            .render_full(&edited, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+            .unwrap();
+        assert_eq!(result.audio, full[..30000]);
+    }
+}
+
+#[test]
+fn sampler_windows_share_request_workers_with_independent_buses() {
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 8000, 0.2, 0);
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset sampler | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sample_file: "voice.wav"}
+@bus room
+  effects:
+    - reverb: decay=0.6s, mix=35%
+@bus hall
+  effects:
+    - reverb: decay=0.8s, mix=40%
+@clip line
+  - first | preset: sampler, routes: [room]
+    @0 C4 4q
+    @9q D4 1q
+    @18q F4 1q
+    @39/2q A4 1/2q
+  - second | preset: sampler, routes: [hall]
+    @0 E4 4q
+    @10q G4 1q
+    @19q B4 1q
+@track row
+  clip: line [0 - 20q]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let workers =
+        |count: usize| crate::render_parallel::RenderWorkerOptions::new(count.try_into().unwrap());
+    let mut reference = RenderCache::new();
+    reference.set_resource_root(Some(root.path().into()));
+    reference.set_worker_options(workers(1));
+    let full = reference
+        .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+        .unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    cache.set_worker_options(workers(2));
+    // The final onset at 78,000 keeps all windows inside the source horizon,
+    // including the extension through the second instrument at 76,000.
+    for (start, end, hit) in [
+        (0, 68_159, false),
+        (35_001, 46_501, true),
+        (68_159, 77_000, false),
+    ] {
+        let result = sample_window(&mut cache, &project, start, end).unwrap();
+        assert_eq!(result.cache_hit, hit);
+        assert!(cache.has_bounded_range(), "window {start}..{end}");
+        assert_eq!(cache.counters.full_render_calls, 0);
+        let expected = &full[start as usize * 2..end as usize * 2];
+        assert!(
+            result
+                .audio
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 }

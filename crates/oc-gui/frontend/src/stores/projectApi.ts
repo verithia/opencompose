@@ -22,17 +22,20 @@ export type {
 // Edit history (backend-managed, kept in the app data folder)
 // ============================================================================
 
-export const historyUndo = () => invoke<HistoryStep<ProjectSnapshot>>("history_undo");
-export const historyRedo = () => invoke<HistoryStep<ProjectSnapshot>>("history_redo");
+export const historyUndo = (expectedRevision: number) =>
+  invoke<HistoryStep<ProjectSnapshot>>("history_undo", { expectedRevision });
+export const historyRedo = (expectedRevision: number) =>
+  invoke<HistoryStep<ProjectSnapshot>>("history_redo", { expectedRevision });
 /** Move the cursor so `level` entries are applied; 0 is before the oldest kept one. */
-export const historyJump = (level: number) =>
-  invoke<HistoryStep<ProjectSnapshot>>("history_jump", { level });
+export const historyJump = (level: number, expectedRevision: number, expectedTotal: number) =>
+  invoke<HistoryStep<ProjectSnapshot>>("history_jump", { level, expectedRevision, expectedTotal });
 /** Up to `limit` (at most 64) entries older than level `before`, newest first. */
-export const historyPage = (before?: number, limit?: number) =>
-  invoke<HistoryPage>("history_page", { before: before ?? null, limit: limit ?? null });
+export const historyPage = (expectedRevision: number, before?: number, limit?: number) =>
+  invoke<HistoryPage>("history_page", { expectedRevision, before: before ?? null, limit: limit ?? null });
 export const historyInfo = () => invoke<HistoryInfo>("history_info");
-export const historyClearOlder = (keep: number) =>
-  invoke<HistoryClearOutcome>("history_clear_older", { keep });
+export const historyClearOlder = (
+  keep: number, expectedRevision: number, expectedTotal: number, expectedApplied: number,
+) => invoke<HistoryClearOutcome>("history_clear_older", { keep, expectedRevision, expectedTotal, expectedApplied });
 export const getUndoState = () => invoke<UndoState>("get_undo_state");
 export const beginUndoGesture = (scope: UndoScope) =>
   invoke<void>("begin_undo_gesture", { scope });
@@ -50,6 +53,9 @@ export const endOwnedUndoGesture = (token: UndoGestureToken) =>
 // ============================================================================
 // Project / DSL
 // ============================================================================
+
+export type ClipBase = { document_start: number; revision: number; content_epoch: number; save_epoch: number };
+export type ClipScope = "linked" | "occurrence";
 
 /** Create, name and write a project in one command. */
 export const newProjectAt = (path: string, template?: "starter") =>
@@ -115,6 +121,26 @@ export const clipProject = (path: string, create: boolean, expectedRevision: num
   invoke<ProjectSnapshot>("clip_project", { path, create, expectedRevision });
 export const updateClipSource = (source: string, expectedRevision: number) =>
   invoke<ProjectSnapshot>("update_clip_source", { source, expectedRevision });
+export type ClockEdit =
+  | { kind: "tempo"; tempo: number }
+  | { kind: "meter"; numerator: number; denominator: number };
+
+export const clipClock = (request: {
+  document_start: number; revision: number; content_epoch: number; save_epoch: number; edit: ClockEdit;
+}) => invoke<ProjectSnapshot>("clip_clock", { request });
+
+type ClipNoteKey = { pitch: number } | { pad: string };
+export type ClipNoteUpdate = { pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number };
+export type ClipNoteChange =
+  | { action: "channel"; channel: number | null }
+  | { action: "delete"; event_id: number }
+  | ({ action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey)
+  | ({ action: "update"; event_id: number; member: number } & ClipNoteUpdate);
+
+export const editClipNote = (base: ClipBase, request: {
+  placement_id: number; instrument_id: number; scope: ClipScope; change: ClipNoteChange;
+}) => invoke<ProjectSnapshot>("clip_notes", { base, request });
+
 export const movePlacement = (placement: number, track: number, start: string, expectedRevision: number) =>
   invoke<ProjectSnapshot>("clip_operation", {
     request: { action: "move", placement_id: placement, track_id: track, start, expected_revision: expectedRevision },

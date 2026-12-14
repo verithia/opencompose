@@ -72,6 +72,21 @@ describe("analyser axis mapping", () => {
 });
 
 describe("parametric EQ response vs the Rust table", () => {
+  it("draws the octave bandwidth with the Q for the actual curve sample rate", () => {
+    const band = toBand({ slot: "band1", shape: "bell", freq: 13_000, q: 1, gain_db: 6 });
+    const width = { ...band, widthOctaves: 1.25 };
+    for (const [rate, q] of [
+      [44_100, 0.5342964621640308],
+      [48_000, 0.614248865803904],
+      [88_200, 0.9554795896665197],
+      [96_000, 0.9801154533937425],
+    ]) {
+      const atShoulder = responseDb([width], 9_000, rate);
+      expect(atShoulder).toBeCloseTo(responseDb([{ ...band, q }], 9_000, rate), 10);
+      expect(Math.abs(atShoulder - responseDb([band], 9_000, rate))).toBeGreaterThan(0.01);
+    }
+  });
+
   it("draws the 20 kHz cutoff at its authored frequency at 44.1 kHz", () => {
     const band = toBand({
       slot: "band7",

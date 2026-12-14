@@ -62,8 +62,8 @@ describe("external project synchronization", () => {
     await store.saveForUnsavedPrompt();
     expect(await prompt).toBe(true);
     expect(store.dirty()).toBe(false);
-    if (command === "open_file") await store.openFile("/other.ocp");
-    else await store.openClipFile("/other.ocp");
+    if (command === "open_file") await store.openFile("/other.ocp", "score");
+    else await store.openFile("/other.ocp");
     expect(calls(command)[0][1]).toMatchObject({ path: "/other.ocp", expectedRevision: 11 });
     expect(store.documentIdentity()).toEqual({ generation, path: loaded.file_path });
     expect(store.projectRevision).toBe(12);
@@ -95,7 +95,7 @@ describe("external project synchronization", () => {
     const generation = store.documentIdentity().generation;
     const pending = kind === "playback" ? store.setAudioClipPlayback(0, { reverse: true })
       : kind === "rename" ? store.renamePreset("old", "new") : null;
-    const opening = store.openFile("/busy.ocp");
+    const opening = store.openFile("/busy.ocp", "score");
     await vi.waitFor(() => expect(rejectOpen).toBeDefined());
     live = edited;
     if (pending) {
@@ -122,7 +122,7 @@ describe("external project synchronization", () => {
     const editing = kind === "playback" ? store.setAudioClipPlayback(0, { reverse: true })
       : store.renamePreset("old", "new");
     invokeMock.mockRejectedValueOnce({ kind: "project_in_use" });
-    await store.openFile("/busy.ocp");
+    await store.openFile("/busy.ocp", "score");
     finish();
     await editing;
     expect(store.projectRevision).toBe(11);
@@ -139,13 +139,13 @@ describe("external project synchronization", () => {
     invokeMock.mockImplementationOnce(() => new Promise(resolve => {
       release = () => resolve(snapshot(11, "Superseded"));
     }));
-    const first = store.openFile("/first.ocp");
+    const first = store.openFile("/first.ocp", "score");
     await vi.waitFor(() => expect(release).toBeDefined());
     invokeMock.mockRejectedValueOnce({ kind: "project_in_use" });
     invokeMock.mockResolvedValueOnce({
       ...snapshot(12, "Survivor", "/first.ocp"), document_start: 11, save_epoch: 2, dirty: true,
     });
-    await store.openFile("/busy.ocp");
+    await store.openFile("/busy.ocp", "score");
     release();
     await first;
     expect(store.documentIdentity()).toEqual({ generation: generation + 1, path: "/first.ocp" });
@@ -182,9 +182,9 @@ describe("external project synchronization", () => {
       });
       if (command === "get_transport_state") return TRANSPORT_STOPPED();
     });
-    const opening = store.openFile("/busy.ocp");
+    const opening = store.openFile("/busy.ocp", "score");
     await vi.waitFor(() => expect(resume).toBeDefined());
-    await store.openFile("/other.ocp");
+    await store.openFile("/other.ocp", "score");
     resume();
     await opening;
     expect(store.project.name).toBe("Other");
@@ -193,7 +193,9 @@ describe("external project synchronization", () => {
     expect(store.error()).toBeNull();
   });
 
-  it.each(["success", "edit-first", "save-first", "failure", "different"])("matches a Save As received before the Open reply to its installation (%s)", async outcome => {
+  it.each((["score", "clip"] as const).flatMap(reader =>
+    ["success", "edit-first", "save-first", "failure", "different"].map(outcome => ({ reader, outcome })),
+  ))("matches a Save As received before the $reader Open reply to its installation ($outcome)", async ({ reader, outcome }) => {
     await mount();
     const start = { ...snapshot(10), document_start: 8, save_epoch: 1 };
     const opened = { ...snapshot(11, "Opened", "/B.ocp"), document_start: 11, save_epoch: 1 };
@@ -209,14 +211,14 @@ describe("external project synchronization", () => {
       if (command === "set_loop_region") return {
         start_beats: args.startBeats, end_beats: args.endBeats, enabled: args.enabled,
       };
-      if (command === "open_file") return new Promise((resolve, reject) => {
+      if (command === (reader === "clip" ? "clip_project" : "open_file")) return new Promise((resolve, reject) => {
         finish = () => outcome === "failure" ? reject({ kind: "project_in_use" })
           : resolve(outcome === "different" ? other : opened);
       });
       if (command === "get_transport_state") return TRANSPORT_STOPPED();
       if (command === "get_undo_state") return { can_undo: true, can_redo: false };
     });
-    const opening = store.openFile(outcome === "different" ? "/D.ocp" : "/B.ocp");
+    const opening = store.openFile(outcome === "different" ? "/D.ocp" : "/B.ocp", reader);
     await vi.waitFor(() => expect(finish).toBeDefined());
     if (outcome === "edit-first") emit({ snapshot: edited, replaces_document: false });
     emit({ snapshot: saved, replaces_document: false });
@@ -278,6 +280,63 @@ describe("external project synchronization", () => {
     expect(invokeMock).toHaveBeenCalledWith("save_file", {
       path: null, expectedPath: saved.file_path, expectedRevision: 11, expectedSaveEpoch: 3,
     });
+  });
+
+  it("refreshes only the clip edit base after an external inverse at the same revision", async () => {
+    const base = { ...snapshot(10), document_start: 8, save_epoch: 2, content_epoch: 4,
+      authored: { project: { buses: [], tracks: [{ id: 5, name: "Keys", placements: [{ id: 7 }] }] },
+        playback_gap: null } };
+    invokeMock.mockResolvedValueOnce(base);
+    await store.initProject();
+    await mount();
+    const before = store.clockTarget();
+    expect(before.content_epoch).toBe(4);
+    const generation = store.documentIdentity().generation;
+    invokeMock.mockClear();
+    // The operator can type after terminal_edit_check but before publication.
+    store.editDraft("unfinished");
+    const next = { ...base, content_epoch: 6 };
+    emit({ snapshot: next, replaces_document: false });
+    expect(store.dslDraft()?.source).toBe("unfinished");
+    expect(store.staleDraft()).toBe(false);
+    store.editDraft(store.dslSource());
+    expect(store.selectedPlacementId()).toBe(7);
+    expect(store.documentIdentity().generation).toBe(generation);
+    expect(store.projectRevision).toBe(10);
+    expect(store.dirty()).toBe(false);
+    expect(calls("get_undo_state")).toHaveLength(0);
+    expect(store.clockTarget().content_epoch).toBe(6);
+
+    for (const invalid of [
+      base, next, { ...next, content_epoch: 7, document_start: 9 },
+      { ...next, content_epoch: 7, save_epoch: -1 }, { ...next, content_epoch: 7, transaction_id: 1 },
+      { ...next, content_epoch: 7, dsl_source: "different" },
+      { ...next, content_epoch: 7, file_path: "/music/other.ocp" },
+    ]) expect(store.applyExternalSnapshot(invalid)).toBe(false);
+
+    // Even a local no-op completed before the inverse can arrive late.
+    store.applyPreviewSnapshot(base);
+    await store.setTempo(137, before);
+    expect(calls("clip_clock")).toHaveLength(0);
+    invokeMock.mockResolvedValueOnce({ ...next, revision: 11, content_epoch: 7 });
+    await store.setTempo(137);
+    expect(calls("clip_clock")[0][1]).toMatchObject({
+      request: { document_start: 8, revision: 10, content_epoch: 6, save_epoch: 2 },
+    });
+  });
+
+  it.each(["/music/current.ocp", "/music/copy.ocp"])("keeps a newer save to %s when the inverse arrives late", async path => {
+    const base = { ...snapshot(10), document_start: 8, save_epoch: 2, content_epoch: 4, dirty: true,
+      authored: { project: { buses: [], tracks: [] }, playback_gap: null } };
+    invokeMock.mockResolvedValueOnce(base);
+    await store.initProject();
+    await mount();
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile(path), revision: 10, save_epoch: 3 });
+    expect(await store.saveFile(path)).toBe(true);
+    emit({ snapshot: { ...base, content_epoch: 6 }, replaces_document: false });
+    expect(store.clockTarget()).toMatchObject({ document_start: 8, revision: 10, save_epoch: 3, content_epoch: 6 });
+    expect(store.filePath()).toBe(path);
+    expect(store.dirty()).toBe(false);
   });
 
   it("ignores stale and duplicate snapshots from the same document", async () => {
@@ -550,7 +609,7 @@ describe("playback across external document replacement", () => {
       if (command === "get_project") return { ...current, revision: 11 };
       if (command === "transport_stop") return TRANSPORT_STOPPED();
     });
-    await store.openFile("/music/refused.ocp");
+    await store.openFile("/music/refused.ocp", "score");
     expect(store.takeSolo()).toEqual(solo);
     if (origin === "external") replace();
     else {
@@ -558,7 +617,7 @@ describe("playback across external document replacement", () => {
         if (command === "open_file") return replacement;
         if (command === "transport_stop") return TRANSPORT_STOPPED();
       });
-      await store.openFile(replacement.file_path!);
+      await store.openFile(replacement.file_path!, "score");
     }
     expect(store.project.name).toBe("Opened");
     expect(store.takeSolo()).toBeNull();
@@ -595,7 +654,7 @@ describe("playback across external document replacement", () => {
     if (origin === "external") replace();
     else {
       invokeMock.mockImplementation(async command => command === "open_file" ? replacement : undefined);
-      await store.openFile(replacement.file_path!);
+      await store.openFile(replacement.file_path!, "score");
     }
     expect(store.project.name).toBe("Opened");
     expect(store.transport().record).toBeUndefined();

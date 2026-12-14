@@ -37,6 +37,24 @@ fn placement_header<'s>(line: &Line<'s>) -> Read<'s, PlacementHeader<'s>> {
 }
 
 impl Line<'_> {
+    /// A source patch for the placement flag only. Retain the spelling of the
+    /// pass, repetitions, quoted names, and any inline definition after the pipe.
+    pub fn placement_mute_edit(
+        &self,
+        muted: bool,
+    ) -> Option<(std::ops::Range<usize>, &'static str)> {
+        let tokens = placement_header(self).ok()?;
+        let mut end = self.token_range(tokens.range).end;
+        for part in tokens.parts.into_iter().skip(1) {
+            let next = self.token_range(part).end;
+            if part == "mute" {
+                return Some((if muted { next..next } else { end..next }, ""));
+            }
+            end = next;
+        }
+        Some((end..end, if muted { ", mute" } else { "" }))
+    }
+
     /// The name and pass tokens, in document bytes, for source-preserving edits.
     pub fn placement_tokens(&self) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
         let tokens = placement_header(self).ok()?;
@@ -178,7 +196,7 @@ impl Reader {
                 || text.starts_with("harmony:")
                 || text.starts_with("gain_envelope:")
                 || text.starts_with("warp:")
-                || !text.contains(':') && text != "hold"
+                || !text.contains(':') && text != "hold" && !text.starts_with("mapping(")
             {
                 rows.push(child);
             } else {

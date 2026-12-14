@@ -30,6 +30,40 @@ fn project_transport_uses_project_meter() {
 }
 
 #[test]
+fn vst_instrument_state_path_obeys_inheritance_inline_overrides_and_midi_only() {
+    let mut project = oc_dsl::parse(
+        r#"@project
+@preset parent
+  source: vst3
+  plugin: "fixture"
+  params: {state_file: "assets/voice.bin"}
+@preset child
+  extends: parent
+@track keys | preset: child, instrument: synth/lead
+@track control | preset: child, instrument: midi/out
+"#,
+    )
+    .unwrap();
+    let root = Path::new("bundle");
+    let resolve = |project: &Project, index: usize| {
+        let resolved = oc_dsl::preset::resolve(project).unwrap();
+        vst_instrument_state_path(
+            &project.presets,
+            &resolved.presets[1],
+            &resolved.tracks[index],
+            Some(root),
+        )
+    };
+    assert_eq!(resolve(&project, 0), Some(root.join("assets/voice.bin")));
+    assert_eq!(resolve(&project, 1), None);
+    project.tracks[0].engine_params = Some(vec![(
+        "vst3_state_hex".into(),
+        ParamValue::String("0102".into()),
+    )]);
+    assert_eq!(resolve(&project, 0), None);
+}
+
+#[test]
 fn state_file_path_prefers_format_specific_alias() {
     let params = vec![
         (
@@ -48,7 +82,7 @@ fn state_file_path_prefers_format_specific_alias() {
 
     assert_eq!(
         resolve_state_file_path(&params, "vst3statefile"),
-        Some("/tmp/specific.vstpreset")
+        Some((2, "/tmp/specific.vstpreset"))
     );
 }
 
@@ -67,7 +101,7 @@ fn state_file_path_falls_back_to_generic_aliases() {
 
     assert_eq!(
         resolve_state_file_path(&params, "clapstatefile"),
-        Some("/tmp/plugin.state")
+        Some((1, "/tmp/plugin.state"))
     );
 }
 
@@ -88,7 +122,10 @@ fn state_hex_prefers_format_specific_alias() {
         ),
     ];
 
-    assert_eq!(resolve_state_hex(&params, "clapstatehex"), Some("0a ff"));
+    assert_eq!(
+        resolve_state_hex(&params, "clapstatehex"),
+        Some((2, "0a ff"))
+    );
     let context = oc_host::PluginStateContext::new(
         oc_host::PluginFormat::Clap,
         Some("clap:channel"),

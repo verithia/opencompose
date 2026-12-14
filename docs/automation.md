@@ -19,6 +19,27 @@ Use an automation clip to change one parameter over time. Put the target on the 
   clip: brighten [1:1 - 2:1]
 ```
 
+## Map numeric inputs to effect parameters
+
+Use a `mapping(...)` on an envelope to convert a raw control signal into the unit of a continuous effect parameter. The following example writes a gain multiplier. The point curve changes the timing of the fade. The mapping changes the response of the gain control.
+
+```ocp
+@bus aux
+  effects:
+    - amp | gain: factor=1
+@clip fade | automation: bus(aux).fx(amp).factor, mapping(exponential, curvature=2, scale=1.5)
+  @0 0 curve=exponential curvature=3
+  @3q 0.75
+@track row
+  clip: fade [0q - 3q]
+```
+
+1. Write each input as a bare number. The point curve interpolates these numbers to give `x`.
+2. With `input_quantization_steps=N`, the mapping uses `z = floor(x * N) / N`. Otherwise `z = x`. N must be an integer from 1 through 1,000,000.
+3. A linear mapping returns `offset + scale * z`. An exponential mapping with curvature k replaces z in that expression with `expm1(k * z) / expm1(k)`. Zero curvature gives the linear response. Scale defaults to 1 and offset to 0.
+
+For example, `mapping(linear, scale=19980, offset=20, input_quantization_steps=8)` converts a 0–1 input to 20–20,000 Hz in eight equal intervals. The entire output must fit the parameter's range. Use a built-in continuous parameter or the slot wet fraction on a bus, master or main instrument output. Mapped envelopes reject unit-bearing points, Bézier handles, discrete parameters, faders, hosted parameter IDs and auxiliary outputs. LFO and recorded lanes do not accept this mapping.
+
 ## Point timing and ownership
 
 A curve attribute shapes the segment leaving that point. For example, `curve=exponential curvature=-3` changes the speed of the transition. With `step: follow`, give every point a position. With a fixed step, the next implicit point advances by that step. The last point sets the inferred length without an extra step. For one point at zero supply a positive `length:`.

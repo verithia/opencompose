@@ -79,7 +79,12 @@ it("retains short instrumental entries between dense parts and colors each part 
     { events: dense }, { events: [note(1, 4, 4)] }, { events: dense }, { events: [note(3, 4, 5)] },
   ] };
   const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
-  const paths = [...container.querySelectorAll("path")];
+  const paths = [...container.querySelectorAll("path:not([stroke-dasharray])")];
+  // Coincident dense lines merge to one continuous span. They do not take
+  // marks from the note budget or add a path per note.
+  const shared = container.querySelectorAll("path[stroke-dasharray]");
+  expect(shared).toHaveLength(1);
+  expect(shared[0].getAttribute("d")!.match(/M/g)).toHaveLength(1);
   expect(new Set(paths.map(p => p.getAttribute("stroke"))).size).toBe(4);
   const lines = paths.map(p => p.getAttribute("d")!);
   expect(lines.join("").match(/M/g)).toHaveLength(512);
@@ -136,4 +141,57 @@ it("does not tile a waveform across tempo changes that alter later passes", () =
     kind="sample" file="repeat.wav" data={{}} />);
   expect(load).not.toHaveBeenCalled();
   expect(container.querySelector("path")).toBeNull();
+});
+
+it("stripes exact unison on the original pitch and time after transposition and slip", () => {
+  const data = { instruments: [
+    { events: [note(0, 1, 4)] },
+    { transpose: { semitones: 12 }, events: [note(0, 1, 3)] },
+  ] };
+  const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} offset={.25} duration={4} />);
+  const paths = [...container.querySelectorAll("pattern path")];
+  expect(paths).toHaveLength(3);
+  expect(paths.map(p => p.getAttribute("d"))).toEqual(Array(3).fill("M0.00 16.0H72.00"));
+  expect(paths[0].getAttribute("stroke")).not.toBe(paths[1].getAttribute("stroke"));
+  expect(paths[2]).toHaveAttribute("stroke-dasharray", "2 2");
+  expect(paths[2]).toHaveAttribute("stroke-linecap", "butt");
+  expect(paths[2]).toHaveAttribute("stroke-width", "1");
+  expect(paths[2].getAttribute("stroke")).toContain("var(--bg-primary");
+});
+
+it("limits the stripe to the shared interval across retriggers and changing parts", () => {
+  const data = { instruments: [
+    { events: [note(0, 1, 4), note(1, 4, 4)] },
+    { events: [note(1, 2, 4)] },
+    { events: [note(3, 4, 4)] },
+  ] };
+  const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
+  expect(container.querySelector("path[stroke-dasharray]")).toHaveAttribute("d", "M48.00 16.0H144.00");
+});
+
+it("keeps distinct chord tones and simultaneous pads while marking only the doubled tone", () => {
+  const chord = note(0, 1, 4);
+  chord.kind.Notes.pitches.push({ note: "E", accidental: "Natural", octave: 4 });
+  const data = { instruments: [
+    { events: [chord] }, { events: [note(0, 1, 4)] },
+    { events: [{ kind: { Hits: { pads: ["kick", "hat"], performance: {} } } }] },
+  ] };
+  const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
+  const lines = [...container.querySelectorAll("path:not([stroke-dasharray])")].map(p => p.getAttribute("d"));
+  expect(lines.sort()).toEqual([
+    "M0.00 2.5H96.00M0.00 7.5H96.00",
+    "M0.00 26.7H96.00M0.00 15.3H96.00",
+    "M0.00 26.7H96.00",
+  ].sort());
+  expect(container.querySelector("path[stroke-dasharray]")).toHaveAttribute("d", "M0.00 26.7H96.00");
+});
+
+it("does not stripe a self-overlap, a touching boundary, or a different octave", () => {
+  const data = { instruments: [
+    { events: [note(0, 1, 4), note(0, 1, 4)] },
+    { events: [note(1, 1, 4), note(0, 1, 5)] },
+  ] };
+  const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
+  expect(container.querySelectorAll("path")).toHaveLength(2);
+  expect(container.querySelector("path[stroke-dasharray]")).toBeNull();
 });

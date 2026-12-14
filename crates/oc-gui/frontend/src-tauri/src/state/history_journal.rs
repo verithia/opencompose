@@ -20,7 +20,7 @@ use crate::edit_history::{
     Author, Brief, EditCause, HistoryMark, MAX_OUTSIDE_COUNT, MAX_OUTSIDE_ENTRIES, OutsideChanges,
     OutsideEntry,
 };
-use crate::project_data::{Relocation, RelocationReport};
+use crate::project_data::{OwnerAccess, Relocation, RelocationReport};
 
 /// Entries a window reload keeps below the cursor; the rest stay on disk.
 const WINDOW_BELOW: usize = 2 * HISTORY_PAGE;
@@ -843,25 +843,46 @@ impl AppStateInner {
     /// bridges the two, so every older entry still undoes onto the document
     /// it was recorded against.
     pub(crate) fn attach_history(&mut self) {
+        self.saved_clip.replace(None);
         let Some(path) = self.file_path.clone() else {
             return;
         };
         let file_sha = crate::project_data::content_sha256(&path);
-        let dir = journal::dir_for(&path);
-        if journal::read_marker(&dir).is_none()
-            && let Some(sha) = file_sha.as_deref()
-            && let Some(found) = journal::find_by_fingerprint(sha, &dir)
+        // The source may have been read before an overlapping save. Only
+        // trust the installed text when the file fingerprint still agrees.
+        if self.authored.is_some()
+            && file_sha.is_some()
+            && file_sha == crate::project_data::content_sha256_bytes(self.dsl_source.as_bytes())
         {
-            // A history whose file is gone moves with the file; one whose file
-            // is still there is copied, like a Save As. The history and every
-            // other store follow the same relocation.
-            let how = if crate::project_data::is_gone(&found.marker.path) {
-                Relocation::Move
-            } else {
-                Relocation::Copy
+            self.saved_clip
+                .replace(file_sha.clone().map(|hash| (path.clone(), hash)));
+        }
+        let dir = journal::dir_for(&path);
+        let has_history = match journal::recover_owner(&dir) {
+            Ok(present) => present,
+            Err(error) => {
+                log::warn!("[history] {}", io_text(error));
+                return;
+            }
+        };
+        if !has_history
+            && let Some(sha) = file_sha.as_deref()
+            && let Some(found) = journal::find_by_fingerprint(sha, &dir, OwnerAccess::BACKGROUND)
+        {
+            let failed = match OwnerAccess::BACKGROUND {
+                OwnerAccess::StoredOnly => found.copy_matching_history(&path).is_err(),
+                OwnerAccess::Inspect => {
+                    let how = if crate::project_data::is_gone(&found.marker.path) {
+                        Relocation::Move
+                    } else {
+                        Relocation::Copy
+                    };
+                    crate::project_data::relocate(&found.marker.path, &path, how)
+                        .history
+                        .is_failure()
+                }
             };
-            let report = crate::project_data::relocate(&found.marker.path, &path, how);
-            if report.history.is_failure() {
+            if failed {
                 log::warn!(
                     "[history] the history of {} stays where it was",
                     found.marker.path.display()

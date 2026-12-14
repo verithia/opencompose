@@ -85,7 +85,9 @@ describe("native DAW command menus", () => {
   it("uses registry categories and omits alternate bindings as duplicate actions", () => {
     expect(nativeCommandGroups(false).map((group) => group.id)).toEqual(["file", "edit", "view", "track", "transport", "help"]);
     const ids = nativeCommandGroups(false).flatMap((group) => group.items.map((item) => item.id));
-    expect(ids).toContain("file.save");
+    expect(ids).toEqual(expect.arrayContaining(["file.new", "file.open", "file.newScore", "file.openScore", "file.save"]));
+    expect(command("file.newScore").text).toBe("New score project");
+    expect(command("file.openScore").text).toBe("Open score project…");
     expect(ids).toContain("track.duplicate");
     expect(ids).not.toContain("edit.deleteBackspace");
     expect(new Set(ids).size).toBe(ids.length);

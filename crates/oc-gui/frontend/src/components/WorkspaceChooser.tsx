@@ -23,7 +23,7 @@ import { useTopmostEscape } from "./modalEscape";
 const PROJECTS_HEIGHT = "32vh";
 const RECENTS_HEIGHT = "30vh";
 
-/** A remembered folder that is gone; it stays listed so it can be forgotten. */
+/** A folder that could not be read stays available for retry or removal. */
 const MISSING_STYLE = { color: "var(--stop-red, #ef4444)", "font-size": "10px" };
 
 export function WorkspaceChooser(props: { onClose?: () => void }) {
@@ -72,7 +72,7 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
             <span class="workspace-current-label">{i18n.t("workspace.current")}</span>
             <span class="workspace-current-name">{view()?.name ?? current()}</span>
             <Show when={view()?.exists === false}>
-              <span class="workspace-missing" style={MISSING_STYLE}>{i18n.t("tooltip.notFound")}</span>
+              <span class="workspace-missing" style={MISSING_STYLE}>{i18n.t("workspace.unavailable")}</span>
             </Show>
             <span class="workspace-current-path" title={current() ?? ""}>{current()}</span>
           </div>
@@ -88,7 +88,9 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
             </div>
             <Show
               when={projects().length}
-              fallback={<div class="workspace-empty">{i18n.t("workspace.noProjects")}</div>}
+              fallback={<div class="workspace-empty">
+                {i18n.t(view()?.exists === false ? "workspace.retryFolder" : "workspace.noProjects")}
+              </div>}
             >
               <ul class="workspace-project-list" style={{ "max-height": PROJECTS_HEIGHT, "overflow-y": "auto" }}>
                 <For each={projects()}>
@@ -97,7 +99,7 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
                       <button
                         type="button"
                         class="workspace-project"
-                        aria-label={i18n.t("workspace.asScoreNamed", { name: project.name })}
+                        aria-label={i18n.t("workspace.asClipNamed", { name: project.name })}
                         title={project.path}
                         disabled={workspaceStore.busy()}
                         onClick={() => void workspaceStore.openProject(project.path)}
@@ -106,11 +108,11 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
                       </button>
                       <button
                         type="button"
-                        class="workspace-project-clip"
-                        aria-label={i18n.t("workspace.asClipNamed", { name: project.name })}
+                        class="workspace-project-score"
+                        aria-label={i18n.t("workspace.asScoreNamed", { name: project.name })}
                         disabled={workspaceStore.busy()}
-                        onClick={() => void workspaceStore.openProject(project.path, "clip")}
-                      >{i18n.t("workspace.asClip")}</button>
+                        onClick={() => void workspaceStore.openProject(project.path, "score")}
+                      >{i18n.t("workspace.asScore")}</button>
                     </li>
                   )}
                 </For>
@@ -135,7 +137,7 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
                 {(entry) => (
                   <li
                     class="workspace-recent"
-                    classList={{ current: entry.path === current(), missing: entry.exists === false }}
+                    classList={{ current: entry.path === current(), missing: workspaceStore.failedFolder() === entry.path }}
                   >
                     <button
                       type="button"
@@ -145,9 +147,9 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
                     >
                       <span class="workspace-recent-name">{entry.name}</span>
                       <span class="workspace-recent-path" title={entry.path}>{entry.path}</span>
-                      <Show when={entry.exists === false}>
+                      <Show when={workspaceStore.failedFolder() === entry.path}>
                         <span class="workspace-recent-missing" style={MISSING_STYLE}>
-                          {i18n.t("tooltip.notFound")}
+                          {i18n.t("workspace.unavailable")}
                         </span>
                       </Show>
                     </button>
@@ -179,12 +181,6 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
           disabled={workspaceStore.busy()}
           onClick={() => void workspaceStore.openProjectFile()}
         >{i18n.t("workspace.openProject")}</button>
-        <button
-          type="button"
-          class="workspace-action workspace-action-open-clip"
-          disabled={workspaceStore.busy()}
-          onClick={() => void workspaceStore.openProjectFile("clip")}
-        >{i18n.t("workspace.openClipProject")}</button>
         {/* Only while nothing is open: creating a project replaces the open one. */}
         <Show when={workspaceStore.startSurface()}>
           <button
@@ -193,12 +189,20 @@ export function WorkspaceChooser(props: { onClose?: () => void }) {
             disabled={workspaceStore.busy()}
             onClick={() => void workspaceStore.newProjectHere()}
           >{i18n.t("workspace.newProject")}</button>
+        </Show>
+        <button
+          type="button"
+          class="workspace-action workspace-action-open-score"
+          disabled={workspaceStore.busy()}
+          onClick={() => void workspaceStore.openProjectFile("score")}
+        >{i18n.t("workspace.openScoreProject")}</button>
+        <Show when={workspaceStore.startSurface()}>
           <button
             type="button"
-            class="workspace-action workspace-action-new-clip"
+            class="workspace-action workspace-action-new-score"
             disabled={workspaceStore.busy()}
-            onClick={() => void workspaceStore.newProjectHere("clip")}
-          >{i18n.t("workspace.newClipProject")}</button>
+            onClick={() => void workspaceStore.newProjectHere("score")}
+          >{i18n.t("workspace.newScoreProject")}</button>
           <button
             type="button"
             class="workspace-action workspace-action-starter-project"

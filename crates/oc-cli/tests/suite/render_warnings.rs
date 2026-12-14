@@ -126,6 +126,70 @@ fn samples(path: &Path) -> Vec<f32> {
 }
 
 #[test]
+fn disconnected_insert_is_audible_in_bus_only_stems_but_absent_from_the_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("song.ocp"),
+        r#"@project "Bus tap"
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.25}
+  effects:
+    - limiter: lookahead=2ms
+@track row
+  @clip a [0q - 1q]
+    - first | preset: tone, routes: []
+      C4 q
+  @clip b [1q - 2q]
+    - second | preset: tone
+      E4 q
+"#,
+    )
+    .unwrap();
+    let output = crate::ocp()
+        .current_dir(root)
+        .env("OPENCOMPOSE_CONFIG_DIR", root.join("profile"))
+        .env_remove("OCP_SOUNDFONT")
+        .args([
+            "render",
+            "song.ocp",
+            "--stems",
+            "buses",
+            "--no-track-stems",
+            "--sample-rate",
+            "8000",
+            "--sample-format",
+            "f32",
+            "-o",
+            "mix.wav",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stems = root.join("buses");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(stems.join("stems.json")).unwrap()).unwrap();
+    let entries = manifest["stems"].as_array().unwrap();
+    assert!(entries.iter().all(|entry| entry["role"] != "track"));
+    let first = entries
+        .iter()
+        .find(|entry| entry["name"] == "\x1fstage.0")
+        .unwrap();
+    let tap = samples(&stems.join(first["file"].as_str().unwrap()));
+    let mix = samples(&root.join("mix.wav"));
+    // Stereo at 8 kHz, well inside the first and second half-second gates.
+    assert!(tap[1600..6400].iter().any(|v| v.abs() > 0.01));
+    assert!(tap[9600..14400].iter().all(|v| v.abs() < 1e-6));
+    assert!(mix[1600..6400].iter().all(|v| v.abs() < 1e-6));
+    assert!(mix[9600..14400].iter().any(|v| v.abs() > 0.01));
+}
+
+#[test]
 fn stem_export_escapes_encoder_paths_and_preserves_the_three_mix_contributors() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

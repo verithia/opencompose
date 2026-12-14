@@ -52,6 +52,7 @@ pub fn write_new(path: &Path, source: &str) -> Result<(), String> {
 }
 
 /// Publish DSL last, so a failed Save As does not replace a valid saved project.
+#[cfg(test)]
 pub fn save(project: &Project, source: &str, old: Option<&Path>, new: &Path) -> Result<(), String> {
     stage_score(project, source, old, new, None)?.file.publish()
 }
@@ -163,13 +164,31 @@ pub(crate) fn save_clips(
     stage_text(collection, &destination, new, source)?.publish()
 }
 
+// A fork can retain the same open file description until exec. Closing
+// our descriptor alone would then keep the next nonblocking save out.
+// Keep each reservation through rollback, including partial staging.
+struct ResourceLocks {
+    files: Vec<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl Drop for ResourceLocks {
+    fn drop(&mut self) {
+        for file in &self.files {
+            if let Err(error) = crate::private_fs::unlock(file) {
+                log::warn!("Could not release the staged media lock: {error}");
+            }
+        }
+    }
+}
+
 /// Own the temporary file and copied assets until the document accepts the write.
 pub(crate) struct StagedFile {
     temporary: PathBuf,
     target: PathBuf,
     collected: Option<Collected>,
-    // Drop rolls back new files before the descriptors release their directories.
-    _resource_locks: Vec<std::fs::File>,
+    // StagedFile::drop rolls back new files before the fields are dropped.
+    _resource_locks: ResourceLocks,
 }
 
 impl StagedFile {
@@ -247,7 +266,9 @@ fn stage_text_in(
     } else {
         LockMode::Exclusive
     };
-    let mut resource_locks = Vec::with_capacity(directories.len());
+    let mut resource_locks = ResourceLocks {
+        files: Vec::with_capacity(directories.len()),
+    };
     for key in directories {
         let guard = crate::private_fs::lock(
             &locks.join(format!("resources-{key}.lock")),
@@ -255,7 +276,7 @@ fn stage_text_in(
             LockWait::NoWait,
         )
         .map_err(|e| e.to_string())?;
-        resource_locks.push(guard);
+        resource_locks.files.push(guard);
     }
     let collected = publish_collection(collection, destination, new)?;
     let mut file = std::fs::OpenOptions::new()
@@ -1304,6 +1325,50 @@ mod tests {
                 std::fs::read(samples.join("kick.wav")).unwrap()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_reservation_ends_even_with_inherited_descriptors() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.old().join("media")).unwrap();
+        write_sample(&f.old().join("media/kick.wav"));
+        write_sample(&f.old().join("media/snare.wav"));
+        let kit = oc_dsl::parse(KIT_SOURCE).unwrap();
+        let stage = |path: &Path| stage_score(&kit, KIT_SOURCE, Some(&f.source()), path, None);
+        let blocked = f.new_dir().join("occupied.ocp");
+        std::fs::create_dir(&blocked).unwrap();
+        let sample = f.new_dir().join("media/kick.wav");
+
+        // Like an inherited descriptor, try_clone shares the open file
+        // description. Hold every duplicate until the next save succeeds.
+        let mut inherited = Vec::new();
+        let mut reserve = |path: &Path| {
+            let staged = stage(path).unwrap();
+            let locks = &staged.file._resource_locks.files;
+            assert!(!locks.is_empty());
+            inherited.extend(locks.iter().map(|file| file.try_clone().unwrap()));
+            assert!(stage(&f.target()).is_err());
+            assert!(sample.is_file());
+            staged.file
+        };
+
+        drop(reserve(&f.target()));
+        assert!(!sample.exists());
+        assert!(reserve(&blocked).publish().is_err());
+        assert!(!sample.exists());
+        reserve(&f.target()).publish().unwrap();
+        assert!(sample.is_file());
+        stage(&f.new_dir().join("next.ocp"))
+            .unwrap()
+            .file
+            .publish()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&sample).unwrap(),
+            std::fs::read(f.old().join("media/kick.wav")).unwrap()
+        );
+        drop(inherited);
     }
 
     #[test]

@@ -84,7 +84,9 @@ impl Project {
     pub(super) fn check_session(&self) -> Check {
         self.checked_last_id().map(|_| ())
     }
-    pub(super) fn checked_last_id(&self) -> Result<u64, &'static str> {
+    /// Check session identities and return their high-water mark. Editors
+    /// allocate above this value with checked arithmetic before publication.
+    pub fn checked_last_id(&self) -> Result<u64, &'static str> {
         self.check_clock()?;
         let mut positions = read::LocalPositions::default();
         let lengths = &self.length_spellings;
@@ -224,6 +226,8 @@ impl Project {
                 }
                 ClipContent::Automation(a) => {
                     check_address(&a.target)?;
+                    a.mapped_bounds()
+                        .map_err(|_| "invalid automation mapping")?;
                     if (a.mode == Some(LaneMode::Lfo)) != a.lfo.is_some() {
                         return Err("inconsistent LFO mode");
                     }

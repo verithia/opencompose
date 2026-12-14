@@ -40,6 +40,13 @@ fn selected<'a>(doc: &'a Document<'_>, mut index: usize) -> Result<(usize, &'a L
     Err(missing())
 }
 
+pub(super) fn set_mute(source: &str, index: usize, muted: bool) -> Result<String, Issue> {
+    let doc = parse_document(source)?;
+    let (_, row) = selected(&doc, index)?;
+    let (span, text) = row.placement_mute_edit(muted).ok_or_else(missing)?;
+    apply(source, vec![(span, text.into())])
+}
+
 type Patch = (Range<usize>, String);
 
 fn apply(source: &str, mut changes: Vec<Patch>) -> Result<String, Issue> {

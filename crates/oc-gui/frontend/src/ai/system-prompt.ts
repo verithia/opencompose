@@ -93,7 +93,7 @@ ${listening(capabilities, tools)}
 ${approvals(tools)}${asking(tools)}${hostNotices()}
 ${discovery ? 'Start with project_get {"view":"summary"}. Read view "targets" and "placements" using expected_revision and expected_content_epoch from that summary. Continue with offset set to next_offset until null. Refresh the summary on a stale page. Use owner_id for scoped events, outputs, routes and points.' : ""}
 A clip definition affects all uses.
-${has("clip_operation") ? "For one occurrence, use clip_operation with make_unique, placement_id, name, expected_revision and expected_content_epoch. Read the new IDs before editing. Move one use with move, placement_id, track_id and start." : ""}
+${has("clip_operation") ? "To silence or restore a single placement including its repeats, use clip_operation with mute or unmute, placement_id, expected_revision and expected_content_epoch. For one occurrence, use clip_operation with make_unique, placement_id, name, expected_revision and expected_content_epoch. Read the new IDs before editing. Move one use with move, placement_id, track_id and start." : ""}
 ${has("project_validate") ? "Validate a complete replacement with project_validate (path, dsl)." : ""}
 ${has("edit_subtree") ? "Propose edit_subtree (path, new_dsl) and check applied. On refusal preserve the user's changes and read again." : ""}
 ${has("undo") ? "Undo and refresh after a bad edit." : ""}

@@ -9,6 +9,7 @@ use crate::ast::{
 };
 use crate::timing::ProjectClock;
 mod compact;
+pub(crate) use compact::mapped_input_bounds;
 pub use compact::{
     PreparedMapping, authored_mapped_bounds, exponential_shape, map_value, segment_shape,
     track_uses_builtin_synth, validate_encoded_parameter_curve, validate_mapped_bounds,
@@ -670,6 +671,14 @@ impl LaneCurve {
     /// point is held from the clip's head, so a clip whose points start later
     /// still writes its opening value there.
     pub fn envelope_value(&self, sample: f64) -> Option<f64> {
+        let mut hint = usize::MAX;
+        self.envelope_value_cached(sample, &mut hint)
+    }
+
+    /// Evaluate using the caller's last segment as a hint. Any initial value
+    /// is valid. After a seek, curve replacement or simultaneous writes the
+    /// same upper-bound search as a random read reestablishes the segment.
+    pub fn envelope_value_cached(&self, sample: f64, hint: &mut usize) -> Option<f64> {
         if self.is_lfo() {
             return None;
         }
@@ -678,7 +687,7 @@ impl LaneCurve {
         {
             return None;
         }
-        let value = match point_value(&self.points, sample, 0.0) {
+        let value = match point_value_cached(&self.points, sample, 0.0, hint) {
             Some(value) => Some(value),
             None if self.span.is_some() => self.points.first().map(|point| point.value),
             None => None,
@@ -756,13 +765,33 @@ where
 /// Value of a sorted point table at `position`; `ease` warps the segment
 /// progress towards a smoothstep before the segment's own curve applies.
 fn point_value(points: &[LanePoint], position: f64, ease: f64) -> Option<f64> {
+    let mut hint = usize::MAX;
+    point_value_cached(points, position, ease, &mut hint)
+}
+
+fn point_value_cached(
+    points: &[LanePoint],
+    position: f64,
+    ease: f64,
+    hint: &mut usize,
+) -> Option<f64> {
     let first = points.first()?;
     if first.position > position {
         return None;
     }
-    let index = points
-        .partition_point(|point| point.position <= position)
-        .saturating_sub(1);
+    let index = if points.get(*hint).is_some_and(|p| p.position <= position)
+        && points
+            .get(*hint + 1)
+            .is_none_or(|next| next.position > position)
+    {
+        *hint
+    } else {
+        let found = points
+            .partition_point(|point| point.position <= position)
+            .saturating_sub(1);
+        *hint = found;
+        found
+    };
     let point = &points[index];
     let Some(next) = points.get(index + 1) else {
         return Some(point.value);
@@ -1027,6 +1056,43 @@ mod tests {
             decode_plugin_automation_param("pluginparam_4A"),
             Some("J".into())
         );
+    }
+
+    #[test]
+    fn segment_hint_tracks_discontinuities_seeks_and_replacement() {
+        let make = |position, value| LanePoint {
+            position,
+            value,
+            curve: Curve::Linear,
+            tension: 1.0,
+            curvature: 0.0,
+            curvature_scale: 1.0,
+        };
+        let mut curve = LaneCurve {
+            value_mapping: None,
+            points: vec![
+                make(2.0, 0.5),
+                make(6.0, 0.0),
+                make(6.0, 1.0),
+                make(9.0, 0.75),
+            ],
+            mode: LaneMode::Envelope,
+            lfo: None,
+            smoothing_ms: 0.0,
+            sample_rate: 48_000,
+            span: Some((1.0, 12.0)),
+        };
+        let mut hint = usize::MAX;
+        for at in [0., 2., 3., 6., 7., 11., 12., 1., 4., 6., 9.] {
+            assert_eq!(
+                curve.envelope_value_cached(at, &mut hint),
+                curve.envelope_value(at)
+            );
+        }
+        assert_eq!(hint, 3);
+        curve.points.truncate(2);
+        assert_eq!(curve.envelope_value_cached(6., &mut hint), Some(0.));
+        assert_eq!(hint, 1);
     }
 
     #[test]

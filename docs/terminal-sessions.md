@@ -23,8 +23,8 @@ work=$(mktemp -d)
 export OPENCOMPOSE_CONFIG_DIR="$work/profile"
 cp crates/oc-gui/frontend/src/ai/clip-example.ocp "$work/song.ocp"
 ready=$(ocp session start --workspace "$work" --project "$work/song.ocp" \
-    --title Sketch --clips --allow-edits) || exit 1
-printf '%s\n' "$ready" | jq '{version,protocol,mode,session,revision}'
+    --title Sketch --allow-edits) || exit 1
+printf '%s\n' "$ready" | jq '{version,protocol,mode,session,revision,clips}'
 ocp session discover
 
 # Pin all later requests to the selection you made.
@@ -47,6 +47,9 @@ jq '.result | {view:"targets",expected_revision:.revision,expected_content_epoch
 For clip projects, repeat the page request with the returned `next_offset`
 as `offset` and a new request ID until `next_offset` is null. Keep the original
 revision and epoch throughout. On a stale read, restart with a new summary.
+Use fresh request IDs for that summary and the first page too. Reusing an ID
+replays its receipt. For large projects, search or narrow by owner first.
+Each page uses one of the conversation's 4,096 request IDs.
 Use `placements`, `instruments`, `outputs`, `routes`, `events`, `automation` and
 `points` for detail. For example, give `events` the instrument's `owner_id`.
 Match extra instrument outputs to their routes by `output_id`. Labels can be
@@ -60,10 +63,18 @@ misspelled page request from unexpectedly returning the entire project.
 For a clip project, `project_search` matches full names but can abbreviate labels.
 If `truncated` is true, narrow the query or page through `targets`.
 Search and target pages use `null` for the placement count of buses and their effects,
-including master effects. Inspect the routes to determine which placements feed it.
+including master effects. Inspect the routes to see which placements feed each bus.
+For an effect on a preset output, these views count each placement selecting
+that output once. A named port that needs a device lookup can make the count
+unknown. Full snapshots retain the preset owner's count.
 
-Supply an existing project inside the workspace. Use `--clips` for a clip
-document and omit it for a score. The host uses the selected reader only.
+Supply an existing project inside the workspace. By default, `session start`
+opens a clip project. Existing scripts can still specify `--clips`. For a
+score, add `--score` every time you start the host, including when reopening
+a conversation. The flags are mutually exclusive. The host uses only the
+selected reader and stops if parsing fails. Check the returned `clips` field
+before editing. It is `true` for a clip project and `false` for a score.
+
 Use `--title NAME` to create a conversation. To reopen one, replace
 `--title Sketch` with `--session "$conversation"` in the same profile and
 capture the new host ID. Omit `--allow-edits` for read-only project access.
@@ -73,6 +84,22 @@ lock and answers an authenticated request. `discover` inspects the current
 profile without attaching. One listener owns discovery in each profile.
 Profiles in one account use a shared project lock in the account data
 directory, even when they have different temporary folders.
+
+If `session start` cannot access the selected workspace or project, check
+the JSON `code` and the recovery hint on stderr. The terminal and the host
+can have different access to the same folder.
+
+- For `project_not_found`, verify both paths and reconnect a missing volume.
+- For `project_access_denied`, check file and folder permissions for the app
+  running the command. On macOS, check the affected location in **System
+  Settings → Privacy & Security → Files & Folders** for the responsible app.
+- For `project_access_timeout` or `project_unavailable`, check that the
+  storage location is responding and readable. A timeout alone does not
+  establish a permission problem.
+
+After restoring access, retry the same start command. A `project` error
+can mean the file is invalid or too large. Check the selected reader and
+the file contents before trying again.
 
 Discovery reads a private local endpoint file, verifies a fresh challenge
 at the literal loopback address and sends the request on that connection.
@@ -150,6 +177,11 @@ archive settings for note analysis. The `content_libraries` and
 `soundfonts_list` tools accept an empty object and return local registrations
 only. They skip directory scans, alternate catalogs, SoundFont inspection
 and index lookup. Use the desktop for those tasks.
+
+A successful edit can leave a valid clip document that cannot play. In that
+case the receipt includes `playback_gap_code` for the final revision. Read
+`project_get` for details. The code does not describe intermediate batch
+steps. Absence of a gap does not guarantee that media or plug-ins are available.
 
 ## Attach to an open desktop
 

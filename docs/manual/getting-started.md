@@ -39,12 +39,12 @@ npm ci
 npm run tauri dev -- --release
 ```
 
-In the workspace chooser, click **Create starter sketch** and choose a new
+In the workspace chooser, click **Create starter sketch (score)** and choose a new
 file name. The sketch uses built-in instruments. Press **Space** to play.
 The chooser refuses to overwrite an existing file.
 
-The desktop editor and CLI use different formats with the same `.ocp`
-extension. The desktop app cannot open the repository's clip examples yet.
+Choose **Open score project** to reopen the sketch. The standard **Open project
+file** action opens clip projects, including the repository's `.ocp` examples.
 To check and render them, build the CLI from the repository root in a
 separate terminal.
 

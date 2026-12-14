@@ -617,16 +617,21 @@ reads. The other files the app uses:
 
 ## Opening project files from the desktop
 
+Desktop New and Open use clip projects. Both clip projects and scores use
+`.ocp`. Choose **New score project** or **Open score project** for scores.
+Opening a file uses only the selected reader, even if parsing fails.
+
 OpenCompose registers `.ocp` files with the operating system. Opening a project
 in Finder, Explorer or a desktop file manager brings the document window to the
 front. A second launch hands its project to the running app instead of starting
-a separate editing session. File paths and local `file:` URLs are accepted; a
-network URL does not open a project.
+a separate editing session. Desktop launches use the clip reader for paths
+and local `file:` URLs. You can also pass `--clip` with an absolute path.
+Network URLs are rejected.
 
 If the open project has unsaved edits, choose **Save**, **Don’t Save** or
 **Cancel** before the requested file replaces it. If the save fails or you
 cancel it, the current project and the prompt stay. **Cancel** dismisses that
-open request. Opening the current file again only brings its window forward and
+open request. Opening the current clip file again only brings its window forward and
 keeps your edits. Requests that arrive while the app is starting or another
 dialog is open wait until the document can answer them safely.
 
@@ -650,6 +655,27 @@ Choose **Inspect clip** to keep the view open in the **Inspector**. A note clip
 shows a piano roll beside its source details. An audio clip shows the file,
 trim, gain, fades, stretch and pitch, without a note editor.
 
+### Add an instrument to a clip
+
+In a clip project, focus a selected note placement and press **Tab**, or
+right-click it and choose **Add instrument**. The **+** in the clip editor's
+instrument list opens the same picker. Type to filter, use the arrow keys to
+move through matches and press **Enter** to add the selected sound. **Page Up**
+and **Page Down** jump between sections. **Escape** returns to the opener.
+After closing the picker with Escape, press **Tab** again to leave the block.
+
+- **Create from…** adds an Instrument Preset and its first instrument together.
+  Choose OpenSynth, a seven-pad synthesized drum kit, a program in the current
+  SoundFont or an installed instrument plugin's initial sound. The plugin list
+  uses the published inventory. Actual playback still requires the plugin to load.
+- **Reuse…** adds an instrument that shares a preset and its effects with other
+  users of that preset in this project. The picker shows the project name.
+
+For repeated placements, check the scope before adding. **This occurrence**
+isolates the placement. Select **Add to all** to edit every use of the clip.
+Undo reverses the addition and any isolation together. Only successful choices
+move to the top of their section.
+
 ## First launch and appearance
 
 Until you choose otherwise, OpenCompose follows the system light or dark
@@ -663,7 +689,7 @@ replacing the project.
 
 Choose **Play test sound** to hear a quiet built-in phrase, **Stop test sound**
 to end it, or **Audio settings** to choose the output. You need no API key and
-no plugins. In the workspace chooser, **Create starter sketch** asks for a new
+no plugins. In the workspace chooser, **Create starter sketch (score)** asks for a new
 file name and writes a complete built-in example; it refuses to overwrite an
 existing file.
 

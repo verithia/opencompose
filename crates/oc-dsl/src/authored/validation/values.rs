@@ -10,6 +10,8 @@ pub enum ValueDomain {
     Level,
     Hosted,
     Synth,
+    DynamicEqWidth,
+    DynamicEqWidthWithQ,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -88,6 +90,12 @@ impl ValueRule {
 impl ValueDomain {
     pub(super) fn hint(self) -> &'static str {
         match self {
+            Self::DynamicEqWidth => {
+                "Use a width from 0 to 8 octaves on a bell, notch or band-pass filter. Zero selects Q."
+            }
+            Self::DynamicEqWidthWithQ => {
+                "Omit the explicit Q on this band or set its width to zero."
+            }
             Self::Synth => {
                 "Use the declared synth parameter unit and range or a percentage from 0 to 100."
             }
@@ -98,4 +106,94 @@ impl ValueDomain {
             }
         }
     }
+}
+
+impl Effect {
+    /// Check only authored assignments. An internal score can retain a
+    /// fallback Q alongside an active width. Both validation and direct
+    /// lowering must check the fields before that distinction is lost.
+    pub(in crate::authored) fn invalid_eq_widths(
+        &self,
+    ) -> impl Iterator<Item = (usize, ValueDomain)> + '_ {
+        matches!(self.device, EffectType::DynamicEq)
+            .then_some(self)
+            .into_iter()
+            .flat_map(width_errors)
+    }
+}
+
+fn width_errors(effect: &Effect) -> impl Iterator<Item = (usize, ValueDomain)> + '_ {
+    let schema = oc_device_schema::find_device("dynamic-eq").expect("built-in Dynamic EQ");
+    let fields: HashMap<_, _> = effect
+        .attributes
+        .iter()
+        .filter_map(|(parameter, value)| {
+            let ParameterIdentity::SchemaPath(path) = parameter else {
+                return None;
+            };
+            let [name] = path.parts() else { return None };
+            Some((name.as_str(), value))
+        })
+        .collect();
+    effect
+        .attributes
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, (parameter, value))| {
+            let ParameterIdentity::SchemaPath(path) = parameter else {
+                return None;
+            };
+            let [name] = path.parts() else { return None };
+            let band = name.strip_suffix("_width")?;
+            let width = schema.param(name).and_then(|param| {
+                match value {
+                    Value::Number(n) => Some(*n),
+                    Value::Text(text) | Value::Symbol(text) => {
+                        param.unit.parse_suffixed_number(text)
+                    }
+                    _ => None,
+                }
+                .filter(|n| (param.min..=param.max).contains(n))
+            });
+            let supported = match fields.get(format!("{band}_type").as_str()) {
+                None => true, // Default bell.
+                Some(Value::Text(label) | Value::Symbol(label)) => {
+                    oc_device_schema::dynamic_eq_band_code(label)
+                        .is_some_and(oc_device_schema::dynamic_eq_supports_width)
+                }
+                _ => false,
+            };
+            let domain = match width {
+                Some(0.0) => return None,
+                Some(_) if fields.contains_key(format!("{band}_q").as_str()) => {
+                    ValueDomain::DynamicEqWidthWithQ
+                }
+                Some(_) if supported => return None,
+                _ => ValueDomain::DynamicEqWidth,
+            };
+            Some((i, domain))
+        })
+}
+
+pub(super) fn dynamic_eq_widths(effect: &Effect, site: Site, r: &mut Report) -> Check {
+    let device = Device::Effect(effect.id);
+    let mut spans = None;
+    for (i, domain) in effect.invalid_eq_widths() {
+        let parameter = &effect.attributes[i].0;
+        let at = spans
+            .get_or_insert_with(|| r.assignments(device).unwrap_or_default())
+            .get(i)
+            .map(|&(_, value)| value);
+        r.issue(
+            site.at(at),
+            FindingKind::InvalidValue {
+                domain,
+                subject: ValueSubject::Assignment {
+                    device,
+                    parameter: parameter.clone(),
+                },
+            },
+        )?;
+    }
+    Ok(())
 }

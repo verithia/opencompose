@@ -69,11 +69,20 @@ it("scans again only when the Rescan button is pressed", async () => {
 
   await screen.findByText("First Plugin");
   expect(scanCalls()[0]).toEqual(["scan_plugins", { rescan: false }]);
+  const search = screen.getByRole("textbox");
+  fireEvent.input(search, { target: { value: "First" } });
+  fireEvent.input(search, { target: { value: "" } });
+  expect(scanCalls()).toHaveLength(1);
+  expect(invokeMock).not.toHaveBeenCalledWith("list_sampler_assets");
+  expect(invokeMock).not.toHaveBeenCalledWith("project_compatibility_report");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh compatibility report" }));
+  expect(invokeMock).toHaveBeenCalledWith("project_compatibility_report");
 
   fireEvent.click(screen.getByRole("button", { name: "Rescan" }));
 
   await screen.findByText("Installed Later");
   expect(scanCalls()[1]).toEqual(["scan_plugins", { rescan: true }]);
+  expect(invokeMock).toHaveBeenCalledWith("list_sampler_assets");
 });
 
 it("repaints the list when a background inventory refresh lands", async () => {
@@ -87,6 +96,8 @@ it("repaints the list when a background inventory refresh lands", async () => {
 
   await screen.findByText("Installed Later");
   expect(scanCalls()[1]).toEqual(["scan_plugins", { rescan: false }]);
+  expect(invokeMock).not.toHaveBeenCalledWith("list_sampler_assets");
+  expect(invokeMock).not.toHaveBeenCalledWith("project_compatibility_report");
   // The quiet refresh never puts the button into its scanning state.
   expect(screen.queryByRole("button", { name: "Scanning…" })).toBeNull();
   await waitFor(() => expect(screen.queryByText("First Plugin")).toBeNull());

@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
 import { peaksMissing } from "../stores/audioPeaks";
 import { store } from "../stores/project";
 import { panelStore } from "../stores/panels";
@@ -12,8 +12,9 @@ import { beginPointerDrag } from "../utils/pointerDrag";
 import { createTimelineViewport } from "../utils/timelineViewport";
 import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
 import { TextPromptDialog } from "./TextPromptDialog";
+import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipThumbnail } from "./ClipThumbnail";
-import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { isContextMenuOpen, openContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useTooltip } from "./Tooltip";
 import "./ClipTimeline.css";
 
@@ -38,9 +39,35 @@ const caption = (p: ClipRowPlacement, width: number) => {
 };
 const rank = (p: ClipRowPlacement) => p.muted ? -1 : p.kind === "automation" ? 0 : 1;
 
+// A keyed For may detach and reinsert a retained button as siblings enter
+// on both sides, dropping keyboard focus and pointer capture. The row's paint
+// order is immutable for a snapshot, so only newly mounted nodes need inserting.
+function PlacementButtons(props: {
+  placements: ClipRowPlacement[];
+  children: (p: ClipRowPlacement) => JSX.Element;
+}) {
+  const host = <div style={{ display: "contents" }} /> as HTMLDivElement;
+  const buttons = mapArray(() => props.placements, p => {
+    const button = props.children(p) as HTMLButtonElement;
+    onCleanup(() => button.remove());
+    return button;
+  });
+  createRenderEffect(() => {
+    const next = buttons();
+    let cursor = host.firstChild;
+    for (const button of next) {
+      if (button === cursor) cursor = cursor.nextSibling;
+      else host.insertBefore(button, cursor);
+    }
+  });
+  return host;
+}
+
 /** The editable timeline only takes identities and grouping from the authored
  * document. A change in synth allocation must never add a UI row. */
 export function ClipTimeline() {
+  const picker = createInstrumentPicker(showClipEditor);
+  let tabOpener: HTMLElement | undefined;
   let viewport!: HTMLDivElement;
   let gutter!: HTMLDivElement;
   let ruler!: HTMLDivElement;
@@ -53,10 +80,21 @@ export function ClipTimeline() {
   const [customZoom, setCustomZoom] = createSignal<number>();
   const scale = () => customZoom() ?? Math.min(28, Math.max(1, available() - 6) / total());
   const width = () => Math.max(available(), Math.ceil(total() * scale()) + 4);
+  const [scrollLeft, setScrollLeft] = createSignal(0);
+  const [dragging, setDragging] = createSignal<ClipRowPlacement>();
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
   const [follow, setFollow] = createSignal(true);
   const [pending, setPending] = createSignal(false);
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
+  const [menuOpener, setMenuOpener] = createSignal<ClipRowPlacement>();
+  // Both surfaces move focus away from the button. On close they clear their
+  // state before restoring focus, so keep the opener through that handoff.
+  createEffect(() => {
+    if (!menuOpener() || isContextMenuOpen() || prompt()) return;
+    queueMicrotask(() => {
+      if (!isContextMenuOpen() && !prompt()) setMenuOpener(undefined);
+    });
+  });
   const [ghost, setGhost] = createSignal<{ row: number; start: number; duration: number }>();
   const [seeking, setSeeking] = createSignal<number>();
   const cursor = () => store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats;
@@ -67,7 +105,7 @@ export function ClipTimeline() {
   });
   const button = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]');
   const focus = (id: number) => button(id)?.focus({ preventScroll: true });
-  function reveal(row: ClipRow, p: ClipRowPlacement) {
+  function reveal(row: ClipRow, p: ClipRowPlacement, takeFocus = true) {
     store.setSelectedPlacementId(p.id);
     const x = p.start * scale();
     if (x < viewport.scrollLeft || x >= viewport.scrollLeft + available())
@@ -79,7 +117,7 @@ export function ClipTimeline() {
         viewport.scrollTop = Math.max(0, top - band.offsetHeight);
     }
     measure();
-    focus(p.id);
+    if (takeFocus) focus(p.id);
   }
   // The bottom editor animates open. A result visible before the split
   // can slide underneath it. Only follow a row that was already visible,
@@ -104,10 +142,21 @@ export function ClipTimeline() {
   function measure() {
     const size = viewport.clientWidth - gutter.offsetWidth;
     const widthChanged = size > 0 && size !== available();
-    if (widthChanged) setAvailable(size);
+    batch(() => {
+      if (widthChanged) setAvailable(size);
+      scroll(widthChanged);
+    });
+  }
+  function scroll(resized = false) {
     const left = viewport.scrollLeft;
-    if (widthChanged || left < bounds().left + available() / 3 || left + available() * 1.33 > bounds().right)
-      setBounds({ left: left - available(), right: left + 2 * available() });
+    if (!resized && left === scrollLeft() && bounds().right) return;
+    const size = available();
+    batch(() => {
+      setScrollLeft(left);
+      // The ruler can move in larger steps than the placement windows.
+      if (resized || left < bounds().left + size / 3 || left + size * 1.33 > bounds().right)
+        setBounds({ left: left - size, right: left + 2 * size });
+    });
   }
   function zoom(factor: number, anchor = available() / 2) {
     const beat = (viewport.scrollLeft + anchor) / scale();
@@ -121,7 +170,8 @@ export function ClipTimeline() {
     measure();
   }
   const marks = createMemo(() => {
-    const result: { bar: number; x: number; show: boolean }[] = [];
+    const bars: number[] = [];
+    const labels = new Set<number>();
     const c = clock();
     const from = c.barBeatAt(Math.max(0, bounds().left / scale())).bar;
     const last = c.barBeatAt(Math.min(width(), bounds().right) / scale()).bar;
@@ -129,12 +179,12 @@ export function ClipTimeline() {
     const step = Math.max(1, Math.ceil((last - from) / 1200));
     for (let bar = from; bar <= last; bar += step) {
       const x = c.barStartQuarter(bar) * scale();
-      const show = x - lastLabel >= 37;
-      if (show) lastLabel = x;
-      result.push({ bar, x, show });
+      bars.push(bar);
+      if (x - lastLabel >= 37) { labels.add(bar); lastLabel = x; }
     }
-    return result;
+    return { bars, labels };
   });
+  const barLeft = (bar: number) => px(clock().barStartQuarter(bar) * scale());
   createEffect(on(() => store.documentIdentity().generation, () => {
     cancel?.();
     setPrompt(undefined);
@@ -200,6 +250,7 @@ export function ClipTimeline() {
     let owner: number | undefined;
     cancel?.();
     if (!p) setSeeking(start);
+    else setDragging(p);
     cancel = beginPointerDrag({
       element: e.currentTarget, pointerId: e.pointerId,
       onMove(x, y) {
@@ -211,6 +262,7 @@ export function ClipTimeline() {
       },
       onEnd(committed, release) {
         if (owner !== undefined) endBlockGesture(owner);
+        setDragging(undefined);
         setGhost(undefined);
         setSeeking(undefined);
         if (!committed || !release || !current()) return;
@@ -244,11 +296,16 @@ export function ClipTimeline() {
       : v.start <= at(x) && v.end > at(x));
     const items: ContextMenuItem[] = [
       { type: "heading", label: p.label },
+      { label: t("clipEditor.open"), onSelect: () => { if (current()) showClipEditor(p.id); } },
       { label: t("arrangement.seek"), onSelect: () => { if (current()) void store.seek(p.start); } },
       { label: t("dsl.move"), disabled: blocked(), onSelect: () => {
         if (current()) setPrompt({ placement: p, track: row.id, unique: false });
       } },
     ];
+    if (p.kind === "notes") items.splice(items.length - 2, 0, {
+      label: t("clipEditor.addInstrument"), disabled: blocked() || picker.blocked(),
+      onSelect: () => { if (current() && !blocked() && picker.open(p.id)) tabOpener = opener; },
+    });
     if (p.startExpression && rows().length > 1) items.push({
       type: "group", label: t("arrangement.moveTo"), disabled: blocked(),
       items: rows().filter(other => other !== row).map(other => ({
@@ -267,33 +324,54 @@ export function ClipTimeline() {
     })));
     items.push({ type: "separator" }, { type: "info", rows: details(row, p) });
     openContextMenu({ x, y, items });
+    setMenuOpener(p);
   }
 
   const details = (row: ClipRow, p: ClipRowPlacement) => clipInfo(row, p, clock(), uses().get(p.clipId)!);
   onMount(() => {
     resizeViewport();
+    // Register after the shared observer so both read scrollLeft before any writes.
+    const scrolled = () => scroll();
+    viewport.addEventListener("scroll", scrolled, { passive: true });
+    const fromEditor = (event: Event) => {
+      const id = (event as CustomEvent<{id: number}>).detail?.id;
+      if (id !== store.selectedPlacementId()) return;
+      for (const row of rows()) {
+        const p = row.placements.find(p => p.id === id);
+        if (p) { reveal(row, p, false); break; }
+      }
+    };
+    window.addEventListener("oc:reveal-placement", fromEditor);
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resizeViewport) : null;
     observer?.observe(viewport);
     const commands = [
+      registerCommand("view.toggleClips", () => {
+        if (!panelStore.getFloating("clips")) return false;
+        panelStore.toggleMinimize("clips");
+        panelStore.bringToFront("clips");
+      }),
       registerCommand("view.zoomIn", () => zoom(1.5)),
       registerCommand("view.zoomOut", () => zoom(1/1.5)),
       registerCommand("view.zoomToFit", fit),
       registerCommand("view.followPlayhead", () => { setFollow(v => !v); }),
     ];
     onCleanup(() => {
+      window.removeEventListener("oc:reveal-placement", fromEditor);
       cancel?.();
+      viewport.removeEventListener("scroll", scrolled);
       observer?.disconnect();
       commands.forEach(dispose => dispose());
     });
   });
   return <div class="timeline-panel clip-arrangement" onPointerDown={() => panelStore.setActiveRegion("timeline")}>
+    <picker.View />
     <Show when={store.authored()?.playback_gap}>{gap =>
       <div class="clip-warning" role="status">
         <span class="selectable">{t("dsl.unavailable")} {gap().message}</span>
         <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>
       </div>
     }</Show>
-    <div class="clip-scroll" ref={viewport} onScroll={measure} onWheel={e => {
+    <div class="clip-scroll" ref={viewport} onWheel={e => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, Math.max(0, e.clientX - gutter.getBoundingClientRect().right));
@@ -315,17 +393,30 @@ export function ClipTimeline() {
                 : e.key === "Home" ? 0 : e.key === "End" ? total() : null;
               if (next != null) { e.preventDefault(); e.stopPropagation(); void store.seek(next); }
             }}>
-            <For each={marks()}>{mark => <span style={{ left: px(mark.x) }}>{mark.show ? mark.bar : ""}</span>}</For>
+            <For each={marks().bars}>{bar => <span style={{ left: barLeft(bar) }}>{marks().labels.has(bar) ? bar : ""}</span>}</For>
           </div>
         </div>
         <div class="clip-lines">
-          <For each={marks()}>{mark => <i style={{ left: px(mark.x) }} />}</For>
+          <For each={marks().bars}>{bar => <i style={{ left: barLeft(bar) }} />}</For>
           <b style={{ left: px((seeking() ?? cursor()) * scale()) }} />
         </div>
         <For each={rows()}>{(row, index) => {
           const [nearby, setNearby] = createSignal(false);
-          const visible = createMemo(() => row.placements.filter(p => p.end * scale() >= bounds().left &&
-            p.start * scale() <= bounds().right).sort((a, b) => rank(a) - rank(b) || (b.end - b.start) - (a.end - a.start)));
+          const [focused, setFocused] = createSignal<ClipRowPlacement>();
+          const ordered = [...row.placements].sort((a, b) => rank(a) - rank(b) || (b.end - b.start) - (a.end - a.start));
+          // Stagger the rows so aligned clip boundaries don't mount every row at
+          // once. Even a scrollbar jump gets half a screen of overscan immediately.
+          const origin = createMemo(() => {
+            const step = available() / 2;
+            const phase = (index() * 3 % 8) / 8;
+            return (Math.floor(scrollLeft() / step + phase) - phase) * step;
+          });
+          const visible = createMemo(() => {
+            const left = (origin() - available() / 2) / scale();
+            const right = (origin() + 2 * available()) / scale();
+            const active = focused(), held = dragging(), opener = menuOpener();
+            return ordered.filter(p => p === active || p === held || p === opener || (p.end >= left && p.start <= right));
+          }, [], { equals: (a, b) => a.length === b.length && a.every((p, i) => p === b[i]) });
           return <div class="clip-row" data-clip-row={row.id} ref={el => visibility.observe(el, setNearby)}
             style={{ "--row-ink": row.color || "var(--track-color-" + (index() % 8) + ")" }}>
             <div class="clip-gutter">
@@ -333,8 +424,8 @@ export function ClipTimeline() {
               <span title={row.name}>{row.name}</span>
               <Show when={row.muted}><small>{t("tooltip.muted")}</small></Show>
             </div>
-            <div class="clip-band" onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
-              <For each={visible()}>{p => {
+            <div class="clip-band" onFocusOut={() => setFocused(undefined)} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
+              <PlacementButtons placements={visible()}>{p => {
                 const w = () => (p.end - p.start) * scale();
                 const count = instrumentCount(p);
                 const title = () => count > 1 ? t("timeline.playlistNoteGroup", { name: p.label, count }) : p.label;
@@ -344,10 +435,32 @@ export function ClipTimeline() {
                   aria-label={title() + (p.muted || row.muted ? " · " + t("tooltip.muted") : "")}
                   aria-pressed={store.selectedPlacementId() === p.id}
                   style={{ left: px(p.start * scale()), width: px(Math.max(1, w())), "--clip-ink": p.color || "var(--row-ink)" }}
+                  onFocus={() => setFocused(p)}
                   onPointerDown={e => gesture(e, row, p)}
-                  onClick={() => store.setSelectedPlacementId(p.id)}
-                  onDblClick={() => { store.setSelectedPlacementId(p.id); showClipSource(); }}
+                  onClick={e => {
+                    tabOpener = undefined;
+                    store.setSelectedPlacementId(p.id);
+                    // WebKit leaves pointer-clicked buttons unfocused, so
+                    // Tab would otherwise skip the selected placement.
+                    e.currentTarget.focus({ preventScroll: true });
+                  }}
+                  onDblClick={() => showClipEditor(p.id)}
                   onKeyDown={e => {
+                    // After Escape restores focus, the next Tab leaves the block.
+                    if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey
+                      && !e.defaultPrevented && !e.isComposing && !e.repeat && !blocked() && p.kind === "notes") {
+                      if (tabOpener === e.currentTarget) tabOpener = undefined;
+                      else if (picker.open(p.id)) {
+                        tabOpener = e.currentTarget;
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }
+                    }
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      showClipEditor(p.id);
+                    }
                     if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row, p);
                   }}
                   onContextMenu={e => context(e, row, p)}
@@ -359,12 +472,12 @@ export function ClipTimeline() {
                   </Show>
                   <Show when={nearby() && w() >= 8}>
                     <div class="clip-picture" classList={{ "no-media": missing() }}>
-                      <ClipThumbnail kind={p.kind} file={p.file} data={p.data} start={p.start}
+                      <ClipThumbnail placement={p} kind={p.kind} file={p.file} data={p.data} start={p.start}
                         stereoOffset={p.stereoOffset} duration={p.end - p.start} pass={p.pass} offset={p.offset} clock={clock()} />
                     </div>
                   </Show>
                 </button>;
-              }}</For>
+              }}</PlacementButtons>
               <Show when={ghost()?.row === row.id}>
                 <div class="clip-drop" style={{ left: px(ghost()!.start * scale()), width: px(ghost()!.duration * scale()) }} />
               </Show>
@@ -405,6 +518,17 @@ export function ClipTimeline() {
         }} />;
     }}</Show>
   </div>;
+}
+
+function showClipEditor(id: number) {
+  store.setSelectedPlacementId(id);
+  const floating = panelStore.getFloating("clips");
+  if (floating) {
+    if (floating.minimized) panelStore.toggleMinimize("clips");
+    panelStore.bringToFront("clips");
+  } else panelStore.openBottom("clips");
+  const editor = document.querySelector<HTMLElement>(".clip-editor");
+  editor?.focus({ preventScroll: true });
 }
 
 export function showClipSource() {

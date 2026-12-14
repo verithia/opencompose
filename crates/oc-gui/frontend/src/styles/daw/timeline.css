@@ -1037,6 +1037,10 @@
   cursor: pointer;
 }
 
+.tempo-lane-toggle[aria-disabled="true"] {
+  cursor: help;
+}
+
 .tempo-lane-toggle:hover {
   color: var(--text-primary);
   border-color: var(--border-light);
