@@ -117,7 +117,62 @@ describe("HistoryPanel", () => {
     const { container, getByLabelText } = render(() => <HistoryPanel />);
     await waitFor(() => expect(container.querySelectorAll(".undo-history-entry").length).toBe(4));
     fireEvent.click(getByLabelText("Restore level 2"));
-    expectInvoked("history_jump", { level: 2 });
+    expectInvoked("history_page", { expectedRevision: store.documentRevision() });
+    expectInvoked("history_jump", { level: 2, expectedRevision: store.documentRevision(), expectedTotal: 3 });
+  });
+
+  function externalChange(replaces = true) {
+    const revision = store.documentRevision() + 1;
+    history = [
+      entry(1, set({ kind: "tempo", from: 90, to: 100 }), ["transport"]),
+      entry(2, set({ kind: "tempo", from: 100, to: 110 }), ["transport"]),
+    ];
+    expect(store.applyExternalSnapshot({
+      ...makeSnapshot({ name: replaces ? "Second project" : "Test Project" }), revision,
+      ...(replaces ? { document_start: revision } : {}),
+    }, replaces)).toBe(true);
+  }
+
+  it.each([true, false])("retires old rows before an external history refresh (replacement %s)", async replaces => {
+    const { container } = render(() => <HistoryPanel />);
+    await store.refreshHistory();
+    const old = container.querySelector<HTMLButtonElement>('[data-level="1"]')!;
+    expect(old.textContent).toContain("120 to 128");
+    const invoke = invokeMock.getMockImplementation()!;
+    let release!: () => void;
+    const reading = new Promise<void>(resolve => { release = resolve; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "history_page") await reading;
+      return invoke(command, args);
+    });
+    try {
+      externalChange(replaces);
+      await Promise.resolve();
+      if (old.isConnected) old.click();
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "history_jump")).toBe(false);
+    } finally {
+      release();
+    }
+    await waitFor(() => expect(container.querySelector('[data-level="1"]')?.textContent).toContain("90 to 100"));
+    container.querySelector<HTMLButtonElement>('[data-level="1"]')!.click();
+    expectInvoked("history_jump", { level: 1, expectedRevision: store.documentRevision() });
+  });
+
+  it("does not clear the new document with the previous document's confirmation", async () => {
+    let decide!: (yes: boolean) => void;
+    dialog.ask.mockReturnValueOnce(new Promise<boolean>(resolve => { decide = resolve; }));
+    const { getByLabelText, getByText } = render(() => <HistoryPanel />);
+    await store.refreshHistory();
+    fireEvent.input(getByLabelText("Keep newest"), { target: { value: "1" } });
+    fireEvent.click(getByText("Clear older history"));
+    await waitFor(() => expect(dialog.ask).toHaveBeenCalledTimes(1));
+    externalChange();
+    await store.refreshHistory();
+    decide(true);
+    // Let the dialog wrapper and the awaiting button handler both settle.
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "history_clear_older")).toBe(false);
+    expect(history).toHaveLength(2);
   });
 
   it("loads older entries a page at a time", async () => {
@@ -150,7 +205,9 @@ describe("HistoryPanel", () => {
     await waitFor(() => expect(container.querySelectorAll(".undo-history-entry").length).toBe(4));
     fireEvent.input(getByLabelText("Keep newest"), { target: { value: "1" } });
     fireEvent.click(getByText("Clear older history"));
-    await waitFor(() => expectInvoked("history_clear_older", { keep: 1 }));
+    await waitFor(() => expectInvoked("history_clear_older", {
+      keep: 1, expectedRevision: store.documentRevision(), expectedTotal: 3, expectedApplied: 2,
+    }));
     expect(dialog.ask).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(container.querySelector(".history-report")?.textContent)
       .toBe("Dropped 2 entries, freed 1.0 KiB"));

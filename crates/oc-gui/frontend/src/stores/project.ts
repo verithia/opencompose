@@ -101,8 +101,10 @@ const {
   undoState,
   historyView,
   historyNotice,
+  refreshVisibleHistory,
   refreshUndoState,
   refreshHistory,
+  refreshAfterPrune,
   loadOlderHistory,
   watchHistory,
   undo,
@@ -110,7 +112,7 @@ const {
   restoreUndoLevel,
   clearUndoHistory,
 } = createUndoStore(applySnapshot, setError,
-  () => `${projectLoadEpoch}:${documentLoadPending ?? "ready"}:${documentIdentity().generation}:${appliedRevision}`,
+  () => `${projectLoadEpoch}:${loadingDocument() ? documentLoadPending : "ready"}:${documentIdentity().generation}:${documentRevision()}`,
   () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null);
 
 const {
@@ -343,6 +345,7 @@ async function cancelDocumentLoad(loadEpoch: number, reconcile = true): Promise<
   finishDocumentLoad();
   discardOnLoad = null;
   if (edit) applyWithUndo(edit.snapshot, edit.origin);
+  else refreshVisibleHistory();
 }
 
 function rememberEdit(snap: ProjectSnapshot, origin?: SnapshotOrigin): void {
@@ -490,6 +493,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   snapshotEpoch += 1;
   // A replacement, unlike an edit, invalidates every index-based local pick.
   noteDocument(snap);
+  refreshVisibleHistory();
   clampTrackPicks(snap.project.tracks.length);
   adoptArrangementDuration(snap.duration_seconds);
   if (snap.settled_transport) adoptSettledTransport(snap.settled_transport);
@@ -2197,6 +2201,7 @@ export const store = {
   redo,
   restoreUndoLevel,
   refreshHistory,
+  refreshAfterPrune,
   refreshUndoState,
   loadOlderHistory,
   watchHistory,

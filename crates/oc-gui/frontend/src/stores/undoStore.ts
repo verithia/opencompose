@@ -32,7 +32,12 @@ export function createUndoStore(
     canRedo: false,
   });
 
-  const [historyView, setHistoryView] = createSignal<HistoryView>(EMPTY_VIEW);
+  const [loaded, setLoaded] = createSignal<{ owner: string | number; view: HistoryView }>();
+  // A stale page loses its actions immediately, even if the next read fails.
+  function historyView(): HistoryView {
+    const page = loaded();
+    return page && ownsContext(page.owner) ? page.view : EMPTY_VIEW;
+  }
   const [notice, setNotice] = createSignal<HistoryNotice | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   /** Open History views; with none, an edit reads no history page. */
@@ -52,9 +57,11 @@ export function createUndoStore(
   async function readHistory(request: number, owner: string | number) {
     if (request !== historyRequest || !ownsContext(owner)) return;
     try {
-      const page = await api.historyPage();
+      const revision = currentRevision();
+      if (revision === null) return;
+      const page = await api.historyPage(revision);
       if (request === historyRequest && ownsContext(owner) && page && Array.isArray(page.entries)) {
-        setHistoryView({ ...page });
+        setLoaded({ owner, view: page });
       }
     } catch { /* ignore */ }
   }
@@ -83,12 +90,28 @@ export function createUndoStore(
     const request = historyRequest;
     const owner = context();
     try {
-      const page = await api.historyPage(oldest.index - 1);
+      const revision = currentRevision();
+      if (revision === null) return;
+      const page = await api.historyPage(revision, oldest.index - 1);
       if (request !== historyRequest || !ownsContext(owner) || historyView() !== current) return;
-      setHistoryView({ ...page, entries: [...current.entries, ...page.entries] });
+      if (page.total !== current.total || page.applied !== current.applied) {
+        await refreshAfterPrune();
+        return;
+      }
+      setLoaded({ owner, view: { ...page, entries: [...current.entries, ...page.entries] } });
     } catch (e) {
       if (ownsContext(owner)) setError(String(e));
     }
+  }
+
+  function refreshVisibleHistory() {
+    if (!watchers) return;
+    // Most snapshots start refreshUndoState immediately. A save or reload
+    // can advance the revision without scheduling that status read.
+    const request = historyRequest;
+    queueMicrotask(() => {
+      if (watchers && request === historyRequest && historyView() === EMPTY_VIEW) void refreshHistory();
+    });
   }
 
   /** A History view is open; returns the call that closes it. */
@@ -157,13 +180,23 @@ export function createUndoStore(
   const undo = () => step(api.historyUndo, "undid");
   const redo = () => step(api.historyRedo, "redid");
   /** Jump so `level` entries are applied; 0 is before the oldest kept one. */
-  const restoreUndoLevel = (level: number) => step(revision => api.historyJump(level, revision), "jumped");
+  async function restoreUndoLevel(level: number, entry?: UndoHistoryEntry) {
+    const page = historyView();
+    if (page === EMPTY_VIEW || (entry && !page.entries.includes(entry))) return;
+    await step(revision => api.historyJump(level, revision, page.total), "jumped");
+  }
+
+  // Clearing retained levels changes their indices, but does not cancel
+  // acknowledgements of unrelated Undo/Redo commands already in flight.
+  function refreshAfterPrune() {
+    setLoaded(undefined);
+    return refreshUndoState();
+  }
 
   function clearUndoHistory() {
     sequence = undefined;
     setUndoState({ canUndo: false, canRedo: false });
-    setHistoryView(EMPTY_VIEW);
-    void refreshUndoState();
+    void refreshAfterPrune();
   }
 
   return {
@@ -172,6 +205,8 @@ export function createUndoStore(
     historyNotice: notice,
     refreshUndoState,
     refreshHistory,
+    refreshVisibleHistory,
+    refreshAfterPrune,
     loadOlderHistory,
     watchHistory,
     undo,
