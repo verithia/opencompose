@@ -21,6 +21,7 @@
 
 use super::AudioEffect;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 const MAX_LOOKAHEAD_MS: f64 = 20.0;
 /// Default polyphase count for the true-peak detector.
@@ -30,7 +31,7 @@ pub const TRUE_PEAK_TAPS: usize = 32;
 /// Largest polyphase count the detector accepts.
 pub const TRUE_PEAK_MAX_PHASES: usize = 16;
 /// Selectable detector factors; index 0 is the original 4x path.
-pub const OVERSAMPLING_FACTORS: [usize; 3] = [4, 8, 16];
+pub const OVERSAMPLING_FACTORS: [usize; 3] = [TRUE_PEAK_PHASES, 8, 16];
 /// Extra headroom so the 4x estimate cannot leave an intersample overshoot.
 const TP_SAFETY: f64 = 0.995;
 /// Auto release reaches `AUTO_RELEASE_SCALE` times the knob at full depth.
@@ -75,10 +76,19 @@ pub fn true_peak_coefficients_for(phases: usize) -> Vec<f64> {
     coeffs
 }
 
+// Interpolation depends on the phase count alone. Share each immutable
+// kernel across detectors and sample rates, including offline analysis.
+fn prepared_coefficients(phases: usize) -> &'static [f64] {
+    static TABLES: [OnceLock<Vec<f64>>; TRUE_PEAK_MAX_PHASES] =
+        [const { OnceLock::new() }; TRUE_PEAK_MAX_PHASES];
+    let phases = phases.clamp(1, TRUE_PEAK_MAX_PHASES);
+    TABLES[phases - 1].get_or_init(|| true_peak_coefficients_for(phases))
+}
+
 /// Polyphase true-peak detector over interleaved stereo frames.
 pub struct TruePeakDetector {
     phases: usize,
-    coeffs: Vec<f64>,
+    coeffs: &'static [f64],
     history: [[f64; TRUE_PEAK_TAPS]; 2],
     position: usize,
 }
@@ -97,10 +107,13 @@ impl TruePeakDetector {
 
     /// A detector with the phase count clamped to the supported range.
     pub fn with_phases(phases: usize) -> Self {
-        let phases = phases.clamp(1, TRUE_PEAK_MAX_PHASES);
+        Self::from_coefficients(prepared_coefficients(phases))
+    }
+
+    fn from_coefficients(coeffs: &'static [f64]) -> Self {
         Self {
-            phases,
-            coeffs: true_peak_coefficients_for(phases),
+            phases: coeffs.len() / TRUE_PEAK_TAPS,
+            coeffs,
             history: [[0.0; TRUE_PEAK_TAPS]; 2],
             position: 0,
         }
@@ -174,13 +187,33 @@ impl ReleaseMode {
     }
 }
 
-/// Release law settings shared by every detector chain.
+/// These time constants depend only on the prepared sample rate. All three
+/// detector chains use the same coefficients, even across release mode changes.
 #[derive(Clone, Copy)]
+struct ProgramCoefficients {
+    sustain_rise: f64,
+    sustain_fall: f64,
+    memory_decay: f64,
+}
+
+impl ProgramCoefficients {
+    fn new(rate: f64) -> Self {
+        Self {
+            sustain_rise: 1.0 - (-1.0 / (AUTO_SUSTAIN_RISE_S * rate)).exp(),
+            sustain_fall: 1.0 - (-1.0 / (AUTO_SUSTAIN_FALL_S * rate)).exp(),
+            memory_decay: (-1.0 / (AUTO_MEMORY_FALL_S * rate)).exp(),
+        }
+    }
+}
+
+/// Release law settings shared by every detector chain.
 struct Release {
     mode: ReleaseMode,
     release_ms: f64,
     fast_coeff: f64,
     sample_rate: f64,
+    threshold_db: f64,
+    program: ProgramCoefficients,
 }
 
 /// One detector chain: the lookahead peak window and the release programme
@@ -215,17 +248,14 @@ impl Detector {
         self.program_sustain = 0.0;
     }
 
-    fn update_program(&mut self, peak: f64, ceiling_lin: f64, sample_rate: f64) {
-        let frames = sample_rate;
+    fn update_program(&mut self, peak: f64, ceiling_lin: f64, release: &Release) {
         if peak > ceiling_lin {
-            let rise = 1.0 - (-1.0 / (AUTO_SUSTAIN_RISE_S * frames)).exp();
-            self.program_sustain += (1.0 - self.program_sustain) * rise;
+            self.program_sustain += (1.0 - self.program_sustain) * release.program.sustain_rise;
         } else {
-            let fall = 1.0 - (-1.0 / (AUTO_SUSTAIN_FALL_S * frames)).exp();
-            self.program_sustain -= self.program_sustain * fall;
+            self.program_sustain -= self.program_sustain * release.program.sustain_fall;
         }
         let depth_db = if self.envelope > ceiling_lin {
-            linear_to_db(self.envelope) - linear_to_db(ceiling_lin)
+            linear_to_db(self.envelope) - release.threshold_db
         } else {
             0.0
         };
@@ -233,12 +263,11 @@ impl Detector {
         self.program_memory = if self.program_depth > self.program_memory {
             self.program_depth
         } else {
-            let decay = (-1.0 / (AUTO_MEMORY_FALL_S * frames)).exp();
-            self.program_memory * decay
+            self.program_memory * release.program.memory_decay
         };
     }
 
-    fn release_value(&self, release: Release) -> f64 {
+    fn release_value(&self, release: &Release) -> f64 {
         let tau_ms = match release.mode {
             ReleaseMode::Fast => return release.fast_coeff,
             ReleaseMode::Auto => {
@@ -255,7 +284,11 @@ impl Detector {
                 release.release_ms * (1.0 + SUSTAIN_RELEASE_SCALE * self.program_sustain)
             }
         };
-        (-1.0 / (tau_ms * 0.001 * release.sample_rate)).exp()
+        if tau_ms == release.release_ms {
+            release.fast_coeff
+        } else {
+            (-1.0 / (tau_ms * 0.001 * release.sample_rate)).exp()
+        }
     }
 
     /// Peak held by the lookahead window and the gain it requires.
@@ -264,7 +297,7 @@ impl Detector {
         incoming: f64,
         ceiling_lin: f64,
         lookahead: usize,
-        release: Release,
+        release: &Release,
     ) -> (f64, f64) {
         // Hold each peak until its delayed sample has actually left the
         // lookahead buffer. Releasing earlier lets an isolated transient
@@ -292,7 +325,7 @@ impl Detector {
         if peak > self.envelope {
             self.envelope = peak;
         } else {
-            self.update_program(peak, ceiling_lin, release.sample_rate);
+            self.update_program(peak, ceiling_lin, release);
             let coeff = self.release_value(release);
             self.envelope = coeff * self.envelope + (1.0 - coeff) * peak;
         }
@@ -325,6 +358,7 @@ pub struct Limiter {
     release_ms: f64,
     release_coeff: f64,
     release_mode: ReleaseMode,
+    program: ProgramCoefficients,
     lookahead_ms: f64,
     // Lookahead ring (max length, current delay selected by read offset)
     lookahead_buf_l: Vec<f32>,
@@ -332,7 +366,7 @@ pub struct Limiter {
     lookahead_pos: usize,
     lookahead_len: usize,
     true_peak: bool,
-    oversampling: usize,
+    phase_tables: [&'static [f64]; OVERSAMPLING_FACTORS.len()],
     oversampler: TruePeakDetector,
     /// Channel link in percent: 100 uses the linked detector, 0 each channel.
     link_percent: f64,
@@ -357,20 +391,24 @@ impl Limiter {
     pub fn new(sample_rate: u32) -> Self {
         let max_lookahead = ((sample_rate as f64 * MAX_LOOKAHEAD_MS * 0.001) as usize).max(1);
         let default_lookahead = ((sample_rate as f64 * 5.0 * 0.001) as usize).max(1);
+        // Resolve all selectable tables here. Parameter automation must never
+        // enter the one-time initializer, even on the first factor change.
+        let phase_tables = OVERSAMPLING_FACTORS.map(prepared_coefficients);
         let mut s = Self {
             ceiling_db: -0.3,
             ceiling_lin: db_to_lin(-0.3),
             release_ms: 50.0,
             release_coeff: 0.0,
             release_mode: ReleaseMode::Auto,
+            program: ProgramCoefficients::new(sample_rate as f64),
             lookahead_ms: 5.0,
             lookahead_buf_l: vec![0.0; max_lookahead + 1],
             lookahead_buf_r: vec![0.0; max_lookahead + 1],
             lookahead_pos: 0,
             lookahead_len: default_lookahead.min(max_lookahead),
             true_peak: true,
-            oversampling: TRUE_PEAK_PHASES,
-            oversampler: TruePeakDetector::new(),
+            phase_tables,
+            oversampler: TruePeakDetector::from_coefficients(phase_tables[0]),
             link_percent: 100.0,
             linked: Detector::with_capacity(max_lookahead + 1),
             channels: [
@@ -494,6 +532,9 @@ impl AudioEffect for Limiter {
             release_ms: self.release_ms,
             fast_coeff: self.release_coeff,
             sample_rate: self.sample_rate as f64,
+            // Include true-peak headroom and preserve the linear-to-dB round trip.
+            threshold_db: linear_to_db(ceil),
+            program: self.program,
         };
         let split = self.link_percent < 100.0;
         let link = self.link_percent / 100.0;
@@ -523,14 +564,14 @@ impl AudioEffect for Limiter {
             let incoming_db = linear_to_db(incoming.max(1e-12));
             self.max_input_peak_db = self.max_input_peak_db.max(incoming_db);
 
-            let (peak, linked_gain) = self.linked.gain(incoming, ceil, lookahead, release);
+            let (peak, linked_gain) = self.linked.gain(incoming, ceil, lookahead, &release);
             self.last_input_peak_db = linear_to_db(peak.max(1e-12));
 
             // At partial link the applied gain is the amplitude blend of the
             // linked detector and that channel's own detector.
             let (gain_l, gain_r) = if split {
-                let (_, own_l) = self.channels[0].gain(incoming_l, ceil, lookahead, release);
-                let (_, own_r) = self.channels[1].gain(incoming_r, ceil, lookahead, release);
+                let (_, own_l) = self.channels[0].gain(incoming_l, ceil, lookahead, &release);
+                let (_, own_r) = self.channels[1].gain(incoming_r, ceil, lookahead, &release);
                 (
                     link * linked_gain + (1.0 - link) * own_l,
                     link * linked_gain + (1.0 - link) * own_r,
@@ -576,11 +617,15 @@ impl AudioEffect for Limiter {
                 self.true_peak = enabled;
             }
             "oversampling" => {
-                let index = value.round().clamp(0.0, 2.0) as usize;
-                let phases = OVERSAMPLING_FACTORS[index];
-                if phases != self.oversampling {
-                    self.oversampling = phases;
-                    self.oversampler = TruePeakDetector::with_phases(phases);
+                let index = value
+                    .round()
+                    .clamp(0.0, (self.phase_tables.len() - 1) as f64)
+                    as usize;
+                if OVERSAMPLING_FACTORS[index] != self.oversampler.phases() {
+                    // A grid change starts a fresh FIR history. Rewriting the
+                    // current setting keeps the entire stream continuous.
+                    self.oversampler =
+                        TruePeakDetector::from_coefficients(self.phase_tables[index]);
                 }
             }
             "link" => {
@@ -606,7 +651,7 @@ impl AudioEffect for Limiter {
             "oversampling" => Some(
                 OVERSAMPLING_FACTORS
                     .iter()
-                    .position(|&factor| factor == self.oversampling)
+                    .position(|&factor| factor == self.oversampler.phases())
                     .unwrap_or(0) as f64,
             ),
             "link" => Some(self.link_percent),
@@ -792,6 +837,146 @@ mod tests {
             i += 2;
         }
         out
+    }
+
+    /// Scalar reference with the time constants and threshold evaluated on
+    /// each release sample. Zero lookahead makes the input peak the held peak.
+    fn reference_gain(
+        d: &mut Detector,
+        peak: f64,
+        ceiling: f64,
+        rate: f64,
+        ms: f64,
+        mode: ReleaseMode,
+    ) -> f64 {
+        if peak > d.envelope {
+            d.envelope = peak;
+        } else {
+            if peak > ceiling {
+                let rise = 1.0 - (-1.0 / (AUTO_SUSTAIN_RISE_S * rate)).exp();
+                d.program_sustain += (1.0 - d.program_sustain) * rise;
+            } else {
+                let fall = 1.0 - (-1.0 / (AUTO_SUSTAIN_FALL_S * rate)).exp();
+                d.program_sustain -= d.program_sustain * fall;
+            }
+            d.program_depth = if d.envelope > ceiling {
+                ((linear_to_db(d.envelope) - linear_to_db(ceiling)) / AUTO_DEPTH_DB).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            d.program_memory = if d.program_depth > d.program_memory {
+                d.program_depth
+            } else {
+                d.program_memory * (-1.0 / (AUTO_MEMORY_FALL_S * rate)).exp()
+            };
+            let tau = match mode {
+                ReleaseMode::Fast => ms,
+                ReleaseMode::Auto => {
+                    ms * (1.0
+                        + AUTO_RELEASE_SCALE
+                            * d.program_depth.max(d.program_memory).max(d.program_sustain))
+                }
+                ReleaseMode::Punch => ms * (1.0 + PUNCH_RELEASE_SCALE * d.program_depth),
+                ReleaseMode::Sustain => ms * (1.0 + SUSTAIN_RELEASE_SCALE * d.program_sustain),
+            };
+            let coeff = (-1.0 / (tau * 0.001 * rate)).exp();
+            d.envelope = coeff * d.envelope + (1.0 - coeff) * peak;
+        }
+        if d.envelope > ceiling {
+            ceiling / d.envelope
+        } else {
+            1.0
+        }
+    }
+
+    #[test]
+    fn program_coefficients_match_per_sample_release_bits_without_allocations() {
+        use ReleaseMode::*;
+        for rate in [44_100, 48_000, 96_000] {
+            let mut limiter = Limiter::new(rate);
+            limiter.set_param("lookahead", 0.0);
+            limiter.set_param("link", 37.0);
+            for true_peak in [false, true] {
+                let mut oversampler = TruePeakDetector::new();
+                let mut reference = [(); 3].map(|()| Detector::with_capacity(0));
+                assert_eq!(
+                    oc_test_support::operations(|| {
+                        limiter.reset();
+                        limiter.set_param("true_peak", if true_peak { 1.0 } else { 0.0 });
+                    }),
+                    0
+                );
+                for (mode, ms, db) in [
+                    (Auto, 50.0, -0.3),
+                    (Fast, 5.0, -7.2),
+                    (Sustain, 500.0, -12.0),
+                    (Punch, 17.0, 0.0),
+                    (Auto, 81.5, -2.1),
+                ] {
+                    let input: Vec<f32> = (0..1024)
+                        .flat_map(|i| match i % 256 {
+                            0..=31 => [0.07, -0.04],
+                            32..=96 => [1.75, -0.13],
+                            97..=143 => [-0.25, 1.05],
+                            _ => [0.12, -0.06],
+                        })
+                        .collect();
+                    let mut output = input.clone();
+                    let allocations = oc_test_support::operations(|| {
+                        limiter.set_param("release_mode", mode.value());
+                        limiter.set_param("release", ms);
+                        limiter.set_param("ceiling", db);
+                        for block in output.chunks_mut(74) {
+                            limiter.process(block, rate);
+                        }
+                    });
+                    assert_eq!(allocations, 0);
+                    let ceiling = db_to_lin(db) * if true_peak { TP_SAFETY } else { 1.0 };
+                    for (frame, actual) in input.chunks_exact(2).zip(output.chunks_exact(2)) {
+                        let (l, r) = if true_peak {
+                            oversampler.peak_stereo(frame[0], frame[1])
+                        } else {
+                            (f64::from(frame[0]).abs(), f64::from(frame[1]).abs())
+                        };
+                        let mut gain = |index: usize, peak| {
+                            reference_gain(
+                                &mut reference[index],
+                                peak,
+                                ceiling,
+                                f64::from(rate),
+                                ms,
+                                mode,
+                            )
+                        };
+                        let linked = gain(0, l.max(r));
+                        for (channel, peak) in [l, r].into_iter().enumerate() {
+                            let mix = 0.37 * linked + (1.0 - 0.37) * gain(channel + 1, peak);
+                            let sample = (f64::from(frame[channel]) * mix) as f32;
+                            assert_eq!(
+                                actual[channel].to_bits(),
+                                sample.to_bits(),
+                                "{mode:?} at {rate}"
+                            );
+                        }
+                    }
+                    let bits = |d: &Detector| {
+                        [
+                            d.envelope,
+                            d.program_sustain,
+                            d.program_depth,
+                            d.program_memory,
+                        ]
+                        .map(f64::to_bits)
+                    };
+                    for (actual, expected) in std::iter::once(&limiter.linked)
+                        .chain(&limiter.channels)
+                        .zip(&reference)
+                    {
+                        assert_eq!(bits(actual), bits(expected), "{mode:?} at {rate}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1299,6 +1484,91 @@ mod tests {
         assert_eq!(limiter.get_param("oversampling"), Some(2.0));
         limiter.set_param("oversampling", 0.0);
         assert_eq!(limiter.oversampler.phases(), 4);
+    }
+
+    #[test]
+    fn oversampling_switches_and_reset_are_heap_free() {
+        let mut limiter = Limiter::new(48_000);
+        let operations = oc_test_support::operations(|| {
+            for enabled in [1.0, 0.0, 1.0] {
+                limiter.set_param("true_peak", enabled);
+                for index in [1.0, 2.0, 0.0, 0.0, 2.0, 1.0] {
+                    limiter.set_param("oversampling", index);
+                    let mut frame = [1.8, -0.4];
+                    limiter.process(&mut frame, 48_000);
+                    std::hint::black_box(frame);
+                }
+                limiter.reset();
+            }
+        });
+        assert_eq!(operations, 0);
+    }
+
+    #[test]
+    fn oversampling_changes_match_fresh_detectors_and_repeated_writes_keep_history() {
+        for rate in [44_100, 48_000, 96_000] {
+            let mut actual = Limiter::new(rate);
+            let mut reference = Limiter::new(rate);
+            for limiter in [&mut actual, &mut reference] {
+                limiter.set_param("lookahead", 1.0);
+                limiter.set_param("link", 41.0);
+            }
+            for (block, (setting, phases)) in [
+                (0.0, 4),
+                (0.49, 4),
+                (0.5, 8),
+                (1.49, 8),
+                (1.5, 16),
+                (9.0, 16),
+                (1.0, 8),
+                (-1.0, 4),
+                (2.0, 16),
+                (0.0, 4),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                actual.set_param("oversampling", setting);
+                if phases != reference.oversampler.phases() {
+                    reference.oversampler = TruePeakDetector::with_phases(phases);
+                }
+                assert_eq!(actual.oversampler.phases(), phases);
+                assert_eq!(actual.oversampler.position, reference.oversampler.position);
+                assert_eq!(actual.oversampler.history, reference.oversampler.history);
+                let mut output: [f32; 82] = std::array::from_fn(|i| {
+                    let t = (block * 82 + i) as f32;
+                    (t * 0.74).sin() * if i % 2 == 0 { 1.65 } else { 1.1 }
+                });
+                let mut expected = output;
+                actual.process(&mut output, rate);
+                reference.process(&mut expected, rate);
+                assert_eq!(output.map(f32::to_bits), expected.map(f32::to_bits));
+                assert_eq!(
+                    actual.gain_reduction_summary(),
+                    reference.gain_reduction_summary()
+                );
+                assert_eq!(
+                    actual.input_peak_dbfs().to_bits(),
+                    reference.input_peak_dbfs().to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn true_peak_tables_match_the_generated_filter_for_every_phase_count() {
+        for phases in (0..=TRUE_PEAK_MAX_PHASES).chain([usize::MAX]) {
+            let detector = TruePeakDetector::with_phases(phases);
+            let fresh = true_peak_coefficients_for(phases);
+            assert_eq!(detector.phases(), phases.clamp(1, TRUE_PEAK_MAX_PHASES));
+            assert!(
+                detector
+                    .coeffs
+                    .iter()
+                    .map(|c| c.to_bits())
+                    .eq(fresh.iter().map(|c| c.to_bits()))
+            );
+        }
     }
 
     #[test]

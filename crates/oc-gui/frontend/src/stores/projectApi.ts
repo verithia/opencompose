@@ -115,6 +115,14 @@ export const clipProject = (path: string, create: boolean, expectedRevision: num
   invoke<ProjectSnapshot>("clip_project", { path, create, expectedRevision });
 export const updateClipSource = (source: string, expectedRevision: number) =>
   invoke<ProjectSnapshot>("update_clip_source", { source, expectedRevision });
+export type ClockEdit =
+  | { kind: "tempo"; tempo: number }
+  | { kind: "meter"; numerator: number; denominator: number };
+
+export const clipClock = (request: {
+  document_start: number; revision: number; content_epoch: number; save_epoch: number; edit: ClockEdit;
+}) => invoke<ProjectSnapshot>("clip_clock", { request });
+
 export const movePlacement = (placement: number, track: number, start: string, expectedRevision: number) =>
   invoke<ProjectSnapshot>("clip_operation", {
     request: { action: "move", placement_id: placement, track_id: track, start, expected_revision: expectedRevision },

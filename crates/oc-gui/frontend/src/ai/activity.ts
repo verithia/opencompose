@@ -222,6 +222,8 @@ function projectAction(tool: ToolRow, result: string | undefined): string {
     const args = resultOf(tool.args);
     const id = receipt?.placement_id ?? args?.placement_id;
     if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) {
+      if (args?.action === "mute") label = i18n.t("ai.activity.muteClip", { id });
+      if (args?.action === "unmute") label = i18n.t("ai.activity.unmuteClip", { id });
       if (args?.action === "move") label = i18n.t("ai.activity.moveClip", { id });
       if (args?.action === "make_unique") label = i18n.t("ai.activity.uniqueClip", { id });
     }

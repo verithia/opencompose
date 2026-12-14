@@ -11,10 +11,10 @@ use crate::soundfont_store::{self, InstalledPack, SoundfontListing};
 #[tauri::command]
 pub async fn soundfonts_list(client: State<'_, IndexClient>) -> Result<SoundfontListing, String> {
     let view = client.view()?;
-    // Discovery may wait on a folder the system holds for the user's consent,
-    // so it runs on the blocking pool, not on an async worker.
+    // The browser and installer display registered packs. Searching other
+    // locations is an independent, explicit discovery action.
     crate::commands::shared::run_blocking(move || {
-        soundfont_store::listing(&soundfont_store::dir(), view.packs.as_slice())
+        soundfont_store::registered_listing(&soundfont_store::dir(), view.packs.as_slice())
     })
     .await
 }

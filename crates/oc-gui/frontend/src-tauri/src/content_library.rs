@@ -131,6 +131,8 @@ pub struct RescanOutcome {
 pub enum LibraryErrorKind {
     /// The root does not exist.
     NotFound,
+    /// Inspecting the chosen root or reading its contents was denied.
+    AccessDenied,
     /// The root is already in the catalogue.
     AlreadyRegistered,
     /// The root holds no instrument file this scan recognises.
@@ -253,7 +255,9 @@ pub fn register(
     root: &Path,
     name: Option<&str>,
 ) -> Result<RegisterOutcome, LibraryError> {
-    register_with(catalogue_path, root, name, Contents::Instruments)
+    register_with(catalogue_path, root, name, Contents::Instruments, |path| {
+        fs::read_dir(path)
+    })
 }
 
 /// Register a sound folder the user chose. It may hold instrument files,
@@ -263,7 +267,13 @@ pub fn register_sound_folder(
     catalogue_path: &Path,
     root: &Path,
 ) -> Result<RegisterOutcome, LibraryError> {
-    register_with(catalogue_path, root, None, Contents::InstrumentsOrSamples)
+    register_with(
+        catalogue_path,
+        root,
+        None,
+        Contents::InstrumentsOrSamples,
+        |path| fs::read_dir(path),
+    )
 }
 
 fn register_with(
@@ -271,9 +281,12 @@ fn register_with(
     root: &Path,
     name: Option<&str>,
     contents: Contents,
+    read_dir: impl Fn(&Path) -> io::Result<fs::ReadDir>,
 ) -> Result<RegisterOutcome, LibraryError> {
     let _guard = write_guard();
-    let root = canonical_root(root)?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| root_error(root, error))?;
     let mut catalogue = load(catalogue_path).map_err(LibraryError::failed)?;
     if catalogue
         .libraries
@@ -294,9 +307,7 @@ fn register_with(
         Contents::InstrumentsOrSamples => LibraryErrorKind::NoSounds,
     };
     let no_instruments = |message| LibraryError::new(refusal_kind, message);
-    let metadata = fs::metadata(&root).map_err(|error| {
-        LibraryError::failed(format!("cannot inspect '{}': {error}", root.display()))
-    })?;
+    let metadata = fs::metadata(&root).map_err(|error| root_error(&root, error))?;
     if metadata.is_file() && !is_instrument_file(&root) {
         return Err(no_instruments(format!(
             "'{}' is not an instrument file ({})",
@@ -304,13 +315,13 @@ fn register_with(
             INSTRUMENT_EXTENSIONS.join(", ")
         )));
     }
-    let instruments = scan_root(&root, &metadata, &|path| fs::read_dir(path))
-        .map_err(|error| LibraryError::failed(error.to_string()))?
+    let instruments = scan_root(&root, &metadata, &read_dir)
+        .map_err(registration_error)?
         .instruments;
     let samples_only = contents == Contents::InstrumentsOrSamples
         && instruments.is_empty()
         && metadata.is_dir()
-        && holds_sample(&root);
+        && holds_sample(&root, &read_dir).map_err(registration_error)?;
     if instruments.is_empty() && !samples_only {
         let wanted = match contents {
             Contents::Instruments => "instrument files",
@@ -459,16 +470,27 @@ fn rescan_with(
     })
 }
 
-fn canonical_root(root: &Path) -> Result<PathBuf, LibraryError> {
-    if !root.exists() {
-        return Err(LibraryError::new(
+fn root_error(root: &Path, error: io::Error) -> LibraryError {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) {
+        return LibraryError::new(
             LibraryErrorKind::NotFound,
             format!("content library root '{}' does not exist", root.display()),
-        ));
+        );
     }
-    root.canonicalize().map_err(|error| {
-        LibraryError::failed(format!("cannot resolve '{}': {error}", root.display()))
-    })
+    registration_error(scan_error(root, error))
+}
+
+// Only errors reading the chosen content belong here. A problem with the
+// catalogue itself needs a different remedy.
+fn registration_error(error: io::Error) -> LibraryError {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        LibraryError::new(LibraryErrorKind::AccessDenied, error.to_string())
+    } else {
+        LibraryError::failed(error.to_string())
+    }
 }
 
 fn same_path(left: &str, right: &Path) -> bool {
@@ -616,35 +638,37 @@ fn walk(
 
 /// Whether a folder holds at least one audio sample, within the same depth
 /// and entry caps as the instrument walk.
-fn holds_sample(root: &Path) -> bool {
+fn holds_sample(
+    root: &Path,
+    read_dir: &impl Fn(&Path) -> io::Result<fs::ReadDir>,
+) -> io::Result<bool> {
     let mut budget = MAX_ENTRIES;
     let mut pending = vec![(root.to_path_buf(), 0usize)];
     while let Some((directory, depth)) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = read_dir(&directory).map_err(|error| scan_error(&directory, error))?;
+        for entry in entries {
             if budget == 0 {
-                return false;
+                return Ok(false);
             }
             budget -= 1;
+            let entry = entry.map_err(|error| scan_error(&directory, error))?;
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
             let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|error| scan_error(&path, error))?;
             if file_type.is_dir() {
                 if depth < MAX_DEPTH {
                     pending.push((path, depth + 1));
                 }
             } else if file_type.is_file() && crate::local_content::is_sample_file(&path) {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 fn is_instrument_file(path: &Path) -> bool {
@@ -953,6 +977,48 @@ mod tests {
         assert_eq!(error.kind, LibraryErrorKind::NoInstruments, "{error}");
         assert!(!catalogue.exists(), "nothing may be written on refusal");
         assert!(!backup_path(&catalogue).exists());
+    }
+
+    #[test]
+    fn a_denied_sound_folder_can_be_added_again_after_either_walk() {
+        let temp = TempDir::new("add-denied");
+        let catalogue = temp.path().join("catalogue.json");
+        let root = temp.path().join("samples");
+        fs::create_dir_all(&root).unwrap();
+        write_file(&root.join("beat.wav"), b"wave");
+        assert_eq!(
+            root_error(&root, io::ErrorKind::PermissionDenied.into()).kind,
+            LibraryErrorKind::AccessDenied
+        );
+        assert_eq!(
+            root_error(&root, io::ErrorKind::TimedOut.into()).kind,
+            LibraryErrorKind::Failed
+        );
+
+        for denied_on in [1, 2] {
+            let reads = std::cell::Cell::new(0);
+            let error = register_with(
+                &catalogue,
+                &root,
+                None,
+                Contents::InstrumentsOrSamples,
+                |path| {
+                    reads.set(reads.get() + 1);
+                    if reads.get() == denied_on {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        fs::read_dir(path)
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(reads.get(), denied_on);
+            assert_eq!(error.kind, LibraryErrorKind::AccessDenied);
+            assert!(!catalogue.exists());
+            assert!(!backup_path(&catalogue).exists());
+        }
+        register_sound_folder(&catalogue, &root).unwrap();
+        assert_eq!(load(&catalogue).unwrap().libraries.len(), 1);
     }
 
     #[test]

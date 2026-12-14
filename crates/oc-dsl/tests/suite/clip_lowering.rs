@@ -431,6 +431,120 @@ fn one_instance_requires_distinct_release_destinations_for_overlapping_keys() {
 }
 
 #[test]
+fn disconnected_voice_keeps_its_schedule_and_automation_but_emits_no_notes() {
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip a
+  - x | preset: p, routes: []
+    @0 A4 h
+    @1 A4 h
+  - y | preset: p
+    E4 q
+@clip env | automation: clip(a).x.mix.vol
+  @0 25%
+  @3 100%
+@track t
+  clip: a [0 - 3]
+  clip: env [0 - 3]"#;
+    let doc = parse(source).unwrap();
+    let before = serialize(&doc);
+    let score = doc.lower().unwrap();
+    let silent = &score.tracks[0];
+    assert_eq!(silent.name, "clip.a.x");
+    assert!(silent.phrases[0].events.is_empty());
+    assert_eq!(silent.gain_automation.len(), 1);
+    assert!(silent.mix.sends.is_empty());
+    assert!(
+        score
+            .buses
+            .iter()
+            .any(|b| Some(&b.name) == silent.mix.output.as_ref() && b.mute)
+    );
+    assert_eq!(score.tracks[1].phrases[0].events.len(), 1);
+    assert_eq!(
+        doc.schedule().unwrap().instances["clip.a.x"].events.len(),
+        2
+    );
+    assert_eq!(serialize(&doc), before);
+    assert!(matches!(
+        doc.lower_for(ScorePurpose::FullPerformance),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::OverlappingKey,
+            ..
+        })
+    ));
+
+    let single = source.replace("    @1 A4 h\n", "");
+    let disconnected = parse(&single).unwrap();
+    assert!(
+        disconnected.lower().unwrap().tracks[0].phrases[0]
+            .events
+            .is_empty()
+    );
+    let reconnected = parse(&single.replace("routes: []", "routes: [master]")).unwrap();
+    assert_eq!(
+        reconnected.lower().unwrap().tracks[0].phrases[0]
+            .events
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn every_selected_output_must_be_disconnected_to_prune_an_instrument() {
+    let project = |main: &str, outputs: &str| {
+        parse(&format!(
+            r#"@preset p | source: clap, plugin: "instrument"
+@bus glue
+  effects:
+    - compression: ratio=4:1
+@clip a
+  - x | preset: p{main}
+    @0 A4 h
+    @1 A4 h{outputs}
+@track t
+  clip: a [0 - 3]"#
+        ))
+        .unwrap()
+    };
+    let off = ", routes: []";
+    let aux_off = "\n  - x.out2 | routes: []";
+    for main in ["", off] {
+        let score = project(main, aux_off).lower().unwrap();
+        let track = &score.tracks[0];
+        assert!(track.phrases[0].events.is_empty());
+        assert!(
+            score
+                .buses
+                .iter()
+                .any(|b| Some(&b.name) == track.mix.output.as_ref() && b.mute)
+        );
+    }
+    for (main, outputs) in [
+        ("", ""),
+        (", routes: [master]", ""),
+        (", routes: [glue.fx1.sidechain1]", ""),
+        (", vol: 0%", ""),
+        (", vol: -1dB", aux_off),
+        (off, "\n  - x.out2 | vol: -1dB"),
+        (
+            off,
+            "\n  - x.out2 | routes: []\n  - x.out3 | routes: [glue]",
+        ),
+    ] {
+        assert!(
+            matches!(
+                project(main, outputs).lower(),
+                Err(LowerError::NotYetPlayable {
+                    form: PlaybackGap::OverlappingKey,
+                    ..
+                })
+            ),
+            "{main}{outputs}"
+        );
+    }
+}
+
+#[test]
 fn wheel_range_and_ownership_are_checked_before_publication() {
     for (events, expected) in [
         ("A4 q bend=6st", PlaybackGap::BendRange),

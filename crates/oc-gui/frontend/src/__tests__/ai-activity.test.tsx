@@ -27,6 +27,8 @@ describe("concise AI activity", () => {
     const move = { name: "clip_operation", args: '{"action":"move","placement_id":0,"expected_revision":2}' };
     const unique = { name: move.name, args: '{"action":"make_unique","placement_id":9,"name":"private"}' };
     expect(activitySummary(move)).toBe("Move clip #0");
+    expect(activitySummary({ ...move, args: '{"action":"mute","placement_id":9}' })).toBe("Mute placement #9");
+    expect(activitySummary({ ...move, args: '{"action":"unmute","placement_id":9}' })).toBe("Unmute placement #9");
     expect(activitySummary(unique, '{"ok":true,"placement_id":11,"playback_gap":"unsupported"}'))
       .toBe("Make clip #11 independent · Playback unavailable");
     expect(activitySummary({ name: move.name, args: "{" })).toBe("Clip edit");

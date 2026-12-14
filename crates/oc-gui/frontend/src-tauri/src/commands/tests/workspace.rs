@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::ai::sessions;
-use crate::commands::workspace::{MAX_PROJECTS, current_for, detached_for, open_for};
+use crate::commands::workspace::{
+    MAX_PROJECTS, current_for, detached_for, open_folder_for, open_folder_with, open_for,
+};
 use crate::commands::{list_for, new_for};
 use crate::state::AppState;
 use crate::workspaces::{self, FILE_NAME, Registry};
@@ -65,34 +67,74 @@ fn open_project(state: &AppState, path: &Path) {
 }
 
 #[test]
-fn a_remembered_folder_that_is_gone_is_listed_as_missing() {
+fn passive_recents_do_not_report_availability_and_forget_uses_the_stored_path() {
     let fixture = fixture("recents");
     let path = fixture.dir.join("state").join(FILE_NAME);
     let registry = Registry::new(&path);
     let songs = folder(&fixture.dir, "songs");
-    registry
+    let entry = registry
         .remember(&songs, "2026-10-30T08:00:00.000Z")
         .unwrap();
     let listed = registry.list().unwrap();
-    assert_eq!(listed.len(), 1);
-    assert!(listed[0].exists, "a folder that is there needs no marker");
-    // A live entry does not carry the field, so the file format is unchanged.
+    assert_eq!(listed.as_slice(), std::slice::from_ref(&entry));
     assert!(!std::fs::read_to_string(&path).unwrap().contains("exists"));
 
-    std::fs::remove_dir_all(&songs).unwrap();
-    let listed = registry.list().unwrap();
-    assert_eq!(
-        listed.len(),
-        1,
-        "a deleted folder stays listed so it can be forgotten"
-    );
-    assert!(!listed[0].exists);
-    assert_eq!(listed[0].name, "songs");
-    // Forgetting works by the path the list holds, even though the folder is gone;
-    // that is the path the chooser's row passes back.
-    let stored = PathBuf::from(&listed[0].path);
-    registry.forget(&stored).unwrap();
+    std::fs::remove_dir(&songs).unwrap();
+    assert_eq!(registry.list().unwrap(), listed);
+    let wire = serde_json::to_value(registry.list().unwrap()).unwrap();
+    assert!(wire[0].get("exists").is_none());
+    registry.forget(Path::new(&entry.path)).unwrap();
     assert!(registry.list().unwrap().is_empty());
+}
+
+#[test]
+fn an_unavailable_recent_preserves_scope_and_order_until_retry() {
+    let fixture = fixture("retry");
+    let state = AppState::new();
+    let registry = Registry::config();
+    let songs = folder(&fixture.dir, "songs");
+    open_folder_for(&state, &songs).unwrap();
+    let other = folder(&fixture.dir, "other");
+    let prior = open_folder_for(&state, &other).unwrap();
+    let recents = registry.list().unwrap();
+
+    std::fs::remove_dir(&songs).unwrap();
+    assert!(open_folder_for(&state, &songs).is_err());
+    assert_eq!(current_for(&state), prior);
+    // A file at the same path is not a project selection.
+    std::fs::write(&songs, PROJECT).unwrap();
+    assert!(open_folder_for(&state, &songs).is_err());
+    assert_eq!(current_for(&state), prior);
+
+    std::fs::remove_file(&songs).unwrap();
+    std::fs::create_dir(&songs).unwrap();
+    project(&songs, "restored.ocp");
+    let denied = open_folder_with(&state, &songs, |_| {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    });
+    assert!(denied.is_err());
+    assert_eq!(current_for(&state), prior);
+    assert_eq!(registry.list().unwrap(), recents);
+
+    let retry = open_folder_for(&state, &songs).unwrap();
+    assert!(retry.exists);
+    assert_eq!(retry.projects[0].name, "restored.ocp");
+    assert_eq!(current_for(&state), retry);
+}
+
+#[cfg(unix)]
+#[test]
+fn forgetting_a_retargeted_recent_does_not_forget_the_target() {
+    let fixture = fixture("retargeted");
+    let registry = Registry::config();
+    let songs = folder(&fixture.dir, "songs");
+    let other = folder(&fixture.dir, "other");
+    let first = registry.remember(&songs, "first").unwrap();
+    let second = registry.remember(&other, "second").unwrap();
+    std::fs::remove_dir(&songs).unwrap();
+    std::os::unix::fs::symlink(&other, &songs).unwrap();
+    registry.forget(Path::new(&first.path)).unwrap();
+    assert_eq!(registry.list().unwrap(), [second]);
 }
 
 #[test]

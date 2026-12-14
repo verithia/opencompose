@@ -92,6 +92,7 @@ export function originBadge(origin: SearchedFolder["origin"]): string | null {
 
 const ERROR_TEXT: Record<Exclude<FolderErrorCode, "failed">, I18nKey> = {
   not_a_directory: "folders.error.notADirectory",
+  access_denied: "folders.error.accessDenied",
   already_searched: "folders.error.alreadySearched",
   not_listed: "folders.error.notListed",
   too_many: "folders.error.tooMany",

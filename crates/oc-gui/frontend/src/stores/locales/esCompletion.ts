@@ -983,6 +983,7 @@ export const esCompletion = {
   "folders.originHint.environment": "Indicadas por variables como CLAP_PATH o VST3_PATH. Cambia la variable para cambiarlas.",
   "folders.originHint.hostSettings": "Definidas en los ajustes de plugins de otra aplicación musical. Cámbialas en esa aplicación.",
   "folders.originHint.managed": "Aquí se guardan los paquetes de sonidos instalados desde OpenCompose.",
+  "folders.error.accessDenied": "Se denegó el acceso. Revisa los permisos de la carpeta y vuelve a añadirla.",
   "folders.error.notADirectory": "Esa carpeta no existe.",
   "folders.error.alreadySearched": "Esa carpeta ya se revisa.",
   "folders.error.notListed": "Esa carpeta ya no está en tu lista.",

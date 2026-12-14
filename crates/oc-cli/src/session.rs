@@ -1,6 +1,6 @@
 //! Terminal adapter to the authenticated, project-bound loopback listener.
 use clap::{Args, Subcommand};
-use oc_audio::private_fs;
+use oc_audio::{bounded_file::FileAccess, private_fs};
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -40,8 +40,12 @@ enum Action {
     Start {
         #[arg(long)]
         title: Option<String>,
-        #[arg(long)]
+        /// Explicitly select the clip reader (the default).
+        #[arg(long, conflicts_with = "score")]
         clips: bool,
+        /// Open an existing score project with the score reader.
+        #[arg(long)]
+        score: bool,
         /// Permit reversible edits subject to the saved session permission.
         #[arg(long)]
         allow_edits: bool,
@@ -253,11 +257,31 @@ impl Endpoint {
     }
 }
 
-fn canonical(path: Option<&Path>, shutdown: bool) -> Result<PathBuf> {
+// Diagnostic text goes to stderr. The session JSON contains only the code.
+fn access_error(access: FileAccess) -> &'static str {
+    let notice = crate::project::access_notice(access);
+    eprintln!("{}", notice.recovery);
+    notice.code
+}
+
+impl Action {
+    fn path_error(&self, error: std::io::Error) -> &'static str {
+        if matches!(self, Self::Start { .. }) {
+            access_error(error.kind().into())
+        } else {
+            "path"
+        }
+    }
+}
+
+fn canonical(path: Option<&Path>, action: &Action) -> Result<PathBuf> {
     let path = path.ok_or("binding_required")?;
     let path = match path.canonicalize() {
         Ok(path) => path,
-        Err(error) if shutdown && error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error)
+            if matches!(action, Action::Shutdown)
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
             // Use the original spelling from discovery if even the parent
             // directory was renamed. The owner proof and binding still apply.
             let original = std::path::absolute(path).map_err(|_| "path")?;
@@ -269,28 +293,33 @@ fn canonical(path: Option<&Path>, shutdown: bool) -> Result<PathBuf> {
                 _ => original,
             }
         }
-        Err(_) => return Err("path"),
+        Err(error) => return Err(action.path_error(error)),
     };
     path.to_str().ok_or("path")?;
     Ok(path)
 }
 
 impl Session {
-    fn run(self) -> Result<Value> {
+    fn run(self, launch: impl FnOnce(Option<PathBuf>, Value) -> Result<Value>) -> Result<Value> {
         if matches!(self.command, Action::Discover) {
             return Endpoint::read()?.post(&json!({"action":"discover"}));
         }
         let shutdown = matches!(self.command, Action::Shutdown);
-        let workspace = canonical(self.workspace.as_deref(), shutdown)?;
-        let project = canonical(self.project.as_deref(), shutdown)?;
-        if (!shutdown && (!workspace.is_dir() || !project.is_file()))
-            || !project.starts_with(&workspace)
+        let workspace = canonical(self.workspace.as_deref(), &self.command)?;
+        let project = canonical(self.project.as_deref(), &self.command)?;
+        let metadata = |path: &Path| {
+            path.metadata()
+                .map_err(|error| self.command.path_error(error))
+        };
+        if !project.starts_with(&workspace)
+            || (!shutdown && (!metadata(&workspace)?.is_dir() || !metadata(&project)?.is_file()))
         {
             return Err("path");
         }
         if let Action::Start {
             title,
             clips,
+            score,
             allow_edits,
             host_bin,
         } = self.command
@@ -303,7 +332,8 @@ impl Session {
             {
                 return Err("arguments");
             }
-            return start(
+            let clips = clips || !score;
+            return launch(
                 host_bin,
                 json!({"workspace":workspace,"project":project,"session":self.session,
                 "title":title,"clips":clips,"allow_edits":allow_edits}),
@@ -353,7 +383,7 @@ impl Session {
 
     pub fn print(self) -> bool {
         let value = self
-            .run()
+            .run(start)
             .unwrap_or_else(|code| json!({"ok":false,"code":code}));
         println!("{value}");
         value["ok"] == true
@@ -382,6 +412,20 @@ fn parse_owner(bytes: &[u8], host: &str, pid: u32) -> Result<String> {
         return Err("not_owner");
     }
     Ok(owner.proof)
+}
+
+// The host may lack read access even if this process resolved both paths.
+fn launch_failure(exit: Option<i32>) -> &'static str {
+    match exit {
+        Some(3) => "busy",
+        Some(4) => "binding",
+        Some(5) => "project",
+        Some(6) => access_error(FileAccess::Missing),
+        Some(7) => access_error(FileAccess::Denied),
+        Some(8) => access_error(FileAccess::TimedOut),
+        Some(9) => access_error(FileAccess::Unavailable),
+        _ => "start_failed",
+    }
 }
 
 fn start(host_bin: Option<PathBuf>, mut launch: Value) -> Result<Value> {
@@ -416,12 +460,7 @@ fn start(host_bin: Option<PathBuf>, mut launch: Value) -> Result<Value> {
         let until = Instant::now() + Duration::from_secs(30);
         while Instant::now() < until {
             if let Some(status) = child.try_wait().map_err(|_| "start_failed")? {
-                return Err(match status.code() {
-                    Some(3) => "busy",
-                    Some(4) => "binding",
-                    Some(5) => "project",
-                    _ => "start_failed",
-                });
+                return Err(launch_failure(status.code()));
             }
             if let Ok(endpoint) = Endpoint::read()
                 && endpoint.pid == child.id()
@@ -456,14 +495,71 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn project_access_reports_the_same_failure_before_and_after_host_launch() {
+        use std::io::ErrorKind;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("song.ocp");
+        let session = || {
+            let crate::Commands::Session(session) = crate::Cli::try_parse_from([
+                "ocp",
+                "session",
+                "start",
+                "--workspace",
+                root.path().to_str().unwrap(),
+                "--project",
+                project.to_str().unwrap(),
+                "--title",
+                "Sketch",
+            ])
+            .unwrap()
+            .command
+            else {
+                panic!()
+            };
+            session
+        };
+        assert_eq!(
+            session().run(|_, _| panic!("must reject before launch")),
+            Err("project_not_found")
+        );
+        assert!(!project.exists());
+        let mut unavailable = session();
+        unavailable.workspace = Some(root.path().join("missing"));
+        assert_eq!(unavailable.run(|_, _| panic!()), Err("project_not_found"));
+        for (kind, status, expected) in [
+            (ErrorKind::NotFound, 6, "project_not_found"),
+            (ErrorKind::PermissionDenied, 7, "project_access_denied"),
+            (ErrorKind::TimedOut, 8, "project_access_timeout"),
+            (ErrorKind::Other, 9, "project_unavailable"),
+        ] {
+            let error = std::io::Error::new(kind, "private file name");
+            assert_eq!(session().command.path_error(error), expected);
+            assert_eq!(launch_failure(Some(status)), expected);
+        }
+        assert_eq!(launch_failure(Some(3)), "busy");
+        assert_eq!(launch_failure(Some(4)), "binding");
+        assert_eq!(launch_failure(Some(5)), "project");
+        assert_eq!(launch_failure(None), "start_failed");
+        std::fs::create_dir(&project).unwrap();
+        assert_eq!(session().run(|_, _| panic!()), Err("path"));
+        std::fs::remove_dir(&project).unwrap();
+        std::fs::write(&project, b"demo").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut outside = session();
+        outside.workspace = Some(other.path().to_owned());
+        assert_eq!(outside.run(|_, _| panic!()), Err("path"));
+        assert_eq!(session().run(|_, _| Ok(json!(true))), Ok(json!(true)));
+    }
+
+    #[test]
     fn only_shutdown_preserves_an_absent_original_path() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("project.ocp");
         std::fs::write(&path, b"score").unwrap();
-        let expected = canonical(Some(&path), false).unwrap();
+        let expected = canonical(Some(&path), &Action::Status).unwrap();
         std::fs::rename(&path, root.path().join("moved.ocp")).unwrap();
-        assert_eq!(canonical(Some(&path), false), Err("path"));
-        assert_eq!(canonical(Some(&path), true), Ok(expected));
+        assert_eq!(canonical(Some(&path), &Action::Status), Err("path"));
+        assert_eq!(canonical(Some(&path), &Action::Shutdown), Ok(expected));
         assert!(!path.exists());
     }
 
@@ -599,6 +695,54 @@ mod tests {
                 server.join().unwrap();
             });
         }
+    }
+
+    #[test]
+    fn session_start_selects_one_reader_in_the_existing_launch_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let project = workspace.join("song.ocp");
+        std::fs::write(&project, "@project Song").unwrap();
+        let parse = |flags: &[&str]| {
+            let args = [
+                "ocp",
+                "session",
+                "start",
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "--project",
+                project.to_str().unwrap(),
+            ];
+            crate::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied()))
+        };
+
+        for (reader, clips) in [
+            (None, true),
+            (Some("--clips"), true),
+            (Some("--score"), false),
+        ] {
+            for (binding, reopen) in [("--title", false), ("--session", true)] {
+                let mut flags = vec![binding, "demo"];
+                flags.extend(reader);
+                let crate::Commands::Session(session) = parse(&flags).unwrap().command else {
+                    panic!()
+                };
+                // Capture the exact request before a child or listener is created.
+                let request = session.run(|_, request| Ok(request)).unwrap();
+                assert_eq!(
+                    request,
+                    json!({
+                        "workspace":workspace, "project":project, "clips":clips,
+                        "title":(!reopen).then_some("demo"), "session":reopen.then_some("demo"),
+                        "allow_edits":false,
+                    })
+                );
+            }
+        }
+        assert!(matches!(
+            parse(&["--title", "demo", "--clips", "--score"]),
+            Err(error) if error.kind() == clap::error::ErrorKind::ArgumentConflict
+        ));
     }
 
     #[test]

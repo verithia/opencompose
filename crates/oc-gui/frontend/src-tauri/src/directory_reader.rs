@@ -137,8 +137,14 @@ mod tests {
 
     #[test]
     fn a_read_that_waits_is_announced_once_and_still_answers() {
-        let read = Arc::new(|directory: &Path, _limit: usize| {
-            std::thread::sleep(Duration::from_millis(80));
+        let (answer, prompt) = mpsc::channel();
+        let prompt = std::sync::Mutex::new(prompt);
+        let read = Arc::new(move |directory: &Path, _limit: usize| {
+            prompt
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
             directory.to_path_buf()
         });
         let mut reader = DirectoryReader::new("test-read", read);
@@ -148,6 +154,7 @@ mod tests {
             notice_after: Duration::from_millis(10),
             notice: &|| {
                 notices.fetch_add(1, Ordering::Relaxed);
+                answer.send(()).unwrap();
             },
         };
         // A prompt the user answers in time: the read completes.

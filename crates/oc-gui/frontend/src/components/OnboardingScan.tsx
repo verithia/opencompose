@@ -168,7 +168,7 @@ export function OnboardingScan(props: { busy: boolean; onBusy: (busy: boolean) =
       </Show>
 
       <div class="onboarding-scan-add">
-        <p>{i18n.t("onboarding.scan.addHint")}</p>
+        <p>{i18n.t("onboarding.scan.addHint")} {i18n.t("guide.discovery")}</p>
         <div class="onboarding-scan-actions">
           <button type="button" class="onboarding-secondary" disabled={props.busy} onClick={() => void editing.add("plugins")}>
             <FolderIcon />

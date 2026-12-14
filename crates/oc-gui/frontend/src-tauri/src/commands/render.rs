@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
 
 use oc_dsl::ast::{self, *};
+use oc_dsl::authored::{self, lowering::ScorePurpose};
 use oc_dsl::timing::ProjectClock;
 use oc_engine::encode::{EncodeReport, EncodeSpec};
 use oc_engine::render_cache::RenderCache;
@@ -29,6 +30,8 @@ use range_files::RangeFiles;
 /// Everything an offline render reads, captured under the project lock.
 pub(crate) struct OfflineRenderSnapshot {
     pub(crate) project: Project,
+    // Only stem exports need to restore voices absent from the mix.
+    stem_document: Option<Box<authored::Project>>,
     pub(crate) sample_rate: u32,
     pub(crate) worker_options: oc_engine::render_parallel::RenderWorkerOptions,
     pub(crate) soundfont_path: PathBuf,
@@ -367,6 +370,15 @@ pub(crate) fn capture_offline_snapshot(
     pre_roll: Option<f64>,
     overrides: &ExportOverrides,
 ) -> Result<OfflineRenderSnapshot, String> {
+    capture_export_snapshot(state, pre_roll, overrides, ExportScope::Mix)
+}
+
+fn capture_export_snapshot(
+    state: &AppState,
+    pre_roll: Option<f64>,
+    overrides: &ExportOverrides,
+    scope: ExportScope,
+) -> Result<OfflineRenderSnapshot, String> {
     // This owner precedes the document guard, so refusal drops the guard before
     // any native instance. Move instances only into the infallible final result.
     let plugins = fork_offline_plugin_instances_with_cancel(state, state.begin_export_cancel())?;
@@ -388,6 +400,13 @@ pub(crate) fn capture_offline_snapshot(
     let cancel = plugins.native_job.cancel_token();
     let generation = inner.begin_offline_render();
     Ok(OfflineRenderSnapshot {
+        stem_document: match scope {
+            ExportScope::Stems => inner
+                .authored
+                .as_ref()
+                .map(|doc| Box::new(doc.project.clone())),
+            ExportScope::Mix => None,
+        },
         worker_options: crate::gui_settings::load().worker_options(),
         project,
         sample_rate,
@@ -808,6 +827,7 @@ async fn snapshot_and_run<F, T>(
     state: &AppState,
     pre_roll: Option<f64>,
     overrides: &ExportOverrides,
+    scope: ExportScope,
     work: F,
 ) -> Result<T, String>
 where
@@ -818,7 +838,7 @@ where
     if let Err(error) = crate::autosave::save_now(state) {
         log::warn!("autosave before render: {error}");
     }
-    let snapshot = capture_offline_snapshot(state, pre_roll, overrides)?;
+    let snapshot = capture_export_snapshot(state, pre_roll, overrides, scope)?;
     tauri::async_runtime::spawn_blocking(move || work(snapshot))
         .await
         .map_err(|error| format!("Render task failed: {error}"))?
@@ -844,16 +864,22 @@ where
         dither,
         ..ExportOverrides::default()
     };
-    let staged = snapshot_and_run(state, pre_roll, &overrides, move |snapshot| {
-        stage_offline_render(
-            snapshot,
-            &target,
-            &overrides,
-            &|_, _| {},
-            &|_| Ok(()),
-            render,
-        )
-    })
+    let staged = snapshot_and_run(
+        state,
+        pre_roll,
+        &overrides,
+        ExportScope::Mix,
+        move |snapshot| {
+            stage_offline_render(
+                snapshot,
+                &target,
+                &overrides,
+                &|_, _| {},
+                &|_| Ok(()),
+                render,
+            )
+        },
+    )
     .await?;
     staged.publish(state)?;
     Ok(output_path)
@@ -1014,9 +1040,32 @@ where
     stage_stems_export_with(snapshot, directory, &|_, _| {}, &|_| Ok(()), render)
 }
 
+/// Rebuild note ownership on the render worker before staging any files.
+/// Keep the captured mixer, plugin settings and export overrides intact.
+fn restore_stem_phrases(snapshot: &mut OfflineRenderSnapshot) -> Result<(), String> {
+    let Some(document) = snapshot.stem_document.take() else {
+        return Ok(());
+    };
+    let score = document
+        .lower_for(ScorePurpose::FullPerformance)
+        .map_err(|e| e.to_string())?;
+    if score
+        .tracks
+        .iter()
+        .map(|t| &t.name)
+        .ne(snapshot.project.tracks.iter().map(|t| &t.name))
+    {
+        return Err("The stem sources do not match the captured project.".into());
+    }
+    for (track, full) in snapshot.project.tracks.iter_mut().zip(score.tracks) {
+        track.phrases = full.phrases;
+    }
+    Ok(())
+}
+
 /// The same staging with the dialog's progress and cancel checkpoints.
 fn stage_stems_export_with<F>(
-    snapshot: OfflineRenderSnapshot,
+    mut snapshot: OfflineRenderSnapshot,
     directory: &Path,
     progress: &dyn Fn(ExportPhase, f32),
     checkpoint: &dyn Fn(&str) -> Result<(), String>,
@@ -1025,13 +1074,15 @@ fn stage_stems_export_with<F>(
 where
     F: FnOnce(OfflineRenderSnapshot, &Path) -> Result<StemsSummary, String>,
 {
+    checkpoint("start")?;
+    restore_stem_phrases(&mut snapshot)?;
+    checkpoint("preparation")?;
     let content_epoch = snapshot.content_epoch;
     let generation = snapshot.generation;
     let staging = staging_stems_dir(directory, generation);
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)
         .map_err(|error| format!("failed to create '{}': {error}", staging.display()))?;
-    checkpoint("start")?;
     progress(ExportPhase::Rendering, 0.0);
     let summary = match render(snapshot, &staging) {
         Ok(summary) => summary,
@@ -1110,6 +1161,7 @@ where
         state,
         pre_roll,
         &ExportOverrides::default(),
+        ExportScope::Stems,
         move |snapshot| stage_stems_export(snapshot, Path::new(&target), render),
     )
     .await?;
@@ -1221,7 +1273,8 @@ pub(crate) async fn render_stem_set_off_thread(
         .ok_or_else(|| "the stems scope needs a folder; choose where the set goes".to_string())?;
     let overrides = request.options;
     let stem_name = request.stem_name.clone();
-    let mut snapshot = capture_offline_snapshot(state, request.pre_roll, &overrides)?;
+    let mut snapshot =
+        capture_export_snapshot(state, request.pre_roll, &overrides, ExportScope::Stems)?;
     let generation = snapshot.generation;
     let cancel = snapshot
         .cancel

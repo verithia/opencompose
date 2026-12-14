@@ -26,6 +26,9 @@ For `Unknown path segment:`, `Unsupported replace path` or `Invalid track child 
 Pass `expected_revision`, `expected_content_epoch` and `placement_id` from the latest inspection to `clip_operation`. The epoch advances for provisional edits too.
 For a later entrance, choose `action: "move"` with destination `track_id` and `start`.
 Moving the row assignment preserves the routing.
+To silence only one placement, call `clip_operation` with `action: "mute"`, its
+`placement_id` and the current revision guard. Use `"unmute"` to clear the flag.
+Keep the shared definition and its other uses intact. A muted track still blocks output.
 For different notes on the second use, choose `action: "make_unique"` and a fresh `name`.
 Read the IDs again and edit the copied definition. Check the first use as a control.
 A copied clip can still reference the same preset. A repeated placement plays the same music each pass.

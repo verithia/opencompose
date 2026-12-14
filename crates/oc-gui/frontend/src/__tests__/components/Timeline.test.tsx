@@ -25,6 +25,25 @@ beforeEach(async () => {
 });
 
 describe("Timeline", () => {
+  it("closes the score map editor on a clip project and refuses queued map edits", async () => {
+    const { container } = render(() => <Timeline />);
+    const toggle = container.querySelector<HTMLButtonElement>(".tempo-lane-toggle")!;
+    fireEvent.click(toggle);
+    expect(container.querySelector("#timeline-tempo-lane")).toBeTruthy();
+    const snap = makeSnapshot();
+    snap.project.properties.tempo_map = [{ position: { bar: 2, beat: 1, subdivision: 0 }, bpm: 100 }];
+    snap.authored = { project: { tracks: [], buses: [] }, playback_gap: null };
+    invokeMock.mockResolvedValueOnce(snap);
+    await store.initProject();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    expect(toggle).toHaveAttribute("aria-description", "Edit tempo and meter changes in the project source.");
+    expect(container.querySelector("#timeline-tempo-lane")).toBeNull();
+    expect(await store.setTempoMap([])).toBe(false);
+    expect(await store.setTimeSigMap([])).toBe(false);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "set_tempo_map" || cmd === "set_time_sig_map")).toBe(false);
+  });
+
   it("shares one vertical scroll container between track headers and lanes", () => {
     const { container } = render(() => <Timeline />);
     const lanes = container.querySelector(".timeline-lanes") as HTMLDivElement;

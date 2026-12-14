@@ -1,18 +1,66 @@
 //! Separate editable source from read-only playback snapshots. A lowered
 //! score never crosses the document publication boundary.
 use anyhow::{Context, Result, bail, ensure};
-use oc_audio::bounded_file::{read_regular_state_file, read_state_bytes};
+use oc_audio::bounded_file::{FileAccess, ReadError, read_regular_file, read_state_bytes};
 use oc_dsl::{
     ast,
-    authored::{self, Project},
+    authored::{self, Project, lowering::ScorePurpose},
     diff::compressed::{self, CodecLimits},
 };
 use std::{io::Write, path::Path};
 
+pub(crate) struct AccessNotice {
+    pub code: &'static str,
+    pub recovery: &'static str,
+}
+
+pub(crate) fn access_notice(access: FileAccess) -> AccessNotice {
+    match access {
+        FileAccess::Missing => AccessNotice {
+            code: "project_not_found",
+            recovery: "Project file or folder not found. Check the path and reconnect the volume if needed.",
+        },
+        FileAccess::Denied => AccessNotice {
+            code: "project_access_denied",
+            recovery: "Project access denied. Check folder and file permissions for the app running this command, then retry.",
+        },
+        FileAccess::TimedOut => AccessNotice {
+            code: "project_access_timeout",
+            recovery: "Project access timed out. Check the volume or network connection before retrying.",
+        },
+        FileAccess::Unavailable => AccessNotice {
+            code: "project_unavailable",
+            recovery: "Cannot access the project. Check that the file and its folder are readable before retrying.",
+        },
+    }
+}
+
+fn project_read_error(error: ReadError) -> anyhow::Error {
+    match error {
+        ReadError::Io(access, _) => {
+            let notice = access_notice(access);
+            anyhow::anyhow!("{}: {}", notice.code, notice.recovery)
+        }
+        ReadError::Invalid(message) => anyhow::anyhow!("Cannot read project: {message}"),
+    }
+}
+
 fn bytes(input: &Path) -> Result<Vec<u8>> {
-    read_regular_state_file(input, CodecLimits::default().max_encoded_bytes)
-        .map_err(anyhow::Error::msg)
-        .with_context(|| format!("Cannot read project {}", input.display()))
+    read_regular_file(input, CodecLimits::default().max_encoded_bytes).map_err(project_read_error)
+}
+
+#[test]
+fn project_access_diagnostics_preserve_the_reason_without_exposing_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("private-name.ocp");
+    let missing = bytes(&path).unwrap_err().to_string();
+    assert!(missing.contains("project_not_found") && !missing.contains("private-name"));
+    let refused = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-name");
+    let denied = project_read_error(refused.into()).to_string();
+    assert!(denied.contains("project_access_denied") && denied.contains("permissions"));
+    assert!(!denied.contains("private-name"));
+    std::fs::write(&path, b"contents").unwrap();
+    assert_eq!(bytes(&path).unwrap(), b"contents");
 }
 
 mod diagnostics;
@@ -27,7 +75,7 @@ pub fn read(input: &Path) -> Result<Project> {
     checked(&bytes(input)?)
 }
 
-pub fn render(input: &Path) -> Result<(ast::Project, Option<Project>)> {
+pub fn render(input: &Path, purpose: ScorePurpose) -> Result<(ast::Project, Option<Project>)> {
     let data = bytes(input)?;
     if data.starts_with(b"OCPC") || (!data.is_empty() && b"OCPC".starts_with(&data)) {
         return Ok((
@@ -36,7 +84,7 @@ pub fn render(input: &Path) -> Result<(ast::Project, Option<Project>)> {
         ));
     }
     let project = checked(&data)?;
-    let score = crate::samples::render(&project)?;
+    let score = crate::samples::render(&project, purpose)?;
     declared_media(&project, &score, input)?;
     Ok((score, Some(project)))
 }
@@ -216,7 +264,11 @@ fn preflight(document: &Project, project: &ast::Project, input: &Path) -> Result
 }
 
 pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
-    preflight(document, &crate::samples::render(document)?, input)
+    preflight(
+        document,
+        &crate::samples::render(document, ScorePurpose::Playback)?,
+        input,
+    )
 }
 
 pub use diagnostics::check;

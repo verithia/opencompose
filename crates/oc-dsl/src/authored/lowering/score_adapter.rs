@@ -2,16 +2,43 @@
 //! allocation, patch lookup and cache identity aligned.
 use super::*;
 use crate::{ast::ParamValue, controller::BendInterval};
+use contributions::{ExportScore, NoteOrigin, PassId, Performance, Source};
 
 impl Project {
     /// Build an ephemeral playback score. Never serialize this projection
     /// back into the authored document.
     pub fn lower(&self) -> Result<score::Project> {
-        self.lower_with_mpe(None)
+        self.lower_for(ScorePurpose::Playback)
+    }
+    /// Keep disconnected voices when a consumer reads the source performance.
+    pub fn lower_for(&self, purpose: ScorePurpose) -> Result<score::Project> {
+        self.project_score(purpose, None, None)
+    }
+    /// Keep the complete source performance and record its authored owners
+    /// alongside the score. Validation precedes publication of either part.
+    pub fn lower_with_contributions(&self) -> Result<ExportScore> {
+        let mut contributions = ContributionMap::default();
+        let score = self.project_score(
+            ScorePurpose::FullPerformance,
+            None,
+            Some(&mut contributions),
+        )?;
+        Ok(ExportScore {
+            score,
+            contributions,
+        })
     }
     /// Supply a prepared receiver zone when the host allocates MPE notes.
     pub fn lower_with_mpe(&self, mpe: Option<score::MpeConfig>) -> Result<score::Project> {
-        let mut plan = self.schedule()?;
+        self.project_score(ScorePurpose::Playback, mpe, None)
+    }
+    fn project_score(
+        &self,
+        purpose: ScorePurpose,
+        mpe: Option<score::MpeConfig>,
+        mut contributions: Option<&mut ContributionMap>,
+    ) -> Result<score::Project> {
+        let mut plan = self.schedule_for(contributions.as_deref_mut())?;
         let mut output = score::Project {
             name: self.name.clone(),
             ocp_version: self.version.clone(),
@@ -67,12 +94,23 @@ impl Project {
             let end = *instrument_ends
                 .get(&instance.clip.id)
                 .ok_or(LowerError::InvalidProject)?;
-            output
-                .tracks
-                .push(track(key, instance, end, &mut plan.budget)?);
+            output.tracks.push(track(
+                key,
+                instance,
+                end,
+                &mut plan.budget,
+                contributions.as_deref_mut(),
+            )?);
         }
-        let samples = media::samples(&plan, &mut output)?;
-        let nodes = mixer::project(self, &mut plan, &mut output, &samples)?;
+        let samples = media::samples(&plan, &mut output, contributions.as_deref_mut())?;
+        let nodes = mixer::project(
+            self,
+            &mut plan,
+            &mut output,
+            &samples,
+            purpose,
+            contributions,
+        )?;
         lanes::project(self, &mut plan, &mut output, &nodes)?;
         for (i, instance) in plan.instances.values().enumerate() {
             ownership::check(&output.tracks[i], &output.presets[i], instance, mpe)?;
@@ -185,6 +223,7 @@ fn track(
     instance: &Instance,
     end: Rational,
     budget: &mut Budget,
+    contributions: Option<&mut ContributionMap>,
 ) -> Result<score::Track> {
     let entry = instance.instrument;
     if entry
@@ -216,6 +255,7 @@ fn track(
             pad_notes.insert(pad.name.as_str(), pad.note);
         }
     }
+    let mut notes = Vec::new();
     for scheduled in &instance.events {
         let (pitches, performance) = match &scheduled.event.kind {
             EventKind::Notes {
@@ -273,6 +313,16 @@ fn track(
             } else {
                 *pitch
             };
+            if contributions.is_some() {
+                notes.push(NoteOrigin {
+                    occurrence: PassId {
+                        placement: scheduled.placement,
+                        pass: scheduled.pass,
+                    },
+                    event: scheduled.event.id,
+                    channel: scheduled.channel,
+                });
+            }
             phrase.events.push(score::NoteEvent {
                 start_beat: scheduled.start.to_f64(),
                 explicit_position: true,
@@ -307,6 +357,18 @@ fn track(
                 },
             });
         }
+    }
+    if let Some(map) = contributions {
+        map.sources.push(Source {
+            clip: instance.clip.id,
+            performance: Performance::Instrument {
+                id: entry.id,
+                preset: instance.preset.id,
+                notes,
+            },
+            // The mixer determines whether the main port is selected.
+            main: None,
+        });
     }
     let mut track = source_track(key);
     if matches!(instance.preset.source, PresetSource::Kit { .. }) {

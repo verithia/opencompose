@@ -120,6 +120,13 @@ const rows = {
     "El bombo va directo a master. Una señal aparte por la cadena lateral indica al compresor duck cuándo bajar el bajo. El bombo no se mezcla en el bus de bajo."
   ],
   "guide.scan.title": ["Find local sounds", "查找本地音色", "尋找本機音色", "手元の音源を探す", "Busca sonidos locales"],
+  "guide.discovery": [
+    "Scanning is optional. It may request access to Documents or external and network drives. Skip it to keep using the current list.",
+    "扫描是可选的，可能需要访问“文稿”、外置磁盘或网络驱动器。跳过扫描即可继续使用当前列表。",
+    "掃描是選用的，可能需要存取「文件」、外接磁碟或網路磁碟機。略過掃描即可繼續使用目前的清單。",
+    "スキャンは任意です。書類フォルダや外付け・ネットワークドライブへのアクセスを求められる場合があります。スキップすると現在の一覧を使用できます。",
+    "El análisis es opcional. Puede solicitar acceso a Documentos o a unidades externas y de red. Omítelo para seguir usando la lista actual."
+  ],
   "guide.scanNow": ["Scan this computer", "扫描此电脑", "掃描這部電腦", "このコンピューターをスキャン", "Explorar este equipo"],
   "guide.scan.body": [
     "Built-in sounds work offline. Scan for plugins, instruments and samples if you want to use your own. If a sound is missing, connect its drive or add the folder to scan again.",

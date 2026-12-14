@@ -1,19 +1,8 @@
 import { i18n } from "../stores/i18n";
 import { seconds, type ClipRow, type ClipRowPlacement, type Decimal } from "./clipRows";
 import type { ProjectClock } from "./projectClock";
+import { outputs, type Port, type Mix, type Level, type Score, type Destination } from "./clipMusic";
 
-type Port = "Main" | { Output: number } | { Port: string };
-type Level = "Silence" | { Db: number } | { Percent: number };
-type Destination = "Master" | { Bus: string } | { Sidechain: {
-  owner: { Bus: string } | { Clip: { clip: string; instrument: string; output: Port } };
-  effect: { Label: string } | { Position: number };
-  input: number;
-} };
-type Mix = { routes?: "Omitted" | { Explicit: { destination: Destination; level?: Level }[] } };
-type Score = {
-  instruments: { id: number; name: string; preset: string; main_mix?: Mix }[];
-  outputs?: { instrument: number; selector: Port; mix: Mix }[];
-};
 export type Sample = {
   source_range?: { start: Decimal; end: Decimal };
   pitch?: { semitones: number; cents?: number };
@@ -33,12 +22,12 @@ export type Sample = {
 
 const t = i18n.t;
 const fmt = (value: number) => Number(value.toFixed(3));
-const level = (value?: Level) => !value ? "0 dB" : value === "Silence" ? "−∞ dB"
+export const level = (value?: Level) => !value ? "0 dB" : value === "Silence" ? "−∞ dB"
   : "Db" in value ? fmt(value.Db) + " dB" : fmt(value.Percent) + "%";
-const port = (value: Port) => value === "Main" ? "out1"
-  : "Output" in value ? "out" + value.Output : value.Port;
+export const port = (value: Port) => value === "Main" ? "out1"
+  : "Output" in value ? "out" + value.Output : /^(main|out\d+)$/i.test(value.Port) ? JSON.stringify(value.Port) : value.Port;
 
-function destination(route: Destination): string {
+export function destination(route: Destination): string {
   if (route === "Master") return t("mixer.master");
   if ("Bus" in route) return route.Bus;
   const { owner, effect, input } = route.Sidechain;
@@ -46,7 +35,7 @@ function destination(route: Destination): string {
   return source + " · " + ("Label" in effect ? effect.Label : "FX " + effect.Position) + " · SC " + input;
 }
 
-function routes(mix?: Mix) {
+export function routes(mix?: Mix) {
   if (!mix?.routes || mix.routes === "Omitted") return t("mixer.master");
   return mix.routes.Explicit.map(route =>
     destination(route.destination) + (route.level ? " · " + level(route.level) : "")
@@ -78,9 +67,7 @@ export function clipInfo(row: ClipRow, p: ClipRowPlacement, clock: ProjectClock,
   if (p.kind === "notes") {
     const score = p.data as Score;
     for (const part of score.instruments) {
-      const outputs = score.outputs?.filter(out => out.instrument === part.id) ?? [];
-      if (part.main_mix || !outputs.length) outputs.unshift({ instrument: part.id, selector: "Main", mix: part.main_mix ?? {} });
-      const ports = outputs.map(out => port(out.selector) + " → " + routes(out.mix));
+      const ports = outputs(score, part).map(out => port(out.selector) + " → " + routes(out.mix));
       details.push({ label: part.name, value: part.preset + " · " + ports.join(", ") });
     }
   }

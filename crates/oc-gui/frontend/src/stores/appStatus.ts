@@ -82,6 +82,7 @@ export interface FormatStorage {
 }
 
 export interface PluginStorage {
+  measured?: boolean;
   by_format: FormatStorage[];
   folders: PluginFolderStorage[];
   bytes: number;

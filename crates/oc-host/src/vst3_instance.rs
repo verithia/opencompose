@@ -8,6 +8,7 @@ pub use authored_parameters::{
     Vst3AuthoredParameterKey, Vst3AuthoredParameterOwner, Vst3ParameterRefusal,
 };
 mod owned_lifecycle;
+mod prepared_stream;
 pub use owned_lifecycle::{
     MAX_VST3_AUTHORED_NAME_BYTES, MAX_VST3_AUTHORED_PARAMETERS, MAX_VST3_AUTHORED_TOTAL_NAME_BYTES,
     Vst3AuthoredInput, Vst3ControlHandle, Vst3MetadataReadPlan, Vst3MidiEvent, Vst3MidiMessage,
@@ -24,6 +25,7 @@ pub use owned_lifecycle::{
     audit_owned_authored_preparation, audit_owned_authored_runtime,
     audit_owned_initial_preparation, audit_owned_midi_ingress,
 };
+pub use prepared_stream::PreparedVst3Instance;
 mod compatibility;
 mod factory;
 mod legacy_import;

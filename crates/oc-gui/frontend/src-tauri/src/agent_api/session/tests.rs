@@ -29,8 +29,17 @@ struct Rig {
 
 impl Rig {
     fn new(dir: &std::path::Path, clips: bool, session: Option<String>) -> Self {
+        Self::with_project(dir, clips, session, "Two voices Ω.ocp")
+    }
+
+    fn with_project(
+        dir: &std::path::Path,
+        clips: bool,
+        session: Option<String>,
+        file: &str,
+    ) -> Self {
         let workspace = dir.canonicalize().unwrap();
-        let project = workspace.join("Two voices Ω.ocp");
+        let project = workspace.join(file);
         if !project.exists() {
             fs::write(&project, if clips { CLIPS } else { SCORE }).unwrap();
         }
@@ -1024,6 +1033,77 @@ fn permission_updates_and_history_publication_exclude_each_other() {
 }
 
 #[test]
+fn project_access_failure_before_install_leaves_no_conversation_and_allows_retry() {
+    use std::io::ErrorKind;
+    for clips in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let project = workspace.join("song.ocp");
+        let sessions = workspace.join("sessions");
+        let store = || Store::new(sessions.clone());
+        let launch = || {
+            Some(Launch {
+                workspace: workspace.clone(),
+                project: project.clone(),
+                title: Some("Sketch".into()),
+                session: None,
+                clips,
+                allow_edits: false,
+                proof: make_token().unwrap(),
+            })
+        };
+        let state = AppState::new();
+        let revision = state.lock_inner().revision;
+        let missing = Host::open(&state, store(), launch()).err().unwrap();
+        assert_eq!(missing.startup_exit(), 6);
+        assert_eq!(missing.reply()["code"], "project_not_found");
+        assert!(!project.exists());
+        let source = if clips { CLIPS } else { SCORE };
+        fs::write(&project, source).unwrap();
+        for (kind, exit, code) in [
+            (ErrorKind::PermissionDenied, 7, "project_access_denied"),
+            (ErrorKind::TimedOut, 8, "project_access_timeout"),
+            (ErrorKind::Other, 9, "project_unavailable"),
+            (ErrorKind::NotFound, 6, "project_not_found"),
+        ] {
+            let failed = Host::open_with(&state, store(), launch(), |path, limit| {
+                assert_eq!(path, project.as_path());
+                assert_eq!(
+                    limit,
+                    oc_dsl::source_map::SourceLimits::default()
+                        .document
+                        .max_encoded_bytes
+                );
+                Err(std::io::Error::new(kind, "private file name").into())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(failed.startup_exit(), exit);
+            assert_eq!(failed.reply(), json!({"ok": false, "code":code}));
+            let inner = state.lock_inner();
+            assert_eq!(inner.revision, revision);
+            assert!(
+                inner.file_path.is_none()
+                    && inner.project_lock.is_none()
+                    && inner.session_lock.is_none()
+            );
+            assert!(!sessions.exists());
+            assert_eq!(fs::read_to_string(&project).unwrap(), source);
+        }
+        fs::write(&project, [0xff]).unwrap();
+        let invalid = Host::open(&state, store(), launch()).err().unwrap();
+        assert_eq!(invalid.startup_exit(), 5);
+        assert!(!sessions.exists());
+        fs::write(&project, source).unwrap();
+        let host = Host::open(&state, store(), launch()).unwrap();
+        let inner = state.lock_inner();
+        assert_eq!(inner.file_path.as_ref(), Some(&project));
+        assert_eq!(inner.authored.is_some(), clips);
+        assert!(Binding::current(&host.id, &inner).is_ok());
+    }
+}
+
+#[test]
 fn owner_can_discover_and_stop_a_clean_standalone_after_the_project_moves() {
     for saved in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -1321,6 +1401,48 @@ fn selection(rig: &Rig) -> DesktopSelection {
         restoring: None,
         turn_active: false,
     }
+}
+
+#[test]
+fn a_nested_panel_conversation_reopens_in_the_same_workspace_on_saved_and_standalone_hosts() {
+    use super::super::saved_completion;
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("set")).unwrap();
+    let file = "set/nested.ocp";
+    let mut desktop = Rig::with_project(dir.path(), true, None, file);
+    desktop.as_desktop();
+    let created = desktop
+        .host
+        .start_panel(
+            desktop.state(),
+            &desktop.app.state::<Requests>(),
+            selection(&desktop),
+        )
+        .unwrap()
+        .unwrap();
+    let request = saved_completion::Binding::parse(&json!({
+        "project_path": desktop.binding.project,
+        "session_id": created.id,
+    }))
+    .unwrap()
+    .unwrap();
+    request
+        .validate(desktop.state(), &desktop.host.store)
+        .unwrap();
+    drop(desktop);
+
+    let standalone = Rig::with_project(dir.path(), true, Some(created.id), file);
+    request
+        .validate(standalone.state(), &standalone.host.store)
+        .unwrap();
+    assert_eq!(
+        standalone.binding.workspace,
+        dir.path().canonicalize().unwrap()
+    );
+    assert_eq!(
+        standalone.call("read", "project_dsl", json!({}))["result"]["dsl"],
+        CLIPS
+    );
 }
 
 #[test]
@@ -1703,4 +1825,75 @@ fn placement_comments_on_desktop_and_direct_agent_edits_use_the_same_source() {
     assert_eq!(result["ok"], true, "{result}");
     assert!(rig.source().contains("clip: solo [3:1"));
     assert_eq!(rig.source().matches("//").count(), 4);
+}
+
+fn placement_toggle(rig: &Rig, action: &str) -> Value {
+    let mut request = placement_move(rig, "1:1");
+    let args = request["args"].as_object_mut().unwrap();
+    args.remove("track_id");
+    args.remove("start");
+    args.insert("action".into(), json!(action));
+    request
+}
+
+#[test]
+fn placement_mute_persists_once_per_change_without_rewriting_the_shared_definition() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = placement_comments_fixture(dir.path());
+    source.push_str("\n  clip: line [5:1 - 6:1] // leave audible\n");
+    fs::write(dir.path().join("Two voices Ω.ocp"), &source).unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let rev = rig.revision();
+    let first = placement_toggle(&rig, "mute");
+    let mut invalid = first.clone();
+    invalid["args"]["placement_id"] = json!(99999);
+    let bad = rig.send(json!({"action":"invoke","id":"bad-mute","calls":[first,invalid]}));
+    assert_eq!(bad["ok"], false);
+    assert_eq!(rig.source(), source);
+    let request = json!({"action":"invoke","id":"mute","calls":[first,first]});
+    let reply = rig.send(request.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["revision"], rev + 1);
+    assert_eq!(rig.send(request), reply);
+    let edited = source.replacen(", x2", ", x2, mute", 1);
+    assert_ne!(edited, source);
+    assert_eq!(rig.source(), edited);
+    let stale = rig.send(json!({"action":"invoke","id":"stale","calls":[first]}));
+    assert_eq!(stale["ok"], false);
+    let noop =
+        rig.send(json!({"action":"invoke","id":"same","calls":[placement_toggle(&rig, "mute")]}));
+    assert_eq!(noop["ok"], true, "{noop}");
+    assert_eq!(rig.revision(), rev + 1);
+    let live =
+        rig.send(json!({"action":"invoke","id":"live","calls":[placement_toggle(&rig, "unmute")]}));
+    assert_eq!(live["ok"], true, "{live}");
+    assert_eq!(rig.source(), source);
+    assert_eq!(
+        rig.call("undo", "undo", json!({"expected_revision":rev+2}))["ok"],
+        true
+    );
+    assert_eq!(rig.source(), edited);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), edited);
+}
+
+#[test]
+fn placement_mute_receipt_reports_only_the_final_playback_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"@track row
+  @clip a [0 - 2], mute | sample: "a.wav", tempo_follow: true"#;
+    fs::write(dir.path().join("Two voices Ω.ocp"), source).unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let both = rig.send(json!({"action":"invoke","id":"both","calls":[placement_toggle(&rig, "unmute"),placement_toggle(&rig, "mute")]}));
+    assert_eq!(both["ok"], true, "{both}");
+    assert!(both.get("playback_gap_code").is_none());
+    let request =
+        json!({"action":"invoke","id":"enable","calls":[placement_toggle(&rig, "unmute")]});
+    let reply = rig.send(request.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["playback_gap_code"], "not_yet_playable");
+    assert_eq!(rig.send(request), reply);
+    let restored = rig
+        .send(json!({"action":"invoke","id":"restore","calls":[placement_toggle(&rig, "mute")]}));
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert!(restored.get("playback_gap_code").is_none());
 }

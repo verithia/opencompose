@@ -2133,6 +2133,94 @@ fn a_cancelled_export_leaves_no_file_at_all() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn disconnected_authored_track_survives_stem_exports_without_reaching_the_mix() {
+    use crate::commands::render::{self, ExportOverrides, ExportScope, RenderAudioRequest};
+    use crate::state::clip_document::Candidate;
+
+    let source = r#"@project "Duet"
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.25}
+@track row
+  @clip a [0q - 1q]
+    - first | preset: tone, routes: []
+      C4 q
+  @clip b [1q - 2q]
+    - second | preset: tone
+      E4 q
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Duet.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    let options = ExportOverrides {
+        depth: Some(oc_dsl::ast::SampleFormat::F32),
+        sample_rate: Some(48_000),
+        dither: Some(false),
+        ..Default::default()
+    };
+    let mix_snapshot = render::capture_offline_snapshot(&state, None, &options).unwrap();
+    assert!(mix_snapshot.project.tracks[0].phrases[0].events.is_empty());
+    drop(mix_snapshot);
+
+    let folder = dir.path().join("dialog");
+    std::fs::create_dir(&folder).unwrap();
+    let request = RenderAudioRequest {
+        scope: ExportScope::Stems,
+        output_path: None,
+        directory: Some(folder.display().to_string()),
+        stem_name: Some("Duet".into()),
+        pre_roll: None,
+        options,
+    };
+    tauri::async_runtime::block_on(render::render_stem_set_off_thread(&state, request, None))
+        .unwrap();
+    let read = |file| {
+        let mut reader = hound::WavReader::open(folder.join(file)).unwrap();
+        assert_eq!(reader.spec().sample_rate, 48_000);
+        assert_eq!(reader.spec().channels, 2);
+        reader
+            .samples::<f32>()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    let track = read("duet-clip-a-first.wav");
+    let mix = read("duet-mix.wav");
+    // At 120 bpm the disconnected note occupies the first half-second.
+    assert!(track[9600..38400].iter().any(|v| v.abs() > 0.01));
+    assert!(track[57600..86400].iter().all(|v| v.abs() < 1e-6));
+    assert!(mix[9600..38400].iter().all(|v| v.abs() < 1e-6));
+    assert!(mix[57600..86400].iter().any(|v| v.abs() > 0.01));
+
+    let agent = dir.path().join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    tauri::async_runtime::block_on(render::render_stems_off_thread(
+        &state,
+        agent.display().to_string(),
+        None,
+        |snapshot, staging| {
+            assert_eq!(snapshot.project.tracks[0].phrases[0].events.len(), 1);
+            render::render_stems_snapshot(snapshot, staging)
+        },
+    ))
+    .unwrap();
+    assert!(
+        state.lock_inner().project.tracks[0].phrases[0]
+            .events
+            .is_empty()
+    );
+}
+
 /// A stem set takes the dialog's depth, rate and stem name.
 #[test]
 fn the_stem_set_takes_the_dialog_options_and_the_stem_name() {

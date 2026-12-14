@@ -55,6 +55,29 @@ impl Shared {
             }
         }
     }
+
+    /// Retire one worker. Only the last one retains a wake handle, and it
+    /// stays counted until it owns that handle. Publishing zero lets the
+    /// dispatching thread immediately move the pool or start another block.
+    fn finish_worker(&self, retain: impl FnOnce(&Thread) -> Thread) -> Option<Thread> {
+        let Err(1) = self
+            .running
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count > 1).then(|| count - 1)
+            })
+        else {
+            return None;
+        };
+        // The failed update acquires the preceding workers' releases. Only
+        // this worker remains, so nobody else can publish completion.
+        let caller = self.caller.load(Ordering::Acquire);
+        // SAFETY: dispatch publishes its Thread before the generation and
+        // waits for zero before it can move or replace that Thread. The
+        // borrowed handle is used only during retain, before the release.
+        let wake = retain(unsafe { &*caller });
+        self.running.store(0, Ordering::Release);
+        Some(wake)
+    }
 }
 
 /// Why a dispatch did not complete normally.
@@ -91,6 +114,20 @@ impl BlockWorkers {
         name: &str,
         init: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        Self::build::<true>(parallelism, name, init)
+    }
+
+    /// Offline jobs last milliseconds, interleaved with serial decode and
+    /// routing. Park between them instead of polling for a callback deadline.
+    pub(crate) fn offline(parallelism: usize, name: &str) -> std::io::Result<Self> {
+        Self::build::<false>(parallelism, name, || {})
+    }
+
+    fn build<const SPIN: bool>(
+        parallelism: usize,
+        name: &str,
+        init: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(0),
             job: AtomicPtr::new(std::ptr::null_mut()),
@@ -102,23 +139,25 @@ impl BlockWorkers {
             caller: AtomicPtr::new(std::ptr::null_mut()),
         });
         let init = Arc::new(init);
-        let mut threads = Vec::with_capacity(parallelism.saturating_sub(1));
+        // Own each handle before attempting the next spawn. A partial pool
+        // must shut down and join the workers it already started on error.
+        let mut pool = Self {
+            shared,
+            threads: Vec::with_capacity(parallelism.saturating_sub(1)),
+            caller: std::thread::current(),
+        };
         for index in 1..parallelism.max(1) {
-            let shared = Arc::clone(&shared);
+            let shared = Arc::clone(&pool.shared);
             let init = Arc::clone(&init);
             let handle = std::thread::Builder::new()
                 .name(format!("{name}-{index}"))
                 .spawn(move || {
                     init();
-                    worker_loop(&shared);
+                    worker_loop::<SPIN>(&shared);
                 })?;
-            threads.push((handle.thread().clone(), handle));
+            pool.threads.push((handle.thread().clone(), handle));
         }
-        Ok(Self {
-            shared,
-            threads,
-            caller: std::thread::current(),
-        })
+        Ok(pool)
     }
 
     /// Threads that run jobs during a dispatch, including the caller.
@@ -183,12 +222,12 @@ impl BlockWorkers {
     }
 }
 
-fn worker_loop(shared: &Shared) {
+fn worker_loop<const SPIN: bool>(shared: &Shared) {
     // Generations start at zero and a dispatch waits for every worker, so a
     // worker that starts late still sees the first dispatch as new.
     let mut seen = 0;
     loop {
-        let spin_until = Instant::now() + SPIN_BEFORE_PARK;
+        let spin_until = SPIN.then(|| Instant::now() + SPIN_BEFORE_PARK);
         loop {
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
@@ -198,19 +237,15 @@ fn worker_loop(shared: &Shared) {
                 seen = generation;
                 break;
             }
-            if Instant::now() < spin_until {
+            if spin_until.is_some_and(|end| Instant::now() < end) {
                 std::hint::spin_loop();
             } else {
                 std::thread::park();
             }
         }
         shared.drain();
-        if shared.running.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let caller = shared.caller.load(Ordering::Acquire);
-            // SAFETY: the caller stores a pointer to its own `Thread` handle
-            // before publishing the generation and waits for `running` to
-            // reach zero before it can move or drop the pool.
-            unsafe { (*caller).unpark() };
+        if let Some(caller) = shared.finish_worker(Thread::clone) {
+            caller.unpark();
         }
     }
 }
@@ -310,6 +345,20 @@ mod tests {
     }
 
     #[test]
+    fn offline_workers_resume_for_successive_dispatches() {
+        let mut workers = BlockWorkers::offline(4, "test-offline").unwrap();
+        let calls = AtomicU32::new(0);
+        for jobs in [3, 2, 0, 1, 9, 50] {
+            workers
+                .dispatch(jobs, &|_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                })
+                .unwrap();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 65);
+    }
+
+    #[test]
     fn jobs_mutate_their_own_elements_in_parallel() {
         let mut workers = BlockWorkers::new(3, "test-block", || {}).unwrap();
         let mut values: Vec<u64> = (0..64).collect();
@@ -336,6 +385,58 @@ mod tests {
             })
             .unwrap();
         assert!(ids.lock().unwrap().len() > 1, "all jobs ran on one thread");
+    }
+
+    #[test]
+    fn last_worker_retains_the_wake_before_the_next_dispatch_changes_callers() {
+        let mut workers = BlockWorkers::new(2, "test-wake", || {}).unwrap();
+        let shared = Arc::clone(&workers.shared);
+        // Stage the completion of a block without publishing a generation
+        // to the background worker. The first caller stays live throughout.
+        let first = std::thread::current();
+        shared
+            .caller
+            .store(std::ptr::from_ref(&first).cast_mut(), Ordering::Release);
+        shared.running.store(2, Ordering::Release);
+        assert!(shared.finish_worker(|_| panic!("early wake")).is_none());
+        let wake = shared
+            .finish_worker(|caller| {
+                // A spinning dispatcher can leave as soon as it observes zero.
+                assert_eq!(shared.running.load(Ordering::Acquire), 1);
+                caller.clone()
+            })
+            .unwrap();
+        assert_eq!(shared.running.load(Ordering::Acquire), 0);
+
+        // Delay the wake until a different thread completes the next block.
+        // No sleep or scheduling assumption separates the two generations.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| workers.dispatch(2, &|_| {}).unwrap())
+                .join()
+                .unwrap();
+        });
+        assert_ne!(workers.caller.id(), first.id());
+        assert_eq!(wake.id(), first.id());
+        wake.unpark();
+    }
+
+    #[test]
+    fn worker_completion_and_repeated_dispatch_do_no_heap_work() {
+        let mut workers = BlockWorkers::new(3, "test-wake-alloc", || {}).unwrap();
+        let first = std::thread::current();
+        let shared = Arc::clone(&workers.shared);
+        shared
+            .caller
+            .store(std::ptr::from_ref(&first).cast_mut(), Ordering::Release);
+        shared.running.store(1, Ordering::Release);
+        let operations = crate::test_alloc::operations(|| {
+            shared.finish_worker(Thread::clone).unwrap().unpark();
+            for _ in 0..64 {
+                workers.dispatch(8, &|_| {}).unwrap();
+            }
+        });
+        assert_eq!(operations, 0);
     }
 
     #[test]

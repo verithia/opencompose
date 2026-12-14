@@ -410,6 +410,75 @@ fn offline_failure_boundary_discards_failed_track_bus_master_and_post_fx_caches(
 }
 
 #[test]
+fn vst_instrument_state_replacement_invalidates_cached_sources_and_stems() {
+    fn source(
+        request: super::super::vst2_group::Vst2GroupRequest<'_>,
+    ) -> Result<super::super::vst2_group::Vst2GroupOutput, String> {
+        let value = match request.plugin.state.as_deref() {
+            Some(b"first") => 0.25,
+            Some(b"second") => -0.25,
+            _ => return Err("Expected the selected instrument state".into()),
+        };
+        Ok(super::super::vst2_group::Vst2GroupOutput {
+            buffers: vec![vec![value; request.total_frames * 2]],
+            aux: Default::default(),
+            latency: 0,
+        })
+    }
+
+    let project = oc_dsl::parse(
+        r#"@project
+@preset p
+  source: vst2
+  plugin: "test.fixture.vst2.tone"
+  params: {vst2_state_file: "unused.bin"}
+@track lead | preset: p, instrument: synth/lead
+  engine_params: {state_file: "voice.bin"}
+  @phrase notes [1:1 - 2:1]
+    C4 q
+"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let unused = dir.path().join("unused.bin");
+    let file = dir.path().join("voice.bin");
+    std::fs::write(&unused, b"old").unwrap();
+    std::fs::write(&file, b"first").unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(dir.path().to_owned()));
+    cache.set_vst2_tail_probe(|_| Ok(None));
+    cache.set_vst2_group_renderer(source);
+    cache.capture_stems(true);
+    let render = |cache: &mut RenderCache| {
+        cache.render_incremental(
+            &project,
+            Path::new("unused.sf2"),
+            8_000,
+            &mut HashMap::new(),
+        )
+    };
+    let first = render(&mut cache).unwrap();
+    assert!(first.iter().any(|sample| *sample != 0.0));
+    std::fs::remove_file(unused).unwrap();
+    assert!(!cache.is_dirty());
+    assert!(cache.stems().is_some());
+
+    // Different lengths avoid any dependence on filesystem timestamp precision.
+    std::fs::write(&file, b"second").unwrap();
+    assert!(cache.is_dirty());
+    assert!(cache.stems().is_none());
+    let second = render(&mut cache).unwrap();
+    assert!(first != second, "the replacement must reach the master");
+    assert!(!cache.is_dirty());
+
+    std::fs::remove_file(file).unwrap();
+    assert!(cache.is_dirty());
+    assert!(render(&mut cache).is_err());
+    assert!(cache.master_buffer().is_none());
+    assert!(cache.stems().is_none());
+}
+
+#[test]
 fn offline_failure_boundary_vst2_source_refuses_warm_cache_stems_and_wav_publication() {
     // Native IOChanged acceptance runs on the actual-main CLI harness. This
     // injected external-source boundary proves cache/stem/file publication.

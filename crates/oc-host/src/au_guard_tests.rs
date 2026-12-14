@@ -1483,3 +1483,37 @@ fn prepared_au_retires_valid_input_frames_after_render_and_reset_without_resizin
     assert_eq!(unit.input.valid_frames.load(Ordering::Acquire), 0);
     assert_eq!(unit.input.capacity.load(Ordering::Relaxed), capacity);
 }
+
+#[test]
+fn au_constructor_sets_process_lifetime_even_when_construction_fails() {
+    // Use a fresh process per path. Other tests load modules, and the
+    // process-wide flag is intentionally never cleared after disposal.
+    const MODE: &str = "OCP_AU_LIFETIME_TEST";
+    if let Ok(mode) = std::env::var(MODE) {
+        assert!(!crate::plugin_module_loaded());
+        match mode.as_str() {
+            "loaded" => {
+                drop(fixture());
+                assert_eq!(calls(4), 1);
+            }
+            "exception" => partial_constructor_output_is_never_disposed_after_a_foreign_exception(),
+            _ => panic!("unexpected fixture mode"),
+        }
+        assert!(crate::plugin_module_loaded());
+        crate::exit_process(37);
+    }
+    let name = std::thread::current().name().unwrap().to_owned();
+    for mode in ["loaded", "exception"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+            .env(MODE, mode)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(37),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

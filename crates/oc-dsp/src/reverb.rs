@@ -172,11 +172,14 @@ impl Reverb {
     }
 }
 
-fn early_taps(buffer: &[f32], position: usize, taps: &[(f64, f32); 4], sample_rate: f64) -> f32 {
+fn advance(position: usize, len: usize) -> usize {
+    if position + 1 == len { 0 } else { position + 1 }
+}
+
+fn early_taps(buffer: &[f32], position: usize, taps: &[(usize, f32); 4]) -> f32 {
     let len = buffer.len();
     let mut sum = 0.0f32;
-    for (seconds, gain) in taps {
-        let delay = (seconds * sample_rate) as usize;
+    for &(delay, gain) in taps {
         let read = if position >= delay {
             position - delay
         } else {
@@ -193,6 +196,11 @@ impl AudioEffect for Reverb {
         let wet = self.mix;
         let dry = 1.0 - self.mix;
         let early_active = self.early_late > 0.0;
+        // The room size and sample rate do not change within this block.
+        let tap =
+            |(seconds, gain): (f64, f32)| ((seconds * self.sample_rate as f64) as usize, gain);
+        let left_taps = EARLY_LEFT.map(tap);
+        let right_taps = EARLY_RIGHT.map(tap);
         let late_gain = (1.0 - self.early_late) as f32;
         let early_gain = self.early_late as f32;
         let modulation_on = self.modulation > 0.0;
@@ -211,12 +219,16 @@ impl AudioEffect for Reverb {
             let pd_r;
             if self.predelay_samples > 0 {
                 let pd_len = self.predelay_buf_l.len();
-                let read_pos = (self.predelay_pos + pd_len - self.predelay_samples) % pd_len;
+                let read_pos = if self.predelay_pos >= self.predelay_samples {
+                    self.predelay_pos - self.predelay_samples
+                } else {
+                    self.predelay_pos + pd_len - self.predelay_samples
+                };
                 pd_l = self.predelay_buf_l[read_pos];
                 pd_r = self.predelay_buf_r[read_pos];
                 self.predelay_buf_l[self.predelay_pos] = in_l;
                 self.predelay_buf_r[self.predelay_pos] = in_r;
-                self.predelay_pos = (self.predelay_pos + 1) % pd_len;
+                self.predelay_pos = advance(self.predelay_pos, pd_len);
             } else {
                 pd_l = in_l;
                 pd_r = in_r;
@@ -228,19 +240,9 @@ impl AudioEffect for Reverb {
                 let early_len = self.early_buf_l.len();
                 self.early_buf_l[self.early_pos] = in_l;
                 self.early_buf_r[self.early_pos] = in_r;
-                early_l = early_taps(
-                    &self.early_buf_l,
-                    self.early_pos,
-                    &EARLY_LEFT,
-                    self.sample_rate as f64,
-                );
-                early_r = early_taps(
-                    &self.early_buf_r,
-                    self.early_pos,
-                    &EARLY_RIGHT,
-                    self.sample_rate as f64,
-                );
-                self.early_pos = (self.early_pos + 1) % early_len;
+                early_l = early_taps(&self.early_buf_l, self.early_pos, &left_taps);
+                early_r = early_taps(&self.early_buf_r, self.early_pos, &right_taps);
+                self.early_pos = advance(self.early_pos, early_len);
             }
 
             let mut offsets = [0.0f64; NUM_COMBS];
@@ -453,7 +455,7 @@ impl CombFilter {
         self.damp_state = output * (1.0 - self.damping) + self.damp_state * self.damping;
 
         self.buffer[self.pos] = input + self.damp_state * self.feedback;
-        self.pos = (self.pos + 1) % self.buffer.len();
+        self.pos = advance(self.pos, self.buffer.len());
         output
     }
 
@@ -467,7 +469,7 @@ impl CombFilter {
         }
         let index = read.floor() as usize;
         let fraction = read - index as f64;
-        let next = (index + 1) % len;
+        let next = advance(index, len);
         let output = (self.buffer[index] as f64 * (1.0 - fraction)
             + self.buffer[next] as f64 * fraction) as f32;
 
@@ -475,11 +477,14 @@ impl CombFilter {
         self.damp_state = output * (1.0 - self.damping) + self.damp_state * self.damping;
 
         self.buffer[self.pos] = input + self.damp_state * self.feedback;
-        self.pos = (self.pos + 1) % len;
+        self.pos = advance(self.pos, len);
         output
     }
 
     fn reset(&mut self) {
+        // Fractional reads subtract the modulation offset from this index.
+        // Reset its origin so interpolation rounds exactly as in a fresh room.
+        self.pos = 0;
         self.buffer.fill(0.0);
         self.damp_state = 0.0;
     }
@@ -508,11 +513,12 @@ impl AllpassFilter {
         let delayed = self.buffer[self.pos];
         let output = -input + delayed;
         self.buffer[self.pos] = input + delayed * self.feedback;
-        self.pos = (self.pos + 1) % self.buffer.len();
+        self.pos = advance(self.pos, self.buffer.len());
         output
     }
 
     fn reset(&mut self) {
+        self.pos = 0;
         self.buffer.fill(0.0);
     }
 }
@@ -553,6 +559,71 @@ mod tests {
         reverb.set_param("damping", 30.0);
         reverb.set_param("mix", 30.0);
         reverb
+    }
+
+    #[test]
+    fn reset_matches_fresh_modulated_delay_at_cancellation() {
+        let rate = 44_100;
+        let make_room = || {
+            let mut room = Reverb::new(rate);
+            room.set_param("mix", 1.0);
+            room.set_param("modulation", 40.0);
+            room
+        };
+        let mut fresh = make_room();
+        let mut reused = make_room();
+        // Silence rotates the delay lines without exciting the filters.
+        let mut silence = vec![0.0; 2 * rate as usize];
+        reused.process(&mut silence, rate);
+
+        // Nearly cancelling neighbors expose rounding in the second comb's
+        // fractional read at frame 26, even after the output rounds to f32.
+        let mut expected = [0.0; 54];
+        expected[0] = 1.0;
+        expected[2] = -0.532_598_5;
+        let mut actual = expected;
+        fresh.process(&mut expected, rate);
+        let operations = oc_test_support::operations(|| {
+            reused.reset();
+            reused.process(&mut actual, rate);
+        });
+        assert_eq!(operations, 0);
+        assert_ne!(expected[52], 0.0);
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "sample {i}");
+        }
+    }
+
+    #[test]
+    fn delay_indices_and_reflections_wrap_at_full_predelay_across_blocks() {
+        for rate in [44_100, 48_000, 96_000] {
+            let mut room = Reverb::new(rate);
+            room.set_param("predelay", 300.0);
+            room.set_param("early_late", 65.0);
+            room.set_param("modulation", 40.0);
+            let mut whole = noise(rate as usize);
+            let mut blocks = whole.clone();
+            room.process(&mut whole, rate);
+            let operations = oc_test_support::operations(|| {
+                room.reset();
+                for block in blocks.chunks_mut(254) {
+                    room.process(block, rate);
+                }
+            });
+            assert_eq!(operations, 0);
+            assert_eq!(hash(&whole), hash(&blocks));
+            let taps = EARLY_LEFT.map(|(t, g)| ((t * rate as f64) as usize, g));
+            let len = room.early_buf_l.len();
+            for pos in 0..len {
+                let mut expected = 0.0f32;
+                for (seconds, gain) in EARLY_LEFT {
+                    let delay = (seconds * rate as f64) as usize;
+                    expected += room.early_buf_l[(pos + len - delay) % len] * gain;
+                }
+                assert_eq!(advance(pos, len), (pos + 1) % len);
+                assert_eq!(early_taps(&room.early_buf_l, pos, &taps), expected);
+            }
+        }
     }
 
     #[test]

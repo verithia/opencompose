@@ -13,6 +13,7 @@ export interface ScanProgressState {
   sounds: LocalScanProgress | null;
 }
 
+const [listing, setListing] = createSignal<LocalContentSummary | null>(null);
 const [summary, setSummary] = createSignal<LocalContentSummary | null>(null);
 const [progress, setProgress] = createSignal<ScanProgressState>({ plugins: null, sounds: null });
 const [running, setRunning] = createSignal(false);
@@ -25,10 +26,12 @@ let revision = 0;
 
 function publish(next: LocalContentSummary | null) {
   revision += 1;
+  setListing(next);
   setSummary(next);
 }
 
 async function run(rescan: boolean): Promise<void> {
+  if (running()) return;
   const id = ++generation;
   setRunning(true);
   setError(null);
@@ -65,6 +68,7 @@ async function run(rescan: boolean): Promise<void> {
 
 export const localScan = {
   summary,
+  listing,
   progress,
   running,
   error,
@@ -72,52 +76,33 @@ export const localScan = {
   start: (rescan = false) => run(rescan),
   /** Replace the result after a folder change, without a new scan. */
   update: (next: LocalContentSummary) => publish(next),
-  /**
-   * Recount the searched folders without scanning plugins. A scan under way
-   * already produces a fresh result, so nothing is recounted then. With no
-   * result yet, the folders are listed first: a walk can stall inside the
-   * operating system, and the folders must stay manageable meanwhile.
-   */
+  /** A folder listing is metadata. Only a requested scan supplies counts. */
   load: async () => {
-    if (summary() === null) {
-      const id = generation;
-      const seen = revision;
-      try {
-        const listed = await api.localContentListing();
-        if (id === generation && seen === revision && summary() === null) publish(listed ?? null);
-      } catch {
-        // The recount below, or the scan under way, still answers.
-      }
-    }
-    if (running()) return;
+    if (listing() !== null) return;
     const id = generation;
     const seen = revision;
     try {
-      const result = await api.localContentSummary();
-      if (id === generation && seen === revision) publish(result ?? null);
+      const result = await api.localContentListing();
+      if (id === generation && seen === revision) setListing(result ?? null);
     } catch (cause) {
       if (id === generation && seen === revision) setError(String(cause));
     }
   },
-  /**
-   * Search one more folder and list it at once, then scan again in the
-   * background so what it holds is counted and its plugins are read. The
-   * change does not wait for that scan, which can stall on another folder.
-   * Throws a `FolderChangeError` when the backend refuses the folder.
-   */
+  /** Register the chosen folder. Refresh an existing scan only. */
   addFolder: async (kind: "plugins" | "sounds", path: string) => {
-    publish(kind === "plugins" ? await api.pluginFolderAdd(path) : await api.soundFolderAdd(path));
-    void run(false);
+    const result = kind === "plugins" ? await api.pluginFolderAdd(path) : await api.soundFolderAdd(path);
+    revision += 1;
+    setListing(result);
+    if (summary()) void run(false);
   },
-  /**
-   * Stop searching a folder and list the rest at once, then recount in the
-   * background; a scan under way recounts when it returns.
-   */
+  /** Removing a folder never starts a walk of the other folders. */
   removeFolder: async (kind: "plugins" | "sounds", folder: { path: string; library_id?: string | null }) => {
-    publish(kind === "plugins"
+    const result = kind === "plugins"
       ? await api.pluginFolderRemove(folder.path)
-      : await api.soundFolderRemove(folder.library_id ?? ""));
-    void localScan.load();
+      : await api.soundFolderRemove(folder.library_id ?? "");
+    revision += 1;
+    setListing(result);
+    setSummary(null);
   },
   /** Forget the result; tests and a fresh guide use it. */
   reset: () => {

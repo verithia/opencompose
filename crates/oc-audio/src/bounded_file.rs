@@ -8,6 +8,54 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
+/// A path-free classification of the operation that actually failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAccess {
+    Missing,
+    Denied,
+    TimedOut,
+    Unavailable,
+}
+
+impl From<ErrorKind> for FileAccess {
+    fn from(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::NotFound => Self::Missing,
+            ErrorKind::PermissionDenied => Self::Denied,
+            ErrorKind::TimedOut => Self::TimedOut,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// Keep policy failures (size, type or changing file) distinct from I/O.
+/// The message is for local diagnostics only.
+#[derive(Debug)]
+pub enum ReadError {
+    Io(FileAccess, String),
+    Invalid(String),
+}
+
+impl From<std::io::Error> for ReadError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.kind().into(), error.to_string())
+    }
+}
+
+impl From<String> for ReadError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl ReadError {
+    fn message(self) -> String {
+        match self {
+            Self::Io(_, message) | Self::Invalid(message) => message,
+        }
+    }
+}
+
 /// A validated file and its captured metadata; cache lookups and reads therefore
 /// refer to one opened resource even if its path is replaced afterwards.
 pub struct BoundedRegularFile {
@@ -19,7 +67,11 @@ pub struct BoundedRegularFile {
 impl BoundedRegularFile {
     /// Open a regular file, rejecting special files, and bind it to `limit`.
     pub fn open(path: &Path, limit: usize) -> Result<Self, String> {
-        checked_read_limit(limit)?;
+        Self::try_open(path, limit).map_err(ReadError::message)
+    }
+
+    fn try_open(path: &Path, limit: usize) -> Result<Self, ReadError> {
+        let read_limit = checked_read_limit(limit)?;
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -28,7 +80,7 @@ impl BoundedRegularFile {
             // Open FIFOs/devices without waiting for a writer, then reject by handle.
             options.custom_flags(libc::O_NONBLOCK);
         }
-        let file = options.open(path).map_err(|error| error.to_string())?;
+        let file = options.open(path)?;
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
@@ -40,17 +92,19 @@ impl BoundedRegularFile {
             const FILE_TYPE_DISK: u32 = 1;
             // SAFETY: File owns the live handle throughout this query.
             if unsafe { get_file_type(file.as_raw_handle()) } != FILE_TYPE_DISK {
-                return Err("plugin state must be a regular file".into());
+                return Err(ReadError::Invalid(
+                    "plugin state must be a regular file".into(),
+                ));
             }
         }
-        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        let metadata = file.metadata()?;
         if !metadata.is_file() {
-            return Err("plugin state must be a regular file".into());
+            return Err(ReadError::Invalid(
+                "plugin state must be a regular file".into(),
+            ));
         }
-        if metadata.len()
-            > u64::try_from(limit).map_err(|_| "plugin state limit is out of range")?
-        {
-            return Err(limit_error(limit));
+        if metadata.len() >= read_limit {
+            return Err(ReadError::Invalid(limit_error(limit)));
         }
         Ok(Self {
             file,
@@ -65,14 +119,20 @@ impl BoundedRegularFile {
     }
 
     /// Read the bound bytes, refusing a file that changed while reading.
-    pub fn read(mut self) -> Result<Vec<u8>, String> {
-        let bytes = read_state_bytes(&mut self.file, self.limit)?;
-        let after = self.file.metadata().map_err(|error| error.to_string())?;
+    pub fn read(self) -> Result<Vec<u8>, String> {
+        self.try_read().map_err(ReadError::message)
+    }
+
+    fn try_read(mut self) -> Result<Vec<u8>, ReadError> {
+        let bytes = try_read_bytes(&mut self.file, self.limit)?;
+        let after = self.file.metadata()?;
         if u64::try_from(bytes.len()).ok() != Some(self.metadata.len())
             || after.len() != self.metadata.len()
             || after.modified().ok() != self.metadata.modified().ok()
         {
-            return Err("plugin state file changed while reading".into());
+            return Err(ReadError::Invalid(
+                "plugin state file changed while reading".into(),
+            ));
         }
         Ok(bytes)
     }
@@ -80,7 +140,12 @@ impl BoundedRegularFile {
 
 /// Open and read a bounded regular state file.
 pub fn read_regular_state_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    BoundedRegularFile::open(path, limit)?.read()
+    read_regular_file(path, limit).map_err(ReadError::message)
+}
+
+/// Read with the same handle and growth checks while preserving access failures.
+pub fn read_regular_file(path: &Path, limit: usize) -> Result<Vec<u8>, ReadError> {
+    BoundedRegularFile::try_open(path, limit)?.try_read()
 }
 
 fn checked_read_limit(limit: usize) -> Result<u64, String> {
@@ -96,6 +161,10 @@ fn limit_error(limit: usize) -> String {
 /// Read at most limit+1, rejecting growth before extending the output. Empty
 /// chunks are valid here; editor/application policy decides whether to accept them.
 pub fn read_state_bytes(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
+    try_read_bytes(reader, limit).map_err(ReadError::message)
+}
+
+fn try_read_bytes(reader: impl Read, limit: usize) -> Result<Vec<u8>, ReadError> {
     let mut reader = reader.take(checked_read_limit(limit)?);
     let mut output = Vec::new();
     let mut chunk = [0_u8; 8192];
@@ -104,7 +173,12 @@ pub fn read_state_bytes(reader: impl Read, limit: usize) -> Result<Vec<u8>, Stri
             Ok(0) => return Ok(output),
             Ok(count) => count,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(format!("could not read state data: {error}")),
+            Err(error) => {
+                return Err(ReadError::Io(
+                    error.kind().into(),
+                    format!("could not read state data: {error}"),
+                ));
+            }
         };
         let wanted = output
             .len()
@@ -129,6 +203,37 @@ pub fn read_state_bytes(reader: impl Read, limit: usize) -> Result<Vec<u8>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_access_preserves_io_failures_through_bounded_reads() {
+        struct Fails(ErrorKind);
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        for (kind, expected) in [
+            (ErrorKind::NotFound, FileAccess::Missing),
+            (ErrorKind::PermissionDenied, FileAccess::Denied),
+            (ErrorKind::TimedOut, FileAccess::TimedOut),
+            (ErrorKind::Other, FileAccess::Unavailable),
+        ] {
+            assert!(matches!(try_read_bytes(Fails(kind), 12),
+                Err(ReadError::Io(actual, _)) if actual == expected));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("song.ocp");
+        assert!(matches!(
+            read_regular_file(&file, 2),
+            Err(ReadError::Io(FileAccess::Missing, _))
+        ));
+        std::fs::write(&file, b"abc").unwrap();
+        assert!(matches!(
+            read_regular_file(&file, 2),
+            Err(ReadError::Invalid(_))
+        ));
+        assert_eq!(read_regular_file(&file, 3).unwrap(), b"abc");
+    }
+
     #[test]
     fn bounded_regular_file_checks_actual_size_and_detects_growth_after_open() {
         use std::io::Write;

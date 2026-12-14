@@ -29,6 +29,8 @@ pub(crate) use targets::replacement;
 pub enum Action {
     Move,
     MakeUnique,
+    Mute,
+    Unmute,
 }
 
 fn action_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
@@ -97,7 +99,7 @@ impl ClipOperation {
 
     pub(crate) fn stage(
         &self,
-        project: authored::Project,
+        mut project: authored::Project,
         source: &str,
     ) -> Result<Candidate, Issue> {
         let id = authored::PlacementId(self.placement_id);
@@ -109,6 +111,23 @@ impl ClipOperation {
                     .map_err(|error| Issue::refusal("clip.position", error.to_string()))?,
                 scope: Scope::Single,
             },
+            (Action::Mute | Action::Unmute, None, None, None) => {
+                let muted = matches!(self.action, Action::Mute);
+                let (index, placement) = project
+                    .tracks
+                    .iter_mut()
+                    .flat_map(|row| &mut row.placements)
+                    .enumerate()
+                    .find(|(_, p)| p.id == id)
+                    .ok_or_else(splice::missing)?;
+                if placement.muted != muted {
+                    placement.muted = muted;
+                    project.revision = project.revision.checked_add(1).ok_or_else(|| {
+                        Issue::refusal("clip.operation", "Placement revision overflow.")
+                    })?;
+                }
+                return Candidate::from_edit(project, |_| splice::set_mute(source, index, muted));
+            }
             (Action::MakeUnique, None, None, Some(name)) => Edit::MakeClipUnique {
                 id,
                 name: name.clone(),
@@ -116,7 +135,7 @@ impl ClipOperation {
             _ => {
                 return Err(Issue::refusal(
                     "clip.arguments",
-                    "Supply track_id and start for move or name for make_unique.",
+                    "Supply track_id and start for move, name for make_unique, and none of these for mute or unmute.",
                 ));
             }
         };
@@ -141,6 +160,7 @@ impl ClipOperation {
         Candidate::from_edit(next, |canonical| match self.action {
             Action::Move => splice::move_placement(source, &canonical, before, after),
             Action::MakeUnique => isolate(source, &canonical, before),
+            Action::Mute | Action::Unmute => Err(splice::missing()),
         })
     }
 }

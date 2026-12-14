@@ -238,14 +238,23 @@ pub fn apply_vst3_preset_state_at(
     context: &oc_host::PluginStateContext<'_>,
     resource_root: Option<&Path>,
 ) -> Result<(), String> {
+    let Some(bytes) = materialize_vst3_preset_state_at(params, context, resource_root)? else {
+        return Ok(());
+    };
+    apply_materialized_vst3_state(instance, params, &bytes)
+}
+
+/// File access and decoding finish before native control begins.
+pub(crate) fn apply_materialized_vst3_state(
+    instance: &mut Vst3Instance,
+    params: &[(String, ParamValue)],
+    bytes: &[u8],
+) -> Result<(), String> {
     let imported = params.iter().any(|(name, value)| {
         oc_host::preset_parameters::host_parameter_key(name) == "serumfile"
             && matches!(value, ParamValue::String(_))
     });
-    let Some(bytes) = materialize_vst3_preset_state_at(params, context, resource_root)? else {
-        return Ok(());
-    };
-    instance.set_state_bytes(&bytes).map_err(|error| {
+    instance.set_state_bytes(bytes).map_err(|error| {
         if imported {
             format!("failed to apply imported preset: {error}")
         } else {
@@ -311,6 +320,48 @@ pub(super) fn resolve_state_file_path<'a>(
         }
     }
     None
+}
+
+/// VST source PCM depends on the winning state assignment, which may
+/// come from a parent preset or a track override. A losing file alias
+/// must not be opened or watched. Preparation owns any assignment error.
+pub(super) fn vst_instrument_state_path(
+    definitions: &[PresetDef],
+    preset: &PresetDef,
+    track: &oc_dsl::ast::Track,
+    root: Option<&Path>,
+) -> Option<PathBuf> {
+    use crate::preset::hosted_parameters::{HostedPresetInput, assemble_hosted_parameters};
+    use oc_host::preset_parameters::{
+        HostOwnedParameter, HostParameterConsumer, HostStateEncoding,
+    };
+
+    if track.instrument.is_midi_only() {
+        return None;
+    }
+    let format = match preset.source.as_deref()? {
+        "vst2" => PluginFormat::Vst2,
+        "vst3" => PluginFormat::Vst3,
+        _ => return None,
+    };
+    let assembled = assemble_hosted_parameters(HostedPresetInput {
+        definitions,
+        preset_name: &preset.name,
+        track: Some(track),
+        derived: &[],
+        format,
+    })
+    .ok()?;
+    let entry = assembled.host_parameter(HostParameterConsumer::State)?;
+    match (entry.parameter, entry.assignment.value) {
+        (
+            HostOwnedParameter::State(
+                HostStateEncoding::File | HostStateEncoding::ImportedVst3Resource,
+            ),
+            ParamValue::String(file),
+        ) => Some(resolve_state_resource_path(file, root)),
+        _ => None,
+    }
 }
 
 /// A borrowed state declaration; decoding admits its size before allocating bytes.

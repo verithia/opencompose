@@ -42,13 +42,10 @@ export function PluginBrowser() {
   const [addingEffect, setAddingEffect] = createSignal<string | null>(null);
   const [effectError, setEffectError] = createSignal<string | null>(null);
 
-  // Auto-load on first mount. Every call below is asynchronous, so the tab
-  // paints its skeleton before any inventory, compatibility, or pack lookup
-  // answers.
+  // The compatibility check can resolve missing plugins through a live
+  // scanner, so opening this panel loads metadata only.
   onMount(() => {
     if (plugins().length === 0) void handleScan();
-    refreshCompatibility();
-    api.listSamplerAssets().then(setSamplerAssets).catch((e) => console.error("Sampler asset scan failed:", e));
     void refreshSoundfonts();
     // A listener that answers after unmount is unlistened at once instead of
     // being stored where no cleanup will ever reach it.
@@ -65,7 +62,7 @@ export function PluginBrowser() {
     // the new list without a spinning button.
     void listen<number>("plugin_inventory_updated", () => {
       void handleScan(false, true);
-      refreshCompatibility();
+      setCompatibility(null);
     }).then(keep);
     onCleanup(() => {
       disposed = true;
@@ -174,6 +171,8 @@ export function PluginBrowser() {
     try {
       const result = await api.scanPlugins(rescan);
       setPlugins(result);
+      // A configured sampler library can live on another volume.
+      if (rescan) setSamplerAssets(await api.listSamplerAssets());
     } catch (e) {
       // A silent failure leaves an empty list looking like "no plug-ins".
       setScanError(String(e));
@@ -251,6 +250,7 @@ export function PluginBrowser() {
           class="toolbar-btn"
           classList={{ active: scanning() }}
           disabled={scanning()}
+          title={i18n.t("guide.discovery")}
           onClick={() => handleScan(true)}
           style={{ width: "auto", padding: "0 8px", "font-size": "var(--font-size-sm)" }}
         >

@@ -87,7 +87,7 @@ ${planning(tools)}
 ${listening(capabilities, tools)}
 ${approvals(tools)}${asking(tools)}${hostNotices()}
 Read project_get for the revision, content_epoch and target IDs. Extract an owner by ID.
-A clip definition affects all uses. For one occurrence, use clip_operation with make_unique, placement_id, name, expected_revision and expected_content_epoch. Read the new IDs before editing. Move one use with move, placement_id, track_id and start.
+A clip definition affects all uses. To silence or restore a single placement including its repeats, use clip_operation with mute or unmute, placement_id, expected_revision and expected_content_epoch. For one occurrence, use clip_operation with make_unique, placement_id, name, expected_revision and expected_content_epoch. Read the new IDs before editing. Move one use with move, placement_id, track_id and start.
 Validate a complete replacement with project_validate (path, dsl). Propose edit_subtree (path, new_dsl) and check applied. On refusal preserve the user's changes and read again. Undo and refresh after a bad edit.
 A playback_gap means the document can be edited but cannot render. Never claim you heard a measurement. Compare the same window before and after and cite the saved renders.
 A complete example follows.

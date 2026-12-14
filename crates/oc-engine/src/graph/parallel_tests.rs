@@ -681,3 +681,70 @@ fn a_single_chain_runs_on_the_render_thread_alone() {
     graph.set_block_sources(Some(&(0..wide.tracks.len()).collect::<Vec<_>>()));
     assert!(width(&graph).1 >= wide.tracks.len());
 }
+
+#[test]
+fn offline_track_jobs_mix_sparse_blocks_and_bus_tails_bit_for_bit() {
+    // One track job writes a single impulse, with no extra source jobs.
+    struct Impulse;
+    impl BlockSources for Impulse {
+        fn source_tracks(&self) -> &[usize] {
+            &[]
+        }
+
+        unsafe fn render(&self, _: usize) {
+            unreachable!()
+        }
+
+        unsafe fn mix_track(&self, _: usize, buffer: &mut [f32]) {
+            if !buffer.is_empty() {
+                buffer[..2].copy_from_slice(&[0.5, -0.2]);
+            }
+        }
+
+        unsafe fn aux(&self, _: usize, _: usize) -> Option<&[f32]> {
+            None
+        }
+    }
+
+    let project = oc_dsl::parse(
+        "@project\n@track a | instrument: audio/clip\n  mix: | output: room\n\
+         @track b | instrument: audio/clip\n  mix: | output: hall\n\
+         @bus room\n  routes: [hall]\n  effects:\n    - reverb: decay=0.6s, mix=35%\n\
+         @bus hall\n  routes: [master]\n  effects:\n    - reverb: decay=0.8s, mix=40%\n",
+    )
+    .unwrap();
+    let mut serial = AudioGraph::from_project(&project, RATE);
+    let mut flow = AudioGraph::from_project(&project, RATE);
+    let mut workers = BlockWorkers::offline(2, "offline-mix-test").unwrap();
+    let mut tail = false;
+    for block in 0..16 {
+        let mut tracks = vec![Vec::new(); 2];
+        let mut inputs = vec![vec![0.0; 2 * MAX_FRAMES]; 2];
+        if block < 2 {
+            tracks[block].resize(2 * MAX_FRAMES, 0.0);
+            inputs[block][..2].copy_from_slice(&[0.5, -0.2]);
+        }
+        let at = PluginTransport::new((block * MAX_FRAMES) as u64, RATE, 120.0);
+        let expected = serial.mix_processed(&mut inputs, Some(at.clone()));
+        let mut actual = vec![f32::NAN; 2 * MAX_FRAMES];
+        assert!(
+            flow.process_offline_with_sources(
+                &mut tracks,
+                Some(&at),
+                &mut actual,
+                &mut workers,
+                &Impulse
+            )
+            .unwrap()
+        );
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "block {block}"
+        );
+        tail |= block > 1 && expected.iter().any(|&sample| sample != 0.0);
+    }
+    assert!(tail);
+}

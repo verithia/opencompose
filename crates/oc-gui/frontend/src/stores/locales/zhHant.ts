@@ -1,3 +1,4 @@
+import { clipEditorCopy } from "./clipEditorCopy";
 import { guideCopy } from "./guideCopy";
 import type {
  I18nKey } from "./en";
@@ -101,6 +102,7 @@ export const zhHant = {
   ...presetCopy["zh-Hant"],
   ...synthCopyLocales["zh-Hant"],
   ...toolResultCopy["zh-Hant"],
+  ...clipEditorCopy["zh-Hant"],
   ...guideCopy["zh-Hant"],
   "recovery.menu": "復原自動儲存…",
   "recovery.menuDisabled": "沒有比已儲存專案更新的自動儲存。",
@@ -339,6 +341,14 @@ export const zhHant = {
   "toolbar.numerator": "每小節拍數",
   "toolbar.denominator": "拍值",
   "toolbar.apply": "套用",
+  "tempoLane.clipSource": "請在專案原始碼中編輯速度和拍號變化。",
+  "toolbar.clockDraft": "請先套用或捨棄原始碼草稿，再變更速度或拍號。",
+  "toolbar.clockStale": "工程已變更，請確認目前的值後再試一次。",
+  "toolbar.clockMapped": "第一拍已有個別設定，請在工程原始碼中編輯。",
+  "toolbar.clockRefused": "無法將此變更套用到工程。",
+  "toolbar.clockApplying": "正在套用變更…",
+  "toolbar.clockTempoRange": "請輸入 {min} 至 {max} BPM 之間的速度。",
+  "toolbar.clipMeterHint": "保留原始碼中的小節位置。變更拍號可能會改變播放時間。",
   "toolbar.timeSignatureHint": "從第 1 小節設定基本拍號；逐小節變化可在速度/拍號軌道或 DSL 的 time_sig_map 中編輯。",
   "toolbar.timeSignatureInvalid": "每小節拍數必須是 1–32 的整數，拍號分母必須是 1、2、4、8、16、32 或 64。",
   "toolbar.exportBusy": "正在算圖…已有一個匯出工作正在進行。",
@@ -424,6 +434,7 @@ export const zhHant = {
   "folders.originHint.environment": "由 CLAP_PATH 或 VST3_PATH 等變數指定。若要變更，請修改相應變數。",
   "folders.originHint.hostSettings": "在其他音樂軟體的外掛設定中指定。請在該軟體中變更。",
   "folders.originHint.managed": "從 OpenCompose 安裝的音色包儲存在這裡。",
+  "folders.error.accessDenied": "存取遭拒。請檢查資料夾權限，然後重新加入該資料夾。",
   "folders.error.notADirectory": "該資料夾不存在。",
   "folders.error.alreadySearched": "該資料夾已在搜尋範圍內。",
   "folders.error.notListed": "該資料夾已不在你的清單中。",
@@ -2556,6 +2567,8 @@ export const zhHant = {
   "workspace.noRecentHint": "開啟過的資料夾會出現在這裡，下次一步就能進去。",
   "workspace.projectsIn": "{name} 中的工程",
   "workspace.noProjects": "這個資料夾還沒有工程檔。",
+  "workspace.unavailable": "資料夾無法使用",
+  "workspace.retryFolder": "請檢查磁碟機連線與資料夾權限，再重新選取資料夾。",
   "workspace.openFolder": "開啟資料夾…",
   "workspace.newScoreProject": "新增樂譜專案",
   "workspace.openScoreProject": "開啟樂譜專案…",
@@ -2792,6 +2805,8 @@ export const zhHant = {
   "ai.step.notes": "助理說明",
   "ai.step.failures": "呼叫失敗 · {failed}/{count}",
   "ai.activity.moveClip": "移動片段 #{id}",
+  "ai.activity.muteClip": "將片段實例 #{id} 靜音",
+  "ai.activity.unmuteClip": "取消片段實例 #{id} 的靜音",
   "ai.activity.uniqueClip": "將片段 #{id} 設為獨立副本",
   "ai.activity.playbackGap": "暫時無法播放",
   "ai.activity.valid": "驗證通過",

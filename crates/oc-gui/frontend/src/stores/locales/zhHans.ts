@@ -1,3 +1,4 @@
+import { clipEditorCopy } from "./clipEditorCopy";
 import { guideCopy } from "./guideCopy";
 import type {
  I18nKey } from "./en";
@@ -101,6 +102,7 @@ export const zhHans = {
   ...presetCopy["zh-Hans"],
   ...synthCopyLocales["zh-Hans"],
   ...toolResultCopy["zh-Hans"],
+  ...clipEditorCopy["zh-Hans"],
   ...guideCopy["zh-Hans"],
   "recovery.menu": "恢复自动保存…",
   "recovery.menuDisabled": "没有比已保存工程更新的自动保存。",
@@ -339,6 +341,14 @@ export const zhHans = {
   "toolbar.numerator": "每小节拍数",
   "toolbar.denominator": "拍值",
   "toolbar.apply": "应用",
+  "tempoLane.clipSource": "请在项目源码中编辑速度和拍号变化。",
+  "toolbar.clockDraft": "请先应用或放弃源码草稿，再更改速度或拍号。",
+  "toolbar.clockStale": "工程已更改，请确认当前值后重试。",
+  "toolbar.clockMapped": "第一拍已有单独设置，请在工程源码中编辑。",
+  "toolbar.clockRefused": "无法将此更改应用到工程。",
+  "toolbar.clockApplying": "正在应用更改…",
+  "toolbar.clockTempoRange": "请输入 {min} 至 {max} BPM 之间的速度。",
+  "toolbar.clipMeterHint": "保留源码中的小节位置。更改拍号可能会改变播放时间。",
   "toolbar.timeSignatureHint": "从第 1 小节设置基本拍号；逐小节变化可在速度/拍号轨道或 DSL 的 time_sig_map 中编辑。",
   "toolbar.timeSignatureInvalid": "每小节拍数必须是 1–32 的整数，拍号分母必须是 1、2、4、8、16、32 或 64。",
   "toolbar.exportBusy": "正在渲染…已有一个导出任务在进行。",
@@ -424,6 +434,7 @@ export const zhHans = {
   "folders.originHint.environment": "由 CLAP_PATH 或 VST3_PATH 等变量指定。要更改，请修改相应变量。",
   "folders.originHint.hostSettings": "在其他音乐软件的插件设置中指定。请在该软件中更改。",
   "folders.originHint.managed": "从 OpenCompose 安装的音色包保存在这里。",
+  "folders.error.accessDenied": "访问被拒绝。请检查文件夹权限，然后重新添加该文件夹。",
   "folders.error.notADirectory": "该文件夹不存在。",
   "folders.error.alreadySearched": "该文件夹已在搜索范围内。",
   "folders.error.notListed": "该文件夹已不在你的列表中。",
@@ -2556,6 +2567,8 @@ export const zhHans = {
   "workspace.noRecentHint": "打开过的文件夹会出现在这里，下次一步就能进去。",
   "workspace.projectsIn": "{name} 中的工程",
   "workspace.noProjects": "这个文件夹还没有工程文件。",
+  "workspace.unavailable": "文件夹不可用",
+  "workspace.retryFolder": "请检查驱动器连接和文件夹权限，然后重新选择文件夹。",
   "workspace.openFolder": "打开文件夹…",
   "workspace.newScoreProject": "新建乐谱工程",
   "workspace.openScoreProject": "打开乐谱工程…",
@@ -2792,6 +2805,8 @@ export const zhHans = {
   "ai.step.notes": "助手说明",
   "ai.step.failures": "调用失败 · {failed}/{count}",
   "ai.activity.moveClip": "移动片段 #{id}",
+  "ai.activity.muteClip": "静音片段实例 #{id}",
+  "ai.activity.unmuteClip": "取消片段实例 #{id} 的静音",
   "ai.activity.uniqueClip": "将片段 #{id} 设为独立副本",
   "ai.activity.playbackGap": "暂时无法播放",
   "ai.activity.valid": "验证通过",
