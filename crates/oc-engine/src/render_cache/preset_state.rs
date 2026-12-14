@@ -303,23 +303,47 @@ pub(super) fn param_value_as_f64(value: &ParamValue) -> Option<f64> {
     }
 }
 
+/// Select from the exact order used by streaming (flattened preset,
+/// then track parameters). Preserve the first string within an alias,
+/// backend before plugin before generic, and hex before any file.
+pub(crate) fn streaming_state_input<'a>(
+    params: impl IntoIterator<Item = &'a (String, ParamValue)> + Clone,
+    format_hex_key: &str,
+    format_file_key: &str,
+) -> Option<(usize, PluginStateInput<'a>)> {
+    resolve_state_hex(params.clone(), format_hex_key)
+        .map(|(index, text)| (index, PluginStateInput::Hex(text)))
+        .or_else(|| {
+            resolve_state_file_path(params, format_file_key)
+                .map(|(index, path)| (index, PluginStateInput::File(path)))
+        })
+}
+
+fn state_alias<'a>(
+    params: impl IntoIterator<Item = &'a (String, ParamValue)> + Clone,
+    aliases: [&str; 3],
+) -> Option<(usize, &'a str)> {
+    aliases.into_iter().find_map(|wanted| {
+        params
+            .clone()
+            .into_iter()
+            .enumerate()
+            .find_map(|(index, (name, value))| {
+                if oc_host::preset_parameters::host_parameter_key(name) == wanted
+                    && let ParamValue::String(text) = value
+                {
+                    return Some((index, text.as_str()));
+                }
+                None
+            })
+    })
+}
+
 pub(super) fn resolve_state_file_path<'a>(
-    params: &'a [(String, ParamValue)],
+    params: impl IntoIterator<Item = &'a (String, ParamValue)> + Clone,
     format_key: &str,
-) -> Option<&'a str> {
-    for wanted in [format_key, "pluginstatefile", "statefile"] {
-        if let Some(path) = params.iter().find_map(|(name, value)| {
-            if oc_host::preset_parameters::host_parameter_key(name) == wanted
-                && let ParamValue::String(path) = value
-            {
-                return Some(path.as_str());
-            }
-            None
-        }) {
-            return Some(path);
-        }
-    }
-    None
+) -> Option<(usize, &'a str)> {
+    state_alias(params, [format_key, "pluginstatefile", "statefile"])
 }
 
 /// A borrowed state declaration; decoding admits its size before allocating bytes.
@@ -351,29 +375,16 @@ pub(super) fn resolve_plugin_state_bytes(
     format_file_key: &str,
     resource_root: Option<&Path>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let input = resolve_state_hex(params, format_hex_key)
-        .map(PluginStateInput::Hex)
-        .or_else(|| resolve_state_file_path(params, format_file_key).map(PluginStateInput::File));
+    let input = streaming_state_input(params.iter(), format_hex_key, format_file_key)
+        .map(|(_, input)| input);
     materialize_plugin_state_input(input, context, resource_root)
 }
 
 pub(super) fn resolve_state_hex<'a>(
-    params: &'a [(String, ParamValue)],
+    params: impl IntoIterator<Item = &'a (String, ParamValue)> + Clone,
     format_key: &str,
-) -> Option<&'a str> {
-    for wanted in [format_key, "pluginstatehex", "statehex"] {
-        if let Some(hex) = params.iter().find_map(|(name, value)| {
-            if oc_host::preset_parameters::host_parameter_key(name) == wanted
-                && let ParamValue::String(hex) = value
-            {
-                return Some(hex.as_str());
-            }
-            None
-        }) {
-            return Some(hex);
-        }
-    }
-    None
+) -> Option<(usize, &'a str)> {
+    state_alias(params, [format_key, "pluginstatehex", "statehex"])
 }
 
 pub(crate) fn decode_plugin_state_hex(format: &str, hex: &str) -> Result<Vec<u8>, String> {

@@ -98,7 +98,6 @@ pub(crate) use self::builtin::render_builtin_project;
 pub use self::builtin::{render_track_via_builtin_pub, render_track_via_builtin_with_tempo};
 pub(crate) use self::event_sink::queue_plugin_midi_event;
 pub(crate) use self::helpers::project_transport;
-pub(crate) use self::preset_state::streaming_vst2_request;
 pub(crate) use self::preset_state::{PluginStateInput, materialize_plugin_state_input};
 #[cfg(target_os = "macos")]
 pub use self::preset_state::{apply_au_preset_params, apply_au_preset_state_at};
@@ -108,6 +107,7 @@ pub use self::preset_state::{
     apply_vst3_preset_params, apply_vst3_preset_state_at, materialize_vst3_preset_state_at,
 };
 pub(crate) use self::preset_state::{apply_materialized_vst3_state, sfizz_vst3_state_bytes};
+pub(crate) use self::preset_state::{streaming_state_input, streaming_vst2_request};
 
 /// Offline range render request: sample bounds plus an optional track subset.
 /// `render_range` slices the timeline, so notes sounding at `start_sample`
