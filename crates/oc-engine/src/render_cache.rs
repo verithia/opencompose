@@ -247,10 +247,18 @@ impl<'a> RenderScope<'a> {
     }
 }
 
+/// Scratch mixes return the only master allocation to the window owner.
+/// It can transfer that allocation to a bounded prefix after slicing.
+enum RenderTarget {
+    Cache,
+    Scratch,
+}
+
 /// One source-render pass, carrying the request's worker snapshot through any
 /// scratch caches without consulting process configuration again.
 struct RenderPass<'a> {
     scope: RenderScope<'a>,
+    target: RenderTarget,
     workers: crate::render_parallel::RenderWorkerOptions,
 }
 
