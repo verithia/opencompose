@@ -286,7 +286,8 @@ impl Client<'_> {
             return Err(Error::Stale);
         }
         // Only placement operations preserve target IDs across staged edits.
-        let placements = calls.len() > 1 && calls.iter().all(|c| c.id == ToolId::ClipOperation);
+        let placement_only = calls.iter().all(|c| c.id == ToolId::ClipOperation);
+        let placements = calls.len() > 1 && placement_only;
         let first = calls[0].id;
         let edit = first.metadata().mutation;
         let history = matches!(first, ToolId::Undo | ToolId::Redo);
@@ -296,7 +297,19 @@ impl Client<'_> {
             return Err(Error::PendingDraft);
         }
         let writing = edit.then(|| self.state.terminal_edit());
-        drop(self.checked_document(binding, version, meta, false)?);
+        // Only an attached, typed placement edit keeps the session IDs.
+        // A source rewrite in the same batch can reuse them for other targets.
+        let placement_base = {
+            let inner = self.checked_document(binding, version, meta, false)?;
+            (placement_only && !self.host.standalone() && inner.authored.is_some()).then(|| {
+                json!({
+                    "document_start": inner.document_start,
+                    "revision": version.revision,
+                    "content_epoch": version.epoch,
+                    "save_epoch": inner.save_epoch,
+                })
+            })
+        };
         if edit && self.host.standalone() {
             drop(self.checked_destination(binding)?);
         }
@@ -405,11 +418,14 @@ impl Client<'_> {
         // No save, undo entry or activity record belongs to this refresh.
         let refresh_base =
             edit && !self.host.standalone() && inner.authored.is_some() && epoch != version.epoch;
-        let notification = (changed || refresh_base)
+        let mut notification = (changed || refresh_base)
             .then(|| {
                 super::super::external_project_notification(&inner, first.name(), &owner, &result)
             })
             .flatten();
+        if changed && let (Some(event), Some(base)) = (&mut notification, placement_base) {
+            event["terminal_placement_base"] = base;
+        }
         drop(inner);
         drop(writing);
         let synchronized = notification.is_none_or(self.notify);

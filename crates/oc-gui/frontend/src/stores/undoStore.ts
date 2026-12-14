@@ -22,7 +22,7 @@ export interface HistoryView {
 const EMPTY_VIEW: HistoryView = { entries: [], total: 0, applied: 0, journaled: false };
 
 export function createUndoStore(
-  applySnapshot: (snapshot: ProjectSnapshot) => boolean | void,
+  applySnapshot: (snapshot: ProjectSnapshot, step?: "undid" | "redid") => boolean | void,
   setError: (message: string) => void,
   context: () => string | number = () => 0,
   currentRevision: () => number | null = () => 0,
@@ -155,7 +155,7 @@ export function createUndoStore(
           }
           return;
         }
-        if (applySnapshot(answer.snapshot) === false) {
+        if (applySnapshot(answer.snapshot, kind === "jumped" ? undefined : kind) === false) {
           if (sequence === group) sequence = undefined;
           return;
         }
