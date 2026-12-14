@@ -11,6 +11,13 @@ export const terminalAttached = () => attachedGeneration() === store.documentIde
 const setTerminalAttached = (attached: boolean) =>
   setAttachedGeneration(attached ? store.documentIdentity().generation : undefined);
 
+// A clock submission may outlive the toolbar that initiated it.
+const clockDrafts = new Set<() => boolean>();
+export function holdClockDraft(active: () => boolean) {
+  clockDrafts.add(active);
+  return () => { clockDrafts.delete(active); };
+}
+
 type Check = TerminalEditStamp & { reply: string };
 
 // Undefined is still awaiting a decision. Null confirms the vote has
@@ -118,7 +125,8 @@ async function answer(request: Check, ready: boolean) {
   if (pending?.request.reply === reply) return;
   const live = store.clockTarget();
   const accept = ready && !pending && validStamp(request) && live.document_start === request.document_start &&
-    live.content_epoch === request.content_epoch && store.acceptsTerminalEdit(request.revision);
+    live.content_epoch === request.content_epoch && store.acceptsTerminalEdit(request.revision) &&
+    ![...clockDrafts].some(active => active());
   if (!accept) {
     try { await terminalEditAnswer(reply, false); }
     catch (error) { log.warn("project", String(error)); }
