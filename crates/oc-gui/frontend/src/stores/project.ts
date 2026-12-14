@@ -937,7 +937,7 @@ function makePlacementUnique(placement: number, name: string, expected: number) 
 }
 
 async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>) {
-  if (documentStart === undefined) return false;
+  if (documentStart === undefined || appliedContentEpoch === undefined) return false;
   const base = { document_start: documentStart, revision: expected,
     content_epoch: appliedContentEpoch, save_epoch: appliedSaveEpoch };
   return placementEdit(expected, () => submit(base));
