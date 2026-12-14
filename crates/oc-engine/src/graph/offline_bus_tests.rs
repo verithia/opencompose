@@ -84,6 +84,80 @@ fn dynamic_graph() -> AudioGraph {
     }
     graph
 }
+
+#[test]
+fn final_offline_mix_transfers_the_master_after_pan_detection_pdc_and_stem_capture() {
+    for workers in [1, 4] {
+        let frames = 257;
+        let mut reusable = dynamic_graph();
+        let mut disposable = dynamic_graph();
+        for graph in [&mut reusable, &mut disposable] {
+            graph.master_chain.effects.push(Box::new(Delay {
+                state: StereoDelayCompensator::new(5),
+                frames: 5,
+            }));
+            graph.prepare(frames).unwrap();
+        }
+        let master = |graph: &AudioGraph| graph.prepared.as_ref().unwrap().master.as_ptr();
+        let kept = master(&reusable);
+        let transferred = master(&disposable);
+        let mut tracks = vec![vec![0.125; frames * 2], vec![0.25; frames * 2]];
+        // The first nonidentical channels occur beyond the audible prefix.
+        tracks[0][frames * 2 - 1] = -0.125;
+        let mut expected = StemCapture::default();
+        let mut actual = StemCapture::default();
+        let reference = reusable.mix_processed_with_workers(
+            &mut tracks.clone(),
+            None,
+            Some(&mut expected),
+            &HashMap::new(),
+            workers,
+        );
+        let output = disposable.mix_processed_once(
+            &mut tracks,
+            None,
+            Some(&mut actual),
+            &HashMap::new(),
+            workers,
+        );
+        assert_eq!(output.as_ptr(), transferred);
+        assert!(disposable.prepared.is_none());
+        assert_eq!(master(&reusable), kept);
+        assert_ne!(reference.as_ptr(), kept);
+        assert_eq!(output.len(), frames * 2);
+        assert!(output.iter().any(|sample| *sample != 0.0));
+        assert!(
+            output
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(reference.iter().map(|x| x.to_bits()))
+        );
+        assert_eq!(disposable.track_widths()[0], SourceWidth::Stereo);
+        assert_eq!(disposable.track_widths(), reusable.track_widths());
+        assert_eq!(disposable.master_chain.latency_samples(), 5);
+        assert!(disposable.pre_master_latency_samples() > 0);
+        same_stems(&expected, &actual);
+    }
+}
+
+#[test]
+fn empty_final_mix_cannot_return_a_previous_block() {
+    let mut graph = graph();
+    let mut tracks = vec![vec![0.25; 64], vec![0.5; 64]];
+    assert!(!graph.mix_processed(&mut tracks, None).is_empty());
+    assert!(
+        graph
+            .mix_processed_once(
+                &mut [Vec::new(), Vec::new()],
+                None,
+                None,
+                &HashMap::new(),
+                1,
+            )
+            .is_empty()
+    );
+}
+
 #[test]
 fn offline_bus_dag_keeps_sidechain_pdc_ramps_and_multiblock_state_exact() {
     let mut a = dynamic_graph();

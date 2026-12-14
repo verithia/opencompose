@@ -1937,7 +1937,7 @@ impl RenderCache {
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
         }
-        let mut master_buf = graph.mix_processed_with_workers(
+        let mut master_buf = graph.mix_processed_once(
             &mut track_bufs,
             Some(project_transport(
                 project,
