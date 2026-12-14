@@ -958,6 +958,38 @@ function makePlacementUnique(placement: number, name: string, expected: number) 
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
 }
 
+// The source port can unmount while a routing command is in flight.
+// Keep the reservation on its document, independent of dock navigation.
+const [routing, setRouting] = createSignal<{ generation: number; revision: number; path: string | null }>();
+function routePending() {
+  const owner = routing();
+  return !!owner && owner.generation === documentIdentity().generation && owner.revision === documentRevision()
+    && owner.path === filePath();
+}
+
+// Only an isolated output edit guarantees an identical performance with
+// fresh event IDs. A revision number alone can belong to another project.
+const outputOccurrences = new WeakMap<NonNullable<ProjectSnapshot["authored"]>, number>();
+function outputOccurrence(source: ProjectSnapshot["authored"]) {
+  return source && outputOccurrences.get(source);
+}
+
+async function editOutput(expected: number, request: api.OutputEdit) {
+  if (routePending()) return false;
+  const owner = { generation: documentIdentity().generation, revision: expected, path: filePath() };
+  setRouting(owner);
+  try {
+    return await scopedEdit(expected, async base => {
+      const snapshot = await api.editOutput(base, request);
+      if (request.scope === "occurrence" && snapshot.authored)
+        outputOccurrences.set(snapshot.authored, request.placement_id);
+      return snapshot;
+    });
+  } finally {
+    if (routing() === owner) setRouting(undefined);
+  }
+}
+
 async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>) {
   const contentEpoch = appliedContentEpoch();
   if (documentStart === undefined || contentEpoch === undefined) return false;
@@ -2180,6 +2212,9 @@ export const store = {
   movePlacement,
   makePlacementUnique,
   scopedEdit,
+  routePending,
+  outputOccurrence,
+  editOutput,
   moveProject,
   setProjectName,
   openFile,
@@ -2201,7 +2236,7 @@ export const store = {
   applyPreviewSnapshot: applySnapshot,
   applyExternalSnapshot,
   acceptsTerminalEdit: (revision: number) => documentLoadPending === null
-    && appliedRevision === revision && !dslDraft() && !applyingDraft,
+    && appliedRevision === revision && !dslDraft() && !applyingDraft && !routePending(),
   /** Repaint the history after the preview's accept wrote its one entry. */
   refreshPreviewHistory: refreshUndoState,
   /** A sample add commits its own undo entry; the panel only publishes it. */
