@@ -9,6 +9,60 @@ mod imported;
 use imported::imported_vst3_state;
 const MAX_STATE_BYTES: usize = oc_host::plugin_state_io::MAX_PLUGIN_STATE_BYTES;
 
+/// A render compares its tail and audio preparations, then commits their
+/// identities together with the resulting PCM. Keep no opaque payloads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VstStateStamp {
+    stored: [u8; 32],
+    // One file can be used both directly and as a converted preset.
+    direct: Option<[u8; 32]>,
+    imported: Option<[u8; 32]>,
+}
+
+enum StateSource {
+    Direct,
+    Imported,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct VstStateFiles(HashMap<PathBuf, VstStateStamp>);
+
+impl VstStateFiles {
+    fn record(
+        &mut self,
+        path: PathBuf,
+        stored: [u8; 32],
+        source: StateSource,
+        loaded: [u8; 32],
+    ) -> Result<(), String> {
+        let entry = self.0.entry(path).or_insert(VstStateStamp {
+            stored,
+            direct: None,
+            imported: None,
+        });
+        let previous = match source {
+            StateSource::Direct => &mut entry.direct,
+            StateSource::Imported => &mut entry.imported,
+        };
+        if entry.stored != stored || *previous.get_or_insert(loaded) != loaded {
+            return Err("VST instrument state changed during preparation".into());
+        }
+        Ok(())
+    }
+
+    /// Retained stem and subset reads bypass instrument preparation. Check
+    /// only files actually admitted by the successful render, once per path.
+    pub(super) fn current(&self, cancel: Option<&crate::render_cancel::CancelToken>) -> bool {
+        self.0.iter().all(|(path, stamp)| {
+            !crate::render_cancel::stopped(cancel)
+                && oc_host::plugin_state_io::read_regular_state_file(path, MAX_STATE_BYTES)
+                    .is_ok_and(|bytes| {
+                        oc_host::plugin_state_io::state_digest(&bytes) == stamp.stored
+                    })
+        })
+    }
+}
+
 /// Resolve numeric plugin parameters, excluding host-owned metadata keys.
 fn numeric_parameter_assignments(
     format: oc_host::PluginFormat,
@@ -269,6 +323,15 @@ pub fn materialize_vst3_preset_state_at(
     context: &oc_host::PluginStateContext<'_>,
     resource_root: Option<&Path>,
 ) -> Result<Option<Arc<Vec<u8>>>, String> {
+    materialize_vst3_state(params, context, resource_root, None)
+}
+
+pub(super) fn materialize_vst3_state(
+    params: &[(String, ParamValue)],
+    context: &oc_host::PluginStateContext<'_>,
+    resource_root: Option<&Path>,
+    stamps: Option<&mut VstStateFiles>,
+) -> Result<Option<Arc<Vec<u8>>>, String> {
     if let Some(path) = params.iter().find_map(|(name, value)| {
         (oc_host::preset_parameters::host_parameter_key(name) == "serumfile").then_some(
             match value {
@@ -277,17 +340,12 @@ pub fn materialize_vst3_preset_state_at(
             },
         )?
     }) {
-        let state = imported_vst3_state(path, resource_root)?;
+        let state = imported_vst3_state(path, resource_root, stamps)?;
         return Ok(Some(state));
     }
-    resolve_plugin_state_bytes(
-        params,
-        context,
-        "vst3statehex",
-        "vst3statefile",
-        resource_root,
-    )
-    .map(|state| state.map(Arc::new))
+    let input = streaming_state_input(params.iter(), "vst3statehex", "vst3statefile")
+        .map(|(_, input)| input);
+    materialize_vst_state(input, context, resource_root, stamps).map(|state| state.map(Arc::new))
 }
 
 pub(super) fn param_value_as_f64(value: &ParamValue) -> Option<f64> {
@@ -400,6 +458,15 @@ pub(crate) fn materialize_plugin_state_input(
     context: &oc_host::PluginStateContext<'_>,
     resource_root: Option<&Path>,
 ) -> Result<Option<Vec<u8>>, String> {
+    materialize_vst_state(input, context, resource_root, None)
+}
+
+pub(super) fn materialize_vst_state(
+    input: Option<PluginStateInput<'_>>,
+    context: &oc_host::PluginStateContext<'_>,
+    resource_root: Option<&Path>,
+    stamps: Option<&mut VstStateFiles>,
+) -> Result<Option<Vec<u8>>, String> {
     let encoded = match input {
         Some(PluginStateInput::Hex(hex)) => decode_plugin_state_hex(context.format_label(), hex)?,
         Some(PluginStateInput::File(path)) => {
@@ -407,7 +474,22 @@ pub(crate) fn materialize_plugin_state_input(
         }
         None => return Ok(None),
     };
-    oc_host::decode_plugin_state(&encoded, context).map(Some)
+    let decoded = oc_host::decode_plugin_state(&encoded, context)?;
+    if let (Some(stamps), Some(PluginStateInput::File(file))) = (stamps, input) {
+        let stored = oc_host::plugin_state_io::state_digest(&encoded);
+        let loaded = if decoded == encoded {
+            stored
+        } else {
+            oc_host::plugin_state_io::state_digest(&decoded)
+        };
+        stamps.record(
+            resolve_state_resource_path(file, resource_root),
+            stored,
+            StateSource::Direct,
+            loaded,
+        )?;
+    }
+    Ok(Some(decoded))
 }
 
 pub(super) fn resolve_plugin_state_bytes(

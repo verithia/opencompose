@@ -20,6 +20,7 @@ pub(super) fn execute_probe(plan: Vst2OwnedAuthoredPlan) -> Result<Option<u32>, 
 }
 
 pub(super) fn instrument_tail(
+    state_files: &mut VstStateFiles,
     definitions: &[PresetDef],
     preset: &PresetDef,
     track: &oc_dsl::ast::Track,
@@ -27,7 +28,14 @@ pub(super) fn instrument_tail(
     resource_root: Option<&Path>,
     probe: Vst2TailProbe,
 ) -> Result<u32, String> {
-    let plan = instrument_request(definitions, preset, track, sample_rate, resource_root)?;
+    let plan = instrument_request(
+        state_files,
+        definitions,
+        preset,
+        track,
+        sample_rate,
+        resource_root,
+    )?;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if oc_host::vst2_bridge::needs_translation(&plan.path) {
         let plugin = load_translated(&plan)?;
@@ -68,6 +76,7 @@ pub(super) fn load_translated(
 }
 
 pub(super) fn instrument_request(
+    state_files: &mut VstStateFiles,
     definitions: &[PresetDef],
     preset: &PresetDef,
     track: &oc_dsl::ast::Track,
@@ -164,10 +173,11 @@ pub(super) fn instrument_request(
         })
         .collect();
     let context = PluginStateContext::new(PluginFormat::Vst2, Some(info.id.as_str()), &preset.name);
-    let state = materialize_plugin_state_input(
+    let state = materialize_vst_state(
         borrowed_state_input(&assembled.host_parameters)?,
         &context,
         resource_root,
+        Some(state_files),
     )?;
     Ok(Vst2OwnedAuthoredPlan {
         path: PathBuf::from(info.path),

@@ -73,10 +73,19 @@ impl RenderCache {
                 return Err(error.to_string());
             }
         }
-        let result =
-            self.render_scoped_inner(project, soundfont_path, sample_rate, plugin_instances, pass);
+        let mut state_files = VstStateFiles::default();
+        let result = self.render_scoped_inner(
+            project,
+            soundfont_path,
+            sample_rate,
+            plugin_instances,
+            pass,
+            &mut state_files,
+        );
         if result.is_err() {
             self.invalidate_failed_render();
+        } else {
+            self.vst_state_files = state_files;
         }
         result
     }
@@ -106,6 +115,7 @@ impl RenderCache {
         sample_rate: u32,
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: RenderPass<'_>,
+        state_files: &mut VstStateFiles,
     ) -> Result<Vec<f32>, String> {
         project
             .properties
@@ -505,6 +515,7 @@ impl RenderCache {
                 }
             }
             let tails = instrument_tails_by_lane(
+                state_files,
                 lane_project,
                 authored_presets,
                 plugin_instances,
@@ -515,6 +526,12 @@ impl RenderCache {
                     vst2: self.vst2_tail_probe,
                 },
             )?;
+            // Tail probes have admitted the same state files required by
+            // the source pass. Invalidate every shared output and post-FX
+            // snapshot even when the new state declares an identical tail.
+            if *state_files != self.vst_state_files {
+                self.mark_all_dirty();
+            }
             source_horizon::render_horizon(source_horizon::SourceHorizon {
                 ends: &ends,
                 tails: &tails,
@@ -944,6 +961,7 @@ impl RenderCache {
                 .find(|p| p.name == preset_name)
                 .ok_or_else(|| format!("Preset '{}' not found", preset_name))?;
             let mut request = super::vst3_tail::instrument_request(
+                state_files,
                 authored_presets,
                 preset,
                 &lane_project.tracks[first],
@@ -952,6 +970,7 @@ impl RenderCache {
             )?;
             for &index in group.iter().skip(1) {
                 let other = super::vst3_tail::instrument_request(
+                    state_files,
                     authored_presets,
                     preset,
                     &lane_project.tracks[index],
@@ -1045,6 +1064,7 @@ impl RenderCache {
                         .find(|p| p.name == preset_name)
                         .ok_or_else(|| format!("Preset '{}' not found", preset_name))?;
                     let plugin = super::vst2_group::prepare_plugin(
+                        state_files,
                         authored_presets,
                         lane_project,
                         preset,
@@ -2040,7 +2060,10 @@ impl RenderCache {
         let ready =
             !self.is_dirty() && self.master_buffer.is_some() && self.render_horizon_samples > 0;
         if ready {
-            return self.render_subset_window(project, sample_rate, &selected, pass);
+            if self.vst_state_files.current(self.cancel.as_ref()) {
+                return self.render_subset_window(project, sample_rate, &selected, pass);
+            }
+            self.mark_all_dirty();
         }
         // No clean full render to cut from: source only the selected tracks.
         self.render_cold_subset(
@@ -2073,6 +2096,7 @@ impl RenderCache {
             self.capture_stems(true);
         }
         let cache_hit = clean && !self.is_dirty();
+        let previous_files = cache_hit.then(|| self.vst_state_files.clone());
         if !cache_hit {
             match self.try_cold_full_window(
                 project,
@@ -2123,7 +2147,7 @@ impl RenderCache {
             sample_rate,
             frames,
             tracks: (0..project.tracks.len()).collect(),
-            cache_hit,
+            cache_hit: previous_files.as_ref() == Some(&self.vst_state_files),
             window: None,
         })
     }

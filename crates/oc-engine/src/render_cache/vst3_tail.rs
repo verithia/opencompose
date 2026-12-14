@@ -96,6 +96,7 @@ impl Vst3InstrumentRequest {
     }
 }
 pub(super) fn instrument_tail(
+    state_files: &mut VstStateFiles,
     definitions: &[PresetDef],
     preset: &PresetDef,
     track: &oc_dsl::ast::Track,
@@ -103,7 +104,14 @@ pub(super) fn instrument_tail(
     resource_root: Option<&Path>,
     probe: Vst3TailProbe,
 ) -> Result<u32, String> {
-    let mut request = instrument_request(definitions, preset, track, sample_rate, resource_root)?;
+    let mut request = instrument_request(
+        state_files,
+        definitions,
+        preset,
+        track,
+        sample_rate,
+        resource_root,
+    )?;
     #[cfg(target_os = "macos")]
     if oc_host::vst2_bridge::needs_vst3_translation(&request.plan.path) {
         return oc_host::vst2_bridge::BridgedVst3::load(
@@ -137,6 +145,7 @@ pub(super) fn instrument_tail(
 
 /// One bounded state/authored-value assembly owner for tail and actual audio.
 pub(super) fn instrument_request(
+    state_files: &mut VstStateFiles,
     definitions: &[PresetDef],
     preset: &PresetDef,
     track: &oc_dsl::ast::Track,
@@ -207,8 +216,13 @@ pub(super) fn instrument_request(
             .collect::<Vec<_>>();
         let context =
             PluginStateContext::new(PluginFormat::Vst3, Some(identity.as_str()), &preset.name);
-        materialize_vst3_preset_state_at(&state_parameters, &context, resource_root)?
-            .map(|bytes| bytes.as_ref().clone())
+        materialize_vst3_state(
+            &state_parameters,
+            &context,
+            resource_root,
+            Some(state_files),
+        )?
+        .map(|bytes| bytes.as_ref().clone())
     };
     let invalid_claims = assembled
         .authored
