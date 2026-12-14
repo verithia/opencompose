@@ -11,6 +11,7 @@
  * `tmp/layout-check/shots/onboarding-<page>-<platform>-<locale>-<theme>.png`.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { capture } from "./capture";
 import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -310,7 +311,7 @@ async function shoot(container: HTMLElement, theme: string, name: string, checks
       <body></body></html>`);
     await renderCapture(page, container, container.querySelector(".onboarding-scan") ? "scan" : "picks");
     expect(await checks(page)).toEqual([]);
-    await page.screenshot({ path: path.join(SHOT_DIR, `onboarding-${name}.png`), fullPage: true });
+    await capture(page, path.join(SHOT_DIR, `onboarding-${name}.png`), true);
   } finally {
     await page.close();
   }
