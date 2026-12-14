@@ -932,6 +932,31 @@ it.each(["mute", "move batch"])("keeps an attached %s through adjacent Undo and 
   expect(store.selectedClipPart()).toBeUndefined();
 });
 
+it.each(["local no-op", "committed inverse"])("keeps exactly one proven terminal step after a %s", async kind => {
+  invokeMock.mockResolvedValueOnce(song(10, 3));
+  await store.initProject();
+  store.setSelectedPlacementId(4);
+  const pick = { placement: 4, clip: 2, part: 11, name: "Groove", output: "port:Hats" };
+  store.setSelectedClipPart(pick);
+  expect(store.applyExternalSnapshot(song(11, 4), false, base)).toBe(true);
+  const content = kind === "local no-op" ? 22 : 24;
+  const refresh = song(11, 4, content);
+  if (kind === "local no-op") expect(await store.scopedEdit(11, async () => refresh)).toBe(true);
+  else expect(store.applyExternalSnapshot(refresh)).toBe(true);
+  expect(store.selectedClipPart()).toEqual(pick);
+  invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: song(12, 3, content + 1) });
+  await store.undo();
+  expect(store.documentRevision()).toBe(12);
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(store.selectedClipPart()).toEqual(pick);
+  // The refresh does not authorize a step before the attached edit.
+  invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: song(13, 2, content + 2) });
+  await store.undo();
+  expect(store.documentRevision()).toBe(13);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(store.selectedClipPart()).toBeUndefined();
+});
+
 it.each(["save as", "missed save", "unmarked rewrite"])(
   "does not carry an attached history proof across %s", async boundary => {
     const before = song(10, 3);

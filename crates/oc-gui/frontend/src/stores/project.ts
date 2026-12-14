@@ -437,12 +437,17 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
       snap.file_path !== filePath()) return false;
   const checkPick = singleStep || typeof origin === "object";
   const content = appliedContentEpoch();
-  clipHistory = !replacing && checkPick && authored() && !dslDraft() && !applyingDraft &&
-    documentStart !== undefined && content !== undefined && snap.file_path === filePath() && snap.dsl_source !== dslSource()
-    ? advanceClipHistory(clipHistory, origin, { document_start: documentStart, revision: appliedRevision,
-        content_epoch: content, save_epoch: appliedSaveEpoch }, snap)
-    : undefined;
-  const priorRows = clipHistory ? authoredRows() : undefined;
+  // An unchanged local command adds no entry and cannot extend a proof.
+  const localNoop = (origin === "placementEdit" || origin === "clipClock") && !replacing && snap.authored &&
+    snap.transaction_id == null && snap.revision === appliedRevision && snap.document_start === documentStart &&
+    snap.save_epoch === appliedSaveEpoch && snap.content_epoch === content &&
+    snap.file_path === filePath() && snap.dsl_source === dslSource();
+  if (!replacing && checkPick && authored() && !dslDraft() && !applyingDraft &&
+      documentStart !== undefined && content !== undefined && snap.file_path === filePath() && snap.dsl_source !== dslSource()) {
+    clipHistory = advanceClipHistory(clipHistory, origin, { document_start: documentStart, revision: appliedRevision,
+      content_epoch: content, save_epoch: appliedSaveEpoch }, snap);
+  } else if (!localNoop) clipHistory = undefined;
+  const priorRows = checkPick && clipHistory ? authoredRows() : undefined;
   if (replacing) documentStart = snap.document_start;
   else if ((snap.save_epoch ?? 0) > appliedSaveEpoch && snap.file_path !== filePath()) {
     rekeyStoredLoop(filePath(), snap.file_path);
@@ -556,6 +561,12 @@ function applyExternalSnapshot(
         || (snap.save_epoch === appliedSaveEpoch && snap.file_path !== filePath())
         || snap.dsl_source !== dslSource() || snap.content_epoch === undefined
         || !Number.isSafeInteger(snap.content_epoch) || snap.content_epoch <= (appliedContentEpoch() ?? -1)) return false;
+    // The inverse leaves both sides of the history cursor intact. Keep only
+    // an existing proof from the exact pre-refresh publication.
+    if (documentLoadPending === null && !dslDraft() && !applyingDraft && snap.save_epoch === appliedSaveEpoch &&
+        clipHistory?.save === appliedSaveEpoch && clipHistory.content === appliedContentEpoch()) {
+      clipHistory = { ...clipHistory, content: snap.content_epoch };
+    }
     setAppliedContentEpoch(snap.content_epoch);
     return true;
   }
