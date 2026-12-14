@@ -1,3 +1,4 @@
+import { clipEditorCopy } from "./clipEditorCopy";
 import { guideCopy } from "./guideCopy";
 import type { I18nKey } from "./en";
 import { jaCompletionAi } from "./jaCompletionAi";
@@ -116,6 +117,7 @@ export const ja = {
   ...presetCopy["ja"],
   ...synthCopyLocales["ja"],
   ...toolResultCopy["ja"],
+  ...clipEditorCopy["ja"],
   ...guideCopy["ja"],
   "onboarding.sound.title": "サウンドを確認",
   "onboarding.sound.body": "内蔵シンセの静かなフレーズを再生・停止します。プロジェクトの編集、APIキー、プラグインのダウンロードは不要です。",
@@ -445,6 +447,14 @@ export const ja = {
   "toolbar.numerator": "1 小節の拍数",
   "toolbar.denominator": "拍の単位",
   "toolbar.apply": "適用",
+  "tempoLane.clipSource": "テンポと拍子の変化はプロジェクトのソースで編集してください。",
+  "toolbar.clockDraft": "テンポや拍子を変更する前にソースの下書きを適用または破棄してください。",
+  "toolbar.clockStale": "プロジェクトが変更されました。現在の値を確認してやり直してください。",
+  "toolbar.clockMapped": "最初の拍にマップの値が設定されています。プロジェクトのソースで編集してください。",
+  "toolbar.clockRefused": "変更をプロジェクトに適用できませんでした。",
+  "toolbar.clockApplying": "変更を適用中…",
+  "toolbar.clockTempoRange": "テンポは {min}～{max} BPM で入力してください。",
+  "toolbar.clipMeterHint": "記述した小節位置を保持します。拍子を変えると再生時刻が変わる場合があります。",
   "toolbar.timeSignatureHint": "1 小節から基本拍子を設定します。小節ごとの変更は DSL の time_sig_map を使います。",
   "toolbar.timeSignatureInvalid": "1 小節の拍数は 1〜32 の整数、拍子の分母は 1・2・4・8・16・32・64 のいずれかです。",
   "toolbar.exportBusy": "レンダリング中…別の書き出しが実行中です。",
@@ -1326,6 +1336,8 @@ export const ja = {
   "workspace.noRecentHint": "開いたフォルダーがここに並び、次回は 1 クリックで開けます。",
   "workspace.projectsIn": "{name} のプロジェクト",
   "workspace.noProjects": "このフォルダーにはまだプロジェクトファイルがありません。",
+  "workspace.unavailable": "フォルダーを開けません",
+  "workspace.retryFolder": "ドライブの接続とフォルダーのアクセス権を確認し、もう一度フォルダーを選択してください。",
   "workspace.openFolder": "フォルダーを開く…",
   "workspace.newScoreProject": "新規楽譜プロジェクト",
   "workspace.openScoreProject": "楽譜プロジェクトを開く…",
@@ -1550,6 +1562,8 @@ export const ja = {
   "ai.step.notes": "アシスタントのメモ",
   "ai.step.failures": "呼び出し失敗 · {failed}/{count}",
   "ai.activity.moveClip": "クリップ #{id} を移動",
+  "ai.activity.muteClip": "配置 #{id} をミュート",
+  "ai.activity.unmuteClip": "配置 #{id} のミュートを解除",
   "ai.activity.uniqueClip": "クリップ #{id} を独立したコピーにする",
   "ai.activity.playbackGap": "再生できません",
   "ai.activity.valid": "検証に合格",

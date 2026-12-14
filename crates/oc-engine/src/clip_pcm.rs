@@ -906,7 +906,12 @@ impl<'a> PcmBuilder<'a> {
                 lease.grow_spool(scratch, dir, size, buffered)?;
             } else {
                 let lease = scratch.reserve_on_volume(dir, size)?;
-                let mut writer = BufWriter::new(tempfile::tempfile_in(dir).map_err(spool_error)?);
+                // A 1,152-frame stereo decoder packet exceeds the default
+                // buffer. Coalesce packets without delaying lease accounting.
+                let mut writer = BufWriter::with_capacity(
+                    256 * 1024,
+                    tempfile::tempfile_in(dir).map_err(spool_error)?,
+                );
                 writer
                     .write_all(bytemuck::cast_slice(&self.memory))
                     .map_err(spool_error)?;
@@ -1553,6 +1558,32 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         assert_eq!(scratch.used_on_volume(Some(dir.path())), 0);
         println!("Spool refused on a volume with {available} bytes free");
+    }
+
+    #[test]
+    fn spool_coalesces_decoder_packets_but_charges_every_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = vec![0.25; 1152 * 2];
+        let size = (block.len() * size_of::<f32>()) as u64;
+        let scratch = ScratchDisk::new(40 * size);
+        let mut builder = PcmBuilder::new(Some((dir.path(), 0, &scratch)));
+        for n in 1..=40 {
+            builder.append(&block).unwrap();
+            assert_eq!(scratch.used(), n * size);
+            if n == 2 {
+                let (writer, _) = builder.disk.as_ref().unwrap();
+                assert_eq!(writer.buffer().len() as u64, 2 * size);
+            }
+        }
+        assert!(builder.append(&block).is_err());
+        let pcm = builder.finish().unwrap();
+        assert_eq!(pcm.frames(), 40 * 1152);
+        assert_eq!(
+            pcm.window(0..pcm.frames()).unwrap().as_slice(),
+            block.repeat(40).as_slice()
+        );
+        drop(pcm);
+        assert_eq!(scratch.used(), 0);
     }
 
     #[test]

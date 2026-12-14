@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use tauri::State;
 
+use crate::project_data::OwnerAccess;
 use crate::state::AppState;
 
 use super::shared::run_blocking;
@@ -41,9 +42,10 @@ pub struct PluginFolder {
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 /// Plugin storage usage.
 pub struct PluginStorage {
+    pub measured: bool,
     pub by_format: Vec<FormatStorage>,
     pub folders: Vec<PluginFolder>,
     pub bytes: u64,
@@ -88,8 +90,14 @@ pub struct ProjectDataStorage {
     pub total_bytes: u64,
 }
 
-fn project_data_report() -> ProjectDataStorage {
-    let items = crate::project_data::stale::inventory(std::time::SystemTime::now());
+fn project_data_report(access: OwnerAccess) -> ProjectDataStorage {
+    let mut items = crate::project_data::stale::inventory(std::time::SystemTime::now(), access);
+    // The page labels due items as scheduled for deletion on next startup.
+    if OwnerAccess::BACKGROUND == OwnerAccess::StoredOnly {
+        for item in &mut items {
+            item.due = false;
+        }
+    }
     ProjectDataStorage {
         total_bytes: items.iter().map(|item| item.bytes).sum(),
         stale_after_days: crate::project_data::stale::STALE_AFTER.as_secs() / 86_400,
@@ -464,6 +472,9 @@ fn soundfonts_report() -> SoundfontStorage {
     }
 }
 
+// Opening Storage or clearing a project cache must not inspect plugin roots.
+static LAST_PLUGIN_REPORT: std::sync::Mutex<Option<PluginStorage>> = std::sync::Mutex::new(None);
+
 fn plugins_report() -> PluginStorage {
     let mut counts: Vec<FormatStorage> = Vec::new();
     for (path, format) in oc_host::discover_plugin_files() {
@@ -492,6 +503,7 @@ fn plugins_report() -> PluginStorage {
         })
         .collect();
     PluginStorage {
+        measured: true,
         by_format: counts,
         bytes: folders.iter().map(|folder| folder.bytes).sum(),
         folders,
@@ -505,11 +517,15 @@ fn report(state: &AppState) -> StorageReport {
 fn report_at(samples: Option<&Path>) -> StorageReport {
     StorageReport {
         soundfonts: soundfonts_report(),
-        plugins: { plugins_report() },
+        plugins: LAST_PLUGIN_REPORT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .unwrap_or_default(),
         samples: samples_report_at(samples),
         clip_pcm: clip_pcm_report(),
         sessions: sessions_report(),
-        project_data: project_data_report(),
+        project_data: project_data_report(OwnerAccess::BACKGROUND),
         app_folders: app_folders(),
         preferences: crate::gui_settings::path().display().to_string(),
     }
@@ -526,13 +542,18 @@ pub async fn storage_scan(
     run_blocking(move || {
         let value = match section.as_str() {
             "clip_pcm" => serde_json::to_value(clip_pcm_report()).unwrap_or_default(),
-            "project_data" => serde_json::to_value(project_data_report()).unwrap_or_default(),
+            "project_data" => {
+                serde_json::to_value(project_data_report(OwnerAccess::Inspect)).unwrap_or_default()
+            }
             "app_folders" => serde_json::to_value(app_folders()).unwrap_or_default(),
             "sessions" => serde_json::to_value(sessions_report()).unwrap_or_default(),
             "soundfonts" => serde_json::to_value(soundfonts_report()).unwrap_or_default(),
             "plugins" => serde_json::to_value({
                 let mut plugins = plugins_report();
                 plugins.bytes = plugins.by_format.iter().map(|entry| entry.bytes).sum();
+                *LAST_PLUGIN_REPORT
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(plugins.clone());
                 plugins
             })
             .unwrap_or_default(),
@@ -637,7 +658,7 @@ pub async fn remove_project_data(
         let busy = |id: &str| requests.session_busy(id).unwrap_or(true);
         crate::project_data::stale::remove(kind, &key, open.as_deref(), &busy)
             .map_err(|error| error.to_string())?;
-        Ok(project_data_report())
+        Ok(project_data_report(OwnerAccess::BACKGROUND))
     })
     .await
 }
@@ -732,7 +753,10 @@ mod tests {
                 .write(&journal::dir_for(project))
                 .unwrap();
         }
-        let report = project_data_report();
+        let passive = project_data_report(OwnerAccess::StoredOnly);
+        assert!(passive.items.iter().all(|item| !item.gone && !item.due));
+        let report = project_data_report(OwnerAccess::Inspect);
+        assert_eq!(passive.total_bytes, report.total_bytes);
         let state = |path: &Path| {
             let canonical = crate::project_data::canonical_path(path)
                 .display()

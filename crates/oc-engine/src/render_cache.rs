@@ -49,6 +49,7 @@ type AuxOutputBuffers = HashMap<(usize, usize), Vec<f32>>;
 mod builtin;
 mod cache;
 mod clap_prepare;
+mod direct_audio;
 mod event_sink;
 #[cfg(target_os = "macos")]
 pub(crate) use event_sink::vst3_performance_event;
@@ -98,8 +99,6 @@ pub(crate) use self::builtin::render_builtin_project;
 pub use self::builtin::{render_track_via_builtin_pub, render_track_via_builtin_with_tempo};
 pub(crate) use self::event_sink::queue_plugin_midi_event;
 pub(crate) use self::helpers::project_transport;
-pub(crate) use self::preset_state::sfizz_vst3_state_bytes;
-pub(crate) use self::preset_state::streaming_vst2_request;
 pub(crate) use self::preset_state::{PluginStateInput, materialize_plugin_state_input};
 #[cfg(target_os = "macos")]
 pub use self::preset_state::{apply_au_preset_params, apply_au_preset_state_at};
@@ -108,6 +107,8 @@ pub use self::preset_state::{
     apply_lv2_preset_state_at, apply_vst2_preset_params, apply_vst2_preset_state_at,
     apply_vst3_preset_params, apply_vst3_preset_state_at, materialize_vst3_preset_state_at,
 };
+pub(crate) use self::preset_state::{apply_materialized_vst3_state, sfizz_vst3_state_bytes};
+pub(crate) use self::preset_state::{streaming_state_input, streaming_vst2_request};
 
 /// Offline range render request: sample bounds plus an optional track subset.
 /// `render_range` slices the timeline, so notes sounding at `start_sample`
@@ -208,6 +209,12 @@ enum RenderScope<'a> {
     TrackWidths(&'a [usize]),
     /// A time window of the timeline from silence; previews only.
     Window(&'a RangeRenderRequest),
+    /// A cold full-mix prefix eligible for a sampler continuation. The request
+    /// includes fallback guard frames, the extra end is the exact user bound.
+    SamplerWindow(&'a RangeRenderRequest, u64),
+    /// Scratch only. A static clip graph can start after zero once the
+    /// source pass has proved each audible track's complete pan law.
+    DirectClips(&'a RangeRenderRequest),
 }
 
 impl<'a> RenderScope<'a> {
@@ -216,13 +223,17 @@ impl<'a> RenderScope<'a> {
         match self {
             Self::Full => None,
             Self::Tracks(tracks) | Self::TrackWidths(tracks) => Some(tracks),
-            Self::Window(request) => request.tracks.as_deref(),
+            Self::Window(request)
+            | Self::DirectClips(request)
+            | Self::SamplerWindow(request, _) => request.tracks.as_deref(),
         }
     }
 
     fn window(&self) -> Option<&'a RangeRenderRequest> {
         match self {
-            Self::Window(request) => Some(request),
+            Self::Window(request)
+            | Self::DirectClips(request)
+            | Self::SamplerWindow(request, _) => Some(request),
             _ => None,
         }
     }
@@ -271,6 +282,8 @@ struct RangeRenderPass<'a> {
 #[derive(Clone, Copy)]
 enum ScratchPurpose<'a> {
     Audio,
+    Sampler { end: u64 },
+    DirectClips { start: u64 },
     TrackWidths { reference: &'a RenderCache },
 }
 
@@ -339,7 +352,7 @@ pub struct RenderCache {
     full_mix_widths: Vec<SourceWidth>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
     width_reference: Option<WidthReference>,
-    bounded_range: Option<window::bounded::BoundedPrefix>,
+    bounded_range: Option<window::bounded::BoundedRange>,
     /// Master chain latency of the last mix, in frames.
     master_latency_samples: u32,
     /// Tracks rendered for a control feed only; their output stays out of the mix.
@@ -363,6 +376,8 @@ pub(crate) struct RenderCounters {
     pub source_renders: usize,
     /// Graph passes over the whole cached timeline.
     pub full_timeline_mix_passes: usize,
+    #[cfg(test)]
+    pub direct_clip_mix_frames: usize,
 }
 
 /// A track's post-track-FX stereo buffer, prefixed at frame 0.

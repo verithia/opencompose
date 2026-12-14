@@ -124,7 +124,7 @@ function install(entry: api.PluginCatalogEntry) {
     setReceipts(previous => ({
       catalog, ids: previous?.catalog === catalog ? [...previous.ids, id] : [id],
     }));
-    void localScan.start();
+    if (localScan.summary()) void localScan.start();
     return { name, key: "onboarding.plugins.installed" };
   });
 }
@@ -141,7 +141,7 @@ function installFont(item: api.SoundfontItem) {
     job.cancelPending = task.cancelPending;
     if (!await task.finished) return { name, key: "onboarding.starters.cancelled" };
     await loadFonts(item);
-    void localScan.start();
+    if (localScan.summary()) void localScan.start();
     return { name, key: "onboarding.plugins.installed" };
   });
 }

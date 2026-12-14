@@ -238,14 +238,23 @@ pub fn apply_vst3_preset_state_at(
     context: &oc_host::PluginStateContext<'_>,
     resource_root: Option<&Path>,
 ) -> Result<(), String> {
+    let Some(bytes) = materialize_vst3_preset_state_at(params, context, resource_root)? else {
+        return Ok(());
+    };
+    apply_materialized_vst3_state(instance, params, &bytes)
+}
+
+/// File access and decoding finish before native control begins.
+pub(crate) fn apply_materialized_vst3_state(
+    instance: &mut Vst3Instance,
+    params: &[(String, ParamValue)],
+    bytes: &[u8],
+) -> Result<(), String> {
     let imported = params.iter().any(|(name, value)| {
         oc_host::preset_parameters::host_parameter_key(name) == "serumfile"
             && matches!(value, ParamValue::String(_))
     });
-    let Some(bytes) = materialize_vst3_preset_state_at(params, context, resource_root)? else {
-        return Ok(());
-    };
-    instance.set_state_bytes(&bytes).map_err(|error| {
+    instance.set_state_bytes(bytes).map_err(|error| {
         if imported {
             format!("failed to apply imported preset: {error}")
         } else {
@@ -294,23 +303,89 @@ pub(super) fn param_value_as_f64(value: &ParamValue) -> Option<f64> {
     }
 }
 
+/// Select from the exact order used by streaming (flattened preset,
+/// then track parameters). Preserve the first string within an alias,
+/// backend before plugin before generic, and hex before any file.
+pub(crate) fn streaming_state_input<'a>(
+    params: impl IntoIterator<Item = &'a (String, ParamValue)> + Clone,
+    format_hex_key: &str,
+    format_file_key: &str,
+) -> Option<(usize, PluginStateInput<'a>)> {
+    resolve_state_hex(params.clone(), format_hex_key)
+        .map(|(index, text)| (index, PluginStateInput::Hex(text)))
+        .or_else(|| {
+            resolve_state_file_path(params, format_file_key)
+                .map(|(index, path)| (index, PluginStateInput::File(path)))
+        })
+}
+
+fn state_alias<'a>(
+    params: impl IntoIterator<Item = &'a (String, ParamValue)> + Clone,
+    aliases: [&str; 3],
+) -> Option<(usize, &'a str)> {
+    aliases.into_iter().find_map(|wanted| {
+        params
+            .clone()
+            .into_iter()
+            .enumerate()
+            .find_map(|(index, (name, value))| {
+                if oc_host::preset_parameters::host_parameter_key(name) == wanted
+                    && let ParamValue::String(text) = value
+                {
+                    return Some((index, text.as_str()));
+                }
+                None
+            })
+    })
+}
+
 pub(super) fn resolve_state_file_path<'a>(
-    params: &'a [(String, ParamValue)],
+    params: impl IntoIterator<Item = &'a (String, ParamValue)> + Clone,
     format_key: &str,
-) -> Option<&'a str> {
-    for wanted in [format_key, "pluginstatefile", "statefile"] {
-        if let Some(path) = params.iter().find_map(|(name, value)| {
-            if oc_host::preset_parameters::host_parameter_key(name) == wanted
-                && let ParamValue::String(path) = value
-            {
-                return Some(path.as_str());
-            }
-            None
-        }) {
-            return Some(path);
-        }
+) -> Option<(usize, &'a str)> {
+    state_alias(params, [format_key, "pluginstatefile", "statefile"])
+}
+
+/// VST source PCM depends on the winning state assignment, which may
+/// come from a parent preset or a track override. A losing file alias
+/// must not be opened or watched. Preparation owns any assignment error.
+pub(super) fn vst_instrument_state_path(
+    definitions: &[PresetDef],
+    preset: &PresetDef,
+    track: &oc_dsl::ast::Track,
+    root: Option<&Path>,
+) -> Option<PathBuf> {
+    use crate::preset::hosted_parameters::{HostedPresetInput, assemble_hosted_parameters};
+    use oc_host::preset_parameters::{
+        HostOwnedParameter, HostParameterConsumer, HostStateEncoding,
+    };
+
+    if track.instrument.is_midi_only() {
+        return None;
     }
-    None
+    let format = match preset.source.as_deref()? {
+        "vst2" => PluginFormat::Vst2,
+        "vst3" => PluginFormat::Vst3,
+        _ => return None,
+    };
+    let assembled = assemble_hosted_parameters(HostedPresetInput {
+        definitions,
+        preset_name: &preset.name,
+        track: Some(track),
+        derived: &[],
+        format,
+    })
+    .ok()?;
+    let entry = assembled.host_parameter(HostParameterConsumer::State)?;
+    match (entry.parameter, entry.assignment.value) {
+        (
+            HostOwnedParameter::State(
+                HostStateEncoding::File | HostStateEncoding::ImportedVst3Resource,
+            ),
+            ParamValue::String(file),
+        ) => Some(resolve_state_resource_path(file, root)),
+        _ => None,
+    }
 }
 
 /// A borrowed state declaration; decoding admits its size before allocating bytes.
@@ -342,29 +417,16 @@ pub(super) fn resolve_plugin_state_bytes(
     format_file_key: &str,
     resource_root: Option<&Path>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let input = resolve_state_hex(params, format_hex_key)
-        .map(PluginStateInput::Hex)
-        .or_else(|| resolve_state_file_path(params, format_file_key).map(PluginStateInput::File));
+    let input = streaming_state_input(params.iter(), format_hex_key, format_file_key)
+        .map(|(_, input)| input);
     materialize_plugin_state_input(input, context, resource_root)
 }
 
 pub(super) fn resolve_state_hex<'a>(
-    params: &'a [(String, ParamValue)],
+    params: impl IntoIterator<Item = &'a (String, ParamValue)> + Clone,
     format_key: &str,
-) -> Option<&'a str> {
-    for wanted in [format_key, "pluginstatehex", "statehex"] {
-        if let Some(hex) = params.iter().find_map(|(name, value)| {
-            if oc_host::preset_parameters::host_parameter_key(name) == wanted
-                && let ParamValue::String(hex) = value
-            {
-                return Some(hex.as_str());
-            }
-            None
-        }) {
-            return Some(hex);
-        }
-    }
-    None
+) -> Option<(usize, &'a str)> {
+    state_alias(params, [format_key, "pluginstatehex", "statehex"])
 }
 
 pub(crate) fn decode_plugin_state_hex(format: &str, hex: &str) -> Result<Vec<u8>, String> {

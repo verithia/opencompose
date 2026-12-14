@@ -474,6 +474,15 @@ impl<'a> Fields<'a> {
         }
         Ok(())
     }
+    pub fn mapping(&mut self) -> Read<'a, Option<crate::ast::AutomationValueMapping>> {
+        let Some(key) = self.0.keys().find(|s| s.starts_with("mapping(")).copied() else {
+            return Ok(None);
+        };
+        self.flag(key)?;
+        crate::parser::leaf::automation_mapping(key)
+            .map(Some)
+            .ok_or_else(|| expected(key, "a numeric automation mapping"))
+    }
     pub fn count(&mut self) -> Read<'a, Option<&'a str>> {
         let key = self.0.keys().find(|s| s.starts_with('x')).copied();
         if let Some(key) = key {

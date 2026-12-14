@@ -23,9 +23,11 @@ impl ToolArguments for TransactionRollbackArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// List saved AI conversations newest first, with title, turns, tokens and update time. Omit project to use the open project; all lists every project.
+/// List saved conversations newest first. Omit project for the current workspace. Use all to list every workspace.
 pub struct SessionsListArgs {
-    #[schemars(description = "Optional absolute .ocp path; omit for the open project")]
+    #[schemars(
+        description = "Absolute workspace directory or .ocp path. Omit for the current workspace."
+    )]
     pub project: Option<String>,
     #[schemars(description = "List every project's conversations")]
     pub all: Option<bool>,
@@ -37,7 +39,7 @@ impl ToolArguments for SessionsListArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Return a saved conversation's metadata and its wire messages, ready to replay. Loading makes it the autosave target.
+/// Read a saved conversation's metadata and messages. Loading does not select a conversation for later requests.
 pub struct SessionsLoadArgs {
     #[schemars(description = "Session id from sessions_list")]
     pub id: String,
@@ -61,9 +63,11 @@ impl ToolArguments for SessionsDeleteArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Start a saved AI conversation and make it the one this session autosaves into. parent forks that conversation.
+/// Create a saved conversation and return its id. Supply parent to fork an existing conversation. Each saved HTTP call still needs session_id and project_path.
 pub struct SessionsNewArgs {
-    #[schemars(description = "Optional absolute .ocp path; omit for the open project")]
+    #[schemars(
+        description = "Absolute .ocp path. Omit for the open file in the current workspace."
+    )]
     pub project: Option<String>,
     #[schemars(description = "Optional title; the first user message is the default")]
     pub title: Option<String>,

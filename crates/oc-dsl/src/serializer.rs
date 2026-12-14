@@ -1826,7 +1826,7 @@ fn serialize_bus(bus: &Bus, properties: Option<&ProjectProperties>, out: &mut St
     serialize_gain_automation(&bus.gain_automation, properties, out);
 }
 
-fn format_automation_mapping(mapping: &AutomationValueMapping) -> String {
+pub(crate) fn format_automation_mapping(mapping: &AutomationValueMapping) -> String {
     let mut text = String::from(match mapping.curve {
         ValueMappingCurve::Linear => "mapping(linear",
         ValueMappingCurve::Exponential => "mapping(exponential",

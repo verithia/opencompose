@@ -100,8 +100,11 @@ See [Saved AI conversations](ai-sessions.md).
 The app looks up a history by path first. If the path has no history, it
 compares the file's content SHA-256 with the marker of every history. A
 history whose project file is gone follows a file with the same content, so a
-file moved or copied outside the app keeps its undo. The history is copied if
-the old file still exists and moved if it is gone. A file on a volume that is
+file moved or copied outside the app keeps its undo. On macOS the app can
+copy a single matching history from its own storage without checking the old
+file. It leaves the original data in place and skips ambiguous matches. On
+other systems the history is copied if the old file still exists and moved if
+it is gone. A file on a volume that is
 not mounted still owns its history. A project created with **New** starts a
 fresh history and never takes over another file's.
 
@@ -229,9 +232,11 @@ gone, so its data stays.
 
 An item is gone when the file or folder it belongs to does not exist on a
 reachable volume. A gone item is due when nothing has touched it for 30 days.
-A sweep runs 60 seconds after the app starts, away from the UI and audio
-threads, and removes every due item. It never removes the open project's data
-or a conversation with a turn in progress.
+On macOS the app defers checking recorded locations until you choose
+**Scan** in the **Project data** block. Use **Remove** for items you want to
+delete. On other systems a sweep runs 60 seconds after startup, away from the
+UI and audio threads, and removes due items. It skips the open project's data
+and conversations with a turn in progress.
 
 **Preferences > Storage** lists the data of each project and folder: edit
 history, AI note, recovery copies and conversations, each with its size and

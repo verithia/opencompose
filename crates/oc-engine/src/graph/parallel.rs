@@ -952,6 +952,34 @@ impl AudioGraph {
         workers: &mut BlockWorkers,
         sources: &dyn BlockSources,
     ) -> Result<bool, PreparationError> {
+        self.process_scheduled_block::<true>(tracks, transport, output, workers, sources)
+    }
+
+    /// Offline blocks can have empty tracks when a lane is idle and has no
+    /// delay to drain. Keep rendering quiet effect tails at full precision.
+    pub(crate) fn process_offline_with_sources(
+        &mut self,
+        tracks: &mut [Vec<f32>],
+        transport: Option<&PluginTransport>,
+        output: &mut [f32],
+        workers: &mut BlockWorkers,
+        sources: &dyn BlockSources,
+    ) -> Result<bool, PreparationError> {
+        if self.block_sources.as_deref() != Some(sources.source_tracks()) {
+            self.set_block_sources(Some(sources.source_tracks()));
+        }
+        self.ensure_prepared(tracks, &HashMap::new(), output.len());
+        self.process_scheduled_block::<false>(tracks, transport, output, workers, sources)
+    }
+
+    fn process_scheduled_block<const STREAMING: bool>(
+        &mut self,
+        tracks: &mut [Vec<f32>],
+        transport: Option<&PluginTransport>,
+        output: &mut [f32],
+        workers: &mut BlockWorkers,
+        sources: &dyn BlockSources,
+    ) -> Result<bool, PreparationError> {
         let prepared = self
             .prepared
             .as_ref()
@@ -974,7 +1002,9 @@ impl AudioGraph {
         }
         if output.is_empty()
             || workers.parallelism() <= 1
-            || tracks.iter().any(|track| track.len() != output.len())
+            || tracks
+                .iter()
+                .any(|track| track.len() != output.len() && (STREAMING || !track.is_empty()))
             || !self.schedules_sources(tracks.len(), sources.source_tracks())
         {
             return Ok(false);
@@ -993,7 +1023,7 @@ impl AudioGraph {
         if let Some(macros) = &self.preset_macros {
             macros.latch();
         }
-        self.set_streaming_idle_gate(true);
+        self.set_streaming_idle_gate(STREAMING);
         self.mix_flow(
             plan,
             FlowInput {

@@ -91,6 +91,13 @@ pub struct BindingStatus {
 }
 
 impl Store {
+    /// The selected root is canonical. A workspace key can survive a move,
+    /// so saved callers also require the recorded directory itself to match.
+    pub(crate) fn matches_workspace(&self, meta: &SessionMeta, root: &Path) -> bool {
+        meta.workspace.as_deref().map(Path::new) == Some(root)
+            && meta.workspace_key == self.workspace_key(Some(root))
+    }
+
     pub fn bind(
         &self,
         id: &str,

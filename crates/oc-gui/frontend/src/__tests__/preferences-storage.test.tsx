@@ -153,8 +153,19 @@ describe("the Storage page", () => {
       expect(document.querySelector('[data-page="folders"]')?.getAttribute("aria-current")).toBe("page"),
     );
     expect(document.body.textContent).toContain(i18n.t("folders.intro"));
-    expect(invokeMock).toHaveBeenCalledWith("local_content_summary");
+    expect(invokeMock).toHaveBeenCalledWith("local_content_listing");
+    expect(invokeMock).not.toHaveBeenCalledWith("local_content_summary");
     rendered.unmount();
+  });
+
+  it("distinguishes an unrequested plugin measurement from an empty disk", async () => {
+    mockStorage(report({ plugins: { measured: false, folders: [], by_format: [], bytes: 0 } }));
+    const { container } = await renderPage();
+    expect(container.textContent).toContain(i18n.t("guide.discovery"));
+    expect(invokeMock).not.toHaveBeenCalledWith("storage_scan", { section: "plugins" });
+    const pluginBlock = container.querySelector(".preferences-plugin-count")!.closest(".preferences-block")!;
+    fireEvent.click(pluginBlock.querySelector("button")!);
+    expect(invokeMock).toHaveBeenCalledWith("storage_scan", { section: "plugins" });
   });
 
   it("reports plugin counts by format and the searched folders", async () => {

@@ -66,8 +66,14 @@ mod authored_edits;
 #[path = "suite/authored_bounds.rs"]
 mod authored_bounds;
 
+#[path = "suite/clip_dormant.rs"]
+mod clip_dormant;
+
 #[path = "suite/clip_lowering.rs"]
 mod clip_lowering;
+
+#[path = "suite/clip_mapping.rs"]
+mod clip_mapping;
 
 #[path = "suite/clip_ops.rs"]
 mod clip_ops;

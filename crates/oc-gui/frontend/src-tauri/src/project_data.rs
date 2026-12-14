@@ -30,6 +30,31 @@ pub const LOCKS_DIR: &str = "locks";
 /// parser accepts.
 pub const MAX_FINGERPRINT_BYTES: u64 = 256 * 1024 * 1024;
 
+/// A stored owner is a hint, not permission to touch that file. On macOS
+/// even canonicalizing a seemingly local path can follow an alias into a
+/// protected folder or another volume. Keep passive work inside the stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerAccess {
+    StoredOnly,
+    Inspect,
+}
+
+impl OwnerAccess {
+    pub(crate) const BACKGROUND: Self = if cfg!(target_os = "macos") {
+        Self::StoredOnly
+    } else {
+        Self::Inspect
+    };
+
+    pub(crate) fn inspect<T>(self, probe: impl FnOnce() -> T) -> Option<T> {
+        (self == Self::Inspect).then(probe)
+    }
+
+    pub(crate) fn is_gone(self, path: &Path) -> bool {
+        self.inspect(|| is_gone(path)).unwrap_or(false)
+    }
+}
+
 /// The canonical form of `path`. A file that does not exist (not yet saved,
 /// or moved away) resolves through its folder, so its key is the same before
 /// and after it exists.
@@ -163,6 +188,20 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passive_owner_checks_are_lazy_including_path_resolution() {
+        let calls = std::cell::Cell::new(0);
+        let resolve = || calls.set(calls.get() + 1);
+        assert_eq!(OwnerAccess::StoredOnly.inspect(resolve), None);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(OwnerAccess::Inspect.inspect(resolve), Some(()));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            OwnerAccess::BACKGROUND == OwnerAccess::StoredOnly,
+            cfg!(target_os = "macos")
+        );
+    }
 
     #[test]
     fn a_path_key_is_stable_before_and_after_the_file_exists() {

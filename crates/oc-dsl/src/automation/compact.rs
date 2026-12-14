@@ -141,11 +141,22 @@ pub fn authored_mapped_bounds(lane: &crate::ast::AutomationLane) -> Result<(f64,
     let mapping = lane
         .value_mapping
         .ok_or("automation lane has no value mapping")?;
+    let inputs = lane.points.iter().map(|point| match point.value {
+        crate::ast::ParamValue::Number(value) => Some(value),
+        _ => None,
+    });
+    mapped_input_bounds(mapping, inputs, lane.is_lfo().then_some(&lane.lfo))
+}
+
+/// Both document grammars retain all raw anchors until after this check.
+pub(crate) fn mapped_input_bounds(
+    mapping: AutomationValueMapping,
+    inputs: impl Iterator<Item = Option<f64>>,
+    lfo: Option<&crate::ast::LaneLfo>,
+) -> Result<(f64, f64), String> {
     let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-    for point in &lane.points {
-        let crate::ast::ParamValue::Number(value) = point.value else {
-            return Err("mapped automation currently requires numeric anchors".into());
-        };
+    for input in inputs {
+        let value = input.ok_or("mapped automation currently requires numeric anchors")?;
         if !value.is_finite() {
             return Err("mapped automation requires finite anchors".into());
         }
@@ -155,11 +166,11 @@ pub fn authored_mapped_bounds(lane: &crate::ast::AutomationLane) -> Result<(f64,
     if low > high {
         return Err("mapped automation requires finite anchors".into());
     }
-    if lane.is_lfo() {
-        super::validate_lane_lfo(&lane.lfo)?;
+    if let Some(lfo) = lfo {
+        super::validate_lane_lfo(lfo)?;
         // A reduced-depth waveform is inside its authored range. Preserve that
         // range too: duplicate-knot replacement can change the actual midpoint.
-        let amount = lane.lfo.amount.max(1.0);
+        let amount = lfo.amount.max(1.0);
         let center = 0.5 * low + 0.5 * high;
         low = center + (low - center) * amount;
         high = center + (high - center) * amount;

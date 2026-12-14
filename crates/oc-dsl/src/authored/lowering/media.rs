@@ -2,10 +2,12 @@
 //! faithful score representation fails before a partial track is published.
 use super::*;
 use crate::ast::{AudioClip, AudioFadeCurves, ParamValue, TimeRange};
+use contributions::{PassId, Performance, Source};
 
 pub(super) fn samples<'a>(
     plan: &Schedule<'a>,
     output: &mut score::Project,
+    mut contributions: Option<&mut ContributionMap>,
 ) -> Result<BTreeMap<String, &'a OutputMix>> {
     let clock = Clock::new(&output.properties)?;
     let mut tracks = BTreeMap::<ClipId, usize>::new();
@@ -33,6 +35,13 @@ pub(super) fn samples<'a>(
             let mut track = score_adapter::source_track(&key);
             track.instrument = score::InstrumentPath::new("audio", "clip");
             track.preset = None;
+            if let Some(map) = contributions.as_deref_mut() {
+                map.sources.push(Source {
+                    clip: occurrence.clip.id,
+                    performance: Performance::Sample { clips: Vec::new() },
+                    main: Some((&s.mix).into()),
+                });
+            }
             output.tracks.push(track);
             mixes.insert(key, &s.mix);
             index
@@ -116,6 +125,15 @@ pub(super) fn samples<'a>(
             gain_envelope: vec![],
             gain_envelope_interpolation: Default::default(),
         };
+        if let Some(map) = contributions.as_deref_mut() {
+            let Performance::Sample { clips } = &mut map.sources[index].performance else {
+                return Err(LowerError::InvalidProject);
+            };
+            clips.push(PassId {
+                placement: p.id,
+                pass: occurrence.index,
+            });
+        }
         track.clips.push_audio_at(order, clip);
         order += 1;
     }

@@ -93,3 +93,30 @@ fn placement_comments_survive_unique_sidechains_and_control_links() {
     );
     assert_eq!(next.document.project.controls.links[0].targets.len(), 2);
 }
+
+#[test]
+fn placement_mute_ignores_quoted_flags_and_preserves_an_inline_definition() {
+    let source = r#"@track A
+  @clip pad [0 - 4], name: "mute, mute | test", mute, x2 | length: q // mute
+  @clip tail [8 - 9] | length: q"#
+        .replace('\n', "\r\n");
+    let doc = Candidate::parse(source.clone()).unwrap();
+    let mut request = operation(&doc, Action::Unmute, 0);
+    request.name = None;
+    let next = request.stage(doc.document.project, &source).unwrap();
+    assert_eq!(next.source, source.replace(", mute, x2", ", x2"));
+    assert!(!next.document.project.tracks[0].placements[0].muted);
+    request.action = Action::Mute;
+    let muted = request.stage(next.document.project, &next.source).unwrap();
+    assert_eq!(muted.source, source.replace(", mute, x2", ", x2, mute"));
+    let row = &muted.document.project.tracks[0];
+    assert!(row.placements[0].muted);
+    assert!(!row.placements[1].muted);
+    assert!(!row.muted);
+    request.start = Some("3:1".into());
+    assert!(
+        request
+            .stage(muted.document.project, &muted.source)
+            .is_err()
+    );
+}

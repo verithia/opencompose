@@ -2478,6 +2478,60 @@ fn a_recorded_path_re_associates_a_moved_workspace() {
 }
 
 #[test]
+fn a_requested_fork_never_falls_back_to_a_blank_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("sessions"));
+    let project = root.path().join("song.ocp");
+    std::fs::write(&project, "project").unwrap();
+    let workspace = Some(root.path());
+    let destination = store.root().join(store.workspace_key(workspace));
+    for parent in [
+        "",
+        "not-a-session",
+        "abcd ",
+        "0123456789abcdef0123456789abcdef0",
+        "abcd",
+    ] {
+        for through in [None, Some(1)] {
+            let result = store.create(
+                workspace,
+                Some(&project),
+                None,
+                Some(Fork { parent, through }),
+            );
+            assert!(
+                result.is_err(),
+                "unexpected fork for {parent:?}, {through:?}"
+            );
+            assert!(!destination.exists(), "a refusal registered the workspace");
+            assert!(store.list(Scope::All).unwrap().is_empty());
+        }
+    }
+
+    // An explicit fresh start still works, followed by a fork of that exact id.
+    let fresh = store.create(workspace, Some(&project), None, None).unwrap();
+    assert!(fresh.parent.is_none());
+    let child = store
+        .create(
+            workspace,
+            Some(&project),
+            None,
+            Some(Fork {
+                parent: &fresh.id,
+                through: None,
+            }),
+        )
+        .unwrap();
+    assert_eq!(child.parent.as_deref(), Some(fresh.id.as_str()));
+    assert_eq!(store.list(Scope::All).unwrap().len(), 2);
+    let created = serde_json::to_value(&child).unwrap();
+    let loaded = serde_json::to_value(store.load(&child.id).unwrap()).unwrap();
+    assert_eq!(created["id"], child.id.as_str());
+    assert_eq!(loaded["meta"]["id"], created["id"]);
+    assert_eq!(loaded["meta"]["parent"], fresh.id.as_str());
+}
+
+#[test]
 fn a_fork_copies_the_conversation_and_keeps_the_parent_id() {
     let (store, project) = fixture("fork");
     let parent = store

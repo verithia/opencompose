@@ -7,8 +7,13 @@ use crate::{
     commands,
     state::{AppStateInner, OpenSessionLock, WorkspaceChoice},
 };
+use oc_audio::bounded_file::{FileAccess, ReadError, read_regular_file};
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::PathBuf, sync::Mutex};
+use std::{
+    io::Read,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 mod execution;
 mod panel;
@@ -44,11 +49,38 @@ enum Error {
     TooLarge,
     PendingDraft,
     Project,
+    ProjectNotFound,
+    ProjectAccessDenied,
+    ProjectAccessTimeout,
+    ProjectUnavailable,
     SaveFailed,
     Archive,
 }
 
 impl Error {
+    fn access(access: FileAccess) -> Self {
+        match access {
+            FileAccess::Missing => Self::ProjectNotFound,
+            FileAccess::Denied => Self::ProjectAccessDenied,
+            FileAccess::TimedOut => Self::ProjectAccessTimeout,
+            FileAccess::Unavailable => Self::ProjectUnavailable,
+        }
+    }
+
+    // Only the exit status crosses the startup boundary to ocp session start.
+    fn startup_exit(self) -> i32 {
+        match self {
+            Self::Busy => 3,
+            Self::Binding => 4,
+            Self::Project => 5,
+            Self::ProjectNotFound => 6,
+            Self::ProjectAccessDenied => 7,
+            Self::ProjectAccessTimeout => 8,
+            Self::ProjectUnavailable => 9,
+            _ => 2,
+        }
+    }
+
     fn reply(self) -> Value {
         json!({"ok":false,"code":self})
     }
@@ -143,8 +175,7 @@ impl Binding {
         }
         let (_, meta) = store.find(&self.session).map_err(|_| Error::Binding)?;
         if meta.id != self.session
-            || meta.workspace_key != store.workspace_key(Some(&self.workspace))
-            || meta.workspace.as_deref().map(PathBuf::from).as_ref() != Some(&self.workspace)
+            || !store.matches_workspace(&meta, &self.workspace)
             || meta.project_path != Some(BoundProject::of(&self.project))
         {
             return Err(Error::Binding);
@@ -155,7 +186,8 @@ impl Binding {
 
 #[derive(Default)]
 struct Control {
-    attached: Option<Binding>,
+    // A fresh attachment can have the same wire binding as its predecessor.
+    attached: Option<Arc<Binding>>,
     running: Option<execution::Job>,
     stopping: bool,
 }
@@ -171,19 +203,21 @@ pub(super) struct Host {
 
 impl Host {
     pub(super) fn install(app: &AppHandle, launch: Option<Launch>) {
-        let host =
-            Self::open(&app.state::<AppState>(), Store::config(), launch).unwrap_or_else(|error| {
-                oc_host::exit_process(match error {
-                    Error::Busy => 3,
-                    Error::Binding => 4,
-                    Error::Project => 5,
-                    _ => 2,
-                })
-            });
+        let host = Self::open(&app.state::<AppState>(), Store::config(), launch)
+            .unwrap_or_else(|error| oc_host::exit_process(error.startup_exit()));
         app.manage(host);
     }
 
     fn open(state: &AppState, store: Store, launch: Option<Launch>) -> Result<Self> {
+        Self::open_with(state, store, launch, read_regular_file)
+    }
+
+    fn open_with(
+        state: &AppState,
+        store: Store,
+        launch: Option<Launch>,
+        read: impl FnOnce(&std::path::Path, usize) -> std::result::Result<Vec<u8>, ReadError>,
+    ) -> Result<Self> {
         let mut host = Self {
             id: make_token().map_err(|_| Error::Unavailable)?,
             proof: None,
@@ -204,10 +238,7 @@ impl Host {
         {
             if !crate::project_data::is_sha256(&proof)
                 || !workspace.is_absolute()
-                || workspace.canonicalize().ok().as_ref() != Some(&workspace)
-                || project.canonicalize().ok().as_ref() != Some(&project)
                 || !project.starts_with(&workspace)
-                || !project.is_file()
                 || !project
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("ocp"))
@@ -218,14 +249,24 @@ impl Host {
             {
                 return Err(Error::Arguments);
             }
+            let access = |error: std::io::Error| Error::access(error.kind().into());
+            if workspace.canonicalize().map_err(access)? != workspace
+                || !workspace.metadata().map_err(access)?.is_dir()
+                || project.canonicalize().map_err(access)? != project
+                || !project.metadata().map_err(access)?.is_file()
+            {
+                return Err(Error::Arguments);
+            }
             let mut inner = state.lock_inner();
             inner.audio.set_automatic_preload(false);
-            let digest =
-                commands::open_terminal_project(&mut inner, &project, clips).map_err(|error| {
-                    match error {
-                        commands::ProjectError::ProjectInUse { .. } => Error::Busy,
-                        _ => Error::Project,
+            use commands::TerminalOpenError;
+            let digest = commands::open_terminal_project(&mut inner, &project, clips, read)
+                .map_err(|error| match error {
+                    TerminalOpenError::Access(access) => Error::access(access),
+                    TerminalOpenError::Project(commands::ProjectError::ProjectInUse { .. }) => {
+                        Error::Busy
                     }
+                    TerminalOpenError::Project(_) => Error::Project,
                 })?;
             inner.workspace = Some(WorkspaceChoice::Folder(workspace));
             let session = match session {
@@ -249,7 +290,7 @@ impl Host {
             });
             let binding = Binding::current(&host.id, &inner)?;
             binding.check(&host.id, &inner, &host.store)?;
-            host.control.get_mut().map_err(|_| Error::Busy)?.attached = Some(binding);
+            host.control.get_mut().map_err(|_| Error::Busy)?.attached = Some(Arc::new(binding));
             host.saved_digest = Mutex::new(Some(digest));
             host.edits = allow_edits;
             host.proof = Some(proof);
@@ -274,15 +315,25 @@ impl Host {
     }
 
     fn clear_stale_attachment(&self, state: &AppState) -> bool {
-        let Ok(mut control) = self.control.lock() else {
+        self.clear_if_changed(|| Binding::current(&self.id, &state.lock_inner()).ok())
+    }
+
+    fn clear_if_changed(&self, current: impl FnOnce() -> Option<Binding>) -> bool {
+        // A document read can wait for a terminal writer. That writer needs
+        // control at each checkpoint before it can publish or roll back.
+        let Some(observed) = self.control.lock().ok().and_then(|c| c.attached.clone()) else {
             return false;
         };
-        let current = Binding::current(&self.id, &state.lock_inner()).ok();
-        if control.attached.is_some() && control.attached != current {
-            control.attached = None;
-            return true;
+        if current().as_ref() == Some(observed.as_ref()) {
+            return false;
         }
-        false
+        // Only the attachment inspected above can be revoked by this check.
+        self.control.lock().is_ok_and(|mut control| {
+            control
+                .attached
+                .take_if(|live| Arc::ptr_eq(live, &observed))
+                .is_some()
+        })
     }
 
     // A terminal can attach again between a switch and its notification.
@@ -432,7 +483,7 @@ impl Client<'_> {
         // and a clean owner shutdown using the immutable launch selection.
         let missing = self.host.standalone()
             && matches!(action, Action::Discover | Action::Shutdown { .. })
-            && control.attached.as_ref().is_some_and(|original| {
+            && control.attached.as_deref().is_some_and(|original| {
                 original
                     .project
                     .symlink_metadata()
@@ -442,7 +493,9 @@ impl Client<'_> {
             Action::Ready { proof } if Some(proof) != self.host.proof.as_ref() => {
                 return Err(Error::NotOwner);
             }
-            Action::Discover if missing => control.attached.clone().ok_or(Error::Binding)?,
+            Action::Discover if missing => {
+                control.attached.as_deref().cloned().ok_or(Error::Binding)?
+            }
             Action::Discover | Action::Ready { .. } => Binding::current(&self.host.id, &inner)?,
             Action::Attach { binding }
             | Action::Detach { binding }
@@ -457,7 +510,7 @@ impl Client<'_> {
         };
         let check_binding = |inner: &AppStateInner| {
             if missing {
-                if control.attached.as_ref() != Some(&binding) {
+                if control.attached.as_deref() != Some(&binding) {
                     return Err(Error::Binding);
                 }
                 binding.verify(Binding::installed(&self.host.id, inner)?, &self.host.store)
@@ -472,14 +525,14 @@ impl Client<'_> {
                 | Action::Ready { .. }
                 | Action::Attach { .. }
                 | Action::Shutdown { .. }
-        ) && control.attached.as_ref() != Some(&binding)
+        ) && control.attached.as_deref() != Some(&binding)
         {
             return Err(Error::NotAttached);
         }
         match action {
             Action::Discover | Action::Status { .. } | Action::Ready { .. } => {
                 let mut status = self.host.status(&binding, &inner, &meta);
-                status["attached"] = json!(control.attached.as_ref() == Some(&binding));
+                status["attached"] = json!(control.attached.as_deref() == Some(&binding));
                 status["project_available"] = json!(!missing);
                 Ok(status)
             }
@@ -487,7 +540,7 @@ impl Client<'_> {
                 if self.host.standalone() {
                     return Err(Error::Unavailable);
                 }
-                control.attached = Some(binding.clone());
+                control.attached = Some(Arc::new(binding.clone()));
                 let mut status = self.host.status(&binding, &inner, &meta);
                 status["attached"] = json!(true);
                 Ok(status)

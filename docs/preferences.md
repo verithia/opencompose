@@ -81,7 +81,10 @@ and the first-block budget.
 
 ## Folders
 
-The Folders page lists every folder OpenCompose searches, in two sections:
+Opening Folders shows configured locations and previous scan results.
+**Scan again** also looks for plugin locations in other applications’ settings
+and may request access to Documents, external drives or network locations.
+You can skip the scan. There are two sections:
 **Plugin folders**, and **Sound folders** for SoundFont, SFZ and sampler files
 and samples. The **All**, **Plugins** and **Sounds** tabs above the list show
 both sections or one, and each tab counts the folders it shows. Each section
@@ -109,9 +112,9 @@ folder's name, its full path, where it comes from and why, and what it holds.
 **Reveal in file manager** opens the folder's location; it is unavailable for a
 folder that no longer exists. Click the row again to clear the selection.
 
-When you add a plugin folder, the page saves it, recounts the folders and
-starts a plugin scan in the background, so the folder's plugins appear in the
-plugin browser. A sound folder you add may hold SoundFont, SFZ or sampler
+Adding a folder saves it for the next scan. If you have already scanned
+during this session, adding a folder refreshes the results. Removing a folder
+clears the counts until the next scan. A sound folder you add may hold SoundFont, SFZ or sampler
 files, audio samples (WAV, AIFF, FLAC, OGG or MP3), or both, so a folder of
 samples alone is accepted. That holds only for a folder you choose, here or in
 the first-run guide: when the assistant registers a content library, the
@@ -160,9 +163,15 @@ button, so you can recount one block without waiting for the others.
 | Other app data | Helper runtimes, the plugin catalog, the preset library, sample providers, audition scratch, loudness trims and diagnostic logs. | **Open folder**. |
 | Settings file | The path of the settings file. | **Open folder**, **Export preferences…**, **Import preferences…**. |
 
-Project data whose file or folder is gone is removed by the startup sweep after
-30 days. You can remove it earlier with **Remove**. See
-[On-disk storage](storage-layout.md).
+On macOS, **Project data** initially shows the records and sizes stored by
+OpenCompose. Choose **Scan** in that block to check the recorded project and
+workspace locations. macOS may ask for folder access. **Remove** becomes
+available for each confirmed missing file or folder. If access is denied or a
+drive is offline, reconnect it or allow access and scan again.
+
+On macOS, startup leaves this data in place. On other systems, startup removes
+data for missing files and folders after 30 days without changes. You can
+remove it earlier with **Remove**. See [On-disk storage](storage-layout.md).
 
 **Clear** in the Sample cache block deletes every file in the open project's
 `media/samples` folder and keeps the folder. It does not touch the project

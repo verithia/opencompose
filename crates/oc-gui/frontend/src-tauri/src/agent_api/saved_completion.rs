@@ -35,32 +35,39 @@ impl Binding {
     }
 
     pub(super) fn caller(&self, app: &AppHandle) -> Result<String, AiError> {
-        self.validate_project(app.state::<AppState>().lock_inner().file_path.as_deref())
-            .map_err(|error| AiError::new("session_binding", error))?;
-        self.validate_session(&sessions::Store::config())?;
+        self.validate(&app.state::<AppState>(), &sessions::Store::config())?;
         Ok(crate::state::http_session_owner(&self.id))
     }
 
-    fn validate_session(&self, store: &sessions::Store) -> Result<(), AiError> {
+    pub(super) fn validate(
+        &self,
+        state: &AppState,
+        store: &sessions::Store,
+    ) -> Result<(), AiError> {
+        let (project, workspace) = {
+            let inner = state.lock_inner();
+            (
+                inner.file_path.clone(),
+                commands::scoped_workspace(&inner, None),
+            )
+        };
         let (_, meta) = store
             .find(&self.id)
             .map_err(|error| AiError::new("session_binding", error))?;
-        if meta.workspace_key != store.workspace_key(self.project.parent()) {
-            return Err(AiError::new(
-                "session_binding",
-                "The saved turn belongs to another workspace",
-            ));
-        }
+        commands::validate_saved_project(
+            &self.project,
+            project.as_deref(),
+            workspace.as_deref(),
+            store,
+            &meta,
+        )
+        .map_err(|error| AiError::new("session_binding", error))?;
         // The project path on the request must name the file the conversation
         // is bound to, not merely a file in the same workspace.
         if let Some(mismatch) = sessions::binding_status(&meta, Some(&self.project)).mismatch() {
             return Err(AiError::from(mismatch));
         }
         Ok(())
-    }
-
-    fn validate_project(&self, actual: Option<&Path>) -> Result<(), String> {
-        commands::validate_saved_project(&self.project, actual)
     }
 }
 
@@ -84,7 +91,7 @@ impl SavedTurn {
     ) -> Result<Self, AiError> {
         // The same ownership check as a bound tool call, so a wrong binding is
         // the caller's to fix and a later preparation failure is the store's.
-        binding.validate_session(&sessions::Store::config())?;
+        binding.validate(&app.state::<AppState>(), &sessions::Store::config())?;
         let lease = session_usage::SessionLease::admit(
             sessions::Store::config(),
             &binding.id,
@@ -170,6 +177,12 @@ impl SavedTurn {
 mod tests {
     use super::*;
 
+    fn opened(project: &Path) -> AppState {
+        let state = AppState::new();
+        state.lock_inner().file_path = Some(project.to_owned());
+        state
+    }
+
     #[test]
     fn saved_completion_requires_explicit_project_and_session() {
         let absolute = std::env::temp_dir().join("song.ocp");
@@ -196,13 +209,17 @@ mod tests {
         let second = root.path().join("second.ocp");
         std::fs::write(&first, "first").unwrap();
         std::fs::write(&second, "second").unwrap();
+        let store = sessions::Store::new(root.path().join("sessions"));
+        let meta = store
+            .create(Some(root.path()), Some(&first), None, None)
+            .unwrap();
         let binding = Binding {
-            id: "session".into(),
+            id: meta.id,
             project: first.clone(),
         };
-        assert!(binding.validate_project(Some(&first)).is_ok());
-        assert!(binding.validate_project(Some(&second)).is_err());
-        assert!(binding.validate_project(None).is_err());
+        assert!(binding.validate(&opened(&first), &store).is_ok());
+        assert!(binding.validate(&opened(&second), &store).is_err());
+        assert!(binding.validate(&AppState::new(), &store).is_err());
     }
     #[test]
     fn saved_tool_caller_requires_a_session_in_the_project_workspace() {
@@ -221,11 +238,13 @@ mod tests {
             id: meta.id,
             project,
         };
-        assert!(binding.validate_session(&store).is_ok());
+        assert!(binding.validate(&opened(&binding.project), &store).is_ok());
         binding.project = other.join("song.ocp");
-        assert!(binding.validate_session(&store).is_err());
+        std::fs::write(&binding.project, "other").unwrap();
+        let state = opened(&binding.project);
+        assert!(binding.validate(&state, &store).is_err());
         binding.id = "missing".into();
-        assert!(binding.validate_session(&store).is_err());
+        assert!(binding.validate(&state, &store).is_err());
     }
     #[test]
     fn a_request_for_another_file_in_the_workspace_refuses_the_binding() {
@@ -242,7 +261,7 @@ mod tests {
             id: meta.id,
             project: second.clone(),
         };
-        let error = binding.validate_session(&store).unwrap_err();
+        let error = binding.validate(&opened(&second), &store).unwrap_err();
         assert_eq!(error.kind, "session_binding");
         assert_eq!(
             error.detail,
@@ -256,6 +275,68 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn nested_saved_turn_requires_the_exact_selected_root_and_project() {
+        use crate::state::WorkspaceChoice;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("songs");
+        let child = root.join("set");
+        std::fs::create_dir_all(&child).unwrap();
+        let project = child.join("first.ocp");
+        let sibling = child.join("second.ocp");
+        std::fs::write(&project, "one").unwrap();
+        std::fs::write(&sibling, "two").unwrap();
+        let store = sessions::Store::new(fixture.path().join("sessions"));
+        let state = opened(&project);
+        let selected = |path: &Path| {
+            state.lock_inner().workspace = Some(WorkspaceChoice::Folder(path.to_owned()));
+        };
+        let session = |workspace: &Path, file: Option<&Path>| Binding {
+            id: store
+                .create(Some(workspace), file, Some("Sketch"), None)
+                .unwrap()
+                .id,
+            project: project.clone(),
+        };
+        let binding = session(&root, Some(&project));
+        // Falling back to the file's immediate parent cannot select an ancestor.
+        assert!(binding.validate(&state, &store).is_err());
+        selected(&root);
+        binding.validate(&state, &store).unwrap();
+        assert!(
+            session(&child, Some(&project))
+                .validate(&state, &store)
+                .is_err()
+        );
+        assert!(session(&root, None).validate(&state, &store).is_err());
+        let error = session(&root, Some(&sibling))
+            .validate(&state, &store)
+            .unwrap_err();
+        assert_eq!(error.kind, "session_binding");
+        assert!(matches!(
+            error.detail,
+            Some(crate::ai_service::AiErrorDetail::BindingMismatch { .. })
+        ));
+
+        // Matching the workspace key alone cannot authorize stale directory metadata.
+        let (_, mut meta) = store.find(binding.id()).unwrap();
+        meta.workspace = Some(child.to_string_lossy().into_owned());
+        assert!(
+            commands::validate_saved_project(&project, Some(&project), Some(&root), &store, &meta)
+                .is_err()
+        );
+
+        let outside = fixture.path().join("songs-copy");
+        std::fs::create_dir(&outside).unwrap();
+        selected(&outside);
+        assert!(
+            session(&outside, Some(&project))
+                .validate(&state, &store)
+                .is_err()
+        );
+    }
+
     #[test]
     fn a_headless_reply_save_failure_keeps_the_provider_answer() {
         let answer = json!({

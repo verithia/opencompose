@@ -2636,34 +2636,46 @@ fn create_plugin_effect(
                 return Ok(Box::new(instance));
             }
 
-            let mut instance = oc_host::vst3_instance::Vst3Instance::load_class(
+            let controls: Vec<(String, f64)> = params
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), *value))
+                .collect();
+            let name = info.name.clone();
+            let place = place.to_owned();
+            let mut instance = oc_host::vst3_instance::PreparedVst3Instance::load(
                 std::path::Path::new(&info.path),
                 &info.name,
                 sample_rate,
                 512,
+                move |instance| {
+                    plugin_state::apply(&state, |bytes| instance.set_state_bytes(bytes))?;
+                    let topology = oc_host::ports::BusTopology::new(
+                        instance.input_ports(),
+                        instance.output_ports(),
+                    );
+                    refuse_instrument_insert(&name, topology, &place).map_err(
+                        |error| match error {
+                            PluginEffectError::Refused(message) => message,
+                            PluginEffectError::Unavailable => {
+                                format!("VST3 effect '{name}' is unavailable")
+                            }
+                        },
+                    )?;
+                    if let Some(selection) = sidechain {
+                        selection.apply(instance.sidechain_input_count(), |index| {
+                            instance.set_sidechain_input_index(index);
+                        })?;
+                    }
+                    for (name, value) in controls {
+                        instance.set_param(&name, value);
+                    }
+                    Ok(())
+                },
             )
             .map_err(|error| {
                 PluginEffectError::Refused(format!("VST3 effect '{}': {error}", info.name))
             })?;
-            plugin_state::apply(&state, |bytes| instance.set_state_bytes(bytes))
-                .map_err(PluginEffectError::Refused)?;
-            refuse_instrument_insert(
-                &info.name,
-                oc_host::ports::BusTopology::new(instance.input_ports(), instance.output_ports()),
-                place,
-            )?;
-
-            if let Some(selection) = sidechain {
-                selection
-                    .apply(instance.sidechain_input_count(), |index| {
-                        instance.set_sidechain_input_index(index);
-                    })
-                    .map_err(PluginEffectError::Refused)?;
-            }
-            for (name, value) in params {
-                instance.set_param(name, *value);
-            }
-
+            // This stopped-frame probe invokes DSP. Keep it on the worker.
             instance
                 .prepare_restored_insert(resources.transport)
                 .map_err(|error| {

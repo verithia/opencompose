@@ -270,7 +270,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
         // project
         arguments::tool::<crate::agent_tools::clips::ClipOperation>(
-            "In a clip workspace, move a placement or make its clip unique. Use expected_revision and placement_id from project_get. Move takes track_id and start, make_unique takes name. Refresh target IDs after editing.",
+            "In a clip workspace, move, mute or unmute one placement or make its clip unique. Use expected_revision and placement_id from project_get. Move takes track_id and start, make_unique takes name, mute and unmute take no other action fields. Refresh target IDs after editing.",
         ),
         arguments::tool::<crate::agent_tools::project_query::GetArgs>(
             "Inspect revision, owners and track count. Clip projects expose authored.project, typed targets and authored.playback_gap. Read exact source with project_dsl.",
@@ -621,13 +621,13 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
         // saved conversations: one directory per project under ~/.opencompose
         arguments::tool::<crate::agent_tools::session::SessionsListArgs>(
-            "List saved AI conversations newest first, with title, turns, tokens and update time. Omit project to use the open project; all lists every project.",
+            "List saved conversations newest first. Omit project for the current workspace. Use all to list every workspace.",
         ),
         arguments::tool::<crate::agent_tools::session::SessionsNewArgs>(
-            "Start a saved AI conversation and make it the one this session autosaves into. parent forks that conversation.",
+            "Create a saved conversation and return its id. Supply parent to fork an existing conversation. Each saved HTTP call still needs session_id and project_path.",
         ),
         arguments::tool::<crate::agent_tools::session::SessionsLoadArgs>(
-            "Return a saved conversation's metadata and its wire messages, ready to replay. Loading makes it the autosave target.",
+            "Read a saved conversation's metadata and messages. Loading does not select a conversation for later requests.",
         ),
         arguments::tool::<crate::agent_tools::session::SessionsRenameArgs>(
             "Rename a saved AI conversation.",

@@ -686,3 +686,9 @@
     minmax(var(--effective-toolbar-height), auto)
     1fr;
 }
+
+.toolbar-lcd .tempo-input:read-only,
+.toolbar-lcd .time-sig-display[aria-disabled="true"] {
+  cursor: help;
+  color: var(--text-muted);
+}

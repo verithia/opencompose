@@ -19,8 +19,8 @@ project:
 - A saved project is keyed by its path key: the first 8 bytes of the SHA-256 of
   its canonical path, in hex. The edit history, the AI note and the recovery
   copies of one file share that key. When you rename or move the file with
-  **Move Project…**, its copies stay reachable. A file moved outside the app is
-  matched by the content SHA-256 recorded in its owner marker.
+  **Move Project…**, its copies stay reachable. On macOS, moving a file
+  outside the app leaves its recovery copies under the original path key.
 - A project that has never been saved is keyed by the app session. Two windows
   with unsaved documents therefore get separate directories, and neither can
   list, restore or prune the copies the other wrote.
@@ -105,7 +105,12 @@ apart.
 
 ## Orphaned directories
 
-Listing first sweeps the recovery root. A directory whose newest copy is older
+On macOS, listing recovery copies leaves other projects' marked directories
+alone. To check for missing projects, use **Scan** under **Preferences >
+Storage > Project data**. A directory without a marker can still expire after
+30 days. Startup defers that cleanup while a saved project is open.
+
+On other systems, listing sweeps the recovery root. A directory whose newest copy is older
 than 30 days is removed when its owner marker names a file that is gone, or a
 file that no longer matches the directory's identity or legacy path key. A
 directory without a marker, such as one left by a crashed session, is removed

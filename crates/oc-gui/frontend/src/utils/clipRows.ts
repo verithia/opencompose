@@ -11,6 +11,7 @@ export interface ClipRow {
 
 export interface ClipRowPlacement {
   clipId: number;
+  sourceLength?: number;
   shared: boolean;
   id: number;
   label: string;
@@ -42,6 +43,7 @@ type Position = BarBeat & {
 type Definition = {
   id: number;
   name: string;
+  authored_length?: Rational;
   color?: string | null;
   content: { Instrument: unknown } | { Sample: { sample: string } } | { Automation: { target: Address } };
 };
@@ -151,6 +153,7 @@ export function clipRows(project: Project, clock: ProjectClock): ClipRow[] {
       placements.push({
         id: placement.id,
         clipId: definition.id,
+        sourceLength: definition.authored_length ? definition.authored_length.num / definition.authored_length.den : undefined,
         shared: "Shared" in content,
         label: placement.name ?? definition.name,
         clipName: definition.name,

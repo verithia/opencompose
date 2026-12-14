@@ -51,11 +51,15 @@ Give each concurrent host a separate `OPENCOMPOSE_CONFIG_DIR`. This directory
 owns its configuration and private `agent.json` endpoint; it does not
 automatically inherit another profile's provider settings or credentials.
 `OPENCOMPOSE_AGENT_PORT=0` requests an available port, recorded in that endpoint.
-For a saved headless conversation, create a project file and call
-`sessions_new` with that file and a title. Send both `session_id` and the
-absolute `project_path` on each `POST /ai/complete` request and each `/call`
-envelope. Tool calls then use that conversation's ownership, including access
-to its attached audio references and saved renders. A `/ai/complete` or `/call`
+For a saved headless conversation, open the project and call `sessions_new`
+with a title. If the host has selected a workspace such as `songs` and opened
+`songs/set/song.ocp`, omit `project` from `sessions_new` to keep the conversation
+in `songs`. Passing the file explicitly creates the conversation in `songs/set`.
+To reuse a saved conversation, select its original workspace and open the
+exact project file. Send both `session_id` and the absolute `project_path`
+on each `POST /ai/complete` request and each `/call` envelope. Tool calls then
+use that conversation's ownership, including access to its attached audio
+references and saved renders. A `/ai/complete` or `/call`
 request's project transaction stays the client's own: an AI panel working in
 the same conversation cannot join, commit or recover it, and each committed
 edit is published to the window like any other external edit. The file must be
