@@ -266,45 +266,39 @@
   }
 }
 
-/* The clip ruler and shelf start immediately under the toolbar. Keep
-   the draggable corner inside that band, including at reduced zoom. */
-:root .clip-workspace > .brand-block {
-  height: var(--effective-toolbar-height);
-  padding: 0;
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
+/* The empty ruler gutter and toolbar form one continuous drag surface.
+   Only the caption exclusion is fixed in window pixels. The product mark
+   follows the user's scale like the track names immediately below it. */
+.clip-workspace {
+  --clip-ruler-height: 26px;
 }
-.clip-workspace .brand-name {
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1;
-  letter-spacing: 0;
-}
-
-/* Reserve the native controls at their window size. If the space beside
-   them is too narrow, wrap the entire lockup below the lights as one row. */
 :root[data-platform="macos"] .clip-workspace {
   --effective-toolbar-height: calc(var(--toolbar-height) / var(--ui-scale));
 }
-:root[data-platform="macos"] .clip-workspace > .brand-block {
-  flex-wrap: wrap;
-  align-content: center;
+.clip-workspace > .brand-block {
+  /* Use the actual toolbar grid row, which can grow at high zoom. */
+  grid-area: 1 / 1 / 2 / 2;
+  height: auto;
+  bottom: calc(-1 * var(--clip-ruler-height));
+  padding: 0 6px;
+  justify-content: center;
+  border-bottom: 1px solid var(--border);
 }
-:root[data-platform="macos"] .clip-workspace .brand-lights {
-  display: block;
-  flex: 0 0 calc(82px / var(--ui-scale));
-  height: var(--traffic-light-inset);
+.clip-workspace .brand-lockup { gap: 7px; }
+.clip-workspace .brand-name {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0;
 }
-:root[data-platform="macos"] .clip-workspace .brand-lockup {
-  flex: none;
-  gap: calc(4px / var(--ui-scale));
-  padding-inline: calc(3px / var(--ui-scale));
+.clip-workspace .app-logo { width: 32px; height: 32px; }
+
+@media (max-width: 900px) {
+  .clip-workspace .brand-name { font-size: 16px; }
+  .clip-workspace .app-logo { width: 28px; height: 28px; }
 }
-:root[data-platform="macos"] .clip-workspace .brand-name {
-  font-size: calc(12px / var(--ui-scale));
-}
-:root[data-platform="macos"] .clip-workspace .app-logo {
-  width: calc(18px / var(--ui-scale));
-  height: calc(18px / var(--ui-scale));
+
+/* A 420px overlay can reach the 176px corner at high interface scales.
+   Its tabs must stay below the draggable part of the ruler. */
+@media (max-width: 596px) {
+  .clip-workspace .right-sidebar { top: var(--clip-ruler-height); }
 }

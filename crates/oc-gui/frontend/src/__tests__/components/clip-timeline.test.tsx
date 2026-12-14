@@ -83,6 +83,19 @@ it("keeps empty rows, combined instruments and keyboard access to an overlapping
   expect(edits()).toEqual([]);
 });
 
+it("toggles Follow beside the zoom controls without editing or seeking", () => {
+  const root = render(() => <ClipTimeline />);
+  const follow = root.getByRole("button", { name: i18n.t("command.view.followPlayhead") });
+  expect(follow.closest(".timeline-zoom-center")).not.toBeNull();
+  expect(follow).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(follow);
+  expect(follow).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(follow);
+  expect(follow).toHaveAttribute("aria-pressed", "true");
+  expect(edits()).toEqual([]);
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "transport_seek")).toBe(false);
+});
+
 it("seeks on ruler release and on the keyboard, respecting a cancelled drag", async () => {
   const root = render(() => <ClipTimeline />);
   const ruler = root.getByRole("slider");
