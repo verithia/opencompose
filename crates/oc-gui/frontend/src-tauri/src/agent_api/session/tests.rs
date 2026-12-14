@@ -506,6 +506,78 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
 }
 
 #[test]
+fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let edit_base = || {
+        let inner = rig.state().lock_inner();
+        json!({"document_start":inner.document_start,"revision":inner.revision,
+            "content_epoch":inner.content_epoch,"save_epoch":inner.save_epoch})
+    };
+    let seed =
+        rig.send(json!({"action":"invoke","id":"seed","calls":[placement_move(&rig,"2:1")]}));
+    assert_eq!(seed["changed"], true, "{seed}");
+    let before = edit_base();
+    let source = rig.source();
+    let away = placement_move(&rig, "4:1");
+    let back = placement_move(&rig, "2:1");
+    let request =
+        json!({"action":"invoke","binding":rig.binding,"id":"inverse","calls":[away,back]});
+    let events = std::cell::RefCell::new(Vec::new());
+    let reply = rig
+        .client(
+            &|id, args, owner| rig.dispatch(id, args, owner),
+            &|_| true,
+            &|event| {
+                events.borrow_mut().push(event);
+                true
+            },
+        )
+        .handle(request.to_string().as_bytes());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["changed"], false);
+    assert_eq!(reply["ui_synced"], true);
+    assert_eq!(reply["revision"], before["revision"]);
+    assert_ne!(reply["content_epoch"], before["content_epoch"]);
+    assert_eq!(rig.source(), source);
+    assert_eq!(rig.state().lock_inner().undo.undo_entries().len(), 1);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), CLIPS);
+    let events = events.into_inner();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["replaces_document"], false);
+    let snap = &events[0]["snapshot"];
+    assert_eq!(snap["dsl_source"], source);
+    assert!(snap["transaction_id"].is_null());
+    let current = json!({"document_start":snap["document_start"], "revision":snap["revision"],
+        "content_epoch":snap["content_epoch"], "save_epoch":snap["save_epoch"]});
+    assert_eq!(current, edit_base());
+
+    // Neither a replay nor a genuine no-op needs a second refresh.
+    assert_eq!(rig.send(request), reply);
+    let noop =
+        rig.send(json!({"action":"invoke","id":"noop","calls":[placement_move(&rig, "2:1")]}));
+    assert_eq!(noop["ok"], true, "{noop}");
+    assert_eq!(noop["content_epoch"], reply["content_epoch"]);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1); // seed only
+
+    // A toolbar edit must still reject an old base and accept the refresh.
+    let apply = |mut request: Value| {
+        request["edit"] = json!({"kind":"tempo","tempo":137});
+        tauri::async_runtime::block_on(crate::commands::clip_clock(
+            serde_json::from_value(request).unwrap(),
+            rig.app.state::<AppState>(),
+        ))
+    };
+    assert!(matches!(
+        apply(before),
+        Err(crate::commands::ClipClockError::Stale)
+    ));
+    assert_eq!(apply(current).unwrap().revision, rig.revision());
+    assert_ne!(rig.source(), source);
+}
+
+#[test]
 fn batch_rolls_back_failed_edits_and_redo_and_notifies_once_on_success() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), false, None);
