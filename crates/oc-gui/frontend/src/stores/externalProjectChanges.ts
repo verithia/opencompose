@@ -1,7 +1,7 @@
 import { createComputed, createRoot, createSignal } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
-import { dialogOpen } from "../components/modalEscape";
+import { dialogOpen } from "./dialog";
 import { store } from "./project";
 import { log } from "./log";
 import { i18n } from "./i18n";
