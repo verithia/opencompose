@@ -164,3 +164,129 @@ fn vst2_group_cache_preflight_uses_original_alias_order_not_flattened_positions(
     assert!(audio.iter().any(|value| *value != 0.0));
     assert!(cache.master_buffer().is_some());
 }
+
+#[test]
+fn vst_instrument_state_same_metadata_refreshes_every_shared_output() {
+    fn execute(request: Vst2GroupRequest<'_>) -> Result<Vst2GroupOutput, String> {
+        assert_eq!(request.tracks.len(), 2);
+        let value = match request.plugin.state.as_deref() {
+            Some(b"first") => 0.0625,
+            Some(b"other") => -0.125,
+            _ => panic!("unexpected source state"),
+        };
+        Ok(Vst2GroupOutput {
+            buffers: vec![vec![value; request.total_frames * 2]; 2],
+            aux: Default::default(),
+            latency: 0,
+        })
+    }
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("voice.bin");
+    std::fs::write(&file, b"first").unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    let mut project = shared_project("C4");
+    // Keep the two shared outputs a proper subset for the retained-range test.
+    project.tracks.extend(
+        oc_dsl::parse("@project\n@track control | instrument: midi/out\n")
+            .unwrap()
+            .tracks,
+    );
+    project.presets[0].params.push((
+        "vst2_state_file".into(),
+        ParamValue::String("voice.bin".into()),
+    ));
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().to_owned()));
+    cache.set_vst2_tail_probe(|_| Ok(None));
+    cache.set_vst2_group_renderer(execute);
+    cache.capture_stems(true);
+    let first = cache
+        .render_full(
+            &project,
+            Path::new("unused.sf2"),
+            8_000,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+    assert!(cache.stems().is_some());
+    for track in 0..2 {
+        assert_eq!(cache.get_track_buffer(track).unwrap()[0], 0.0625);
+    }
+
+    let renders = cache.render_counters().source_renders;
+    let unchanged = cache
+        .render_range(
+            &project,
+            Path::new("unused.sf2"),
+            8_000,
+            &mut HashMap::new(),
+            RangeRenderRequest {
+                start_sample: 0,
+                end_sample: first.len() as u64 / 2,
+                tracks: None,
+                stems: true,
+            },
+        )
+        .unwrap();
+    assert!(unchanged.cache_hit);
+    assert_eq!(cache.render_counters().source_renders, renders);
+    assert_eq!(first, unchanged.audio);
+
+    std::fs::write(&file, b"other").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+    assert!(cache.stems().is_none());
+    assert!(cache.take_stems().is_none());
+    let second = cache
+        .render_range(
+            &project,
+            Path::new("unused.sf2"),
+            8_000,
+            &mut HashMap::new(),
+            RangeRenderRequest {
+                start_sample: 0,
+                end_sample: first.len() as u64 / 2,
+                tracks: None,
+                stems: true,
+            },
+        )
+        .unwrap();
+    assert!(!second.cache_hit);
+    assert!(first != second.audio);
+    assert!(cache.stems().is_some());
+    for track in 0..2 {
+        assert_eq!(cache.get_track_buffer(track).unwrap()[0], -0.125);
+    }
+
+    // Subset reuse would cut the old post-FX snapshots without a tail query.
+    std::fs::write(&file, b"first").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+    let subset = cache
+        .render_range(
+            &project,
+            Path::new("unused.sf2"),
+            8_000,
+            &mut HashMap::new(),
+            RangeRenderRequest {
+                start_sample: 0,
+                end_sample: first.len() as u64 / 2,
+                tracks: Some(vec![0, 1]),
+                stems: false,
+            },
+        )
+        .unwrap();
+    assert!(!subset.cache_hit);
+    assert!(cache.is_dirty());
+    assert!(subset.audio == first);
+}

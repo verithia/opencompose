@@ -676,6 +676,26 @@ isolates the placement. Select **Add to all** to edit every use of the clip.
 Undo reverses the addition and any isolation together. Only successful choices
 move to the top of their section.
 
+### Route a clip instrument to a bus
+
+Select an instrument and its **Audio output** in the clip editor. Check the
+edit scope before changing a shared clip. **This occurrence** makes an
+independent copy when other placements share the clip. Finish or cancel a
+note edit before changing a route. While a route is being saved, you can
+select other notes and inspect instruments.
+
+- Click a destination to replace it and keep the send settings. Use **+**
+  beside **Routes** or press **Shift+B** in the editor to add another path.
+  Parallel sends can raise the level. Removing the last send with **×**
+  disconnects the output.
+- Type a bus name and use the arrow keys and **Enter** to connect. **Escape**
+  closes the picker. If the project uses control links, edit connections to
+  existing buses in the project source so the full graph can be checked.
+- Choose **+ Bus** to create a project bus that feeds Master. If the output
+  uses its default Master connection, creation replaces that path by default.
+  Confirm the connection mode before choosing **Create and connect**. One
+  undo reverses creation, connection and any clip isolation together.
+
 ## First launch and appearance
 
 Until you choose otherwise, OpenCompose follows the system light or dark

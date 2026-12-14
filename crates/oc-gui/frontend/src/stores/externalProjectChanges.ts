@@ -1,6 +1,7 @@
 import { createComputed, createRoot, createSignal } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
+import { dialogOpen } from "../components/modalEscape";
 import { store } from "./project";
 import { log } from "./log";
 import { i18n } from "./i18n";
@@ -144,6 +145,17 @@ export interface ExternalProjectChange {
   replaces_document: boolean;
 }
 
+function newerPublication(next: ProjectSnapshot, queued: ProjectSnapshot): boolean {
+  if (next.revision !== queued.revision) return next.revision > queued.revision;
+  if ((next.save_epoch ?? 0) !== (queued.save_epoch ?? 0))
+    return (next.save_epoch ?? 0) > (queued.save_epoch ?? 0);
+  // An inverse can advance the next edit base without a new revision or save.
+  return !!next.authored && !!queued.authored && next.transaction_id == null &&
+    validStamp(next) && validStamp(queued) && next.document_start === queued.document_start &&
+    next.file_path === queued.file_path && next.dsl_source === queued.dsl_source &&
+    next.content_epoch > queued.content_epoch;
+}
+
 /** External tool edits already own their backend history entry. */
 export function mountExternalProjectChanges(startupReady: Promise<unknown>): () => void {
   // Save As changes the backend project lock without replacing the open
@@ -170,9 +182,7 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
   void listen<ExternalProjectChange>("agent_project_changed", ({ payload }) => {
     if (!alive) return;
     if (ready) store.applyExternalSnapshot(payload.snapshot, payload.replaces_document);
-    else if (!pending || payload.snapshot.revision > pending.snapshot.revision ||
-      (payload.snapshot.revision === pending.snapshot.revision &&
-        (payload.snapshot.save_epoch ?? 0) > (pending.snapshot.save_epoch ?? 0))) {
+    else if (!pending || newerPublication(payload.snapshot, pending.snapshot)) {
       pending = {
         ...payload,
         replaces_document: payload.replaces_document || !!pending?.replaces_document
@@ -189,7 +199,7 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
       if (alive) setTerminalAttached(payload);
     }),
     listen<Check>("terminal_edit_check", ({ payload }) => {
-      if (alive) void answer(payload, ready);
+      if (alive) void answer(payload, ready && !dialogOpen());
     }),
   ];
   for (const listener of terminal) void listener.catch(error => log.warn("project", String(error)));

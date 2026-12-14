@@ -132,6 +132,16 @@ export const clipClock = (request: {
   document_start: number; revision: number; content_epoch: number; save_epoch: number; edit: ClockEdit;
 }) => invoke<ProjectSnapshot>("clip_clock", { request });
 
+export type BusTarget = { kind: "master" } | { kind: "bus"; bus_id: number } | { kind: "new_bus"; name: string };
+export type OutputAction = { kind: "add"; to: BusTarget } | { kind: "retarget"; index: number; to: BusTarget }
+  | { kind: "remove"; index: number };
+export type OutputEdit = {
+  placement_id: number; clip_id: number; instrument_id: number; output_id?: number; scope: ClipScope; action: OutputAction;
+};
+
+export const editOutput = (base: ClipBase, request: OutputEdit) =>
+  invoke<ProjectSnapshot>("clip_edit_output", { request: { base, ...request } });
+
 type ClipNoteKey = { pitch: number } | { pad: string };
 export type ClipNoteUpdate = { pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number };
 export type ClipNoteChange =

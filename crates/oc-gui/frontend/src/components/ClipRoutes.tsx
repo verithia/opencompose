@@ -1,0 +1,309 @@
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
+import { Portal } from "solid-js/web";
+import { terminalEditing } from "../stores/externalProjectChanges";
+import { i18n } from "../stores/i18n";
+import { resolveBinding } from "../stores/keymap";
+import { store } from "../stores/project";
+import type { BusTarget, ClipScope, OutputAction } from "../stores/projectApi";
+import { destination, level, port } from "../utils/clipInfo";
+import { outputEffects, portKey, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
+import { routeChoices, sends, type RouteProject } from "../utils/clipRouteGraph";
+import type { ClipRowPlacement } from "../utils/clipRows";
+import { useDialogFocus } from "./dialogFocus";
+import { dialogOpen, useTopmostEscape } from "./modalEscape";
+import "./InstrumentPicker.css";
+import "./ClipRoutes.css";
+
+const t = i18n.t;
+const pan = (value: number) => t("routing.pan") + " " + Number(value.toFixed(3));
+function sendText(send: Send) {
+  const tap = t(send.tap === "pre" ? "routing.pre" : send.tap === "pre_fx" ? "clipEditor.preFx" : "routing.post");
+  return [send.name, destination(send.destination), send.scope?.kind === "placement" ? send.scope.name : "",
+    level(send.level), send.pan != null ? pan(send.pan) : "", tap].filter(Boolean).join(" · ");
+}
+
+type Props = { placement: ClipRowPlacement; part: Part; output: Output; preset?: Preset; scope: ClipScope; uses: number; noteEditing: boolean };
+const stamp = () => ({ generation: store.documentIdentity().generation, revision: store.documentRevision(), path: store.filePath() });
+type Intent = ReturnType<typeof stamp> & { index?: number; scope: ClipScope };
+const pending = store.routePending;
+
+export function ClipRoutes(props: Props) {
+  const source = store.authored()!;
+  const placement = props.placement;
+  const output = props.output;
+  const part = props.part.name;
+  const current = sends(output.mix);
+  const label = () => [placement.clipName, part, port(output.selector)].join(" / ");
+  const [intent, setIntent] = createSignal<Intent>();
+  const [error, setError] = createSignal("");
+  let mix!: HTMLDivElement;
+  let live = true;
+  onCleanup(() => { live = false; });
+  const same = () => store.authored() === source && !store.documentLoadPending && !store.dslDraft() && !store.loading();
+  const currentIntent = (target: Intent) => same() && target.scope === props.scope && target.path === store.filePath()
+    && target.revision === store.documentRevision() && target.generation === store.documentIdentity().generation;
+  const blocked = () => terminalEditing() || !live || props.noteEditing || !same() || store.selectedPlacementId() !== placement.id || pending();
+  const close = () => { setIntent(undefined); setError(""); };
+  createEffect(() => {
+    const target = intent();
+    if (target && (props.noteEditing || !currentIntent(target))) close();
+  });
+  function open(opener?: HTMLButtonElement, index?: number) {
+    if (blocked() || dialogOpen()) return;
+    opener?.focus({ preventScroll: true });
+    setError("");
+    setIntent({ ...stamp(), index, scope: props.scope });
+  }
+  const shortcut = createMemo(() => resolveBinding({ key: "b", shift: true, mod: false, alt: false }) ? undefined : "Shift+B");
+  onMount(() => {
+    const editor = mix.closest<HTMLElement>(".clip-editor")!;
+    function key(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.metaKey || event.ctrlKey ||
+        event.altKey || !event.shiftKey || event.key.toLowerCase() !== "b" || !shortcut() || dialogOpen() || blocked()) return;
+      if (!(event.target instanceof HTMLElement) || event.target.closest("input, textarea, select, [contenteditable]")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      open();
+    }
+    editor.addEventListener("keydown", key);
+    onCleanup(() => editor.removeEventListener("keydown", key));
+  });
+  async function change(action: OutputAction) {
+    if (blocked()) return;
+    const editor = mix.closest<HTMLElement>(".clip-editor");
+    const { generation, revision, path } = stamp();
+    const sourceLabel = label();
+    setError("");
+    try {
+      const ok = await store.editOutput(revision, { placement_id: placement.id, clip_id: placement.clipId,
+        instrument_id: output.instrument, output_id: output.id, scope: props.scope, action });
+      if (!ok) {
+        if (live && same()) setError(t("dsl.stale"));
+        return;
+      }
+      if (live) close();
+      // Publication replaces the dialog and its opener. Restore focus only
+      // when the operator is still in the same document, occurrence and port.
+      const pick = store.selectedClipPart();
+      if (!editor?.isConnected || document.activeElement !== document.body || store.filePath() !== path ||
+        store.documentIdentity().generation !== generation || store.selectedPlacementId() !== placement.id ||
+        pick?.name !== part || pick.output !== portKey(output.selector)) return;
+      const selector = action.kind === "retarget" ? '[data-route="' + action.index + '"]' : "[data-add-route]";
+      editor.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+      if (document.activeElement === document.body) editor.focus({ preventScroll: true });
+    } catch (cause) {
+      if (!same() || store.filePath() !== path || store.documentIdentity().generation !== generation) return;
+      const issue = cause as { code?: string; message?: string };
+      const message = issue?.code === "clip.duplicate" ? t("clipEditor.duplicateBus")
+        : issue?.code === "clip.bus_name" ? t("clipEditor.busNameError") : issue?.message ?? String(cause);
+      if (live) setError(message);
+      else store.setError(sourceLabel + " · " + message);
+    }
+  }
+  return <div ref={mix} class="ce-mix">
+    <Show when={output.mix.pan != null}><div>{pan(output.mix.pan!)}</div></Show>
+    <strong>{t("clip.info.effects")}</strong>
+    <div>{outputEffects(props.preset, output.selector).join(" → ") || t("effects.empty")}</div>
+    <div class="cr-heading">
+      <strong>{t("clipEditor.routes")}</strong>
+      <button type="button" data-add-route="" aria-keyshortcuts={shortcut()} aria-label={t("mixer.addSendTarget", { name: label() })}
+        title={[t("mixer.addSendTarget", { name: label() }), shortcut()].filter(Boolean).join(" · ")}
+        disabled={blocked()} onClick={e => open(e.currentTarget)}>+</button>
+    </div>
+    <Show when={props.noteEditing}><small role="status">{t("clipEditor.finishNote")}</small></Show>
+    <For each={current} fallback={<div>{t("clipEditor.disconnected")}</div>}>{(send, at) => {
+      const name = () => [send.name, destination(send.destination), send.scope?.kind === "placement" && send.scope.name].filter(Boolean).join(" · ");
+      return <div class="cr-send">
+        <button type="button" data-route={at()} aria-label={t("routing.targetLabel") + " · " + name()}
+          title={sendText(send)} aria-description={sendText(send)} disabled={blocked() || send.scope?.kind === "placement"}
+          onClick={e => open(e.currentTarget, at())}>{sendText(send)}</button>
+        <button type="button" aria-label={t("mixer.removeSend", { target: name() })} disabled={blocked()}
+          onClick={() => void change({ kind: "remove", index: at() })}>×</button>
+      </div>;
+    }}</For>
+    <Show when={!intent() && error()}><p role="alert">{error()}</p></Show>
+    <Show when={intent()} keyed>{selection =>
+      <RoutePicker {...props} project={source.project as RouteProject} label={label()} active={current} intent={selection}
+        error={error()} close={close} clearError={() => setError("")} choose={(to, index) => {
+          if (intent() !== selection || !currentIntent(selection) ||
+            (selection.index != null && selection.index !== index)) return;
+          void change(index == null ? { kind: "add", to } : { kind: "retarget", index, to });
+        }} />
+    }</Show>
+  </div>;
+}
+
+type PickerProps = Props & {
+  project: RouteProject; label: string; active: Send[]; intent: Intent; error: string;
+  close: () => void; clearError: () => void; choose: (to: BusTarget, index?: number) => void;
+};
+
+function pickerNavigation(event: KeyboardEvent) {
+  return !event.defaultPrevented && !event.isComposing && !event.metaKey && !event.ctrlKey &&
+    !event.altKey && !event.shiftKey && !(event.key === "Enter" && event.repeat);
+}
+
+function RoutePicker(props: PickerProps) {
+  const id = createUniqueId();
+  const [query, setQuery] = createSignal("");
+  const [index, setIndex] = createSignal(0);
+  const [creating, setCreating] = createSignal(false);
+  let root!: HTMLDivElement;
+  function cancelCreate() {
+    props.clearError();
+    setCreating(false);
+    root.querySelector<HTMLInputElement>('input[type="search"]')?.focus({ preventScroll: true });
+  }
+  const active = useTopmostEscape(() => creating() ? cancelCreate() : props.close(), () => !pending());
+  useDialogFocus(() => root, active);
+  const choices = createMemo(() => routeChoices(props.project, store.authoredRows(), props.active,
+    { clip: props.placement.clipName, instrument: props.part.name, port: props.output.selector }));
+  const matches = createMemo(() => {
+    const search = query().trim().toLocaleLowerCase();
+    if (!search) return choices();
+    const terms = search.split(/\s+/);
+    const labels = [], literal = [], direct = [], paths = [];
+    for (const choice of choices()) {
+      const name = choice.name.toLocaleLowerCase();
+      if (name === search) labels.push(choice);
+      else if (choice.bus?.toLocaleLowerCase() === search) literal.push(choice);
+      else if (terms.every(term => name.includes(term))) direct.push(choice);
+      else {
+        const path = name + " " + choice.context.toLocaleLowerCase();
+        if (terms.every(term => path.includes(term))) paths.push(choice);
+      }
+    }
+    return labels.concat(literal, direct, paths);
+  });
+  function choose(at: number) {
+    if (active() && !pending() && !creating() && matches()[at]) props.choose(matches()[at].to, props.intent.index);
+  }
+  function keydown(event: KeyboardEvent) {
+    const length = matches().length;
+    if (!active() || !pickerNavigation(event) || pending() || !length) return;
+    const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    if (step) setIndex((index() + step + length) % length);
+    else if (event.key === "PageUp" || event.key === "PageDown") setIndex(event.key === "PageUp" ? 0 : length - 1);
+    else if (event.key === "Enter") choose(index());
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    document.getElementById(id + "-" + index())?.scrollIntoView?.({ block: "nearest" });
+  }
+  const scopeLabel = () => props.intent.scope === "linked"
+    ? props.uses > 1 ? t("clipEditor.linked", { n: props.uses }) : t("clipEditor.linkedOne")
+    : props.uses > 1 ? t("clipEditor.singleOf", { n: props.uses }) : t("clipEditor.single");
+  const heading = () => props.intent.index == null ? t("mixer.addSendTarget", { name: props.label })
+    : t("routing.targetLabel") + " · " + sendText(props.active[props.intent.index]);
+  return <Portal>
+    <div class="ce-backdrop" onPointerDown={e => {
+      if (active() && !pending() && e.target === e.currentTarget) { e.preventDefault(); props.close(); }
+    }}>
+      <div ref={root} class="ce-dialog cr-picker" role="dialog" aria-modal="true" aria-label={creating() ? t("routing.createBus") : heading()}
+        aria-busy={pending()} aria-describedby={id + "-scope"} tabIndex={-1}>
+        <Show when={!creating()} fallback={<NewBus {...props} initial={query()} scopeId={id + "-scope"} scopeLabel={scopeLabel()} cancel={cancelCreate}
+          create={(name, index) => {
+            if (active() && creating() && !pending()) props.choose({ kind: "new_bus", name }, index);
+          }} />}>
+          <header>
+            <input type="search" role="combobox" value={query()} aria-expanded="true" aria-controls={id}
+              aria-activedescendant={matches().length ? id + "-" + index() : undefined}
+              aria-label={t("routing.targetLabel")} placeholder={t("plugin.searchPlaceholder")} readOnly={pending()}
+              onInput={e => { setQuery(e.currentTarget.value); setIndex(0); props.clearError(); }} onKeyDown={keydown} />
+            <button type="button" aria-label={t("routing.createBus")} disabled={pending()}
+              onClick={() => { props.clearError(); setCreating(true); }}>{t("routing.addBusButton")}</button>
+            <button type="button" disabled={pending()} aria-label={t("preferences.close")} onClick={props.close}>×</button>
+          </header>
+          <p><strong>{heading()}</strong> · <span id={id + "-scope"}>{scopeLabel()}</span></p>
+          <div class="cr-paths">
+            <For each={props.active} fallback={<span>{t("clipEditor.disconnected")}</span>}>
+              {(send, at) => <div classList={{ "cr-current": props.intent.index === at() }}>→ {sendText(send)}</div>}
+            </For>
+          </div>
+          <Show when={props.project.controls?.links.length}><p>{t("clipEditor.controlRoutes")}</p></Show>
+          <div class="ce-results" id={id} role="listbox" aria-label={t("routing.targetLabel")}>
+            <For each={matches()} fallback={<p>{t("sample.noResults")}</p>}>{(choice, at) =>
+              <button type="button" role="option" tabIndex={-1} id={id + "-" + at()} aria-selected={at() === index()}
+                aria-label={choice.name + " · " + choice.context} disabled={pending()} title={choice.name + "\n" + choice.context}
+                onPointerMove={() => setIndex(at())} onClick={() => choose(at())}>
+                <strong>{choice.name}</strong><small>{choice.context}</small>
+              </button>
+            }</For>
+          </div>
+          <Show when={props.error}><p role="alert">{props.error}</p></Show>
+          <footer>
+            <Show when={props.intent.index == null && props.active.length > 0}><span>{t("clipEditor.parallelHint")}</span></Show>
+            <span>{t("palette.hint")}</span>
+          </footer>
+        </Show>
+      </div>
+    </div>
+  </Portal>;
+}
+
+function NewBus(props: PickerProps & {
+  initial: string; scopeId: string; scopeLabel: string; cancel: () => void; create: (name: string, index?: number) => void;
+}) {
+  const [draft, setDraft] = createSignal(props.initial);
+  const implicit = !props.output.mix.routes || props.output.mix.routes === "Omitted";
+  // An unconfigured output already feeds Master. Replace that path by
+  // default so a first bus does not double the signal at the final mix.
+  const [mode, setMode] = createSignal(props.intent.index ?? (implicit ? 0 : -1));
+  const name = () => draft().trim();
+  const issue = createMemo(() => {
+    if (!draft()) return "";
+    if (!name() || name() === "master" || Array.from(draft()).some(ch => {
+      const code = ch.charCodeAt(0);
+      return code < 32 || (code >= 127 && code < 160);
+    })) return t("clipEditor.busNameError");
+    const buses = props.project.buses;
+    return buses.some(bus => bus.name === name()) ? t("clipEditor.duplicateBus") : "";
+  });
+  const replace = (send: Send) => t("clipEditor.replaceSend", { name: sendText(send) });
+  const blocked = () => pending() || !name() || !!issue() ||
+    (mode() >= 0 && (!props.active[mode()] || props.active[mode()].scope?.kind === "placement"));
+  let field!: HTMLInputElement;
+  onMount(() => {
+    field.focus();
+    field.select();
+  });
+  function submit() {
+    if (!field.isConnected || blocked()) return;
+    field.focus({ preventScroll: true });
+    props.create(name(), mode() < 0 ? undefined : mode());
+  }
+  return <div class="cr-new-bus">
+    <strong>{props.label} · <span id={props.scopeId}>{props.scopeLabel}</span></strong>
+    <span>{t("clipEditor.projectBus")} → {destination("Master")}</span>
+    <label>{t("routing.newBusName")}
+      <input type="text" ref={field} value={draft()} aria-invalid={!!issue()} readOnly={pending()}
+        onInput={e => { setDraft(e.currentTarget.value); props.clearError(); }} onKeyDown={e => {
+          if (e.key !== "Enter" || !pickerNavigation(e)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          submit();
+        }} />
+    </label>
+    <Show when={props.intent.index == null} fallback={<span>{replace(props.active[props.intent.index!])}</span>}>
+      <Show when={props.active.length > 0}>
+        <label>{t("routing.connection")}
+          <select aria-label={t("routing.connection")} disabled={pending()}
+            onChange={e => { setMode(Number(e.currentTarget.value)); props.clearError(); }}>
+            <option value="-1" selected={mode() < 0}>{t("clipEditor.parallelSend")}</option>
+            <For each={props.active}>{(send, at) =>
+              <Show when={send.scope?.kind !== "placement"}>
+                <option value={at()} selected={mode() === at()}>{replace(send)}</option>
+              </Show>
+            }</For>
+          </select>
+        </label>
+        <Show when={mode() < 0}><span>{t("clipEditor.parallelHint")}</span></Show>
+      </Show>
+    </Show>
+    <Show when={issue() || props.error}>{error => <p role="alert">{error()}</p>}</Show>
+    <div>
+      <button type="button" disabled={pending()} onClick={props.cancel}>{t("routing.cancel")}</button>
+      <button type="button" disabled={blocked()} onClick={submit}>{t("clipEditor.connectBus")}</button>
+    </div>
+  </div>;
+}

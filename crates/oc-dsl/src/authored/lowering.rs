@@ -262,6 +262,24 @@ impl Project {
     }
 }
 
+// Both scheduling and state chase must walk the same sequential cursor,
+// including rests, fixed steps and events outside the retained window.
+fn event_time(
+    clock: &Clock,
+    origin: Rational,
+    step: StepMode,
+    cursor: &mut Rational,
+    event: &InstrumentEvent,
+) -> Result<(Rational, Option<Rational>)> {
+    let start = match &event.position {
+        Some(pos) => clock.local(origin, pos)?,
+        None => *cursor,
+    };
+    let end = event.duration().map(|q| start.checked_add(q)).transpose()?;
+    *cursor = super::resolve::advance(step, start, end.unwrap_or(start))?;
+    Ok((start, end))
+}
+
 impl<'a> Instance<'a> {
     fn append(
         &mut self,
@@ -274,12 +292,7 @@ impl<'a> Instance<'a> {
         let mut cursor = w.origin;
         budget.charge(self.instrument.events.len())?;
         for event in &self.instrument.events {
-            let start = match &event.position {
-                Some(pos) => clock.local(w.origin, pos)?,
-                None => cursor,
-            };
-            let end = event.duration().map(|q| start.checked_add(q)).transpose()?;
-            cursor = super::resolve::advance(step, start, end.unwrap_or(start))?;
+            let (start, end) = event_time(clock, w.origin, step, &mut cursor, event)?;
             if matches!(event.kind, EventKind::Rest { .. })
                 || start >= w.end
                 || end.map_or(start < w.start, |q| q <= w.start)
@@ -307,6 +320,7 @@ pub mod contributions;
 mod ownership;
 mod patch;
 mod score_adapter;
+mod sustain;
 
 mod mixer;
 
