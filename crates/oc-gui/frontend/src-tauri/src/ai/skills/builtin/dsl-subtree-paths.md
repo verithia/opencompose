@@ -13,10 +13,8 @@ Filter `placements` by track ID, `instruments` and `points` by clip ID, or `even
 Read `automation` for point owners. Inspect `outputs` and `routes` by instrument, sample clip or bus ID.
 Join extra ports to routes by `output_id`. Extract `clip:<clip_id>` for exact sibling output declarations. Labels may be shortened.
 For an oversized row, extract the exact owner. An empty request returns the full snapshot and can be very large.
-In a score project, use exact names or zero-based track indices, for example
-`track:bass`, `track:0.mix`, `bus:room` or `project.properties`. Validate the score text at that path.
-Only a full clip snapshot has `authored.project`. Use its IDs for the clip paths and operations below.
-Use the returned IDs even when several items share a display name.
+For a score project use exact names or zero-based indices such as `track:bass`, `track:0.mix`, `bus:room` or `project.properties`.
+Use IDs from clip pages or the full snapshot’s `authored.project`, even when names match.
 
 For `Unknown path segment:`, `Unsupported replace path` or `Invalid track child for replace`, check the workspace. Score paths use a different grammar. Refresh IDs and extract before retrying.
 
@@ -30,11 +28,9 @@ For `Unknown path segment:`, `Unsupported replace path` or `Invalid track child 
 
 ## Change one use
 Pass `expected_revision`, `expected_content_epoch` and `placement_id` from the latest inspection to `clip_operation`. The epoch advances for provisional edits too.
-For a later entrance, choose `action: "move"` with destination `track_id` and `start`.
-Moving the row assignment preserves the routing.
-To silence only one placement, call `clip_operation` with `action: "mute"`, its
-`placement_id` and the current revision guard. Use `"unmute"` to clear the flag.
-Keep the shared definition and its other uses intact. A muted track still blocks output.
+Choose `action: "move"` with destination `track_id` and `start`. Moving the row assignment preserves the routing.
+Use `action: "mute"` or `"unmute"` for one placement, including its repeats. Other uses stay intact.
+A muted track still blocks output.
 For different notes on the second use, choose `action: "make_unique"` and a fresh `name`.
 Read the IDs again and edit the copied definition. Check the first use as a control.
 A copied clip can still reference the same preset. A repeated placement plays the same music each pass.
