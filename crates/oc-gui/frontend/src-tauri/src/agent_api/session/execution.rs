@@ -400,7 +400,12 @@ impl Client<'_> {
                 warning = Some(Error::SaveFailed);
             }
         }
-        let notification = changed
+        // A clip batch can return to its original text and IDs with a new
+        // epoch. The desktop still needs the committed base for its next edit.
+        // No save, undo entry or activity record belongs to this refresh.
+        let refresh_base =
+            edit && !self.host.standalone() && inner.authored.is_some() && epoch != version.epoch;
+        let notification = (changed || refresh_base)
             .then(|| {
                 super::super::external_project_notification(&inner, first.name(), &owner, &result)
             })

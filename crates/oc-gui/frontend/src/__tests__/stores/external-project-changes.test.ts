@@ -282,6 +282,63 @@ describe("external project synchronization", () => {
     });
   });
 
+  it("refreshes only the clip edit base after an external inverse at the same revision", async () => {
+    const base = { ...snapshot(10), document_start: 8, save_epoch: 2, content_epoch: 4,
+      authored: { project: { buses: [], tracks: [{ id: 5, name: "Keys", placements: [{ id: 7 }] }] },
+        playback_gap: null } };
+    invokeMock.mockResolvedValueOnce(base);
+    await store.initProject();
+    await mount();
+    const before = store.clockTarget();
+    expect(before.content_epoch).toBe(4);
+    const generation = store.documentIdentity().generation;
+    invokeMock.mockClear();
+    // The operator can type after terminal_edit_check but before publication.
+    store.editDraft("unfinished");
+    const next = { ...base, content_epoch: 6 };
+    emit({ snapshot: next, replaces_document: false });
+    expect(store.dslDraft()?.source).toBe("unfinished");
+    expect(store.staleDraft()).toBe(false);
+    store.editDraft(store.dslSource());
+    expect(store.selectedPlacementId()).toBe(7);
+    expect(store.documentIdentity().generation).toBe(generation);
+    expect(store.projectRevision).toBe(10);
+    expect(store.dirty()).toBe(false);
+    expect(calls("get_undo_state")).toHaveLength(0);
+    expect(store.clockTarget().content_epoch).toBe(6);
+
+    for (const invalid of [
+      base, next, { ...next, content_epoch: 7, document_start: 9 },
+      { ...next, content_epoch: 7, save_epoch: -1 }, { ...next, content_epoch: 7, transaction_id: 1 },
+      { ...next, content_epoch: 7, dsl_source: "different" },
+      { ...next, content_epoch: 7, file_path: "/music/other.ocp" },
+    ]) expect(store.applyExternalSnapshot(invalid)).toBe(false);
+
+    // Even a local no-op completed before the inverse can arrive late.
+    store.applyPreviewSnapshot(base);
+    await store.setTempo(137, before);
+    expect(calls("clip_clock")).toHaveLength(0);
+    invokeMock.mockResolvedValueOnce({ ...next, revision: 11, content_epoch: 7 });
+    await store.setTempo(137);
+    expect(calls("clip_clock")[0][1]).toMatchObject({
+      request: { document_start: 8, revision: 10, content_epoch: 6, save_epoch: 2 },
+    });
+  });
+
+  it.each(["/music/current.ocp", "/music/copy.ocp"])("keeps a newer save to %s when the inverse arrives late", async path => {
+    const base = { ...snapshot(10), document_start: 8, save_epoch: 2, content_epoch: 4, dirty: true,
+      authored: { project: { buses: [], tracks: [] }, playback_gap: null } };
+    invokeMock.mockResolvedValueOnce(base);
+    await store.initProject();
+    await mount();
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile(path), revision: 10, save_epoch: 3 });
+    expect(await store.saveFile(path)).toBe(true);
+    emit({ snapshot: { ...base, content_epoch: 6 }, replaces_document: false });
+    expect(store.clockTarget()).toMatchObject({ document_start: 8, revision: 10, save_epoch: 3, content_epoch: 6 });
+    expect(store.filePath()).toBe(path);
+    expect(store.dirty()).toBe(false);
+  });
+
   it("ignores stale and duplicate snapshots from the same document", async () => {
     await mount();
     emit({ snapshot: snapshot(11, "Newest"), replaces_document: false });
