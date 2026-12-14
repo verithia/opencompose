@@ -72,11 +72,16 @@ pub(crate) fn flush_checked(
     expected: Option<&str>,
 ) -> Result<Option<usize>, String> {
     let publication = snapshot_for_publish(inner)?;
-    let published = publish_captured(publication, expected)?;
-    if let Some(published) = &published {
-        inner.record_written(&published.path, published.sha256.clone());
+    let Some(published) = publish_captured(publication, expected)? else {
+        return Ok(None);
+    };
+    inner.record_written(&published.path, published.sha256.clone());
+    if inner.authored.is_some() {
+        inner
+            .saved_clip
+            .replace(published.sha256.map(|hash| (published.path, hash)));
     }
-    Ok(published.and_then(|published| published.bytes))
+    Ok(published.bytes)
 }
 
 /// Publish a dirty project before the process leaves. The window-close path and
@@ -87,16 +92,30 @@ pub(crate) fn flush_checked(
 /// the 20 Hz transport poll never wait for the disk.
 pub fn flush_state(state: &AppState) -> Result<Option<usize>, String> {
     let publication = {
-        let inner = state.lock_inner();
-        snapshot_for_publish(&inner)
-    }?;
-    let published = publish_captured(publication, None)?;
-    if let Some(published) = &published {
-        // The marker is written under the document lock the history owns.
         let mut inner = state.lock_inner();
-        inner.record_written(&published.path, published.sha256.clone());
-    }
-    Ok(published.and_then(|published| published.bytes))
+        let Some(publication) = snapshot_for_publish(&inner)? else {
+            return Ok(None);
+        };
+        inner.saved_clip.start_write();
+        publication
+    };
+    let result = publish_captured(Some(publication), None);
+    let mut inner = state.lock_inner();
+    let file = match result {
+        Ok(Some(published)) => published,
+        other => {
+            inner.saved_clip.finish_write(None);
+            return other.map(|_| None);
+        }
+    };
+    // Use the captured fingerprint even if a newer edit arrived during the write.
+    inner.record_written(&file.path, file.sha256.clone());
+    let saved = file
+        .sha256
+        .filter(|_| inner.authored.is_some())
+        .map(|hash| (file.path, hash));
+    inner.saved_clip.finish_write(saved);
+    Ok(file.bytes)
 }
 
 /// Publish the exact revision a tool committed. In particular a late save

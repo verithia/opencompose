@@ -843,10 +843,20 @@ impl AppStateInner {
     /// bridges the two, so every older entry still undoes onto the document
     /// it was recorded against.
     pub(crate) fn attach_history(&mut self) {
+        self.saved_clip.replace(None);
         let Some(path) = self.file_path.clone() else {
             return;
         };
         let file_sha = crate::project_data::content_sha256(&path);
+        // The source may have been read before an overlapping save. Only
+        // trust the installed text when the file fingerprint still agrees.
+        if self.authored.is_some()
+            && file_sha.is_some()
+            && file_sha == crate::project_data::content_sha256_bytes(self.dsl_source.as_bytes())
+        {
+            self.saved_clip
+                .replace(file_sha.clone().map(|hash| (path.clone(), hash)));
+        }
         let dir = journal::dir_for(&path);
         let has_history = match journal::recover_owner(&dir) {
             Ok(present) => present,

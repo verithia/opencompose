@@ -1334,6 +1334,8 @@ mod tests {
         assert_eq!(inner.undo.applied_level(), 1);
         inner.undo_step().unwrap();
         assert_eq!(inner.dsl_source, source);
+        assert!(!inner.dirty);
+        assert!(request.path.exists());
         drop(inner);
 
         // Undo restores the original bytes under a distinct revision.
@@ -1342,6 +1344,8 @@ mod tests {
         assert_eq!(inner.undo.applied_level(), 0);
         inner.redo_step().unwrap();
         assert_eq!(inner.dsl_source, recovered);
+        assert!(inner.dirty);
+        assert!(request.path.exists());
         assert_eq!(std::fs::read_to_string(path).unwrap(), source);
     }
 

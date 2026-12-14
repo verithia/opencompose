@@ -15,6 +15,7 @@ use oc_dsl::{
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -27,6 +28,66 @@ pub struct ClipDocument {
     /// None means the engine can attempt preparation. Resource loading and
     /// rendering are separate checks and can still fail.
     pub playback_gap: Option<PlaybackGap>,
+}
+
+/// File fingerprint from the current installation or a successful publication.
+/// The journal head and recovery files can both contain unsaved edits.
+#[derive(Default)]
+pub(crate) struct SavedClip {
+    file: Option<(PathBuf, String)>,
+    pending: usize,
+    overlapped: bool,
+}
+
+impl SavedClip {
+    pub(crate) fn replace(&mut self, file: Option<(PathBuf, String)>) {
+        if self.pending != 0 {
+            self.overlapped = true;
+        }
+        self.file = file;
+    }
+
+    pub(crate) fn renamed(&mut self, from: &Path, to: &Path, digest: Option<&str>) {
+        // A same-directory rename moves the saved file, not any later edits.
+        let prior = self
+            .file
+            .take()
+            .filter(|(path, hash)| path == from && Some(hash.as_str()) == digest);
+        self.replace(prior.map(|(_, hash)| (to.to_owned(), hash)));
+    }
+
+    // The exit writer releases the document mutex around disk I/O. A save,
+    // open or second writer can win in either order. Never use completion
+    // order as evidence of which bytes ultimately reached the file.
+    pub(crate) fn start_write(&mut self) {
+        self.overlapped = self.pending != 0;
+        self.pending += 1;
+    }
+
+    pub(crate) fn finish_write(&mut self, file: Option<(PathBuf, String)>) {
+        self.pending -= 1;
+        if self.overlapped {
+            self.file = None;
+        } else if file.is_some() {
+            self.file = file;
+        }
+    }
+
+    fn matches(&self, path: Option<&Path>, text: &str) -> bool {
+        let Some((saved, hash)) = &self.file else {
+            return false;
+        };
+        // Only returning to the saved content can require a disk read.
+        // A missing, redirected or externally replaced file is not evidence
+        // that it is safe to close the restored document without saving.
+        self.pending == 0
+            && Some(saved.as_path()) == path
+            && crate::project_data::content_sha256_bytes(text.as_bytes()).as_ref() == Some(hash)
+            && saved
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == text.len() as u64)
+            && crate::project_data::content_sha256(saved).as_ref() == Some(hash)
+    }
 }
 
 impl ClipDocument {
@@ -596,6 +657,11 @@ impl AppStateInner {
         }
         let candidate = self.undo.clip_level(level)?;
         self.install_clip(candidate);
+        // Only committed history restores may clear the edit's dirty flag.
+        // Transactions, recovery and discard have their own policy.
+        self.dirty = !self
+            .saved_clip
+            .matches(self.file_path.as_deref(), &self.dsl_source);
         Ok(())
     }
 }
