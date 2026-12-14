@@ -78,5 +78,8 @@ mod clip_mapping;
 #[path = "suite/clip_ops.rs"]
 mod clip_ops;
 
+#[path = "suite/clip_preview.rs"]
+mod clip_preview;
+
 #[path = "suite/validate_authored.rs"]
 mod validate_authored;
