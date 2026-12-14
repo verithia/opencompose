@@ -685,6 +685,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::{Mutex, MutexGuard, TryLockError};
 
     use super::macos::{Attached, discover, link_stays_inside, parse_attach_plist};
     use super::*;
@@ -692,6 +693,50 @@ mod tests {
     fn scratch(tag: &str) -> tempfile::TempDir {
         crate::temporary::directory_in(&std::env::temp_dir(), &format!("oc-market-dmg-{tag}-"))
             .unwrap()
+    }
+
+    // A second attach can spend its retries holding the command lock while
+    // a mounted fixture waits for that same lock to detach. Reserve an entire
+    // fixture lifetime separately, including creation and cleanup.
+    static IMAGE_FIXTURE: Mutex<()> = Mutex::new(());
+
+    struct ImageFixture {
+        work: tempfile::TempDir,
+        // Fields drop in declaration order. Release the slot after cleanup.
+        _turn: MutexGuard<'static, ()>,
+    }
+
+    impl ImageFixture {
+        fn new(tag: &str) -> Self {
+            let turn = IMAGE_FIXTURE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self {
+                work: scratch(tag),
+                _turn: turn,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.work.path()
+        }
+    }
+
+    #[test]
+    fn an_image_fixture_reserves_its_slot_between_commands() {
+        let fixture = ImageFixture::new("exclusive");
+        let other_case_is_blocked = std::thread::spawn(|| {
+            matches!(IMAGE_FIXTURE.try_lock(), Err(TryLockError::WouldBlock))
+        })
+        .join()
+        .unwrap();
+        assert!(other_case_is_blocked);
+        // Both attach and guard cleanup must still be able to take a turn.
+        assert!(!matches!(
+            super::macos::HDIUTIL_TURN.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(fixture);
     }
 
     fn fake_bundle(parent: &Path, name: &str) {
@@ -727,12 +772,17 @@ mod tests {
             .args(["info"])
             .output()
             .unwrap();
+        assert!(
+            output.status.success(),
+            "hdiutil info failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8_lossy(&output.stdout).contains(needle)
     }
 
     #[test]
     fn a_disk_image_with_bundles_installs_them_headlessly() {
-        let work = scratch("bundles");
+        let work = ImageFixture::new("bundles");
         let source = work.path().join("source");
         fake_bundle(&source, "Foo.vst3");
         fake_bundle(&source.join("Extras"), "Bar.vst3");
@@ -788,7 +838,7 @@ mod tests {
 
     #[test]
     fn take_selects_only_the_named_volume_bundles() {
-        let work = scratch("take");
+        let work = ImageFixture::new("take");
         let source = work.path().join("source");
         fake_bundle(&source, "Foo.vst3");
         fake_bundle(&source.join("Extras"), "Bar.vst3");
@@ -826,7 +876,7 @@ mod tests {
 
     #[test]
     fn a_disk_image_holding_only_an_installer_is_not_extracted() {
-        let work = scratch("pkg");
+        let work = ImageFixture::new("pkg");
         let source = work.path().join("source");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("Vendor Installer.pkg"), b"xar!").unwrap();
@@ -847,7 +897,7 @@ mod tests {
 
     #[test]
     fn a_failed_install_still_detaches_the_image() {
-        let work = scratch("detach");
+        let work = ImageFixture::new("detach");
         let source = work.path().join("source");
         fake_bundle(&source, "Foo.vst3");
         let image_path = work.path().join("detach.dmg");
@@ -882,7 +932,7 @@ mod tests {
 
     #[test]
     fn bytes_that_are_not_an_image_fail_without_mounting() {
-        let work = scratch("garbage");
+        let work = ImageFixture::new("garbage");
         let target = work.path().join("VST3");
         let error = extract_dmg_bundles(DmgRequest {
             image: b"not a disk image",
