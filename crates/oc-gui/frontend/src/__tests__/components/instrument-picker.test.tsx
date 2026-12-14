@@ -79,7 +79,7 @@ it("adds one shared preset use to all placements by ID and ranks it only after s
   await waitFor(() => expect(combo()).toHaveFocus());
   expect(screen.getByRole("option", { name: /Keys.*Demo.*FX 1/ })).toBeVisible();
   expect(screen.getByRole("option", { name: /Rhythm.*Demo.*Drum kit/ })).toBeVisible();
-  fireEvent.click(screen.getByRole("checkbox", { name: /all 2 placements/ }));
+  expect(screen.getByRole("checkbox", { name: /all 2 placements/ })).toBeChecked();
   key("PageDown");
   key("ArrowDown");
   key("Enter");
@@ -105,7 +105,7 @@ it("keeps duplicate names distinct and allows retry without reordering after fai
   fireEvent.click(screen.getByRole("option", { name: /keys-b/ }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Plugin missing");
   expect(combo()).toHaveFocus();
-  expect(requests()[0]).toMatchObject({ placement_id: 2, scope: "occurrence",
+  expect(requests()[0]).toMatchObject({ placement_id: 2, scope: "linked",
     source: { kind: "plugin", format: "Vst3", plugin_id: "keys-b" } });
   expect(storage.has("opencompose.instrument-picker.recent")).toBe(false);
   expect(within(dialog).getAllByRole("option").map(option => option.textContent)).toEqual(original);
@@ -196,6 +196,7 @@ it("follows the new instrument after an isolated copy and leaves the other place
     return next;
   };
   render(() => <ClipEditor />);
+  fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "occurrence" } });
   fireEvent.click(addButton());
   find("Keys Demo");
   key("Enter");

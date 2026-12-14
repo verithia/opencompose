@@ -41,9 +41,11 @@ function locate(placement: number) {
 export function createInstrumentPicker(added: (placement: number) => void) {
   const [target, setTarget] = createSignal<{ id: number; scope: ClipScope }>();
   const blocked = () => store.documentLoadPending || !!store.dslDraft() || store.loading();
-  function open(id: number, scope: ClipScope = "occurrence") {
-    if (blocked() || dialogOpen() || store.selectedPlacementId() !== id || !locate(id)) return false;
-    setTarget({ id, scope });
+  function open(id: number, scope?: ClipScope) {
+    if (blocked() || dialogOpen() || store.selectedPlacementId() !== id) return false;
+    const item = locate(id);
+    if (!item) return false;
+    setTarget({ id, scope: scope ?? (item.shared ? "linked" : "occurrence") });
     return true;
   }
   function View() {
@@ -70,7 +72,7 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
   const [catalog, setCatalog] = createSignal<InstrumentSources>({ plugins: [], programs: [] });
   const [query, setQuery] = createSignal("");
   const [selected, select] = createSignal<string>();
-  const [linked, setLinked] = createSignal(uses > 1 && props.scope === "linked");
+  const [linked, setLinked] = createSignal(placement.shared && props.scope === "linked");
   const [pending, setPending] = createSignal(false);
   const [error, setError] = createSignal("");
   let root!: HTMLDivElement;
@@ -201,7 +203,7 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
         <Show when={error()}><p role="alert">{error()}</p></Show>
         <footer>
           <span>{placement.label}</span>
-          <Show when={uses > 1} fallback={<span>{t("clipEditor.single")}</span>}>
+          <Show when={uses > 1} fallback={<span>{placement.shared ? t("clipEditor.shared") : t("clipEditor.single")}</span>}>
             <label><input type="checkbox" checked={linked()} disabled={pending()} onChange={e => setLinked(e.currentTarget.checked)} />
               {t("clipEditor.linkedAdd", { n: uses })}</label>
             <Show when={!linked()}><span>{t("clipEditor.single")}</span></Show>
