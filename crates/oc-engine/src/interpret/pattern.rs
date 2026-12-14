@@ -63,6 +63,44 @@ pub(crate) fn swing_offset_quarters(
     (percent / 100.0 - 0.5) * scale
 }
 
+// Two different musical boundaries can floor to the same frame. Keep
+// construction order for true ties and leave unrelated events in place.
+#[derive(Default)]
+struct SustainOrder {
+    slots: BTreeMap<(u64, u8), Vec<(usize, f64)>>,
+}
+
+impl SustainOrder {
+    fn mark(&mut self, frame: u64, channel: u8, index: usize, quarter: f64) {
+        if let Some(group) = self.slots.get_mut(&(frame, channel)) {
+            group.push((index, quarter));
+        }
+    }
+
+    fn finish(self, events: &mut [MidiEvent]) {
+        for group in self.slots.into_values() {
+            if group.is_sorted_by(|a, b| a.1 <= b.1)
+                || !group.iter().any(|&(i, _)| {
+                    matches!(
+                        events[i].event,
+                        MidiMessage::ControlChange { controller: 64, .. }
+                    )
+                })
+            {
+                continue;
+            }
+            let mut ordered: Vec<_> = group
+                .iter()
+                .map(|&(index, at)| (at, events[index].clone()))
+                .collect();
+            ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for ((index, _), (_, event)) in group.into_iter().zip(ordered) {
+                events[index] = event;
+            }
+        }
+    }
+}
+
 // Pipeline context passed straight through from the caller.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interpret_phrase(
@@ -122,12 +160,51 @@ pub(super) fn interpret_phrase(
         }
     }
 
+    // Statement order is stable at equal timestamps. Older notes already
+    // queued their own key-up. Put the entry controls before new attacks,
+    // without reordering expression events or unrelated tracks.
+    let mut order = SustainOrder::default();
+    let mut edges = Vec::with_capacity(phrase.controllers.len());
+    for control in &phrase.controllers {
+        // Direct commands on a score (such as raw member bends) stay
+        // outside this pedal stream. Authored lowering checks capabilities.
+        let Some(value) = control.kind.binary_sustain() else {
+            continue;
+        };
+        let ch = control
+            .channel
+            .map(public_to_wire_channel)
+            .transpose()?
+            .unwrap_or(channel);
+        let at = phrase_offset + control.start_beat;
+        let frame = clock.sample_at_quarter(at, settings.sample_rate)?;
+        edges.push((control.start_beat, frame, ch, value));
+    }
+    let mut controls = edges.iter().copied().peekable();
+    let dispatch = |(beat, time_samples, channel, value),
+                    events: &mut Vec<MidiEvent>,
+                    order: &mut SustainOrder| {
+        order.mark(time_samples, channel, events.len(), phrase_offset + beat);
+        events.push(MidiEvent {
+            time_samples,
+            event: MidiMessage::ControlChange {
+                channel,
+                controller: 64,
+                value,
+            },
+            track_index,
+        });
+    };
     for (note_ordinal, note_event) in notes.iter().enumerate() {
         // Check if this is a rest
         let is_rest = note_event.modifiers.iter().any(|(k, _)| k == "rest");
 
         if is_rest || note_event.muted {
             continue; // rests/muted notes don't produce sound; timing is in start_beat
+        }
+
+        while let Some(control) = controls.next_if(|control| control.0 <= note_event.start_beat) {
+            dispatch(control, events, &mut order);
         }
 
         // A section flag is a region technique. The note's own articulation is
@@ -195,8 +272,21 @@ pub(super) fn interpret_phrase(
             let swung_beat = abs_beat + swing_offset_quarters(abs_beat, swing, subdivision);
             let mut note_on_time = clock.sample_at_quarter(swung_beat, settings.sample_rate)?;
             let note_duration_beats = segment.duration_quarters;
-            let mut note_off_time =
-                clock.sample_at_quarter(swung_beat + note_duration_beats, settings.sample_rate)?;
+            let mut release = swung_beat + note_duration_beats;
+            if !edges.is_empty()
+                && let Some(start) = note_event.position.as_ref().and_then(|p| p.exact())
+                && !start.anchored
+                && !start.has_time
+                && swung_beat == phrase_offset + start.musical.to_f64()
+                && note_duration_beats == note_event.duration.to_beats()
+            {
+                let end = start
+                    .musical
+                    .checked_add(note_event.duration.exact_quarters())
+                    .map_err(|e| e.to_string())?;
+                release = phrase_offset + end.to_f64();
+            }
+            let mut note_off_time = clock.sample_at_quarter(release, settings.sample_rate)?;
             if let Some(articulation) = note_event.articulation {
                 note_off_time += profile
                     .overlap_samples_for_articulation(articulation)
@@ -210,6 +300,9 @@ pub(super) fn interpret_phrase(
                 note,
                 note_on_time,
             );
+            if !edges.is_empty() && note_on_time >= note_off_time {
+                return Err("A note under sustain is shorter than one sample at this rate.".into());
+            }
             note_on_time = apply_sample_offset(note_on_time, humanize.timing_offset);
             note_off_time = positive_gate_end(
                 note_on_time,
@@ -229,6 +322,9 @@ pub(super) fn interpret_phrase(
             );
 
             let curve_on_index = events.len();
+            if !edges.is_empty() {
+                order.mark(note_on_time, note_channel, curve_on_index, swung_beat);
+            }
             events.push(MidiEvent {
                 time_samples: note_on_time,
                 event: MidiMessage::NoteOn {
@@ -249,6 +345,20 @@ pub(super) fn interpret_phrase(
             );
 
             let curve_off_index = events.len();
+            // A valid controlled key spans at least one sample. Its off is
+            // queued before any pedal or attack on that frame. Only retain
+            // slots for frames that could actually need an order repair.
+            if !edges.is_empty()
+                && edges
+                    .binary_search_by_key(&note_off_time, |edge| edge.1)
+                    .is_ok()
+            {
+                order
+                    .slots
+                    .entry((note_off_time, note_channel))
+                    .or_default()
+                    .push((curve_off_index, release));
+            }
             events.push(MidiEvent {
                 time_samples: note_off_time,
                 event: MidiMessage::NoteOff {
@@ -294,6 +404,10 @@ pub(super) fn interpret_phrase(
         }
     }
 
+    for control in controls {
+        dispatch(control, events, &mut order);
+    }
+    order.finish(events);
     let last_pedal_down = emit_pedal_marks(
         &phrase.pedals,
         phrase_offset,

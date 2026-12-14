@@ -3165,11 +3165,20 @@ impl RenderState {
     }
 
     fn update_preroll_deadline(&mut self) {
-        // A pause can afford exact history; playback cannot hold the device
-        // silent for the length of the gap.
+        // Chasing active keys alone loses voices held by an authored pedal
+        // after key-up. Replay those projects in interruptible chunks.
         self.preroll_deadline = self
             .seek_target
             .filter(|_| self.playing)
+            .filter(|_| {
+                !self.project.as_ref().is_some_and(|project| {
+                    project.tracks.iter().flat_map(|t| &t.phrases).any(|p| {
+                        p.controllers
+                            .iter()
+                            .any(|c| c.kind.binary_sustain().is_some())
+                    })
+                })
+            })
             .map(|_| std::time::Instant::now() + self.preroll_budget);
     }
 

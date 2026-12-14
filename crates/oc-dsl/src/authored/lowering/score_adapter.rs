@@ -64,17 +64,16 @@ impl Project {
         }
         // A pass may end in rests or contain no notes after a slip. Its
         // authored end still counts towards the arrangement's written length.
-        let mut instrument_ends = BTreeMap::<ClipId, Rational>::new();
+        let mut passes = BTreeMap::<ClipId, Vec<&Occurrence>>::new();
         for occurrence in &plan.occurrences {
             if matches!(occurrence.clip.content, ClipContent::Sample(_)) {
                 continue;
             }
             if matches!(occurrence.clip.content, ClipContent::Instrument(_)) {
-                let end = occurrence.window.end;
-                instrument_ends
+                passes
                     .entry(occurrence.clip.id)
-                    .and_modify(|last| *last = (*last).max(end))
-                    .or_insert(end);
+                    .or_default()
+                    .push(occurrence);
             }
             let p = occurrence.placement;
             let f = &p.fades;
@@ -87,20 +86,41 @@ impl Project {
                 return Err(gap(&occurrence.clip.name, PlaybackGap::PlacementProcessing));
             }
         }
+        let mut clock = None;
         for (key, instance) in &plan.instances {
             output
                 .presets
                 .push(preset(key, instance.preset, &mut plan.budget)?);
-            let end = *instrument_ends
+            let windows = passes
                 .get(&instance.clip.id)
                 .ok_or(LowerError::InvalidProject)?;
-            output.tracks.push(track(
+            let end = windows
+                .iter()
+                .map(|w| w.window.end)
+                .max()
+                .ok_or(LowerError::InvalidProject)?;
+            let controlled = instance
+                .instrument
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Controller(_)));
+            let mut source = track(
                 key,
                 instance,
                 end,
+                controlled,
                 &mut plan.budget,
                 contributions.as_deref_mut(),
-            )?);
+            )?;
+            if controlled {
+                if clock.is_none() {
+                    clock = Some(Clock::new(&output.properties)?);
+                }
+                let clock = clock.as_ref().ok_or(LowerError::InvalidProject)?;
+                source.phrases[0].controllers =
+                    sustain::project(instance, windows, clock, &mut plan.budget, key, mpe)?;
+            }
+            output.tracks.push(source);
         }
         let samples = media::samples(&plan, &mut output, contributions.as_deref_mut())?;
         let nodes = mixer::project(
@@ -113,7 +133,17 @@ impl Project {
         )?;
         lanes::project(self, &mut plan, &mut output, &nodes)?;
         for (i, instance) in plan.instances.values().enumerate() {
-            ownership::check(&output.tracks[i], &output.presets[i], instance, mpe)?;
+            let track = &output.tracks[i];
+            if track.automation().next().is_some()
+                && instance
+                    .instrument
+                    .events
+                    .iter()
+                    .any(|e| matches!(e.kind, EventKind::Controller(_)))
+            {
+                return Err(gap(&track.name, PlaybackGap::ControllerEvent));
+            }
+            ownership::check(track, &output.presets[i], instance, mpe)?;
         }
         crate::validate(&output).map_err(LowerError::Score)?;
         Ok(output)
@@ -222,18 +252,11 @@ fn track(
     key: &str,
     instance: &Instance,
     end: Rational,
+    controlled: bool,
     budget: &mut Budget,
     contributions: Option<&mut ContributionMap>,
 ) -> Result<score::Track> {
     let entry = instance.instrument;
-    if entry
-        .events
-        .iter()
-        .any(|e| matches!(e.kind, EventKind::Controller(_)))
-    {
-        // Projecting only in-window events would also lose chased state.
-        return Err(gap(key, PlaybackGap::ControllerEvent));
-    }
     let mut phrase = score::Phrase {
         name: key.into(),
         playlist_lane: None,
@@ -274,13 +297,16 @@ fn track(
                     .collect::<Result<Vec<_>>>()?;
                 (std::borrow::Cow::Owned(notes), performance)
             }
+            EventKind::Controller(_) => continue,
             _ => return Err(gap(key, PlaybackGap::ClipSource)),
         };
         budget.charge(pitches.len())?;
-        let duration = scheduled
-            .end
-            .ok_or(LowerError::InvalidProject)?
-            .checked_sub(scheduled.start)?;
+        let off = scheduled.end.ok_or(LowerError::InvalidProject)?;
+        let duration = off.checked_sub(scheduled.start)?;
+        // Preserve the exact onset when adding two rounded values would
+        // move a key release across a simultaneous pedal change.
+        let exact_start =
+            controlled && scheduled.start.to_f64() + duration.to_f64() != off.to_f64();
         let available = scheduled.window_end.checked_sub(scheduled.start)?.to_f64();
         let unsupported = || gap(key, PlaybackGap::ClipExpression);
         if !performance.expression.is_empty() {
@@ -326,7 +352,7 @@ fn track(
             phrase.events.push(score::NoteEvent {
                 start_beat: scheduled.start.to_f64(),
                 explicit_position: true,
-                position: None,
+                position: exact_start.then(|| Box::new(Position::from_quarters(scheduled.start))),
                 pitch,
                 duration: score::Duration {
                     base: score::BaseDuration::Quarter,
