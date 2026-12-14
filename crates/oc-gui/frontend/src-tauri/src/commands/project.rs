@@ -1150,6 +1150,14 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
         inner.bump_revision();
     }
     inner.file_path = Some(request.save_path.clone());
+    if request.authored.is_some() {
+        inner.saved_clip.replace(
+            request
+                .file_sha
+                .clone()
+                .map(|hash| (request.save_path.clone(), hash)),
+        );
+    }
     if let Some(lock) = request.target_lock.take() {
         inner.project_lock = Some(lock);
     }
@@ -1375,10 +1383,16 @@ pub(crate) fn move_project_inner(
         let next_lock = acquire_project_lock(&to)?;
         let pending = {
             let mut inner = state.lock_inner();
+            if inner.file_path.as_ref() != Some(&from) {
+                return Err(ProjectError::other(
+                    "The open project changed before it could be moved.",
+                ));
+            }
             inner.sync_history();
             std::fs::rename(&from, &to).map_err(|error| {
                 ProjectError::other(format!("Cannot move the project: {error}"))
             })?;
+            inner.saved_clip.renamed(&from, &to, file_sha.as_deref());
             inner.file_path = Some(to.clone());
             inner.save_epoch = inner.save_epoch.saturating_add(1);
             inner.project_lock = Some(next_lock);

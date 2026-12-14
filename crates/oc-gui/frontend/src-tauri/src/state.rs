@@ -1372,6 +1372,7 @@ pub enum WorkspaceChoice {
 pub struct AppStateInner {
     terminal_writer: Option<std::thread::ThreadId>,
     pub authored: Option<clip_document::ClipDocument>,
+    pub(crate) saved_clip: clip_document::SavedClip,
     pub project: Project,
     pub dsl_source: String,
     pub file_path: Option<PathBuf>,
@@ -1576,6 +1577,7 @@ impl AppState {
             inner: Mutex::new(AppStateInner {
                 terminal_writer: None,
                 authored: None,
+                saved_clip: Default::default(),
                 project,
                 dsl_source,
                 file_path: None,
