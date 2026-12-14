@@ -266,6 +266,7 @@ const [documentIdentity, setDocumentIdentity] = createSignal<DocumentIdentity>({
  * flag behind for the next ordinary edit.
  */
 let documentLoadPending: number | null = null;
+const [loadingDocument, setLoadingDocument] = createSignal(false);
 /** Every snapshot admitted, so a save can tell whether an edit raced its write. */
 let snapshotEpoch = 0;
 /**
@@ -290,6 +291,7 @@ let discardOnLoad: DslDraft | null = null;
 function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): void {
   discardOnLoad = discard;
   documentLoadPending = loadEpoch;
+  setLoadingDocument(true);
 }
 
 // A published save still belongs to this document if an overlapping Open
@@ -307,6 +309,7 @@ function finishDocumentLoad(): void {
   documentLoadPending = null;
   editDuringLoad = null;
   savesDuringLoad.clear();
+  setLoadingDocument(false);
   for (const resume of pendingSaveReplies.splice(0)) resume();
 }
 
@@ -2093,7 +2096,7 @@ export const store = {
   documentIdentity,
   parameterRequestOwner,
   parameterTargetStamp,
-  get documentLoadPending() { return documentLoadPending !== null; },
+  get documentLoadPending() { return loadingDocument(); },
   get projectRevision() { return appliedRevision; },
   buildFloor,
   dirty,
