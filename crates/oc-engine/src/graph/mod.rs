@@ -2837,6 +2837,20 @@ impl AudioGraph {
         }
     }
 
+    /// An idle source must keep feeding silence while any direct or send
+    /// route can still emit a delayed frame. Bus and master clocks run even
+    /// when all of these source routes are empty.
+    pub(crate) fn has_track_route_delay(&self, index: usize) -> bool {
+        self.direct_delays
+            .get(index)
+            .is_some_and(|delay| !delay.buffer.is_empty())
+            || self
+                .send_delays
+                .iter()
+                .chain(&self.aux_send_delays)
+                .any(|(&(track, _), delay)| track == index && !delay.buffer.is_empty())
+    }
+
     /// Maximum latency before the common master chain. Offline renderers use
     /// this to retain audio shifted by PDC rather than truncating the tail.
     pub fn pre_master_latency_samples(&self) -> u32 {
@@ -3039,6 +3053,27 @@ impl AudioGraph {
         aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
         bus_workers: usize,
     ) -> Vec<f32> {
+        self.mix_processed_in_pool(
+            track_buffers,
+            transport,
+            stems,
+            aux_buffers,
+            bus_workers,
+            None,
+        )
+    }
+
+    /// Reuse an offline request's source workers for independent bus chains.
+    /// A serial fallback avoids spawning scoped threads per audio block.
+    pub(crate) fn mix_processed_in_pool(
+        &mut self,
+        track_buffers: &mut [Vec<f32>],
+        transport: Option<PluginTransport>,
+        stems: Option<&mut StemCapture>,
+        aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
+        bus_workers: usize,
+        block_workers: Option<&mut crate::block_workers::BlockWorkers>,
+    ) -> Vec<f32> {
         let samples = track_buffers.iter().map(Vec::len).max().unwrap_or(0);
         if samples == 0 {
             return Vec::new();
@@ -3052,7 +3087,7 @@ impl AudioGraph {
                 stems,
                 aux_buffers,
                 bus_workers,
-                block_workers: None,
+                block_workers,
                 samples,
             },
             &mut prepared,
