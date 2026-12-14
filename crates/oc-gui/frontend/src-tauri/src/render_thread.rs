@@ -631,12 +631,15 @@ pub struct StreamingPlayback {
     pub sounding_voices: Arc<AtomicU64>,
     /// Main/render-thread diagnostic only; the audio callback never locks this.
     worker_report: Arc<Mutex<WorkerReport>>,
-    /// Incremented on seek. Audio callback discards stale buffer data when this
-    /// changes. Render thread writes this value after flushing and re-rendering.
+    /// The producer publishes the boundary of the previous generation
+    /// before advancing seek_generation. Only the consumer acknowledges it.
     pub seek_generation: AtomicU64,
-    /// The generation that the audio callback last saw. When seek_generation > this,
-    /// the callback flushes the ring buffer before reading new data.
     pub callback_generation: AtomicU64,
+    // Absolute interleaved sample counts, independent of looping, count-in
+    // and timeline position. Each counter has one writer for this ring.
+    ring_written: AtomicU64,
+    ring_consumed: AtomicU64,
+    stale_through: AtomicU64,
     /// When true, audio callback outputs silence (used during cursor scrub).
     /// The render thread keeps running so resume is instant after unmute.
     pub muted: AtomicBool,
@@ -702,6 +705,37 @@ impl StreamingPlayback {
     /// SAFETY: Caller must guarantee single-threaded access (only from audio callback).
     pub unsafe fn consumer_ptr(&self) -> *mut rtrb::Consumer<f32> {
         self.consumer.get()
+    }
+
+    /// Account for a committed read by the sole consumer, including paired
+    /// audition and count-in. The timeline cursor cannot serve as a ring index.
+    pub(crate) fn consumed_samples(&self, samples: usize) {
+        let read = self.ring_consumed.load(Ordering::Relaxed);
+        self.ring_consumed
+            .store(read.wrapping_add(samples as u64), Ordering::Relaxed);
+    }
+
+    /// The producer may already have queued a count-in or resumed after
+    /// ACK_TIMEOUT. Only discard the prefix that predates the position change.
+    pub(crate) fn acknowledge_seek(&self, generation: u64, consumer: &mut rtrb::Consumer<f32>) {
+        // The caller acquires seek_generation before reading this boundary.
+        // A concurrent newer seek may retire more audio, never less. Its
+        // generation still needs a separate acknowledgement.
+        let end = self.stale_through.load(Ordering::Relaxed);
+        let read = self.ring_consumed.load(Ordering::Relaxed);
+        let stale = end.wrapping_sub(read);
+        if stale > 0 {
+            if stale > consumer.slots() as u64 {
+                return;
+            }
+            let Ok(chunk) = consumer.read_chunk(stale as usize) else {
+                return;
+            };
+            chunk.commit_all();
+            self.ring_consumed.store(end, Ordering::Relaxed);
+        }
+        self.callback_generation
+            .store(generation, Ordering::Release);
     }
 
     /// Frames the picture trails the ring by so it matches the sound: the
@@ -932,6 +966,9 @@ fn streaming_playback(consumer: rtrb::Consumer<f32>) -> StreamingPlayback {
         worker_report: Arc::default(),
         seek_generation: AtomicU64::new(0),
         callback_generation: AtomicU64::new(0),
+        ring_written: AtomicU64::new(0),
+        ring_consumed: AtomicU64::new(0),
+        stale_through: AtomicU64::new(0),
         muted: AtomicBool::new(false),
         underruns: AtomicU64::new(0),
         active_sources: AtomicU64::new(0),
@@ -3640,6 +3677,10 @@ fn invalidate_playback_buffer(playback: &StreamingPlayback) {
     playback.warm_state.store(WARM_IDLE, Ordering::Release);
     playback.ready.store(false, Ordering::Release);
     playback.waiting_for_clip.store(false, Ordering::Release);
+    playback.stale_through.store(
+        playback.ring_written.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     playback.seek_generation.fetch_add(1, Ordering::Release);
 }
 
@@ -3653,7 +3694,11 @@ fn wait_for_clip(state: &RenderState, playback: &StreamingPlayback) -> bool {
 }
 
 /// Copy one interleaved chunk into the ring, tolerating a wrap.
-fn write_ring_chunk(producer: &mut rtrb::Producer<f32>, chunk: &[f32]) {
+fn write_ring_chunk(
+    playback: &StreamingPlayback,
+    producer: &mut rtrb::Producer<f32>,
+    chunk: &[f32],
+) {
     if let Ok(mut write_chunk) = producer.write_chunk(chunk.len()) {
         let (first, second) = write_chunk.as_mut_slices();
         let first_len = first.len().min(chunk.len());
@@ -3663,6 +3708,9 @@ fn write_ring_chunk(producer: &mut rtrb::Producer<f32>, chunk: &[f32]) {
             second[..remaining].copy_from_slice(&chunk[first_len..]);
         }
         write_chunk.commit_all();
+        playback
+            .ring_written
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -4406,7 +4454,7 @@ fn render_loop(
                 state.rendered_ahead.extend(chunk.iter().copied());
             } else {
                 playback.first_block.add_rendered((chunk.len() / 2) as u64);
-                write_ring_chunk(&mut producer, &chunk);
+                write_ring_chunk(&playback, &mut producer, &chunk);
                 state.ring_prefilled = true;
                 playback.ready.store(true, Ordering::Release);
             }
@@ -4443,7 +4491,7 @@ fn render_loop(
             state.render_count_in_chunk_into(frames, &mut chunk);
             if !chunk.is_empty() {
                 playback.first_block.add_rendered((chunk.len() / 2) as u64);
-                write_ring_chunk(&mut producer, &chunk);
+                write_ring_chunk(&playback, &mut producer, &chunk);
                 playback.ready.store(true, Ordering::Release);
             }
             continue;
@@ -4548,7 +4596,7 @@ fn render_loop(
                 playback.first_block.add_rendered((chunk.len() / 2) as u64);
 
                 // Write chunk to ring buffer
-                write_ring_chunk(&mut producer, &chunk);
+                write_ring_chunk(&playback, &mut producer, &chunk);
 
                 // Signal ready after first chunk
                 if !playback.ready.load(Ordering::Acquire) {
