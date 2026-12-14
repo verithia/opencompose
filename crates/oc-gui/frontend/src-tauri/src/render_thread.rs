@@ -3135,11 +3135,11 @@ impl RenderState {
             .filter(|_| self.playing)
             .filter(|_| {
                 !self.project.as_ref().is_some_and(|project| {
-                    project
-                        .tracks
-                        .iter()
-                        .flat_map(|t| &t.phrases)
-                        .any(|p| !p.controllers.is_empty())
+                    project.tracks.iter().flat_map(|t| &t.phrases).any(|p| {
+                        p.controllers
+                            .iter()
+                            .any(|c| c.kind.binary_sustain().is_some())
+                    })
                 })
             })
             .map(|_| std::time::Instant::now() + self.preroll_budget);

@@ -87,11 +87,12 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
             pedals,
             expression,
         } = collect_music(project, index, channel, &clock, options.ppq, &mut losses)?;
-        if track
-            .phrases
-            .iter()
-            .any(|phrase| !phrase.controllers.is_empty())
-        {
+        if track.phrases.iter().any(|phrase| {
+            phrase
+                .controllers
+                .iter()
+                .any(|c| c.kind.binary_sustain().is_some())
+        }) {
             if track.channel.is_some_and(|authored| authored != channel) {
                 return Err(MidiError::InvalidExport {
                     message: "Keep the authored channel for tracks with sustain.".into(),
@@ -464,6 +465,10 @@ fn collect_music(
     let project_swing = project.properties.swing;
     let mut music = TrackMusic::default();
     for phrase in &track.phrases {
+        let has_pedal = phrase
+            .controllers
+            .iter()
+            .any(|c| c.kind.binary_sustain().is_some());
         let phrase_channel = resolve_export_channel(
             phrase.channel.unwrap_or(track_channel),
             &format!("phrase '{}'", phrase.name),
@@ -505,7 +510,7 @@ fn collect_music(
                         project_swing,
                         project.properties.swing_subdivision,
                     );
-                if !phrase.controllers.is_empty() {
+                if has_pedal {
                     sustain_tick(onset, ppq)?;
                     sustain_tick(segment.duration_quarters, ppq)?;
                 }
@@ -545,13 +550,9 @@ fn collect_music(
         }
         let mut previous = BTreeMap::new();
         for control in &phrase.controllers {
-            let value = control
-                .kind
-                .binary_sustain()
-                .ok_or_else(|| MidiError::InvalidExport {
-                    message: "Unsupported phrase controller. Only binary sustain is available."
-                        .into(),
-                })?;
+            let Some(value) = control.kind.binary_sustain() else {
+                continue;
+            };
             let tick = sustain_tick(offset + control.start_beat, ppq)?;
             let channel =
                 resolve_export_channel(control.channel.unwrap_or(phrase_channel), "sustain")?;

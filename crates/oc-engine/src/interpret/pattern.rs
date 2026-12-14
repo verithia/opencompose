@@ -166,10 +166,11 @@ pub(super) fn interpret_phrase(
     let mut order = SustainOrder::default();
     let mut edges = Vec::with_capacity(phrase.controllers.len());
     for control in &phrase.controllers {
-        let value = control
-            .kind
-            .binary_sustain()
-            .ok_or("Unsupported phrase controller. Only binary sustain is available.")?;
+        // Direct commands on a score (such as raw member bends) stay
+        // outside this pedal stream. Authored lowering checks capabilities.
+        let Some(value) = control.kind.binary_sustain() else {
+            continue;
+        };
         let ch = control
             .channel
             .map(public_to_wire_channel)
@@ -272,7 +273,7 @@ pub(super) fn interpret_phrase(
             let mut note_on_time = clock.sample_at_quarter(swung_beat, settings.sample_rate)?;
             let note_duration_beats = segment.duration_quarters;
             let mut release = swung_beat + note_duration_beats;
-            if !phrase.controllers.is_empty()
+            if !edges.is_empty()
                 && let Some(start) = note_event.position.as_ref().and_then(|p| p.exact())
                 && !start.anchored
                 && !start.has_time
@@ -299,7 +300,7 @@ pub(super) fn interpret_phrase(
                 note,
                 note_on_time,
             );
-            if !phrase.controllers.is_empty() && note_on_time >= note_off_time {
+            if !edges.is_empty() && note_on_time >= note_off_time {
                 return Err("A note under sustain is shorter than one sample at this rate.".into());
             }
             note_on_time = apply_sample_offset(note_on_time, humanize.timing_offset);
