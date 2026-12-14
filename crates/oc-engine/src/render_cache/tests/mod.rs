@@ -18,6 +18,7 @@ mod preset_state;
 mod range;
 mod solo;
 mod source_lanes;
+mod sustain;
 
 use super::*;
 use oc_dsl::ast::{ProjectProperties, TimeSignature};

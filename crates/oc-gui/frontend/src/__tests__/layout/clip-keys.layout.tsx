@@ -14,7 +14,7 @@ function keyboard() {
   const clock = createProjectClock(makeSnapshot().project.properties);
   const roll = render(() => <div class="clip-editor" data-column="roll" style={{ height: "480px", width: "640px" }}>
     <div class="ce-body">
-      <ClipRoll placement={3} scope="linked" length={24} origin={0} clock={clock}
+      <ClipRoll onEditing={() => {}} placement={3} scope="linked" length={24} origin={0} clock={clock}
         part={{ id: 4, name: "Lead", preset: "Keys", events: [
           { id: 5, kind: { Notes: { pitches: [{ note: "C", octave: 4, accidental: "Natural" }],
             performance: { duration: { num: 1, den: 1 } } } } },

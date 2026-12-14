@@ -6,6 +6,7 @@ use std::ops::Range;
 
 enum Change {
     Header(usize),
+    Output(usize),
     Replace(usize, usize, usize),
     Remove(usize, usize),
     Append(usize, usize),
@@ -22,7 +23,7 @@ impl Changes {
                 changes.push(Change::Instrument(i));
                 continue;
             };
-            if old.midi_channel != part.midi_channel {
+            if old.midi_channel != part.midi_channel || old.main_mix != part.main_mix {
                 changes.push(Change::Header(i));
             }
             let mut remaining = part.events.iter().enumerate().peekable();
@@ -34,6 +35,11 @@ impl Changes {
                 }
             }
             changes.extend(remaining.map(|(k, _)| Change::Append(i, k)));
+        }
+        for (i, (old, output)) in before.outputs.iter().zip(&after.outputs).enumerate() {
+            if old.mix != output.mix {
+                changes.push(Change::Output(i));
+            }
         }
         Self(changes)
     }
@@ -50,6 +56,23 @@ impl Changes {
             "\r\n"
         } else {
             "\n"
+        };
+        // The isolation splice compares buses before clip outputs by ordinal.
+        // Put newly declared buses on both sides of that comparison. Appending
+        // also leaves all original source spans and comments in place.
+        let mut extended;
+        let source = if new.project.buses.len() > old.project.buses.len() {
+            extended = source.to_owned();
+            if !extended.ends_with('\n') {
+                extended.push_str(newline);
+            }
+            for bus in new.project.buses.iter().skip(old.project.buses.len()) {
+                extended.push_str(&block(canonical, line(&new, bus.id.0)?).replace('\n', newline));
+                extended.push_str(newline);
+            }
+            extended.as_str()
+        } else {
+            source
         };
         let mut edits = Vec::new();
         let mut append = String::new();
@@ -82,9 +105,16 @@ impl Changes {
                         let prev = line(&old, before.instruments[i].events[j].id.0)?;
                         (span(prev), String::new())
                     }
-                    Change::Header(i) => {
-                        let prev = line(&old, before.instruments[i].id.0)?;
-                        let next = line(&new, after.instruments[i].id.0)?;
+                    Change::Header(i) | Change::Output(i) => {
+                        let id = |score: &InstrumentClip| {
+                            if matches!(change, Change::Output(_)) {
+                                score.outputs[i].id.0
+                            } else {
+                                score.instruments[i].id.0
+                            }
+                        };
+                        let prev = line(&old, id(before))?;
+                        let next = line(&new, id(after))?;
                         // Canonical headers inline properties originally written
                         // on separate lines. Keep any trailing comments there.
                         for child in &prev.children {

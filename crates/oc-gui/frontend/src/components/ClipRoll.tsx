@@ -22,6 +22,7 @@ type Note = NoteFields & {
   start: number; duration: number; channel?: number;
 };
 interface Props {
+  onEditing(value: boolean): void;
   placement: number;
   scope: ClipScope;
   part: Part;
@@ -85,6 +86,22 @@ export function ClipRoll(props: Props) {
   type NotePick = Pick<Note, "event" | "member">;
   const [pick, setPick] = createSignal<NotePick & { generation: number }>();
   const select = ({ event, member }: NotePick) => setPick({ event, member, generation: store.documentIdentity().generation });
+  // Routing can isolate the whole clip while a different instrument or
+  // member is selected. Resolve the latest pick at publication, using the
+  // complete authored event order (including controllers and rests).
+  createEffect(on(() => ({ part: props.part, placement: props.placement, source: store.authored() }),
+    ({ part, placement, source }, previous) => {
+      const current = pick();
+      if (!current || current.generation !== store.documentIdentity().generation || !previous ||
+        previous.source === source || previous.placement !== placement || store.outputOccurrence(source) !== placement) return;
+      const old = previous.part;
+      if (old.id === part.id || old.name !== part.name ||
+        old.preset !== part.preset ||
+        old.events.length !== part.events.length) return;
+      const event = part.events[old.events.findIndex(e => e.id === current.event)];
+      if (event && current.member < (event.kind.Notes?.pitches.length ?? event.kind.Hits?.pads.length ?? 0))
+        select({ event: event.id, member: current.member });
+    }));
   const selected = createMemo(() => {
     const current = pick();
     if (!current || current.generation !== store.documentIdentity().generation) return roll().notes[0];
@@ -96,9 +113,15 @@ export function ClipRoll(props: Props) {
   const [ghost, preview] = createSignal<Ghost>();
   const currentPitch = createSelector(() => ghost()?.lane ?? insertion()?.pitch ?? insertion()?.pad ?? selected()?.lane);
   const [reset, setReset] = createSignal(0);
+  const [dirty, setDirty] = createSignal(false);
+  const submitting = () => pending() === store.documentIdentity().generation;
+  // Routing can replace the whole clip, including the current note form.
+  // Port inspection remains available in both directions.
+  createEffect(() => props.onEditing(dirty() || !!insertion() || !!ghost() || submitting()));
+  onCleanup(() => props.onEditing(false));
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
-  const blocked = () => pending() === store.documentIdentity().generation || !!store.dslDraft() || store.documentLoadPending;
+  const blocked = () => submitting() || store.routePending() || !!store.dslDraft() || store.documentLoadPending;
   const context = createMemo(() => ({
     // A published Save As can change only the path. Retire the old fields
     // and pointer gesture before scopedEdit reads the new publication epoch.
@@ -364,7 +387,7 @@ export function ClipRoll(props: Props) {
     <footer>
       <Show when={fields()} keyed>{field =>
         <Show when={field.data} fallback={t("clipEditor.noNotes")}>{data =>
-          <ClipNoteFields initial={data()} selected={field.insert ? undefined : field.owner.note} pads={roll().pads} disabled={blocked()}
+          <ClipNoteFields onDirty={setDirty} initial={data()} selected={field.insert ? undefined : field.owner.note} pads={roll().pads} disabled={blocked()}
             submit={change => { if (fields() === field) void commit(change); }}
             cancel={() => { insert(undefined); setReset(v => v + 1); focusNote(); }} />}
         </Show>}

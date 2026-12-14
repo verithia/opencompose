@@ -312,14 +312,15 @@ it("shows the selected shared occurrence on first open and separates identical o
   expect(new Set(labels).size).toBe(2);
 });
 
-it("keeps a single output read-only and drops recycled picks after a source reparse", () => {
+it("keeps a single port label read-only while allowing routing and drops recycled picks after a source reparse", () => {
   const snap = fixture(2);
   snap.authored.project.clips[0].content.Instrument.outputs.splice(0, 1);
   store.applyPreviewSnapshot(snap);
   render(() => <ClipEditor />);
   const output = screen.getByRole("region", { name: "Audio output" });
   expect(output).toHaveTextContent("Main · -3 dB");
-  expect(within(output).queryByRole("button")).toBeNull();
+  expect(within(output).queryByRole("button", { name: /^Main/ })).toBeNull();
+  expect(within(output).getByRole("button", { name: /^Add send target/ })).toBeEnabled();
   fireEvent.click(button(/^Groove/));
   store.applyPreviewSnapshot({ ...fixture(3), dsl_source: "changed" });
   expect(screen.queryByRole("group")).toBeNull();
@@ -957,4 +958,136 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     expect(roll.scrollLeft).toBe(0);
     expect(edits()).toEqual([]);
   }
+});
+
+function isolatedOutput() {
+  const doc = fixture(2);
+  const content = fixture(2, true).authored.project.tracks[0].placements[0].content;
+  if (!("Inline" in content && "Instrument" in content.Inline.content)) throw new Error("Expected instrument fixture");
+  const copy = content.Inline;
+  const project = doc.authored.project;
+  project.clips.push({ id: copy.id, name: copy.name, content: { Instrument: content.Inline.content.Instrument } });
+  Object.assign(project.tracks[0].placements[0].content, { Shared: { id: copy.id, name: copy.name } });
+  return doc;
+}
+
+it("tracks the latest part and note selected while another instrument's send is changing", async () => {
+  render(() => <ClipEditor />);
+  localScope();
+  fireEvent.click(button(/^Groove/));
+  fireEvent.click(button(/^Hats/));
+  const finish = delayNoteEdit();
+  fireEvent.click(button(/^Remove send to Master/));
+  fireEvent.click(button(/^Upper/));
+  fireEvent.click(button(/^D4 ·/));
+  const next = isolatedOutput();
+  Object.assign(next.authored.project.clips[1].content.Instrument.outputs[2].mix, { routes: { Explicit: [] } });
+  await finish(next);
+  expect(button(/^Upper/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(button(/^Delete event$/));
+  expect(edits()[0].request).toMatchObject({ instrument_id: 110, change: { action: "delete", event_id: 122 } });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it("does not guess a member by ordinal after an unrelated replacement with matching local names", () => {
+  render(() => <ClipEditor />);
+  fireEvent.click(button(/^E4 ·/));
+  store.applyPreviewSnapshot(isolatedOutput());
+  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^E4 ·/)).toHaveAttribute("aria-pressed", "false");
+  expect(edits()).toHaveLength(0);
+});
+
+it.each(["field", "insertion"])("protects a note %s from every routing entry point until cancellation", mode => {
+  render(() => <ClipEditor />);
+  if (mode === "insertion") fireEvent.keyDown(button(/^C4 ·/), { key: "Insert" });
+  else enter("Gate", "2/3q");
+  fireEvent.click(button(/^out2/));
+  const controls = [button(/^Add send target/), button(/^Connection target/), button(/^Remove send to Bus · Room/)];
+  for (const control of controls) {
+    expect(control).toBeDisabled();
+    fireEvent.click(control);
+  }
+  fireEvent.keyDown(button(/^out2/), { shiftKey: true, key: "B" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(invokeMock.mock.calls.filter(([command]) => command === "clip_edit_output")).toHaveLength(0);
+  expect(screen.getByLabelText("Gate")).toHaveValue(mode === "insertion" ? "1/4q" : "2/3q");
+  if (mode === "insertion") fireEvent.keyDown(screen.getByLabelText("Gate"), { key: "Escape" });
+  else fireEvent.click(button(/^Cancel$/));
+  for (const control of controls) expect(control).toBeEnabled();
+  fireEvent.keyDown(button(/^out2/), { shiftKey: true, key: "B" });
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(edits()).toEqual([]);
+});
+
+it("keeps routes disabled until the note edit has actually committed", async () => {
+  render(() => <ClipEditor />);
+  enter("Velocity", "99");
+  const finish = delayNoteEdit();
+  fireEvent.click(button(/^Apply$/));
+  fireEvent.click(button(/^D4 ·/));
+  expect(button(/^Remove send to Master/)).toBeDisabled();
+  await finish(fixture(2));
+  expect(button(/^Remove send to Master/)).toBeEnabled();
+  expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "true");
+});
+
+it("finishes a spelling-only note correction locally so it cannot hold routing", () => {
+  render(() => <ClipEditor />);
+  enter("Velocity", "75.0");
+  expect(button(/^Add send target/)).toBeDisabled();
+  fireEvent.click(button(/^Apply$/));
+  expect(button(/^Add send target/)).toBeEnabled();
+  expect(button(/^Apply$/)).toBeDisabled();
+  expect(edits()).toEqual([]);
+});
+
+it("allows note navigation but no new edits while a routing request is pending", async () => {
+  render(() => <ClipEditor />);
+  const finish = delayNoteEdit();
+  fireEvent.click(button(/^Remove send to Master/));
+  expect(screen.getByLabelText("MIDI pitch")).toBeDisabled();
+  expect(button(/^Insert note$/)).toBeDisabled();
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
+  expect(button(/^E4 ·/)).toHaveAttribute("aria-pressed", "true");
+  fireEvent.keyDown(button(/^E4 ·/), { key: "Insert" });
+  fireEvent.keyDown(button(/^E4 ·/), { key: "ArrowUp" });
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  fireEvent.click(button(/^Groove/));
+  expect(screen.getByLabelText("Pad")).toBeDisabled();
+  expect(button(/^Delete event$/)).toBeDisabled();
+  await finish(fixture(2));
+  expect(screen.getByLabelText("Pad")).toBeEnabled();
+  expect(button(/^Insert note$/)).toBeEnabled();
+  expect(edits()).toEqual([]);
+});
+
+it("retains a refused note edit and releases routing only on correction", async () => {
+  render(() => <ClipEditor />);
+  enter("Velocity", "86");
+  invokeMock.mockRejectedValueOnce({ message: "Note refused" });
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.error()).toBe("Note refused"));
+  expect(screen.getByLabelText("Velocity")).toHaveValue(86);
+  expect(button(/^Add send target/)).toBeDisabled();
+  expect(screen.getByRole("status")).toHaveTextContent(i18n.t("clipEditor.finishNote"));
+  enter("Velocity", "75");
+  expect(button(/^Add send target/)).toBeEnabled();
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+it("protects an incomplete optional velocity even when the input still reports an empty value", () => {
+  const doc = fixture(2);
+  const event = doc.authored.project.clips[0].content.Instrument.instruments[0].events[0];
+  Object.assign(event.kind, { Notes: { pitches: [pitch("C")], performance: { duration: half } } });
+  store.applyPreviewSnapshot(doc);
+  render(() => <ClipEditor />);
+  const velocity = screen.getByLabelText<HTMLInputElement>("Velocity");
+  expect(velocity.value).toBe("");
+  Object.defineProperty(velocity, "validity", { value: { badInput: true } });
+  fireEvent.input(velocity);
+  expect(button(/^Add send target/)).toBeDisabled();
+  fireEvent.keyDown(velocity, { key: "Escape" });
+  expect(button(/^Add send target/)).toBeEnabled();
 });

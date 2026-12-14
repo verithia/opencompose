@@ -139,6 +139,20 @@ impl NoteEvent {
     }
 }
 
+impl ControllerKind {
+    /// Sustain values with a lossless mapping to a binary pedal receiver.
+    /// Half-pedal and selective holds need their own capability checks.
+    pub fn binary_sustain(&self) -> Option<u8> {
+        match self {
+            Self::ControlChange {
+                controller: 64,
+                value,
+            } if matches!(*value, SEVEN_BIT_MIN | SEVEN_BIT_MAX) => Some(*value),
+            _ => None,
+        }
+    }
+}
+
 impl ControllerEvent {
     /// Resolved 1-based MIDI channel for this controller event.
     pub fn resolved_channel(&self, inherited: Option<u8>) -> u8 {
