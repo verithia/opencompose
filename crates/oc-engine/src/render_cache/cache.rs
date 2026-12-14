@@ -40,8 +40,15 @@ impl RenderCache {
             self.track_dirty.resize(count, true);
         }
         let root = self.resource_root.clone();
+        let clips = clips_by_track(project);
         for (index, track) in project.tracks.iter().enumerate() {
-            let fingerprint = track_clip_fingerprint(project, track, sample_rate, root.as_deref());
+            let fingerprint = fingerprint_with_clips(
+                project,
+                track,
+                sample_rate,
+                root.as_deref(),
+                clips.get(track.name.as_str()).map_or(&[], Vec::as_slice),
+            );
             if self.track_clip_fingerprints[index] != fingerprint {
                 self.track_clip_fingerprints[index] = fingerprint;
                 self.mark_track_dirty(index);
@@ -595,6 +602,7 @@ impl RenderCache {
         let mut lane_latencies: Vec<u32> = vec![0; num_lanes];
         let mut lane_aux: AuxOutputBuffers = HashMap::new();
 
+        let audio = clips_by_track(project);
         // Collect which tracks need a SoundFont renderer vs CLAP vs builtin
         let mut soundfont_tracks: Vec<usize> = Vec::new();
         let mut clap_tracks: Vec<usize> = Vec::new();
@@ -639,10 +647,9 @@ impl RenderCache {
             if track.instrument.is_midi_only() {
                 continue;
             }
-            let has_audio_clips = project
-                .audio_clips()
-                .iter()
-                .any(|clip| clip.track == track.name && !clip.muted);
+            let has_audio_clips = audio
+                .get(track.name.as_str())
+                .is_some_and(|clips| clips.iter().any(|clip| !clip.muted));
             let has_musical_events = events_by_track[i].iter().any(|event| {
                 matches!(
                     event.event,
@@ -1472,6 +1479,13 @@ impl RenderCache {
 
         // Mark empty dirty tracks
         let clips_start = std::time::Instant::now();
+        let empty = HashMap::new();
+        let mut direct = matches!(scope, RenderScope::DirectClips(_)).then(|| WindowMix {
+            widths: vec![SourceWidth::Mono; num_tracks],
+            post_fx: &empty,
+            capture: false,
+        });
+        let mut witness = Vec::new();
         for (i, dirty) in self.track_dirty.iter_mut().enumerate() {
             if !*dirty {
                 continue;
@@ -1479,17 +1493,35 @@ impl RenderCache {
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(crate::render_cancel::cancelled());
             }
+            let clips: &[&oc_dsl::ast::AudioClip] = audio
+                .get(project.tracks[i].name.as_str())
+                .map_or(&[], Vec::as_slice);
+            if let Some(window) = &mut direct {
+                let pass = direct_audio::Pass {
+                    project,
+                    start: timeline_start,
+                    frames: total_samples,
+                    sample_rate,
+                    root: self.resource_root.as_deref(),
+                    cancel: cancel.as_ref(),
+                };
+                let result = pass.track(i, clips, &mut witness);
+                if crate::render_cancel::stopped(cancel.as_ref()) {
+                    return Err(crate::render_cancel::cancelled());
+                }
+                let (samples, width) = result?;
+                window.widths[i] = width;
+                self.track_buffers[i] = Some(samples);
+                self.track_source_latencies[i] = 0;
+                *dirty = false;
+                continue;
+            }
             if self.track_buffers[i].is_none() {
                 self.track_buffers[i] = Some(vec![0.0; total_samples * 2]);
                 self.track_source_latencies[i] = 0;
             }
-            let track_name = project.tracks[i].name.clone();
             let mut clip_buffer = None;
-            for clip in project
-                .audio_clips()
-                .iter()
-                .filter(|clip| clip.track == track_name)
-            {
+            for clip in clips {
                 {
                     let buffer = clip_buffer.get_or_insert_with(|| vec![0.0; total_samples * 2]);
                     if scope.window().is_some() {
@@ -1566,7 +1598,7 @@ impl RenderCache {
                     } else {
                         None
                     },
-                    window: None,
+                    window: direct.as_ref(),
                     workers: worker_options,
                 },
                 &mut capture,
@@ -2163,6 +2195,9 @@ fn validate_range(project: &Project, request: &RangeRenderRequest) -> Result<usi
     }
     let frames = usize::try_from(request.end_sample - request.start_sample)
         .map_err(|_| "range length exceeds platform size".to_string())?;
+    if frames > isize::MAX as usize / size_of::<[f32; 2]>() {
+        return Err("range length exceeds platform size".into());
+    }
     if let Some(tracks) = &request.tracks {
         if tracks.is_empty() {
             return Err("track subset must not be empty".into());
