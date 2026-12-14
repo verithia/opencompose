@@ -6,6 +6,7 @@ import { i18n } from "../../stores/i18n";
 import { gridDivision } from "../../stores/grid";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
+import { ClipEditor } from "../../components/ClipEditor";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { TooltipLayer } from "../../components/Tooltip";
 
@@ -690,4 +691,54 @@ it("keeps stable swatch IDs and announces and reveals each focused option separa
   expect(menu).toHaveAttribute("aria-activedescendant", id);
   expect(mint.id).toBe(next);
   expect(labels()).toEqual([]);
+});
+
+it("keeps label edits out of a pending route change, including a captured menu action", async () => {
+  store.setSelectedPlacementId(4);
+  render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  const captured = store.captureLabelEdit();
+  let finish!: () => void;
+  invokeMock.mockImplementationOnce(() => new Promise(done => { finish = () => done(fixture(2)); }));
+  fireEvent.click(screen.getByRole("button", { name: /^Remove send to Bus · Instruments/ }));
+  expect(invokeMock).toHaveBeenCalledWith("clip_edit_output", expect.anything());
+  fireEvent.keyDown(placement(6), { key: "ContextMenu" });
+  const rename = await screen.findByRole("menuitem", { name: i18n.t("arrangement.placementLabel") });
+  expect(rename).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(rename);
+  expect(screen.queryByRole("textbox", { name: i18n.t("arrangement.placementLabel") })).toBeNull();
+  expect(await captured({ action: "track_mute", id: 5, muted: true })).toBe(false);
+  expect(labels()).toEqual([]);
+  closeContextMenu();
+  finish();
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  fireEvent.contextMenu(placement(6));
+  fireEvent.click(await screen.findByText(i18n.t("arrangement.placementLabel")));
+  expect(await screen.findByRole("textbox", { name: i18n.t("arrangement.placementLabel") })).toHaveFocus();
+});
+
+it("prevents Shift+B and send changes while a submitted rename can replace the bus picker", async () => {
+  store.setSelectedPlacementId(4);
+  render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  fireEvent.contextMenu(placement(4));
+  fireEvent.click(await screen.findByText(i18n.t("arrangement.renameClip")));
+  const name = await screen.findByRole("textbox", { name: i18n.t("arrangement.renameClip") });
+  fireEvent.input(name, { target: { value: "New phrase" } });
+  let reject!: () => void;
+  invokeMock.mockImplementationOnce(() => new Promise((_, fail) => { reject = () => fail({ code: "clip.duplicate" }); }));
+  fireEvent.keyDown(name, { key: "Enter" });
+  expect(labels()).toHaveLength(1);
+  const part = screen.getByRole("button", { name: /^Part 2/ });
+  fireEvent.click(part);
+  expect(part).toHaveAttribute("aria-pressed", "true");
+  fireEvent.keyDown(part, { key: "B", shiftKey: true });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("button", { name: /^Add send target/ })).toBeDisabled();
+  const remove = screen.getByRole("button", { name: /^Remove send to Bus · Instruments/ });
+  expect(remove).toBeDisabled();
+  fireEvent.click(remove);
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "clip_edit_output")).toBe(false);
+  reject();
+  await waitFor(() => expect(remove).toBeEnabled());
+  fireEvent.keyDown(part, { key: "B", shiftKey: true });
+  expect(await screen.findByRole("dialog")).toBeVisible();
 });

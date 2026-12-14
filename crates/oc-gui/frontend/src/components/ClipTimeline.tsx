@@ -305,7 +305,7 @@ export function ClipTimeline() {
     const y = keyboard ? rect.bottom : e.clientY;
     const labels = labelActions({
       row, placement: p, uses: p ? uses().get(p.clipId) ?? 1 : 0, anchor: opener,
-      current, disabled: blocked(), rename: setRename,
+      current: () => current() && !store.clipMenuPending(), disabled: blocked() || store.clipMenuPending(), rename: setRename,
       edit: submit => { void edit(p?.id ?? { track: row.id }, submit); },
     });
     const menu = { x, y, className: "timeline-label-menu", keepActiveVisible: true };

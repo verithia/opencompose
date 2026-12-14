@@ -24,7 +24,7 @@ function sendText(send: Send) {
 type Props = { placement: ClipRowPlacement; part: Part; output: Output; preset?: Preset; scope: ClipScope; uses: number; noteEditing: boolean };
 const stamp = () => ({ generation: store.documentIdentity().generation, revision: store.documentRevision(), path: store.filePath() });
 type Intent = ReturnType<typeof stamp> & { index?: number; scope: ClipScope };
-const pending = store.routePending;
+const pending = store.clipMenuPending;
 
 export function ClipRoutes(props: Props) {
   const source = store.authored()!;

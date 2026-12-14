@@ -958,11 +958,11 @@ function makePlacementUnique(placement: number, name: string, expected: number) 
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
 }
 
-// The source port can unmount while a routing command is in flight.
-// Keep the reservation on its document, independent of dock navigation.
-const [routing, setRouting] = createSignal<{ generation: number; revision: number; path: string | null }>();
-function routePending() {
-  const owner = routing();
+// Publishing either a send or a label can replace the other editor.
+// Reserve their document even when navigation unmounts the opener.
+const [clipMenuEdit, setClipMenuEdit] = createSignal<{ generation: number; revision: number; path: string | null }>();
+function clipMenuPending() {
+  const owner = clipMenuEdit();
   return !!owner && owner.generation === documentIdentity().generation && owner.revision === documentRevision()
     && owner.path === filePath();
 }
@@ -974,20 +974,24 @@ function outputOccurrence(source: ProjectSnapshot["authored"]) {
   return source && outputOccurrences.get(source);
 }
 
-async function editOutput(expected: number, request: api.OutputEdit) {
-  if (routePending()) return false;
+async function submitClipMenuEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>) {
+  if (clipMenuPending()) return false;
   const owner = { generation: documentIdentity().generation, revision: expected, path: filePath() };
-  setRouting(owner);
+  setClipMenuEdit(owner);
   try {
-    return await scopedEdit(expected, async base => {
-      const snapshot = await api.editOutput(base, request);
-      if (request.scope === "occurrence" && snapshot.authored)
-        outputOccurrences.set(snapshot.authored, request.placement_id);
-      return snapshot;
-    });
+    return await scopedEdit(expected, submit);
   } finally {
-    if (routing() === owner) setRouting(undefined);
+    if (clipMenuEdit() === owner) setClipMenuEdit(undefined);
   }
+}
+
+function editOutput(expected: number, request: api.OutputEdit) {
+  return submitClipMenuEdit(expected, async base => {
+    const snapshot = await api.editOutput(base, request);
+    if (request.scope === "occurrence" && snapshot.authored)
+      outputOccurrences.set(snapshot.authored, request.placement_id);
+    return snapshot;
+  });
 }
 
 /** A context menu or its inline rename may outlive a save or a document load. */
@@ -998,7 +1002,7 @@ function captureLabelEdit() {
   const saved = appliedSaveEpoch;
   return async (edit: api.LabelEdit) => {
     if (!current() || content !== appliedContentEpoch() || saved !== appliedSaveEpoch) return false;
-    return scopedEdit(revision, base => api.clipLabel(base, edit));
+    return submitClipMenuEdit(revision, base => api.clipLabel(base, edit));
   };
 }
 
@@ -2224,7 +2228,7 @@ export const store = {
   movePlacement,
   makePlacementUnique,
   scopedEdit,
-  routePending,
+  clipMenuPending,
   outputOccurrence,
   editOutput,
   captureLabelEdit,
@@ -2249,7 +2253,7 @@ export const store = {
   applyPreviewSnapshot: applySnapshot,
   applyExternalSnapshot,
   acceptsTerminalEdit: (revision: number) => documentLoadPending === null
-    && appliedRevision === revision && !dslDraft() && !applyingDraft && !routePending(),
+    && appliedRevision === revision && !dslDraft() && !applyingDraft && !clipMenuPending(),
   /** Repaint the history after the preview's accept wrote its one entry. */
   refreshPreviewHistory: refreshUndoState,
   /** A sample add commits its own undo entry; the panel only publishes it. */
