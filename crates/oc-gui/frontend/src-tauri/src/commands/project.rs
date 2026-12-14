@@ -673,21 +673,39 @@ pub(crate) fn replace_project(
     replace_project_with(inner, project, path, true, None, false).map_err(String::from)
 }
 
+/// Keep file access failures separate from lock, format and installation errors.
+pub(crate) enum TerminalOpenError {
+    Access(oc_audio::bounded_file::FileAccess),
+    Project(ProjectError),
+}
+
+impl From<ProjectError> for TerminalOpenError {
+    fn from(error: ProjectError) -> Self {
+        Self::Project(error)
+    }
+}
+
 /// Open a bounded file on the windowless host's startup thread. Hold the
 /// project lock across the initial read, installation and history attachment.
 pub(crate) fn open_terminal_project(
     inner: &mut AppStateInner,
     path: &Path,
     clips: bool,
-) -> Result<String, ProjectError> {
+    read: impl FnOnce(&Path, usize) -> Result<Vec<u8>, oc_audio::bounded_file::ReadError>,
+) -> Result<String, TerminalOpenError> {
+    use oc_audio::bounded_file::ReadError;
+
     let _lock = acquire_project_lock(path)?;
-    let bytes = oc_audio::bounded_file::read_regular_state_file(
+    let bytes = read(
         path,
         oc_dsl::source_map::SourceLimits::default()
             .document
             .max_encoded_bytes,
     )
-    .map_err(ProjectError::other)?;
+    .map_err(|error| match error {
+        ReadError::Io(access, _) => TerminalOpenError::Access(access),
+        ReadError::Invalid(message) => TerminalOpenError::Project(ProjectError::other(message)),
+    })?;
     let digest = crate::project_data::content_sha256_bytes(&bytes)
         .ok_or_else(|| ProjectError::other("Cannot fingerprint this project"))?;
     let source =

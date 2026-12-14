@@ -65,12 +65,16 @@ plugin_store                             Rust module, not an agent tool
 plugin_store_install                     Tauri command, not a published agent tool
 preset_output_pairs                      Tauri command, not a published agent tool
 preset_output_ports                      Tauri command, not a published agent tool
+project_access_denied                    Terminal session startup error code
+project_access_timeout                   Terminal session startup error code
 project_bound                            Host notice kind, not an agent tool
 project_data                             Rust module, not an agent tool
 project_extent                           Rust module, not an agent tool
 project_instrument_tail_samples          Internal rendering helper, not an agent tool
+project_not_found                        Terminal session startup error code
 project_out                              Output field in the CLI leveler report
 project_resources                        Rust module, not an agent tool
+project_unavailable                      Terminal session startup error code
 project_unsaved                          Sample download refusal code, not an agent tool
 read_plugin_state                        Tauri command, not a published agent tool
 render_builtin_project                   Internal rendering helper, not an agent tool
