@@ -7,13 +7,12 @@
 //! to the next and scales `beta` with the square root of the taps, so each step
 //! raises the attenuation and narrows the transition without a jump in cost.
 //!
-//! Kernel coefficients are evaluated once per distinct delay fraction and
-//! reused, so an output frame costs one multiply-add per tap rather than one
-//! Bessel evaluation per tap.
+//! Reuse coefficients across pitch cycles only when the delay fractions
+//! match exactly. A rounded change in the absolute sample position needs
+//! a fresh kernel.
 //!
 //! Runs on the offline and media-loading paths; never in the audio callback.
 
-use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use oc_dsl::ast::Project;
@@ -30,9 +29,9 @@ const PRESERVED_BETA: f64 = 8.6;
 const PRESERVED_STEP: u8 = 4;
 /// Downsampling cutoff as a fraction of the target Nyquist.
 const CUTOFF_GUARD: f64 = 0.97;
-/// Delay fractions cached per conversion; past this the kernel is evaluated per
-/// frame instead (rate pairs whose phase cycle never repeats cheaply).
-const MAX_TABLE_ENTRIES: usize = 4096;
+/// Visit long pitch cycles in stripes so coefficient storage stays bounded
+/// even for coprime rates. Check cancellation between stripes and cycles.
+const PHASE_STRIPE: usize = 256;
 
 /// One rung: tap count, window parameter and cutoff policy.
 #[derive(Debug, Clone, Copy)]
@@ -316,82 +315,78 @@ fn resample_slice(
     let rung = Rung::of(quality);
     let cutoff = if ratio < 1.0 { ratio * rung.guard } else { 1.0 };
     let beta_window = bessel_i0(rung.beta);
-    let mut table = CoefficientTable {
-        entries: HashMap::new(),
-        half_taps: rung.half_taps,
-        beta: rung.beta,
-        beta_window,
-        cutoff,
-    };
-    let mut scratch = Vec::new();
-    let mut output = Vec::with_capacity(frames.len() * 2);
+    let period = phase_period(source_rate, target_rate);
+    let phases = period.min(frames.len());
+    let mut slots: Vec<_> = (0..phases.min(PHASE_STRIPE))
+        .map(|_| (u64::MAX, Vec::with_capacity(rung.taps())))
+        .collect();
+    let mut output = vec![0.0; frames.len() * 2];
 
-    for frame in frames {
-        if frame.is_multiple_of(1024) {
-            cancellation.check()?;
+    // A ratio such as 48000/46634 needs 23317 distinct phases. Using a
+    // prefix-only table would recompute most of them on every cycle.
+    // Group the same phases across cycles, retaining the exact absolute
+    // position calculation even for windows starting partway through one.
+    // At integer downsampling ratios a cycle is only one frame. Poll
+    // preemption by work completed, independent of the phase period.
+    let mut until_poll = 0;
+    for stripe in (0..phases).step_by(PHASE_STRIPE) {
+        let width = PHASE_STRIPE.min(phases - stripe);
+        for base in (stripe..frames.len()).step_by(period) {
+            let count = width.min(frames.len() - base);
+            if until_poll < count {
+                cancellation.check()?;
+                until_poll = PHASE_STRIPE;
+            }
+            until_poll -= count;
+            for (offset, (key, weights)) in slots[..count].iter_mut().enumerate() {
+                let index = base + offset;
+                let frame = frames.start + index;
+                let position = frame as f64 * f64::from(source_rate) / f64::from(target_rate);
+                let centre = position.floor() as isize;
+                let fraction = position - centre as f64;
+                // Rounding can differ by a few bits at larger positions.
+                // Never reuse coefficients based only on the phase number.
+                if *key != fraction.to_bits() {
+                    build_weights(
+                        weights,
+                        fraction,
+                        rung.half_taps,
+                        rung.beta,
+                        beta_window,
+                        cutoff,
+                    );
+                    *key = fraction.to_bits();
+                }
+                let mut left = 0.0_f64;
+                let mut right = 0.0_f64;
+                let mut weight_sum = 0.0_f64;
+                for (tap_index, weight) in weights.iter().enumerate() {
+                    let tap = 1 - rung.half_taps + tap_index as isize;
+                    let source =
+                        (centre + tap).clamp(0, source_frames as isize - 1) as usize - source_start;
+                    left += f64::from(samples[source * 2]) * weight;
+                    right += f64::from(samples[source * 2 + 1]) * weight;
+                    weight_sum += *weight;
+                }
+                if weight_sum.abs() > 1e-12 {
+                    left /= weight_sum;
+                    right /= weight_sum;
+                }
+                output[2 * index] = left as f32;
+                output[2 * index + 1] = right as f32;
+            }
         }
-        let position = frame as f64 * f64::from(source_rate) / f64::from(target_rate);
-        let centre = position.floor() as isize;
-        let fraction = position - centre as f64;
-        let weights = table.weights(fraction, &mut scratch);
-        let mut left = 0.0_f64;
-        let mut right = 0.0_f64;
-        let mut weight_sum = 0.0_f64;
-        for (index, weight) in weights.iter().enumerate() {
-            let tap = 1 - rung.half_taps + index as isize;
-            let source =
-                (centre + tap).clamp(0, source_frames as isize - 1) as usize - source_start;
-            left += f64::from(samples[source * 2]) * weight;
-            right += f64::from(samples[source * 2 + 1]) * weight;
-            weight_sum += *weight;
-        }
-        if weight_sum.abs() > 1e-12 {
-            left /= weight_sum;
-            right /= weight_sum;
-        }
-        output.push(left as f32);
-        output.push(right as f32);
     }
     Ok(output)
 }
 
-/// Kernels keyed by the exact delay fraction they were built for.
-struct CoefficientTable {
-    entries: HashMap<u64, Box<[f64]>>,
-    half_taps: isize,
-    beta: f64,
-    beta_window: f64,
-    cutoff: f64,
-}
-
-impl CoefficientTable {
-    fn weights<'a>(&'a mut self, fraction: f64, scratch: &'a mut Vec<f64>) -> &'a [f64] {
-        let key = fraction.to_bits();
-        if !self.entries.contains_key(&key) {
-            if self.entries.len() >= MAX_TABLE_ENTRIES {
-                build_weights(
-                    scratch,
-                    fraction,
-                    self.half_taps,
-                    self.beta,
-                    self.beta_window,
-                    self.cutoff,
-                );
-                return scratch.as_slice();
-            }
-            let mut weights = Vec::with_capacity((2 * self.half_taps) as usize);
-            build_weights(
-                &mut weights,
-                fraction,
-                self.half_taps,
-                self.beta,
-                self.beta_window,
-                self.cutoff,
-            );
-            self.entries.insert(key, weights.into_boxed_slice());
-        }
-        &self.entries[&key][..]
+/// Denominator of the reduced source/target ratio. Rates are positive.
+fn phase_period(source: u32, target: u32) -> usize {
+    let (mut a, mut b) = (source, target);
+    while b != 0 {
+        (a, b) = (b, a % b);
     }
+    (target / a) as usize
 }
 
 /// Coefficients for one delay fraction, in ascending tap order.
@@ -403,6 +398,8 @@ fn build_weights(
     beta_window: f64,
     cutoff: f64,
 ) {
+    #[cfg(test)]
+    KERNEL_BUILDS.with(|count| count.set(count.get() + 1));
     weights.clear();
     for tap in 1 - half_taps..=half_taps {
         let distance = (tap as f64 - fraction) / half_taps as f64;
@@ -438,6 +435,11 @@ fn bessel_i0(value: f64) -> f64 {
         }
     }
     sum
+}
+
+#[cfg(test)]
+thread_local! {
+    static KERNEL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -623,6 +625,77 @@ mod tests {
         let reference = ideal_reference(&signal, case.0, case.1);
         let reference_db = thd_n(&reference, case.1, case.2, case.3, case.4, start, length);
         (values, reference_db)
+    }
+
+    #[test]
+    fn long_pitch_cycles_reuse_exact_delays_and_keep_the_original_samples() {
+        // One pitch cycle is longer than the old table. Every cycle starts
+        // at the same phase, but f64 rounding can still change its bits.
+        let samples = tone(4096, 219.0, 4096 * 12);
+        KERNEL_BUILDS.with(|count| count.set(0));
+        let actual = resample(&samples, 4096, 4097, ResampleQuality::PRESERVED).unwrap();
+        let builds = KERNEL_BUILDS.with(|count| count.get());
+        assert!(
+            builds < actual.len() / 4,
+            "{builds} kernels for {} frames",
+            actual.len() / 2
+        );
+        let reference = legacy_resample(&samples, 4096, 4097);
+        assert_eq!(actual.len(), reference.len());
+        for (index, (value, expected)) in actual.iter().zip(reference).enumerate() {
+            assert_eq!(value.to_bits(), expected.to_bits(), "sample {index}");
+        }
+    }
+
+    #[test]
+    fn long_pitch_cycles_keep_absolute_phase_in_partial_source_reads() {
+        let samples = tone(48000, 430.7, 25000);
+        let full = legacy_resample(&samples, 48000, 46634);
+        let frames = 513..24227;
+        let window = resample_read_window(
+            samples.len() / 2,
+            48000,
+            46634,
+            ResampleQuality::PRESERVED,
+            frames.clone(),
+            Default::default(),
+            |source| {
+                assert!(source.start > 0 && source.end < samples.len() / 2);
+                Ok(samples[source.start * 2..source.end * 2].to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(window.len(), frames.len() * 2);
+        for (i, frame) in frames.enumerate() {
+            for side in 0..2 {
+                assert_eq!(
+                    window[2 * i + side].to_bits(),
+                    full[2 * frame + side].to_bits(),
+                    "frame {frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn integer_downsampling_checks_demand_in_bounded_batches() {
+        let calls = std::cell::Cell::new(0usize);
+        let dropped = std::sync::atomic::AtomicBool::new(false);
+        let preempted = || {
+            calls.set(calls.get() + 1);
+            false
+        };
+        let cancellation = crate::clip_pcm::ClipCancellation::new(&dropped, &preempted);
+        let audio = resample_cancellable(
+            &tone(96000, 400.0, 8192),
+            96000,
+            48000,
+            ResampleQuality::PRESERVED,
+            cancellation,
+        )
+        .unwrap();
+        assert_eq!(audio.len(), 8192);
+        assert!((16..=20).contains(&calls.get()), "{} polls", calls.get());
     }
 
     #[test]
