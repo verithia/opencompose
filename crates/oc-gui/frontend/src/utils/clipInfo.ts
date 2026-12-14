@@ -27,11 +27,15 @@ export const level = (value?: Level) => !value ? "0 dB" : value === "Silence" ? 
 export const port = (value: Port) => value === "Main" ? "out1"
   : "Output" in value ? "out" + value.Output : /^(main|out\d+)$/i.test(value.Port) ? JSON.stringify(value.Port) : value.Port;
 
+// Prefix every bus, including a bus whose literal name already starts with
+// the localized bus label. The Master sink has no such prefix.
+const busName = (name: string) => t("routing.busSource", { name: "· " + name });
+
 export function destination(route: Destination): string {
   if (route === "Master") return t("mixer.master");
-  if ("Bus" in route) return route.Bus;
+  if ("Bus" in route) return busName(route.Bus);
   const { owner, effect, input } = route.Sidechain;
-  const source = "Bus" in owner ? owner.Bus : [owner.Clip.clip, owner.Clip.instrument, port(owner.Clip.output)].join(" / ");
+  const source = "Bus" in owner ? busName(owner.Bus) : [owner.Clip.clip, owner.Clip.instrument, port(owner.Clip.output)].join(" / ");
   return source + " · " + ("Label" in effect ? effect.Label : "FX " + effect.Position) + " · SC " + input;
 }
 

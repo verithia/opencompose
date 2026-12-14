@@ -1,0 +1,12 @@
+.cr-heading, .cr-send { display: flex; align-items: center; gap: 4px; margin-block: 3px; }
+.ce-mix .cr-heading strong { flex: 1; margin: 0; }
+.clip-editor .cr-heading button { background: var(--accent-dim); color: var(--text-accent); }
+.cr-send [data-route] { min-width: 0; flex: 1; text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cr-send button:disabled, .cr-heading button:disabled { cursor: default; opacity: .65; }
+.cr-picker .ce-results { display: block; max-height: 45vh; min-height: 3em; }
+.cr-paths { max-height: 15vh; overflow: auto; padding: 4px 12px; overflow-wrap: anywhere; color: var(--text-secondary); }
+.cr-current { color: var(--text-accent); }
+.cr-new-bus { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; padding: 14px; overflow-wrap: anywhere; }
+.cr-new-bus label { display: grid; gap: 4px; grid-template-columns: minmax(0,1fr); }
+.cr-new-bus label > :is(input,select) { min-width: 0; }
+.cr-new-bus > div { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }

@@ -142,19 +142,187 @@ fn omitted_pedal_history_cannot_turn_into_a_plain_note() {
             doc.schedule().unwrap().instances["clip.a.x"].events.len(),
             1
         );
-        assert!(matches!(
-            doc.lower(),
-            Err(LowerError::NotYetPlayable {
-                form: PlaybackGap::ControllerEvent,
-                ..
-            })
-        ));
+        if pedal == 64 {
+            let score = doc.lower().unwrap();
+            let phrase = &score.tracks[0].phrases[0];
+            assert_eq!(phrase.events.len(), 1);
+            assert_eq!(phrase.events[0].start_beat, 0.0);
+            assert_eq!(sustain_edges(&doc), [(0.0, 1, 127), (2.0, 1, 0)]);
+        } else {
+            assert!(matches!(
+                doc.lower(),
+                Err(LowerError::NotYetPlayable {
+                    form: PlaybackGap::ControllerEvent,
+                    ..
+                })
+            ));
+        }
         doc.tracks[0].muted = true;
         assert!(doc.lower().unwrap().tracks.is_empty());
         doc.tracks.clear();
         assert!(doc.lower().unwrap().tracks.is_empty());
     }
 }
+
+fn sustain_edges(doc: &Project) -> Vec<(f64, u8, u8)> {
+    let score = doc.lower().unwrap();
+    let track = &score.tracks[0];
+    track.phrases[0]
+        .controllers
+        .iter()
+        .map(|e| {
+            (
+                e.start_beat,
+                e.resolved_channel(track.channel),
+                e.kind.binary_sustain().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn authored_sustain_restores_each_pass_and_cleans_only_the_last_edge() {
+    let doc = fixture("@3 cc64 127\n    @0 C4 w", "[1 - 5], loop: 12q");
+    assert_eq!(
+        sustain_edges(&doc),
+        [
+            (4.0, 1, 127),
+            (5.0, 1, 0),
+            (8.0, 1, 127),
+            (9.0, 1, 0),
+            (12.0, 1, 127),
+            (13.0, 1, 0)
+        ]
+    );
+    let held = fixture(
+        "@0 cc64 127\n    @1 C4 w\n    @6 cc64 0",
+        "[1 - 5], offset: 2q, loop: 9q",
+    );
+    // Down throughout, including at both internal seams. The authored up
+    // is exactly at the excluded edge. The last partial pass still lifts.
+    let source = serialize_checked(&held).unwrap();
+    assert_eq!(sustain_edges(&held), [(1.0, 1, 127), (10.0, 1, 0)]);
+    assert_eq!(
+        sustain_edges(&parse(&source).unwrap()),
+        sustain_edges(&held)
+    );
+    assert_eq!(serialize_checked(&held).unwrap(), source);
+    let extended = fixture(
+        "@0 cc64 127\n    @1 C4 w\n    @6 cc64 0",
+        "[1 - 6], offset: 2q",
+    );
+    assert_eq!(sustain_edges(&extended), [(1.0, 1, 127), (5.0, 1, 0)]);
+}
+
+#[test]
+fn authored_sustain_chases_latest_time_per_channel_and_preserves_exact_entry() {
+    let ordered = fixture(
+        "@0 cc64 127 ch=16\n    @0 cc64 0\n    @0 C4 q ch=16",
+        "[0 - 1]",
+    );
+    assert_eq!(
+        sustain_edges(&ordered),
+        [(0.0, 16, 127), (0.0, 1, 0), (1.0, 16, 0)]
+    );
+    let doc = fixture(
+        "@3 cc64 127 ch=16\n    @1 cc64 0 ch=16\n    @4 cc64 127\n    @2 D4 w ch=16\n    @6 cc64 0",
+        "[0 - 4], offset: 4q",
+    );
+    assert_eq!(
+        sustain_edges(&doc),
+        [(0.0, 1, 127), (0.0, 16, 127), (2.0, 1, 0), (4.0, 16, 0)]
+    );
+    let repeated = fixture("@0 cc64 127\n    @0 C4 q", "[0 - 1], loop: 2q");
+    assert_eq!(
+        sustain_edges(&repeated),
+        [(0.0, 1, 127), (1.0, 1, 127), (2.0, 1, 0)]
+    );
+}
+
+#[test]
+fn linked_sampler_chases_each_placement_without_reusing_a_public_channel_override() {
+    let song = |placement: &str| {
+        parse(&format!(
+            r#"@preset p | source: builtin, plugin: "builtin.sampler"
+  params: {{sampler.sample_file: "tone.wav"}}
+@clip a
+  - x | preset: p, ch: 16
+    @0 cc64 127 ch=1
+    @1 C4 q ch=1
+    @1 E4 q
+    @3 cc64 127
+@track later
+  clip: a {placement}
+@track earlier
+  clip: a [0 - 4], loop: 6q"#
+        ))
+        .unwrap()
+    };
+    let doc = song("[8 - 10], offset: 1q");
+    let source = serialize_checked(&doc).unwrap();
+    let expected = [
+        (0.0, 1, 127),
+        (3.0, 16, 127),
+        (4.0, 1, 127),
+        (4.0, 16, 0),
+        (6.0, 1, 0),
+        (8.0, 1, 127),
+        (10.0, 1, 0),
+    ];
+    assert_eq!(sustain_edges(&doc), expected);
+    assert_eq!(sustain_edges(&parse(&source).unwrap()), expected);
+    let score = doc.lower().unwrap();
+    assert_eq!(score.tracks[0].channel, Some(16));
+    assert_eq!(
+        score.tracks[0].phrases[0]
+            .events
+            .iter()
+            .map(|e| e.channel)
+            .collect::<Vec<_>>(),
+        [Some(1), None, Some(1), None, Some(1), None]
+    );
+    assert_eq!(serialize_checked(&doc).unwrap(), source);
+    for placement in ["[5 - 8]", "[6 - 8]"] {
+        assert!(matches!(
+            song(placement).lower(),
+            Err(LowerError::NotYetPlayable {
+                form: PlaybackGap::ControllerEvent,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn authored_sustain_refuses_unowned_or_unrepresentable_controls() {
+    for (events, placement) in [
+        ("@0 cc64 100\n    @0 C4 q", "[0 - 2]"),
+        ("@0 cc64 127\n    @3 cc66 127\n    @0 C4 q", "[0 - 2]"),
+        ("@0 cc64 127\n    @0 cc64 0\n    @0 C4 q", "[0 - 2]"),
+        ("@1 C4 q\n    @1 cc64 127", "[0 - 2]"),
+        ("@0 cc64 127\n    @0 C4 q", "[0 - 2]\n  clip: a [3 - 5]"),
+    ] {
+        assert!(
+            matches!(
+                fixture(events, placement).lower(),
+                Err(LowerError::NotYetPlayable {
+                    form: PlaybackGap::ControllerEvent,
+                    ..
+                })
+            ),
+            "{events}"
+        );
+    }
+    let hosted = parse("@preset p | source: clap, plugin: \"instrument\"\n@clip a\n  - x | preset: p\n    @0 cc64 127\n    @0 C4 q\n@track t\n  clip: a [0 - 1]").unwrap();
+    assert!(matches!(
+        hosted.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::ControllerEvent,
+            ..
+        })
+    ));
+}
+
 #[test]
 fn hosted_extra_outputs_keep_their_source_and_exclude_implicit_main() {
     let doc=parse("@preset p | source: clap, plugin: \"instrument\"\n@bus room\n@clip a\n  - x | preset: p\n    C4 q\n  - x.out2 | routes: [room]\n  - x.out3 | routes: [master]\n@track row\n  clip: a [0 - 1]").unwrap();

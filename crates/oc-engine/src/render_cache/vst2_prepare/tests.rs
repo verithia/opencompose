@@ -24,6 +24,7 @@ fn vst2_tail_original_layers_track_alias_order_and_domains_are_preserved() {
     let original = original();
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let plan = instrument_request(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -70,6 +71,7 @@ fn vst2_tail_winning_state_alias_is_materialized_without_reading_overridden_file
         .push(("midi_program".into(), ParamValue::Number(3.0)));
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let plan = instrument_request(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -102,6 +104,7 @@ fn vst2_tail_non_numeric_and_profile_looking_authored_values_are_not_silently_dr
     ]);
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let plan = instrument_request(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -183,6 +186,7 @@ fn vst2_tail_authored_budgets_refuse_before_probe_dispatch() {
     ));
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let error = instrument_tail(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -197,6 +201,7 @@ fn vst2_tail_authored_budgets_refuse_before_probe_dispatch() {
         .collect();
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let error = instrument_tail(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -214,6 +219,7 @@ fn project_tail(
     probe: Vst2TailProbe,
 ) -> Result<u64, String> {
     instrument_tails_by_lane(
+        &mut Default::default(),
         project,
         definitions,
         &mut HashMap::new(),
@@ -314,6 +320,7 @@ fn vst2_tail_native_state_looking_suffixes_keep_their_authored_values() {
     ]);
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let plan = instrument_request(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -338,6 +345,7 @@ fn vst2_tail_native_state_looking_suffixes_keep_their_authored_values() {
         .push(("vst2_state_hex".into(), ParamValue::String("0102".into())));
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let plan = instrument_request(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -350,6 +358,7 @@ fn vst2_tail_native_state_looking_suffixes_keep_their_authored_values() {
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     assert!(
         instrument_tail(
+            &mut Default::default(),
             &original.presets,
             &resolved.presets[1],
             &resolved.tracks[0],
@@ -423,6 +432,7 @@ fn vst2_tail_only_validated_main_pair_rows_receive_typed_routing_claims() {
         ]);
         let resolved = oc_dsl::preset::resolve(&original).unwrap();
         let plan = instrument_request(
+            &mut Default::default(),
             &original.presets,
             &resolved.presets[1],
             &resolved.tracks[0],
@@ -458,6 +468,7 @@ fn vst2_tail_unaccepted_output_candidates_remain_native_for_inventory_arbitratio
             .push(("output_pair".into(), ParamValue::Number(raw)));
         let resolved = oc_dsl::preset::resolve(&original).unwrap();
         let plan = instrument_request(
+            &mut Default::default(),
             &original.presets,
             &resolved.presets[1],
             &resolved.tracks[0],
@@ -489,6 +500,7 @@ fn vst2_tail_routing_override_chain_is_claimed_only_for_final_main_pair() {
             .push(("mic_output_pair".into(), ParamValue::Number(final_value)));
         let resolved = oc_dsl::preset::resolve(&original).unwrap();
         let plan = instrument_request(
+            &mut Default::default(),
             &original.presets,
             &resolved.presets[1],
             &resolved.tracks[0],
@@ -519,6 +531,7 @@ fn vst2_tail_routing_override_chain_is_claimed_only_for_final_main_pair() {
         .push(("plugin_output_pair".into(), ParamValue::Number(2.0)));
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let plan = instrument_request(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -538,6 +551,7 @@ fn vst2_tail_typed_track_output_does_not_become_a_native_parameter() {
     let mut resolved = oc_dsl::preset::resolve(&original).unwrap();
     resolved.tracks[0].output_pair = Some(1);
     let plan = instrument_request(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],

@@ -4542,6 +4542,12 @@ impl RenderSink for PairedStreamingSource {
         // teardown joins it before B's graph or consumer can be replaced.
         let b = unsafe { &mut *self.b.consumer_ptr() };
         let samples = output.len().min(a.slots()).min(b.slots()) / 2 * 2;
+        if [&self.a, &self.b].iter().any(|p| {
+            p.seek_generation.load(Ordering::Acquire)
+                != p.callback_generation.load(Ordering::Acquire)
+        }) {
+            return;
+        }
         let side = self.selected.load(Ordering::Acquire);
         let mut gains = self
             .previous
@@ -4570,6 +4576,7 @@ impl RenderSink for PairedStreamingSource {
             previous.store(gain.to_bits(), Ordering::Relaxed);
         }
         for playback in [&self.a, &self.b] {
+            playback.consumed_samples(samples);
             playback
                 .play_cursor_frames
                 .fetch_add((samples / 2) as u64, Ordering::Release);
@@ -4733,26 +4740,15 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
             .store((output.len() / 2) as u64, Ordering::Relaxed);
     }
 
-    // Check for seek — if generation changed, flush all stale data from the buffer.
-    // This runs even while inactive: a paused stream must still acknowledge the
-    // generation or the producer would wait for an ack that never comes.
+    // A paused stream must also acknowledge position changes. The ring
+    // can already contain audio from the new generation.
     let current_gen = playback.seek_generation.load(Ordering::Acquire);
     let callback_gen = playback.callback_generation.load(Ordering::Acquire);
     if current_gen != callback_gen {
-        // Discard everything currently in the ring buffer (stale audio from old position)
-        let stale = consumer.slots();
-        if stale > 0
-            && let Ok(chunk) = consumer.read_chunk(stale)
-        {
-            chunk.commit_all(); // discard
-        }
-        playback
-            .callback_generation
-            .store(current_gen, Ordering::Release);
+        playback.acknowledge_seek(current_gen, consumer);
         // A seek resumes the exact audio the transport asked for, so it starts
         // on its own first sample. A loop wrap drains the ring instead, so its
         // silence comes from the underrun below and its audio fades in there.
-        // Output silence this callback — fresh data will arrive next callback
         output.fill(0.0);
         return;
     }
@@ -4770,6 +4766,12 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
     }
 
     let available = consumer.slots();
+    // An old callback may have stalled across the producer timeout. Never
+    // include newly queued samples in the old generation's read.
+    if playback.seek_generation.load(Ordering::Acquire) != current_gen {
+        output.fill(0.0);
+        return;
+    }
     let requested = output.len();
 
     if available == 0 {
@@ -4825,6 +4827,7 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
             output[written..].fill(0.0);
         }
         read_chunk.commit_all();
+        playback.consumed_samples(written);
 
         // Advance the timeline cursor only for samples actually committed, and
         // not for the count-in: it sounds before the timeline and is not part

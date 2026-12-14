@@ -70,7 +70,7 @@ it("keeps empty rows, combined instruments and keyboard access to an overlapping
   expect(placement(4).querySelectorAll("path")).toHaveLength(2);
   fireEvent.focusIn(placement(4));
   expect(await screen.findByText(/Phrase · 2 placements/)).toBeVisible();
-  expect(screen.getAllByText(/Soft bells · out1 → Instruments/)).toHaveLength(2);
+  expect(screen.getAllByText(/Soft bells · out1 → Bus · Instruments/)).toHaveLength(2);
   fireEvent.keyDown(placement(4), { key: "F10", shiftKey: true });
   expect(screen.getByRole("menu")).not.toHaveTextContent("#6");
   fireEvent.click(await screen.findByText(/Overlay · .*2\/2/));

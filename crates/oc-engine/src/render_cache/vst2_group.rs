@@ -121,6 +121,7 @@ impl OutputPlan {
 /// Assemble original authored routing/state before the external execution
 /// boundary. Cache admission and native execution consume this same plan.
 pub(super) fn prepare_plugin(
+    state_files: &mut VstStateFiles,
     definitions: &[PresetDef],
     project: &Project,
     preset: &PresetDef,
@@ -130,6 +131,7 @@ pub(super) fn prepare_plugin(
 ) -> Result<Vst2OwnedAuthoredPlan, String> {
     let first = *tracks.first().ok_or("VST2 source group has no tracks")?;
     let plan = super::vst2_prepare::instrument_request(
+        state_files,
         definitions,
         preset,
         &project.tracks[first],
@@ -138,6 +140,7 @@ pub(super) fn prepare_plugin(
     )?;
     for &track in &tracks[1..] {
         let other = super::vst2_prepare::instrument_request(
+            state_files,
             definitions,
             preset,
             &project.tracks[track],

@@ -96,7 +96,11 @@ Use dynamics or `v=` for velocity. `ch=` changes a single event. For drums use p
     @2 cc64 0
 ```
 
-Use `cc64` for sustain. Channel pressure applies to the channel and poly pressure names a key. For a musical bend write `st` or `ct` even at zero. `50ct` and `0.5st` are equal. A raw wheel value runs from −8192 to 8191 with centre 0. The editor can preserve these lines. Playback preparation rejects controller events, per-note expression curves and swing other than 50%.
+Use `cc64` for sustain. Channel pressure applies to the channel and poly pressure names a key. For a musical bend write `st` or `ct` even at zero. `50ct` and `0.5st` are equal. A raw wheel value runs from −8192 to 8191 with centre 0. The editor preserves these lines. The complete example requires controls that playback cannot deliver yet.
+
+Playback accepts binary sustain (`cc64 127` down and `cc64 0` up) for plain notes on `builtin.sampler` and the default `builtin.open_synth` patch. For Open Synth, give the controlled clip one active placement. A sampler clip may have several active placements with a gap between them. Use `loop:` to repeat it. Put a pedal change before any simultaneous attacks. Each pass enters with the pedal state at its offset on each channel. At the final end any held pedal lifts and releases decay normally.
+
+Playback refuses other controllers, half-pedal, MPE, per-note bends or expression, articulations on the controlled part, competing instrument automation and swing other than 50%. MIDI export needs separate channels for independent pedals and enough ticks per quarter to preserve the timing.
 
 ## Tracks and placements
 

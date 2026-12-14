@@ -1268,19 +1268,18 @@ fn render_stems_selected(
         cache.set_progress(progress);
     }
     let rendered = cache.render_full(project, soundfont_path, sample_rate, plugin_instances);
+    // Stem reuse verifies the admitted instrument files. Keep cancellation
+    // live through those reads, including a request from the last mix report.
+    if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(RenderError::Cancelled);
+    }
+    let mut mix = rendered.map_err(RenderError::Message)?;
+    let capture = cache.take_stems();
     cache.clear_render_controls();
-    let mut mix = match rendered {
-        Ok(mix) => mix,
-        Err(error) => {
-            return Err(if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                RenderError::Cancelled
-            } else {
-                RenderError::Message(error)
-            });
-        }
-    };
-    let capture = cache
-        .take_stems()
+    if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(RenderError::Cancelled);
+    }
+    let capture = capture
         .ok_or_else(|| RenderError::Message("render completed without stem capture".into()))?;
     let loudness =
         normalise_loudness(project, &mut mix, sample_rate).map_err(RenderError::Message)?;
@@ -1845,6 +1844,29 @@ mod tests {
                 &project, Path::new(""), &mut HashMap::new(), options
             ), Err(RenderError::Message(message)) if message.contains("finite")));
         }
+    }
+
+    #[test]
+    fn stem_export_honours_cancellation_at_the_last_mix_report() {
+        use crate::render_cancel::{CancelToken, RenderError, RenderStage};
+        let token = CancelToken::new();
+        let workers = crate::render_parallel::RenderWorkerOptions::from_pin(Some("1"), || 8);
+        let mut options = super::RenderOptions::new(12_000, workers);
+        options.cancel = Some(token.clone());
+        let stop = token.clone();
+        options.progress = Some(Box::new(move |progress| {
+            if progress.stage == RenderStage::Mixing && progress.fraction >= 1.0 {
+                stop.cancel();
+            }
+        }));
+        let result = super::render_with_stems_with_options(
+            &builtin_project(440),
+            Path::new(""),
+            &mut HashMap::new(),
+            options,
+        );
+        assert!(token.is_cancelled());
+        assert!(matches!(result, Err(RenderError::Cancelled)));
     }
 
     /// Cancelling after the first source chunk returns the typed outcome.
