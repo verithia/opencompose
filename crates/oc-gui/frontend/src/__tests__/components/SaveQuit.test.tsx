@@ -55,6 +55,27 @@ async function requestQuit() {
 }
 
 describe("Save and Quit", () => {
+  it.each(["open", "quit"])("keeps commands behind the %s guard inactive", async kind => {
+    if (kind === "quit") await requestQuit();
+    else {
+      render(() => <App />);
+      await waitFor(() => expect(store.dirty()).toBe(true));
+      void store.confirmDiscardChanges();
+    }
+    const save = await waitFor(() => {
+      const button = document.querySelector(".quit-btn-save")!;
+      expect(button).toHaveFocus();
+      return button;
+    });
+    fireEvent.keyDown(save, { key: "p", code: "KeyP", shiftKey: true, metaKey: true });
+    expect(document.querySelector(".command-palette")).toBeNull();
+    expect(save).toHaveFocus();
+    fireEvent.keyDown(save, { key: "Escape" });
+    expect(document.querySelector(".quit-overlay")).toBeNull();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "transport_play")).toBe(false);
+    expect(store.dirty()).toBe(true);
+  });
+
   it("prevents native destruction and exits the app when closing a clean document", async () => {
     mockCommands({
       take_startup_project: () => null,

@@ -239,6 +239,7 @@ export function Toolbar() {
   };
 
   return (
+    <>
     <div class="daw-toolbar" data-tauri-drag-region="deep">
       <div class="toolbar-scroll">
       {/* ── File operations ── */}
@@ -824,10 +825,12 @@ export function Toolbar() {
       </button>
     </div>
 
+    <WindowControls />
+    </div>
+
+    {/* Window overlays must escape the toolbar's stacking and drag region. */}
     <PreferencesHost onClose={closePreferences} />
     <ResourceBrowser open={browseOpen()} onClose={closeBrowse} />
-
-    <WindowControls />
 
     {/* The Open/New guard: one modal for both, with the quit prompt's answers. */}
     <Show when={store.unsavedPrompt()}>
@@ -838,7 +841,7 @@ export function Toolbar() {
         onCancel={() => store.answerUnsavedPrompt("cancel")}
       />
     </Show>
-  </div>
+    </>
   );
 }
 

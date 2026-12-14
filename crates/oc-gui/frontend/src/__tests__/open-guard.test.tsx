@@ -93,6 +93,8 @@ describe("the Open guard", () => {
 
     fireEvent.click(view.getByLabelText(i18n.t("toolbar.openFile")));
     await waitFor(() => expect(overlay(view.container)).toBeInTheDocument());
+    // The toolbar stacks below the brand. Its children cannot cover the corner.
+    expect(overlay(view.container)!.closest(".daw-toolbar")).toBeNull();
     fireEvent.click(view.container.querySelector(".quit-btn-cancel")!);
     await waitFor(() => expect(overlay(view.container)).not.toBeInTheDocument());
 
