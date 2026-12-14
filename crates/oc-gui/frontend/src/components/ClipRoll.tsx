@@ -336,10 +336,12 @@ export function ClipRoll(props: Props) {
             if (typeof lane !== "number") return <div title={lane}>{lane}</div>;
             const name = midiNoteName(lane);
             const black = name.includes("#");
-            const display = () => black ? roll().flats.get(lane) ?? name : name;
-            return <div class="ce-pitch" title={name} classList={{
+            const midiLabel = pitchLabel(name);
+            const display = () => pitchLabel(black ? roll().flats.get(lane) ?? name : name);
+            const tooltip = () => display() === midiLabel ? midiLabel : display() + " = " + midiLabel;
+            return <div class="ce-pitch" title={tooltip()} classList={{
               accidental: black, "ce-octave": lane % 12 === 0, "ce-current": currentPitch(lane),
-            }}><span>{pitchLabel(display())}</span></div>;
+            }}><span>{display()}</span></div>;
           }}</For>
         </div>
         <div class="ce-grid" classList={{ "ce-small-rows": zoom.compact() }} ref={grid} style={{ "--ce-quarter": 100 / roll().end + "%" }}

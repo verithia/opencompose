@@ -80,7 +80,7 @@ it("marks C and the moving pitch on the keyboard without styling named pads as k
   const keys = container.querySelector(".ce-lanes")!;
   expect(keys.querySelectorAll(".ce-octave")).toHaveLength(11);
   expect(keys.querySelector(".ce-current")).toHaveAttribute("title", "C4");
-  expect(keys.querySelector('[title="C#-1"]')).toHaveTextContent("C♯-1");
+  expect(keys.querySelector('[title="C♯-1"]')).toHaveTextContent("C♯-1");
   fireEvent.keyDown(button(/^C4 ·/), { key: "End" });
   expect(keys.querySelectorAll(".ce-current")).toHaveLength(1);
   expect(keys.querySelector(".ce-current")).toHaveAttribute("title", "D4");
@@ -104,9 +104,11 @@ it("typesets written accidentals without rewriting accessible labels or drum nam
   render(() => <ClipEditor />);
   expect(button(/^C#4 ·/)).toHaveTextContent("C♯4");
   expect(button(/^Eb4 ·/)).toHaveTextContent("E♭4");
-  const black = () => document.querySelector('.ce-pitch[title="D#4"]')!;
-  expect(black()).toHaveTextContent("E♭4");
-  expect(black()).toHaveClass("accidental");
+  const keyboard = within(document.querySelector<HTMLElement>(".ce-lanes")!);
+  expect(keyboard.getByText("C♯4").closest(".ce-pitch")).toHaveAttribute("title", "C♯4");
+  const black = keyboard.getByText("E♭4").closest(".ce-pitch");
+  expect(black).toHaveAttribute("title", "E♭4 = D♯4");
+  expect(black).toHaveClass("accidental");
   fireEvent.keyDown(button(/^Upper/), { key: "End" });
   expect(button(/^Sub #1 ·/)).toHaveTextContent("Sub #1");
 });
@@ -122,12 +124,13 @@ it("follows a flat spelling on reused keys but keeps a stable key for mixed spel
     store.applyExternalSnapshot(doc, false);
   };
   const { container } = render(() => <ClipEditor />);
-  const key = () => container.querySelector('.ce-pitch[title="D#4"]')!;
-  expect(key()).toHaveTextContent("D♯4");
+  const key = (name: string) => within(container.querySelector<HTMLElement>(".ce-lanes")!)
+    .getByText(name).closest(".ce-pitch");
+  expect(key("D♯4")).toHaveAttribute("title", "D♯4");
   apply(2, "Flat");
-  expect(key()).toHaveTextContent("E♭4");
+  expect(key("E♭4")).toHaveAttribute("title", "E♭4 = D♯4");
   apply(3, "Sharp");
-  expect(key()).toHaveTextContent("D♯4");
+  expect(key("D♯4")).toHaveAttribute("title", "D♯4");
   expect(button(/^Eb4 ·/)).toHaveTextContent("E♭4");
   expect(button(/^D#4 ·/)).toHaveTextContent("D♯4");
 });
