@@ -5,8 +5,13 @@ import { midiNoteName } from "../utils/keyswitches";
 
 const t = i18n.t;
 export type NoteFields = {
-  pitch?: number; pad?: string; velocity?: number; startText: string; gate: string;
+  pitch?: number; spelling?: string; pad?: string; velocity?: number; startText: string; gate: string;
 };
+
+// Keep ASCII names in the source, tools and accessible labels.
+export function pitchLabel(name: string) {
+  return name.replaceAll("#", "♯").replaceAll("b", "♭");
+}
 
 export function ClipNoteFields(props: {
   initial: NoteFields;
@@ -18,6 +23,13 @@ export function ClipNoteFields(props: {
 }) {
   const initial = props.initial;
   const [key, setKey] = createSignal(initial.pad ?? String(initial.pitch));
+  const pitchName = () => {
+    const midi = Number(key());
+    if (!key() || !Number.isInteger(midi) || midi < 0 || midi > 127) return "";
+    if (midi === initial.pitch && initial.spelling) return pitchLabel(initial.spelling);
+    // Pitch::from_midi spells these three black keys as flats on insert or transposition.
+    return pitchLabel(midiNoteName(midi).replace("D#", "Eb").replace("G#", "Ab").replace("A#", "Bb"));
+  };
   const [start, setStart] = createSignal(initial.startText);
   const [gate, setGate] = createSignal(initial.gate);
   const [velocity, setVelocity] = createSignal(initial.velocity?.toString() ?? "");
@@ -50,7 +62,7 @@ export function ClipNoteFields(props: {
       <label>{t("clipEditor.pitch")}
         <input required type="number" min={0} max={127} value={key()} disabled={props.disabled}
           aria-label={t("clipEditor.pitch")} onInput={e => setKey(e.currentTarget.value)} />
-        <span>{key() && midiNoteName(Number(key()))}</span>
+        <span>{pitchName()}</span>
       </label>
     }>
       <label>{t("clipEditor.pad")}

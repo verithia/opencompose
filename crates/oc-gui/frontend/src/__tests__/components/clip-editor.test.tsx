@@ -111,6 +111,8 @@ it("typesets written accidentals without rewriting accessible labels or drum nam
   expect(black).toHaveClass("accidental");
   fireEvent.keyDown(button(/^Upper/), { key: "End" });
   expect(button(/^Sub #1 ·/)).toHaveTextContent("Sub #1");
+  expect(screen.getByLabelText("Pad")).toHaveValue("Sub #1");
+  expect(screen.queryByLabelText("MIDI pitch")).toBeNull();
 });
 
 it("follows a flat spelling on reused keys but keeps a stable key for mixed spellings", () => {
@@ -133,6 +135,78 @@ it("follows a flat spelling on reused keys but keeps a stable key for mixed spel
   expect(key("D♯4")).toHaveAttribute("title", "D♯4");
   expect(button(/^Eb4 ·/)).toHaveTextContent("E♭4");
   expect(button(/^D#4 ·/)).toHaveTextContent("D♯4");
+
+  const readout = () => container.querySelector(".ce-note-fields label span")!;
+  fireEvent.click(button(/^Eb4 ·/));
+  expect(screen.getByRole("spinbutton", { name: "MIDI pitch" })).toHaveValue(63);
+  expect(readout()).toHaveTextContent("E♭4");
+  fireEvent.keyDown(button(/^Eb4 ·/), { key: "ArrowRight" });
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(63);
+  expect(readout()).toHaveTextContent("D♯4");
+  enter("MIDI pitch", "70");
+  expect(readout()).toHaveTextContent("B♭4");
+  enter("MIDI pitch", "63");
+  expect(readout()).toHaveTextContent("D♯4");
+  fireEvent.keyDown(button(/^D#4 ·/), { key: "ArrowLeft" });
+  expect(readout()).toHaveTextContent("E♭4");
+});
+
+it("shows valid draft names, restores the written pitch and inserts by MIDI number", async () => {
+  const doc = fixture(2);
+  const first = doc.authored.project.clips[0].content.Instrument.instruments[0].events[0].kind;
+  if (!("Notes" in first && first.Notes)) throw new Error("Expected notes");
+  first.Notes.pitches[1].accidental = "Flat";
+  store.applyExternalSnapshot(doc, false);
+  const { container } = render(() => <ClipEditor />);
+  const readout = () => container.querySelector(".ce-note-fields label span")!;
+  fireEvent.click(button(/^Eb4 ·/));
+  const names = ["C3", "C♯3", "D3", "E♭3", "E3", "F3", "F♯3", "G3", "A♭3", "A3", "B♭3", "B3"];
+  for (const [index, name] of names.entries()) {
+    enter("MIDI pitch", String(index + 48));
+    expect(readout().textContent).toBe(name);
+  }
+  for (const value of ["", "63.5", "-1", "128", "invalid"]) {
+    enter("MIDI pitch", value);
+    expect(readout().textContent).toBe("");
+    expect(screen.getByLabelText("MIDI pitch")).toBeInvalid();
+  }
+  enter("MIDI pitch", "0");
+  expect(readout()).toHaveTextContent("C-1");
+  enter("MIDI pitch", "127");
+  expect(readout()).toHaveTextContent("G9");
+  enter("MIDI pitch", "63");
+  expect(readout()).toHaveTextContent("E♭4");
+  expect(button(/^Apply$/)).toBeDisabled();
+  expect(edits()).toEqual([]);
+
+  fireEvent.keyDown(button(/^Eb4 ·/), { key: "Insert" });
+  expect(readout()).toHaveTextContent("E♭4");
+  enter("MIDI pitch", "61");
+  expect(readout()).toHaveTextContent("C♯4");
+  enter("MIDI pitch", "63");
+  expect(readout()).toHaveTextContent("E♭4");
+  fireEvent.click(button(/^Insert note$/));
+  expect(edits()[0].request.change).toMatchObject({ action: "insert", pitch: 63 });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it("keeps the same spelling when a changed pitch is applied and reopened", async () => {
+  const { container } = render(() => <ClipEditor />);
+  const readout = () => container.querySelector(".ce-note-fields label span")!;
+  enter("MIDI pitch", "68");
+  expect(readout()).toHaveTextContent("A♭4");
+  const next = fixture(2);
+  const chord = next.authored.project.clips[0].content.Instrument.instruments[0].events[0].kind;
+  if (!("Notes" in chord && chord.Notes)) throw new Error("Expected chord");
+  chord.Notes.pitches[0] = { ...pitch("A"), accidental: "Flat" };
+  invokeMock.mockResolvedValueOnce(next);
+  fireEvent.click(button(/^Apply$/));
+  expect(edits()[0].request.change).toEqual({ action: "update", event_id: 20, member: 0, pitch: 68 });
+  await waitFor(() => expect(button(/^Ab4 ·/)).toHaveAttribute("aria-pressed", "true"));
+  expect(readout()).toHaveTextContent("A♭4");
+  fireEvent.click(button(/^E4 ·/));
+  fireEvent.click(button(/^Ab4 ·/));
+  expect(readout()).toHaveTextContent("A♭4");
 });
 
 it("keeps one local performance and its note selection across audio outputs", () => {
@@ -636,6 +710,8 @@ it("inserts mapped kit notes as pitches and keeps pad names on the grid", async 
   store.applyPreviewSnapshot(snap);
   render(() => <ClipEditor />);
   const { grid } = drumsBoard();
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(62);
+  expect(document.querySelector(".ce-note-fields label span")).toHaveTextContent("D4");
   fireEvent.dblClick(grid, { clientX: 100, clientY: 30 });
   expect(screen.getByLabelText("MIDI pitch")).toHaveValue(65);
   expect(screen.getByLabelText("Clip position")).toHaveValue("1q");

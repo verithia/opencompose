@@ -10,7 +10,7 @@ import { timedSounds, type Part, type Preset, type Step } from "../utils/clipMus
 import { midiNoteName } from "../utils/keyswitches";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import type { ProjectClock } from "../utils/projectClock";
-import { ClipNoteFields, type NoteFields } from "./ClipNoteFields";
+import { ClipNoteFields, pitchLabel, type NoteFields } from "./ClipNoteFields";
 
 const t = i18n.t;
 const fmt = (n: number) => Number(n.toFixed(5));
@@ -58,20 +58,16 @@ function performance(props: Props) {
       const midi = pitchToMidi(pitch);
       const pad = keys.get(midi);
       if (!pad) { low = Math.min(low, midi); high = Math.max(high, midi); }
-      const label = pad ?? pitchToString(pitch);
+      const spelling = pitchToString(pitch);
+      const label = pad ?? spelling;
       if (!pad && flats.get(midi) !== null) flats.set(midi, pitch.accidental === "Flat" ? label : null);
-      notes.push({ ...data, member, label, lane: pad ?? midi, pitch: midi, count: sound.pitches.length });
+      notes.push({ ...data, member, label, spelling, lane: pad ?? midi, pitch: midi, count: sound.pitches.length });
     });
   }
   notes.sort((a, b) => a.start - b.start);
   const lanes: Lane[] = [...pads];
   for (let pitch = high; pitch >= low; pitch--) if (!keys.has(pitch)) lanes.push(pitch);
   return { notes, lanes, flats, pads: [...pads], end: Math.max(1, end), indices: new Map(lanes.map((lane, i) => [lane, i])) };
-}
-
-// Keep ASCII names in the source, tools and accessible labels.
-function pitchLabel(name: string) {
-  return name.replaceAll("#", "♯").replaceAll("b", "♭");
 }
 
 function description(note: Note) {
