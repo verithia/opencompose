@@ -736,6 +736,7 @@ fn clip_command(name: &str) -> bool {
                 | "clip_notes"
                 | "clip_instrument_sources"
                 | "clip_add_instrument"
+                | "clip_replace_preset"
                 | "new_project_at"
                 | "open_file"
                 | "save_file"

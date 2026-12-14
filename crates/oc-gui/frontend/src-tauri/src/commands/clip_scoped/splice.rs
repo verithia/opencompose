@@ -6,6 +6,7 @@ use std::ops::Range;
 
 enum Change {
     Header(usize),
+    Preset(usize),
     Replace(usize, usize, usize),
     Remove(usize, usize),
     Append(usize, usize),
@@ -24,6 +25,8 @@ impl Changes {
             };
             if old.midi_channel != part.midi_channel {
                 changes.push(Change::Header(i));
+            } else if old.preset != part.preset {
+                changes.push(Change::Preset(i));
             }
             let mut remaining = part.events.iter().enumerate().peekable();
             for (j, event) in old.events.iter().enumerate() {
@@ -81,6 +84,13 @@ impl Changes {
                     Change::Remove(i, j) => {
                         let prev = line(&old, before.instruments[i].events[j].id.0)?;
                         (span(prev), String::new())
+                    }
+                    Change::Preset(i) => {
+                        let prev = line(&old, before.instruments[i].id.0)?;
+                        let next = line(&new, after.instruments[i].id.0)?;
+                        let from = prev.property_range("preset").ok_or_else(target)?;
+                        let to = next.property_range("preset").ok_or_else(target)?;
+                        (from, canonical[to].to_owned())
                     }
                     Change::Header(i) => {
                         let prev = line(&old, before.instruments[i].id.0)?;

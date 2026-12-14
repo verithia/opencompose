@@ -206,3 +206,235 @@ fn catalog_omits_effects_missing_files_and_ambiguous_plugin_ids() {
     assert_eq!(choices.len(), 1);
     assert_eq!(choices[0].id, "two");
 }
+
+const CHANGE: &str = r#"@preset old | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - amp | gain: factor=0.25
+@preset new | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - gain: factor=0.75
+@bus room
+@clip phrase
+  - first | preset: old
+    A4 q
+  - second | preset: old, ch: 4, routes: [room: 50%] // keep routing
+    [C4 E4] q v=80 // keep performance
+@track row
+  clip: phrase [0 - 1]
+  clip: phrase [1 - 2]
+"#;
+
+fn performance(project: &Project, clip: usize) -> &oc_dsl::authored::InstrumentClip {
+    let ClipContent::Instrument(score) = &project.clips[clip].content else {
+        panic!()
+    };
+    score
+}
+
+fn change_request(state: &AppState, scope: &str) -> Value {
+    let inner = state.lock_inner();
+    let p = &inner.authored.as_ref().unwrap().project;
+    json!({
+        "base": {"document_start": inner.document_start, "revision":inner.revision,
+            "content_epoch":inner.content_epoch, "save_epoch":inner.save_epoch},
+        "scope":scope,
+        "placement_id":p.tracks[0].placements[0].id, "clip_id":p.clips[0].id,
+        "instrument_id":performance(p, 0).instruments.last().unwrap().id,
+        "from_preset_id":p.presets[0].id, "preset_id":p.presets[1].id
+    })
+}
+
+fn change(state: &AppState, request: Value) -> Result<Project, Issue> {
+    tauri::async_runtime::block_on(replace::apply(
+        state,
+        serde_json::from_value(request).unwrap(),
+    ))
+    .map(|snapshot| snapshot.authored.unwrap().project)
+}
+
+#[test]
+fn replace_preset_changes_only_the_reference_and_reopens_with_one_undo() {
+    let source = CHANGE.replace('\n', "\r\n");
+    let (_dir, state) = opened(&source);
+    let mut expected = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    let request = change_request(&state, "linked");
+    let updated = change(&state, request.clone()).unwrap();
+    let ClipContent::Instrument(score) = &mut expected.clips[0].content else {
+        panic!()
+    };
+    score.instruments[1].preset = "new".into();
+    expected.revision = updated.revision;
+    assert_eq!(updated, expected);
+    assert_eq!(change(&state, request).unwrap_err().code, "clip.stale");
+    let mut inner = state.lock_inner();
+    assert_eq!(
+        inner.dsl_source,
+        source.replace("second | preset: old", "second | preset: new")
+    );
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+    inner.redo_step().unwrap();
+    expected.revision += 2;
+    assert_eq!(inner.authored.as_ref().unwrap().project, expected);
+}
+
+#[test]
+fn replace_preset_forks_one_clip_and_preserves_both_recipes_and_performance() {
+    let (_dir, state) = opened(CHANGE);
+    let original = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    let updated = change(&state, change_request(&state, "occurrence")).unwrap();
+    assert_eq!(updated.presets, original.presets);
+    assert_eq!(updated.clips.len(), 2);
+    assert_eq!(updated.clips[0], original.clips[0]);
+    let placements = &updated.tracks[0].placements;
+    assert_eq!(placements[1], original.tracks[0].placements[1]);
+    assert!(
+        matches!(&placements[0].content, oc_dsl::authored::PlacedContent::Shared(r) if r.id == Some(updated.clips[1].id))
+    );
+    let parts = &performance(&updated, 1).instruments;
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].preset, "old");
+    let mut expected = performance(&original, 0).instruments[1].clone();
+    assert_ne!(parts[1].id, expected.id);
+    expected.id = parts[1].id;
+    expected.events[0].id = parts[1].events[0].id;
+    expected.preset = "new".into();
+    assert_eq!(parts[1], expected);
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, CHANGE);
+}
+
+#[test]
+fn replace_preset_rejects_wrong_owners_and_bound_effects_without_a_fork() {
+    let (_dir, state) = opened(CHANGE);
+    for field in [
+        "placement_id",
+        "clip_id",
+        "instrument_id",
+        "from_preset_id",
+        "preset_id",
+    ] {
+        let mut edit = change_request(&state, "occurrence");
+        edit[field] = json!(99999);
+        assert_eq!(change(&state, edit).unwrap_err().code, "clip.target");
+    }
+    let mut same = change_request(&state, "occurrence");
+    same["preset_id"] = same["from_preset_id"].clone();
+    assert!(change(&state, same).is_err());
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    assert_eq!(state.lock_inner().dsl_source, CHANGE);
+    for extra in [
+        "@clip curve | automation: preset(old).out(main).fx(amp).factor\n  @0 0.5\n  @1q 0.75\n",
+        "@control_link adjust | from: cc(1, 1)\n  -> target: clip(phrase).second.out(main).fx(amp).factor, formula: linear\n",
+        "@clip filter | automation: clip(phrase).second.filter.cutoff\n  @0 200Hz\n  @1q 300Hz\n",
+        "@bus back | routes: [clip(phrase).second.out(main).fx(amp).sidechain1]\n",
+    ] {
+        let source = CHANGE.replace(
+            "gain: factor=0.25",
+            if extra.starts_with("@bus") {
+                "compression: ratio=4:1"
+            } else {
+                "gain: factor=0.25"
+            },
+        ) + extra;
+        let (_dir, state) = opened(&source);
+        let issue = change(&state, change_request(&state, "occurrence")).unwrap_err();
+        assert_eq!(issue.code, "clip.preset_bound");
+        assert_eq!(state.lock_inner().undo.applied_level(), 0);
+        assert_eq!(state.lock_inner().dsl_source, source);
+    }
+}
+
+#[test]
+fn replace_preset_requires_the_same_named_kit_notes() {
+    let source = r#"@kit old
+  pad tap | note: C2
+@kit new
+  pad tap | note: C2
+@clip song
+  - hand | preset: old
+    tap q
+@track row
+  clip: song [0 - 1]
+"#;
+    for (note, ok) in [("C2", true), ("D2", false)] {
+        let source = source.replace(
+            "@kit new\n  pad tap | note: C2",
+            &format!("@kit new\n  pad tap | note: {note}"),
+        );
+        let (_dir, state) = opened(&source);
+        let result = change(&state, change_request(&state, "linked"));
+        if ok {
+            let next = result.unwrap();
+            assert_eq!(performance(&next, 0).instruments[0].preset, "new");
+        } else {
+            assert_eq!(result.unwrap_err().code, "clip.preset_incompatible");
+            assert_eq!(state.lock_inner().dsl_source, source);
+            assert_eq!(state.lock_inner().undo.applied_level(), 0);
+        }
+    }
+}
+
+#[test]
+fn replace_preset_rejects_stale_epochs_and_keeps_multiline_properties() {
+    let source = CHANGE.replace(
+        "second | preset: old, ch: 4, routes: [room: 50%]",
+        "second | ch: 4\n    preset: old // keep preset comment\n    routes: [room: 50%]",
+    );
+    let (_dir, state) = opened(&source);
+    for field in ["document_start", "content_epoch", "save_epoch"] {
+        let mut edit = change_request(&state, "occurrence");
+        edit["base"][field] = json!(edit["base"][field].as_u64().unwrap() + 1);
+        assert_eq!(change(&state, edit).unwrap_err().code, "clip.stale");
+    }
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    assert_eq!(state.lock_inner().dsl_source, source);
+    change(&state, change_request(&state, "linked")).unwrap();
+    assert_eq!(
+        state.lock_inner().dsl_source,
+        source.replace("preset: old //", "preset: new //")
+    );
+}
+
+#[test]
+fn replace_preset_rejects_a_different_family_or_auxiliary_effects() {
+    let recipe = "@preset new | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - gain: factor=0.75";
+    for replacement in [
+        "@kit new\n  pad tap | note: C2",
+        "@preset new | source: clap, plugin: \"keys\"\n  effects:\n    out(2):\n      - gain: factor=0.75",
+    ] {
+        let source = CHANGE.replace(recipe, replacement);
+        let (_dir, state) = opened(&source);
+        let issue = change(&state, change_request(&state, "occurrence")).unwrap_err();
+        assert_eq!(issue.code, "clip.preset_incompatible");
+        assert_eq!(state.lock_inner().undo.applied_level(), 0);
+        assert_eq!(state.lock_inner().dsl_source, source);
+    }
+}
+
+#[test]
+fn replace_preset_distinguishes_an_unrelated_playback_gap() {
+    let source = CHANGE.replace("phrase [1 - 2]", "phrase [1 - 2], fade_in: 0.1s");
+    let (_dir, state) = opened(&source);
+    let issue = change(&state, change_request(&state, "linked")).unwrap_err();
+    assert_eq!(issue.code, "clip.playback");
+    let inner = state.lock_inner();
+    assert!(inner.authored.as_ref().unwrap().playback_gap.is_some());
+    assert_eq!(inner.undo.applied_level(), 0);
+    assert_eq!(inner.dsl_source, source);
+}
