@@ -1402,6 +1402,13 @@ pub(crate) fn move_project_inner(
                     "The open project changed before it could be moved.",
                 ));
             }
+            // A rename moves the saved bytes only. Retiring a dirty Exit
+            // writer here would leave its last edit at neither path.
+            if inner.dirty && crate::project_persist::exit_write_allowed(&inner) {
+                return Err(ProjectError::other(
+                    "Cannot rename a project while quitting with unsaved changes.",
+                ));
+            }
             inner.sync_history();
             inner
                 .pending_flush

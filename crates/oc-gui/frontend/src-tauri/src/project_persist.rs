@@ -786,6 +786,23 @@ mod backup_tests {
     }
 
     #[test]
+    fn a_rename_cannot_displace_a_dirty_exit_write() {
+        let (dir, path, state, expected) = dirty_score();
+        let to = dir.path().join("renamed.ocp");
+        let mut refusal = None;
+        at_exit_stage(&state, || {
+            refusal = crate::commands::move_project_inner(&state, to.clone()).err();
+        });
+        let error = refusal.expect("the rename displaced the exit write");
+        assert!(error.message().contains("quitting"), "{error}");
+        assert_eq!(state.lock_inner().file_path.as_ref(), Some(&path));
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), "original");
+        assert!(!to.exists());
+        assert!(!backup_path(&to).exists());
+    }
+
+    #[test]
     fn shutdown_retries_a_failed_new_but_obeys_discard_and_replacement() {
         for action in ["refused", "discard", "replace"] {
             let (dir, path, state, expected) = dirty_score();
