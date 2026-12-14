@@ -89,6 +89,25 @@ it("marks C and the moving pitch on the keyboard without styling named pads as k
   expect(container.querySelector('.ce-lanes [title="Rim"]')).toHaveTextContent("Rim");
 });
 
+it("typesets written accidentals without rewriting accessible labels or drum names", () => {
+  const doc = fixture(2);
+  const [keys, drums] = doc.authored.project.clips[0].content.Instrument.instruments;
+  const notes = keys.events[0].kind;
+  const hits = drums.events[0].kind;
+  if (!("Notes" in notes && notes.Notes && "Hits" in hits)) throw new Error("Expected notes and drum hits");
+  const chord = notes.Notes;
+  chord.pitches[0].accidental = "Sharp";
+  chord.pitches[1].accidental = "Flat";
+  hits.Hits.pads[0] = "Sub #1";
+  doc.authored.project.presets[1].source.Kit!.pads[0].name = "Sub #1";
+  store.applyExternalSnapshot(doc, false);
+  render(() => <ClipEditor />);
+  expect(button(/^C#4 ·/)).toHaveTextContent("C♯4");
+  expect(button(/^Eb4 ·/)).toHaveTextContent("E♭4");
+  fireEvent.keyDown(button(/^Upper/), { key: "End" });
+  expect(button(/^Sub #1 ·/)).toHaveTextContent("Sub #1");
+});
+
 it("keeps one local performance and its note selection across audio outputs", () => {
   render(() => <><ClipEditor /><TooltipLayer /></>);
   const roll = screen.getByRole("group", { name: "Piano roll" });

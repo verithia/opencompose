@@ -64,6 +64,11 @@ function performance(props: Props) {
   return { notes, lanes, pads: [...pads], end: Math.max(1, end), indices: new Map(lanes.map((lane, i) => [lane, i])) };
 }
 
+// The keyboard uses MIDI names. Note blocks preserve the score's spelling.
+function pitchLabel(name: string) {
+  return name.replaceAll("#", "♯").replaceAll("b", "♭");
+}
+
 function description(note: Note) {
   const details = [note.label, t("clipEditor.localStart") + " " + fmt(note.start) + "q", fmt(note.duration) + "q"];
   if (note.channel != null) details.push(t("clipEditor.channel") + " " + note.channel);
@@ -327,7 +332,7 @@ export function ClipRoll(props: Props) {
             const name = midiNoteName(lane);
             return <div class="ce-pitch" title={name} classList={{
               accidental: name.includes("#"), "ce-octave": lane % 12 === 0, "ce-current": currentPitch(lane),
-            }}><span>{name.replace("#", "♯")}</span></div>;
+            }}><span>{pitchLabel(name)}</span></div>;
           }}</For>
         </div>
         <div class="ce-grid" classList={{ "ce-small-rows": zoom.compact() }} ref={grid} style={{ "--ce-quarter": 100 / roll().end + "%" }}
@@ -340,7 +345,9 @@ export function ClipRoll(props: Props) {
             <button type="button" class="ce-key" title={description(note)} aria-label={description(note)}
               aria-pressed={note === selected()} tabIndex={note === selected() ? 0 : -1}
               onClick={() => { select(note); insert(undefined); }} onKeyDown={event => navigate(event, i())}
-              onPointerDown={e => gesture(e, note)} style={geometry(note)}><span class="ce-key-name">{note.label}</span><span class="ce-resize" /></button>
+              onPointerDown={e => gesture(e, note)} style={geometry(note)}><span class="ce-key-name">
+                {typeof note.lane === "number" ? pitchLabel(note.label) : note.label}
+              </span><span class="ce-resize" /></button>
           }</For>
           <Show when={ghost()}>{preview => <div class="ce-ghost" style={geometry(preview())} />}</Show>
         </div>
