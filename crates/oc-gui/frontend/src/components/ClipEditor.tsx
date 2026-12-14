@@ -3,11 +3,12 @@ import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
 import type { ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
-import { clipInfo, destination, level, port, positionLabel, routes } from "../utils/clipInfo";
-import { outputs, outputEffects, portKey, type Mix, type Output, type Part, type Preset, type Score, type Send } from "../utils/clipMusic";
+import { clipInfo, level, port, positionLabel, routes } from "../utils/clipInfo";
+import { outputs, outputEffects, portKey, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
 import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
 import { projectClock } from "../utils/projectClock";
 import { createInstrumentPicker } from "./InstrumentPicker";
+import { ClipRoutes } from "./ClipRoutes";
 import { ClipRoll } from "./ClipRoll";
 import { showClipSource } from "./ClipTimeline";
 import { useTooltip } from "./Tooltip";
@@ -28,13 +29,6 @@ function sourceName(preset?: Preset) {
 }
 
 const portName = (output: Output) => portKey(output.selector) === "out1" ? t("clipEditor.main") : port(output.selector);
-const sends = (mix: Mix): Send[] => !mix.routes || mix.routes === "Omitted" ? [{ destination: "Master" }] : mix.routes.Explicit;
-const pan = (value: number) => t("routing.pan") + " " + Number(value.toFixed(3));
-function sendText(send: Send) {
-  const tap = t(send.tap === "pre" ? "routing.pre" : send.tap === "pre_fx" ? "clipEditor.preFx" : "routing.post");
-  return [send.name, destination(send.destination), send.scope?.kind === "placement" ? send.scope.name : "",
-    level(send.level), send.pan != null ? pan(send.pan) : "", tap].filter(Boolean).join(" · ");
-}
 
 function navigate(event: KeyboardEvent & { currentTarget: HTMLElement }) {
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -48,19 +42,6 @@ function navigate(event: KeyboardEvent & { currentTarget: HTMLElement }) {
   const target = buttons[(next + buttons.length) % buttons.length];
   target.focus();
   target.click();
-}
-
-function OutputMix(props: { output: Output; preset?: Preset }) {
-  const chain = createMemo(() => outputEffects(props.preset, props.output.selector));
-  return <div class="ce-mix">
-    <Show when={props.output.mix.pan != null}><div>{pan(props.output.mix.pan!)}</div></Show>
-    <strong>{t("clip.info.effects")}</strong>
-    <div>{chain().join(" → ") || t("effects.empty")}</div>
-    <strong>{t("clipEditor.routes")}</strong>
-    <For each={sends(props.output.mix)} fallback={<div>{t("clipEditor.disconnected")}</div>}>
-      {send => <div>{sendText(send)}</div>}
-    </For>
-  </div>;
 }
 
 export function ClipEditor() {
@@ -103,12 +84,17 @@ export function ClipEditor() {
       (pick?.placement === item()?.id && pick?.name === voice.part.name);
     return (same && voice.ports.find(p => portKey(p.selector) === pick?.output)) || voice.ports[0];
   });
+  const [noteEditing, setNoteEditing] = createSignal(false);
+  const routeTarget = createMemo(() => {
+    const placement = item(), voice = selected(), out = output();
+    return placement && voice && out && { placement, part: voice.part, preset: voice.preset, output: out };
+  });
   // A named reference edits its definition by default. The local override
   // belongs to one placement and survives inspection of other parts or ports.
   const defaultScope = (): ClipScope => item()?.shared ? "linked" : "occurrence";
   const [scope, setScope] = createSignal<ClipScope>(defaultScope());
   createEffect(on(createMemo(() =>
-    [item()?.id, item()?.clipId, item()?.shared, store.documentIdentity().generation].join("/")),
+    [item()?.id, item()?.clipId, item()?.shared, uses().length > 1, store.documentIdentity().generation].join("/")),
     () => setScope(defaultScope())));
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   let editor!: HTMLDivElement;
@@ -156,7 +142,8 @@ export function ClipEditor() {
     <div class="ce-heading">
       <Show when={item()} fallback={<span>{t("clipEditor.empty")}</span>}>{p => <>
         <strong title={p().clipName}>{p().clipName}</strong>
-        <span>{p().shared ? t("clipEditor.shared") + " · " + t("clipEditor.uses", { n: uses().length }) : t("clipEditor.single")}</span>
+        <span>{!p().shared ? t("clipEditor.single") : uses().length === 1 ? t("clipEditor.linkedOne")
+          : t("clipEditor.shared") + " · " + t("clipEditor.uses", { n: uses().length })}</span>
         <Show when={uses().length > 1} fallback={<span>{useLabel(current()!)}</span>}>
           <select aria-label={t("dsl.placement")} onChange={e => show(Number(e.currentTarget.value))}>
             {/* A snapshot can replace every option without changing the selected ID. */}
@@ -246,7 +233,9 @@ export function ClipEditor() {
               }}</For>
             </div>
           </Show>
-          <Show when={output()}>{out => <OutputMix output={out()} preset={selected()?.preset} />}</Show>
+          <Show when={routeTarget()} keyed>{target =>
+            <ClipRoutes {...target} scope={scope()} uses={uses().length} noteEditing={noteEditing()} />
+          }</Show>
         </section>
         <Show when={!selected()}>
           <div class="ce-performance">
@@ -255,7 +244,7 @@ export function ClipEditor() {
             </button>
           </div>
         </Show>
-        <Show when={selected()}>{voice => <ClipRoll placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
+        <Show when={selected()}>{voice => <ClipRoll onEditing={setNoteEditing} placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
       </Show>
     </div>

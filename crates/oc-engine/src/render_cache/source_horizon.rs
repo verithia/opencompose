@@ -8,6 +8,7 @@ pub(super) struct InstrumentTailProbes {
 }
 
 pub(super) fn instrument_tails_by_lane(
+    state_files: &mut VstStateFiles,
     project: &Project,
     authored_presets: &[PresetDef],
     plugin_instances: &mut HashMap<String, ClapInstance>,
@@ -58,6 +59,7 @@ pub(super) fn instrument_tails_by_lane(
                 if preset.source.as_deref() == Some("vst3") || is_sfizz_sample_preset(preset) =>
             {
                 super::vst3_tail::instrument_tail(
+                    state_files,
                     authored_presets,
                     preset,
                     track,
@@ -67,6 +69,7 @@ pub(super) fn instrument_tails_by_lane(
                 )?
             }
             Some("vst2") => super::vst2_prepare::instrument_tail(
+                state_files,
                 authored_presets,
                 preset,
                 track,
@@ -172,6 +175,7 @@ mod tests {
                 "@project\n@preset missing\n  source: {format}\n  plugin: \"unavailable.plugin\"\n  params: {{state_file: \"unavailable-state.bin\"}}\n@track commands | preset: missing, instrument: midi/out\n"
             )).unwrap();
             let tails = instrument_tails_by_lane(
+                &mut Default::default(),
                 &project,
                 &project.presets,
                 &mut HashMap::new(),
@@ -195,6 +199,7 @@ mod tests {
         project.tracks[1].output_pair = Some(1);
         project.tracks[1].engine_params = Some(vec![("Gain".into(), ParamValue::Number(0.2))]);
         let tails = instrument_tails_by_lane(
+            &mut Default::default(),
             &project,
             &project.presets,
             &mut HashMap::new(),
@@ -223,6 +228,7 @@ mod tests {
         ).unwrap();
         assert!(
             instrument_tails_by_lane(
+                &mut Default::default(),
                 &project,
                 &project.presets,
                 &mut HashMap::new(),

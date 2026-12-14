@@ -347,6 +347,7 @@ pub struct RenderCache {
     /// Wall-clock warm-up per plugin instance before the project starts.
     pre_roll_seconds: f64,
     native_state_stamps: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    vst_state_files: VstStateFiles,
     /// Pattern preview buffers are only for the GUI browser, not offline export.
     pattern_previews: bool,
     /// Post-track-FX buffers reused by later subset windows, one per track.
@@ -440,6 +441,7 @@ impl RenderCache {
             resource_root: None,
             pre_roll_seconds: 0.0,
             native_state_stamps: HashMap::new(),
+            vst_state_files: VstStateFiles::default(),
             // A SoundFont-only leaf cache with no consumer today; opt in
             // explicitly so an all-builtin project never opens a font.
             pattern_previews: false,
@@ -711,17 +713,25 @@ impl RenderCache {
         Ok(())
     }
 
+    /// Offline access checks the VST state files admitted by this render.
+    /// Use is_dirty for passive status polling.
     pub fn stems(&self) -> Option<&crate::graph::StemCapture> {
-        if self.is_dirty() {
+        if self.stem_capture.is_none()
+            || self.is_dirty()
+            || !self.vst_state_files.current(self.cancel.as_ref())
+        {
             None
         } else {
             self.stem_capture.as_ref()
         }
     }
 
-    /// Move completed taps to an export without duplicating their PCM buffers.
+    /// Move completed taps to an export after the same file checks as stems.
     pub fn take_stems(&mut self) -> Option<crate::graph::StemCapture> {
-        if self.is_dirty() {
+        if self.stem_capture.is_none()
+            || self.is_dirty()
+            || !self.vst_state_files.current(self.cancel.as_ref())
+        {
             None
         } else {
             self.stem_capture.take()
@@ -799,7 +809,8 @@ impl RenderCache {
         self.mix_dirty = true;
     }
 
-    /// Check if anything needs re-rendering.
+    /// Cheap invalidation hint. Render and stem reuse also validate the
+    /// admitted VST state bytes, which can change without a metadata change.
     pub fn is_dirty(&self) -> bool {
         self.mix_dirty
             || self.track_dirty.iter().any(|&d| d)
