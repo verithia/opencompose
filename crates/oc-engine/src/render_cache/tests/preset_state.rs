@@ -469,16 +469,15 @@ fn materialized_vst3_state_keeps_import_precedence_roots_and_versioned_cache() {
     assert!(std::sync::Arc::ptr_eq(&first, &again));
     let replacement = generated_import_container("2");
     assert_eq!(source.len(), replacement.len());
+    let modified = path.metadata().unwrap().modified().unwrap();
     std::fs::write(&path, replacement).unwrap();
-    // Set an unambiguous second-level version even on a coarse filesystem.
-    std::fs::File::open(&path)
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
         .unwrap()
-        .set_times(
-            std::fs::FileTimes::new().set_modified(
-                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2),
-            ),
-        )
+        .set_modified(modified)
         .unwrap();
+    assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
     let changed = materialize_vst3_preset_state_at(&params, &context, Some(root.path()))
         .unwrap()
         .unwrap();
@@ -620,4 +619,35 @@ fn host_state_alias_resolution_does_not_strip_native_plugin_suffixes() {
     );
     real.last_mut().unwrap().1 = ParamValue::String("invalid hex".into());
     assert!(materialize_vst2_preset_state_at(&real, &context, None).is_err());
+}
+
+#[test]
+fn vst_instrument_state_rejects_changed_bytes_between_probe_and_source() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("program.bin");
+    let context = vst3_context("state consistency");
+    let params = [(
+        "state_file".to_owned(),
+        ParamValue::String("program.bin".to_owned()),
+    )];
+    let mut files = VstStateFiles::default();
+    let read = |files: &mut VstStateFiles| {
+        materialize_vst3_state(&params, &context, Some(root.path()), Some(files))
+    };
+    std::fs::write(&file, b"first").unwrap();
+    assert_eq!(read(&mut files).unwrap().unwrap().as_slice(), b"first");
+    assert!(files.current(None));
+    let cancelled = crate::render_cancel::CancelToken::new();
+    cancelled.cancel();
+    assert!(!files.current(Some(&cancelled)));
+    std::fs::write(&file, b"other").unwrap();
+    assert!(!files.current(None));
+    assert!(read(&mut files).is_err());
+    assert_eq!(
+        read(&mut VstStateFiles::default())
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        b"other"
+    );
 }

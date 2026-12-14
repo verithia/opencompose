@@ -24,25 +24,33 @@ fn tail_request_retains_original_layers_and_effective_lane_overrides() {
     let lanes = crate::source_lanes::plan(&resolved).unwrap();
     let track = &lanes.tracks().tracks[0];
     let preset = &lanes.tracks().presets[1];
-    let tail = instrument_tail(&original.presets, preset, track, 48_000, None, |plan| {
-        assert_eq!(plan.sample_rate, 48_000);
-        assert_eq!(plan.max_frames, 512);
-        assert!(plan.component_state.is_none());
-        assert_eq!(
-            plan.parameters
-                .iter()
-                .map(|row| (row.name.as_str(), row.native_value))
-                .collect::<Vec<_>>(),
-            [
-                ("Gain", Some(0.1)),
-                ("gain_alias", Some(0.2)),
-                ("Gain", Some(0.3)),
-                ("gain_alias", Some(0.7)),
-            ]
-        );
-        assert!(plan.parameters.iter().all(|row| !row.external_claim));
-        Ok(12_345)
-    })
+    let tail = instrument_tail(
+        &mut Default::default(),
+        &original.presets,
+        preset,
+        track,
+        48_000,
+        None,
+        |plan| {
+            assert_eq!(plan.sample_rate, 48_000);
+            assert_eq!(plan.max_frames, 512);
+            assert!(plan.component_state.is_none());
+            assert_eq!(
+                plan.parameters
+                    .iter()
+                    .map(|row| (row.name.as_str(), row.native_value))
+                    .collect::<Vec<_>>(),
+                [
+                    ("Gain", Some(0.1)),
+                    ("gain_alias", Some(0.2)),
+                    ("Gain", Some(0.3)),
+                    ("gain_alias", Some(0.7)),
+                ]
+            );
+            assert!(plan.parameters.iter().all(|row| !row.external_claim));
+            Ok(12_345)
+        },
+    )
     .unwrap();
     assert_eq!(tail, 12_345);
 }
@@ -57,6 +65,7 @@ fn same_preset_lanes_each_contribute_their_own_declared_tail() {
     original.tracks.push(later);
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let tail = instrument_tails_by_lane(
+        &mut Default::default(),
         &resolved,
         &original.presets,
         &mut HashMap::new(),
@@ -86,6 +95,7 @@ fn a_fixture_preset_does_not_end_the_project_tail_reduction() {
     original.tracks.push(later);
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let tail = instrument_tails_by_lane(
+        &mut Default::default(),
         &resolved,
         &original.presets,
         &mut HashMap::new(),
@@ -107,6 +117,7 @@ fn tail_preparation_failure_keeps_plugin_preset_and_track_context() {
     let original = project();
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let error = instrument_tail(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -136,6 +147,7 @@ fn inherited_state_aliases_materialize_only_the_winning_resource() {
         .push(("vst3_state_hex".into(), ParamValue::String("0102".into())));
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     instrument_tail(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -163,6 +175,7 @@ fn failed_external_resource_claim_retains_a_typed_native_refusal_diagnostic() {
     ));
     let resolved = oc_dsl::preset::resolve(&original).unwrap();
     let error = instrument_tail(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -223,6 +236,7 @@ fn output_routing_and_tail_claims_resolve_profile_resources_from_the_same_root()
         vec![1]
     );
     instrument_tail(
+        &mut Default::default(),
         &original.presets,
         &resolved.presets[1],
         &resolved.tracks[0],
@@ -248,6 +262,7 @@ fn shared_group_compares_native_initialization_but_retains_all_external_claims()
         let p = project();
         let resolved = oc_dsl::preset::resolve(&p).unwrap();
         instrument_request(
+            &mut Default::default(),
             &p.presets,
             &resolved.presets[1],
             &resolved.tracks[0],
