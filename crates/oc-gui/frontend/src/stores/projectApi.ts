@@ -22,11 +22,13 @@ export type {
 // Edit history (backend-managed, kept in the app data folder)
 // ============================================================================
 
-export const historyUndo = () => invoke<HistoryStep<ProjectSnapshot>>("history_undo");
-export const historyRedo = () => invoke<HistoryStep<ProjectSnapshot>>("history_redo");
+export const historyUndo = (expectedRevision: number) =>
+  invoke<HistoryStep<ProjectSnapshot>>("history_undo", { expectedRevision });
+export const historyRedo = (expectedRevision: number) =>
+  invoke<HistoryStep<ProjectSnapshot>>("history_redo", { expectedRevision });
 /** Move the cursor so `level` entries are applied; 0 is before the oldest kept one. */
-export const historyJump = (level: number) =>
-  invoke<HistoryStep<ProjectSnapshot>>("history_jump", { level });
+export const historyJump = (level: number, expectedRevision: number) =>
+  invoke<HistoryStep<ProjectSnapshot>>("history_jump", { level, expectedRevision });
 /** Up to `limit` (at most 64) entries older than level `before`, newest first. */
 export const historyPage = (before?: number, limit?: number) =>
   invoke<HistoryPage>("history_page", { before: before ?? null, limit: limit ?? null });

@@ -22,9 +22,10 @@ export interface HistoryView {
 const EMPTY_VIEW: HistoryView = { entries: [], total: 0, applied: 0, journaled: false };
 
 export function createUndoStore(
-  applySnapshot: (snapshot: ProjectSnapshot) => void,
+  applySnapshot: (snapshot: ProjectSnapshot) => boolean | void,
   setError: (message: string) => void,
   context: () => string | number = () => 0,
+  currentRevision: () => number | null = () => 0,
 ) {
   const [undoState, setUndoState] = createSignal<{ canUndo: boolean; canRedo: boolean }>({
     canUndo: false,
@@ -102,33 +103,64 @@ export function createUndoStore(
     };
   }
 
+  // One sequence follows the revisions produced by its own accepted steps.
+  // A new document or independent edit starts a separate sequence immediately.
+  type Sequence = { owner: string | number; tail?: Promise<void> };
+  let sequence: Sequence | undefined;
+
   async function step(
-    run: () => Promise<HistoryStep<ProjectSnapshot>>,
+    run: (revision: number) => Promise<HistoryStep<ProjectSnapshot>>,
     kind: "undid" | "redid" | "jumped",
   ) {
-    const owner = context();
-    try {
-      const answer = await run();
-      if (!ownsContext(owner)) return;
-      if (answer.status === "refused") {
-        if (answer.reason === "agent_editing") showNotice({ kind: "agent_editing" });
-        return;
+    if (currentRevision() === null) return;
+    const group: Sequence = sequence && ownsContext(sequence.owner) ? sequence : { owner: context() };
+    sequence = group;
+    const current = () => sequence === group && ownsContext(group.owner);
+    let refresh: Promise<void> | undefined;
+
+    async function dispatch() {
+      if (!current()) return;
+      const revision = currentRevision();
+      if (revision === null) return;
+      try {
+        const answer = await run(revision);
+        if (!current()) return;
+        if (answer.status === "refused") {
+          if (answer.reason === "agent_editing") {
+            sequence = undefined;
+            showNotice({ kind: "agent_editing" });
+          }
+          return;
+        }
+        if (applySnapshot(answer.snapshot) === false) {
+          if (sequence === group) sequence = undefined;
+          return;
+        }
+        group.owner = context();
+        if (kind !== "jumped" && answer.brief) showNotice({ kind, brief: answer.brief });
+        // Reads already have request guards. Never block the next shortcut on a page.
+        refresh = refreshUndoState();
+      } catch (e) {
+        if (!current()) return;
+        sequence = undefined;
+        setError(String(e));
       }
-      applySnapshot(answer.snapshot);
-      if (kind !== "jumped" && answer.brief) showNotice({ kind, brief: answer.brief });
-      await refreshUndoState();
-    } catch (e) {
-      if (!ownsContext(owner)) return;
-      setError(String(e));
     }
+
+    const turn = group.tail ? group.tail.then(dispatch) : dispatch();
+    group.tail = turn;
+    await turn;
+    if (sequence === group && group.tail === turn) sequence = undefined;
+    await refresh;
   }
 
   const undo = () => step(api.historyUndo, "undid");
   const redo = () => step(api.historyRedo, "redid");
   /** Jump so `level` entries are applied; 0 is before the oldest kept one. */
-  const restoreUndoLevel = (level: number) => step(() => api.historyJump(level), "jumped");
+  const restoreUndoLevel = (level: number) => step(revision => api.historyJump(level, revision), "jumped");
 
   function clearUndoHistory() {
+    sequence = undefined;
     setUndoState({ canUndo: false, canRedo: false });
     setHistoryView(EMPTY_VIEW);
     void refreshUndoState();

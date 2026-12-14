@@ -147,6 +147,74 @@ describe("undo reply ownership", () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
+  it.each(["A:2", "B:1"])("cancels queued steps when the context changes to %s", async next => {
+    let context = "A:1";
+    const reply = deferred<unknown>();
+    invokeMock.mockReturnValueOnce(reply.promise).mockResolvedValue({ status: "refused", reason: "nothing_to_undo" });
+    const apply = vi.fn();
+    const store = createUndoStore(apply, vi.fn(), () => context);
+    const first = store.undo();
+    const queued = store.restoreUndoLevel(1);
+    context = next;
+    // The new owner need not wait for a reply that can no longer apply.
+    await store.undo();
+    expect(calls("history_undo")).toHaveLength(2);
+    reply.resolve({ status: "applied", snapshot: makeSnapshot() });
+    await Promise.all([first, queued]);
+    expect(calls("history_jump")).toHaveLength(0);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("stops a queued step when another edit follows an accepted result", async () => {
+    let revision = 1;
+    invokeMock.mockImplementation(async command => command === "get_undo_state"
+      ? state() : { status: "applied", snapshot: { ...makeSnapshot(), revision: 2 } });
+    const store = createUndoStore(snapshot => {
+      revision = snapshot.revision;
+      queueMicrotask(() => { revision = 3; });
+    }, vi.fn(), () => revision, () => revision);
+    await Promise.all([store.undo(), store.undo()]);
+    expect(calls("history_undo")).toHaveLength(1);
+    expect(revision).toBe(3);
+  });
+
+  it("stops queued mutations after a rejected snapshot, refusal or IPC error", async () => {
+    for (const answer of ["rejected", "agent", "error"]) {
+      invokeMock.mockReset();
+      const apply = vi.fn(() => false);
+      const error = vi.fn();
+      const store = createUndoStore(apply, error);
+      if (answer === "error") invokeMock.mockRejectedValue(new Error("stale"));
+      else invokeMock.mockResolvedValue(answer === "agent"
+        ? { status: "refused", reason: "agent_editing" }
+        : { status: "applied", snapshot: makeSnapshot() });
+      await Promise.all([store.undo(), store.redo()]);
+      expect(calls("history_redo")).toHaveLength(0);
+      expect(calls("get_undo_state")).toHaveLength(0);
+      expect(error).toHaveBeenCalledTimes(answer === "error" ? 1 : 0);
+    }
+  });
+
+  it("does not wait for obsolete status reads before dispatching a later step", async () => {
+    const previous = deferred<unknown>();
+    invokeMock.mockImplementation(async command => {
+      if (command === "get_undo_state") return calls("get_undo_state").length === 1 ? previous.promise : state();
+      return { status: "applied", snapshot: makeSnapshot() };
+    });
+    const store = createUndoStore(vi.fn(), vi.fn());
+    const first = store.undo();
+    await store.redo();
+    previous.resolve({ can_undo: false, can_redo: true });
+    await first;
+    expect(store.undoState()).toEqual({ canUndo: true, canRedo: false });
+  });
+
+  it("does not dispatch while the project is being replaced", async () => {
+    const store = createUndoStore(vi.fn(), vi.fn(), () => "loading", () => null);
+    await store.undo();
+    expect(calls("history_undo")).toHaveLength(0);
+  });
+
   it("does not apply a completed undo snapshot after a document replacement", async () => {
     let context = 1;
     const pending = deferred<unknown>();

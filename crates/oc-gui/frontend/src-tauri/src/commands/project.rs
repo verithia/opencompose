@@ -2177,12 +2177,14 @@ fn agent_editing(inner: &AppStateInner, requests: &crate::ai_service::Requests) 
 enum StepKind {
     Undo,
     Redo,
+    Jump(usize),
 }
 
 fn history_step(
     state: &AppState,
     requests: &crate::ai_service::Requests,
     kind: StepKind,
+    expected_revision: u64,
 ) -> Result<HistoryStep, String> {
     let mut inner = state.lock_inner();
     if agent_editing(&inner, requests) {
@@ -2190,7 +2192,14 @@ fn history_step(
             reason: HistoryRefusal::AgentEditing,
         });
     }
+    // A queued shortcut must still target the revision the person saw.
+    // The mutation and this check share the same document lock.
+    inner.check_revision(Some(expected_revision))?;
     let brief = match kind {
+        StepKind::Jump(level) => {
+            inner.restore_level(level)?;
+            None
+        }
         StepKind::Undo if !inner.undo.can_undo() => {
             return Ok(HistoryStep::Refused {
                 reason: HistoryRefusal::NothingToUndo,
@@ -2220,40 +2229,32 @@ fn history_step(
 /// Ctrl/Cmd+Z from the GUI.
 #[tauri::command]
 pub fn history_undo(
+    expected_revision: u64,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<HistoryStep, String> {
-    history_step(&state, &requests, StepKind::Undo)
+    history_step(&state, &requests, StepKind::Undo, expected_revision)
 }
 
 /// Ctrl/Cmd+Shift+Z from the GUI.
 #[tauri::command]
 pub fn history_redo(
+    expected_revision: u64,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<HistoryStep, String> {
-    history_step(&state, &requests, StepKind::Redo)
+    history_step(&state, &requests, StepKind::Redo, expected_revision)
 }
 
 /// A click on a History entry: move the cursor so `level` entries are applied.
 #[tauri::command]
 pub fn history_jump(
     level: usize,
+    expected_revision: u64,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<HistoryStep, String> {
-    let mut inner = state.lock_inner();
-    if agent_editing(&inner, &requests) {
-        return Ok(HistoryStep::Refused {
-            reason: HistoryRefusal::AgentEditing,
-        });
-    }
-    inner.restore_level(level)?;
-    inner.sync_history();
-    Ok(HistoryStep::Applied {
-        snapshot: Box::new(snapshot(&inner)),
-        brief: None,
-    })
+    history_step(&state, &requests, StepKind::Jump(level), expected_revision)
 }
 
 /// One page of the history, newest first: up to `limit` (at most 64) entries
@@ -2438,6 +2439,36 @@ mod history_step_tests {
         }
     }
 
+    fn current_step(
+        state: &AppState,
+        requests: &crate::ai_service::Requests,
+        kind: StepKind,
+    ) -> Result<HistoryStep, String> {
+        let revision = state.lock_inner().revision;
+        history_step(state, requests, kind, revision)
+    }
+
+    #[test]
+    fn a_stale_gui_step_never_moves_the_current_history_cursor() {
+        let state = edited();
+        let requests = crate::ai_service::Requests::default();
+        let revision = state.lock_inner().revision;
+        history_step(&state, &requests, StepKind::Undo, revision).unwrap();
+        for kind in [StepKind::Redo, StepKind::Jump(1)] {
+            assert!(history_step(&state, &requests, kind, revision).is_err());
+            let inner = state.lock_inner();
+            assert_eq!(inner.project.properties.tempo, 120.0);
+            assert_eq!(inner.undo.applied_level(), 0);
+            assert_eq!(inner.revision, revision + 1);
+        }
+        history_step(&state, &requests, StepKind::Jump(1), revision + 1).unwrap();
+        assert!(history_step(&state, &requests, StepKind::Undo, revision + 1).is_err());
+        let inner = state.lock_inner();
+        assert_eq!(inner.project.properties.tempo, 133.0);
+        assert_eq!(inner.undo.applied_level(), 1);
+        assert_eq!(inner.revision, revision + 2);
+    }
+
     #[test]
     fn the_persons_undo_waits_while_an_agent_batch_is_open() {
         let state = edited();
@@ -2445,13 +2476,13 @@ mod history_step_tests {
         state
             .begin_transaction("turn".into(), crate::state::panel_batch_owner(Some("s")))
             .unwrap();
-        for kind in [StepKind::Undo, StepKind::Redo] {
-            let step = history_step(&state, &requests, kind).unwrap();
+        for kind in [StepKind::Undo, StepKind::Redo, StepKind::Jump(0)] {
+            let step = current_step(&state, &requests, kind).unwrap();
             assert_eq!(refused(step), Some(HistoryRefusal::AgentEditing));
         }
         assert_eq!(state.lock_inner().project.properties.tempo, 133.0);
         state.rollback_transaction().unwrap();
-        let step = history_step(&state, &requests, StepKind::Undo).unwrap();
+        let step = current_step(&state, &requests, StepKind::Undo).unwrap();
         let HistoryStep::Applied { brief, snapshot } = step else {
             panic!("the undo runs once the batch is gone");
         };
@@ -2473,7 +2504,7 @@ mod history_step_tests {
         let state = edited();
         let requests = crate::ai_service::Requests::default();
         let HistoryStep::Applied { brief, .. } =
-            history_step(&state, &requests, StepKind::Undo).unwrap()
+            current_step(&state, &requests, StepKind::Undo).unwrap()
         else {
             panic!("the undo runs");
         };
@@ -2486,7 +2517,7 @@ mod history_step_tests {
             }]
         );
         let HistoryStep::Applied { brief, .. } =
-            history_step(&state, &requests, StepKind::Redo).unwrap()
+            current_step(&state, &requests, StepKind::Redo).unwrap()
         else {
             panic!("the redo runs");
         };
@@ -2499,7 +2530,7 @@ mod history_step_tests {
         let state = edited();
         let requests = crate::ai_service::Requests::default();
         let _claim = requests.claim_for("turn-1", None).unwrap().unwrap();
-        let step = history_step(&state, &requests, StepKind::Undo).unwrap();
+        let step = current_step(&state, &requests, StepKind::Undo).unwrap();
         assert_eq!(refused(step), Some(HistoryRefusal::AgentEditing));
         assert_eq!(state.lock_inner().project.properties.tempo, 133.0);
     }
@@ -2508,9 +2539,9 @@ mod history_step_tests {
     fn an_empty_history_answers_with_a_typed_refusal() {
         let state = AppState::new();
         let requests = crate::ai_service::Requests::default();
-        let undo = history_step(&state, &requests, StepKind::Undo).unwrap();
+        let undo = current_step(&state, &requests, StepKind::Undo).unwrap();
         assert_eq!(refused(undo), Some(HistoryRefusal::NothingToUndo));
-        let redo = history_step(&state, &requests, StepKind::Redo).unwrap();
+        let redo = current_step(&state, &requests, StepKind::Redo).unwrap();
         assert_eq!(refused(redo), Some(HistoryRefusal::NothingToRedo));
     }
 }

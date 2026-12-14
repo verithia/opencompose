@@ -110,7 +110,8 @@ const {
   restoreUndoLevel,
   clearUndoHistory,
 } = createUndoStore(applySnapshot, setError,
-  () => `${projectLoadEpoch}:${documentLoadPending ?? "ready"}:${appliedRevision}`);
+  () => `${projectLoadEpoch}:${documentLoadPending ?? "ready"}:${documentIdentity().generation}:${appliedRevision}`,
+  () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null);
 
 const {
   loop,
