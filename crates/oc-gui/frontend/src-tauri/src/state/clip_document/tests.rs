@@ -261,6 +261,23 @@ fn clip_history_never_treats_discard_or_provisional_edits_as_a_save() {
 }
 
 #[test]
+fn discard_revokes_an_authored_save_before_publication() {
+    let (dir, state) = opened();
+    edit_source(&mut state.lock_inner(), SONG.replace("C4 q", "D4 q"));
+    let save = commands::snapshot_for_save(None, &state).unwrap();
+    crate::quit_intent::discard_document(&state).unwrap();
+    assert!(matches!(
+        commands::save_captured(save, &state),
+        Err(commands::ProjectError::SaveChanged { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Clip.ocp")).unwrap(),
+        SONG
+    );
+    assert!(state.lock_inner().discard_pending);
+}
+
+#[test]
 fn stale_clip_save_as_refuses_before_writing() {
     let (dir, state) = opened();
     let target = dir.path().join("copy.ocp");

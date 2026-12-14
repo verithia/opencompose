@@ -1400,6 +1400,8 @@ pub struct AppStateInner {
     /// An edit or a project load clears it, because both are about a document
     /// the answer no longer covers.
     pub discard_pending: bool,
+    /// A later edit clears discard_pending but cannot revive an older Save As.
+    pub(crate) discard_epoch: u64,
     /// `quit_now` ran: the exit flush may publish one last time.
     pub exit_ready: bool,
     /// When the recovery writer last started its interval or wrote a copy.
@@ -1596,6 +1598,7 @@ impl AppState {
                 workspace: None,
                 dirty: false,
                 discard_pending: false,
+                discard_epoch: 0,
                 exit_ready: false,
                 autosave_at: None,
                 autosave_digest: 0,

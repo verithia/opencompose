@@ -27,6 +27,7 @@ pub const QUIT_MENU_ID: &str = "opencompose-quit";
 pub(crate) fn discard(inner: &mut AppStateInner) -> ProjectSnapshot {
     inner.dirty = false;
     inner.discard_pending = true;
+    inner.discard_epoch = inner.discard_epoch.wrapping_add(1);
     inner.exit_ready = false;
     inner.autosave_at = None;
     inner.autosave_digest = 0;

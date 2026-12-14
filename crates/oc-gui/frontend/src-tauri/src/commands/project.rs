@@ -957,6 +957,7 @@ pub(crate) struct SaveRequest {
     pub(crate) save_path: PathBuf,
     written_revision: Arc<AtomicU64>,
     save_epoch: u64,
+    discard_epoch: u64,
     pub(crate) revision: u64,
     relocated: bool,
     /// How the project's stores follow the file when the save gives it a new
@@ -1023,6 +1024,9 @@ fn snapshot_for_save_at(
     source: Option<SaveSource>,
 ) -> Result<SaveRequest, ProjectError> {
     let mut inner = state.lock_inner();
+    if inner.discard_pending {
+        return Err(ProjectError::save_changed());
+    }
     if source.is_some_and(|source| {
         source.revision != inner.revision
             || source.path != inner.file_path
@@ -1067,6 +1071,7 @@ fn snapshot_for_save_at(
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
         save_epoch: inner.save_epoch,
+        discard_epoch: inner.discard_epoch,
         written_revision: inner.track_save_target(&save_path),
         save_path,
         revision: inner.revision,
@@ -1140,6 +1145,7 @@ fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
     inner.revision == request.revision
         && inner.file_path == request.old_path
         && inner.save_epoch == request.save_epoch
+        && inner.discard_epoch == request.discard_epoch
         && inner.transaction.is_none()
         && !inner.previewing()
         && (!has_active_take(inner)
@@ -1232,8 +1238,10 @@ pub(crate) fn save_captured(
             None
         };
         let mut inner = state.lock_inner();
-        // A copy can win on disk without publishing a new document path.
-        if request.written_revision.load(Ordering::Relaxed) > request.revision {
+        // Even a distinct stale copy must respect a later Don't Save.
+        if inner.discard_epoch != request.discard_epoch
+            || request.written_revision.load(Ordering::Relaxed) > request.revision
+        {
             return Err(ProjectError::save_changed());
         }
         // A distinct destination can keep a copy. After another publication,
