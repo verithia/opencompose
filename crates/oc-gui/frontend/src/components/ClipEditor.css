@@ -1,0 +1,130 @@
+.clip-editor {
+  --ce-height: max(20px, 1.65em);
+  container-type: size;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+.clip-editor :is(button,select) {
+  font: inherit;
+  color: inherit;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+.clip-editor :is(button,select):hover { background: var(--bg-surface); }
+.clip-editor button[aria-pressed=true] { background: color-mix(in srgb, var(--accent) 18%, var(--bg-secondary)); }
+.clip-editor:focus-visible, .clip-editor :is(button,select):focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: -2px;
+}
+.ce-heading, .ce-switch, .ce-body header, .ce-performance footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+  overflow-x: auto;
+  white-space: nowrap;
+  flex: none;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+}
+.ce-heading > *, .ce-switch > *, .ce-body header > * { flex: none; }
+.ce-heading select, .ce-heading strong { max-width: 22em; overflow: hidden; text-overflow: ellipsis; }
+.ce-heading button { margin-left: auto; background: var(--bg-primary); }
+.ce-switch, .ce-active { display: none; }
+.ce-body {
+  display: grid;
+  grid-template-columns: minmax(10em, 14%) minmax(13em, 17%) minmax(14em, 18%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+}
+.ce-body.ce-media { grid-template-columns: minmax(10em, 17%) minmax(0, 1fr); }
+.ce-body section { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--border); }
+.ce-body header { font-weight: 600; padding-block: 5px; }
+.ce-list { overflow: auto; flex: 1; min-height: 0; }
+.ce-list button {
+  display: flex;
+  text-align: left;
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  padding: 5px 8px;
+  min-height: 26px;
+  background: var(--bg-primary);
+}
+.ce-list button[aria-pressed=true] { box-shadow: inset 0 -2px var(--accent); }
+.ce-clips .ce-list button { display: block; border-left: 4px solid var(--ce-ink); }
+.ce-clips button, .ce-list button > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ce-parts button { flex-direction: column; gap: 2px; }
+.ce-parts button span, .ce-parts small { color: var(--text-secondary); }
+.ce-outputs button { justify-content: space-between; gap: 6px; }
+.ce-single { padding: 5px 8px; overflow-wrap: anywhere; }
+.ce-outputs button span:last-child { flex: none; }
+.ce-outputs .ce-list { flex: 0 1 auto; min-height: 26px; max-height: 48%; }
+.ce-mix, .ce-details { overflow: auto; padding: 6px 8px; overflow-wrap: anywhere; line-height: 1.5; }
+.ce-mix strong { display: block; margin-top: 4px; color: var(--text-secondary); }
+.ce-performance footer { border-top: 1px solid var(--border); }
+.ce-roll { flex: 1; min-height: 0; overflow: auto; }
+.ce-board { position: relative; min-height: 100%; display: grid; grid-template-columns: 96px 1fr; }
+.ce-lanes { position: sticky; z-index: 2; left: 0; background: var(--bg-secondary); border-right: 1px solid var(--border); }
+.ce-lanes > div {
+  box-sizing: border-box;
+  line-height: var(--ce-height);
+  height: var(--ce-height);
+  padding-inline: 6px;
+  border-bottom: 1px solid var(--grid-line);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ce-lanes > .accidental { background: var(--bg-void); }
+.ce-grid {
+  position: relative;
+  background:
+    linear-gradient(90deg, var(--grid-beat) 1px, transparent 1px) 0 0 / var(--ce-quarter) 100%,
+    linear-gradient(var(--grid-line) 1px, transparent 1px) 0 0 / 100% var(--ce-height);
+}
+.clip-editor .ce-key {
+  position: absolute;
+  height: calc(var(--ce-height) - 4px);
+  padding: 0;
+  border: none;
+  background: var(--note-fill);
+  color: var(--bg-primary);
+  overflow: hidden;
+  white-space: nowrap;
+  min-width: 4px;
+}
+.clip-editor .ce-key[aria-pressed=true], .clip-editor .ce-key:hover {
+  background: var(--note-selected);
+  box-shadow: inset 0 0 0 1px var(--text-primary);
+  z-index: 1;
+}
+
+/* At high UI scales each column gets the full panel, with the active scope
+   and all navigation choices still reachable from the two compact strips. */
+@container (max-width: 850px) {
+  .ce-switch { display: flex; gap: 4px; }
+  .ce-active { display: inline; }
+  .ce-heading select, .ce-heading strong { max-width: 12em; }
+  .ce-body, .ce-body.ce-media { grid-template-columns: minmax(0, 1fr); }
+  .clip-editor:not([data-column=clips]) .ce-clips,
+  .clip-editor:not([data-column=parts]) .ce-parts,
+  .clip-editor:not([data-column=outputs]) .ce-outputs,
+  .clip-editor:not([data-column=roll]) :is(.ce-performance, .ce-details) { display: none; }
+}
+@container (max-height: 190px) {
+  .ce-heading, .ce-switch { padding-block: 1px; }
+  .ce-body { min-height: 112px; }
+}

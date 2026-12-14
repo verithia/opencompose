@@ -49,6 +49,7 @@ afterEach(() => {
   closeContextMenu();
   cleanup();
   panelStore.closeSidebar();
+  panelStore.closeBottom();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -74,8 +75,11 @@ it("keeps empty rows, combined instruments and keyboard access to an overlapping
   expect(placement(6)).toHaveAttribute("aria-pressed", "true");
   expect(placement(6)).toHaveFocus();
   fireEvent.dblClick(placement(6));
-  expect(panelStore.sidebarTab()).toBe("dsl");
-  expect(panelStore.sidebarOpen()).toBe(true);
+  expect(panelStore.bottomMode()).toBe("clips");
+  panelStore.closeBottom();
+  fireEvent.keyDown(placement(4), { key: "Enter" });
+  expect(panelStore.bottomMode()).toBe("clips");
+  expect(store.selectedPlacementId()).toBe(4);
   expect(edits()).toEqual([]);
 });
 

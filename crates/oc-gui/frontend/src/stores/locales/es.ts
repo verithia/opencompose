@@ -1,3 +1,4 @@
+import { clipEditorCopy } from "./clipEditorCopy";
 import { guideCopy } from "./guideCopy";
 import type { I18nKey } from "./en";
 import { esCompletion } from "./esCompletion";
@@ -114,6 +115,7 @@ export const es = {
   ...presetCopy["es"],
   ...synthCopyLocales["es"],
   ...toolResultCopy["es"],
+  ...clipEditorCopy["es"],
   ...guideCopy["es"],
   "onboarding.sound.title": "Comprueba el sonido",
   "onboarding.sound.body": "Reproduce y detén una frase suave del sintetizador integrado. No modifica el proyecto ni requiere clave API o plugins.",

@@ -578,6 +578,8 @@ describe("authored transport clock", () => {
   it("submits one stamped edit on Enter, then uses the next revision for the meter", async () => {
     const { tempo, meter, form } = await open();
     store.setSelectedPlacementId(11);
+    const selected = { clip: 2, placement: 11, part: 3, name: "Hats", output: "out2" };
+    store.setSelectedClipPart(selected);
     tempo.focus();
     fireEvent.input(tempo, { target: { value: "135.5" } });
     invokeMock.mockResolvedValueOnce(clips(8, 135.5));
@@ -597,6 +599,7 @@ describe("authored transport clock", () => {
     fireEvent.submit(form()!);
     await vi.waitFor(() => expect(meter.textContent).toBe("3/4"));
     expect(store.selectedPlacementId()).toBe(11);
+    expect(store.selectedClipPart()).toEqual(selected);
     expect(edits()).toEqual([
       ["clip_clock", { request: { document_start: 4, revision: 7, content_epoch: 10, save_epoch: 2,
         edit: { kind: "tempo", tempo: 135.5 } } }],

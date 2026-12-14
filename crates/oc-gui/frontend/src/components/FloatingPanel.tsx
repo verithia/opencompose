@@ -5,6 +5,7 @@ import { beginPointerDrag } from "../utils/pointerDrag";
 
 interface FloatingPanelProps {
   id: PanelId;
+  label?: string;
   mode: "floating";
   x: number;
   y: number;
@@ -95,7 +96,7 @@ export function FloatingPanel(props: {
         onPointerDown={handleTitlePointerDown}
         onDblClick={handleTitleDblClick}
       >
-        <span class="floating-panel-label">{PANEL_LABELS[p().id as PanelId] ?? p().id}</span>
+        <span class="floating-panel-label">{p().label ?? PANEL_LABELS[p().id] ?? p().id}</span>
         <div class="floating-panel-btns">
           <button
             class="floating-panel-btn"

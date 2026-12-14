@@ -1,3 +1,4 @@
+import { clipEditorCopy } from "./clipEditorCopy";
 import { guideCopy } from "./guideCopy";
 import type {
  I18nKey } from "./en";
@@ -101,6 +102,7 @@ export const zhHant = {
   ...presetCopy["zh-Hant"],
   ...synthCopyLocales["zh-Hant"],
   ...toolResultCopy["zh-Hant"],
+  ...clipEditorCopy["zh-Hant"],
   ...guideCopy["zh-Hant"],
   "recovery.menu": "復原自動儲存…",
   "recovery.menuDisabled": "沒有比已儲存專案更新的自動儲存。",
