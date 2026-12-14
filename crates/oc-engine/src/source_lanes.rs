@@ -81,10 +81,7 @@ pub fn plan(project: &Project) -> Result<LanePlan<'_>, String> {
             lane.inline_patterns.push(pattern.clone());
             push_source(project, &mut tracks, start, lane)?;
         }
-        if !track.phrases.is_empty()
-            || !track.patterns.is_empty()
-            || (track.pattern_clip_count() == 0 && track.inline_patterns.is_empty())
-        {
+        if has_base_source(track) {
             push_source(project, &mut tracks, start, base)?;
         }
         targets.extend(std::iter::repeat_n(target, tracks.len() - start));
@@ -171,21 +168,74 @@ fn push_source(
     Ok(())
 }
 
+fn has_base_source(track: &Track) -> bool {
+    !track.phrases.is_empty()
+        || !track.patterns.is_empty()
+        || (track.pattern_clips().next().is_none() && track.inline_patterns.is_empty())
+}
+
+fn pattern_source<'a>(
+    host: &'a Track,
+    pattern: &'a PatternDef,
+) -> (Option<&'a str>, &'a oc_dsl::ast::InstrumentPath) {
+    let preset = authored_preset(pattern.preset.as_deref()).or(host.preset.as_deref());
+    let category = pattern.instrument.category.trim();
+    let instrument = if !category.is_empty()
+        && !category.eq_ignore_ascii_case("unknown")
+        && !category.eq_ignore_ascii_case("audio")
+    {
+        &pattern.instrument
+    } else {
+        &host.instrument
+    };
+    (preset, instrument)
+}
+
+/// Visit the same preset owners as plan() without copying a lane (including
+/// its engine parameters) per placement. The renderer still validates all
+/// references and shared outputs when it constructs the real lanes.
+#[cfg(feature = "plugin-host")]
+pub(crate) fn visit_instrument_presets(project: &Project, mut visit: impl FnMut(usize, &str)) {
+    let patterns: std::collections::HashMap<_, _> = project
+        .patterns
+        .iter()
+        .rev()
+        .map(|pattern| (pattern.name.as_str(), pattern))
+        .collect();
+    for (owner, track) in project.tracks.iter().enumerate() {
+        if track.instrument.is_midi_only() {
+            continue;
+        }
+        if (track.performance.is_some() || has_base_source(track))
+            && let Some(preset) = track.preset.as_deref()
+        {
+            visit(owner, preset);
+        }
+        if track.performance.is_some() {
+            continue;
+        }
+        let placed = track
+            .pattern_clips()
+            .filter_map(|clip| patterns.get(clip.pattern.as_str()).copied());
+        for pattern in placed.chain(&track.inline_patterns) {
+            let (preset, instrument) = pattern_source(track, pattern);
+            if let Some(preset) = preset
+                && !instrument.is_midi_only()
+            {
+                visit(owner, preset);
+            }
+        }
+    }
+}
+
 fn pattern_lane(base: &Track, host: &Track, pattern: &PatternDef) -> Track {
     let mut lane = base.clone();
     lane.phrases.clear();
     lane.patterns.clear();
     lane.effects = pattern.effects.clone();
-    lane.preset = authored_preset(pattern.preset.as_deref())
-        .map(str::to_owned)
-        .or_else(|| host.preset.clone());
-    let category = pattern.instrument.category.trim();
-    if !category.is_empty()
-        && !category.eq_ignore_ascii_case("unknown")
-        && !category.eq_ignore_ascii_case("audio")
-    {
-        lane.instrument = pattern.instrument.clone();
-    }
+    let (preset, instrument) = pattern_source(host, pattern);
+    lane.preset = preset.map(str::to_owned);
+    lane.instrument = instrument.clone();
     lane
 }
 
@@ -260,6 +310,42 @@ mod tests {
   clip: lead [1:1 - 2:1]
   clip: bass [2:1 - 3:1]
 "#;
+
+    #[cfg(feature = "plugin-host")]
+    #[test]
+    fn borrowed_preset_owners_match_shared_and_independent_lanes() {
+        use std::collections::BTreeSet;
+
+        let mut project = project(TWO_PRESETS);
+        let mut inline = project.patterns[0].clone();
+        inline.preset = None;
+        inline.name = "local".into();
+        project.tracks[0].inline_patterns.push(inline);
+        let mut empty = project.tracks[0].clone();
+        empty.name = "live".into();
+        empty.inline_patterns.clear();
+        empty.clips.set_pattern_clips(std::iter::empty());
+        empty.preset = Some("dark".into());
+        project.tracks.push(empty);
+        for pair in [None, Some(0)] {
+            project.tracks[0].output_pair = pair;
+            let lanes = plan(&project).unwrap();
+            let mut expected = BTreeSet::new();
+            for (&owner, lane) in lanes.targets.iter().zip(&lanes.tracks().tracks) {
+                if !lane.instrument.is_midi_only()
+                    && let Some(name) = &lane.preset
+                {
+                    expected.insert((owner, name.clone()));
+                }
+            }
+            assert_eq!(expected.len(), 3);
+            let mut actual = BTreeSet::new();
+            visit_instrument_presets(&project, |owner, name| {
+                actual.insert((owner, name.to_owned()));
+            });
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn a_pattern_preset_becomes_its_own_lane() {

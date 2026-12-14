@@ -498,6 +498,17 @@ it("discards unsent note fields only when Save As publishes the new path", async
   expect(edits()).toEqual([]);
 });
 
+it("submits the fresh numeric edit stamp after an inverse leaves the revision unchanged", async () => {
+  render(() => <ClipEditor />);
+  const { key } = drumsBoard();
+  expect(store.applyExternalSnapshot({ ...fixture(1), content_epoch: 7 })).toBe(true);
+  expect(store.documentRevision()).toBe(1);
+  invokeMock.mockResolvedValueOnce({ ...fixture(2), content_epoch: 8 });
+  fireEvent.keyDown(key, { key: "ArrowDown" });
+  expect(edits()[0].base).toEqual({ document_start: 3, revision: 1, content_epoch: 7, save_epoch: 5 });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
+
 it("cancels a held pad drag when Save As changes only the path", async () => {
   render(() => <ClipEditor />);
   const { key, grid } = drumsBoard();
