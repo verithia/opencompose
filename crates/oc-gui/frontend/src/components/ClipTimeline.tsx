@@ -14,6 +14,7 @@ import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
 import { TextPromptDialog } from "./TextPromptDialog";
 import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipThumbnail } from "./ClipThumbnail";
+import { InlineTimelineName, labelActions, type RenameTarget } from "./TimelineLabels";
 import { isContextMenuOpen, openContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useTooltip } from "./Tooltip";
 import "./ClipTimeline.css";
@@ -84,15 +85,16 @@ export function ClipTimeline() {
   const [dragging, setDragging] = createSignal<ClipRowPlacement>();
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
   const [follow, setFollow] = createSignal(true);
-  const [pending, setPending] = createSignal(false);
+  const [pendingOwner, setPendingOwner] = createSignal<number>();
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
+  const [rename, setRename] = createSignal<RenameTarget>();
   const [menuOpener, setMenuOpener] = createSignal<ClipRowPlacement>();
-  // Both surfaces move focus away from the button. On close they clear their
+  // Menus and their inputs move focus away from the button. On close they clear their
   // state before restoring focus, so keep the opener through that handoff.
   createEffect(() => {
-    if (!menuOpener() || isContextMenuOpen() || prompt()) return;
+    if (!menuOpener() || isContextMenuOpen() || prompt() || rename()) return;
     queueMicrotask(() => {
-      if (!isContextMenuOpen() && !prompt()) setMenuOpener(undefined);
+      if (!isContextMenuOpen() && !prompt() && !rename()) setMenuOpener(undefined);
     });
   });
   const [ghost, setGhost] = createSignal<{ row: number; start: number; duration: number }>();
@@ -187,6 +189,7 @@ export function ClipTimeline() {
   const barLeft = (bar: number) => px(clock().barStartQuarter(bar) * scale());
   createEffect(on(() => store.documentIdentity().generation, () => {
     cancel?.();
+    setRename(undefined);
     setPrompt(undefined);
     if (viewport) { viewport.scrollTop = 0; fit(); }
   }, { defer: true }));
@@ -195,20 +198,27 @@ export function ClipTimeline() {
     const x = cursor() * scale() - viewport.scrollLeft;
     if (x < 0 || x > available()) viewport.scrollLeft += x - available() / 6;
   });
-  const blocked = () => store.documentLoadPending || !!store.dslDraft() || pending();
-  async function edit(id: number, run: () => Promise<boolean>) {
+  const blocked = () => store.documentLoadPending || !!store.dslDraft() ||
+    pendingOwner() === store.documentIdentity().generation;
+  async function edit(id: number | { track: number }, run: () => Promise<boolean>) {
     if (blocked()) return;
     const generation = store.documentIdentity().generation;
-    const opener = button(id);
+    const header = (track: number) => viewport.querySelector<HTMLElement>('[data-clip-row="' + track + '"] .clip-row-button');
+    const opener = typeof id === "number" ? button(id) : header(id.track);
     let restore = opener === document.activeElement;
     // A different focused placement can also disappear in the same snapshot.
     const moved = (event: FocusEvent) => { if (event.relatedTarget) restore = false; };
     opener?.addEventListener("focusout", moved);
-    setPending(true);
+    setPendingOwner(generation);
     try {
       if (!await run() || !restore || opener?.isConnected || !viewport.isConnected ||
         document.activeElement !== document.body || generation !== store.documentIdentity().generation ||
-        store.documentLoadPending || store.selectedPlacementId() !== id) return;
+        store.documentLoadPending) return;
+      if (typeof id !== "number") {
+        header(id.track)?.focus({ preventScroll: true });
+        return;
+      }
+      if (store.selectedPlacementId() !== id) return;
       // A move can land outside the mounted range. Reveal the replacement
       // using its committed position, never the stale prompt coordinates.
       for (const row of rows()) {
@@ -219,13 +229,14 @@ export function ClipTimeline() {
     catch (err) { if (generation === store.documentIdentity().generation) store.setError(String(err)); }
     finally {
       opener?.removeEventListener("focusout", moved);
-      setPending(false);
+      setPendingOwner(owner => owner === generation ? undefined : owner);
     }
   }
   const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());
   let cancel: (() => void) | undefined;
   createEffect(on(rows, () => {
     cancel?.();
+    setRename(undefined);
     setPrompt(undefined);
   }, { defer: true }));
   function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
@@ -279,11 +290,11 @@ export function ClipTimeline() {
     });
   }
 
-  function context(e: MouseEvent | KeyboardEvent, row: ClipRow, p: ClipRowPlacement) {
+  function context(e: MouseEvent | KeyboardEvent, row: ClipRow, p?: ClipRowPlacement) {
     e.preventDefault();
     const opener = e.currentTarget as HTMLElement;
     opener.focus({ preventScroll: true });
-    store.setSelectedPlacementId(p.id);
+    if (p) store.setSelectedPlacementId(p.id);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const current = () => generation === store.documentIdentity().generation &&
@@ -292,10 +303,20 @@ export function ClipTimeline() {
     const rect = opener.getBoundingClientRect();
     const x = keyboard ? rect.left : e.clientX;
     const y = keyboard ? rect.bottom : e.clientY;
+    const labels = labelActions({
+      row, placement: p, uses: p ? uses().get(p.clipId) ?? 1 : 0, anchor: opener,
+      current, disabled: blocked(), rename: setRename,
+      edit: submit => { void edit(p?.id ?? { track: row.id }, submit); },
+    });
+    const menu = { x, y, className: "timeline-label-menu", keepActiveVisible: true };
+    if (!p) {
+      openContextMenu({ ...menu, items: [{ type: "heading", label: row.name }, ...labels] });
+      return;
+    }
     const sameTime = row.placements.filter(v => keyboard ? v.start < p.end && v.end > p.start
       : v.start <= at(x) && v.end > at(x));
     const items: ContextMenuItem[] = [
-      { type: "heading", label: p.label },
+      { type: "heading", label: p.label }, ...labels, { type: "separator" },
       { label: t("clipEditor.open"), onSelect: () => { if (current()) showClipEditor(p.id); } },
       { label: t("arrangement.seek"), onSelect: () => { if (current()) void store.seek(p.start); } },
       { label: t("dsl.move"), disabled: blocked(), onSelect: () => {
@@ -318,12 +339,18 @@ export function ClipTimeline() {
       if (current()) setPrompt({ placement: p, track: row.id, unique: true });
     } });
     items.push({ label: t("arrangement.editSource"), onSelect: () => { if (current()) showClipSource(); } });
-    if (sameTime.length > 1) items.push({ type: "separator" }, ...sameTime.map(v => ({
-      label: v.label + " · " + positionLabel(clock(), v.start) + " · #" + v.id,
-      checked: v === p, onSelect: () => { if (current()) reveal(row, v); },
-    })));
+    if (sameTime.length > 1) {
+      const overlaps = sameTime.map((v, i) => ({
+        label: v.label + " · " + positionLabel(clock(), v.start) + " · " + (i + 1) + "/" + sameTime.length,
+        checked: v === p, onSelect: () => { if (current()) reveal(row, v); },
+      }));
+      items.push({ type: "separator" });
+      if (overlaps.length > 3) {
+        items.push({ type: "group", label: t("arrangement.overlaps", { n: overlaps.length }), items: overlaps });
+      } else items.push(...overlaps);
+    }
     items.push({ type: "separator" }, { type: "info", rows: details(row, p) });
-    openContextMenu({ x, y, items });
+    openContextMenu({ ...menu, items });
     setMenuOpener(p);
   }
 
@@ -419,11 +446,15 @@ export function ClipTimeline() {
           }, [], { equals: (a, b) => a.length === b.length && a.every((p, i) => p === b[i]) });
           return <div class="clip-row" data-clip-row={row.id} ref={el => visibility.observe(el, setNearby)}
             style={{ "--row-ink": row.color || "var(--track-color-" + (index() % 8) + ")" }}>
-            <div class="clip-gutter">
+            <button type="button" class="clip-gutter clip-row-button" aria-haspopup="menu"
+              onContextMenu={e => context(e, row)} onClick={e => context(e, row)}
+              onKeyDown={e => {
+                if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row);
+              }}>
               <small>{String(index() + 1).padStart(2, "0")}</small>
               <span title={row.name}>{row.name}</span>
               <Show when={row.muted}><small>{t("tooltip.muted")}</small></Show>
-            </div>
+            </button>
             <div class="clip-band" onFocusOut={() => setFocused(undefined)} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
               <PlacementButtons placements={visible()}>{p => {
                 const w = () => (p.end - p.start) * scale();
@@ -504,6 +535,8 @@ export function ClipTimeline() {
         </select>
       </label></div>
     </div>
+    <Show when={rename()} keyed>{target => <InlineTimelineName target={target}
+      close={() => { if (rename() === target) setRename(undefined); }} />}</Show>
     <Show when={prompt()} keyed>{item => {
       const p = item.placement;
       const revision = store.documentRevision();

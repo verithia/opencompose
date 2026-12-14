@@ -958,6 +958,18 @@ function makePlacementUnique(placement: number, name: string, expected: number) 
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
 }
 
+/** A context menu or its inline rename may outlive a save or a document load. */
+function captureLabelEdit() {
+  const current = documentRequestOwner();
+  const revision = documentRevision();
+  const content = appliedContentEpoch();
+  const saved = appliedSaveEpoch;
+  return async (edit: api.LabelEdit) => {
+    if (!current() || content !== appliedContentEpoch() || saved !== appliedSaveEpoch) return false;
+    return scopedEdit(revision, base => api.clipLabel(base, edit));
+  };
+}
+
 async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>) {
   const contentEpoch = appliedContentEpoch();
   if (documentStart === undefined || contentEpoch === undefined) return false;
@@ -2180,6 +2192,7 @@ export const store = {
   movePlacement,
   makePlacementUnique,
   scopedEdit,
+  captureLabelEdit,
   moveProject,
   setProjectName,
   openFile,

@@ -2,7 +2,7 @@
 use super::shared::{ProjectSnapshot, project_root, run_blocking, snapshot};
 use crate::state::{
     AppState, AppStateInner, UndoEdit, UndoScope,
-    clip_document::{Candidate, Issue},
+    clip_document::{Candidate, Issue, PlaybackGap},
 };
 use oc_dsl::authored::{
     ClipContent, ClipDefinition, ClipId, InstrumentClip, PlacedContent, PlacementId, Project,
@@ -29,7 +29,7 @@ pub struct Base {
     save_epoch: u64,
 }
 
-fn publication(message: String) -> Issue {
+pub(super) fn publication(message: String) -> Issue {
     Issue::refusal("clip.publication", message)
 }
 
@@ -49,7 +49,7 @@ fn operation(error: EditError) -> Issue {
 }
 
 impl Base {
-    fn check(self, inner: &AppStateInner) -> Result<(), Issue> {
+    pub(super) fn check(self, inner: &AppStateInner) -> Result<(), Issue> {
         if self.document_start != inner.document_start
             || self.revision != inner.revision
             || self.content_epoch != inner.content_epoch
@@ -70,11 +70,24 @@ impl Base {
         next: Option<Candidate>,
         label: &str,
     ) -> Result<ProjectSnapshot, Issue> {
+        self.publish_if(inner, next, label, PartialEq::eq)
+    }
+
+    pub(super) fn publish_if(
+        self,
+        inner: &mut AppStateInner,
+        next: Option<Candidate>,
+        label: &str,
+        same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
+    ) -> Result<ProjectSnapshot, Issue> {
         self.check(inner)?;
         let previous = inner.authored.as_ref().ok_or_else(target)?;
         if let Some(next) = next {
             if let Some(gap) = &next.document.playback_gap
-                && previous.playback_gap.as_ref() != Some(gap)
+                && !previous
+                    .playback_gap
+                    .as_ref()
+                    .is_some_and(|old| same_gap(old, gap))
             {
                 return Err(Issue::refusal("clip.playback", gap.message.clone()));
             }
@@ -107,7 +120,7 @@ impl Ids {
     }
 }
 
-fn definition(project: &mut Project, id: ClipId) -> Result<&mut ClipDefinition, Issue> {
+pub(super) fn definition(project: &mut Project, id: ClipId) -> Result<&mut ClipDefinition, Issue> {
     project
         .clips
         .iter_mut()

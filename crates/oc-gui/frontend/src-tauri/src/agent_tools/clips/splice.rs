@@ -5,6 +5,9 @@ use super::Issue;
 use oc_dsl::authored::{ClipContent, Document, Line, OutputMix, Project, parse_document};
 use std::ops::Range;
 
+mod labels;
+pub(crate) use labels::labels;
+
 #[cfg(test)]
 mod tests;
 

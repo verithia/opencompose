@@ -55,6 +55,16 @@ impl Line<'_> {
         Some((end..end, if muted { ", mute" } else { "" }))
     }
 
+    /// The optional placement alias, distinct from the clip symbol.
+    pub fn placement_name_range(&self) -> Option<std::ops::Range<usize>> {
+        let tokens = placement_header(self).ok()?;
+        let mut fields = Fields::default();
+        for part in &tokens.parts[1..] {
+            fields.add(part).ok()?;
+        }
+        Some(self.token_range(fields.take("name").ok()??))
+    }
+
     /// The name and pass tokens, in document bytes, for source-preserving edits.
     pub fn placement_tokens(&self) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
         let tokens = placement_header(self).ok()?;

@@ -142,7 +142,26 @@ reports the other app folders and the clip PCM cache. See
 
 ## Timeline
 
-A track header has a colour bar, the name (double-click to rename), the
+In a clip project, each row is one track. Click its header to rename, recolour
+or mute the track. Each block places a clip on the timeline. A clip can contain
+several instruments. Double-click a block to open the clip editor.
+
+Right-click a block or press **Shift+F10** on a focused block or track header.
+When blocks overlap, choose one in the menu, then press **Shift+F10** to edit it.
+
+- **Rename this placement** sets a label for the selected block. **Mute this
+  placement** silences just that block. Track mute leaves these settings intact.
+- **Rename clip** and the colour swatches affect every use of the clip. The
+  menu shows its name and use count. Existing placement labels stay in place.
+  To change the clip for only one placement, choose **Make unique** first.
+
+Use **↑** and **↓** to move through the menu and **←** and **→** to choose
+a swatch. Press **Enter** to apply or **Escape** to cancel. The same keys
+confirm or cancel a name. Undo reverses one edit at a time.
+
+### Score tracks
+
+In a score project, a track header has a colour bar, the name (double-click to rename), the
 instrument or preset label, **▸ Preview**, **M** (mute) and **S** (solo).
 
 Clips are blocks on the track's lane. Click a block to select the clip;
@@ -642,8 +661,11 @@ back. **Quit OpenCompose** uses the app-wide unsaved-work prompt.
 
 ## Inspecting a clip
 
-Right-click a clip to read its properties without changing the selection or
-moving playback. The menu shows the placement and duration, the track, the
+In a clip project, right-click a block to select it and read its properties.
+Choose **Open clip editor** to keep working on it. The playhead stays in place.
+
+In a score project, right-click a clip to read its properties without changing
+the selection or moving playback. The menu shows the placement and duration, the track, the
 effective preset, plugin, patch or source sample file, and any relevant offsets,
 looping and processing settings. Source paths are selectable text: select a
 path and use Copy to copy the text, which leaves the clip clipboard alone.
