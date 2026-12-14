@@ -100,6 +100,30 @@ describe("undo reply ownership", () => {
     expect(calls("history_page")).toHaveLength(1);
   });
 
+  it("never reuses a stale page when the replacement read fails", async () => {
+    let revision = 12;
+    invokeMock.mockResolvedValue(history("A"));
+    const store = await watched(vi.fn(), vi.fn(), () => revision, () => revision);
+    expect(store.historyView().entries).toEqual(entries("A"));
+    revision++;
+    invokeMock.mockRejectedValue(new Error("Unreadable history"));
+    await store.refreshHistory();
+    expect(store.historyView().entries).toEqual([]);
+    await store.restoreUndoLevel(0);
+    expect(calls("history_jump")).toHaveLength(0);
+  });
+
+  it("discards an older page from a pruned history instead of combining levels", async () => {
+    const newest = { ...history("old"), total: 3, applied: 3, entries: [{ ...entries("old")[0], index: 3 }] };
+    invokeMock.mockResolvedValueOnce(newest);
+    const store = await watched(vi.fn(), vi.fn(), () => 6, () => 6);
+    invokeMock.mockResolvedValueOnce(history("middle")).mockResolvedValueOnce(state())
+      .mockResolvedValueOnce(history("fresh"));
+    await store.loadOlderHistory();
+    expect(calls("history_page")).toHaveLength(2);
+    expect(store.historyView().entries).toEqual(entries("fresh"));
+  });
+
   it("keeps the latest direct history request", async () => {
     invokeMock.mockImplementation(() => Promise.resolve(history("first")));
     const store = await watched(vi.fn(), vi.fn());
@@ -138,6 +162,10 @@ describe("undo reply ownership", () => {
     const error = vi.fn();
     const apply = vi.fn();
     const store = createUndoStore(apply, error, () => context);
+    if (action === "restoreUndoLevel") {
+      invokeMock.mockResolvedValueOnce(history("A"));
+      await store.refreshHistory();
+    }
     const request = action === "restoreUndoLevel" ? store.restoreUndoLevel(0) : store[action]();
     const outcome = request.then(() => "ignored", failure => String(failure));
     context = 2;
@@ -150,9 +178,11 @@ describe("undo reply ownership", () => {
   it.each(["A:2", "B:1"])("cancels queued steps when the context changes to %s", async next => {
     let context = "A:1";
     const reply = deferred<unknown>();
-    invokeMock.mockReturnValueOnce(reply.promise).mockResolvedValue({ status: "refused", reason: "nothing_to_undo" });
     const apply = vi.fn();
     const store = createUndoStore(apply, vi.fn(), () => context);
+    invokeMock.mockResolvedValueOnce(history("A")).mockReturnValueOnce(reply.promise)
+      .mockResolvedValue({ status: "refused", reason: "nothing_to_undo" });
+    await store.refreshHistory();
     const first = store.undo();
     const queued = store.restoreUndoLevel(1);
     context = next;

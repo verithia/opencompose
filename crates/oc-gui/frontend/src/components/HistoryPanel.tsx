@@ -60,6 +60,8 @@ export function HistoryPanel() {
   const [clearing, setClearing] = createSignal(false);
   const [report, setReport] = createSignal<string | null>(null);
 
+  let closed = false;
+  onCleanup(() => { closed = true; });
   onMount(() => {
     onCleanup(store.watchHistory());
     void historyStorage.refresh();
@@ -71,17 +73,26 @@ export function HistoryPanel() {
   const hasOlder = () => (view().entries.at(-1)?.index ?? 1) > 1;
   const droppable = () => Math.max(0, Math.min(view().applied, view().total - keep()));
 
+  createEffect(on(() => store.documentIdentity().generation, () => setReport(null), { defer: true }));
+
   async function clearOlder() {
     const count = droppable();
     if (count <= 0 || clearing()) return;
-    const confirmed = await confirm(
-      i18n.t("history.clearConfirm", { count: String(count) }),
-      { title: i18n.t("history.clearOlder") },
-    );
-    if (!confirmed) return;
+    const page = view();
+    const revision = store.documentRevision();
+    const generation = store.documentIdentity().generation;
+    const retained = keep();
+    const current = () => !store.documentLoadPending && generation === store.documentIdentity().generation
+      && revision === store.documentRevision();
     setClearing(true);
     try {
-      const outcome = await api.historyClearOlder(keep());
+      const confirmed = await confirm(
+        i18n.t("history.clearConfirm", { count: String(count) }),
+        { title: i18n.t("history.clearOlder") },
+      );
+      if (!confirmed || closed || !current() || view() !== page || keep() !== retained) return;
+      const outcome = await api.historyClearOlder(retained, revision, page.total, page.applied);
+      if (!current()) return;
       if (outcome.status === "refused") {
         setReport(i18n.t(REFUSAL_KEYS[outcome.reason]));
         return;
@@ -95,10 +106,9 @@ export function HistoryPanel() {
         size: bytesText(outcome.freed),
       }));
       historyStorage.adopt(outcome.info);
-      await store.refreshHistory();
-      await store.refreshUndoState();
+      await store.refreshAfterPrune();
     } catch (error) {
-      store.setError(String(error));
+      if (!closed && current()) store.setError(String(error));
     } finally {
       setClearing(false);
     }
@@ -165,7 +175,7 @@ export function HistoryPanel() {
                   }}
                   data-level={entry.index}
                   aria-label={i18n.t("history.jump", { level: String(entry.index) })}
-                  onClick={() => void store.restoreUndoLevel(entry.index)}
+                  onClick={() => void store.restoreUndoLevel(entry.index, entry)}
                 >
                   <span class="undo-history-index">{entry.index}</span>
                   <span class="undo-history-name">

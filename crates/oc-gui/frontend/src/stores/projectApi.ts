@@ -27,14 +27,15 @@ export const historyUndo = (expectedRevision: number) =>
 export const historyRedo = (expectedRevision: number) =>
   invoke<HistoryStep<ProjectSnapshot>>("history_redo", { expectedRevision });
 /** Move the cursor so `level` entries are applied; 0 is before the oldest kept one. */
-export const historyJump = (level: number, expectedRevision: number) =>
-  invoke<HistoryStep<ProjectSnapshot>>("history_jump", { level, expectedRevision });
+export const historyJump = (level: number, expectedRevision: number, expectedTotal: number) =>
+  invoke<HistoryStep<ProjectSnapshot>>("history_jump", { level, expectedRevision, expectedTotal });
 /** Up to `limit` (at most 64) entries older than level `before`, newest first. */
-export const historyPage = (before?: number, limit?: number) =>
-  invoke<HistoryPage>("history_page", { before: before ?? null, limit: limit ?? null });
+export const historyPage = (expectedRevision: number, before?: number, limit?: number) =>
+  invoke<HistoryPage>("history_page", { expectedRevision, before: before ?? null, limit: limit ?? null });
 export const historyInfo = () => invoke<HistoryInfo>("history_info");
-export const historyClearOlder = (keep: number) =>
-  invoke<HistoryClearOutcome>("history_clear_older", { keep });
+export const historyClearOlder = (
+  keep: number, expectedRevision: number, expectedTotal: number, expectedApplied: number,
+) => invoke<HistoryClearOutcome>("history_clear_older", { keep, expectedRevision, expectedTotal, expectedApplied });
 export const getUndoState = () => invoke<UndoState>("get_undo_state");
 export const beginUndoGesture = (scope: UndoScope) =>
   invoke<void>("begin_undo_gesture", { scope });

@@ -2209,7 +2209,17 @@ fn agent_editing(inner: &AppStateInner, requests: &crate::ai_service::Requests) 
 enum StepKind {
     Undo,
     Redo,
-    Jump(usize),
+    Jump { level: usize, total: usize },
+}
+
+// The revision guards edits and document replacement. Pruning renumbers
+// existing levels without editing the project, and strictly reduces total.
+// Undo and redo deliberately preserve the numbering of queued jumps.
+fn check_history_page(inner: &AppStateInner, total: usize) -> Result<(), String> {
+    if inner.history_move.is_some() || inner.undo.total_levels() != total {
+        return Err("The history changed. Refresh the History panel.".into());
+    }
+    Ok(())
 }
 
 fn history_step(
@@ -2228,7 +2238,8 @@ fn history_step(
     // The mutation and this check share the same document lock.
     inner.check_revision(Some(expected_revision))?;
     let brief = match kind {
-        StepKind::Jump(level) => {
+        StepKind::Jump { level, total } => {
+            check_history_page(&inner, total)?;
             inner.restore_level(level)?;
             None
         }
@@ -2282,23 +2293,39 @@ pub fn history_redo(
 #[tauri::command]
 pub fn history_jump(
     level: usize,
+    expected_total: usize,
     expected_revision: u64,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<HistoryStep, String> {
-    history_step(&state, &requests, StepKind::Jump(level), expected_revision)
+    history_step(
+        &state,
+        &requests,
+        StepKind::Jump {
+            level,
+            total: expected_total,
+        },
+        expected_revision,
+    )
 }
 
 /// One page of the history, newest first: up to `limit` (at most 64) entries
 /// below level `before`, or the newest ones.
 #[tauri::command]
 pub fn history_page(
+    expected_revision: u64,
     before: Option<usize>,
     limit: Option<usize>,
     state: State<AppState>,
 ) -> Result<crate::state::HistoryPage, String> {
     let mut inner = state.lock_inner();
-    inner.sync_history();
+    inner.refuse_in_transaction()?;
+    inner.check_revision(Some(expected_revision))?;
+    // A journal read must describe the same entries as the live cursor.
+    inner.try_sync_history().map_err(String::from)?;
+    if inner.undo.journaled() && inner.undo.is_dirty() {
+        return Err("History is not synchronized".into());
+    }
     inner
         .undo
         .history_page(
@@ -2321,6 +2348,9 @@ pub fn history_info(state: State<AppState>) -> crate::state::HistoryInfo {
 #[tauri::command]
 pub fn history_clear_older(
     keep: usize,
+    expected_revision: u64,
+    expected_total: usize,
+    expected_applied: usize,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<HistoryClearOutcome, String> {
@@ -2330,7 +2360,30 @@ pub fn history_clear_older(
             reason: HistoryRefusal::AgentEditing,
         });
     }
-    clear_older_history(&mut inner, keep)
+    clear_confirmed_history(
+        &mut inner,
+        keep,
+        expected_revision,
+        expected_total,
+        expected_applied,
+    )
+}
+
+fn clear_confirmed_history(
+    inner: &mut AppStateInner,
+    keep: usize,
+    revision: u64,
+    total: usize,
+    applied: usize,
+) -> Result<HistoryClearOutcome, String> {
+    inner.refuse_in_preview()?;
+    inner.refuse_in_transaction()?;
+    inner.check_revision(Some(revision))?;
+    check_history_page(inner, total)?;
+    if applied != inner.undo.applied_level() {
+        return Err("The history cursor changed. Confirm again.".into());
+    }
+    clear_older_history(inner, keep)
 }
 
 /// Drop older entries after making the journal current. A failed sync is
@@ -2486,19 +2539,82 @@ mod history_step_tests {
         let requests = crate::ai_service::Requests::default();
         let revision = state.lock_inner().revision;
         history_step(&state, &requests, StepKind::Undo, revision).unwrap();
-        for kind in [StepKind::Redo, StepKind::Jump(1)] {
+        for kind in [StepKind::Redo, StepKind::Jump { level: 1, total: 1 }] {
             assert!(history_step(&state, &requests, kind, revision).is_err());
             let inner = state.lock_inner();
             assert_eq!(inner.project.properties.tempo, 120.0);
             assert_eq!(inner.undo.applied_level(), 0);
             assert_eq!(inner.revision, revision + 1);
         }
-        history_step(&state, &requests, StepKind::Jump(1), revision + 1).unwrap();
+        history_step(
+            &state,
+            &requests,
+            StepKind::Jump { level: 1, total: 1 },
+            revision + 1,
+        )
+        .unwrap();
         assert!(history_step(&state, &requests, StepKind::Undo, revision + 1).is_err());
         let inner = state.lock_inner();
         assert_eq!(inner.project.properties.tempo, 133.0);
         assert_eq!(inner.undo.applied_level(), 1);
         assert_eq!(inner.revision, revision + 2);
+    }
+
+    #[test]
+    fn confirmed_clear_requires_the_same_document_and_history_cursor() {
+        let state = edited();
+        let mut inner = state.lock_inner();
+        let revision = inner.revision;
+        // An external replacement can have the same number of entries.
+        inner.bump_revision();
+        assert!(clear_confirmed_history(&mut inner, 0, revision, 1, 1).is_err());
+        let current = inner.revision;
+        assert!(clear_confirmed_history(&mut inner, 0, current, 1, 0).is_err());
+        assert_eq!(inner.undo.total_levels(), 1);
+        assert_eq!(inner.undo.applied_level(), 1);
+        assert!(matches!(
+            clear_confirmed_history(&mut inner, 0, current, 1, 1).unwrap(),
+            HistoryClearOutcome::Cleared { dropped: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn pruning_invalidates_numbered_jumps_and_pending_confirmations_without_an_edit() {
+        let state = edited();
+        let requests = crate::ai_service::Requests::default();
+        let revision = {
+            let mut inner = state.lock_inner();
+            let old = inner.project.clone();
+            inner.project.properties.tempo = 144.0;
+            resync_with_undo(
+                &mut inner,
+                old,
+                UndoEdit::new("another tempo", UndoScope::Transport),
+            )
+            .unwrap();
+            let revision = inner.revision;
+            assert!(matches!(
+                clear_confirmed_history(&mut inner, 1, revision, 2, 2).unwrap(),
+                HistoryClearOutcome::Cleared { dropped: 1, .. }
+            ));
+            assert_eq!(inner.revision, revision);
+            assert!(clear_confirmed_history(&mut inner, 0, revision, 2, 2).is_err());
+            revision
+        };
+        // Level zero now names the second edit's base, rather than the first.
+        let jump = |total| {
+            history_step(
+                &state,
+                &requests,
+                StepKind::Jump { level: 0, total },
+                revision,
+            )
+        };
+        assert!(jump(2).is_err());
+        assert_eq!(state.lock_inner().undo.applied_level(), 1);
+        assert_eq!(state.lock_inner().project.properties.tempo, 144.0);
+        assert!(matches!(jump(1).unwrap(), HistoryStep::Applied { .. }));
+        assert_eq!(state.lock_inner().project.properties.tempo, 133.0);
     }
 
     #[test]
@@ -2508,7 +2624,11 @@ mod history_step_tests {
         state
             .begin_transaction("turn".into(), crate::state::panel_batch_owner(Some("s")))
             .unwrap();
-        for kind in [StepKind::Undo, StepKind::Redo, StepKind::Jump(0)] {
+        for kind in [
+            StepKind::Undo,
+            StepKind::Redo,
+            StepKind::Jump { level: 0, total: 1 },
+        ] {
             let step = current_step(&state, &requests, kind).unwrap();
             assert_eq!(refused(step), Some(HistoryRefusal::AgentEditing));
         }

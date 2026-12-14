@@ -1935,6 +1935,7 @@ describe("snapshot revisions", () => {
     let level = 2;
     const bases: unknown[] = [];
     invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "history_page") return { entries: [], total: 2, applied: level, journaled: true };
       if (command === "get_undo_state") return { can_undo: level > 0, can_redo: level < 2 };
       if (command === "history_undo" || command === "history_redo" || command === "history_jump") {
         const input = args as { expectedRevision?: number; level?: number } | undefined;
@@ -1949,6 +1950,7 @@ describe("snapshot revisions", () => {
       return snapshot(revision, level);
     });
     await store.initProject();
+    if (next === "jump") await store.refreshHistory();
     const one = store.undo();
     const two = next === "jump" ? store.restoreUndoLevel(0) : store[next]();
     const beforeReply = bases.length;
@@ -1961,6 +1963,7 @@ describe("snapshot revisions", () => {
     expect(store.undoState()).toEqual({ canUndo: level > 0, canRedo: level < 2 });
     expect(beforeReply).toBe(1);
     expect(bases).toEqual([12, 13]);
+    if (next === "jump") expectInvoked("history_jump", { expectedRevision: 13, expectedTotal: 2 });
   });
 
   it("refuses the older of two out-of-order replies and keeps the screen", () => {
