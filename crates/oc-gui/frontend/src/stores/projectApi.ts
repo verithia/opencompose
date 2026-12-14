@@ -53,6 +53,9 @@ export const endOwnedUndoGesture = (token: UndoGestureToken) =>
 // Project / DSL
 // ============================================================================
 
+export type ClipBase = { document_start: number; revision: number; content_epoch: number; save_epoch: number };
+export type ClipScope = "linked" | "occurrence";
+
 /** Create, name and write a project in one command. */
 export const newProjectAt = (path: string, template?: "starter") =>
   invoke<ProjectSnapshot>("new_project_at", template ? { path, template } : { path });
@@ -124,6 +127,18 @@ export type ClockEdit =
 export const clipClock = (request: {
   document_start: number; revision: number; content_epoch: number; save_epoch: number; edit: ClockEdit;
 }) => invoke<ProjectSnapshot>("clip_clock", { request });
+
+type ClipNoteKey = { pitch: number } | { pad: string };
+export type ClipNoteUpdate = { pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number };
+export type ClipNoteChange =
+  | { action: "channel"; channel: number | null }
+  | { action: "delete"; event_id: number }
+  | ({ action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey)
+  | ({ action: "update"; event_id: number; member: number } & ClipNoteUpdate);
+
+export const editClipNote = (base: ClipBase, request: {
+  placement_id: number; instrument_id: number; scope: ClipScope; change: ClipNoteChange;
+}) => invoke<ProjectSnapshot>("clip_notes", { base, request });
 
 export const movePlacement = (placement: number, track: number, start: string, expectedRevision: number) =>
   invoke<ProjectSnapshot>("clip_operation", {
