@@ -35,6 +35,9 @@ interface Props {
 function performance(props: Props) {
   const notes: Note[] = [];
   const kit = props.preset?.source.Kit;
+  // Show the score spelling on a black key when the part consistently
+  // uses a flat. A mixed row keeps the same MIDI name as an empty row.
+  const flats = new Map<number, string | null>();
   const pads = new Set(kit?.pads.map(pad => pad.name));
   const keys = new Map(kit?.pads.filter(pad => pad.note).map(pad => [pitchToMidi(pad.note), pad.name]));
   let low = kit ? Infinity : 0, high = kit ? -Infinity : 127, end = props.length;
@@ -55,16 +58,18 @@ function performance(props: Props) {
       const midi = pitchToMidi(pitch);
       const pad = keys.get(midi);
       if (!pad) { low = Math.min(low, midi); high = Math.max(high, midi); }
-      notes.push({ ...data, member, label: pad ?? pitchToString(pitch), lane: pad ?? midi, pitch: midi, count: sound.pitches.length });
+      const label = pad ?? pitchToString(pitch);
+      if (!pad && flats.get(midi) !== null) flats.set(midi, pitch.accidental === "Flat" ? label : null);
+      notes.push({ ...data, member, label, lane: pad ?? midi, pitch: midi, count: sound.pitches.length });
     });
   }
   notes.sort((a, b) => a.start - b.start);
   const lanes: Lane[] = [...pads];
   for (let pitch = high; pitch >= low; pitch--) if (!keys.has(pitch)) lanes.push(pitch);
-  return { notes, lanes, pads: [...pads], end: Math.max(1, end), indices: new Map(lanes.map((lane, i) => [lane, i])) };
+  return { notes, lanes, flats, pads: [...pads], end: Math.max(1, end), indices: new Map(lanes.map((lane, i) => [lane, i])) };
 }
 
-// The keyboard uses MIDI names. Note blocks preserve the score's spelling.
+// Keep ASCII names in the source, tools and accessible labels.
 function pitchLabel(name: string) {
   return name.replaceAll("#", "♯").replaceAll("b", "♭");
 }
@@ -330,9 +335,11 @@ export function ClipRoll(props: Props) {
           <For each={roll().lanes}>{lane => {
             if (typeof lane !== "number") return <div title={lane}>{lane}</div>;
             const name = midiNoteName(lane);
+            const black = name.includes("#");
+            const display = () => black ? roll().flats.get(lane) ?? name : name;
             return <div class="ce-pitch" title={name} classList={{
-              accidental: name.includes("#"), "ce-octave": lane % 12 === 0, "ce-current": currentPitch(lane),
-            }}><span>{pitchLabel(name)}</span></div>;
+              accidental: black, "ce-octave": lane % 12 === 0, "ce-current": currentPitch(lane),
+            }}><span>{pitchLabel(display())}</span></div>;
           }}</For>
         </div>
         <div class="ce-grid" classList={{ "ce-small-rows": zoom.compact() }} ref={grid} style={{ "--ce-quarter": 100 / roll().end + "%" }}

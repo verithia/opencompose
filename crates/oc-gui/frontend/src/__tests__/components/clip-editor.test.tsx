@@ -104,8 +104,32 @@ it("typesets written accidentals without rewriting accessible labels or drum nam
   render(() => <ClipEditor />);
   expect(button(/^C#4 ·/)).toHaveTextContent("C♯4");
   expect(button(/^Eb4 ·/)).toHaveTextContent("E♭4");
+  const black = () => document.querySelector('.ce-pitch[title="D#4"]')!;
+  expect(black()).toHaveTextContent("E♭4");
+  expect(black()).toHaveClass("accidental");
   fireEvent.keyDown(button(/^Upper/), { key: "End" });
   expect(button(/^Sub #1 ·/)).toHaveTextContent("Sub #1");
+});
+
+it("follows a flat spelling on reused keys but keeps a stable key for mixed spellings", () => {
+  const apply = (revision: number, accidental: string) => {
+    const doc = fixture(revision);
+    const part = doc.authored.project.clips[0].content.Instrument.instruments[0];
+    const first = part.events[0].kind, last = part.events[2].kind;
+    if (!("Notes" in first && first.Notes && "Notes" in last && last.Notes)) throw new Error("Expected two notes");
+    first.Notes.pitches[1].accidental = "Flat";
+    last.Notes.pitches[0] = { ...pitch(accidental === "Sharp" ? "D" : "E"), accidental };
+    store.applyExternalSnapshot(doc, false);
+  };
+  const { container } = render(() => <ClipEditor />);
+  const key = () => container.querySelector('.ce-pitch[title="D#4"]')!;
+  expect(key()).toHaveTextContent("D♯4");
+  apply(2, "Flat");
+  expect(key()).toHaveTextContent("E♭4");
+  apply(3, "Sharp");
+  expect(key()).toHaveTextContent("D♯4");
+  expect(button(/^Eb4 ·/)).toHaveTextContent("E♭4");
+  expect(button(/^D#4 ·/)).toHaveTextContent("D♯4");
 });
 
 it("keeps one local performance and its note selection across audio outputs", () => {
