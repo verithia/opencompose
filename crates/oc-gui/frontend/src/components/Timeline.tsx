@@ -750,7 +750,8 @@ export function Timeline() {
   const lanePointCount = () =>
     (store.project.properties.tempo_map?.length ?? 0)
     + (store.project.properties.time_sig_map?.length ?? 0);
-  const [tempoLaneOpen, setTempoLaneOpen] = createSignal(lanePointCount() > 0);
+  const [showTempoLane, setTempoLaneOpen] = createSignal(lanePointCount() > 0);
+  const tempoLaneOpen = () => !store.authored() && showTempoLane();
   let lastLanePointCount = lanePointCount();
   createEffect(() => {
     const count = lanePointCount();
@@ -2961,8 +2962,11 @@ export function Timeline() {
                 classList={{ active: tempoLaneOpen() }}
                 aria-expanded={tempoLaneOpen()}
                 aria-controls="timeline-tempo-lane"
-                onClick={() => setTempoLaneOpen((open) => !open)}
-                {...useTooltip(() => tempoLaneOpen() ? i18n.t("tempoLane.hide") : i18n.t("tempoLane.show"))}
+                aria-disabled={!!store.authored()}
+                aria-description={store.authored() ? i18n.t("tempoLane.clipSource") : undefined}
+                onClick={() => { if (!store.authored()) setTempoLaneOpen((open) => !open); }}
+                {...useTooltip(() => store.authored() ? i18n.t("tempoLane.clipSource")
+                  : tempoLaneOpen() ? i18n.t("tempoLane.hide") : i18n.t("tempoLane.show"))}
               >
                 <span class="tempo-lane-toggle-caret" aria-hidden="true">{tempoLaneOpen() ? "▾" : "▸"}</span>
                 <span class="tempo-lane-toggle-label">{i18n.t("tempoLane.toggle")}</span>

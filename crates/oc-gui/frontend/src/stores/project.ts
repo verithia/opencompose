@@ -283,6 +283,7 @@ let snapshotEpoch = 0;
  */
 let appliedRevision = -1;
 let appliedSaveEpoch = 0;
+let appliedContentEpoch: number | undefined;
 let documentStart: number | undefined;
 const [parameterTargetStamp, setParameterTargetStamp] = createSignal<import("../types/project").ParameterTargetStamp | null>(null);
 
@@ -301,7 +302,7 @@ function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): 
 const pendingSaveReplies: Array<() => void> = [];
 // Only the newest edit can own the surviving document after a failed load.
 // Keep its origin with that snapshot so a newer rewrite cannot inherit it.
-type SnapshotOrigin = "placementEdit";
+type SnapshotOrigin = "placementEdit" | "clipClock";
 let editDuringLoad: { snapshot: ProjectSnapshot; origin?: SnapshotOrigin } | null = null;
 // An external Save As can follow native installation before the Open reply.
 // Only that installation may claim the newer path and any subsequent edits.
@@ -429,6 +430,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     rekeyStoredLoop(filePath(), snap.file_path);
   }
   appliedSaveEpoch = snap.save_epoch ?? (replacing ? 0 : appliedSaveEpoch);
+  appliedContentEpoch = snap.content_epoch;
   appliedRevision = replacing ? revision : Math.max(appliedRevision, revision);
   setParameterTargetStamp(typeof snap.parameter_target_stamp === "string" && snap.parameter_target_stamp.length > 0
     ? snap.parameter_target_stamp : null);
@@ -459,7 +461,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
       setSelectedClipPart(undefined);
       setSelectedPlacementId(firstPlacement);
-    } else if (origin !== "placementEdit" && snap.dsl_source !== dslSource()) {
+    } else if (origin !== "placementEdit" && origin !== "clipClock" && snap.dsl_source !== dslSource()) {
       setSelectedClipPart(undefined);
       setSelectedPlacementId(null);
     } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
@@ -1113,22 +1115,77 @@ async function extendPhraseRange(trackIndex: number, phraseIndex: number, endBar
   } catch (e) { setError(String(e)); }
 }
 
-async function setTempo(tempo: number) {
-  try {
-    const snap = await api.setTempo(tempo);
-    applyWithUndo(snap);
-  } catch (e) { setError(String(e)); }
+/** Capture the document when editing starts, before blur or popover submit. */
+function clockTarget() {
+  return {
+    generation: documentIdentity().generation, revision: documentRevision(), clips: !!authored(),
+    document_start: documentStart, content_epoch: appliedContentEpoch, save_epoch: appliedSaveEpoch,
+  };
 }
 
-async function setTimeSignature(numerator: number, denominator: number) {
+type ClockTarget = ReturnType<typeof clockTarget>;
+
+function clockReadOnly(kind: api.ClockEdit["kind"]): string | null {
+  if (!authored()) return null;
+  if (dslDraft()) return i18n.t("toolbar.clockDraft");
+  if (documentStart === undefined || appliedContentEpoch === undefined || projectLoading()) {
+    return i18n.t("toolbar.clockStale");
+  }
+  const p = project.properties;
+  const first = p.tempo_map?.[0];
+  const mapped = kind === "meter" ? p.time_sig_map?.[0]?.position.bar === 1
+    : first && first.position.bar === 1 && first.position.beat === 1 && first.position.subdivision === 0
+      && !first.offset_quarters;
+  return mapped ? i18n.t("toolbar.clockMapped") : null;
+}
+
+async function changeClock(edit: api.ClockEdit, target: ClockTarget) {
+  const current = () => target.generation === documentIdentity().generation && documentLoadPending === null;
+  const unchanged = () => target.revision === documentRevision() && target.clips === !!authored()
+    && target.content_epoch === appliedContentEpoch && target.save_epoch === appliedSaveEpoch
+    && target.document_start === documentStart;
+  if (!current()) return;
+  if (!unchanged()) {
+    setError(i18n.t("toolbar.clockStale"));
+    return;
+  }
+  const reason = clockReadOnly(edit.kind);
+  if (reason) { setError(reason); return; }
   try {
-    const snap = await api.setTimeSignature(numerator, denominator);
-    applyWithUndo(snap);
-  } catch (e) { setError(String(e)); }
+    let snap: ProjectSnapshot;
+    if (target.clips) {
+      const { document_start, revision, content_epoch, save_epoch } = target;
+      if (document_start === undefined || content_epoch === undefined) return;
+      snap = await api.clipClock({ document_start, revision, content_epoch, save_epoch, edit });
+    } else {
+      snap = edit.kind === "tempo" ? await api.setTempo(edit.tempo)
+        : await api.setTimeSignature(edit.numerator, edit.denominator);
+    }
+    if (target.generation === documentIdentity().generation) applyWithUndo(snap, target.clips ? "clipClock" : undefined);
+  } catch (error) {
+    if (!current() || !unchanged()) return;
+    if (!target.clips) { setError(String(error)); return; }
+    const issue = error as { code?: string; message?: string } | null;
+    setError(issue?.code === "mapped" ? i18n.t("toolbar.clockMapped")
+      : issue?.code === "stale" ? i18n.t("toolbar.clockStale")
+      : i18n.t("toolbar.clockRefused") + " " + (issue?.message ?? String(error)));
+  }
+}
+
+function setTempo(tempo: number, target = clockTarget()) {
+  return changeClock({ kind: "tempo", tempo }, target);
+}
+
+function setTimeSignature(numerator: number, denominator: number, target = clockTarget()) {
+  return changeClock({ kind: "meter", numerator, denominator }, target);
 }
 
 /** Persist a whole map as one undo entry; an empty map reverts to project BPM. */
 async function setTempoMap(points: TempoPoint[]): Promise<boolean> {
+  if (authored()) {
+    setError(i18n.t("tempoLane.clipSource"));
+    return false;
+  }
   try {
     const snap = await api.setTempoMap(points);
     applyWithUndo(snap);
@@ -1140,6 +1197,10 @@ async function setTempoMap(points: TempoPoint[]): Promise<boolean> {
 }
 
 async function setTimeSigMap(points: TimeSigPoint[]): Promise<boolean> {
+  if (authored()) {
+    setError(i18n.t("tempoLane.clipSource"));
+    return false;
+  }
   try {
     const snap = await api.setTimeSigMap(points);
     applyWithUndo(snap);
@@ -2126,6 +2187,8 @@ export const store = {
   applyMidiImportSnapshot,
   renameTrack,
   extendPhraseRange,
+  clockReadOnly,
+  clockTarget,
   setTempo,
   setTempoMap,
   setPictureClock,

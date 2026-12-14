@@ -546,3 +546,139 @@ describe("Toolbar", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(button));
   });
 });
+
+describe("authored transport clock", () => {
+  function clips(revision = 7, tempo = 128) {
+    const snap = makeSnapshot();
+    snap.project.properties.tempo = tempo;
+    return {
+      ...snap, revision, document_start: 4, content_epoch: revision + 3, save_epoch: 2,
+      dsl_source: '@project "Set" | tempo: ' + tempo + ' // keep',
+      authored: {
+        project: { tracks: [{ id: 1, name: "Keys", placements: [{ id: 10 }, { id: 11 }] }], buses: [] },
+        playback_gap: null,
+      },
+    };
+  }
+
+  async function open(snap = clips()) {
+    invokeMock.mockResolvedValueOnce(snap);
+    await store.initProject();
+    const { container } = render(() => <Toolbar />);
+    return {
+      tempo: container.querySelector<HTMLInputElement>(".tempo-input")!,
+      meter: container.querySelector<HTMLButtonElement>(".time-sig-display")!,
+      form: () => container.querySelector<HTMLFormElement>(".time-sig-popover"),
+    };
+  }
+
+  const edits = () => invokeMock.mock.calls.filter(([cmd]) =>
+    ["clip_clock", "set_tempo", "set_time_signature"].includes(cmd));
+
+  it("submits one stamped edit on Enter, then uses the next revision for the meter", async () => {
+    const { tempo, meter, form } = await open();
+    store.setSelectedPlacementId(11);
+    const selected = { clip: 2, placement: 11, part: 3, name: "Hats", output: "out2" };
+    store.setSelectedClipPart(selected);
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "135.5" } });
+    invokeMock.mockResolvedValueOnce(clips(8, 135.5));
+    fireEvent.keyDown(tempo, { key: "Enter" });
+    await vi.waitFor(() => expect(tempo.value).toBe("135.5"));
+    expect(store.dslSource()).toContain("135.5 // keep");
+    fireEvent.click(meter);
+    const numerator = form()!.querySelector("input")!;
+    expect(document.activeElement).toBe(numerator);
+    fireEvent.input(numerator, { target: { value: "3.5" } });
+    expect(form()!.querySelector("button")).toBeDisabled();
+    fireEvent.input(numerator, { target: { value: "3" } });
+    const next = clips(9, 135.5);
+    next.project.properties.time_signature = { numerator: 3, denominator: 4 };
+    next.dsl_source += "\n  time_signature: 3/4";
+    invokeMock.mockResolvedValueOnce(next);
+    fireEvent.submit(form()!);
+    await vi.waitFor(() => expect(meter.textContent).toBe("3/4"));
+    expect(store.selectedPlacementId()).toBe(11);
+    expect(store.selectedClipPart()).toEqual(selected);
+    expect(edits()).toEqual([
+      ["clip_clock", { request: { document_start: 4, revision: 7, content_epoch: 10, save_epoch: 2,
+        edit: { kind: "tempo", tempo: 135.5 } } }],
+      ["clip_clock", { request: { document_start: 4, revision: 8, content_epoch: 11, save_epoch: 2,
+        edit: { kind: "meter", numerator: 3, denominator: 4 } } }],
+    ]);
+  });
+
+  it("shows the effective mapped values and explains why they must be changed in source", async () => {
+    const snap = clips();
+    const position = { bar: 1, beat: 1, subdivision: 0 };
+    snap.project.properties.tempo_map = [{ position, bpm: 91 }];
+    snap.project.properties.time_sig_map = [{ position, numerator: 3, denominator: 8 }];
+    const { tempo, meter, form } = await open(snap);
+    expect(tempo.value).toBe("91");
+    expect(tempo.readOnly).toBe(true);
+    expect(meter.textContent).toBe("3/8");
+    expect(meter).toHaveAttribute("aria-disabled", "true");
+    for (const locale of ["en", "zh-Hans", "zh-Hant", "es", "ja"] as const) {
+      i18n.setLocale(locale);
+      expect(tempo.title).toBe(i18n.t("toolbar.clockMapped"));
+      expect(meter.title).toBe(i18n.t("toolbar.clockMapped"));
+    }
+    fireEvent.click(meter);
+    expect(form()).toBeNull();
+    fireEvent.change(tempo, { target: { value: "100" } });
+    expect(tempo.value).toBe("91");
+    expect(edits()).toEqual([]);
+  });
+
+  it("cancels keyboard drafts and restores committed values after invalid or refused input", async () => {
+    const { tempo, meter, form } = await open();
+    fireEvent.click(meter);
+    fireEvent.keyDown(form()!.querySelector("input")!, { key: "Escape" });
+    expect(document.activeElement).toBe(meter);
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "121" } });
+    fireEvent.keyDown(tempo, { key: "Escape" });
+    expect(tempo.value).toBe("128");
+    fireEvent.change(tempo, { target: { value: "401" } });
+    expect(tempo.value).toBe("128");
+    expect(store.error()).toContain("400");
+    expect(edits()).toEqual([]);
+    invokeMock.mockRejectedValueOnce({ code: "invalid", message: "Invalid beat" });
+    fireEvent.change(tempo, { target: { value: "120" } });
+    await vi.waitFor(() => expect(store.error()).toContain("Invalid beat"));
+    expect(tempo.value).toBe("128");
+    expect(store.dslSource()).toBe(clips().dsl_source);
+    expect(edits()).toHaveLength(1);
+  });
+
+  it("closes drafts on document changes and refuses a target captured before a save", async () => {
+    const { tempo, meter, form } = await open();
+    fireEvent.click(meter);
+    store.editDraft("pending");
+    expect(form()).toBeNull();
+    expect(tempo.title).toBe(i18n.t("toolbar.clockDraft"));
+    store.editDraft(store.dslSource());
+    expect(tempo.readOnly).toBe(false);
+    const target = store.clockTarget();
+    store.applyExternalSnapshot({ ...clips(), save_epoch: 3 });
+    await store.setTempo(100, target);
+    expect(store.error()).toBe(i18n.t("toolbar.clockStale"));
+    expect(edits()).toEqual([]);
+  });
+
+  it("ignores a reply for a replaced document even at the same revision", async () => {
+    const { tempo, meter } = await open();
+    let resolve!: (snap: ReturnType<typeof clips>) => void;
+    const reply = new Promise<ReturnType<typeof clips>>(done => { resolve = done; });
+    invokeMock.mockReturnValueOnce(reply);
+    fireEvent.change(tempo, { target: { value: "130" } });
+    expect(meter).toHaveAttribute("aria-disabled", "true");
+    invokeMock.mockResolvedValueOnce({ ...clips(7, 90), document_start: 6 });
+    await store.initProject();
+    resolve(clips(8, 130));
+    await reply;
+    expect(tempo.value).toBe("90");
+    expect(tempo.readOnly).toBe(false);
+    expect(store.error()).toBeNull();
+  });
+});
