@@ -1945,8 +1945,28 @@ fn clip_inspection_pages_follow_session_policy_and_expire_after_an_edit() {
     let changed = rig
         .send(json!({"action":"invoke","id":"change","calls":[edit(CLIPS,&next,rig.revision())]}));
     assert_eq!(changed["ok"], true, "{changed}");
+    // Reusing a request ID replays the original snapshot, even after an edit.
+    let replay = rig.call("overview", "project_get", json!({"view":"summary"}));
+    assert_eq!(replay, summary);
     let stale = rig.call("old-page", "project_get", args);
     assert_eq!(stale["tool_code"], "clip.stale", "{stale}");
+    let next = rig.call("refresh", "project_get", json!({"view":"summary"}));
+    let updated = &next["result"];
+    assert_ne!(updated["revision"], stamp["revision"]);
+    let page = rig.call(
+        "fresh-page",
+        "project_get",
+        json!({"view":"events","expected_revision":updated["revision"],
+               "expected_content_epoch":updated["content_epoch"],"limit":1}),
+    );
+    let event = &page["result"]["items"][0]["event"];
+    assert_eq!(event["kind"]["Notes"]["pitches"][0]["note"], "G", "{page}");
+    let skill = rig.call("editing", "read_skill", json!({"id":"dsl-subtree-paths"}));
+    let instructions = skill["result"]["body"].as_str().unwrap();
+    assert!(
+        instructions.contains("mute") && instructions.contains("unmute"),
+        "{instructions}"
+    );
 }
 
 fn placement_toggle(rig: &Rig, action: &str) -> Value {
