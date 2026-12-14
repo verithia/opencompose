@@ -626,6 +626,38 @@ describe("authored transport clock", () => {
     expect(meter).toHaveAttribute("aria-disabled", "false");
   });
 
+  it.each([true, false])("reserves fresh tempo input after a focused publication (replace=%s)", async replace => {
+    const { tempo } = await open();
+    const check = await admission();
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "117" } });
+    const document_start = replace ? 8 : 4;
+    expect(store.applyExternalSnapshot({ ...clips(8), document_start }, replace)).toBe(true);
+    expect(tempo).toHaveFocus();
+    expect(tempo).toHaveValue(128);
+    fireEvent.input(tempo, { target: { value: "137" } });
+    check(false);
+    invokeMock.mockResolvedValueOnce({ ...clips(9, 137), document_start });
+    fireEvent.keyDown(tempo, { key: "Enter" });
+    expect(edits()).toEqual([["clip_clock", { request: {
+      document_start, revision: 8, content_epoch: 11, save_epoch: 2, edit: { kind: "tempo", tempo: 137 },
+    } }]]);
+    await vi.waitFor(() => expect(tempo).toHaveValue(137));
+    await check(true)();
+  });
+
+  it.each([true, false])("keeps a delayed tempo blur on its original target (replace=%s)", async replace => {
+    const { tempo } = await open();
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "117" } });
+    expect(store.applyExternalSnapshot({ ...clips(8), document_start: replace ? 8 : 4 }, replace)).toBe(true);
+    // A late browser commit without another input event cannot own the new score.
+    tempo.value = "117";
+    tempo.blur();
+    expect(edits()).toEqual([]);
+    expect(tempo).toHaveValue(128);
+  });
+
   it("protects local clock submissions until they finish or fail", async () => {
     const { tempo, meter, form } = await open();
     const check = await admission();

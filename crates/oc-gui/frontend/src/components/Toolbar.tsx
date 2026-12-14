@@ -165,8 +165,10 @@ export function Toolbar() {
     if (store.authored() && terminalEditing()) return i18n.t("status.terminalWriting");
     return clockBusy() ? i18n.t("toolbar.clockApplying") : store.clockReadOnly(kind);
   };
+  const ownsTempo = () => tempoTarget?.generation === store.documentIdentity().generation &&
+    tempoTarget.revision === store.documentRevision();
   onCleanup(holdClockDraft(() => !!store.authored() && (timeSigOpen() ||
-    (tempoTarget?.generation === store.documentIdentity().generation && !readOnly("tempo")))));
+    (ownsTempo() && !readOnly("tempo")))));
   const tempo = () => store.authored() ? projectClock(store.project.properties).tempoAt(0)
     : store.project.properties.tempo;
   const meter = () => store.authored() ? projectClock(store.project.properties).meterAtBar(1)
@@ -626,7 +628,9 @@ export function Toolbar() {
           onFocus={() => { if (!readOnly("tempo")) tempoTarget = store.clockTarget(); }}
           onInput={() => {
             if (readOnly("tempo")) tempoInput.value = String(tempo());
-            else tempoTarget ??= store.clockTarget();
+            // Focus can survive publication. Only fresh input may retarget
+            // the field. A delayed change or blur still belongs to the old edit.
+            else if (!ownsTempo()) tempoTarget = store.clockTarget();
           }}
           onBlur={() => { if (tempoTarget?.clips) applyTempo(); }}
           onChange={applyTempo}
