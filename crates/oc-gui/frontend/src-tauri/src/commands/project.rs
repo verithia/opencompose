@@ -22,12 +22,13 @@ fn has_active_take(inner: &AppStateInner) -> bool {
 }
 
 /// Refuse a project replacement while a batch or a take holds the document.
-fn refuse_project_change(inner: &AppStateInner) -> Result<(), String> {
+fn refuse_project_change(inner: &mut AppStateInner) -> Result<(), String> {
     inner.refuse_in_transaction()?;
     if has_active_take(inner) {
         return Err("Stop recording before changing projects.".into());
     }
-    Ok(())
+    // New may claim a missing filename before installing the document.
+    inner.pending_flush.retire()
 }
 
 fn starter_template(template: Option<&str>) -> Result<bool, String> {
@@ -1126,7 +1127,13 @@ fn stage_score(
 /// older revision and the newer document must stay dirty. Otherwise returns
 /// whether the destination moved playback's resource root.
 pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Option<bool> {
-    publish_locked(&mut state.lock_inner(), request)
+    let mut inner = state.lock_inner();
+    // A cross-directory move has written a separate file. Do not let a
+    // delayed flush recreate the original after the move removes it.
+    if !can_publish(&inner, request) || inner.pending_flush.retire().is_err() {
+        return None;
+    }
+    publish_locked(&mut inner, request)
 }
 
 fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
@@ -1240,11 +1247,18 @@ pub(crate) fn save_captured(
         {
             return Err(ProjectError::save_changed());
         }
-        if let Some(file) = staged {
-            file.publish().map_err(ProjectError::other)?;
+        // An obsolete score save to a distinct copy leaves the open file alone.
+        let current = can_publish(&inner, &request);
+        let publish = || match staged {
+            Some(file) => file.publish(),
+            None => write_save(&mut request),
+        };
+        if current {
+            inner.pending_flush.supersede(publish)
         } else {
-            write_save(&mut request).map_err(ProjectError::other)?;
+            publish()
         }
+        .map_err(ProjectError::other)?;
         inner.record_target_write(&request.written_revision, request.revision, |path| {
             request.targets(Some(path))
         });
@@ -1389,9 +1403,13 @@ pub(crate) fn move_project_inner(
                 ));
             }
             inner.sync_history();
-            std::fs::rename(&from, &to).map_err(|error| {
-                ProjectError::other(format!("Cannot move the project: {error}"))
-            })?;
+            inner
+                .pending_flush
+                .supersede(|| {
+                    std::fs::rename(&from, &to)
+                        .map_err(|error| format!("Cannot move the project: {error}"))
+                })
+                .map_err(ProjectError::other)?;
             inner.saved_clip.renamed(&from, &to, file_sha.as_deref());
             inner.file_path = Some(to.clone());
             inner.save_epoch = inner.save_epoch.saturating_add(1);

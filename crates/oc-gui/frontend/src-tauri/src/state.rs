@@ -1061,6 +1061,9 @@ pub struct AppState {
     pub(crate) preview_focus: crate::preview_focus::PreviewFocus,
     /// Linearizes project-load request acceptance and final replacement.
     pub(crate) project_load_epoch: Mutex<u64>,
+    /// Serializes off-lock writes through the history update. Only Exit
+    /// can block here, and only after releasing the document.
+    pub(crate) project_flush: Mutex<()>,
     pub(crate) transport_pause_intent: Arc<AtomicBool>,
     pub(crate) audition_pause_intent: Arc<AtomicBool>,
     pub inner: Mutex<AppStateInner>,
@@ -1382,6 +1385,7 @@ pub struct AppStateInner {
     pub(crate) save_epoch: u64,
     /// Only overlapping captures need to remember a destination's last written revision.
     save_targets: HashMap<PathBuf, Weak<AtomicU64>>,
+    pub(crate) pending_flush: crate::project_persist::PendingFlush,
     /// The lock held while this project is the open document.
     pub project_lock: Option<crate::process_lock::ProcessLock>,
     /// The lock held while a conversation is the panel's open one.
@@ -1562,6 +1566,7 @@ impl AppState {
             transport_pause_intent: Arc::clone(&audio.transport_pause_intent),
             audition_pause_intent: Arc::clone(&audio.audition_pause_intent),
             project_load_epoch: Mutex::new(0),
+            project_flush: Mutex::new(()),
             preview_focus: crate::preview_focus::PreviewFocus::default(),
             patch_load: PatchLoadGate::default(),
             range_render_lock: Mutex::new(()),
@@ -1584,6 +1589,7 @@ impl AppState {
                 document_start: 0,
                 save_epoch: 0,
                 save_targets: HashMap::new(),
+                pending_flush: Default::default(),
                 project_lock: None,
                 session_lock: None,
                 session_id: crate::autosave::new_session_id(),

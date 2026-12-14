@@ -36,10 +36,15 @@ pub(crate) fn discard(inner: &mut AppStateInner) -> ProjectSnapshot {
 /// Drop the document the operator chose not to keep.
 #[tauri::command]
 pub fn discard_unsaved(state: State<AppState>) -> Result<ProjectSnapshot, String> {
+    discard_document(state.inner())
+}
+
+pub(crate) fn discard_document(state: &AppState) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     if recording(&inner) {
         return Err("Stop recording before discarding project changes.".into());
     }
+    inner.pending_flush.retire()?;
     Ok(discard(&mut inner))
 }
 
