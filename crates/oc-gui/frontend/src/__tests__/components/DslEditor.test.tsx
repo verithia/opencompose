@@ -247,27 +247,27 @@ it("requires a new choice when a source edit reuses a deleted placement's ID", a
   }]]);
 });
 
-it.each([false, true])("checks placement identity across panel switches (source changed=%s)", async changed => {
+it.each(["refresh", "same text", "rewrite"])("checks placement identity across panel switches (%s)", async mode => {
   const { view, revision } = prepareSecondMove();
   view.unmount();
-  const snapshot = twoUses(revision + 1);
-  if (changed) snapshot.dsl_source = "rewritten";
+  const snapshot = twoUses(mode === "refresh" ? revision : revision + 1);
+  if (mode === "rewrite") snapshot.dsl_source = "rewritten";
   store.applyAiSnapshot(snapshot);
   const restored = render(() => <DslEditor />);
   const form = restored.container.querySelector("form")!;
   const position = form.querySelector("input")!;
   expect(position).toHaveValue("");
-  expect(form.querySelector("select")).toHaveValue(changed ? "" : "33");
-  if (changed) {
+  expect(form.querySelector("select")).toHaveValue(mode === "refresh" ? "33" : "");
+  if (mode !== "refresh") {
     expect(position).toBeDisabled();
     return;
   }
   fireEvent.input(position, { target: { value: "6:1" } });
-  invokeMock.mockResolvedValueOnce(twoUses(revision + 2));
+  invokeMock.mockResolvedValueOnce(twoUses(revision + 1));
   fireEvent.submit(form);
   await vi.waitFor(() => expect(position).toBeEnabled());
   expect(moves()).toEqual([["clip_operation", {
-    request: { action: "move", placement_id: 33, track_id: 7, start: "6:1", expected_revision: revision + 1 },
+    request: { action: "move", placement_id: 33, track_id: 7, start: "6:1", expected_revision: revision },
   }]]);
 });
 
@@ -299,12 +299,17 @@ it.each(["replace", "remove", "revision", "select"])("clears a pending position 
     store.applyPreviewSnapshot(clipSnapshot(revision + 1));
   }
   const target = action === "revision" ? 33 : 21;
-  expect(select).toHaveValue(String(target));
+  const reselect = action === "remove" || action === "revision";
+  expect(select).toHaveValue(reselect ? "" : String(target));
   expect(position).toHaveValue("");
   expect(move).toBeDisabled();
   fireEvent.submit(form);
   expect(moves()).toHaveLength(0);
 
+  if (reselect) {
+    expect(position).toBeDisabled();
+    fireEvent.change(select, { target: { value: String(target) } });
+  }
   // A select can display the first option even with a stale internal pick.
   const expected = store.documentRevision();
   invokeMock.mockResolvedValueOnce(action === "remove" ? clipSnapshot(expected + 1) : twoUses(expected + 1));
@@ -425,10 +430,12 @@ it("ignores a move failure while Open owns the next document", async () => {
 });
 
 it("keeps a newer revision in control when a move reply is stale", async () => {
-  const { position, revision, finish } = pendingMove();
+  const { select, position, revision, finish } = pendingMove();
   store.applyPreviewSnapshot(twoUses(revision + 2));
   finish(twoUses(revision + 1));
-  await vi.waitFor(() => expect(position).toBeEnabled());
+  await vi.waitFor(() => expect(select).toBeEnabled());
+  expect(select).toHaveValue("");
+  expect(position).toBeDisabled();
   expect(store.documentRevision()).toBe(revision + 2);
   expect(position).not.toHaveFocus();
 });

@@ -495,7 +495,9 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
         setSelectedPlacementId(null);
         setSelectedClipPart(undefined);
       } else if (part && !pick) setSelectedClipPart(undefined);
-    } else if (origin !== "placementEdit" && origin !== "clipClock" && snap.dsl_source !== dslSource()) {
+    } else if (origin !== "placementEdit" && origin !== "clipClock" && !sameClip) {
+      // A history jump or missed publication can return to identical text
+      // with a fresh ID map. Only a same-revision refresh is continuous.
       setSelectedClipPart(undefined);
       setSelectedPlacementId(null);
     } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
