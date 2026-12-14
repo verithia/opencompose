@@ -1,9 +1,13 @@
 import { createSignal, For, onMount, Show } from "solid-js";
+import { useDockDraft } from "../stores/dockDrafts";
 import { i18n } from "../stores/i18n";
 import type { ClipNoteChange, ClipNoteUpdate } from "../stores/projectApi";
 import { midiNoteName } from "../utils/keyswitches";
 
 const t = i18n.t;
+// An incomplete number and a cleared optional field both serialize as "".
+// Keep the browser's partial entry intact and distinguish it from a reset.
+const numberText = (field: HTMLInputElement) => field.validity.badInput ? null : field.value;
 export type NoteFields = {
   pitch?: number; pad?: string; velocity?: number; startText: string; gate: string;
 };
@@ -17,29 +21,40 @@ export function ClipNoteFields(props: {
   cancel(): void;
 }) {
   const initial = props.initial;
-  const [key, setKey] = createSignal(initial.pad ?? String(initial.pitch));
+  const [key, setKey] = createSignal<string | null>(initial.pad ?? String(initial.pitch));
+  const pitchName = () => {
+    const text = key();
+    if (!text) return "";
+    const pitch = Number(text);
+    return Number.isInteger(pitch) && pitch >= 0 && pitch <= 127 ? midiNoteName(pitch).replace("#", "♯") : "";
+  };
   const [start, setStart] = createSignal(initial.startText);
   const [gate, setGate] = createSignal(initial.gate);
-  const [velocity, setVelocity] = createSignal(initial.velocity?.toString() ?? "");
-  const changed = () => key() !== (initial.pad ?? String(initial.pitch)) || start() !== initial.startText ||
+  const [velocity, setVelocity] = createSignal<string | null>(initial.velocity?.toString() ?? "");
+  const draft = () => !props.selected || key() !== (initial.pad ?? String(initial.pitch)) || start() !== initial.startText ||
     gate() !== initial.gate || velocity() !== (initial.velocity?.toString() ?? "");
+  useDockDraft(draft);
   let form!: HTMLFormElement;
   onMount(() => { if (!props.selected) form.querySelector<HTMLElement>("input, select")?.focus(); });
   const quarters = (s: string) => /^\d+(?:[./]\d+)?$/.test(s.trim()) ? s.trim() + "q" : s.trim();
   function submit() {
-    if (props.disabled || !form.checkValidity()) return;
+    const target = key();
+    if (props.disabled || !draft() || target === null || velocity() === null || !form.checkValidity()) return;
     const note = props.selected;
-    const lane = initial.pad != null ? { pad: key() } : { pitch: Number(key()) };
+    const lane = initial.pad != null ? { pad: target } : { pitch: Number(target) };
+    const onset = quarters(start());
+    const duration = quarters(gate());
     if (!note) {
-      props.submit({ action: "insert", ...lane, start: quarters(start()), duration: quarters(gate()), velocity: Number(velocity()) });
+      props.submit({ action: "insert", ...lane, start: onset, duration, velocity: Number(velocity()) });
       return;
     }
     const patch: ClipNoteUpdate = {};
-    if (key() !== (initial.pad ?? String(initial.pitch))) Object.assign(patch, lane);
-    if (start() !== initial.startText) patch.start = quarters(start());
-    if (gate() !== initial.gate) patch.duration = quarters(gate());
+    if (initial.pad != null ? target !== initial.pad : Number(target) !== initial.pitch) Object.assign(patch, lane);
+    if (start() !== initial.startText && onset !== initial.startText) patch.start = onset;
+    if (gate() !== initial.gate && duration !== initial.gate) patch.duration = duration;
     if (velocity() && Number(velocity()) !== initial.velocity) patch.velocity = Number(velocity());
     if (Object.keys(patch).length) props.submit({ action: "update", event_id: note.event, member: note.member, ...patch });
+    else props.cancel();
   }
   return <form class="ce-note-fields" ref={form} onSubmit={event => { event.preventDefault(); submit(); }}
     onKeyDown={event => {
@@ -48,13 +63,13 @@ export function ClipNoteFields(props: {
     }}>
     <Show when={initial.pad != null} fallback={
       <label>{t("clipEditor.pitch")}
-        <input required type="number" min={0} max={127} value={key()} disabled={props.disabled}
-          aria-label={t("clipEditor.pitch")} onInput={e => setKey(e.currentTarget.value)} />
-        <span>{key() && midiNoteName(Number(key()))}</span>
+        <input required type="number" min={0} max={127} value={initial.pitch} disabled={props.disabled}
+          aria-label={t("clipEditor.pitch")} onInput={e => setKey(numberText(e.currentTarget))} />
+        <span>{pitchName()}</span>
       </label>
     }>
       <label>{t("clipEditor.pad")}
-        <select required aria-label={t("clipEditor.pad")} value={key()} disabled={props.disabled}
+        <select required aria-label={t("clipEditor.pad")} value={key() ?? ""} disabled={props.disabled}
           onChange={e => setKey(e.currentTarget.value)}>
           <For each={props.pads}>{name => <option value={name}>{name}</option>}</For>
         </select>
@@ -69,13 +84,13 @@ export function ClipNoteFields(props: {
         onInput={e => setGate(e.currentTarget.value)} />
     </label>
     <label>{t("menu.note.velocity")}
-      <input type="number" min={1} max={127} required={initial.velocity != null} value={velocity()}
+      <input type="number" min={1} max={127} required={initial.velocity != null} value={initial.velocity ?? ""}
         aria-label={t("menu.note.velocity")} placeholder="—" disabled={props.disabled}
-        onInput={e => setVelocity(e.currentTarget.value)} />
+        onInput={e => setVelocity(numberText(e.currentTarget))} />
     </label>
-    <button type="submit" disabled={props.disabled || (!!props.selected && !changed())}>
+    <button type="submit" disabled={props.disabled || !draft() || key() === null || velocity() === null}>
       {t(props.selected ? "toolbar.apply" : "clipEditor.insert")}</button>
-    <Show when={!props.selected || changed()}>
+    <Show when={draft()}>
       <button type="button" onClick={props.cancel}>{t("dialog.cancel")}</button>
     </Show>
   </form>;

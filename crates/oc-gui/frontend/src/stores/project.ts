@@ -15,6 +15,7 @@ import { clipRows } from "../utils/clipRows";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
+import { hasDockDraft } from "./dockDrafts";
 import { i18n } from "./i18n";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
 import { createMixerActions } from "./mixerActions";
@@ -2201,7 +2202,7 @@ export const store = {
   applyPreviewSnapshot: applySnapshot,
   applyExternalSnapshot,
   acceptsTerminalEdit: (revision: number) => documentLoadPending === null
-    && appliedRevision === revision && !dslDraft() && !applyingDraft,
+    && appliedRevision === revision && !dslDraft() && !applyingDraft && !hasDockDraft(),
   /** Repaint the history after the preview's accept wrote its one entry. */
   refreshPreviewHistory: refreshUndoState,
   /** A sample add commits its own undo entry; the panel only publishes it. */

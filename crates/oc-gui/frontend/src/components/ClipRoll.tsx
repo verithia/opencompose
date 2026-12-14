@@ -1,6 +1,7 @@
 import { createRollZoom } from "./ClipRollZoom";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
+import { holdDockDraft, useDockDraft } from "../stores/dockDrafts";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
@@ -104,6 +105,7 @@ export function ClipRoll(props: Props) {
   let grid!: HTMLDivElement;
   let add!: HTMLButtonElement;
   let cancel: (() => void) | undefined;
+  useDockDraft(() => !!cancel);
   const zoom = createRollZoom(() => ({ viewport, grid, lanes }), () => roll().end, () => cancel?.());
   const defaultLane = () => roll().pads[0] ?? 60;
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[aria-pressed=true]");
@@ -150,6 +152,7 @@ export function ClipRoll(props: Props) {
     const panel = viewport.closest(".ce-performance");
     let restore = false;
     setPending(before.generation);
+    const release = holdDockDraft(() => before.generation === store.documentIdentity().generation);
     try {
       const ok = await store.scopedEdit(before.revision, async base => {
         const next = await editClipNote(base, {
@@ -185,7 +188,10 @@ export function ClipRoll(props: Props) {
       if (restore && (document.activeElement === opener || document.activeElement === document.body)) focusNote();
     } catch (error) {
       if (context() === before) store.setError((error as { message?: string })?.message ?? String(error));
-    } finally { setPending(active => active === before.generation ? undefined : active); }
+    } finally {
+      release();
+      setPending(active => active === before.generation ? undefined : active);
+    }
   }
   function update(note: Note, patch: ClipNoteUpdate) {
     if (Object.keys(patch).length) void commit({ action: "update", event_id: note.event, member: note.member, ...patch });
@@ -279,6 +285,7 @@ export function ClipRoll(props: Props) {
     cancel = beginPointerDrag({ element: e.currentTarget, pointerId: e.pointerId, cursor: resize ? "ew-resize" : "move",
       onMove: (x, y) => preview(proposal(x, y)),
       onEnd(committed, release) {
+        cancel = undefined;
         preview(undefined);
         const final = committed && release && proposal(release.clientX, release.clientY);
         if (final) update(note, final.patch);

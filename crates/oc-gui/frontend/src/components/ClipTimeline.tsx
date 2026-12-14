@@ -1,5 +1,6 @@
 import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
 import { peaksMissing } from "../stores/audioPeaks";
+import { holdDockDraft, useDockDraft } from "../stores/dockDrafts";
 import { store } from "../stores/project";
 import { panelStore } from "../stores/panels";
 import { registerCommand } from "../stores/commands";
@@ -84,9 +85,10 @@ export function ClipTimeline() {
   const [dragging, setDragging] = createSignal<ClipRowPlacement>();
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
   const [follow, setFollow] = createSignal(true);
-  const [pending, setPending] = createSignal(false);
+  const [pendingOwner, setPendingOwner] = createSignal<number>();
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
   const [menuOpener, setMenuOpener] = createSignal<ClipRowPlacement>();
+  useDockDraft(() => !!prompt() || !!dragging());
   // Both surfaces move focus away from the button. On close they clear their
   // state before restoring focus, so keep the opener through that handoff.
   createEffect(() => {
@@ -195,7 +197,8 @@ export function ClipTimeline() {
     const x = cursor() * scale() - viewport.scrollLeft;
     if (x < 0 || x > available()) viewport.scrollLeft += x - available() / 6;
   });
-  const blocked = () => store.documentLoadPending || !!store.dslDraft() || pending();
+  const blocked = () => store.documentLoadPending || !!store.dslDraft() ||
+    pendingOwner() === store.documentIdentity().generation;
   async function edit(id: number, run: () => Promise<boolean>) {
     if (blocked()) return;
     const generation = store.documentIdentity().generation;
@@ -204,7 +207,8 @@ export function ClipTimeline() {
     // A different focused placement can also disappear in the same snapshot.
     const moved = (event: FocusEvent) => { if (event.relatedTarget) restore = false; };
     opener?.addEventListener("focusout", moved);
-    setPending(true);
+    setPendingOwner(generation);
+    const release = holdDockDraft(() => generation === store.documentIdentity().generation);
     try {
       if (!await run() || !restore || opener?.isConnected || !viewport.isConnected ||
         document.activeElement !== document.body || generation !== store.documentIdentity().generation ||
@@ -219,7 +223,8 @@ export function ClipTimeline() {
     catch (err) { if (generation === store.documentIdentity().generation) store.setError(String(err)); }
     finally {
       opener?.removeEventListener("focusout", moved);
-      setPending(false);
+      release();
+      setPendingOwner(owner => owner === generation ? undefined : owner);
     }
   }
   const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());

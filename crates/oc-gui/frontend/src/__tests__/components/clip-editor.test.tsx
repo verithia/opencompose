@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { emit } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { TooltipLayer } from "../../components/Tooltip";
@@ -6,7 +7,8 @@ import { i18n, LOCALES } from "../../stores/i18n";
 import { panelStore } from "../../stores/panels";
 import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
-import { invokeMock, makeSnapshot } from "../setup";
+import { mountExternalProjectChanges } from "../../stores/externalProjectChanges";
+import { invokeMock, listenMock, makeSnapshot } from "../setup";
 
 const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
 const pitch = (note: string) => ({ note, accidental: "Natural", octave: 4 });
@@ -299,10 +301,12 @@ it.each([false, true])("drops reused note IDs on direct project replacement (pen
     invokeMock.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
     fireEvent.keyDown(button(/^D4 ·/), { key: "ArrowUp" });
     expect(edits()[0].request.change.event_id).toBe(22);
+    expect(store.acceptsTerminalEdit(1)).toBe(false);
   }
   await store.initProject();
   expect(store.documentIdentity().generation).not.toBe(generation);
   expect(screen.getByLabelText("MIDI channel")).toBeEnabled();
+  expect(store.acceptsTerminalEdit(1)).toBe(true);
   if (pending) reply(fixture(2, true));
   expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
   expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "false");
@@ -447,6 +451,131 @@ it("keeps triplet grid timing exact and keyboard edits local to the intended fie
   ]);
 });
 
+it("refuses terminal edits for unsent, rejected and seeded note or drum changes", async () => {
+  listenMock.mockClear();
+  onTestFinished(mountExternalProjectChanges(Promise.resolve()));
+  await Promise.resolve();
+  const check = listenMock.mock.calls.find(([name]) => name === "terminal_edit_check")![1];
+  const reply = "terminal-ready-" + "a".repeat(64);
+  const probe = (ready: boolean) => {
+    vi.mocked(emit).mockClear();
+    check({ payload: { revision: 1, reply } });
+    expect(emit).toHaveBeenCalledExactlyOnceWith(reply, ready);
+  };
+  const root = render(() => <ClipEditor />);
+  screen.getByLabelText("Velocity").focus();
+  probe(true);
+  enter("Velocity", "128");
+  fireEvent.blur(screen.getByLabelText("Velocity"));
+  probe(false);
+  enter("Velocity", "75");
+  probe(true);
+  enter("Gate", "invalid");
+  invokeMock.mockRejectedValueOnce({ message: "Invalid duration" });
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(button(/^Apply$/)).toBeEnabled());
+  expect(screen.getByLabelText("Gate")).toHaveValue("invalid");
+  probe(false);
+  fireEvent.keyDown(screen.getByLabelText("Gate"), { key: "Escape" });
+  probe(true);
+  fireEvent.click(button(/^Insert note$/));
+  probe(false);
+  fireEvent.click(button(/^Groove/));
+  probe(true);
+  fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
+  probe(false);
+  fireEvent.click(button(/^Cancel$/));
+  probe(true);
+  fireEvent.keyDown(button(/^Rim ·/), { key: "Insert" });
+  probe(false);
+  root.unmount();
+  probe(true);
+  expect(edits()).toHaveLength(1);
+});
+
+it("keeps invalid pitch drafts editable without showing a misleading note name", () => {
+  render(() => <ClipEditor />);
+  const field = screen.getByLabelText("MIDI pitch");
+  const label = field.closest("label")!;
+  expect(label).toHaveTextContent("C4");
+  enter("MIDI pitch", "61");
+  expect(label).toHaveTextContent("C♯4");
+  for (const value of ["60.5", "-1", "128"]) {
+    enter("MIDI pitch", value);
+    expect(field).toHaveValue(Number(value));
+    expect(label).toHaveTextContent(/^MIDI pitch$/);
+    expect(store.acceptsTerminalEdit(1)).toBe(false);
+  }
+  enter("MIDI pitch", "0");
+  expect(label).toHaveTextContent("C-1");
+  enter("MIDI pitch", "127");
+  expect(label).toHaveTextContent("G9");
+  enter("MIDI pitch", "60");
+  expect(label).toHaveTextContent("C4");
+  expect(store.acceptsTerminalEdit(1)).toBe(true);
+  expect(edits()).toEqual([]);
+});
+
+it("normalizes equivalent note values locally on Apply and still submits a real change", async () => {
+  render(() => <ClipEditor />);
+  enter("Velocity", "075");
+  expect(store.acceptsTerminalEdit(1)).toBe(false);
+  fireEvent.click(button(/^Apply$/));
+  expect((screen.getByLabelText("Velocity") as HTMLInputElement).value).toBe("75");
+  expect(store.acceptsTerminalEdit(1)).toBe(true);
+  enter("MIDI pitch", "060");
+  enter("Gate", "1/2");
+  fireEvent.click(button(/^Apply$/));
+  expect(screen.getByLabelText("Gate")).toHaveValue("1/2q");
+  expect(store.acceptsTerminalEdit(1)).toBe(true);
+  expect(edits()).toEqual([]);
+  enter("Velocity", "076");
+  fireEvent.click(button(/^Apply$/));
+  expect(edits().map(edit => edit.request.change)).toEqual([
+    { action: "update", event_id: 20, member: 0, velocity: 76 },
+  ]);
+  await waitFor(() => expect(store.acceptsTerminalEdit(2)).toBe(true));
+});
+
+it.each(["Escape", "Cancel", "correction"])("releases an incomplete optional velocity on %s", action => {
+  const next = structuredClone(fixture(2));
+  const kind = next.authored.project.clips[0].content.Instrument.instruments[0].events[0].kind;
+  if (!("Notes" in kind && kind.Notes)) throw new Error("Expected a pitched note");
+  Reflect.deleteProperty(kind.Notes.performance, "velocity");
+  store.applyPreviewSnapshot(next);
+  render(() => <ClipEditor />);
+  const field = screen.getByLabelText("Velocity") as HTMLInputElement;
+  expect(field.value).toBe("");
+  expect(store.acceptsTerminalEdit(2)).toBe(true);
+  // jsdom has no native number editor for an intermediate minus sign.
+  let incomplete = true;
+  Object.defineProperty(field.validity, "badInput", { get: () => incomplete });
+  fireEvent.input(field);
+  expect(store.acceptsTerminalEdit(2)).toBe(false);
+  expect(button(/^Cancel$/)).toBeEnabled();
+  expect(button(/^Apply$/)).toBeDisabled();
+  if (action === "Escape") fireEvent.keyDown(field, { key: "Escape" });
+  else if (action === "Cancel") fireEvent.click(button(/^Cancel$/));
+  else {
+    incomplete = false;
+    fireEvent.input(field);
+  }
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(store.acceptsTerminalEdit(2)).toBe(true);
+  expect(edits()).toEqual([]);
+});
+
+it("keeps a submitted note reserved after its panel closes until the answer arrives", async () => {
+  const root = render(() => <ClipEditor />);
+  let finish!: (snap: ReturnType<typeof fixture>) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  root.unmount();
+  expect(store.acceptsTerminalEdit(1)).toBe(false);
+  finish(fixture(2));
+  await waitFor(() => expect(store.acceptsTerminalEdit(2)).toBe(true));
+});
+
 it("cancels inserts and unsent fields when the edit target, scope, draft or revision changes", () => {
   render(() => <ClipEditor />);
   enter("Velocity", "99");
@@ -534,21 +663,28 @@ it("previews a pad drag and commits only the final release, or nothing outside t
   const down = { button: 0, pointerId: 7, clientX: 10, clientY: 10 };
   const move = { pointerId: 7, clientX: 110, clientY: 30 };
   fireEvent.pointerDown(key, down);
+  expect(store.acceptsTerminalEdit(1)).toBe(false);
   fireEvent.pointerMove(window, move);
   expect(grid.querySelector(".ce-ghost")).toBeTruthy();
+  expect(store.acceptsTerminalEdit(1)).toBe(false);
   expect(edits()).toEqual([]);
   fireEvent.pointerUp(window, { ...move, clientX: 410 });
   expect(grid.querySelector(".ce-ghost")).toBeNull();
+  expect(store.acceptsTerminalEdit(1)).toBe(true);
   fireEvent.pointerDown(key, down);
   fireEvent.pointerMove(window, move);
   fireEvent.keyDown(window, { key: "Escape" });
   fireEvent.pointerUp(window, move);
+  expect(store.acceptsTerminalEdit(1)).toBe(true);
   expect(edits()).toEqual([]);
   fireEvent.pointerDown(key, down);
   fireEvent.pointerMove(window, move);
   fireEvent.pointerUp(window, { ...move, clientX: 210 });
+  expect(store.acceptsTerminalEdit(1)).toBe(false);
   expect(edits()[0].request.change).toEqual({ action: "update", event_id: 23, member: 0, pad: "Hat", start: "2q" });
   await waitFor(() => expect(store.documentRevision()).toBe(2));
+  await waitFor(() => expect(screen.getByLabelText("MIDI channel")).toBeEnabled());
+  expect(store.acceptsTerminalEdit(2)).toBe(true);
 });
 
 it("discards stale drags and resizes the gate without changing onset or pitch", async () => {
