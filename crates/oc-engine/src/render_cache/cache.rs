@@ -22,6 +22,7 @@ impl RenderCache {
             plugin_instances,
             RenderPass {
                 scope: RenderScope::Full,
+                target: RenderTarget::Cache,
                 workers: self.worker_options.unwrap_or_default(),
             },
         )
@@ -112,6 +113,7 @@ impl RenderCache {
             .map_err(|error| error.to_string())?;
         let RenderPass {
             scope,
+            target,
             workers: worker_options,
         } = pass;
         let requested_project = project;
@@ -1631,7 +1633,7 @@ impl RenderCache {
             self.render_horizon_samples = layout.output_total;
             self.duration_seconds = layout.output_total as f64 / f64::from(sample_rate);
             self.mix_dirty = false;
-            if !self.consume_source_buffers {
+            if !self.consume_source_buffers && matches!(target, RenderTarget::Cache) {
                 self.master_buffer = Some(master.clone());
             }
             self.report_progress(
@@ -2094,6 +2096,7 @@ impl RenderCache {
             plugin_instances,
             RenderPass {
                 scope: RenderScope::Full,
+                target: RenderTarget::Cache,
                 workers,
             },
         ) {
@@ -2157,6 +2160,7 @@ impl RenderCache {
             plugin_instances,
             RenderPass {
                 scope: RenderScope::Window(&request),
+                target: RenderTarget::Cache,
                 workers: self.worker_options.unwrap_or_default(),
             },
         );

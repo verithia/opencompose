@@ -7,6 +7,7 @@ import { clipInfo, destination, level, port, positionLabel, routes } from "../ut
 import { outputs, outputEffects, portKey, type Mix, type Output, type Part, type Preset, type Score, type Send } from "../utils/clipMusic";
 import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
 import { projectClock } from "../utils/projectClock";
+import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipRoll } from "./ClipRoll";
 import { showClipSource } from "./ClipTimeline";
 import { useTooltip } from "./Tooltip";
@@ -111,6 +112,10 @@ export function ClipEditor() {
     () => setScope(defaultScope())));
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   let editor!: HTMLDivElement;
+  const picker = createInstrumentPicker(() => {
+    setColumn("roll");
+    editor.focus({ preventScroll: true });
+  });
   function selectPart(part: Part, output?: Output) {
     store.setSelectedClipPart({ clip: item()!.clipId, placement: item()!.id,
       part: part.id, name: part.name, output: output && portKey(output.selector) });
@@ -118,6 +123,11 @@ export function ClipEditor() {
   function show(id: number) {
     store.setSelectedPlacementId(id);
     window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id } }));
+  }
+  function addInstrument(opener: HTMLButtonElement) {
+    // WebKit does not focus a button on pointer activation.
+    opener.focus({ preventScroll: true });
+    picker.open(item()!.id, scope());
   }
   const useLabel = (use: Use) => [use.row.name, use.item.label, positionLabel(clock(), use.item.start)].join(" · ");
   createEffect(() => {
@@ -142,6 +152,7 @@ export function ClipEditor() {
 
   return <div ref={editor} class="clip-editor" data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}
     onFocus={event => { if (event.target === editor && item()) setColumn("roll"); }}>
+    <picker.View />
     <div class="ce-heading">
       <Show when={item()} fallback={<span>{t("clipEditor.empty")}</span>}>{p => <>
         <strong title={p().clipName}>{p().clipName}</strong>
@@ -191,7 +202,11 @@ export function ClipEditor() {
         </div>
       }>
         <section class="ce-parts" aria-label={t("clipEditor.instrument")}>
-          <header>{t("clipEditor.instrumentCount", { n: instruments().length })}</header>
+          <header>
+            <button type="button" aria-label={t("clipEditor.addInstrument")} title={t("clipEditor.addInstrument")}
+              disabled={picker.blocked()} onClick={e => addInstrument(e.currentTarget)}>+</button>
+            {t("clipEditor.instrumentCount", { n: instruments().length })}
+          </header>
           <div class="ce-list" onKeyDown={navigate}>
             {/* Local names survive isolation. Preserve focused buttons across refreshed snapshots. */}
             <For each={instruments().map(v => v.part.name)}>{(name, index) => {
@@ -228,6 +243,13 @@ export function ClipEditor() {
           </Show>
           <Show when={output()}>{out => <OutputMix output={out()} preset={selected()?.preset} />}</Show>
         </section>
+        <Show when={!selected()}>
+          <div class="ce-performance">
+            <button type="button" disabled={picker.blocked()} onClick={e => addInstrument(e.currentTarget)}>
+              + {t("clipEditor.addInstrument")}
+            </button>
+          </div>
+        </Show>
         <Show when={selected()}>{voice => <ClipRoll placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
       </Show>

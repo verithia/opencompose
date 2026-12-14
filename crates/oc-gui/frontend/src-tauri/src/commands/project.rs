@@ -22,12 +22,13 @@ fn has_active_take(inner: &AppStateInner) -> bool {
 }
 
 /// Refuse a project replacement while a batch or a take holds the document.
-fn refuse_project_change(inner: &AppStateInner) -> Result<(), String> {
+fn refuse_project_change(inner: &mut AppStateInner) -> Result<(), String> {
     inner.refuse_in_transaction()?;
     if has_active_take(inner) {
         return Err("Stop recording before changing projects.".into());
     }
-    Ok(())
+    // New may claim a missing filename before installing the document.
+    inner.pending_flush.retire()
 }
 
 fn starter_template(template: Option<&str>) -> Result<bool, String> {
@@ -956,6 +957,7 @@ pub(crate) struct SaveRequest {
     pub(crate) save_path: PathBuf,
     written_revision: Arc<AtomicU64>,
     save_epoch: u64,
+    discard_epoch: u64,
     pub(crate) revision: u64,
     relocated: bool,
     /// How the project's stores follow the file when the save gives it a new
@@ -1022,6 +1024,9 @@ fn snapshot_for_save_at(
     source: Option<SaveSource>,
 ) -> Result<SaveRequest, ProjectError> {
     let mut inner = state.lock_inner();
+    if inner.discard_pending {
+        return Err(ProjectError::save_changed());
+    }
     if source.is_some_and(|source| {
         source.revision != inner.revision
             || source.path != inner.file_path
@@ -1066,6 +1071,7 @@ fn snapshot_for_save_at(
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
         save_epoch: inner.save_epoch,
+        discard_epoch: inner.discard_epoch,
         written_revision: inner.track_save_target(&save_path),
         save_path,
         revision: inner.revision,
@@ -1126,13 +1132,20 @@ fn stage_score(
 /// older revision and the newer document must stay dirty. Otherwise returns
 /// whether the destination moved playback's resource root.
 pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Option<bool> {
-    publish_locked(&mut state.lock_inner(), request)
+    let mut inner = state.lock_inner();
+    // A cross-directory move has written a separate file. Do not let a
+    // delayed flush recreate the original after the move removes it.
+    if !can_publish(&inner, request) || inner.pending_flush.retire().is_err() {
+        return None;
+    }
+    publish_locked(&mut inner, request)
 }
 
 fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
     inner.revision == request.revision
         && inner.file_path == request.old_path
         && inner.save_epoch == request.save_epoch
+        && inner.discard_epoch == request.discard_epoch
         && inner.transaction.is_none()
         && !inner.previewing()
         && (!has_active_take(inner)
@@ -1225,8 +1238,10 @@ pub(crate) fn save_captured(
             None
         };
         let mut inner = state.lock_inner();
-        // A copy can win on disk without publishing a new document path.
-        if request.written_revision.load(Ordering::Relaxed) > request.revision {
+        // Even a distinct stale copy must respect a later Don't Save.
+        if inner.discard_epoch != request.discard_epoch
+            || request.written_revision.load(Ordering::Relaxed) > request.revision
+        {
             return Err(ProjectError::save_changed());
         }
         // A distinct destination can keep a copy. After another publication,
@@ -1240,11 +1255,18 @@ pub(crate) fn save_captured(
         {
             return Err(ProjectError::save_changed());
         }
-        if let Some(file) = staged {
-            file.publish().map_err(ProjectError::other)?;
+        // An obsolete score save to a distinct copy leaves the open file alone.
+        let current = can_publish(&inner, &request);
+        let publish = || match staged {
+            Some(file) => file.publish(),
+            None => write_save(&mut request),
+        };
+        if current {
+            inner.pending_flush.supersede(publish)
         } else {
-            write_save(&mut request).map_err(ProjectError::other)?;
+            publish()
         }
+        .map_err(ProjectError::other)?;
         inner.record_target_write(&request.written_revision, request.revision, |path| {
             request.targets(Some(path))
         });
@@ -1388,10 +1410,21 @@ pub(crate) fn move_project_inner(
                     "The open project changed before it could be moved.",
                 ));
             }
+            // A rename moves the saved bytes only. Retiring a dirty Exit
+            // writer here would leave its last edit at neither path.
+            if inner.dirty && crate::project_persist::exit_write_allowed(&inner) {
+                return Err(ProjectError::other(
+                    "Cannot rename a project while quitting with unsaved changes.",
+                ));
+            }
             inner.sync_history();
-            std::fs::rename(&from, &to).map_err(|error| {
-                ProjectError::other(format!("Cannot move the project: {error}"))
-            })?;
+            inner
+                .pending_flush
+                .supersede(|| {
+                    std::fs::rename(&from, &to)
+                        .map_err(|error| format!("Cannot move the project: {error}"))
+                })
+                .map_err(ProjectError::other)?;
             inner.saved_clip.renamed(&from, &to, file_sha.as_deref());
             inner.file_path = Some(to.clone());
             inner.save_epoch = inner.save_epoch.saturating_add(1);

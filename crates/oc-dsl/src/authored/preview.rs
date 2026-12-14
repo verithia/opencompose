@@ -1,0 +1,403 @@
+//! Static authored routing scope for one replacement preview selection.
+//!
+//! Resolve off the audio thread on the exact checked snapshot used for
+//! preparation. Neither the document nor the normal playback/export score
+//! carries this state. These are structural roles, not cursor activity.
+//! A renderer must consume *edges* and keep main and detector processing
+//! separate where their contributing inputs differ.
+
+use super::*;
+use crate::address::{EffectSelector, SidechainOwner};
+use std::collections::BTreeMap;
+
+/// Cap the request before deduplication, then independently cap the graph
+/// expanded across uses of shared definitions.
+pub const MAX_PREVIEW_ITEMS: usize = MAX_EDGES;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PreviewError {
+    #[error("preview selection or expanded routing exceeds the limit")]
+    Limit,
+    #[error("unknown preview track {0:?}")]
+    Track(TrackId),
+    #[error("unknown preview placement {0:?}")]
+    Placement(PlacementId),
+    #[error("invalid authored routing snapshot")]
+    Invalid,
+    #[error("preview requires control receiver expansion")]
+    Control,
+    #[error("preview requires a clip output detector context")]
+    ClipDetector,
+}
+
+type Result<T> = std::result::Result<T, PreviewError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum Node {
+    Placement(PlacementId),
+    Bus(BusId),
+    Master,
+}
+
+/// The main signal and detector contributions are independent. In
+/// particular, a main connection upstream of a key can be key-only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Role {
+    pub main: bool,
+    pub key: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Participation {
+    pub node: Node,
+    pub muted: bool,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Detector {
+    pub effect: EffectId,
+    pub input: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct RouteRef {
+    /// Absent on buses and samples. An instrument's implicit main has no
+    /// output configuration ID.
+    pub instrument: Option<InstrumentId>,
+    pub output: Option<OutputConfigurationId>,
+    /// Zero-based within that mix on this snapshot. None is implicit master.
+    pub index: Option<usize>,
+    pub to: Node,
+    /// Exact bus insert and its one-based auxiliary port, never a main sum.
+    pub detector: Option<Detector>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Edge {
+    pub from: Node,
+    pub route: RouteRef,
+    pub role: Role,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Plan {
+    /// Retain the two independent owners even when their union is unchanged.
+    pub tracks: BTreeSet<TrackId>,
+    pub placements: BTreeSet<PlacementId>,
+    /// Unmuted requested audio sources, including disconnected ones.
+    pub roots: BTreeSet<PlacementId>,
+    /// Audio nodes only. Never infer automation exclusion from this list.
+    pub nodes: Vec<Participation>,
+    pub edges: Vec<Edge>,
+}
+
+struct Receivers<'a> {
+    buses: BTreeMap<&'a str, &'a Bus>,
+    labels: BTreeMap<(BusId, &'a str), EffectId>,
+}
+
+impl<'a> Receivers<'a> {
+    fn new(project: &'a Project) -> Self {
+        let mut labels = BTreeMap::new();
+        for bus in &project.buses {
+            for fx in &bus.effects {
+                if let Some(label) = fx.label.as_deref() {
+                    labels.insert((bus.id, label), fx.id);
+                }
+            }
+        }
+        Self {
+            buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
+            labels,
+        }
+    }
+
+    fn mix(
+        &self,
+        paths: &mut Vec<RouteRef>,
+        instrument: Option<InstrumentId>,
+        output: Option<OutputConfigurationId>,
+        mix: Option<&OutputMix>,
+    ) -> Result<()> {
+        let implicit = RouteRef {
+            instrument,
+            output,
+            index: None,
+            to: Node::Master,
+            detector: None,
+        };
+        let Some(AuthoredRoutes::Explicit(routes)) = mix.map(|m| &m.routes) else {
+            if paths.len() >= MAX_PREVIEW_ITEMS {
+                return Err(PreviewError::Limit);
+            }
+            paths.push(implicit);
+            return Ok(());
+        };
+        if routes.len() > MAX_PREVIEW_ITEMS - paths.len() {
+            return Err(PreviewError::Limit);
+        }
+        let bus = |name: &str| self.buses.get(name).copied().ok_or(PreviewError::Invalid);
+        for (index, route) in routes.iter().enumerate() {
+            let (to, detector) = match &route.destination {
+                RouteDestination::Master => (Node::Master, None),
+                RouteDestination::Bus(name) => (Node::Bus(bus(name)?.id), None),
+                RouteDestination::Sidechain {
+                    owner,
+                    effect,
+                    input,
+                } => {
+                    if matches!(route.scope, Some(RouteScope::Placement(_))) {
+                        return Err(PreviewError::ClipDetector);
+                    }
+                    let SidechainOwner::Bus(name) = owner else {
+                        return Err(PreviewError::ClipDetector);
+                    };
+                    let bus = bus(name)?;
+                    let fx = match effect {
+                        EffectSelector::Position(n) => n
+                            .checked_sub(1)
+                            .and_then(|i| bus.effects.get(i))
+                            .map(|fx| fx.id),
+                        EffectSelector::Label(label) => {
+                            self.labels.get(&(bus.id, label.as_str())).copied()
+                        }
+                    }
+                    .ok_or(PreviewError::Invalid)?;
+                    (
+                        Node::Bus(bus.id),
+                        Some(Detector {
+                            effect: fx,
+                            input: *input,
+                        }),
+                    )
+                }
+            };
+            paths.push(RouteRef {
+                index: Some(index),
+                to,
+                detector,
+                ..implicit
+            });
+        }
+        Ok(())
+    }
+
+    fn clip(&self, clip: &ClipDefinition) -> Result<Vec<RouteRef>> {
+        let mut paths = Vec::new();
+        match &clip.content {
+            ClipContent::Sample(s) => self.mix(&mut paths, None, None, Some(&s.mix))?,
+            ClipContent::Instrument(c) => {
+                let mut explicit = BTreeSet::new();
+                for output in &c.outputs {
+                    explicit.insert(output.instrument);
+                    self.mix(
+                        &mut paths,
+                        Some(output.instrument),
+                        Some(output.id),
+                        Some(&output.mix),
+                    )?;
+                }
+                for instrument in &c.instruments {
+                    if instrument.main_mix.is_some() || !explicit.contains(&instrument.id) {
+                        self.mix(
+                            &mut paths,
+                            Some(instrument.id),
+                            None,
+                            instrument.main_mix.as_ref(),
+                        )?;
+                    }
+                }
+            }
+            ClipContent::Automation(_) => return Err(PreviewError::Control),
+        }
+        Ok(paths)
+    }
+}
+
+#[derive(Default)]
+struct Graph {
+    roles: BTreeMap<Node, Participation>,
+    edges: Vec<Edge>,
+}
+
+impl Graph {
+    fn add(&mut self, node: Node, muted: bool, routes: &[RouteRef]) -> Result<()> {
+        if self.roles.len() + self.edges.len() + 1 + routes.len() > MAX_PREVIEW_ITEMS {
+            return Err(PreviewError::Limit);
+        }
+        self.roles.insert(
+            node,
+            Participation {
+                node,
+                muted,
+                role: Role::default(),
+            },
+        );
+        self.edges.extend(routes.iter().map(|&route| Edge {
+            from: node,
+            route,
+            role: Role::default(),
+        }));
+        Ok(())
+    }
+
+    fn mark(&mut self, roots: &BTreeSet<PlacementId>) {
+        let mut incoming = BTreeMap::<Node, Vec<usize>>::new();
+        let mut outgoing = BTreeMap::<Node, Vec<usize>>::new();
+        for (i, edge) in self.edges.iter().enumerate() {
+            if !self.roles[&edge.from].muted && !self.roles[&edge.route.to].muted {
+                incoming.entry(edge.route.to).or_default().push(i);
+                outgoing.entry(edge.from).or_default().push(i);
+            }
+        }
+
+        // Only unmuted main paths that can reach master are audible.
+        let mut returns = BTreeSet::from([Node::Master]);
+        let mut stack = vec![Node::Master];
+        while let Some(node) = stack.pop() {
+            for &i in incoming.get(&node).into_iter().flatten() {
+                let edge = &self.edges[i];
+                if edge.route.detector.is_none() && returns.insert(edge.from) {
+                    stack.push(edge.from);
+                }
+            }
+        }
+        stack.extend(
+            roots
+                .iter()
+                .copied()
+                .map(Node::Placement)
+                .filter(|n| returns.contains(n)),
+        );
+        let mut keys = Vec::new();
+        while let Some(node) = stack.pop() {
+            let role = &mut self.roles.get_mut(&node).unwrap().role;
+            if role.main {
+                continue;
+            }
+            role.main = true;
+            for &i in outgoing.get(&node).into_iter().flatten() {
+                let edge = &mut self.edges[i];
+                if edge.route.detector.is_none() && returns.contains(&edge.route.to) {
+                    edge.role.main = true;
+                    stack.push(edge.route.to);
+                }
+            }
+            for &i in incoming.get(&node).into_iter().flatten() {
+                let edge = &mut self.edges[i];
+                if edge.route.detector.is_some() {
+                    edge.role.key = true;
+                    keys.push(edge.from);
+                }
+            }
+        }
+
+        // Follow only incoming edges from each dependency seed. Do not
+        // enable unrelated dry sends from nodes that happen to be retained.
+        while let Some(node) = keys.pop() {
+            let role = &mut self.roles.get_mut(&node).unwrap().role;
+            if role.key {
+                continue;
+            }
+            role.key = true;
+            for &i in incoming.get(&node).into_iter().flatten() {
+                let edge = &mut self.edges[i];
+                edge.role.key = true;
+                keys.push(edge.from);
+            }
+        }
+    }
+}
+
+/// Resolve an entire replacement atomically. Only an explicit empty request
+/// clears solo (Ok(None)). A requested scope without a main path stays silent.
+/// The caller owns document identity, revision and preview generation checks.
+pub fn resolve(
+    project: &Project,
+    tracks: &[TrackId],
+    placements: &[PlacementId],
+) -> std::result::Result<Option<Plan>, PreviewError> {
+    if tracks.is_empty() && placements.is_empty() {
+        return Ok(None);
+    }
+    if tracks.len().saturating_add(placements.len()) > MAX_PREVIEW_ITEMS {
+        return Err(PreviewError::Limit);
+    }
+    if project.check_session().is_err()
+        || project
+            .validate()
+            .iter()
+            .any(|f| f.severity() == validation::Severity::Error)
+    {
+        return Err(PreviewError::Invalid);
+    }
+    if !project.controls.links.is_empty() || !project.controls.sources.is_empty() {
+        return Err(PreviewError::Control);
+    }
+    let tracks = tracks.iter().copied().collect::<BTreeSet<_>>();
+    let placements = placements.iter().copied().collect::<BTreeSet<_>>();
+    let mut unknown_tracks = tracks.clone();
+    let mut unknown_placements = placements.clone();
+    let mut roots = BTreeSet::new();
+    let receivers = Receivers::new(project);
+    let mut graph = Graph::default();
+    graph.add(Node::Master, false, &[])?;
+    for bus in &project.buses {
+        let mut routes = Vec::new();
+        receivers.mix(&mut routes, None, None, Some(&bus.mix))?;
+        graph.add(Node::Bus(bus.id), bus.muted, &routes)?;
+    }
+    let clips = project
+        .definitions()
+        .map(|clip| (clip.id, clip))
+        .collect::<BTreeMap<_, _>>();
+    let mut templates = BTreeMap::new();
+    for row in &project.tracks {
+        let selected = unknown_tracks.remove(&row.id);
+        for p in &row.placements {
+            let direct = unknown_placements.remove(&p.id);
+            let muted = row.muted || p.muted;
+            let clip = match &p.content {
+                PlacedContent::Inline(clip) => clip.as_ref(),
+                PlacedContent::Shared(r) => clips
+                    .get(&r.id.ok_or(PreviewError::Invalid)?)
+                    .copied()
+                    .ok_or(PreviewError::Invalid)?,
+            };
+            if matches!(clip.content, ClipContent::Automation(_)) {
+                if !muted && (selected || direct) {
+                    return Err(PreviewError::Control);
+                }
+                continue;
+            }
+            if !muted && (selected || direct) {
+                roots.insert(p.id);
+            }
+            // Resolve each logical output once. Expand only compact typed
+            // references across uses, never shared strings or event payloads.
+            let routes = match templates.entry(clip.id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(receivers.clip(clip)?)
+                }
+            };
+            graph.add(Node::Placement(p.id), muted, routes)?;
+        }
+    }
+    if let Some(id) = unknown_tracks.first() {
+        return Err(PreviewError::Track(*id));
+    }
+    if let Some(id) = unknown_placements.first() {
+        return Err(PreviewError::Placement(*id));
+    }
+    graph.mark(&roots);
+    Ok(Some(Plan {
+        tracks,
+        placements,
+        roots,
+        nodes: graph.roles.into_values().collect(),
+        edges: graph.edges,
+    }))
+}

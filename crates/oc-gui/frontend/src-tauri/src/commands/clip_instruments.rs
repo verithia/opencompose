@@ -1,0 +1,307 @@
+//! Add an instrument and, when requested, its owned preset in one clip edit.
+use super::{
+    clip_scoped::{self, Base, Ids, Scope, body},
+    shared::{ProjectSnapshot, run_blocking},
+};
+use crate::state::{AppState, clip_document::Issue};
+use oc_dsl::{
+    ast::Pitch,
+    authored::{
+        ClipId, DeviceKind, InstrumentDefinition, InstrumentId, Pad, PlacementId, PresetDefinition,
+        PresetId, PresetSource, Project,
+    },
+};
+use oc_host::{PluginCategory, PluginFormat, PluginInfo};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, path::Path};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AddInstrument {
+    base: Base,
+    placement_id: PlacementId,
+    clip_id: ClipId,
+    scope: Scope,
+    source: Source,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Source {
+    Reuse {
+        preset_id: PresetId,
+    },
+    Synth {},
+    Kit {},
+    Soundfont {
+        program: u8,
+    },
+    Plugin {
+        format: PluginFormat,
+        plugin_id: String,
+    },
+}
+
+#[derive(Serialize)]
+pub(crate) struct Sources {
+    plugins: Vec<Plugin>,
+    programs: Vec<Program>,
+}
+
+#[derive(Serialize)]
+struct Plugin {
+    format: PluginFormat,
+    id: String,
+    name: String,
+    vendor: String,
+}
+
+#[derive(Serialize)]
+struct Program {
+    program: u8,
+    name: String,
+}
+
+fn unavailable() -> Issue {
+    Issue::refusal(
+        "clip.instrument",
+        "The instrument source is unavailable. Choose another source.",
+    )
+}
+
+// Use the published instrument list. Opening a picker never probes a plug-in or
+// exposes an arbitrary path supplied by the client to the native loader.
+fn plugins(inventory: &[PluginInfo]) -> Vec<Plugin> {
+    let mut seen = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    let key = |p: &PluginInfo| (p.format, p.id.to_ascii_lowercase());
+    for info in inventory {
+        if !seen.insert(key(info)) {
+            ambiguous.insert(key(info));
+        }
+    }
+    inventory
+        .iter()
+        .filter(|p| {
+            p.format != PluginFormat::Internal
+                && p.category == PluginCategory::Instrument
+                && !p.id.trim().is_empty()
+                && !p.name.trim().is_empty()
+                && !ambiguous.contains(&key(p))
+                && Path::new(&p.path).exists()
+        })
+        .map(|p| Plugin {
+            format: p.format,
+            id: p.id.clone(),
+            name: p.name.clone(),
+            vendor: p.vendor.clone(),
+        })
+        .collect()
+}
+
+// Only bank zero is addressed by an authored SoundFont program. Inspect the
+// configured bank so a reduced or custom font cannot advertise 128 GM sounds.
+fn programs(path: Option<&Path>) -> Vec<Program> {
+    let Some(path) = path else { return vec![] };
+    let mut programs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut offset = 0;
+    loop {
+        let Ok(page) = crate::soundfont_store::inspect_page(path, Some(0), None, offset, Some(128))
+        else {
+            return vec![];
+        };
+        for entry in page.programs {
+            if entry.program <= 127 && entry.zones > 0 && seen.insert(entry.program) {
+                programs.push(Program {
+                    program: entry.program as u8,
+                    name: entry.name,
+                });
+            }
+        }
+        let Some(next) = page.next_offset else {
+            return programs;
+        };
+        offset = next;
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn clip_instrument_sources(
+    state: tauri::State<'_, AppState>,
+) -> Result<Sources, String> {
+    let font = state.lock_inner().audio.soundfont_path.clone();
+    run_blocking(move || {
+        Ok(Sources {
+            plugins: plugins(oc_host::published_plugins().unwrap_or_default()),
+            programs: programs(font.as_deref()),
+        })
+    })
+    .await
+}
+
+fn device(kind: DeviceKind, plugin: Option<String>, program: Option<u8>) -> PresetSource {
+    PresetSource::Device {
+        kind,
+        plugin,
+        program,
+        file: None,
+        root_note: None,
+    }
+}
+
+fn kit() -> PresetSource {
+    // Use the seven real synthesized voices, with no placeholder sample files.
+    let pads = [36, 37, 38, 39, 41, 42, 46]
+        .into_iter()
+        .map(|n| Pad {
+            name: oc_synth::drumkit::VoiceKind::from_note(n)
+                .unwrap()
+                .as_str()
+                .into(),
+            note: Pitch::from_midi(n).unwrap(),
+            gain: None,
+            decay: None,
+            one_shot: None,
+            choke: None,
+        })
+        .collect();
+    PresetSource::Kit {
+        max_voices: None,
+        pads,
+        layers: vec![],
+    }
+}
+
+fn available<'a>(base: &str, names: impl Iterator<Item = &'a str>) -> String {
+    let used: HashSet<_> = names.collect();
+    if !used.contains(base) {
+        return base.into();
+    }
+    let mut n = 2;
+    loop {
+        let name = format!("{base} {n}");
+        if !used.contains(name.as_str()) {
+            return name;
+        }
+        n += 1;
+    }
+}
+
+fn add(
+    project: &mut Project,
+    clip: ClipId,
+    ids: &mut Ids,
+    source: Source,
+    font: Option<&Path>,
+) -> Result<(), Issue> {
+    let new = match source {
+        Source::Reuse { preset_id } => {
+            let preset = project
+                .presets
+                .iter()
+                .find(|p| p.id == preset_id)
+                .map(|p| p.name.clone())
+                .ok_or_else(unavailable)?;
+            return append(project, clip, ids, preset);
+        }
+        Source::Synth {} => (
+            "OpenSynth".into(),
+            device(
+                DeviceKind::Builtin,
+                Some(oc_synth::synth::PLUGIN_ID.into()),
+                None,
+            ),
+        ),
+        Source::Kit {} => ("Drum Kit".into(), kit()),
+        Source::Soundfont { program } => {
+            let entry = programs(font)
+                .into_iter()
+                .find(|p| p.program == program)
+                .ok_or_else(unavailable)?;
+            let name = entry.name.trim();
+            let name = if name.is_empty() {
+                format!("SoundFont {program}")
+            } else {
+                name.to_owned()
+            };
+            (name, device(DeviceKind::Soundfont, None, Some(program)))
+        }
+        Source::Plugin { format, plugin_id } => {
+            let info = plugins(oc_host::published_plugins().unwrap_or_default())
+                .into_iter()
+                .find(|p| p.format == format && p.id == plugin_id)
+                .ok_or_else(unavailable)?;
+            let kind = match format {
+                PluginFormat::Internal => return Err(unavailable()),
+                PluginFormat::Vst2 => DeviceKind::Vst2,
+                PluginFormat::Vst3 => DeviceKind::Vst3,
+                PluginFormat::Clap => DeviceKind::Clap,
+                PluginFormat::Au => DeviceKind::Au,
+                PluginFormat::Lv2 => DeviceKind::Lv2,
+            };
+            (info.name, device(kind, Some(info.id), None))
+        }
+    };
+    let name = available(&new.0, project.presets.iter().map(|p| p.name.as_str()));
+    let id = PresetId(ids.next()?);
+    append(project, clip, ids, name.clone())?;
+    project.presets.push(PresetDefinition {
+        id,
+        name,
+        source: new.1,
+        create_from: None,
+        state: None,
+        bend_range: None,
+        params: vec![],
+        effects: vec![],
+    });
+    Ok(())
+}
+
+fn append(project: &mut Project, clip: ClipId, ids: &mut Ids, preset: String) -> Result<(), Issue> {
+    let clip = body(project, clip)?;
+    let name = available(
+        &preset,
+        clip.instruments.iter().map(|part| part.name.as_str()),
+    );
+    clip.instruments.push(InstrumentDefinition {
+        id: InstrumentId(ids.next()?),
+        name,
+        preset,
+        midi_channel: None,
+        transpose: None,
+        events: vec![],
+        main_mix: None,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn clip_add_instrument(
+    request: AddInstrument,
+    state: tauri::State<'_, AppState>,
+) -> Result<ProjectSnapshot, Issue> {
+    apply(&state, request).await
+}
+
+async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapshot, Issue> {
+    let font = state.lock_inner().audio.soundfont_path.clone();
+    clip_scoped::edit(
+        state,
+        request.base,
+        request.placement_id,
+        request.scope,
+        "Add instrument",
+        move |project, clip, ids, _| {
+            if ids.original != request.clip_id {
+                return Err(clip_scoped::target());
+            }
+            add(project, clip, ids, request.source, font.as_deref())
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests;

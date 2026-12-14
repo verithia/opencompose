@@ -12,6 +12,7 @@ import { beginPointerDrag } from "../utils/pointerDrag";
 import { createTimelineViewport } from "../utils/timelineViewport";
 import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
 import { TextPromptDialog } from "./TextPromptDialog";
+import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipThumbnail } from "./ClipThumbnail";
 import { isContextMenuOpen, openContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useTooltip } from "./Tooltip";
@@ -65,6 +66,8 @@ function PlacementButtons(props: {
 /** The editable timeline only takes identities and grouping from the authored
  * document. A change in synth allocation must never add a UI row. */
 export function ClipTimeline() {
+  const picker = createInstrumentPicker(showClipEditor);
+  let tabOpener: HTMLElement | undefined;
   let viewport!: HTMLDivElement;
   let gutter!: HTMLDivElement;
   let ruler!: HTMLDivElement;
@@ -299,6 +302,10 @@ export function ClipTimeline() {
         if (current()) setPrompt({ placement: p, track: row.id, unique: false });
       } },
     ];
+    if (p.kind === "notes") items.splice(items.length - 2, 0, {
+      label: t("clipEditor.addInstrument"), disabled: blocked() || picker.blocked(),
+      onSelect: () => { if (current() && !blocked() && picker.open(p.id)) tabOpener = opener; },
+    });
     if (p.startExpression && rows().length > 1) items.push({
       type: "group", label: t("arrangement.moveTo"), disabled: blocked(),
       items: rows().filter(other => other !== row).map(other => ({
@@ -357,6 +364,7 @@ export function ClipTimeline() {
     });
   });
   return <div class="timeline-panel clip-arrangement" onPointerDown={() => panelStore.setActiveRegion("timeline")}>
+    <picker.View />
     <div class="clip-scroll" ref={viewport} onWheel={e => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
@@ -420,9 +428,25 @@ export function ClipTimeline() {
                   style={{ left: px(p.start * scale()), width: px(Math.max(1, w())), "--clip-ink": p.color || "var(--row-ink)" }}
                   onFocus={() => setFocused(p)}
                   onPointerDown={e => gesture(e, row, p)}
-                  onClick={() => store.setSelectedPlacementId(p.id)}
+                  onClick={e => {
+                    tabOpener = undefined;
+                    store.setSelectedPlacementId(p.id);
+                    // WebKit leaves pointer-clicked buttons unfocused, so
+                    // Tab would otherwise skip the selected placement.
+                    e.currentTarget.focus({ preventScroll: true });
+                  }}
                   onDblClick={() => showClipEditor(p.id)}
                   onKeyDown={e => {
+                    // After Escape restores focus, the next Tab leaves the block.
+                    if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey
+                      && !e.defaultPrevented && !e.isComposing && !e.repeat && !blocked() && p.kind === "notes") {
+                      if (tabOpener === e.currentTarget) tabOpener = undefined;
+                      else if (picker.open(p.id)) {
+                        tabOpener = e.currentTarget;
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }
+                    }
                     if (e.key === "Enter") {
                       e.preventDefault();
                       e.stopPropagation();
