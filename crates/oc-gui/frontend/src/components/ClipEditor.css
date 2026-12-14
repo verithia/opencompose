@@ -75,6 +75,9 @@
 .ce-mix, .ce-details { overflow: auto; padding: 6px 8px; overflow-wrap: anywhere; line-height: 1.5; }
 .ce-mix strong { display: block; margin-top: 4px; color: var(--text-secondary); }
 .ce-performance footer { border-top: 1px solid var(--border); }
+.ce-zoom { display: flex; gap: 2px; align-items: center; }
+.clip-editor .ce-zoom button { min-width: 22px; min-height: 22px; padding: 1px 4px; }
+.ce-zoom button[data-zoom=row-out] { margin-inline-start: 4px; }
 .ce-roll { flex: 1; min-height: 0; overflow: auto; }
 .ce-board { position: relative; min-height: 100%; display: grid; grid-template-columns: 96px 1fr; }
 .ce-lanes { position: sticky; z-index: 2; left: 0; background: var(--bg-secondary); border-right: 1px solid var(--border); }
@@ -128,3 +131,40 @@
   .ce-heading, .ce-switch { padding-block: 1px; }
   .ce-body { min-height: 112px; }
 }
+
+.ce-performance header select { max-width: 9em; }
+.ce-note-fields, .ce-note-fields label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ce-note-fields label span { min-width: 2.5em; }
+.ce-note-fields input {
+  width: 7em;
+  padding: 3px 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font: inherit;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+.ce-note-fields input[type=number] { width: 4.5em; }
+.ce-note-fields select { max-width: 12em; }
+.ce-chord { padding: 2px 8px; color: var(--text-secondary); }
+.clip-editor .ce-key { touch-action: none; cursor: move; }
+.ce-resize {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: min(35%, 6px);
+  cursor: ew-resize;
+  background: color-mix(in srgb, currentColor 28%, transparent);
+}
+.ce-ghost {
+  position: absolute;
+  height: calc(var(--ce-height) - 4px);
+  pointer-events: none;
+  box-shadow: inset 0 0 0 2px var(--text-primary);
+  background: color-mix(in srgb, var(--note-selected) 50%, transparent);
+  z-index: 1;
+}
+.ce-performance :disabled { opacity: .6; cursor: default; }

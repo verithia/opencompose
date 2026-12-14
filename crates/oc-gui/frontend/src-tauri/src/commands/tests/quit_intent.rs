@@ -188,6 +188,41 @@ fn a_dirty_document_the_operator_kept_still_writes_on_exit() {
 }
 
 #[test]
+fn discard_revokes_a_captured_save_and_a_late_copy_even_after_another_edit() {
+    use crate::commands::{ProjectError, save_captured, snapshot_for_save};
+    let fixture = Fixture::new("quit-captured");
+    let state = &fixture.state;
+    let original = fixture.bytes();
+    let copy = fixture.dir.path().join("copy.ocp");
+    fixture.edit(true);
+    let save = snapshot_for_save(None, state).unwrap();
+    let stale = snapshot_for_save(Some(copy.display().to_string()), state).unwrap();
+
+    crate::quit_intent::discard_document(state).unwrap();
+    assert!(matches!(
+        save_captured(save, state),
+        Err(ProjectError::SaveChanged { .. })
+    ));
+    assert!(matches!(
+        snapshot_for_save(None, state),
+        Err(ProjectError::SaveChanged { .. })
+    ));
+    assert_eq!(fixture.bytes(), original);
+    assert!(!fixture.backup().exists());
+
+    let next = fixture.set_tempo(87.0);
+    assert!(matches!(
+        save_captured(stale, state),
+        Err(ProjectError::SaveChanged { .. })
+    ));
+    assert!(!copy.exists());
+    assert_eq!(fixture.bytes(), original);
+    let fresh = snapshot_for_save(None, state).unwrap();
+    assert!(save_captured(fresh, state).unwrap().published);
+    assert_eq!(fixture.bytes(), next.as_bytes());
+}
+
+#[test]
 fn an_edit_after_a_discard_is_writable_again() {
     let fixture = Fixture::new("quit-again");
     let baseline = fixture.bytes();

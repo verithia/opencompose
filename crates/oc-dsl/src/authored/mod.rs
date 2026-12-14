@@ -746,6 +746,7 @@ mod window;
 pub use window::WindowError;
 pub mod lowering;
 pub mod ops;
+pub mod preview;
 pub mod validation;
 /// Combined source warning and semantic diagnostic budget per document.
 pub const MAX_DIAGNOSTICS: usize = 4096;

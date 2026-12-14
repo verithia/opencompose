@@ -351,6 +351,95 @@ mod tests {
     }
 
     #[test]
+    fn cold_subset_keeps_its_master_for_the_same_selection_only() {
+        let project = project();
+        let mut cache = RenderCache::new();
+        let first = range(&mut cache, &project, request(Some(vec![0])));
+        assert!(!first.cache_hit);
+        assert!(first.audio.iter().any(|sample| *sample != 0.0));
+        assert!(cache.has_bounded_range());
+        assert!(cache.master_buffer().is_none());
+        let repeat = range(&mut cache, &project, request(Some(vec![0])));
+        assert!(repeat.cache_hit);
+        assert_eq!(repeat.audio, first.audio);
+        let both = range(&mut cache, &project, request(None));
+        assert!(!both.cache_hit);
+        assert_ne!(both.audio, first.audio);
+    }
+
+    #[test]
+    fn scratch_vst2_repeats_render_a_fresh_shared_group() {
+        use crate::render_cache::vst2_group::{Vst2GroupOutput, Vst2GroupRequest};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static RENDERS: AtomicUsize = AtomicUsize::new(0);
+        fn source(request: Vst2GroupRequest<'_>) -> Result<Vst2GroupOutput, String> {
+            assert_eq!(request.tracks, &[0, 1]);
+            assert_eq!(request.plugin.state.as_deref(), Some(b"voice".as_slice()));
+            assert_eq!(request.total_frames, 88_000);
+            let level = (RENDERS.fetch_add(1, Ordering::Relaxed) + 1) as f32 * 0.01;
+            Ok(Vst2GroupOutput {
+                buffers: vec![[level, level * 0.5].repeat(request.total_frames); 2],
+                aux: Default::default(),
+                latency: 0,
+            })
+        }
+
+        let project = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@preset shared
+  source: vst2
+  plugin: "test.fixture.vst2.tone"
+  params: {vst2_state_file: "voice.bin"}
+@track a | preset: shared, instrument: synth/lead
+  engine_params: {plugin_output_pair: 1}
+  @phrase a [1:1 - 2:1]
+    C4 q
+  @phrase late [8:1 - 9:1]
+    D4 q
+@track b | preset: shared, instrument: synth/lead
+  engine_params: {plugin_output_pair: 1}
+  @phrase b [1:1 - 2:1]
+    E4 q
+"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("voice.bin"), b"voice").unwrap();
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(dir.path().to_owned()));
+        cache.set_vst2_tail_probe(|_| panic!("a bounded window must skip the tail probe"));
+        cache.set_vst2_group_renderer(source);
+        let render = |cache: &mut RenderCache| {
+            cache.render_range(
+                &project,
+                Path::new("unused.sf2"),
+                8_000,
+                &mut HashMap::new(),
+                RangeRenderRequest {
+                    start_sample: 0,
+                    end_sample: 80_000,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+        };
+        let first = render(&mut cache).unwrap();
+        let second = render(&mut cache).unwrap();
+        for output in [&first, &second] {
+            assert!(!output.cache_hit);
+            assert_eq!(output.audio.len(), 160_000);
+        }
+        assert!(first.audio.iter().zip(&second.audio).any(|(a, b)| a != b));
+        assert!(!cache.has_bounded_range());
+        assert!(cache.master_buffer().is_none());
+        std::fs::remove_file(dir.path().join("voice.bin")).unwrap();
+        assert!(render(&mut cache).is_err());
+        assert_eq!(RENDERS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn bounded_identity_covers_project_settings_selection_and_missing_resources() {
         let mut project = project();
         let mut cache = RenderCache::new();

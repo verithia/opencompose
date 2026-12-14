@@ -8,6 +8,7 @@ use oc_host::vst3_instance::{PreparedVst3Instance, Vst3Instance};
 use oc_synth::synth::OpenSynth;
 use std::path::Path;
 
+mod state_paths;
 mod vst2;
 pub use vst2::StreamingVst2;
 
@@ -28,26 +29,16 @@ pub fn prepare_project(
         Ok(())
     };
     fn file_param(key: &str) -> bool {
-        let key = key
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect::<String>();
         matches!(
-            key.as_str(),
+            oc_host::preset_parameters::host_parameter_key(key).as_str(),
             "opensynthstatefile"
                 | "wavetablefile"
                 | "samplersfzfile"
                 | "samplersamplefile"
                 | "samplerroot"
-                | "clapstatefile"
-                | "vst3statefile"
-                | "austatefile"
-                | "lv2statefile"
-                | "pluginstatefile"
-                | "statefile"
         )
     }
+    state_paths::prepare(&mut project, root)?;
     for preset in &mut project.presets {
         if let Some(file) = &mut preset.file {
             resolve(file)?;

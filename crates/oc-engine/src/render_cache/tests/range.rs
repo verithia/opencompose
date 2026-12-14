@@ -1872,7 +1872,9 @@ fn cold_full_window_falls_back_when_future_stereo_changes_earlier_pan_gains() {
             .unwrap();
     }
     writer.finalize().unwrap();
-    let project = media_project();
+    let mut project = media_project();
+    // Exercise the general fallback even when direct audio seeks are available.
+    project.tracks[0].mix.latency_offset = 64;
     let mut reference = RenderCache::new();
     reference.set_resource_root(Some(root.to_path_buf()));
     let full = reference

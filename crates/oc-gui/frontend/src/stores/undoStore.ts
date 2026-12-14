@@ -22,16 +22,22 @@ export interface HistoryView {
 const EMPTY_VIEW: HistoryView = { entries: [], total: 0, applied: 0, journaled: false };
 
 export function createUndoStore(
-  applySnapshot: (snapshot: ProjectSnapshot) => void,
+  applySnapshot: (snapshot: ProjectSnapshot) => boolean | void,
   setError: (message: string) => void,
   context: () => string | number = () => 0,
+  currentRevision: () => number | null = () => 0,
 ) {
   const [undoState, setUndoState] = createSignal<{ canUndo: boolean; canRedo: boolean }>({
     canUndo: false,
     canRedo: false,
   });
 
-  const [historyView, setHistoryView] = createSignal<HistoryView>(EMPTY_VIEW);
+  const [loaded, setLoaded] = createSignal<{ owner: string | number; view: HistoryView }>();
+  // A stale page loses its actions immediately, even if the next read fails.
+  function historyView(): HistoryView {
+    const page = loaded();
+    return page && ownsContext(page.owner) ? page.view : EMPTY_VIEW;
+  }
   const [notice, setNotice] = createSignal<HistoryNotice | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   /** Open History views; with none, an edit reads no history page. */
@@ -51,9 +57,11 @@ export function createUndoStore(
   async function readHistory(request: number, owner: string | number) {
     if (request !== historyRequest || !ownsContext(owner)) return;
     try {
-      const page = await api.historyPage();
+      const revision = currentRevision();
+      if (revision === null) return;
+      const page = await api.historyPage(revision);
       if (request === historyRequest && ownsContext(owner) && page && Array.isArray(page.entries)) {
-        setHistoryView({ ...page });
+        setLoaded({ owner, view: page });
       }
     } catch { /* ignore */ }
   }
@@ -82,12 +90,28 @@ export function createUndoStore(
     const request = historyRequest;
     const owner = context();
     try {
-      const page = await api.historyPage(oldest.index - 1);
+      const revision = currentRevision();
+      if (revision === null) return;
+      const page = await api.historyPage(revision, oldest.index - 1);
       if (request !== historyRequest || !ownsContext(owner) || historyView() !== current) return;
-      setHistoryView({ ...page, entries: [...current.entries, ...page.entries] });
+      if (page.total !== current.total || page.applied !== current.applied) {
+        await refreshAfterPrune();
+        return;
+      }
+      setLoaded({ owner, view: { ...page, entries: [...current.entries, ...page.entries] } });
     } catch (e) {
       if (ownsContext(owner)) setError(String(e));
     }
+  }
+
+  function refreshVisibleHistory() {
+    if (!watchers) return;
+    // Most snapshots start refreshUndoState immediately. A save or reload
+    // can advance the revision without scheduling that status read.
+    const request = historyRequest;
+    queueMicrotask(() => {
+      if (watchers && request === historyRequest && historyView() === EMPTY_VIEW) void refreshHistory();
+    });
   }
 
   /** A History view is open; returns the call that closes it. */
@@ -102,36 +126,77 @@ export function createUndoStore(
     };
   }
 
+  // One sequence follows the revisions produced by its own accepted steps.
+  // A new document or independent edit starts a separate sequence immediately.
+  type Sequence = { owner: string | number; tail?: Promise<void> };
+  let sequence: Sequence | undefined;
+
   async function step(
-    run: () => Promise<HistoryStep<ProjectSnapshot>>,
+    run: (revision: number) => Promise<HistoryStep<ProjectSnapshot>>,
     kind: "undid" | "redid" | "jumped",
   ) {
-    const owner = context();
-    try {
-      const answer = await run();
-      if (!ownsContext(owner)) return;
-      if (answer.status === "refused") {
-        if (answer.reason === "agent_editing") showNotice({ kind: "agent_editing" });
-        return;
+    if (currentRevision() === null) return;
+    const group: Sequence = sequence && ownsContext(sequence.owner) ? sequence : { owner: context() };
+    sequence = group;
+    const current = () => sequence === group && ownsContext(group.owner);
+    let refresh: Promise<void> | undefined;
+
+    async function dispatch() {
+      if (!current()) return;
+      const revision = currentRevision();
+      if (revision === null) return;
+      try {
+        const answer = await run(revision);
+        if (!current()) return;
+        if (answer.status === "refused") {
+          if (answer.reason === "agent_editing") {
+            sequence = undefined;
+            showNotice({ kind: "agent_editing" });
+          }
+          return;
+        }
+        if (applySnapshot(answer.snapshot) === false) {
+          if (sequence === group) sequence = undefined;
+          return;
+        }
+        group.owner = context();
+        if (kind !== "jumped" && answer.brief) showNotice({ kind, brief: answer.brief });
+        // Reads already have request guards. Never block the next shortcut on a page.
+        refresh = refreshUndoState();
+      } catch (e) {
+        if (!current()) return;
+        sequence = undefined;
+        setError(String(e));
       }
-      applySnapshot(answer.snapshot);
-      if (kind !== "jumped" && answer.brief) showNotice({ kind, brief: answer.brief });
-      await refreshUndoState();
-    } catch (e) {
-      if (!ownsContext(owner)) return;
-      setError(String(e));
     }
+
+    const turn = group.tail ? group.tail.then(dispatch) : dispatch();
+    group.tail = turn;
+    await turn;
+    if (sequence === group && group.tail === turn) sequence = undefined;
+    await refresh;
   }
 
   const undo = () => step(api.historyUndo, "undid");
   const redo = () => step(api.historyRedo, "redid");
   /** Jump so `level` entries are applied; 0 is before the oldest kept one. */
-  const restoreUndoLevel = (level: number) => step(() => api.historyJump(level), "jumped");
+  async function restoreUndoLevel(level: number, entry?: UndoHistoryEntry) {
+    const page = historyView();
+    if (page === EMPTY_VIEW || (entry && !page.entries.includes(entry))) return;
+    await step(revision => api.historyJump(level, revision, page.total), "jumped");
+  }
+
+  // Clearing retained levels changes their indices, but does not cancel
+  // acknowledgements of unrelated Undo/Redo commands already in flight.
+  function refreshAfterPrune() {
+    setLoaded(undefined);
+    return refreshUndoState();
+  }
 
   function clearUndoHistory() {
+    sequence = undefined;
     setUndoState({ canUndo: false, canRedo: false });
-    setHistoryView(EMPTY_VIEW);
-    void refreshUndoState();
+    void refreshAfterPrune();
   }
 
   return {
@@ -140,6 +205,8 @@ export function createUndoStore(
     historyNotice: notice,
     refreshUndoState,
     refreshHistory,
+    refreshVisibleHistory,
+    refreshAfterPrune,
     loadOlderHistory,
     watchHistory,
     undo,

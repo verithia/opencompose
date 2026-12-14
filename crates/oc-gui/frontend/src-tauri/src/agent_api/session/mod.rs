@@ -9,7 +9,11 @@ use crate::{
 };
 use oc_audio::bounded_file::{FileAccess, ReadError, read_regular_file};
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::PathBuf, sync::Mutex};
+use std::{
+    io::Read,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 mod execution;
 mod panel;
@@ -182,7 +186,8 @@ impl Binding {
 
 #[derive(Default)]
 struct Control {
-    attached: Option<Binding>,
+    // A fresh attachment can have the same wire binding as its predecessor.
+    attached: Option<Arc<Binding>>,
     running: Option<execution::Job>,
     stopping: bool,
 }
@@ -285,7 +290,7 @@ impl Host {
             });
             let binding = Binding::current(&host.id, &inner)?;
             binding.check(&host.id, &inner, &host.store)?;
-            host.control.get_mut().map_err(|_| Error::Busy)?.attached = Some(binding);
+            host.control.get_mut().map_err(|_| Error::Busy)?.attached = Some(Arc::new(binding));
             host.saved_digest = Mutex::new(Some(digest));
             host.edits = allow_edits;
             host.proof = Some(proof);
@@ -310,15 +315,25 @@ impl Host {
     }
 
     fn clear_stale_attachment(&self, state: &AppState) -> bool {
-        let Ok(mut control) = self.control.lock() else {
+        self.clear_if_changed(|| Binding::current(&self.id, &state.lock_inner()).ok())
+    }
+
+    fn clear_if_changed(&self, current: impl FnOnce() -> Option<Binding>) -> bool {
+        // A document read can wait for a terminal writer. That writer needs
+        // control at each checkpoint before it can publish or roll back.
+        let Some(observed) = self.control.lock().ok().and_then(|c| c.attached.clone()) else {
             return false;
         };
-        let current = Binding::current(&self.id, &state.lock_inner()).ok();
-        if control.attached.is_some() && control.attached != current {
-            control.attached = None;
-            return true;
+        if current().as_ref() == Some(observed.as_ref()) {
+            return false;
         }
-        false
+        // Only the attachment inspected above can be revoked by this check.
+        self.control.lock().is_ok_and(|mut control| {
+            control
+                .attached
+                .take_if(|live| Arc::ptr_eq(live, &observed))
+                .is_some()
+        })
     }
 
     // A terminal can attach again between a switch and its notification.
@@ -468,7 +483,7 @@ impl Client<'_> {
         // and a clean owner shutdown using the immutable launch selection.
         let missing = self.host.standalone()
             && matches!(action, Action::Discover | Action::Shutdown { .. })
-            && control.attached.as_ref().is_some_and(|original| {
+            && control.attached.as_deref().is_some_and(|original| {
                 original
                     .project
                     .symlink_metadata()
@@ -478,7 +493,9 @@ impl Client<'_> {
             Action::Ready { proof } if Some(proof) != self.host.proof.as_ref() => {
                 return Err(Error::NotOwner);
             }
-            Action::Discover if missing => control.attached.clone().ok_or(Error::Binding)?,
+            Action::Discover if missing => {
+                control.attached.as_deref().cloned().ok_or(Error::Binding)?
+            }
             Action::Discover | Action::Ready { .. } => Binding::current(&self.host.id, &inner)?,
             Action::Attach { binding }
             | Action::Detach { binding }
@@ -493,7 +510,7 @@ impl Client<'_> {
         };
         let check_binding = |inner: &AppStateInner| {
             if missing {
-                if control.attached.as_ref() != Some(&binding) {
+                if control.attached.as_deref() != Some(&binding) {
                     return Err(Error::Binding);
                 }
                 binding.verify(Binding::installed(&self.host.id, inner)?, &self.host.store)
@@ -508,14 +525,14 @@ impl Client<'_> {
                 | Action::Ready { .. }
                 | Action::Attach { .. }
                 | Action::Shutdown { .. }
-        ) && control.attached.as_ref() != Some(&binding)
+        ) && control.attached.as_deref() != Some(&binding)
         {
             return Err(Error::NotAttached);
         }
         match action {
             Action::Discover | Action::Status { .. } | Action::Ready { .. } => {
                 let mut status = self.host.status(&binding, &inner, &meta);
-                status["attached"] = json!(control.attached.as_ref() == Some(&binding));
+                status["attached"] = json!(control.attached.as_deref() == Some(&binding));
                 status["project_available"] = json!(!missing);
                 Ok(status)
             }
@@ -523,7 +540,7 @@ impl Client<'_> {
                 if self.host.standalone() {
                     return Err(Error::Unavailable);
                 }
-                control.attached = Some(binding.clone());
+                control.attached = Some(Arc::new(binding.clone()));
                 let mut status = self.host.status(&binding, &inner, &meta);
                 status["attached"] = json!(true);
                 Ok(status)

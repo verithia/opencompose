@@ -22,12 +22,13 @@ fn has_active_take(inner: &AppStateInner) -> bool {
 }
 
 /// Refuse a project replacement while a batch or a take holds the document.
-fn refuse_project_change(inner: &AppStateInner) -> Result<(), String> {
+fn refuse_project_change(inner: &mut AppStateInner) -> Result<(), String> {
     inner.refuse_in_transaction()?;
     if has_active_take(inner) {
         return Err("Stop recording before changing projects.".into());
     }
-    Ok(())
+    // New may claim a missing filename before installing the document.
+    inner.pending_flush.retire()
 }
 
 fn starter_template(template: Option<&str>) -> Result<bool, String> {
@@ -956,6 +957,7 @@ pub(crate) struct SaveRequest {
     pub(crate) save_path: PathBuf,
     written_revision: Arc<AtomicU64>,
     save_epoch: u64,
+    discard_epoch: u64,
     pub(crate) revision: u64,
     relocated: bool,
     /// How the project's stores follow the file when the save gives it a new
@@ -1022,6 +1024,9 @@ fn snapshot_for_save_at(
     source: Option<SaveSource>,
 ) -> Result<SaveRequest, ProjectError> {
     let mut inner = state.lock_inner();
+    if inner.discard_pending {
+        return Err(ProjectError::save_changed());
+    }
     if source.is_some_and(|source| {
         source.revision != inner.revision
             || source.path != inner.file_path
@@ -1066,6 +1071,7 @@ fn snapshot_for_save_at(
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
         save_epoch: inner.save_epoch,
+        discard_epoch: inner.discard_epoch,
         written_revision: inner.track_save_target(&save_path),
         save_path,
         revision: inner.revision,
@@ -1126,13 +1132,20 @@ fn stage_score(
 /// older revision and the newer document must stay dirty. Otherwise returns
 /// whether the destination moved playback's resource root.
 pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Option<bool> {
-    publish_locked(&mut state.lock_inner(), request)
+    let mut inner = state.lock_inner();
+    // A cross-directory move has written a separate file. Do not let a
+    // delayed flush recreate the original after the move removes it.
+    if !can_publish(&inner, request) || inner.pending_flush.retire().is_err() {
+        return None;
+    }
+    publish_locked(&mut inner, request)
 }
 
 fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
     inner.revision == request.revision
         && inner.file_path == request.old_path
         && inner.save_epoch == request.save_epoch
+        && inner.discard_epoch == request.discard_epoch
         && inner.transaction.is_none()
         && !inner.previewing()
         && (!has_active_take(inner)
@@ -1150,6 +1163,14 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
         inner.bump_revision();
     }
     inner.file_path = Some(request.save_path.clone());
+    if request.authored.is_some() {
+        inner.saved_clip.replace(
+            request
+                .file_sha
+                .clone()
+                .map(|hash| (request.save_path.clone(), hash)),
+        );
+    }
     if let Some(lock) = request.target_lock.take() {
         inner.project_lock = Some(lock);
     }
@@ -1217,8 +1238,10 @@ pub(crate) fn save_captured(
             None
         };
         let mut inner = state.lock_inner();
-        // A copy can win on disk without publishing a new document path.
-        if request.written_revision.load(Ordering::Relaxed) > request.revision {
+        // Even a distinct stale copy must respect a later Don't Save.
+        if inner.discard_epoch != request.discard_epoch
+            || request.written_revision.load(Ordering::Relaxed) > request.revision
+        {
             return Err(ProjectError::save_changed());
         }
         // A distinct destination can keep a copy. After another publication,
@@ -1232,11 +1255,18 @@ pub(crate) fn save_captured(
         {
             return Err(ProjectError::save_changed());
         }
-        if let Some(file) = staged {
-            file.publish().map_err(ProjectError::other)?;
+        // An obsolete score save to a distinct copy leaves the open file alone.
+        let current = can_publish(&inner, &request);
+        let publish = || match staged {
+            Some(file) => file.publish(),
+            None => write_save(&mut request),
+        };
+        if current {
+            inner.pending_flush.supersede(publish)
         } else {
-            write_save(&mut request).map_err(ProjectError::other)?;
+            publish()
         }
+        .map_err(ProjectError::other)?;
         inner.record_target_write(&request.written_revision, request.revision, |path| {
             request.targets(Some(path))
         });
@@ -1375,10 +1405,27 @@ pub(crate) fn move_project_inner(
         let next_lock = acquire_project_lock(&to)?;
         let pending = {
             let mut inner = state.lock_inner();
+            if inner.file_path.as_ref() != Some(&from) {
+                return Err(ProjectError::other(
+                    "The open project changed before it could be moved.",
+                ));
+            }
+            // A rename moves the saved bytes only. Retiring a dirty Exit
+            // writer here would leave its last edit at neither path.
+            if inner.dirty && crate::project_persist::exit_write_allowed(&inner) {
+                return Err(ProjectError::other(
+                    "Cannot rename a project while quitting with unsaved changes.",
+                ));
+            }
             inner.sync_history();
-            std::fs::rename(&from, &to).map_err(|error| {
-                ProjectError::other(format!("Cannot move the project: {error}"))
-            })?;
+            inner
+                .pending_flush
+                .supersede(|| {
+                    std::fs::rename(&from, &to)
+                        .map_err(|error| format!("Cannot move the project: {error}"))
+                })
+                .map_err(ProjectError::other)?;
+            inner.saved_clip.renamed(&from, &to, file_sha.as_deref());
             inner.file_path = Some(to.clone());
             inner.save_epoch = inner.save_epoch.saturating_add(1);
             inner.project_lock = Some(next_lock);
@@ -2195,12 +2242,24 @@ fn agent_editing(inner: &AppStateInner, requests: &crate::ai_service::Requests) 
 enum StepKind {
     Undo,
     Redo,
+    Jump { level: usize, total: usize },
+}
+
+// The revision guards edits and document replacement. Pruning renumbers
+// existing levels without editing the project, and strictly reduces total.
+// Undo and redo deliberately preserve the numbering of queued jumps.
+fn check_history_page(inner: &AppStateInner, total: usize) -> Result<(), String> {
+    if inner.history_move.is_some() || inner.undo.total_levels() != total {
+        return Err("The history changed. Refresh the History panel.".into());
+    }
+    Ok(())
 }
 
 fn history_step(
     state: &AppState,
     requests: &crate::ai_service::Requests,
     kind: StepKind,
+    expected_revision: u64,
 ) -> Result<HistoryStep, String> {
     let mut inner = state.lock_inner();
     if agent_editing(&inner, requests) {
@@ -2208,7 +2267,15 @@ fn history_step(
             reason: HistoryRefusal::AgentEditing,
         });
     }
+    // A queued shortcut must still target the revision the person saw.
+    // The mutation and this check share the same document lock.
+    inner.check_revision(Some(expected_revision))?;
     let brief = match kind {
+        StepKind::Jump { level, total } => {
+            check_history_page(&inner, total)?;
+            inner.restore_level(level)?;
+            None
+        }
         StepKind::Undo if !inner.undo.can_undo() => {
             return Ok(HistoryStep::Refused {
                 reason: HistoryRefusal::NothingToUndo,
@@ -2238,52 +2305,60 @@ fn history_step(
 /// Ctrl/Cmd+Z from the GUI.
 #[tauri::command]
 pub fn history_undo(
+    expected_revision: u64,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<HistoryStep, String> {
-    history_step(&state, &requests, StepKind::Undo)
+    history_step(&state, &requests, StepKind::Undo, expected_revision)
 }
 
 /// Ctrl/Cmd+Shift+Z from the GUI.
 #[tauri::command]
 pub fn history_redo(
+    expected_revision: u64,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<HistoryStep, String> {
-    history_step(&state, &requests, StepKind::Redo)
+    history_step(&state, &requests, StepKind::Redo, expected_revision)
 }
 
 /// A click on a History entry: move the cursor so `level` entries are applied.
 #[tauri::command]
 pub fn history_jump(
     level: usize,
+    expected_total: usize,
+    expected_revision: u64,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<HistoryStep, String> {
-    let mut inner = state.lock_inner();
-    if agent_editing(&inner, &requests) {
-        return Ok(HistoryStep::Refused {
-            reason: HistoryRefusal::AgentEditing,
-        });
-    }
-    inner.restore_level(level)?;
-    inner.sync_history();
-    Ok(HistoryStep::Applied {
-        snapshot: Box::new(snapshot(&inner)),
-        brief: None,
-    })
+    history_step(
+        &state,
+        &requests,
+        StepKind::Jump {
+            level,
+            total: expected_total,
+        },
+        expected_revision,
+    )
 }
 
 /// One page of the history, newest first: up to `limit` (at most 64) entries
 /// below level `before`, or the newest ones.
 #[tauri::command]
 pub fn history_page(
+    expected_revision: u64,
     before: Option<usize>,
     limit: Option<usize>,
     state: State<AppState>,
 ) -> Result<crate::state::HistoryPage, String> {
     let mut inner = state.lock_inner();
-    inner.sync_history();
+    inner.refuse_in_transaction()?;
+    inner.check_revision(Some(expected_revision))?;
+    // A journal read must describe the same entries as the live cursor.
+    inner.try_sync_history().map_err(String::from)?;
+    if inner.undo.journaled() && inner.undo.is_dirty() {
+        return Err("History is not synchronized".into());
+    }
     inner
         .undo
         .history_page(
@@ -2306,6 +2381,9 @@ pub fn history_info(state: State<AppState>) -> crate::state::HistoryInfo {
 #[tauri::command]
 pub fn history_clear_older(
     keep: usize,
+    expected_revision: u64,
+    expected_total: usize,
+    expected_applied: usize,
     state: State<AppState>,
     requests: State<crate::ai_service::Requests>,
 ) -> Result<HistoryClearOutcome, String> {
@@ -2315,7 +2393,30 @@ pub fn history_clear_older(
             reason: HistoryRefusal::AgentEditing,
         });
     }
-    clear_older_history(&mut inner, keep)
+    clear_confirmed_history(
+        &mut inner,
+        keep,
+        expected_revision,
+        expected_total,
+        expected_applied,
+    )
+}
+
+fn clear_confirmed_history(
+    inner: &mut AppStateInner,
+    keep: usize,
+    revision: u64,
+    total: usize,
+    applied: usize,
+) -> Result<HistoryClearOutcome, String> {
+    inner.refuse_in_preview()?;
+    inner.refuse_in_transaction()?;
+    inner.check_revision(Some(revision))?;
+    check_history_page(inner, total)?;
+    if applied != inner.undo.applied_level() {
+        return Err("The history cursor changed. Confirm again.".into());
+    }
+    clear_older_history(inner, keep)
 }
 
 /// Drop older entries after making the journal current. A failed sync is
@@ -2456,6 +2557,99 @@ mod history_step_tests {
         }
     }
 
+    fn current_step(
+        state: &AppState,
+        requests: &crate::ai_service::Requests,
+        kind: StepKind,
+    ) -> Result<HistoryStep, String> {
+        let revision = state.lock_inner().revision;
+        history_step(state, requests, kind, revision)
+    }
+
+    #[test]
+    fn a_stale_gui_step_never_moves_the_current_history_cursor() {
+        let state = edited();
+        let requests = crate::ai_service::Requests::default();
+        let revision = state.lock_inner().revision;
+        history_step(&state, &requests, StepKind::Undo, revision).unwrap();
+        for kind in [StepKind::Redo, StepKind::Jump { level: 1, total: 1 }] {
+            assert!(history_step(&state, &requests, kind, revision).is_err());
+            let inner = state.lock_inner();
+            assert_eq!(inner.project.properties.tempo, 120.0);
+            assert_eq!(inner.undo.applied_level(), 0);
+            assert_eq!(inner.revision, revision + 1);
+        }
+        history_step(
+            &state,
+            &requests,
+            StepKind::Jump { level: 1, total: 1 },
+            revision + 1,
+        )
+        .unwrap();
+        assert!(history_step(&state, &requests, StepKind::Undo, revision + 1).is_err());
+        let inner = state.lock_inner();
+        assert_eq!(inner.project.properties.tempo, 133.0);
+        assert_eq!(inner.undo.applied_level(), 1);
+        assert_eq!(inner.revision, revision + 2);
+    }
+
+    #[test]
+    fn confirmed_clear_requires_the_same_document_and_history_cursor() {
+        let state = edited();
+        let mut inner = state.lock_inner();
+        let revision = inner.revision;
+        // An external replacement can have the same number of entries.
+        inner.bump_revision();
+        assert!(clear_confirmed_history(&mut inner, 0, revision, 1, 1).is_err());
+        let current = inner.revision;
+        assert!(clear_confirmed_history(&mut inner, 0, current, 1, 0).is_err());
+        assert_eq!(inner.undo.total_levels(), 1);
+        assert_eq!(inner.undo.applied_level(), 1);
+        assert!(matches!(
+            clear_confirmed_history(&mut inner, 0, current, 1, 1).unwrap(),
+            HistoryClearOutcome::Cleared { dropped: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn pruning_invalidates_numbered_jumps_and_pending_confirmations_without_an_edit() {
+        let state = edited();
+        let requests = crate::ai_service::Requests::default();
+        let revision = {
+            let mut inner = state.lock_inner();
+            let old = inner.project.clone();
+            inner.project.properties.tempo = 144.0;
+            resync_with_undo(
+                &mut inner,
+                old,
+                UndoEdit::new("another tempo", UndoScope::Transport),
+            )
+            .unwrap();
+            let revision = inner.revision;
+            assert!(matches!(
+                clear_confirmed_history(&mut inner, 1, revision, 2, 2).unwrap(),
+                HistoryClearOutcome::Cleared { dropped: 1, .. }
+            ));
+            assert_eq!(inner.revision, revision);
+            assert!(clear_confirmed_history(&mut inner, 0, revision, 2, 2).is_err());
+            revision
+        };
+        // Level zero now names the second edit's base, rather than the first.
+        let jump = |total| {
+            history_step(
+                &state,
+                &requests,
+                StepKind::Jump { level: 0, total },
+                revision,
+            )
+        };
+        assert!(jump(2).is_err());
+        assert_eq!(state.lock_inner().undo.applied_level(), 1);
+        assert_eq!(state.lock_inner().project.properties.tempo, 144.0);
+        assert!(matches!(jump(1).unwrap(), HistoryStep::Applied { .. }));
+        assert_eq!(state.lock_inner().project.properties.tempo, 133.0);
+    }
+
     #[test]
     fn the_persons_undo_waits_while_an_agent_batch_is_open() {
         let state = edited();
@@ -2463,13 +2657,17 @@ mod history_step_tests {
         state
             .begin_transaction("turn".into(), crate::state::panel_batch_owner(Some("s")))
             .unwrap();
-        for kind in [StepKind::Undo, StepKind::Redo] {
-            let step = history_step(&state, &requests, kind).unwrap();
+        for kind in [
+            StepKind::Undo,
+            StepKind::Redo,
+            StepKind::Jump { level: 0, total: 1 },
+        ] {
+            let step = current_step(&state, &requests, kind).unwrap();
             assert_eq!(refused(step), Some(HistoryRefusal::AgentEditing));
         }
         assert_eq!(state.lock_inner().project.properties.tempo, 133.0);
         state.rollback_transaction().unwrap();
-        let step = history_step(&state, &requests, StepKind::Undo).unwrap();
+        let step = current_step(&state, &requests, StepKind::Undo).unwrap();
         let HistoryStep::Applied { brief, snapshot } = step else {
             panic!("the undo runs once the batch is gone");
         };
@@ -2491,7 +2689,7 @@ mod history_step_tests {
         let state = edited();
         let requests = crate::ai_service::Requests::default();
         let HistoryStep::Applied { brief, .. } =
-            history_step(&state, &requests, StepKind::Undo).unwrap()
+            current_step(&state, &requests, StepKind::Undo).unwrap()
         else {
             panic!("the undo runs");
         };
@@ -2504,7 +2702,7 @@ mod history_step_tests {
             }]
         );
         let HistoryStep::Applied { brief, .. } =
-            history_step(&state, &requests, StepKind::Redo).unwrap()
+            current_step(&state, &requests, StepKind::Redo).unwrap()
         else {
             panic!("the redo runs");
         };
@@ -2517,7 +2715,7 @@ mod history_step_tests {
         let state = edited();
         let requests = crate::ai_service::Requests::default();
         let _claim = requests.claim_for("turn-1", None).unwrap().unwrap();
-        let step = history_step(&state, &requests, StepKind::Undo).unwrap();
+        let step = current_step(&state, &requests, StepKind::Undo).unwrap();
         assert_eq!(refused(step), Some(HistoryRefusal::AgentEditing));
         assert_eq!(state.lock_inner().project.properties.tempo, 133.0);
     }
@@ -2526,9 +2724,9 @@ mod history_step_tests {
     fn an_empty_history_answers_with_a_typed_refusal() {
         let state = AppState::new();
         let requests = crate::ai_service::Requests::default();
-        let undo = history_step(&state, &requests, StepKind::Undo).unwrap();
+        let undo = current_step(&state, &requests, StepKind::Undo).unwrap();
         assert_eq!(refused(undo), Some(HistoryRefusal::NothingToUndo));
-        let redo = history_step(&state, &requests, StepKind::Redo).unwrap();
+        let redo = current_step(&state, &requests, StepKind::Redo).unwrap();
         assert_eq!(refused(redo), Some(HistoryRefusal::NothingToRedo));
     }
 }

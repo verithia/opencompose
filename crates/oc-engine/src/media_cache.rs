@@ -18,7 +18,7 @@ use crate::clip_pcm::{
     CacheGeneration, CacheWorkGates, ClipCancellation, ClipPcm, ClipPreparationError,
     DiskCacheWork, PcmBuilder, PlaybackPin, PlaybackPins, ScratchDisk,
     accept_disk_cache_generation, cache_file_name, clear_disk_cache, disk_cache_generation,
-    named_spools, open_named_spool,
+    named_spools, open_named_spool, pin_named_spool,
 };
 use crate::resample::ResampleQuality;
 
@@ -28,7 +28,8 @@ pub const DEFAULT_MEMORY_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const CACHE_MAGIC: &[u8; 4] = b"OCMC";
-const CACHE_VERSION: u8 = 1;
+const PEAKS_FIRST: u8 = 1;
+const PCM_FIRST: u8 = 2;
 /// magic, version, flags, access stamp, rate, frames, peak bytes.
 const CACHE_HEADER_BYTES: usize = 30;
 const ACCESS_OFFSET: u64 = 6;
@@ -169,6 +170,33 @@ impl MediaEntry {
                 .unwrap_or(0),
         )
     }
+}
+
+fn write_peaks_first(
+    file: impl Write,
+    header: &[u8],
+    peaks: &[u8],
+    entry: &MediaEntry,
+    cancellation: ClipCancellation<'_>,
+) -> std::io::Result<()> {
+    // PCM visits are small so a cancelled render can stop promptly.
+    // Batch disk writes separately and propagate the final flush
+    // before the staging file is synced or published.
+    let mut file = std::io::BufWriter::with_capacity(256 * 1024, file);
+    file.write_all(header)?;
+    file.write_all(peaks)?;
+    entry
+        .pcm
+        .try_visit(0, entry.frames(), |_, samples| {
+            for block in samples.chunks(4096) {
+                cancellation.check()?;
+                file.write_all(bytemuck::cast_slice(block))
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
+        .map_err(std::io::Error::other)?;
+    file.flush()
 }
 
 /// Concurrent processes can bake the same key. Publish only complete files
@@ -329,6 +357,9 @@ impl MediaCache {
             .as_deref()
             .and_then(|dir| disk_cache_generation(dir, "ocm").ok());
         let mut pcm = PcmBuilder::new(self.source_spill());
+        if disk_generation.is_some() && cfg!(target_endian = "little") && self.disk_cap > 0 {
+            pcm = pcm.with_staged_header(&self.publishing, CACHE_HEADER_BYTES as u64);
+        }
         let rate = audio_clip::decode_packets(&key.path, |block| {
             cancellation.check()?;
             pcm.append(block)
@@ -623,15 +654,17 @@ impl MediaCache {
         let mut reader = BufReader::new(file);
         let mut header = [0_u8; CACHE_HEADER_BYTES];
         reader.read_exact(&mut header).ok()?;
-        if &header[0..4] != CACHE_MAGIC || header[4] != CACHE_VERSION {
+        if &header[0..4] != CACHE_MAGIC || !matches!(header[4], PEAKS_FIRST | PCM_FIRST) {
             return None;
         }
         let sample_rate = u32::from_le_bytes(header[14..18].try_into().ok()?);
-        let frames = u64::from_le_bytes(header[18..26].try_into().ok()?) as usize;
+        let frames = usize::try_from(u64::from_le_bytes(header[18..26].try_into().ok()?)).ok()?;
         let peak_bytes = u32::from_le_bytes(header[26..30].try_into().ok()?) as usize;
         let pcm_bytes = frames.checked_mul(8)?;
         let offset = CACHE_HEADER_BYTES.checked_add(peak_bytes)?;
-        if length != offset.checked_add(pcm_bytes)? as u64
+        if sample_rate == 0
+            || frames == 0
+            || length != offset.checked_add(pcm_bytes)? as u64
             || peak_bytes
                 > frames
                     .div_ceil(crate::audio_peaks::BASE_BUCKET_FRAMES as usize)
@@ -640,15 +673,51 @@ impl MediaCache {
         {
             return None;
         }
+        // Version 2 lets the decoder stream PCM before the peak size is
+        // known. Keep reading version 1 files in their original order.
+        let pcm_first = header[4] == PCM_FIRST;
+        let pcm_offset = if pcm_first {
+            reader
+                .seek(SeekFrom::Start(
+                    CACHE_HEADER_BYTES.checked_add(pcm_bytes)? as u64
+                ))
+                .ok()?;
+            CACHE_HEADER_BYTES
+        } else {
+            offset
+        };
         let mut peak_payload = vec![0_u8; peak_bytes];
         reader.read_exact(&mut peak_payload).ok()?;
         let peaks = PeakPyramid::from_bytes(&peak_payload).ok()?;
-        if peaks.sample_rate != sample_rate || peaks.frames != frames as u64 {
+        // Both cache layouts embed exactly one complete pyramid. Transient
+        // analysis indexes its finest level directly, even on a disk hit.
+        if peaks.sample_rate != sample_rate
+            || peaks.frames != frames as u64
+            || peaks.encoded_len() != peak_bytes
+        {
             return None;
         }
+        let mut width = crate::audio_peaks::BASE_BUCKET_FRAMES;
+        for index in 0..crate::audio_peaks::MAX_LEVELS {
+            let level = peaks.levels.get(index)?;
+            let count = frames.div_ceil(width as usize);
+            if level.bucket_frames != width || level.buckets() != count {
+                return None;
+            }
+            if count <= 2 || index + 1 == crate::audio_peaks::MAX_LEVELS {
+                if peaks.levels.len() != index + 1 {
+                    return None;
+                }
+                break;
+            }
+            width *= 2;
+        }
         let pcm = if pcm_bytes > resident_limit {
-            named.register(path, reader.into_inner(), pin, frames, offset as u64)
+            named.register(path, reader.into_inner(), pin, frames, pcm_offset as u64)
         } else {
+            if pcm_first {
+                reader.seek(SeekFrom::Start(pcm_offset as u64)).ok()?;
+            }
             let mut samples = vec![0_f32; frames.checked_mul(2)?];
             reader
                 .read_exact(bytemuck::cast_slice_mut(&mut samples))
@@ -690,45 +759,82 @@ impl MediaCache {
         let byte_count = (entry.frames() as u64)
             .saturating_mul(8)
             .saturating_add(offset as u64);
-        let Ok(publication) = self.publishing.reserve_on_volume(dir, byte_count) else {
+        if byte_count > self.disk_cap || peaks.len() > u32::MAX as usize {
             return;
+        }
+        // The source lease already pays for the decoded PCM in a staged
+        // spill. Only the header and peak payload need publication space.
+        let publication;
+        let (file, version) = match entry.pcm.staged_file(dir, &self.publishing, offset as u64) {
+            Ok(Some(file)) => (Ok(file), PCM_FIRST),
+            Err(_) => return,
+            Ok(None) => {
+                let Ok(lease) = self.publishing.reserve_on_volume(dir, byte_count) else {
+                    return;
+                };
+                publication = lease;
+                (publication.stage_pcm(), PEAKS_FIRST)
+            }
         };
+        let mut staged_reader = None;
+        let mut staged_pin = None;
         let write = persist_cache_file(
-            publication.stage_pcm(),
+            file,
             &path,
             |file| {
                 let mut header = Vec::with_capacity(CACHE_HEADER_BYTES);
                 header.extend_from_slice(CACHE_MAGIC);
-                header.push(CACHE_VERSION);
+                header.push(version);
                 header.push(0);
                 header.extend_from_slice(&now_nanos().to_le_bytes());
                 header.extend_from_slice(&entry.sample_rate.to_le_bytes());
                 header.extend_from_slice(&(entry.frames() as u64).to_le_bytes());
                 header.extend_from_slice(&(peaks.len() as u32).to_le_bytes());
-                file.write_all(&header)?;
-                file.write_all(&peaks)?;
-                entry
-                    .pcm
-                    .try_visit(0, entry.frames(), |_, samples| {
-                        for block in samples.chunks(4096) {
-                            cancellation.check()?;
-                            file.write_all(bytemuck::cast_slice(block))
-                                .map_err(|error| error.to_string())?;
-                        }
-                        Ok(())
-                    })
-                    .map_err(std::io::Error::other)
+                if version == PCM_FIRST {
+                    if file.metadata()?.len() != byte_count - peaks.len() as u64 {
+                        return Err(std::io::Error::other("Unexpected PCM spool length"));
+                    }
+                    file.rewind()?;
+                    file.write_all(&header)?;
+                    file.seek(SeekFrom::End(0))?;
+                    for block in peaks.chunks(256 * 1024) {
+                        cancellation.check().map_err(std::io::Error::other)?;
+                        file.write_all(block)?;
+                    }
+                    // Retain the exact descriptor being published. Do not
+                    // reopen a name or re-read the pyramid after the rename.
+                    staged_reader = Some(file.try_clone()?);
+                    return Ok(());
+                }
+                write_peaks_first(file, &header, &peaks, entry, cancellation)
             },
             || {
                 cancellation.check().ok()?;
                 let local = self.generation.accept(generation)?;
                 let directory =
                     accept_disk_cache_generation(dir, "ocm", disk_generation).ok()??;
+                // A reader that only accepts version 1 may discard an
+                // unpinned version 2 file. Pin before publishing the name.
+                if version == PCM_FIRST {
+                    staged_pin = Some(pin_named_spool(&path).ok()?);
+                }
                 Some((local, directory))
             },
         );
         match write {
             Ok(true) => {
+                if let (Some(pin), Some(file)) = (staged_pin, staged_reader) {
+                    let registered = named_spools().register(
+                        &path,
+                        file,
+                        pin,
+                        entry.frames(),
+                        CACHE_HEADER_BYTES as u64,
+                    );
+                    // Dropping the private spool cleans up two scratch leases.
+                    // Keep that filesystem work outside the named-spool lock.
+                    entry.pcm = registered;
+                }
                 if let Some(_commit) = self.generation.accept(generation) {
                     self.lock_inner().stats.disk_writes += 1;
                 }
@@ -739,7 +845,10 @@ impl MediaCache {
             }
             Err(_) => {}
         }
-        if spooled
+        // A failed promotion still owns the complete private PCM. Do not
+        // replace it with an unrelated winner after a cancelled publication.
+        if version == PEAKS_FIRST
+            && spooled
             && let Some((sample_rate, _, pcm)) = Self::read_cache_file(&path, 0)
             && sample_rate == entry.sample_rate
             && pcm.frames() == entry.frames()
@@ -898,6 +1007,9 @@ pub fn init_shared(dir: PathBuf, disk_cap: u64) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_endian = "little")]
+    mod staged;
+
     #[test]
     fn a_selected_profile_keeps_the_cache_inside_it() {
         let profile = Path::new("/profiles/a");

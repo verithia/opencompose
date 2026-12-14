@@ -46,6 +46,237 @@ fn authored_snapshot_duration_tracks_timed_loops_and_empty_arrangements() {
     }
 }
 
+fn edit_source(inner: &mut AppStateInner, source: String) {
+    inner
+        .commit_clip(
+            Candidate::parse(source).unwrap(),
+            edit(),
+            inner.revision,
+            None,
+        )
+        .unwrap();
+}
+
+#[test]
+fn clip_history_does_not_clear_dirty_after_external_replacement_or_deletion() {
+    for action in ["replace", "remove", "move", "conflict"] {
+        let (dir, state) = opened();
+        let path = dir.path().join("Clip.ocp");
+        let replacement = SONG.replace("C4 q", "A4 q");
+        let expected = crate::project_data::content_sha256(&path).unwrap();
+        edit_source(&mut state.lock_inner(), SONG.replace("C4 q", "D4 q"));
+        fs::write(&path, &replacement).unwrap();
+        match action {
+            "remove" => fs::remove_file(&path).unwrap(),
+            "move" => {
+                commands::move_project_inner(&state, dir.path().join("new.ocp")).unwrap();
+            }
+            "conflict" => {
+                crate::project_persist::flush_checked(&mut state.lock_inner(), Some(&expected))
+                    .unwrap_err();
+            }
+            _ => {}
+        }
+        let mut inner = state.lock_inner();
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, SONG);
+        assert!(inner.dirty, "{action} left the restored text unsaved");
+        if action != "remove" {
+            assert_eq!(
+                fs::read_to_string(inner.file_path.as_ref().unwrap()).unwrap(),
+                replacement
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn clip_history_does_not_confirm_a_substituted_symlink() {
+    let (dir, state) = opened();
+    let path = dir.path().join("Clip.ocp");
+    let moved = dir.path().join("other.ocp");
+    let mut inner = state.lock_inner();
+    edit_source(&mut inner, SONG.replace("C4 q", "D4 q"));
+    fs::rename(&path, &moved).unwrap();
+    std::os::unix::fs::symlink(moved, path).unwrap();
+    inner.undo_step().unwrap();
+    assert!(inner.dirty);
+}
+
+#[test]
+fn clip_history_compares_saved_text_including_comments_and_branch_edits() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let first = SONG.replace("C4 q", "D4 q");
+    edit_source(&mut inner, first.clone());
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    assert!(!commands::snapshot(&inner).dirty);
+    inner.redo_step().unwrap();
+    assert!(inner.dirty);
+    drop(inner);
+
+    let target = dir.path().join("copy.ocp");
+    let request = commands::snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    assert!(commands::save_captured(request, &state).unwrap().published);
+    let mut inner = state.lock_inner();
+    inner.undo_step().unwrap();
+    assert!(
+        inner.dirty,
+        "The original path's clean point no longer applies"
+    );
+    inner.redo_step().unwrap();
+    assert!(!inner.dirty);
+    inner.undo_step().unwrap();
+    edit_source(&mut inner, first.replace("étude", "Étude"));
+    assert_eq!(inner.undo.applied_level(), 1);
+    edit_source(&mut inner, SONG.replace("C4 q", "F4 q"));
+    inner.restore_level(1).unwrap();
+    assert!(inner.dirty, "Same level and same notes, different comment");
+    assert_eq!(fs::read_to_string(&target).unwrap(), first);
+    edit_source(&mut inner, first);
+    edit_source(&mut inner, SONG.to_owned());
+    inner.undo_step().unwrap();
+    assert_eq!(inner.undo.applied_level(), 2);
+    assert!(!inner.dirty, "Same saved text on a different branch");
+}
+
+#[test]
+fn clip_history_refuses_a_stale_save_without_moving_the_clean_point() {
+    let (_dir, state) = opened();
+    edit_source(&mut state.lock_inner(), SONG.replace("C4 q", "D4 q"));
+    let stale = commands::snapshot_for_save(None, &state).unwrap();
+    state.lock_inner().undo_step().unwrap();
+    assert!(matches!(
+        commands::save_captured(stale, &state),
+        Err(commands::ProjectError::SaveChanged { .. })
+    ));
+    let mut inner = state.lock_inner();
+    inner.redo_step().unwrap();
+    assert!(inner.dirty);
+    inner.undo_step().unwrap();
+    assert!(!inner.dirty);
+}
+
+#[test]
+fn clip_history_tracks_the_actual_agent_publication_and_the_renamed_file() {
+    let (dir, state) = opened();
+    let changed = SONG.replace("C4 q", "D4 q");
+    {
+        let mut inner = state.lock_inner();
+        edit_source(&mut inner, changed.clone());
+        crate::project_persist::flush(&mut inner).unwrap();
+        assert!(inner.dirty, "An automatic write is not an explicit Save");
+        inner.undo_step().unwrap();
+        assert!(inner.dirty, "The original text no longer matches the file");
+    }
+    let target = dir.path().join("renamed.ocp");
+    commands::move_project_inner(&state, target.clone()).unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), changed);
+    let mut inner = state.lock_inner();
+    assert!(inner.dirty);
+    inner.redo_step().unwrap();
+    assert!(!inner.dirty);
+    inner.undo_step().unwrap();
+    drop(inner);
+    crate::project_persist::flush_state(&state).unwrap();
+    let mut inner = state.lock_inner();
+    inner.redo_step().unwrap();
+    assert!(inner.dirty);
+    inner.undo_step().unwrap();
+    assert!(!inner.dirty);
+}
+
+#[test]
+fn clip_history_cannot_clear_dirty_under_an_unsettled_publication() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = inner.file_path.clone().unwrap();
+    edit_source(&mut inner, SONG.replace("C4 q", "D4 q"));
+    inner.saved_clip.start_write();
+    inner.undo_step().unwrap();
+    assert!(inner.dirty);
+    inner.saved_clip.finish_write(None);
+    inner.redo_step().unwrap();
+    inner.undo_step().unwrap();
+    assert!(!inner.dirty, "A failed atomic write leaves the old bytes");
+    let hash = crate::project_data::content_sha256(&path).unwrap();
+    inner.saved_clip.start_write();
+    inner.saved_clip.replace(Some((path.clone(), hash.clone())));
+    inner.saved_clip.finish_write(Some((path, hash)));
+    inner.redo_step().unwrap();
+    inner.undo_step().unwrap();
+    assert!(
+        inner.dirty,
+        "Overlapping publishers need a fresh clean point"
+    );
+}
+
+#[test]
+fn clip_history_replacement_cannot_reuse_an_earlier_installation() {
+    let (dir, state) = opened();
+    let path = dir.path().join("Clip.ocp");
+    let mut inner = state.lock_inner();
+    let loaded = Candidate::parse(SONG.into()).unwrap();
+    fs::write(&path, SONG.replace("C4 q", "D4 q")).unwrap();
+    commands::install_clip_project(&mut inner, path, loaded, false).unwrap();
+    edit_source(&mut inner, SONG.replace("C4 q", "E4 q"));
+    inner.undo_step().unwrap();
+    assert!(
+        inner.dirty,
+        "The installed source lost its race with a write"
+    );
+}
+
+#[test]
+fn clip_history_never_treats_discard_or_provisional_edits_as_a_save() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let changed = SONG.replace("C4 q", "D4 q");
+    edit_source(&mut inner, changed.clone());
+    crate::quit_intent::discard(&mut inner);
+    inner.undo_step().unwrap();
+    assert!(!inner.dirty);
+    inner.redo_step().unwrap();
+    assert!(inner.dirty);
+    inner
+        .begin_transaction("batch".into(), "owner".into())
+        .unwrap();
+    let revision = inner.revision;
+    inner
+        .commit_clip(
+            Candidate::parse(SONG.into()).unwrap(),
+            edit(),
+            revision,
+            Some("owner"),
+        )
+        .unwrap();
+    assert!(inner.dirty, "A provisional step keeps its own dirty policy");
+    inner.rollback_transaction().unwrap();
+    assert!(inner.dirty);
+    assert_eq!(inner.dsl_source, changed);
+    inner.undo_step().unwrap();
+    assert!(!inner.dirty);
+}
+
+#[test]
+fn discard_revokes_an_authored_save_before_publication() {
+    let (dir, state) = opened();
+    edit_source(&mut state.lock_inner(), SONG.replace("C4 q", "D4 q"));
+    let save = commands::snapshot_for_save(None, &state).unwrap();
+    crate::quit_intent::discard_document(&state).unwrap();
+    assert!(matches!(
+        commands::save_captured(save, &state),
+        Err(commands::ProjectError::SaveChanged { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Clip.ocp")).unwrap(),
+        SONG
+    );
+    assert!(state.lock_inner().discard_pending);
+}
+
 #[test]
 fn stale_clip_save_as_refuses_before_writing() {
     let (dir, state) = opened();
@@ -101,8 +332,10 @@ fn clip_workspace_keeps_source_and_journal_across_save_reopen_and_rewind() {
     assert_eq!(inner.undo.applied_level(), 1);
     inner.restore_level(0).unwrap();
     assert_eq!(inner.dsl_source, SONG);
+    assert!(inner.dirty);
     inner.redo_step().unwrap();
     assert_eq!(inner.dsl_source, source);
+    assert!(!inner.dirty);
 }
 
 #[test]
@@ -841,4 +1074,126 @@ fn a_late_warm_up_cannot_give_a_deferred_clip_edit_an_old_duration() {
     assert!(!status.warming && !status.prepared);
     assert!(status.build.is_none());
     assert!((status.duration_seconds - expected).abs() < 0.0001);
+}
+
+#[test]
+fn a_staged_exit_flush_cannot_overwrite_a_newer_authored_save() {
+    use std::{sync::mpsc, time::Duration};
+    for missing in [false, true] {
+        let (dir, state) = opened();
+        let path = dir.path().join("Clip.ocp");
+        let backup = crate::project_persist::backup_path(&path);
+        fs::write(&backup, "previous recovery").unwrap();
+        if missing {
+            fs::remove_file(&path).unwrap();
+        }
+        {
+            let mut inner = state.lock_inner();
+            edit_source(&mut inner, SONG.replace("C4 q", "D4 q"));
+            crate::quit_intent::arm_exit(&mut inner).unwrap();
+        }
+
+        // Stop after the old temporary file is durable, before the first
+        // rename. These timeouts only bound deadlocks, never order the calls.
+        let (ready, staged) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        let limit = Duration::from_secs(15);
+        std::thread::scope(|scope| {
+            let app = &state;
+            let worker = scope.spawn(move || {
+                crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
+                    ready.send(()).unwrap();
+                    proceed.recv_timeout(limit).unwrap();
+                })));
+                crate::project_persist::flush_on_exit_state(app);
+            });
+            staged.recv_timeout(limit).unwrap();
+            edit_source(
+                &mut state
+                    .try_lock_inner()
+                    .expect("staging held the document lock"),
+                SONG.replace("C4 q", "E4 q"),
+            );
+            let save = commands::snapshot_for_save(None, &state).unwrap();
+            let saved = commands::save_captured(save, &state);
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(saved.unwrap().published);
+        });
+
+        let current = SONG.replace("C4 q", "E4 q");
+        assert_eq!(fs::read_to_string(&path).unwrap(), current);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "previous recovery");
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, current);
+        assert!(!inner.dirty);
+        assert_eq!(inner.saved_clip.pending, 0);
+        assert!(
+            inner.saved_clip.file.is_none(),
+            "overlap needs a fresh clean point"
+        );
+        assert!(!fs::read_dir(dir.path()).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            name.to_string_lossy().starts_with(".ocp-")
+        }));
+    }
+}
+
+#[test]
+fn a_failed_save_during_shutdown_keeps_the_captured_edit_eligible() {
+    use std::{sync::mpsc, time::Duration};
+    let (dir, state) = opened();
+    let path = dir.path().join("Clip.ocp");
+    let blocked = dir.path().join("occupied.ocp");
+    let old = SONG.replace("C4 q", "D4 q");
+    let latest = SONG.replace("C4 q", "E4 q");
+    {
+        let mut inner = state.lock_inner();
+        edit_source(&mut inner, old.clone());
+        crate::quit_intent::arm_exit(&mut inner).unwrap();
+    }
+    let limit = Duration::from_secs(15);
+    let (ready, staged) = mpsc::channel();
+    let (resume, proceed) = mpsc::channel();
+    let (contended, waiting) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let app = &state;
+        let worker = scope.spawn(move || {
+            crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
+                ready.send(()).unwrap();
+                proceed.recv_timeout(limit).unwrap();
+                crate::project_persist::BEFORE_WAIT.set(Some(Box::new(move || {
+                    contended.send(()).unwrap();
+                })));
+            })));
+            crate::project_persist::flush_on_exit_state(app);
+        });
+        staged.recv_timeout(limit).unwrap();
+        edit_source(&mut state.lock_inner(), latest.clone());
+        let save =
+            commands::snapshot_for_save(Some(blocked.display().to_string()), &state).unwrap();
+        // The commit will fail, but only once Exit is contending for its
+        // permit. A recapture would either skip the write or publish E4.
+        fs::create_dir(&blocked).unwrap();
+        crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
+            resume.send(()).unwrap();
+            waiting.recv_timeout(limit).unwrap();
+        })));
+        assert!(commands::save_captured(save, &state).is_err());
+        worker.join().unwrap();
+    });
+    assert!(blocked.is_dir());
+    assert_eq!(fs::read_to_string(&path).unwrap(), old);
+    assert_eq!(
+        fs::read_to_string(crate::project_persist::backup_path(&path)).unwrap(),
+        SONG
+    );
+    let inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, latest);
+    assert!(inner.dirty);
+    assert_eq!(inner.saved_clip.pending, 0);
+    assert_eq!(
+        inner.saved_clip.file.as_ref().unwrap().1,
+        crate::project_data::content_sha256(&path).unwrap()
+    );
 }

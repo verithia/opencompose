@@ -353,6 +353,9 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             // Project / DSL
             commands::clip_operation,
             commands::clip_clock,
+            commands::clip_notes,
+            commands::clip_instrument_sources,
+            commands::clip_add_instrument,
             commands::clip_project,
             commands::update_clip_source,
             commands::new_project_at,
