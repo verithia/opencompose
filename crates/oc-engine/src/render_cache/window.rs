@@ -328,7 +328,7 @@ impl RenderCache {
         // follower's state at the window start depends on the audio before it.
         let exact = bounded_end.is_none()
             || cold_window_matches_full(&first, project, selected, guard, &control_only);
-        let (scratch, master) = if exact {
+        let (mut scratch, master) = if exact {
             (first, master)
         } else {
             self.render_selection_scratch(
@@ -367,6 +367,7 @@ impl RenderCache {
             cache_hit: false,
             window: Some(RangeWindowPath::Cold),
         };
+        scratch.master_buffer = Some(master);
         self.remember_bounded_prefix(
             project,
             soundfont_path,
@@ -511,6 +512,7 @@ impl RenderCache {
         };
         // A cropped mix cannot answer a later request for a prefix.
         if !direct {
+            scratch.master_buffer = Some(master);
             self.remember_bounded_prefix(
                 project,
                 soundfont_path,
@@ -541,6 +543,13 @@ impl RenderCache {
             workers,
         } = pass;
         let mut scratch = RenderCache::new();
+        #[cfg(test)]
+        {
+            // Isolate the external host boundary in scratch passes too.
+            scratch.vst2_tail_probe = self.vst2_tail_probe;
+            scratch.vst2_group_renderer = self.vst2_group_renderer;
+            scratch.vst2_group_preparer = self.vst2_group_preparer;
+        }
         scratch.sample_rate = sample_rate;
         scratch.set_worker_options(workers);
         scratch.cancel = self.cancel.clone();
@@ -595,7 +604,11 @@ impl RenderCache {
             soundfont_path,
             sample_rate,
             plugin_instances,
-            RenderPass { scope, workers },
+            RenderPass {
+                scope,
+                target: RenderTarget::Scratch,
+                workers,
+            },
         );
         // The callback belongs to the caller even when preparation or
         // cancellation refuses the scratch pass.
@@ -717,6 +730,7 @@ mod worker_snapshot_tests {
                     },
                 )
                 .unwrap();
+            assert!(scratch.master_buffer().is_none());
             assert_eq!(scratch.worker_options, Some(requested));
             assert_eq!(cache.worker_options, Some(inherited));
             assert!(audio.iter().any(|sample| *sample != 0.0));
