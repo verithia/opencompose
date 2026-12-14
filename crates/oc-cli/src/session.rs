@@ -299,10 +299,29 @@ fn canonical(path: Option<&Path>, action: &Action) -> Result<PathBuf> {
     Ok(path)
 }
 
+// Keep discovery stdout compatible with clients that expect just ok and code.
+// Only the local, fixed recovery text is suitable for the terminal.
+fn discovery_reply(mut reply: Value, mut diagnostics: impl Write) -> Value {
+    if reply["ok"] == false
+        && reply["code"] == "binding"
+        && let Some(hint) = reply
+            .as_object_mut()
+            .and_then(|fields| fields.remove("hint"))
+        && hint == "select_conversation"
+    {
+        let _ = writeln!(
+            diagnostics,
+            "Open the AI panel and select a conversation for the saved project, then run ocp session discover again."
+        );
+    }
+    reply
+}
+
 impl Session {
     fn run(self, launch: impl FnOnce(Option<PathBuf>, Value) -> Result<Value>) -> Result<Value> {
         if matches!(self.command, Action::Discover) {
-            return Endpoint::read()?.post(&json!({"action":"discover"}));
+            let reply = Endpoint::read()?.post(&json!({"action":"discover"}))?;
+            return Ok(discovery_reply(reply, std::io::stderr()));
         }
         let shutdown = matches!(self.command, Action::Shutdown);
         let workspace = canonical(self.workspace.as_deref(), &self.command)?;
@@ -493,6 +512,34 @@ mod tests {
     use super::*;
     use clap::Parser;
     use std::net::TcpListener;
+
+    #[test]
+    fn desktop_discovery_keeps_binding_json_and_prints_only_the_known_hint() {
+        let mut diagnostics = Vec::new();
+        let binding = json!({"ok":false,"code":"binding"});
+        for (hint, expected) in [
+            (
+                "select_conversation",
+                "Open the AI panel and select a conversation for the saved project, then run ocp session discover again.\n",
+            ),
+            ("unknown", ""),
+        ] {
+            diagnostics.clear();
+            let mut reply = binding.clone();
+            reply["hint"] = json!(hint);
+            assert_eq!(discovery_reply(reply, &mut diagnostics), binding);
+            assert_eq!(diagnostics, expected.as_bytes());
+        }
+        for reply in [
+            binding,
+            json!({"ok":false,"code":"unavailable"}),
+            json!({"ok":true,"mode":"desktop","attached":false}),
+        ] {
+            diagnostics.clear();
+            assert_eq!(discovery_reply(reply.clone(), &mut diagnostics), reply);
+            assert!(diagnostics.is_empty());
+        }
+    }
 
     #[test]
     fn project_access_reports_the_same_failure_before_and_after_host_launch() {

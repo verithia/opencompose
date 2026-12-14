@@ -22,16 +22,40 @@ pub(super) fn persist_auditions(
     messages: &mut [Value],
     settings: &crate::gui_settings::SessionAudioSettings,
 ) -> Result<Vec<EvictedAudition>, String> {
-    use base64::Engine as _;
+    persist_files(ArchiveSweep::new(root), messages, settings)
+}
+
+/// Only the live terminal response binds a staged output digest to the exact
+/// file handed to the archive. Explicit outputs have a separate scratch copy.
+pub(super) fn persist_terminal_audition(
+    root: &Path,
+    message: &mut Value,
+    result: &Value,
+    settings: &crate::gui_settings::SessionAudioSettings,
+) -> Result<Vec<EvictedAudition>, String> {
     let mut archive = ArchiveSweep::new(root);
+    if let Some(path) = result["source_render"].as_str()
+        && result["path"].as_str() == Some(path)
+        && message["input_audio"]["source_path"].as_str() == Some(path)
+    {
+        archive.terminal_sha = result["clip_evidence"]["output_sha256"]
+            .as_str()
+            .filter(|hash| crate::project_data::is_sha256(hash));
+    }
+    persist_files(archive, std::slice::from_mut(message), settings)
+}
+
+fn persist_files(
+    mut archive: ArchiveSweep<'_>,
+    messages: &mut [Value],
+    settings: &crate::gui_settings::SessionAudioSettings,
+) -> Result<Vec<EvictedAudition>, String> {
     for message in messages {
         let Some(audio) = message.get("input_audio") else {
             continue;
         };
-        super::super::media::inline_audio(audio).map_err(|error| error.message)?;
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(audio["data"].as_str().unwrap_or_default())
-            .map_err(|_| "Invalid audition audio")?;
+        let (_, raw) =
+            super::super::media::decode_inline_audio(audio).map_err(|error| error.message)?;
         // The clip is the audio the model already listened to. Archive those
         // bytes and point the wire at them, so a later request replays the same
         // duration, channel count and rate. The render the clip was cut from can
@@ -229,6 +253,7 @@ pub(super) fn sweep(dir: &Path, referenced: &std::collections::HashSet<String>, 
 /// this write already produced, and what it had to remove for room.
 pub(super) struct ArchiveSweep<'a> {
     root: &'a Path,
+    terminal_sha: Option<&'a str>,
     referenced: Option<std::collections::HashSet<String>>,
     protected: std::collections::HashSet<String>,
     evicted: Vec<EvictedAudition>,
@@ -238,6 +263,7 @@ impl<'a> ArchiveSweep<'a> {
     pub(super) fn new(root: &'a Path) -> Self {
         Self {
             root,
+            terminal_sha: None,
             referenced: None,
             protected: std::collections::HashSet::new(),
             evicted: Vec::new(),
@@ -252,12 +278,16 @@ impl<'a> ArchiveSweep<'a> {
             .clone()
     }
 
+    fn usage_requiring_eviction(&self, add: u64) -> Option<u64> {
+        let used = archived_bytes(self.root);
+        (used.saturating_add(add) > AUDITION_ARCHIVE_BUDGET).then_some(used)
+    }
+
     /// Makes room for `add` bytes, evicting the archive's oldest files.
     pub(super) fn room(&mut self, add: u64) -> Result<(), String> {
-        let used = archived_bytes(self.root);
-        if used.saturating_add(add) <= AUDITION_ARCHIVE_BUDGET {
+        let Some(used) = self.usage_requiring_eviction(add) else {
             return Ok(());
-        }
+        };
         if add > AUDITION_ARCHIVE_BUDGET {
             return Err(format!(
                 "one audition file of {add} bytes is larger than the {} MiB archive",
@@ -296,7 +326,23 @@ impl<'a> ArchiveSweep<'a> {
         source: &Path,
         settings: &crate::gui_settings::SessionAudioSettings,
     ) -> Result<PathBuf, String> {
-        let _scratch = crate::commands::audition_scratch::pin_reader(source)?;
+        let scratch = crate::commands::audition_scratch::pin_reader(source)?;
+        let expected = self.terminal_sha.take().filter(|_| {
+            scratch.is_some()
+                && matches!(
+                    settings.format,
+                    crate::gui_settings::SessionAudioFormat::Wav
+                )
+        });
+        self.render_file(source, settings, expected)
+    }
+
+    fn render_file(
+        &mut self,
+        source: &Path,
+        settings: &crate::gui_settings::SessionAudioSettings,
+        expected: Option<&str>,
+    ) -> Result<PathBuf, String> {
         let media_dir = render_dir(self.root);
         let mut input = std::fs::File::open(source)
             .map_err(|error| format!("Could not open the render: {error}"))?;
@@ -307,9 +353,7 @@ impl<'a> ArchiveSweep<'a> {
         if length > AUDITION_ARCHIVE_BUDGET {
             return Err("The full render exceeds the audition archive budget".into());
         }
-        let hash = read_render_bytes(&mut input, &mut std::io::sink(), length)
-            .map_err(|error| format!("Could not read the render: {error}"))?;
-        let write_original = |input: &mut std::fs::File, path: &Path| {
+        let write_verified = |input: &mut std::fs::File, path: &Path, hash: &str| {
             private_fs::write_atomic_with(path, |file| {
                 if read_render_bytes(input, file, length)? != hash {
                     return Err(std::io::Error::other("The render changed while saving"));
@@ -321,8 +365,37 @@ impl<'a> ArchiveSweep<'a> {
         // Use another handle to the pinned file, including when the path is
         // replaced while the archive is being written.
         let open_wav = |input: &std::fs::File| oc_engine::wav::open_file_reader(input.try_clone()?);
-        let archive_key =
-            |profile: &str| format!("{:x}", Sha256::digest(format!("{hash}:{profile}")));
+        let key_for = |hash: &str, profile: &str| {
+            format!("{:x}", Sha256::digest(format!("{hash}:{profile}")))
+        };
+        let wav_path = |hash: &str| {
+            let key = key_for(hash, "wav-44100");
+            let path = media_dir.join(format!("{key}.wav"));
+            (key, path)
+        };
+
+        // The stage has already hashed the full file. A new byte-for-byte
+        // copy can verify that digest while writing its private temporary.
+        // Verify before any eviction, cache hit or format conversion.
+        if let Some(expected) = expected {
+            let (key, path) = wav_path(expected);
+            if !path.is_file()
+                && open_wav(&input).is_ok_and(|wav| wav.spec().sample_rate == 44_100)
+                && self.usage_requiring_eviction(length).is_none()
+            {
+                write_verified(&mut input, &path, expected)?;
+                self.protected.insert(key);
+                return Ok(path);
+            }
+        }
+        let hash = read_render_bytes(&mut input, &mut std::io::sink(), length)
+            .map_err(|error| format!("Could not read the render: {error}"))?;
+        if expected.is_some_and(|expected| expected != hash) {
+            return Err("The render changed while saving".into());
+        }
+        let write_original =
+            |input: &mut std::fs::File, path: &Path| write_verified(input, path, &hash);
+        let archive_key = |profile: &str| key_for(&hash, profile);
         let verify_source = || {
             let source_hash = std::fs::File::open(source)
                 .and_then(|mut file| read_render_bytes(&mut file, &mut std::io::sink(), length))
@@ -334,8 +407,7 @@ impl<'a> ArchiveSweep<'a> {
         };
         match settings.format {
             crate::gui_settings::SessionAudioFormat::Wav => {
-                let key = archive_key("wav-44100");
-                let path = media_dir.join(format!("{key}.wav"));
+                let (key, path) = wav_path(&hash);
                 self.protected.insert(key);
                 if !path.is_file() {
                     // The archive is a standard 44.1 kHz stereo file a DAW can
@@ -507,6 +579,8 @@ fn read_render_bytes(
     length: u64,
 ) -> std::io::Result<String> {
     use std::io::{Read, Seek};
+    #[cfg(test)]
+    tests::READS.set(tests::READS.get() + 1);
     input.rewind()?;
     let mut hash = Sha256::new();
     let mut remaining = length;
@@ -704,5 +778,62 @@ pub fn bound_media_replay(outbound: &mut [Value], incoming: &[Value]) {
             "{content}\n[Audio replay budget: {omitted_count} older attachment(s) are saved on disk but NOT included in this request. Do not claim to have heard them. Request reattachment of a listed file when needed. Up to 8 omitted files: {}]",
             omitted.join("; ")
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn terminal_original_verifies_while_copying_and_rechecks_hits() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let source = root.join("source.wav");
+        let bytes = oc_engine::wav::pcm_wav_bytes(&[0.25; 1024], 44_100, 2).unwrap();
+        let digest = crate::project_data::content_sha256_bytes(&bytes).unwrap();
+        std::fs::create_dir_all(render_dir(root)).unwrap();
+        let mut changed = bytes.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        let render = || {
+            READS.set(0);
+            ArchiveSweep::new(root).render_file(&source, &Default::default(), Some(&digest))
+        };
+
+        // A failed temporary must neither publish a file nor displace other takes.
+        std::fs::write(&source, &changed).unwrap();
+        assert!(render().is_err());
+        assert_eq!(std::fs::read_dir(render_dir(root)).unwrap().count(), 0);
+        let old = render_dir(root).join("old.wav");
+        std::fs::File::create(&old)
+            .unwrap()
+            .set_len(AUDITION_ARCHIVE_BUDGET)
+            .unwrap();
+        assert!(render().is_err());
+        assert!(old.exists());
+        std::fs::remove_file(old).unwrap();
+
+        std::fs::write(&source, &bytes).unwrap();
+        let path = render().unwrap();
+        assert_eq!(READS.get(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(render().unwrap(), path);
+        assert_eq!(READS.get(), 1);
+        std::fs::write(&source, &changed).unwrap();
+        assert!(render().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // A source outside the pinned pool cannot borrow the staged digest.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&source, &bytes).unwrap();
+        let mut archive = ArchiveSweep::new(root);
+        archive.terminal_sha = Some(&digest);
+        READS.set(0);
+        assert_eq!(archive.render(&source, &Default::default()).unwrap(), path);
+        assert_eq!(READS.get(), 2);
     }
 }
