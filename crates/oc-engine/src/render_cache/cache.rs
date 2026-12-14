@@ -180,6 +180,18 @@ impl RenderCache {
                 .presets
                 .iter()
                 .find(|p| Some(&p.name) == track.preset.as_ref());
+            if let Some(preset) = preset
+                && let Some(path) = vst_instrument_state_path(
+                    authored_presets,
+                    preset,
+                    track,
+                    self.resource_root.as_deref(),
+                )
+                && !stamps.contains_key(&path)
+                && let Ok(stamp) = native_state_stamp(&path)
+            {
+                stamps.insert(path, stamp);
+            }
             let params = crate::preset::builtin_track_params_untrimmed(lane_project, preset, track);
             if preset.and_then(|p| p.plugin.as_deref()) == Some(oc_synth::audio_region::PLUGIN_ID) {
                 let (document, path) =
