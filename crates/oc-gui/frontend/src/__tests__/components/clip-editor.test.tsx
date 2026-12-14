@@ -75,6 +75,20 @@ afterEach(() => {
 });
 
 const button = (name: RegExp) => screen.getByRole("button", { name });
+it("marks C and the moving pitch on the keyboard without styling named pads as keys", () => {
+  const { container } = render(() => <ClipEditor />);
+  const keys = container.querySelector(".ce-lanes")!;
+  expect(keys.querySelectorAll(".ce-octave")).toHaveLength(11);
+  expect(keys.querySelector(".ce-current")).toHaveAttribute("title", "C4");
+  expect(keys.querySelector('[title="C#-1"]')).toHaveTextContent("C♯-1");
+  fireEvent.keyDown(button(/^C4 ·/), { key: "End" });
+  expect(keys.querySelectorAll(".ce-current")).toHaveLength(1);
+  expect(keys.querySelector(".ce-current")).toHaveAttribute("title", "D4");
+  fireEvent.keyDown(button(/^Upper/), { key: "End" });
+  expect(container.querySelector(".ce-lanes .ce-pitch")).toBeNull();
+  expect(container.querySelector('.ce-lanes [title="Rim"]')).toHaveTextContent("Rim");
+});
+
 it("keeps one local performance and its note selection across audio outputs", () => {
   render(() => <><ClipEditor /><TooltipLayer /></>);
   const roll = screen.getByRole("group", { name: "Piano roll" });
@@ -611,7 +625,7 @@ function hiddenRoll() {
     resize();
     expect(viewport.scrollTop).toBe(0);
     Object.defineProperties(viewport, { clientHeight: { value: 100 }, clientWidth: { value: 160 } });
-    Object.defineProperty(container.querySelector(".ce-grid")!, "offsetLeft", { value: 96 });
+    Object.defineProperty(container.querySelector(".ce-grid")!, "offsetLeft", { value: 44 });
     Object.defineProperties(anchor, { offsetTop: { value: 1340 }, offsetHeight: { value: 20 },
       offsetLeft: { value: 950 }, offsetWidth: { value: 10 } });
     columns[3].focus();
@@ -639,7 +653,7 @@ it("reveals the latest instrument's note when its hidden column opens, then resp
     const viewport = show(key);
     expect(key).toHaveAttribute("aria-pressed", "true");
     expect(viewport.scrollLeft).toBeLessThanOrEqual(950);
-    expect(viewport.scrollLeft + 64).toBeGreaterThanOrEqual(960);
+    expect(viewport.scrollLeft + 116).toBeGreaterThanOrEqual(960);
     viewport.scrollTop = 80;
     viewport.scrollLeft = 30;
     resize();
@@ -674,9 +688,9 @@ it("keeps a short roll zoomable after shrinking a long definition", async () => 
   function layout() {
     const grid = container.querySelector<HTMLElement>(".ce-grid")!;
     const board = grid.parentElement!;
-    const width = () => Math.round(parseFloat(board.style.width || board.style.minWidth) - 96);
+    const width = () => Math.round(parseFloat(board.style.width || board.style.minWidth) - 44);
     Object.defineProperty(grid, "offsetWidth", { configurable: true, get: width });
-    grid.getBoundingClientRect = () => new DOMRect(96, 0, width(), 2560);
+    grid.getBoundingClientRect = () => new DOMRect(44, 0, width(), 2560);
     return width;
   }
   const long = layout();
@@ -697,11 +711,11 @@ it("accumulates subpixel pinch changes on a narrow roll", () => {
   const { container } = render(() => <ClipEditor />);
   const grid = container.querySelector<HTMLElement>(".ce-grid")!;
   const board = grid.parentElement!;
-  const width = () => board.style.width ? Math.round(parseFloat(board.style.width) - 96) : 200;
+  const width = () => board.style.width ? Math.round(parseFloat(board.style.width) - 44) : 200;
   Object.defineProperty(grid, "offsetWidth", { get: width });
-  grid.getBoundingClientRect = () => new DOMRect(96, 0, width(), 2560);
+  grid.getBoundingClientRect = () => new DOMRect(44, 0, width(), 2560);
   const gesture = (type: string, scale: number) =>
-    fireEvent(grid, Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: 196, clientY: 40, scale }));
+    fireEvent(grid, Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: 144, clientY: 40, scale }));
   gesture("gesturestart", 1);
   for (let i = 1; i <= 100; i++) gesture("gesturechange", 1 + i / 500);
   gesture("gestureend", 1.2);
@@ -726,6 +740,27 @@ it("cancels a pad drag on zoom and keeps a draft when fitting", () => {
   expect(edits()).toEqual([]);
 });
 
+it("excludes the scaled sticky keys and accepts the first exposed pixel of a scrolled piano grid", () => {
+  const { container } = render(() => <ClipEditor />);
+  const viewport = container.querySelector<HTMLElement>(".ce-roll")!;
+  const grid = viewport.querySelector<HTMLElement>(".ce-grid")!;
+  const labels = viewport.querySelector<HTMLElement>(".ce-lanes")!;
+  const row = labels.firstElementChild as HTMLElement;
+  // At 150% scale the 44px keyboard ends at 86, with one quarter scrolled off.
+  Object.defineProperty(grid, "offsetLeft", { value: 44 });
+  viewport.scrollLeft = 100;
+  viewport.getBoundingClientRect = () => new DOMRect(20, 100, 450, 160);
+  labels.getBoundingClientRect = () => new DOMRect(20, 100, 66, 3840);
+  row.getBoundingClientRect = () => new DOMRect(20, 100, 66, 30);
+  grid.getBoundingClientRect = () => new DOMRect(-64, 100, 600, 3840);
+  fireEvent.dblClick(grid, { clientX: 85, clientY: 145 });
+  expect(screen.getByLabelText("Velocity")).toHaveValue(75);
+  fireEvent.dblClick(grid, { clientX: 86, clientY: 145 });
+  expect(screen.getByLabelText("Clip position")).toHaveValue("1q");
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(126);
+  expect(edits()).toEqual([]);
+});
+
 it("zooms only the local roll, holding time and pitch under the pointer", () => {
   const { container } = render(() => <ClipEditor />);
   const roll = container.querySelector<HTMLElement>(".ce-roll")!;
@@ -733,17 +768,17 @@ it("zooms only the local roll, holding time and pitch under the pointer", () => 
   const labels = roll.querySelector<HTMLElement>(".ce-lanes")!;
   const board = grid.parentElement!;
   const row = labels.firstElementChild as HTMLElement;
-  const width = () => parseFloat(board.style.width) - 96 || 600;
+  const width = () => parseFloat(board.style.width) - 44 || 600;
   const height = () => parseFloat(roll.style.getPropertyValue("--ce-height")) || 20;
-  Object.defineProperties(roll, { clientWidth: { value: 496 }, clientHeight: { value: 160 } });
-  Object.defineProperties(grid, { offsetLeft: { value: 96 }, offsetWidth: { get: width } });
-  roll.getBoundingClientRect = () => new DOMRect(20, 100, 496, 160);
-  grid.getBoundingClientRect = () => new DOMRect(116 - roll.scrollLeft, 100 - roll.scrollTop, width(), height() * 128);
-  row.getBoundingClientRect = () => new DOMRect(20, 100 - roll.scrollTop, 96, height());
+  Object.defineProperties(roll, { clientWidth: { value: 444 }, clientHeight: { value: 160 } });
+  Object.defineProperties(grid, { offsetLeft: { value: 44 }, offsetWidth: { get: width } });
+  roll.getBoundingClientRect = () => new DOMRect(20, 100, 444, 160);
+  grid.getBoundingClientRect = () => new DOMRect(64 - roll.scrollLeft, 100 - roll.scrollTop, width(), height() * 128);
+  row.getBoundingClientRect = () => new DOMRect(20, 100 - roll.scrollTop, 44, height());
   roll.scrollLeft = 100;
   roll.scrollTop = 600;
   const wheel = (mod: WheelEventInit) => fireEvent.wheel(grid, {
-    bubbles: true, cancelable: true, deltaY: -100, clientX: 216, clientY: 140, ...mod,
+    bubbles: true, cancelable: true, deltaY: -100, clientX: 164, clientY: 140, ...mod,
   });
   expect(wheel({})).toBe(true);
   expect(board.style.width).toBe("");
@@ -773,13 +808,16 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     const board = container.querySelector<HTMLElement>(".ce-board")!;
     const roll = container.querySelector<HTMLElement>(".ce-roll")!;
     const grid = container.querySelector<HTMLElement>(".ce-grid")!;
-    Object.defineProperty(grid, "offsetWidth", { configurable: true, get: () => parseFloat(board.style.width) - 96 || 480 });
-    Object.defineProperty(grid, "offsetLeft", { configurable: true, value: 96 });
+    const gutter = drums ? 96 : 44;
+    expect(roll.style.getPropertyValue("--ce-gutter")).toBe(gutter + "px");
+    Object.defineProperty(grid, "offsetWidth", { configurable: true,
+      get: () => board.style.width.endsWith("px") ? parseFloat(board.style.width) - gutter : 480 });
+    Object.defineProperty(grid, "offsetLeft", { configurable: true, value: gutter });
     const row = container.querySelector<HTMLElement>(".ce-lanes > div")!;
-    row.getBoundingClientRect = () => new DOMRect(0, 0, 96, parseFloat(roll.style.getPropertyValue("--ce-height")) || 20);
+    row.getBoundingClientRect = () => new DOMRect(0, 0, gutter, parseFloat(roll.style.getPropertyValue("--ce-height")) || 20);
     zoom("time-out");
     const small = parseFloat(board.style.width);
-    expect(small).toBeLessThan(576);
+    expect(small - gutter).toBe(384);
     zoom("time-in");
     expect(parseFloat(board.style.width)).toBeGreaterThan(small);
     zoom("row-in");
@@ -787,6 +825,12 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     expect(tall).toBeGreaterThan(20);
     zoom("row-out");
     expect(parseFloat(roll.style.getPropertyValue("--ce-height"))).toBeLessThan(tall);
+    zoom("row-out");
+    zoom("row-out");
+    expect(grid).toHaveClass("ce-small-rows");
+    zoom("row-in");
+    expect(grid).not.toHaveClass("ce-small-rows");
+    zoom("row-in"); // Restore the initial row scale before switching instruments.
     zoom("fit");
     expect(roll.scrollLeft).toBe(0);
     expect(edits()).toEqual([]);

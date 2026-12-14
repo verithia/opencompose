@@ -1,5 +1,5 @@
 import { createRollZoom } from "./ClipRollZoom";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSelector, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
@@ -88,6 +88,7 @@ export function ClipRoll(props: Props) {
   const [pending, setPending] = createSignal<number>();
   const [insertion, insert] = createSignal<NoteFields>();
   const [ghost, preview] = createSignal<Ghost>();
+  const currentPitch = createSelector(() => ghost()?.lane ?? insertion()?.pitch ?? insertion()?.pad ?? selected()?.lane);
   const [reset, setReset] = createSignal(0);
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
@@ -104,7 +105,9 @@ export function ClipRoll(props: Props) {
   let grid!: HTMLDivElement;
   let add!: HTMLButtonElement;
   let cancel: (() => void) | undefined;
-  const zoom = createRollZoom(() => ({ viewport, grid, lanes }), () => roll().end, () => cancel?.());
+  // A drum name can occupy much more space than a pitch such as C#-1.
+  const gutter = () => props.preset?.source.Kit || roll().pads.length ? 96 : 44;
+  const zoom = createRollZoom(() => ({ viewport, grid, lanes }), () => roll().end, gutter, () => cancel?.());
   const defaultLane = () => roll().pads[0] ?? 60;
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[aria-pressed=true]");
   const focusNote = () => (active() ?? add)?.focus({ preventScroll: true });
@@ -245,7 +248,9 @@ export function ClipRoll(props: Props) {
   function cell(x: number, y: number) {
     const rect = grid.getBoundingClientRect(), view = viewport.getBoundingClientRect();
     const row = viewport.querySelector(".ce-lanes > div")?.getBoundingClientRect().height;
-    if (!row || !rect.width || x < Math.max(rect.left, view.left + grid.offsetLeft) ||
+    // The sticky labels and pointer share viewport coordinates even at a
+    // non-unit display scale. The scrolled grid can extend behind the labels.
+    if (!row || !rect.width || x < Math.max(rect.left, view.left, lanes.getBoundingClientRect().right) ||
       x >= Math.min(rect.right, view.right) || y < Math.max(rect.top, view.top) || y >= Math.min(rect.bottom, view.bottom)) return;
     const lane = roll().lanes[Math.floor((y - rect.top) / row)];
     if (lane != null) return { lane, q: (x - rect.left) / rect.width * roll().end };
@@ -314,15 +319,18 @@ export function ClipRoll(props: Props) {
         </Show>
       </Show>
     </header>
-    <div class="ce-roll" ref={viewport} style={{ "--ce-height": zoom.height() }}>
+    <div class="ce-roll" ref={viewport} style={{ "--ce-height": zoom.height(), "--ce-gutter": gutter() + "px" }}>
       <div class="ce-board" style={zoom.board()}>
         <div class="ce-lanes" ref={lanes}>
           <For each={roll().lanes}>{lane => {
-            const name = typeof lane === "number" ? midiNoteName(lane) : lane;
-            return <div classList={{ accidental: typeof lane === "number" && name.includes("#") }} title={name}>{name}</div>;
+            if (typeof lane !== "number") return <div title={lane}>{lane}</div>;
+            const name = midiNoteName(lane);
+            return <div class="ce-pitch" title={name} classList={{
+              accidental: name.includes("#"), "ce-octave": lane % 12 === 0, "ce-current": currentPitch(lane),
+            }}><span>{name.replace("#", "♯")}</span></div>;
           }}</For>
         </div>
-        <div class="ce-grid" ref={grid} style={{ "--ce-quarter": 100 / roll().end + "%" }}
+        <div class="ce-grid" classList={{ "ce-small-rows": zoom.compact() }} ref={grid} style={{ "--ce-quarter": 100 / roll().end + "%" }}
           onDblClick={e => {
             if (e.target !== grid) return;
             const hit = cell(e.clientX, e.clientY);
@@ -332,7 +340,7 @@ export function ClipRoll(props: Props) {
             <button type="button" class="ce-key" title={description(note)} aria-label={description(note)}
               aria-pressed={note === selected()} tabIndex={note === selected() ? 0 : -1}
               onClick={() => { select(note); insert(undefined); }} onKeyDown={event => navigate(event, i())}
-              onPointerDown={e => gesture(e, note)} style={geometry(note)}>{note.label}<span class="ce-resize" /></button>
+              onPointerDown={e => gesture(e, note)} style={geometry(note)}><span class="ce-key-name">{note.label}</span><span class="ce-resize" /></button>
           }</For>
           <Show when={ghost()}>{preview => <div class="ce-ghost" style={geometry(preview())} />}</Show>
         </div>

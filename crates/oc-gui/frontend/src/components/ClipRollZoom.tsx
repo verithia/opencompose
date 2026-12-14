@@ -5,13 +5,13 @@ type Point = { clientX: number; clientY: number };
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const maxWidth = 64000;
 const minGrid = 96;
-const gutter = 96;
 
 // The roll owns its viewport. Neither timeline zoom nor editor scale changes
 // a musical position. Percentage-based notes use the measured grid for hits.
 export function createRollZoom(
   elements: () => { viewport: HTMLElement; grid: HTMLElement; lanes: HTMLElement },
   end: () => number,
+  gutter: () => number,
   cancelDrag: () => void,
 ) {
   const [scale, setScale] = createSignal<number | "fit">();
@@ -19,7 +19,8 @@ export function createRollZoom(
   const board = () => {
     const px = scale();
     if (px === "fit") return { width: "100%" };
-    const width = clamp(gutter + end() * (px ?? 50), gutter + minGrid, maxWidth) + "px";
+    const labels = gutter();
+    const width = clamp(labels + end() * (px ?? 50), labels + minGrid, maxWidth) + "px";
     return px === undefined ? { "min-width": width } : { width };
   };
 
@@ -44,7 +45,7 @@ export function createRollZoom(
       const anchor = point ? clamp((point.clientX - rect.left) / unit - grid.offsetLeft, 0, horizontal) : horizontal / 2;
       const position = start?.position ?? (viewport.scrollLeft + anchor) / width;
       if (start) start.position = position;
-      const next = clamp(Math.round((start?.width ?? width) * factor), minGrid, maxWidth - gutter);
+      const next = clamp(Math.round((start?.width ?? width) * factor), minGrid, maxWidth - gutter());
       setScale(next / end());
       viewport.scrollLeft = position * next - anchor;
     }
@@ -101,5 +102,5 @@ export function createRollZoom(
       <button type="button" data-zoom="row-in" aria-label={t("clipEditor.rowIn")} title={t("clipEditor.rowIn")} onClick={() => zoom(true, 1.25)}>↕+</button>
     </div>;
   }
-  return { Controls, board, height: () => height() ? height() + "px" : undefined };
+  return { Controls, board, compact: () => (height() ?? 20) < 15, height: () => height() ? height() + "px" : undefined };
 }
