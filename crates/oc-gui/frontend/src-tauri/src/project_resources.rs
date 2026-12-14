@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use crate::process_lock::{LockError, ProcessLock};
 use oc_dsl::ast::Project;
 use oc_dsl::media::{self, MediaDeclaration, MediaKind};
 
@@ -226,6 +227,27 @@ fn stage_text(
     stage_text_in(collection, destination, new, source, &account)
 }
 
+fn resource_lock_directory(account: &Path) -> std::io::Result<PathBuf> {
+    let locks = ProcessLock::shared_directory(account);
+    if locks.symlink_metadata().is_ok_and(|entry| !entry.is_dir()) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(locks)
+}
+
+fn resource_reservation_path(locks: &Path, key: &str) -> PathBuf {
+    locks.join(format!("resources-{key}.lock"))
+}
+
+/// Local imports can share a directory within this process. Their pending
+/// names are reserved individually. Save As opens a separate description,
+/// so even a save in this process cannot adopt an uncommitted sample.
+pub(crate) fn reserve_sample_directory(directory: &Path) -> Result<ProcessLock, LockError> {
+    let locks = resource_lock_directory(&ProcessLock::account_data()?).map_err(LockError::Io)?;
+    let key = crate::project_data::path_key(directory);
+    ProcessLock::acquire(resource_reservation_path(&locks, &key))
+}
+
 fn stage_text_in(
     collection: Collection,
     destination: &Path,
@@ -246,10 +268,7 @@ fn stage_text_in(
     // protects all names in this directory from adopting uncommitted media.
     // A clip save can already own the document lock, so never wait here.
     use crate::private_fs::{LockMode, LockWait};
-    let locks = crate::process_lock::ProcessLock::shared_directory(account);
-    if locks.symlink_metadata().is_ok_and(|entry| !entry.is_dir()) {
-        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
-    }
+    let locks = resource_lock_directory(account).map_err(|e| e.to_string())?;
     crate::private_fs::ensure_dir(&locks).map_err(|e| e.to_string())?;
     // A nested project can refer to the same sample through a shorter
     // relative path. Reserve each directory that receives media as well.
@@ -270,7 +289,7 @@ fn stage_text_in(
     };
     for key in directories {
         let guard = crate::private_fs::lock(
-            &locks.join(format!("resources-{key}.lock")),
+            &resource_reservation_path(&locks, &key),
             mode,
             LockWait::NoWait,
         )
@@ -1226,6 +1245,87 @@ mod tests {
     }
 
     const KIT_SOURCE: &str = "@project \"Kit\"\n  tempo: 120\n  time_signature: 4/4\n@kit basic\n  pad kick | note: C2\n  pad snare | note: D2\n  layer kick | low: 1, high: 127, sample: \"media/kick.wav\"\n  layer snare | low: 1, high: 127, sample: \"media/snare.wav\"\n@track drums | instrument: drums/drumkit, preset: basic\n  @pattern beat [1:1 - 1:2]\n    kick 1:0 ff\n    snare 1:1 ff\n";
+
+    #[test]
+    fn sample_reservations_exclude_save_as_until_rollback_or_handoff() {
+        use crate::samples::local::{PROJECT_DIR, copy_into_project};
+
+        for keep in [false, true] {
+            let f = Fixture::new();
+            let samples = f.old().join(PROJECT_DIR);
+            std::fs::create_dir_all(&samples).unwrap();
+            let kick = samples.join("kick.wav");
+            write_sample(&kick);
+            write_sample(&samples.join("snare.wav"));
+            let text = KIT_SOURCE.replace("media/", &format!("{PROJECT_DIR}/"));
+            let kit = oc_dsl::parse(&text).unwrap();
+            let stage = || stage_score(&kit, &text, Some(&f.source()), &f.target(), None);
+            let pending = copy_into_project(&kick, &f.new_dir()).unwrap();
+            let target = f.new_dir().join(PROJECT_DIR).join("kick.wav");
+            assert_eq!(pending.path, target);
+            assert_eq!(
+                std::fs::read(&kick).unwrap(),
+                std::fs::read(&target).unwrap()
+            );
+            assert!(stage().is_err(), "Save As could adopt a provisional copy");
+            assert!(!f.target().exists());
+            assert_eq!(
+                std::fs::read(&kick).unwrap(),
+                std::fs::read(&target).unwrap()
+            );
+
+            if keep {
+                pending.keep();
+            } else {
+                drop(pending);
+            }
+            assert_eq!(target.exists(), keep);
+            // Only the copy created by Save As can be withdrawn on cancellation.
+            drop(stage().unwrap());
+            assert_eq!(target.exists(), keep);
+            stage().unwrap().file.publish().unwrap();
+            let reopened = oc_dsl::parse(&std::fs::read_to_string(f.target()).unwrap()).unwrap();
+            assert!(oc_dsl::media::missing(&reopened, &f.new_dir()).is_empty());
+            assert_eq!(std::fs::read(target).unwrap(), std::fs::read(kick).unwrap());
+        }
+    }
+
+    #[test]
+    fn sample_reservations_refuse_staged_media_during_import() {
+        use crate::samples::local::{LocalSampleRefusal, PROJECT_DIR, copy_into_project};
+
+        let f = Fixture::new();
+        let samples = f.old().join(PROJECT_DIR);
+        std::fs::create_dir_all(&samples).unwrap();
+        let kick = samples.join("kick.wav");
+        write_sample(&kick);
+        write_sample(&samples.join("snare.wav"));
+        let text = KIT_SOURCE.replace("media/", &format!("{PROJECT_DIR}/"));
+        let kit = oc_dsl::parse(&text).unwrap();
+        let stage = || stage_score(&kit, &text, Some(&f.source()), &f.target(), None);
+
+        let staged = stage().unwrap();
+        let target = f.new_dir().join(PROJECT_DIR).join("kick.wav");
+        let error = copy_into_project(&kick, &f.new_dir()).unwrap_err();
+        assert_eq!(
+            error.refusal,
+            Some(LocalSampleRefusal::DestinationUnavailable)
+        );
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            2
+        );
+        drop(staged);
+        assert!(!target.exists());
+        let retry = copy_into_project(&kick, &f.new_dir()).unwrap();
+        assert_eq!(retry.path, target);
+        drop(retry);
+        stage().unwrap().file.publish().unwrap();
+        let reused = copy_into_project(&kick, &f.new_dir()).unwrap();
+        assert_eq!(reused.path, target);
+        drop(reused);
+        assert_eq!(std::fs::read(target).unwrap(), std::fs::read(kick).unwrap());
+    }
 
     #[test]
     fn separate_profiles_cannot_adopt_uncommitted_media() {

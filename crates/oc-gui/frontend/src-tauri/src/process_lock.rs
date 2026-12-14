@@ -50,6 +50,7 @@ fn held() -> &'static Mutex<HashMap<PathBuf, Held>> {
 }
 
 /// One process's hold on a lock file. The last guard to drop releases it.
+#[derive(Debug)]
 pub struct ProcessLock {
     path: PathBuf,
     generation: u64,
@@ -199,7 +200,12 @@ impl Drop for ProcessLock {
         if let Some(entry) = held.get_mut(&self.path) {
             entry.holders = entry.holders.saturating_sub(1);
             if entry.holders == 0 {
-                // Dropping the last description releases the lock.
+                // A child can still hold a duplicate of our open file
+                // description. Only the final local holder may unlock it.
+                #[cfg(unix)]
+                if let Err(error) = crate::private_fs::unlock(&entry._file) {
+                    log::warn!("Could not release a process lock: {error}");
+                }
                 held.remove(&self.path);
             }
         }
@@ -269,6 +275,24 @@ mod tests {
             .status().unwrap();
         assert!(status.success());
         assert!(root.join("refused").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_last_guard_ends_the_reservation_even_with_an_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locks/local-samples.lock");
+        let first = ProcessLock::acquire(&path).unwrap();
+        let last = ProcessLock::acquire(&path).unwrap();
+        let inherited = held().lock().unwrap()[&path]._file.try_clone().unwrap();
+        drop(first);
+        assert!(matches!(lock_file(&path), Err(LockError::InUse)));
+        drop(last);
+        let next = other_process(&path);
+        drop(inherited);
+        assert!(matches!(ProcessLock::acquire(&path), Err(LockError::InUse)));
+        drop(next);
+        assert!(ProcessLock::acquire(&path).is_ok());
     }
 
     #[test]

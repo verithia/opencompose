@@ -6,7 +6,11 @@
 //! Preview and add accept a path only when it is an audio file inside one of
 //! those folders, so the webview cannot name an arbitrary file.
 
-use std::collections::HashSet;
+use crate::process_lock::{LockError, ProcessLock};
+use crate::project_persist::{installed_file, try_open_regular, withdraw_if};
+use std::collections::{BTreeSet, HashSet};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +39,12 @@ pub const PROJECT_DIR: &str = "media/local-samples";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalSampleRefusal {
     NotFound,
+    SourceDenied,
+    SourceUnavailable,
+    SourceTimeout,
+    DestinationDenied,
+    DestinationUnavailable,
+    DestinationTimeout,
     OutsideFolders,
     NotAudio,
     TooLarge,
@@ -46,6 +56,12 @@ impl LocalSampleRefusal {
     pub fn code(self) -> &'static str {
         match self {
             Self::NotFound => "not_found",
+            Self::SourceDenied => "sample_source_denied",
+            Self::SourceUnavailable => "sample_source_unavailable",
+            Self::SourceTimeout => "sample_source_timeout",
+            Self::DestinationDenied => "project_media_denied",
+            Self::DestinationUnavailable => "project_media_unavailable",
+            Self::DestinationTimeout => "project_media_timeout",
             Self::OutsideFolders => "outside_folders",
             Self::NotAudio => "not_audio",
             Self::TooLarge => "too_large",
@@ -74,6 +90,39 @@ impl LocalSampleError {
         Self {
             refusal: None,
             message: message.into(),
+        }
+    }
+
+    // The same refusal reaches unattended callers. Keep OS details and
+    // filesystem paths local to the operation.
+    fn source(error: io::Error) -> Self {
+        use LocalSampleRefusal::*;
+        match error.kind() {
+            ErrorKind::NotFound => Self::refused(NotFound, "The sample was not found."),
+            ErrorKind::PermissionDenied => {
+                Self::refused(SourceDenied, "Access to the source sample was denied.")
+            }
+            ErrorKind::TimedOut => {
+                Self::refused(SourceTimeout, "Reading the source sample timed out.")
+            }
+            _ => Self::refused(SourceUnavailable, "Cannot read the source sample."),
+        }
+    }
+
+    fn destination(error: io::Error) -> Self {
+        use LocalSampleRefusal::*;
+        match error.kind() {
+            ErrorKind::PermissionDenied => Self::refused(
+                DestinationDenied,
+                "Access to the project media folder was denied.",
+            ),
+            ErrorKind::TimedOut => {
+                Self::refused(DestinationTimeout, "The project media folder timed out.")
+            }
+            _ => Self::refused(
+                DestinationUnavailable,
+                "Cannot use the project media folder.",
+            ),
         }
     }
 }
@@ -343,32 +392,42 @@ impl Catalogue {
 /// `roots`, which need not be canonical.
 pub fn resolve_in(roots: &[PathBuf], path: &str) -> Result<PathBuf, LocalSampleError> {
     let requested = Path::new(path);
-    let file = requested.canonicalize().map_err(|_| {
-        LocalSampleError::refused(
-            LocalSampleRefusal::NotFound,
-            format!("'{path}' is no longer on this computer."),
-        )
-    })?;
-    if !file.is_file() {
+    let file = requested.canonicalize().map_err(LocalSampleError::source)?;
+    if !file.metadata().map_err(LocalSampleError::source)?.is_file() {
         return Err(LocalSampleError::refused(
             LocalSampleRefusal::NotFound,
-            format!("'{path}' is not a file."),
+            "The sample is not a regular file.",
         ));
     }
     if !crate::local_content::is_sample_file(&file) {
         return Err(LocalSampleError::refused(
             LocalSampleRefusal::NotAudio,
-            format!("'{path}' is not a sample file."),
+            "The selected file is not a sample.",
         ));
     }
-    let inside = roots.iter().any(|root| {
-        root.canonicalize()
-            .is_ok_and(|root| file.starts_with(&root))
+    let mut unavailable = None;
+    let inside = roots.iter().any(|root| match root.canonicalize() {
+        Ok(root) => file.starts_with(root),
+        Err(error) => {
+            // An unrelated inaccessible library says nothing about this file.
+            if file.starts_with(root) || requested.starts_with(root) {
+                unavailable = Some(error);
+            }
+            false
+        }
     });
     if !inside {
+        if let Some(error) = unavailable {
+            return Err(LocalSampleError::source(error));
+        }
         return Err(LocalSampleError::refused(
             LocalSampleRefusal::OutsideFolders,
-            format!("'{path}' is not in a sound folder the app searches."),
+            "The selected file is outside the searched sound folders.",
+        ));
+    }
+    if pending_copy(&file) {
+        return Err(LocalSampleError::failed(
+            "This sample is still being added.",
         ));
     }
     Ok(file)
@@ -421,25 +480,115 @@ pub fn resolve(path: &str) -> Result<PathBuf, LocalSampleError> {
     resolve_in(&crate::local_content::sample_search_roots(), path)
 }
 
+// A placement can fail after the file is published, e.g. when switching
+// documents. Never reuse another in-flight placement's provisional bytes.
+// Each entry covers one generated destination in its canonical directory.
+// The mutex only protects set operations, never I/O or document publication.
+static PENDING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+#[derive(Debug)]
+struct Reservation {
+    key: PathBuf,
+    target: PathBuf,
+}
+
+impl Reservation {
+    fn key(path: &Path) -> PathBuf {
+        // Generated names can refer to the same target on case-insensitive
+        // volumes. Keep the canonical directory and fold only the filename.
+        path.with_file_name(
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase(),
+        )
+    }
+
+    fn acquire(target: PathBuf) -> Option<Self> {
+        let key = Self::key(&target);
+        let acquired = PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        if acquired {
+            Some(Self { key, target })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// A project-local source may itself be an uncommitted destination.
+fn pending_copy(canonical: &Path) -> bool {
+    let key = Reservation::key(canonical);
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
+
 /// A copy of a local sample inside a project folder. Dropping it before
 /// [`ProjectCopy::keep`] removes a file the copy created, so a refused
-/// placement leaves the media folder as it was.
+/// placement leaves the media folder as it was. Once kept, the document
+/// and its undo/redo history can reference the file for their full lifetime.
 #[derive(Debug)]
 pub struct ProjectCopy {
     pub path: PathBuf,
-    created: bool,
+    reservation: Option<Reservation>,
+    // Keep the handle returned by persist_noclobber (or used in the byte
+    // comparison) until publication. A path alone cannot prove ownership.
+    installed: File,
+    stamp: Option<(u64, std::time::SystemTime)>,
+    // Release only after Drop finishes withdrawing an unaccepted copy.
+    _directory: ProcessLock,
+}
+
+fn reserve_directory(path: &Path) -> Result<ProcessLock, LocalSampleError> {
+    crate::project_resources::reserve_sample_directory(path).map_err(|error| match error {
+        LockError::InUse => LocalSampleError::refused(
+            LocalSampleRefusal::DestinationUnavailable,
+            "Another operation is publishing project media. Try again.",
+        ),
+        LockError::Io(error) => LocalSampleError::destination(error),
+    })
+}
+
+fn stamp(file: &File) -> Option<(u64, std::time::SystemTime)> {
+    try_stamp(file).ok()
+}
+
+fn try_stamp(file: &File) -> io::Result<(u64, std::time::SystemTime)> {
+    let meta = file.metadata()?;
+    Ok((meta.len(), meta.modified()?))
 }
 
 impl ProjectCopy {
+    fn matches(&self, path: &Path) -> bool {
+        self.stamp.is_some()
+            && installed_file(path, &self.installed)
+                .as_ref()
+                .and_then(stamp)
+                == self.stamp
+    }
+
     pub fn keep(mut self) {
-        self.created = false;
+        self.reservation = None;
     }
 }
 
 impl Drop for ProjectCopy {
     fn drop(&mut self) {
-        if self.created {
-            let _ = std::fs::remove_file(&self.path);
+        if let Some(owned) = &self.reservation {
+            let _ = withdraw_if(&owned.target, |entry| self.matches(entry));
         }
     }
 }
@@ -475,30 +624,75 @@ fn safe_stem(source: &Path) -> String {
 
 /// Whether two files hold the same bytes, read in chunks so a large sample is
 /// never held in memory twice.
-fn same_bytes(left: &Path, right: &Path) -> bool {
-    use std::io::Read;
-    let size = |path: &Path| std::fs::metadata(path).map(|meta| meta.len()).ok();
-    if size(left).is_none() || size(left) != size(right) {
-        return false;
+fn equal_copy(left: &Path, mut right: &File) -> io::Result<bool> {
+    let mut left = try_open_regular(left)?;
+    let mut remaining = left.metadata()?.len();
+    if remaining > MAX_COPY_BYTES {
+        return Err(ErrorKind::InvalidData.into());
     }
-    let (Ok(mut left), Ok(mut right)) = (std::fs::File::open(left), std::fs::File::open(right))
-    else {
-        return false;
-    };
-    let mut left_chunk = vec![0u8; 64 * 1024];
-    let mut right_chunk = vec![0u8; 64 * 1024];
+    if remaining != right.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut a = vec![0; 64 * 1024];
+    let mut b = vec![0; a.len()];
+    while remaining > 0 {
+        let len = remaining.min(a.len() as u64) as usize;
+        left.read_exact(&mut a[..len])?;
+        right.read_exact(&mut b[..len])?;
+        if a[..len] != b[..len] {
+            return Ok(false);
+        }
+        remaining -= len as u64;
+    }
+    Ok(right.metadata()?.len() == left.metadata()?.len())
+}
+
+/// Require an existing project. Verify each parent before creating its next
+/// child so a missing mount or a redirected media folder cannot receive it.
+fn media_directory(root: &Path) -> io::Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let mut directory = root.clone();
+    for part in Path::new(PROJECT_DIR) {
+        let child = directory.join(part);
+        match child.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if let Err(error) = std::fs::create_dir(&child)
+                    && error.kind() != ErrorKind::AlreadyExists
+                {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        directory = child.canonicalize()?;
+        if !directory.starts_with(&root) || !directory.metadata()?.is_dir() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+    }
+    Ok(directory)
+}
+
+/// A failed read and a failed destination write need different recovery.
+fn stage_bytes(source: impl Read, destination: &mut impl Write) -> Result<(), LocalSampleError> {
+    let mut source = source.take(MAX_COPY_BYTES + 1);
+    let mut block = vec![0; 64 * 1024];
     loop {
-        let Ok(read) = left.read(&mut left_chunk) else {
-            return false;
+        let count = match source.read(&mut block) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(LocalSampleError::source(error)),
         };
-        if read == 0 {
-            return true;
+        if source.limit() == 0 {
+            return Err(LocalSampleError::refused(
+                LocalSampleRefusal::TooLarge,
+                "The sample exceeds the project copy limit.",
+            ));
         }
-        if right.read_exact(&mut right_chunk[..read]).is_err()
-            || left_chunk[..read] != right_chunk[..read]
-        {
-            return false;
-        }
+        destination
+            .write_all(&block[..count])
+            .map_err(LocalSampleError::destination)?;
     }
 }
 
@@ -510,36 +704,24 @@ pub fn copy_into_project(
     source: &Path,
     project_root: &Path,
 ) -> Result<ProjectCopy, LocalSampleError> {
-    let bytes = std::fs::metadata(source)
-        .map_err(|error| {
-            LocalSampleError::failed(format!("Cannot read '{}': {error}", source.display()))
-        })?
-        .len();
-    if bytes > MAX_COPY_BYTES {
+    copy_with(source, project_root, equal_copy)
+}
+
+fn copy_with(
+    source: &Path,
+    project_root: &Path,
+    compare: impl Fn(&Path, &File) -> io::Result<bool>,
+) -> Result<ProjectCopy, LocalSampleError> {
+    let input = try_open_regular(source).map_err(LocalSampleError::source)?;
+    if input.metadata().map_err(LocalSampleError::source)?.len() > MAX_COPY_BYTES {
         return Err(LocalSampleError::refused(
             LocalSampleRefusal::TooLarge,
-            format!(
-                "'{}' is larger than {} MiB.",
-                source.display(),
-                MAX_COPY_BYTES / (1024 * 1024)
-            ),
+            "The sample exceeds the project copy limit.",
         ));
     }
     let directory = project_root.join(PROJECT_DIR);
-    std::fs::create_dir_all(&directory).map_err(|error| {
-        LocalSampleError::failed(format!("Cannot create the project media folder: {error}"))
-    })?;
-    let canonical_root = project_root.canonicalize().map_err(|error| {
-        LocalSampleError::failed(format!("Cannot resolve the project folder: {error}"))
-    })?;
-    let canonical_directory = directory.canonicalize().map_err(|error| {
-        LocalSampleError::failed(format!("Cannot resolve the project media folder: {error}"))
-    })?;
-    if !canonical_directory.starts_with(&canonical_root) {
-        return Err(LocalSampleError::failed(
-            "The project media folder resolves outside the project folder.",
-        ));
-    }
+    let canonical_directory =
+        media_directory(project_root).map_err(LocalSampleError::destination)?;
     let stem = safe_stem(source);
     let extension = source
         .extension()
@@ -548,68 +730,78 @@ pub fn copy_into_project(
     let mut staged = tempfile::Builder::new()
         .prefix(".local-sample-")
         .tempfile_in(&canonical_directory)
-        .map_err(|error| LocalSampleError::failed(format!("Cannot stage the sample: {error}")))?;
-    let mut input = std::fs::File::open(source).map_err(|error| {
-        LocalSampleError::failed(format!("Cannot read '{}': {error}", source.display()))
-    })?;
-    let copied = std::io::copy(
-        &mut std::io::Read::take(&mut input, MAX_COPY_BYTES + 1),
-        staged.as_file_mut(),
-    )
-    .map_err(|error| {
-        LocalSampleError::failed(format!("Cannot copy '{}': {error}", source.display()))
-    })?;
-    if copied > MAX_COPY_BYTES {
-        return Err(LocalSampleError::refused(
-            LocalSampleRefusal::TooLarge,
-            format!(
-                "'{}' grew past the copy limit while it was read.",
-                source.display()
-            ),
-        ));
-    }
+        .map_err(LocalSampleError::destination)?;
+    stage_bytes(input, staged.as_file_mut())?;
+    // Only published names participate. A private temporary copy can be slow.
+    let guard = reserve_directory(&canonical_directory)?;
     for index in 1..=1_000 {
         let name = if index == 1 {
             format!("{stem}.{extension}")
         } else {
             format!("{stem}-{index}.{extension}")
         };
-        let target = canonical_directory.join(&name);
-        if target.symlink_metadata().is_ok() {
-            if same_bytes(staged.path(), &target) {
-                return Ok(ProjectCopy {
-                    path: directory.join(&name),
-                    created: false,
-                });
-            }
+        let Some(reservation) = Reservation::acquire(canonical_directory.join(&name)) else {
             continue;
+        };
+        let target = &reservation.target;
+        match target.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => {
+                // Treat an unreadable existing copy as unknown, never as a
+                // content mismatch that authorizes a second numbered copy.
+                let installed = try_open_regular(target).map_err(LocalSampleError::destination)?;
+                let before = try_stamp(&installed).map_err(LocalSampleError::destination)?;
+                let matches =
+                    compare(staged.path(), &installed).map_err(LocalSampleError::destination)?;
+                if try_stamp(&installed).map_err(LocalSampleError::destination)? != before {
+                    return Err(LocalSampleError::refused(
+                        LocalSampleRefusal::DestinationUnavailable,
+                        "The project sample changed during comparison.",
+                    ));
+                }
+                if matches {
+                    return Ok(ProjectCopy {
+                        _directory: guard,
+                        path: directory.join(&name),
+                        reservation: None,
+                        stamp: Some(before),
+                        installed,
+                    });
+                }
+                continue;
+            }
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(LocalSampleError::destination(error)),
         }
-        match staged.persist_noclobber(&target) {
-            Ok(_) => {
+        match staged.persist_noclobber(target) {
+            Ok(installed) => {
                 return Ok(ProjectCopy {
+                    _directory: guard,
                     path: directory.join(&name),
-                    created: true,
+                    reservation: Some(reservation),
+                    stamp: stamp(&installed),
+                    installed,
                 });
             }
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 staged = error.file;
             }
-            Err(error) => {
-                return Err(LocalSampleError::failed(format!(
-                    "Cannot publish the sample copy: {}",
-                    error.error
-                )));
-            }
+            Err(error) => return Err(LocalSampleError::destination(error.error)),
         }
     }
-    Err(LocalSampleError::failed(format!(
-        "Every name for '{stem}' is taken in the project media folder."
-    )))
+    Err(LocalSampleError::refused(
+        LocalSampleRefusal::DestinationUnavailable,
+        "No available sample name remains in the project media folder.",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn same_bytes(left: &Path, right: &Path) -> bool {
+        try_open_regular(right).is_ok_and(|file| equal_copy(left, &file).unwrap())
+    }
 
     fn wav(path: &Path, seconds: f64) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -824,6 +1016,137 @@ mod tests {
         assert!(!same_bytes(&a, &c));
         assert!(!same_bytes(&a, &d));
         assert!(!same_bytes(&a, &dir.path().join("missing")));
+    }
+
+    #[test]
+    fn sample_access_reports_read_and_write_errors_without_echoing_paths() {
+        struct Refuse(ErrorKind);
+        impl Read for Refuse {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "private source path"))
+            }
+        }
+        impl Write for Refuse {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "private destination path"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for (kind, source, destination) in [
+            (
+                ErrorKind::PermissionDenied,
+                "sample_source_denied",
+                "project_media_denied",
+            ),
+            (
+                ErrorKind::NotFound,
+                "not_found",
+                "project_media_unavailable",
+            ),
+            (
+                ErrorKind::TimedOut,
+                "sample_source_timeout",
+                "project_media_timeout",
+            ),
+            (
+                ErrorKind::Other,
+                "sample_source_unavailable",
+                "project_media_unavailable",
+            ),
+        ] {
+            let read = stage_bytes(Refuse(kind), &mut Vec::new()).unwrap_err();
+            let write = stage_bytes(&b"sample"[..], &mut Refuse(kind)).unwrap_err();
+            assert_eq!(read.refusal.unwrap().code(), source);
+            assert_eq!(write.refusal.unwrap().code(), destination);
+            assert!(!read.message.contains("private") && !write.message.contains("private"));
+        }
+    }
+
+    #[test]
+    fn sample_access_refuses_an_uncertain_comparison_and_reuses_on_retry() {
+        let library = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let source = library.path().join("kick.wav");
+        wav(&source, 0.1);
+        let first = copy_into_project(&source, project.path()).unwrap();
+        let saved = first.path.clone();
+        first.keep();
+
+        let denied = copy_with(&source, project.path(), |_, _| {
+            Err(ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+        assert_eq!(denied.refusal, Some(LocalSampleRefusal::DestinationDenied));
+        assert!(same_bytes(&source, &saved));
+        assert_eq!(
+            std::fs::read_dir(saved.parent().unwrap()).unwrap().count(),
+            1
+        );
+        assert!(!pending_copy(&saved.canonicalize().unwrap()));
+        let retry = copy_into_project(&source, project.path()).unwrap();
+        assert_eq!(retry.path, saved);
+        drop(retry);
+        assert!(saved.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sample_access_checks_the_media_parent_before_creating_children() {
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let source = elsewhere.path().join("sample.wav");
+        wav(&source, 0.1);
+        std::os::unix::fs::symlink(elsewhere.path(), project.path().join("media")).unwrap();
+        let error = copy_into_project(&source, project.path()).unwrap_err();
+        assert_eq!(
+            error.refusal,
+            Some(LocalSampleRefusal::DestinationUnavailable)
+        );
+        assert!(!elsewhere.path().join("local-samples").exists());
+    }
+
+    #[test]
+    fn rollback_preserves_an_in_place_edit() {
+        let library = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let source = library.path().join("Kick.wav");
+        wav(&source, 0.1);
+        let copy = copy_into_project(&source, project.path()).unwrap();
+        assert!(copy.matches(&copy.path));
+        let target = copy.path.clone();
+        std::fs::write(&target, b"edited").unwrap();
+        assert!(!copy.matches(&copy.path));
+        drop(copy);
+        assert_eq!(std::fs::read(target).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn a_concurrent_consumer_never_inherits_an_uncommitted_copy() {
+        let library = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let source = library.path().join("Kick.wav");
+        wav(&source, 0.1);
+        let first = copy_into_project(&source, project.path()).unwrap();
+        let provisional = first.path.canonicalize().unwrap();
+        assert!(pending_copy(&provisional));
+        assert!(resolve_in(&[project.path().into()], provisional.to_str().unwrap()).is_err());
+        let second = std::thread::scope(|scope| {
+            scope
+                .spawn(|| copy_into_project(&source, project.path()).unwrap())
+                .join()
+                .unwrap()
+        });
+        let retained = second.path.canonicalize().unwrap();
+        assert_ne!(retained, provisional);
+        assert!(pending_copy(&provisional));
+        second.keep();
+        drop(first);
+        assert!(!provisional.exists());
+        assert!(!pending_copy(&provisional));
+        assert!(!pending_copy(&retained));
+        assert!(same_bytes(&source, &retained));
     }
 
     #[test]
