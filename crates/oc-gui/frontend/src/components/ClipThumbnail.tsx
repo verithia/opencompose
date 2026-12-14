@@ -40,7 +40,36 @@ const quarters = (q?: Fraction) => q?.den ? q.num / q.den : 1;
 const fixedStep = (step?: Step) => step && step !== "Follow" ? quarters(step.Fixed) : undefined;
 
 type Mark = { x: number; end: number; pitch?: number; pad?: number };
-type Stroke = { d: string; color: string };
+type Stroke = { d: string; color: string; unison?: boolean };
+type Edge = { at: number; part: number; delta: number };
+
+// Count parts, not events: a held note and a retrigger on the same instrument
+// do not make a unison. Merge all shared spans into one dashed overlay, even
+// if a third part joins or one instrument plays several notes at once.
+function unisonPath(edges: Map<number, Edge[]>, mark: (note: Mark) => string) {
+  let path = "";
+  for (const [pitch, line] of edges) {
+    if (line.length < 4) continue;
+    const active = new Map<number, number>();
+    let start: number | undefined;
+    line.sort((a, b) => a.at - b.at);
+    for (let i = 0; i < line.length; i++) {
+      const { at, part, delta } = line[i];
+      const count = (active.get(part) ?? 0) + delta;
+      if (count) active.set(part, count);
+      else active.delete(part);
+      // Resolve all changes at the same instant together. Touching endpoints
+      // alone never count, and a handoff cannot split a continuous unison.
+      if (line[i + 1]?.at === at) continue;
+      if (active.size > 1) start ??= at;
+      else if (start !== undefined) {
+        path += mark({ x: start, end: at, pitch });
+        start = undefined;
+      }
+    }
+  }
+  return path;
+}
 
 function notePaths(data: Instrument, props: Props, span: number): Stroke[] {
   const step = fixedStep(data.step);
@@ -86,17 +115,30 @@ function notePaths(data: Instrument, props: Props, span: number): Stroke[] {
   // Allocate sparse parts first, then spread the remaining budget over dense
   // parts. Draw sparse parts last so a sustained backing chord cannot hide them.
   let remaining = 512;
+  // Only compare marks that survive sampling. Keep the existing one-mark
+  // minimum for oversized ensembles without growing the overlay's work.
+  const edges = parts.length > 1 && parts.length <= remaining ? new Map<number, Edge[]>() : undefined;
   parts.sort((a, b) => a.notes.length - b.notes.length);
-  return parts.map(({ notes, index }, i) => {
+  const strokes: Stroke[] = parts.map(({ notes, index }, i) => {
     const count = Math.min(notes.length, Math.max(1, Math.floor(remaining / (parts.length - i))));
     remaining -= count;
-    const paths = Array.from({ length: count }, (_, j) =>
-      mark(notes[Math.round(j * (notes.length - 1) / Math.max(1, count - 1))]));
+    const paths = Array.from({ length: count }, (_, j) => {
+      const note = notes[Math.round(j * (notes.length - 1) / Math.max(1, count - 1))];
+      if (edges && note.pitch !== undefined) {
+        let line = edges.get(note.pitch);
+        if (!line) edges.set(note.pitch, line = []);
+        line.push({ at: note.x, part: index, delta: 1 }, { at: note.end, part: index, delta: -1 });
+      }
+      return mark(note);
+    });
     const hue = (index * 137 + 196) % 360;
     const color = data.instruments!.length === 1 ? "currentColor"
       : `color-mix(in srgb, currentColor 61%, hsl(${hue} 80% 60%))`;
     return { d: paths.join(""), color };
   }).reverse();
+  const shared = edges && unisonPath(edges, mark);
+  if (shared) strokes.push({ d: shared, color: "var(--bg-primary, currentColor)", unison: true });
+  return strokes;
 }
 
 function automationPath(data: Automation, props: Props, span: number) {
@@ -239,7 +281,9 @@ export function ClipThumbnail(props: Props) {
   const ink = () => <For each={strokes()}>{stroke =>
     <path d={stroke.d} fill={props.kind === "sample" ? "currentColor" : "none"}
       stroke={props.kind === "sample" ? "none" : stroke.color}
-      stroke-width={props.kind === "notes" ? 2 : 1.35} stroke-linecap="round" stroke-linejoin="round"
+      stroke-width={stroke.unison ? 1 : props.kind === "notes" ? 2 : 1.35}
+      stroke-dasharray={stroke.unison ? "2 2" : undefined}
+      stroke-linecap={stroke.unison ? "butt" : "round"} stroke-linejoin="round"
       vector-effect="non-scaling-stroke" />}</For>;
   return (
     <svg aria-hidden="true" width="100%" height="100%" style={{ display: "block", "pointer-events": "none", overflow: "hidden" }}
