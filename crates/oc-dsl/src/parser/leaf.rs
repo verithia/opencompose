@@ -6,6 +6,18 @@ fn complete(rule: Rule, text: &str) -> Option<Pair<'_>> {
     (pair.as_str() == text).then_some(pair)
 }
 
+pub(crate) fn automation_mapping(text: &str) -> Option<AutomationValueMapping> {
+    let pair = complete(Rule::automation_value_mapping, text)?;
+    // The clip grammar refuses repeated attributes even when their values agree.
+    let mut seen = HashSet::new();
+    for field in pair.clone().into_inner() {
+        if !seen.insert(field.as_rule()) {
+            return None;
+        }
+    }
+    Some(parse_automation_mapping(pair))
+}
+
 pub(crate) fn key(text: &str) -> Option<KeySignature> {
     complete(Rule::key_signature, text).map(parse_key_signature)
 }

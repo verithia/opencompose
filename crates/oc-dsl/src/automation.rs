@@ -9,6 +9,7 @@ use crate::ast::{
 };
 use crate::timing::ProjectClock;
 mod compact;
+pub(crate) use compact::mapped_input_bounds;
 pub use compact::{
     PreparedMapping, authored_mapped_bounds, exponential_shape, map_value, segment_shape,
     track_uses_builtin_synth, validate_encoded_parameter_curve, validate_mapped_bounds,

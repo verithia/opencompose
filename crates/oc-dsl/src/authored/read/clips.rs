@@ -178,7 +178,7 @@ impl Reader {
                 || text.starts_with("harmony:")
                 || text.starts_with("gain_envelope:")
                 || text.starts_with("warp:")
-                || !text.contains(':') && text != "hold"
+                || !text.contains(':') && text != "hold" && !text.starts_with("mapping(")
             {
                 rows.push(child);
             } else {

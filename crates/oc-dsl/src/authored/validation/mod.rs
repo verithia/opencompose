@@ -285,6 +285,8 @@ pub enum FindingKind {
     },
     #[error("unresolved control or automation target '{target}'")]
     UnknownTarget { target: Address },
+    #[error("invalid automation mapping: {reason}")]
+    InvalidMapping { reason: String },
     #[error("invalid {domain:?} value on {subject:?}")]
     InvalidValue {
         domain: ValueDomain,
@@ -418,6 +420,11 @@ impl Finding {
                 "authored.unknown_target",
                 Automation,
                 "Select one existing parameter, output or send.",
+            ),
+            InvalidMapping { .. } => (
+                "authored.invalid_mapping",
+                Automation,
+                "Use bare numeric inputs and map them into the range of a continuous effect parameter.",
             ),
             InvalidValue { domain, .. } => ("authored.invalid_value", Automation, domain.hint()),
             DuplicateParameter { .. } => (

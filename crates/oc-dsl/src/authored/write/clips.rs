@@ -77,6 +77,9 @@ pub(super) fn clip(
             }
             f.opt("amount", a.amount.as_ref().map(|v| value(lengths, v)));
             f.flag("hold", a.hold);
+            if let Some(mapping) = &a.value_mapping {
+                f.0.push(serializer::format_automation_mapping(mapping));
+            }
             f.finish_header(out)?;
             for point in &a.points {
                 let mut f = Props::default();

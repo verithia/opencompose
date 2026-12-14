@@ -19,6 +19,27 @@
   clip: brighten [1:1 - 2:1]
 ```
 
+## 把数值输入映射到效果器参数 {#map-numeric-inputs-to-effect-parameters}
+
+在包络上写 `mapping(...)`，可将原始控制信号转换为连续效果器参数使用的单位。以下示例控制增益倍数。点上的曲线决定淡入的快慢，映射则决定增益如何响应输入。
+
+```ocp
+@bus aux
+  effects:
+    - amp | gain: factor=1
+@clip fade | automation: bus(aux).fx(amp).factor, mapping(exponential, curvature=2, scale=1.5)
+  @0 0 curve=exponential curvature=3
+  @3q 0.75
+@track row
+  clip: fade [0q - 3q]
+```
+
+1. 每个输入点都写不带单位的数字。先按点上的曲线插值得到 `x`。
+2. 如果指定了 `input_quantization_steps=N`，则取 `z = floor(x * N) / N`。否则取 `z = x`。N 必须是 1 到 1,000,000 之间的整数。
+3. 线性映射的输出是 `offset + scale * z`。指数映射将式中的 z 换成 `expm1(k * z) / expm1(k)`，其中 k 是映射的曲率。曲率为零时按线性映射计算。`scale` 默认为 1，`offset` 默认为 0。
+
+例如，`mapping(linear, scale=19980, offset=20, input_quantization_steps=8)` 将 0 到 1 的输入映射到 20 至 20,000 Hz，分为八个等宽区间。所有输出都必须在参数允许的范围内。可选取总线、主输出或乐器主输出上的内置连续参数或效果器插槽的湿声比例。映射包络不接受带单位的点、贝塞尔手柄、离散参数、推子、外部插件参数编号或辅助输出。LFO 和录制通道不支持此映射。
+
 ## 时间点与归属
 
 曲线属性影响从该点出发的线段。例如 `curve=exponential curvature=-3` 会改变过渡快慢。使用 `step: follow` 时每个点都要指定时间。使用固定步长时，下一个隐式点前进一个步长。末点决定推算长度，不再多加一步。若只有零时刻的点，须给出正的 `length:`。
