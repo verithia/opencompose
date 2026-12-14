@@ -1,22 +1,58 @@
 //! Bounded, fail-closed collection of project-relative resources for Save As.
 //! Plugin binaries and opaque plugin-internal external libraries are not collected.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use oc_dsl::ast::Project;
 use oc_dsl::media::{self, MediaDeclaration, MediaKind};
 
+mod staged_resource;
+use staged_resource::Created;
+
 /// Per-file and per-project bounds, checked before anything is written.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FILES: usize = 1024;
+// Reading references in a plain save must not incur the file-copy limit.
+const EXACT_REFERENCE_LIMIT: usize = 32;
+
+// A collecting writer takes shared intent on each group it touches. A reader
+// with too many direct references takes the corresponding exclusive intents.
+// Grouping a short lexical prefix keeps nearby directories together. Never
+// inspect a referenced path just to calculate its reservation.
+fn intent_group(path: &Path) -> char {
+    let prefix: PathBuf = path.components().take(6).collect();
+    let key = crate::project_data::canonical_key(&prefix);
+    char::from(key.as_bytes()[0])
+}
+
+#[derive(Debug, Default)]
+struct References {
+    parents: BTreeSet<PathBuf>,
+    groups: BTreeSet<char>,
+}
+
+impl References {
+    fn insert(&mut self, root: &Path, parent: PathBuf) {
+        if self.groups.is_empty() {
+            self.parents.insert(parent);
+            if self.parents.len() > EXACT_REFERENCE_LIMIT {
+                for parent in std::mem::take(&mut self.parents) {
+                    self.groups.insert(intent_group(&root.join(parent)));
+                }
+            }
+        } else {
+            self.groups.insert(intent_group(&root.join(parent)));
+        }
+    }
+}
 
 /// Files a Save As copied, and what it left in the source directory.
 #[derive(Debug, Default)]
 pub struct Collected {
     /// Newly created files, removed again if publishing the DSL fails.
-    pub created: Vec<PathBuf>,
+    created: Vec<Created>,
     /// Resources that stayed behind, one line each, with the reason.
     pub warnings: Vec<String>,
 }
@@ -131,34 +167,32 @@ pub(crate) fn save_clips(
         return Err("Refusing to save through a project symlink".into());
     }
     let (destination, mut collection) = collection_roots(old, new)?;
-    if collection.root != destination {
-        for clip in project.definitions() {
-            if let ClipContent::Sample(sample) = &clip.content {
-                collection.add(Path::new(&sample.sample), &clip.name)?;
-            }
+    for clip in project.definitions() {
+        if let ClipContent::Sample(sample) = &clip.content {
+            collection.add(Path::new(&sample.sample), &clip.name)?;
         }
-        for preset in &project.presets {
-            match &preset.source {
-                PresetSource::Kit { layers, .. } => {
-                    for layer in layers {
-                        collection.add(Path::new(&layer.sample), &preset.name)?;
-                    }
+    }
+    for preset in &project.presets {
+        match &preset.source {
+            PresetSource::Kit { layers, .. } => {
+                for layer in layers {
+                    collection.add(Path::new(&layer.sample), &preset.name)?;
                 }
-                PresetSource::Device {
-                    file: Some(file), ..
-                } => collection.add(Path::new(file), &preset.name)?,
-                _ => {}
             }
-            if let Some(oc_dsl::ast::CreateFrom::File(path)) = &preset.create_from {
-                collection.add(Path::new(path), &preset.name)?;
-            }
-            if let Some(path) = &preset.state {
-                collection.add(Path::new(path), &preset.name)?;
-            }
+            PresetSource::Device {
+                file: Some(file), ..
+            } => collection.add(Path::new(file), &preset.name)?,
+            _ => {}
         }
-        for declaration in oc_dsl::media::authored_parameter_media(project) {
-            collection.declare(&declaration)?;
+        if let Some(oc_dsl::ast::CreateFrom::File(path)) = &preset.create_from {
+            collection.add(Path::new(path), &preset.name)?;
         }
+        if let Some(path) = &preset.state {
+            collection.add(Path::new(path), &preset.name)?;
+        }
+    }
+    for declaration in oc_dsl::media::authored_parameter_media(project) {
+        collection.declare(&declaration)?;
     }
     stage_text(collection, &destination, new, source)?.publish()
 }
@@ -168,12 +202,13 @@ pub(crate) fn save_clips(
 // Keep each reservation through rollback, including partial staging.
 struct ResourceLocks {
     files: Vec<std::fs::File>,
+    intents: Vec<std::fs::File>,
 }
 
 #[cfg(unix)]
 impl Drop for ResourceLocks {
     fn drop(&mut self) {
-        for file in &self.files {
+        for file in self.files.iter().chain(&self.intents) {
             if let Err(error) = crate::private_fs::unlock(file) {
                 log::warn!("Could not release the staged media lock: {error}");
             }
@@ -204,9 +239,9 @@ impl StagedFile {
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        if let Some(collected) = &self.collected {
+        if let Some(collected) = self.collected.take() {
             let _ = std::fs::remove_file(&self.temporary);
-            rollback(&collected.created);
+            rollback(collected.created);
         }
     }
 }
@@ -251,14 +286,49 @@ fn stage_text_in(
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
     }
     crate::private_fs::ensure_dir(&locks).map_err(|e| e.to_string())?;
-    // A nested project can refer to the same sample through a shorter
-    // relative path. Reserve each directory that receives media as well.
-    let mut directories =
-        std::collections::BTreeSet::from([crate::project_data::path_key(destination)]);
-    for path in collection.files.keys() {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            directories.insert(crate::project_data::path_key(&destination.join(parent)));
+    // A collector can overlap a nested project at any intermediate
+    // directory. An in-place save can also refer down into a collector.
+    let mut directories = BTreeSet::from([crate::project_data::path_key(destination)]);
+    let mut intents = BTreeSet::new();
+    if let Some(references) = &collection.in_place {
+        // The destination is already canonical. Do not open, stat or
+        // resolve any declared media during a plain save.
+        intents.extend(references.groups.iter().copied());
+        for parent in &references.parents {
+            directories.insert(crate::project_data::canonical_key(
+                &destination.join(parent),
+            ));
         }
+    }
+    let intent_mode = if intents.is_empty() {
+        LockMode::Shared
+    } else {
+        LockMode::Exclusive
+    };
+    if !collection.files.is_empty() {
+        intents.insert(intent_group(destination));
+    }
+    let mut receiving = BTreeSet::new();
+    for path in collection.files.keys() {
+        for parent in path.ancestors().skip(1) {
+            if parent.as_os_str().is_empty() || !receiving.insert(parent) {
+                break;
+            }
+            if receiving.len() > MAX_FILES {
+                return Err("Too many resource directories to reserve".into());
+            }
+        }
+    }
+    for parent in receiving {
+        let path = destination.join(parent);
+        if path
+            .symlink_metadata()
+            .is_ok_and(|entry| entry.file_type().is_symlink())
+        {
+            return Err("Save destination contains a symlink".into());
+        }
+        directories.insert(crate::project_data::path_key(&path));
+        intents.insert(intent_group(&path));
     }
     let mode = if collection.files.is_empty() {
         LockMode::Shared
@@ -267,7 +337,17 @@ fn stage_text_in(
     };
     let mut resource_locks = ResourceLocks {
         files: Vec::with_capacity(directories.len()),
+        intents: Vec::with_capacity(intents.len()),
     };
+    for group in intents {
+        let guard = crate::private_fs::lock(
+            &locks.join(format!("resources-intent-{group}.lock")),
+            intent_mode,
+            LockWait::NoWait,
+        )
+        .map_err(|e| e.to_string())?;
+        resource_locks.intents.push(guard);
+    }
     for key in directories {
         let guard = crate::private_fs::lock(
             &locks.join(format!("resources-{key}.lock")),
@@ -277,13 +357,13 @@ fn stage_text_in(
         .map_err(|e| e.to_string())?;
         resource_locks.files.push(guard);
     }
-    let collected = publish_collection(collection, destination, new)?;
+    let mut collected = publish_collection(collection, destination, new)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
         .map_err(|error| {
-            rollback(&collected.created);
+            rollback(std::mem::take(&mut collected.created));
             error.to_string()
         })?;
     let staged = StagedFile {
@@ -327,6 +407,7 @@ fn is_sfz(path: &Path) -> bool {
 struct Collection {
     root: PathBuf,
     files: BTreeMap<PathBuf, Vec<u8>>,
+    in_place: Option<References>,
     warnings: Vec<String>,
 }
 
@@ -335,6 +416,7 @@ impl Collection {
         Self {
             root: root.to_path_buf(),
             files: BTreeMap::new(),
+            in_place: None,
             warnings: Vec::new(),
         }
     }
@@ -343,10 +425,38 @@ impl Collection {
         self.files.values().map(Vec::len).sum()
     }
 
+    // Plain saves preserve missing or nonportable references. Only
+    // reserve the containing directories of confined relative declarations.
+    fn reserve_reference(&mut self, path: &Path, directory: bool) -> bool {
+        let Some(parents) = &mut self.in_place else {
+            return false;
+        };
+        let parent = if directory {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new(""))
+        };
+        let mut normalized = PathBuf::new();
+        for component in parent.components() {
+            match component {
+                Component::Normal(name) => normalized.push(name),
+                Component::CurDir => {}
+                _ => return true,
+            }
+        }
+        if !normalized.as_os_str().is_empty() {
+            parents.insert(&self.root, normalized);
+        }
+        true
+    }
+
     /// Collect one declaration, dispatching on how the engine reads it.
     fn declare(&mut self, declaration: &MediaDeclaration) -> Result<(), String> {
         let path = PathBuf::from(&declaration.path);
         let kind = declaration.kind;
+        if self.reserve_reference(&path, matches!(kind, MediaKind::Directory)) {
+            return Ok(());
+        }
         if declaration.optional && !self.present(&path) {
             self.warnings.push(format!(
                 "{}: optional sample '{}' is not on disk, so it is not copied",
@@ -413,6 +523,9 @@ impl Collection {
     }
 
     fn add(&mut self, path: &Path, owner: &str) -> Result<(), String> {
+        if self.reserve_reference(path, false) {
+            return Ok(());
+        }
         // Absolute references retain their meaning; they are not advertised as portable.
         if path.is_absolute() {
             if !path.is_file() {
@@ -664,10 +777,8 @@ fn prepare_collection(
     new: &Path,
 ) -> Result<(PathBuf, Collection), String> {
     let (destination, mut collection) = collection_roots(old, new)?;
-    if collection.root != destination {
-        for declaration in media::declarations(project) {
-            collection.declare(&declaration)?;
-        }
+    for declaration in media::declarations(project) {
+        collection.declare(&declaration)?;
     }
     Ok((destination, collection))
 }
@@ -685,7 +796,11 @@ fn collection_roots(old: Option<&Path>, new: &Path) -> Result<(PathBuf, Collecti
         .unwrap_or(Path::new("."))
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    Ok((destination, Collection::new(&source)))
+    let mut collection = Collection::new(&source);
+    if source == destination {
+        collection.in_place = Some(References::default());
+    }
+    Ok((destination, collection))
 }
 
 fn publish_collection(
@@ -726,28 +841,25 @@ fn publish_collection(
                 continue;
             }
             std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map_err(|e| e.to_string())?;
-            created.push(target);
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|e| e.to_string())?;
+            // Keep small saves free of helper names. For larger collections
+            // prefer temporary links over one live handle per copied sample.
+            let prefer_link = created.len() >= 16;
+            created.push(Created::install(target, &bytes, prefer_link).map_err(|e| e.to_string())?);
         }
         Ok(())
     })();
     if let Err(error) = result {
-        rollback(&created);
+        rollback(created);
         return Err(error);
     }
     Ok(Collected { created, warnings })
 }
 
-pub fn rollback(files: &[PathBuf]) {
-    for path in files {
-        let _ = std::fs::remove_file(path);
+fn rollback(mut files: Vec<Created>) {
+    // Drop each pin immediately. The next withdrawal may need to reopen
+    // its helper and park the public entry under descriptor pressure.
+    while let Some(file) = files.pop() {
+        file.rollback();
     }
 }
 
@@ -967,7 +1079,7 @@ mod tests {
             std::fs::read(f.new_dir().join("regions/sample.wav")).unwrap(),
             b"audio"
         );
-        rollback(&collected.created);
+        rollback(collected.created);
         assert!(!f.new_dir().join("regions/sample.wav").exists());
         assert!(f.old().join("regions/sample.wav").exists());
     }
@@ -1277,6 +1389,198 @@ mod tests {
     }
 
     #[test]
+    fn staged_rollback_keeps_replacements_and_in_place_edits() {
+        for replace in [false, true] {
+            let f = Fixture::new();
+            std::fs::create_dir(f.old().join("media")).unwrap();
+            write_sample(&f.old().join("media/kick.wav"));
+            write_sample(&f.old().join("media/snare.wav"));
+            let project = oc_dsl::parse(KIT_SOURCE).unwrap();
+            let staged =
+                stage_score(&project, KIT_SOURCE, Some(&f.source()), &f.target(), None).unwrap();
+            let dir = f.new_dir().join("media");
+            let kick = dir.join("kick.wav");
+            let modified = kick.metadata().unwrap().modified().unwrap();
+            let mut expected = std::fs::read(&kick).unwrap();
+            if replace {
+                // Even identical bytes and timestamps don't transfer ownership.
+                std::fs::rename(&kick, f.new_dir().join("previous.wav")).unwrap();
+            } else {
+                expected[0] ^= 1;
+            }
+            std::fs::write(&kick, &expected).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&kick)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            if replace {
+                drop(staged);
+            } else {
+                std::fs::create_dir(f.target()).unwrap();
+                assert!(staged.file.publish().is_err());
+                std::fs::remove_dir(f.target()).unwrap();
+            }
+            assert_eq!(std::fs::read(&kick).unwrap(), expected);
+            assert!(!dir.join("snare.wav").exists());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_file(&kick).unwrap();
+            save(&project, KIT_SOURCE, Some(&f.source()), &f.target()).unwrap();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_rollback_does_not_follow_a_replaced_directory_or_file() {
+        use std::os::unix::fs::symlink;
+        for parent in [true, false] {
+            let f = Fixture::new();
+            std::fs::create_dir(f.old().join("media")).unwrap();
+            write_sample(&f.old().join("media/kick.wav"));
+            write_sample(&f.old().join("media/snare.wav"));
+            let project = oc_dsl::parse(KIT_SOURCE).unwrap();
+            let staged =
+                stage_score(&project, KIT_SOURCE, Some(&f.source()), &f.target(), None).unwrap();
+            let media = f.new_dir().join("media");
+            let path = if parent {
+                media.clone()
+            } else {
+                media.join("kick.wav")
+            };
+            let moved = f.new_dir().join("moved");
+            std::fs::rename(&path, &moved).unwrap();
+            // The new symlink leads back to exactly the installed file.
+            symlink(&moved, &path).unwrap();
+            drop(staged);
+            assert!(path.is_symlink());
+            assert!(media.join("kick.wav").is_file());
+        }
+    }
+
+    #[test]
+    fn plain_saves_reserve_only_direct_relative_parents_and_keep_missing_paths() {
+        let f = Fixture::new();
+        let text = KIT_SOURCE.replace("media/", "media/sub/");
+        let kit = oc_dsl::parse(&text).unwrap();
+        let path = f.target();
+        let plain = || {
+            stage_score(&kit, &text, Some(&path), &path, None)
+                .unwrap()
+                .file
+        };
+        let first = plain();
+        let second = plain();
+        assert_eq!(first._resource_locks.files.len(), 2);
+        assert_eq!(second._resource_locks.files.len(), 2);
+        assert!(first.collected.as_ref().unwrap().created.is_empty());
+        assert!(!f.new_dir().join("media").exists());
+        drop(first);
+        second.publish().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[test]
+    fn a_plain_save_with_many_missing_parents_keeps_bounded_reservations() {
+        let f = Fixture::new();
+        let account = f.0.join("account");
+        let target = f.target();
+        let text = KIT_SOURCE.replace("media/", "media/sub/");
+        let local = oc_dsl::parse(&text).unwrap();
+        let plain = || {
+            let (directory, mut collection) = prepare_collection(&local, Some(&target), &target)?;
+            for index in 0..=MAX_FILES {
+                collection.add(&PathBuf::from(format!("absent-{index}/take.wav")), "take")?;
+            }
+            stage_text_in(collection, &directory, &target, &text, &account)
+        };
+        let output = f.new_dir().join("media/sub");
+        std::fs::create_dir_all(&output).unwrap();
+        let nested = output.join("other.ocp");
+        let writer = || {
+            let directory = output.canonicalize().unwrap();
+            let mut collection = Collection::new(&f.old());
+            collection
+                .files
+                .insert("kick.wav".into(), b"media".to_vec());
+            stage_text_in(collection, &directory, &nested, &text, &account)
+        };
+        let pending = plain().unwrap();
+        assert_eq!(pending._resource_locks.files.len(), 1);
+        assert!((1..=16).contains(&pending._resource_locks.intents.len()));
+        assert!(writer().is_err());
+        assert!(!output.join("kick.wav").exists());
+        drop(pending);
+        let pending = writer().unwrap();
+        assert!(plain().is_err());
+        drop(pending);
+        assert!(!output.join("kick.wav").exists());
+        plain().unwrap().publish().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        assert!(!f.new_dir().join("absent-0").exists());
+    }
+
+    #[test]
+    fn staged_nested_samples_exclude_plain_saves_in_both_layouts() {
+        for inner_collects in [false, true] {
+            for in_place_first in [false, true] {
+                let f = Fixture::new();
+                let samples = f.old().join("media/sub");
+                std::fs::create_dir_all(&samples).unwrap();
+                write_sample(&samples.join("kick.wav"));
+                write_sample(&samples.join("snare.wav"));
+                let nested = f.new_dir().join("media");
+                std::fs::create_dir(&nested).unwrap();
+                let outer_text = KIT_SOURCE.replace("media/", "media/sub/");
+                let inner_text = KIT_SOURCE.replace("media/", "sub/");
+                let (old, target, text, plain, plain_text) = if inner_collects {
+                    (
+                        f.old().join("media/source.ocp"),
+                        nested.join("other.ocp"),
+                        inner_text,
+                        f.target(),
+                        outer_text,
+                    )
+                } else {
+                    (
+                        f.source(),
+                        f.target(),
+                        outer_text,
+                        nested.join("other.ocp"),
+                        inner_text,
+                    )
+                };
+                let kit = oc_dsl::parse(&text).unwrap();
+                let local = oc_dsl::parse(&plain_text).unwrap();
+                let stage = |same: bool| {
+                    if same {
+                        stage_score(&local, &plain_text, Some(&plain), &plain, None)
+                    } else {
+                        stage_score(&kit, &text, Some(&old), &target, None)
+                    }
+                };
+                let first = stage(in_place_first).unwrap();
+                if !in_place_first {
+                    // Check intermediate coverage independently of the
+                    // reader's direct-reference lock on the leaf.
+                    assert_eq!(
+                        first.file._resource_locks.files.len(),
+                        if inner_collects { 2 } else { 3 }
+                    );
+                }
+                assert!(stage(!in_place_first).is_err());
+                drop(first);
+                assert!(!plain.exists() && !target.exists());
+                assert!(!nested.join("sub/kick.wav").exists());
+                stage(false).unwrap().file.publish().unwrap();
+                stage(true).unwrap().file.publish().unwrap();
+                assert!(oc_dsl::media::missing(&local, plain.parent().unwrap()).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn nested_destinations_cannot_adopt_each_others_staged_samples() {
         for nested_first in [false, true] {
             let f = Fixture::new();
@@ -1344,9 +1648,15 @@ mod tests {
         let mut inherited = Vec::new();
         let mut reserve = |path: &Path| {
             let staged = stage(path).unwrap();
-            let locks = &staged.file._resource_locks.files;
-            assert!(!locks.is_empty());
-            inherited.extend(locks.iter().map(|file| file.try_clone().unwrap()));
+            let locks = &staged.file._resource_locks;
+            assert!(!locks.files.is_empty());
+            inherited.extend(
+                locks
+                    .files
+                    .iter()
+                    .chain(&locks.intents)
+                    .map(|file| file.try_clone().unwrap()),
+            );
             assert!(stage(&f.target()).is_err());
             assert!(sample.is_file());
             staged.file

@@ -370,27 +370,28 @@ fn park_backup(path: &Path) -> std::io::Result<Option<tempfile::TempPath>> {
 
 /// A competing writer can claim the path while a backup is parked. Keep
 /// both files in that case and report where the recovery copy remains.
-fn restore_backup(parked: tempfile::TempPath, path: &Path) -> Result<(), String> {
-    if let Err(error) = parked.persist_noclobber(path) {
-        let retained = error.path.keep().map_err(|e| e.to_string())?;
-        return Err(format!(
+fn restore_backup(mut parked: tempfile::TempPath, path: &Path) -> Result<(), String> {
+    // This may be another writer's only copy. On Windows even keep() can
+    // fail while setting attributes, leaving its error to unlink the file.
+    parked.disable_cleanup(true);
+    parked.persist_noclobber(path).map_err(|error| {
+        format!(
             "could not restore the backup: {} (retained at {})",
             error.error,
-            retained.display()
-        ));
-    }
-    Ok(())
+            error.path.display()
+        )
+    })
 }
 
 #[cfg(unix)]
-fn backup_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+fn file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata().ok()?;
     (meta.ino() != 0).then_some((meta.dev(), meta.ino()))
 }
 
 #[cfg(windows)]
-fn backup_identity(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
+fn file_identity(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
@@ -412,13 +413,18 @@ fn backup_identity(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn backup_identity(_: &std::fs::File) -> Option<()> {
+fn file_identity(_: &std::fs::File) -> Option<()> {
     None
 }
 
-fn withdraw_backup(path: &Path, installed: &std::fs::File, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Read;
-    let identity = backup_identity(installed).ok_or("could not identify the installed backup")?;
+/// Open the current regular file without following a replacement symlink.
+#[cfg(unix)]
+pub(crate) fn open_regular(path: &Path) -> Option<std::fs::File> {
+    try_open_regular(path).ok()
+}
+
+/// Preserve the failing operation's error when a caller reports access failures.
+pub(crate) fn try_open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -431,14 +437,45 @@ fn withdraw_backup(path: &Path, installed: &std::fs::File, bytes: &[u8]) -> Resu
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let ours = |candidate: &Path| {
-        let Ok(file) = options.open(candidate) else {
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+/// Keep the original handle alive so a replacement cannot reuse its file ID.
+pub(crate) fn installed_file(path: &Path, installed: &std::fs::File) -> Option<std::fs::File> {
+    try_installed_file(path, installed).ok()
+}
+
+pub(crate) fn try_installed_file(
+    path: &Path,
+    installed: &std::fs::File,
+) -> std::io::Result<std::fs::File> {
+    let expected = file_identity(installed).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Cannot identify the installed file",
+        )
+    })?;
+    let current = try_open_regular(path)?;
+    if file_identity(&current) != Some(expected) {
+        return Err(std::io::Error::other("The installed file changed identity"));
+    }
+    Ok(current)
+}
+
+fn withdraw_backup(path: &Path, installed: &std::fs::File, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Read;
+    file_identity(installed).ok_or("could not identify the installed backup")?;
+    withdraw_if(path, |candidate| {
+        let Some(file) = installed_file(candidate, installed) else {
             return false;
         };
-        if backup_identity(&file) != Some(identity)
-            || !file
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        if !file
+            .metadata()
+            .is_ok_and(|meta| meta.len() == bytes.len() as u64)
         {
             return false;
         }
@@ -447,7 +484,10 @@ fn withdraw_backup(path: &Path, installed: &std::fs::File, bytes: &[u8]) -> Resu
             .read_to_end(&mut current)
             .is_ok()
             && current == bytes
-    };
+    })
+}
+
+pub(crate) fn withdraw_if(path: &Path, ours: impl Fn(&Path) -> bool) -> Result<(), String> {
     // Recheck the entry after moving it aside. A replacement between the
     // first check and the rename belongs to its writer and must survive.
     if ours(path)
@@ -535,6 +575,20 @@ fn record(_line: String) {}
 
 #[cfg(test)]
 mod backup_tests {
+    #[test]
+    fn failed_recovery_disarms_cleanup_before_platform_persistence() {
+        let root = tempfile::tempdir().unwrap();
+        let public = root.path().join("kick.wav");
+        std::fs::write(&public, b"replacement").unwrap();
+        let parked = super::park_backup(&public).unwrap().unwrap();
+        let retained = parked.to_path_buf();
+        std::fs::write(&public, b"new writer").unwrap();
+        let error = super::restore_backup(parked, &public).unwrap_err();
+        assert!(error.contains(&retained.display().to_string()));
+        assert_eq!(std::fs::read(retained).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(public).unwrap(), b"new writer");
+    }
+
     #[test]
     fn backup_rollback_preserves_an_unrelated_writers_replacement() {
         for (replace, contents) in [
