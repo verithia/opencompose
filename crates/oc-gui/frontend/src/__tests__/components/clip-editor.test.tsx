@@ -792,3 +792,32 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     expect(edits()).toEqual([]);
   }
 });
+
+it("protects edited note fields through Apply and a held drag through Escape from both instrument actions", async () => {
+  render(() => <ClipEditor />);
+  const actions = () => [button(/^Add instrument$/), button(/^Change preset ·/)];
+  function blocked() {
+    for (const action of actions()) {
+      expect(action).toBeDisabled();
+      fireEvent.click(action);
+    }
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+  enter("Gate", "1/3q");
+  blocked();
+  expect(screen.getByLabelText("Gate")).toHaveValue("1/3q");
+  const complete = delayNoteEdit();
+  fireEvent.click(button(/^Apply$/));
+  expect(edits()[0].request.change.duration).toBe("1/3q");
+  blocked();
+  await complete(fixture(2));
+  for (const action of actions()) expect(action).toBeEnabled();
+  const { key } = drumsBoard();
+  fireEvent.pointerDown(key, { button: 0, pointerId: 7, clientX: 10, clientY: 10 });
+  blocked();
+  fireEvent.pointerMove(window, { pointerId: 7, clientX: 110, clientY: 30 });
+  blocked();
+  fireEvent.keyDown(window, { key: "Escape" });
+  for (const action of actions()) expect(action).toBeEnabled();
+  expect(edits()).toHaveLength(1);
+});

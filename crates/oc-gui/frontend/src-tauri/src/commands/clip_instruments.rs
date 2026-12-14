@@ -1,4 +1,6 @@
-//! Add an instrument and, when requested, its owned preset in one clip edit.
+//! Add an instrument or change its reference to an existing project preset.
+mod replace;
+
 use super::{
     clip_scoped::{self, Base, Ids, Scope, body},
     shared::{ProjectSnapshot, run_blocking},
@@ -275,6 +277,14 @@ fn append(project: &mut Project, clip: ClipId, ids: &mut Ids, preset: String) ->
         main_mix: None,
     });
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn clip_replace_preset(
+    request: replace::Request,
+    state: tauri::State<'_, AppState>,
+) -> Result<ProjectSnapshot, Issue> {
+    replace::apply(&state, request).await
 }
 
 #[tauri::command]

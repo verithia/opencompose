@@ -4,6 +4,7 @@ import { isSecondaryClick } from "../stores/gesture";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
+import { presetOccurrence } from "../stores/clipInstruments";
 import { editClipNote, type ClipNoteChange, type ClipNoteUpdate, type ClipScope } from "../stores/projectApi";
 import { pitchToMidi, pitchToString } from "../types/project";
 import { timedSounds, type Part, type Preset, type Step } from "../utils/clipMusic";
@@ -22,6 +23,7 @@ type Note = NoteFields & {
   start: number; duration: number; channel?: number;
 };
 interface Props {
+  onEditing(value: boolean): void;
   placement: number;
   scope: ClipScope;
   part: Part;
@@ -79,6 +81,20 @@ export function ClipRoll(props: Props) {
   type NotePick = Pick<Note, "event" | "member">;
   const [pick, setPick] = createSignal<NotePick & { generation: number }>();
   const select = ({ event, member }: NotePick) => setPick({ event, member, generation: store.documentIdentity().generation });
+  // A private preset change preserves every performed event, including
+  // controllers and rests between visible notes. Follow the live member.
+  createEffect(on(() => ({ part: props.part, placement: props.placement, source: store.authored() }),
+    ({ part, placement, source }, previous) => {
+      const current = pick(), swap = presetOccurrence(source);
+      if (!swap || !current || current.generation !== store.documentIdentity().generation || !previous ||
+        previous.source === source || previous.placement !== placement || swap.placement_id !== placement) return;
+      const old = previous.part;
+      if (old.id !== swap.instrument_id || props.preset?.id !== swap.preset_id ||
+        old.id === part.id || old.name !== part.name || old.events.length !== part.events.length) return;
+      const event = part.events[old.events.findIndex(e => e.id === current.event)];
+      if (event && current.member < (event.kind.Notes?.pitches.length ?? event.kind.Hits?.pads.length ?? 0))
+        select({ event: event.id, member: current.member });
+    }));
   const selected = createMemo(() => {
     const current = pick();
     if (!current || current.generation !== store.documentIdentity().generation) return roll().notes[0];
@@ -89,9 +105,14 @@ export function ClipRoll(props: Props) {
   const [insertion, insert] = createSignal<NoteFields>();
   const [ghost, preview] = createSignal<Ghost>();
   const [reset, setReset] = createSignal(0);
+  const [dirty, setDirty] = createSignal(false);
+  const [dragging, setDragging] = createSignal(false);
+  const submitting = () => pending() === store.documentIdentity().generation;
+  createEffect(() => props.onEditing(dirty() || !!insertion() || dragging() || submitting()));
+  onCleanup(() => props.onEditing(false));
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
-  const blocked = () => pending() === store.documentIdentity().generation || !!store.dslDraft() || store.documentLoadPending;
+  const blocked = () => submitting() || !!store.dslDraft() || store.documentLoadPending;
   const context = createMemo(() => ({
     // A published Save As can change only the path. Retire the old fields
     // and pointer gesture before scopedEdit reads the new publication epoch.
@@ -279,11 +300,14 @@ export function ClipRoll(props: Props) {
     cancel = beginPointerDrag({ element: e.currentTarget, pointerId: e.pointerId, cursor: resize ? "ew-resize" : "move",
       onMove: (x, y) => preview(proposal(x, y)),
       onEnd(committed, release) {
+        cancel = undefined;
+        setDragging(false);
         preview(undefined);
         const final = committed && release && proposal(release.clientX, release.clientY);
         if (final) update(note, final.patch);
       },
     });
+    setDragging(true);
   }
   const geometry = (note: { lane: Lane; start: number; duration: number }) => ({
     left: 100 * note.start / roll().end + "%",
@@ -344,7 +368,7 @@ export function ClipRoll(props: Props) {
     <footer>
       <Show when={fields()} keyed>{field =>
         <Show when={field.data} fallback={t("clipEditor.noNotes")}>{data =>
-          <ClipNoteFields initial={data()} selected={field.insert ? undefined : field.owner.note} pads={roll().pads} disabled={blocked()}
+          <ClipNoteFields onDirty={setDirty} initial={data()} selected={field.insert ? undefined : field.owner.note} pads={roll().pads} disabled={blocked()}
             submit={change => { if (fields() === field) void commit(change); }}
             cancel={() => { insert(undefined); setReset(v => v + 1); focusNote(); }} />}
         </Show>}

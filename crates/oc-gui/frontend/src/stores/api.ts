@@ -18,6 +18,8 @@ export * from "./sampleMarket";
 
 export * from "./clipEditing";
 
+export * from "./clipInstruments";
+
 export * from "./routingApi";
 
 export * from "./automationApi";

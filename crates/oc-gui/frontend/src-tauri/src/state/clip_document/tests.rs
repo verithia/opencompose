@@ -428,6 +428,7 @@ fn clip_workspace_refuses_stale_or_unrecordable_edits_and_score_writers() {
     assert_eq!(inner.dsl_source, SONG);
     assert_eq!(inner.undo.applied_level(), 0);
     assert!(!inner.dirty);
+    assert!(clip_command("clip_replace_preset"));
     assert!(!clip_command("move_clip"));
     assert!(!clip_command("apply_plugin_state"));
     assert!(!clip_command("start_recording"));

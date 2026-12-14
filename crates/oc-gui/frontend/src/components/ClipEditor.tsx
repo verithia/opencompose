@@ -112,10 +112,11 @@ export function ClipEditor() {
     () => setScope(defaultScope())));
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   let editor!: HTMLDivElement;
+  const [noteEditing, setNoteEditing] = createSignal(false);
   const picker = createInstrumentPicker(() => {
     setColumn("roll");
     editor.focus({ preventScroll: true });
-  });
+  }, noteEditing);
   function selectPart(part: Part, output?: Output) {
     store.setSelectedClipPart({ clip: item()!.clipId, placement: item()!.id,
       part: part.id, name: part.name, output: output && portKey(output.selector) });
@@ -205,7 +206,20 @@ export function ClipEditor() {
           <header>
             <button type="button" aria-label={t("clipEditor.addInstrument")} title={t("clipEditor.addInstrument")}
               disabled={picker.blocked()} onClick={e => addInstrument(e.currentTarget)}>+</button>
-            {t("clipEditor.instrumentCount", { n: instruments().length })}
+            <Show when={selected()}>{voice =>
+              <button type="button" aria-haspopup="dialog" disabled={picker.blocked() || voice().preset?.id == null}
+                title={t("clipEditor.changePreset")} aria-label={t("clipEditor.changePreset") + " · " + voice().part.name}
+                onClick={e => {
+                  e.currentTarget.focus({ preventScroll: true });
+                  picker.open(item()!.id, scope(), voice().part);
+                }}>
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"
+                  stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M2 5h12l-3-3m3 9H2l3 3" />
+                </svg>
+              </button>
+            }</Show>
+            <span>{t("clipEditor.instrumentCount", { n: instruments().length })}</span>
           </header>
           <div class="ce-list" onKeyDown={navigate}>
             {/* Local names survive isolation. Preserve focused buttons across refreshed snapshots. */}
@@ -250,7 +264,7 @@ export function ClipEditor() {
             </button>
           </div>
         </Show>
-        <Show when={selected()}>{voice => <ClipRoll placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
+        <Show when={selected()}>{voice => <ClipRoll onEditing={setNoteEditing} placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
       </Show>
     </div>

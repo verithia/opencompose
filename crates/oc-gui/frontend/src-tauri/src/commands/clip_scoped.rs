@@ -49,7 +49,7 @@ fn operation(error: EditError) -> Issue {
 }
 
 impl Base {
-    fn check(self, inner: &AppStateInner) -> Result<(), Issue> {
+    pub(super) fn check(self, inner: &AppStateInner) -> Result<(), Issue> {
         if self.document_start != inner.document_start
             || self.revision != inner.revision
             || self.content_epoch != inner.content_epoch

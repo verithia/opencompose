@@ -32,6 +32,7 @@ export type Part = {
 };
 export type Score = { step?: Step; instruments: Part[]; outputs?: Output[] };
 export type Preset = {
+  id?: number;
   name: string;
   source: {
     Device?: { kind: string; plugin?: string; file?: string; program?: number };

@@ -6,7 +6,7 @@ import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu
 import { store } from "../../stores/project";
 import { panelStore } from "../../stores/panels";
 import { i18n, LOCALES } from "../../stores/i18n";
-import { invokeMock, makeSnapshot } from "../setup";
+import { invokeMock, makeSavedFile, makeSnapshot } from "../setup";
 
 function fixture(revision = 10, added = false, start = 3) {
   const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
@@ -23,7 +23,9 @@ function fixture(revision = 10, added = false, start = 3) {
       { id: 11, name: "Bells", source: { Device: { kind: "Soundfont", program: 10 } }, effects: [] },
       { id: 12, name: "Keys", source: { Device: { kind: "Builtin", plugin: "builtin.open_synth" } },
         effects: [{ selector: "Main", chain: [{ device: "Gain" }] }] },
-      { id: 13, name: "Rhythm", source: { Kit: { pads: [] } }, effects: [] },
+      { id: 13, name: "Rhythm", source: { Kit: {
+        pads: [{ name: "Kick", note: { note: "C", octave: 2, accidental: "Sharp" } }],
+      } }, effects: [] },
     ],
   };
   return { ...makeSnapshot(), revision, content_epoch: revision + 1, document_start: start,
@@ -228,6 +230,7 @@ it("does not offer instrument insertion on a sample placement", () => {
 it("localizes the primary picker controls", () => {
   for (const id of LOCALES) {
     for (const key of ["clipEditor.instrumentPreset", "clipEditor.addInstrument", "clipEditor.create",
+      "clipEditor.changePreset", "clipEditor.presetKeeps", "clipEditor.presetPlayback", "clipEditor.presetIncompatible", "clipEditor.presetBound",
       "clipEditor.reuse", "clipEditor.missingSource", "clipEditor.initial", "clipEditor.synthKit", "clipEditor.linkedAdd"] as const)
       expect(i18n.has(id, key)).toBe(true);
   }
@@ -242,4 +245,260 @@ it("inherits the current edit scope and restores the clicked opener without rely
   expect(screen.getByRole("checkbox", { name: /all 2 placements/ })).toBeChecked();
   key("Escape");
   expect(opener).toHaveFocus();
+});
+
+const swapButton = () => screen.getByRole("button", { name: "Change preset · Original" });
+const swaps = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_replace_preset").map(([, args]) => args.request);
+
+it.each(["linked", "occurrence"])("changes the sound on the existing %s performance without adding a part", async scope => {
+  render(() => <ClipEditor />);
+  const next = fixture(11);
+  next.dsl_source = "changed preset";
+  const clip = next.authored.project.clips[0];
+  const part = clip.content.Instrument.instruments[0];
+  if (scope === "linked") {
+    part.preset = "Keys";
+  } else {
+    const copy = { ...clip, name: "Phrase copy", id: 30, content: {
+      Instrument: { instruments: [{ ...part, id: 31, preset: "Keys" }] },
+    } };
+    next.authored.project.clips.push(copy);
+    next.authored.project.tracks[0].placements[0].content.Shared = { name: copy.name, id: copy.id };
+  }
+  fireEvent.click(swapButton());
+  const dialog = screen.getByRole("dialog", { name: "Change preset" });
+  expect(dialog).toHaveTextContent(i18n.t("clipEditor.presetKeeps"));
+  expect(within(dialog).getByRole("group", { name: /Reuse/ })).toBeVisible();
+  expect(within(dialog).getAllByRole("option")).toHaveLength(1);
+  expect(within(dialog).getByRole("option")).toHaveTextContent("Keys");
+  expect(within(dialog).getByRole("option")).toHaveTextContent("FX 1");
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "clip_instrument_sources")).toBe(false);
+  if (scope === "occurrence") fireEvent.click(within(dialog).getByRole("checkbox"));
+  invokeMock.mockResolvedValueOnce(next);
+  find("keys");
+  key("Enter");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(swaps()).toEqual([{
+    base: { document_start: 3, revision: 10, save_epoch: 4, content_epoch: 11 },
+    placement_id: 2, clip_id: 8, instrument_id: 5, from_preset_id: 11, preset_id: 12, scope,
+  }]);
+  expect(requests()).toHaveLength(0);
+  expect(store.selectedClipPart()).toMatchObject({ placement: 2, name: "Original", part: scope === "linked" ? 5 : 31 });
+  expect(storage.get("opencompose.instrument-picker.recent")).toContain("Keys");
+  expect(document.querySelector(".clip-editor")).toHaveFocus();
+});
+
+it("leaves the current performance and reuse history intact on cancellation, refusal and stale work", async () => {
+  render(() => <ClipEditor />);
+  fireEvent.click(swapButton());
+  const stale = within(screen.getByRole("dialog")).getByRole("option");
+  key("Escape");
+  expect(swapButton()).toHaveFocus();
+  expect(swaps()).toHaveLength(0);
+  fireEvent.click(swapButton());
+  invokeMock.mockRejectedValueOnce({ code: "clip.preset_bound" });
+  key("Enter");
+  expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("clipEditor.presetBound"));
+  expect(combo()).toHaveFocus();
+  expect(store.documentRevision()).toBe(10);
+  const next = within(screen.getByRole("dialog")).getByRole("option");
+  store.applyExternalSnapshot(fixture(12, false, 12), true);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(next);
+  fireEvent.click(stale);
+  expect(swaps()).toHaveLength(1);
+  expect(requests()).toHaveLength(0);
+  expect(storage.has("opencompose.instrument-picker.recent")).toBe(false);
+});
+
+it("explains why a kit or current preset cannot replace a melodic part", () => {
+  const project = fixture(13);
+  project.authored.project.presets.splice(1, 1);
+  store.applyExternalSnapshot(project, true);
+  render(() => <ClipEditor />);
+  fireEvent.click(swapButton());
+  expect(screen.getByRole("dialog")).toHaveTextContent(i18n.t("clipEditor.presetIncompatible"));
+  expect(within(screen.getByRole("dialog")).queryByRole("option")).toBeNull();
+  key("Enter");
+  expect(swaps()).toHaveLength(0);
+});
+
+it.each(["inverse", "save", "part", "draft"])("drops a preset choice after a same-revision %s change", async reason => {
+  invokeMock.mockResolvedValueOnce(fixture(10, true));
+  await store.initProject();
+  render(() => <ClipEditor />);
+  fireEvent.click(swapButton());
+  const old = combo();
+  if (reason === "inverse") {
+    expect(store.applyExternalSnapshot({ ...fixture(10, true), content_epoch: 13 })).toBe(true);
+  } else if (reason === "save") {
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile("/music/Demo.ocp"), revision: 10, save_epoch: 5 });
+    expect(await store.saveFile()).toBe(true);
+  } else if (reason === "part") {
+    fireEvent.click(screen.getByRole("button", { name: /^Added/ }));
+  } else store.editDraft("pending");
+  fireEvent.keyDown(old, { key: "Enter" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(swaps()).toHaveLength(0);
+  expect(store.documentRevision()).toBe(10);
+  expect(storage.has("opencompose.instrument-picker.recent")).toBe(false);
+});
+
+it("keeps a newer edit and its selection when the preset reply arrives late", async () => {
+  render(() => <ClipEditor />);
+  fireEvent.click(swapButton());
+  let finish!: (snapshot: ReturnType<typeof fixture>) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  key("Enter");
+  key("Enter");
+  expect(swaps()).toHaveLength(1);
+  const current = fixture(12, true);
+  current.dsl_source = "newer edit";
+  expect(store.applyExternalSnapshot(current)).toBe(true);
+  store.setSelectedPlacementId(2);
+  fireEvent.click(screen.getByRole("button", { name: /^Added/ }));
+  const late = fixture(11);
+  late.authored.project.clips[0].content.Instrument.instruments[0].preset = "Keys";
+  finish(late);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(store.documentRevision()).toBe(12);
+  expect(store.selectedClipPart()).toMatchObject({ part: 7, name: "Added" });
+  expect(storage.has("opencompose.instrument-picker.recent")).toBe(false);
+});
+
+it("filters kit recipes by pad names and MIDI notes, including enharmonic equivalents", () => {
+  const snapshot = fixture(11);
+  snapshot.authored.project.clips[0].content.Instrument.instruments[0].preset = "Rhythm";
+  const kit = (id: number, name: string, note: string, accidental: string, pad = "Kick") => ({
+    id, name, source: { Kit: { pads: [{ name: pad, note: { note, octave: 2, accidental } }] } }, effects: [],
+  });
+  snapshot.authored.project.presets.push(
+    kit(14, "Compatible", "D", "Flat"),
+    kit(15, "Different key", "D", "Natural"), kit(16, "Different pad", "C", "Sharp", "Hat"));
+  store.applyExternalSnapshot(snapshot, true);
+  render(() => <ClipEditor />);
+  fireEvent.click(swapButton());
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("option")).toHaveTextContent("Compatible");
+  find("missing");
+  expect(dialog.queryByRole("option")).toBeNull();
+  expect(dialog.getByText(i18n.t("sample.noResults"))).toBeVisible();
+  key("Enter");
+  expect(swaps()).toEqual([]);
+});
+
+it("changes a non-default part in the selected scope without moving the live pick on success", async () => {
+  invokeMock.mockResolvedValueOnce(fixture(10, true));
+  await store.initProject();
+  render(() => <ClipEditor />);
+  fireEvent.click(screen.getByRole("button", { name: /^Added/ }));
+  fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "occurrence" } });
+  fireEvent.click(screen.getByRole("button", { name: "Change preset · Added" }));
+  expect(screen.getByRole("checkbox")).not.toBeChecked();
+  fireEvent.click(screen.getByRole("checkbox"));
+  let finish!: (snapshot: ReturnType<typeof fixture>) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  key("Enter");
+  expect(swaps()[0]).toMatchObject({ instrument_id: 7, from_preset_id: 12, preset_id: 11, scope: "linked" });
+  fireEvent.click(screen.getByRole("button", { name: /^Original/ }));
+  const changed = fixture(11, true);
+  changed.authored.project.clips[0].content.Instrument.instruments[1].preset = "Bells";
+  finish(changed);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(store.documentRevision()).toBe(11);
+  expect(store.selectedClipPart()).toMatchObject({ part: 5, name: "Original" });
+  expect(screen.getByRole("button", { name: /^Added/ })).toHaveTextContent("Bells");
+});
+
+it("keeps modified keys and repeated Enter out of preset choices and explains a playback refusal", async () => {
+  const project = fixture(11);
+  project.authored.project.presets.push({ ...project.authored.project.presets[1], id: 14, name: "Piano" });
+  store.applyExternalSnapshot(project, true);
+  render(() => <ClipEditor />);
+  fireEvent.click(swapButton());
+  const active = () => combo().getAttribute("aria-activedescendant");
+  const initial = active();
+  for (const modifiers of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { shiftKey: true }]) {
+    fireEvent.keyDown(combo(), { key: "ArrowDown", ...modifiers });
+    expect(active()).toBe(initial);
+    fireEvent.keyDown(combo(), { key: "Enter", ...modifiers });
+  }
+  fireEvent.keyDown(combo(), { key: "Enter", repeat: true });
+  expect(swaps()).toEqual([]);
+  key("ArrowDown");
+  expect(active()).not.toBe(initial);
+  invokeMock.mockRejectedValueOnce({ code: "clip.playback", message: "Unsupported fade" });
+  key("Enter");
+  expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("clipEditor.presetPlayback"));
+  expect(swaps()[0].preset_id).toBe(14);
+  expect(store.documentRevision()).toBe(11);
+  expect(storage.has("opencompose.instrument-picker.recent")).toBe(false);
+});
+
+function performanceClip(offset: number, changed: boolean) {
+  const clip = fixture(10, true).authored.project.clips[0];
+  const parts = clip.content.Instrument.instruments;
+  const notes = (pitches: string[]) => ({ Notes: {
+    pitches: pitches.map(note => ({ note, octave: 4, accidental: "Natural" })), performance: { velocity: 80 },
+  } });
+  for (const part of parts) part.id += offset;
+  if (changed) parts[1].preset = "Bells";
+  Object.assign(parts[1], { events: [
+    { id: 21 + offset, kind: notes(["A"]) },
+    { id: 22 + offset, kind: { Rest: { duration: { num: 1, den: 2 } } } },
+    { id: 23 + offset, kind: notes(["C", "E"]) },
+  ] });
+  return { ...clip, id: clip.id + offset, name: offset ? "Phrase copy" : clip.name };
+}
+
+it.each(["linked", "occurrence"])("retains the live chord member on a later part after a %s swap", async scope => {
+  const before = fixture(11, true);
+  before.authored.project.clips[0] = performanceClip(0, false);
+  store.applyExternalSnapshot(before, true);
+  render(() => <ClipEditor />);
+  fireEvent.click(screen.getByRole("button", { name: /^Added/ }));
+  fireEvent.keyDown(screen.getByRole("button", { name: /^A4 ·/ }), { key: "End" });
+  const member = () => screen.getByRole("button", { name: /^E4 ·/ });
+  expect(member()).toHaveAttribute("aria-pressed", "true");
+  fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: scope } });
+  fireEvent.click(screen.getByRole("button", { name: "Change preset · Added" }));
+  const after = fixture(12, true);
+  const project = after.authored.project;
+  const offset = scope === "linked" ? 0 : 100;
+  const changed = performanceClip(offset, true);
+  project.clips = offset ? [performanceClip(0, false), changed] : [changed];
+  project.tracks[0].placements[0].content.Shared = { id: changed.id, name: changed.name };
+  invokeMock.mockResolvedValueOnce(after);
+  key("Enter");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(swaps()[0]).toMatchObject({ scope, instrument_id: 7 });
+  expect(member()).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(64);
+  invokeMock.mockResolvedValueOnce({ ...after, revision: 13, content_epoch: 14 });
+  fireEvent.keyDown(member(), { key: "ArrowUp" });
+  const edits = invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_notes");
+  expect(edits[0][1].request).toMatchObject({ instrument_id: 7 + offset, change: { event_id: 23 + offset, member: 1 } });
+  await waitFor(() => expect(store.documentRevision()).toBe(13));
+});
+
+it("leaves the insertion intact when the timeline shortcut or a stale picker tries to add or replace", async () => {
+  render(() => <><ClipTimeline /><ClipEditor /></>);
+  fireEvent.click(swapButton());
+  const stale = combo();
+  fireEvent.click(screen.getByRole("button", { name: "Insert note" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.keyDown(stale, { key: "Enter" });
+  const block = document.querySelector<HTMLButtonElement>('[data-placement="2"]')!;
+  expect(fireEvent.keyDown(block, { key: "Tab" })).toBe(true);
+  expect(addButton()).toBeDisabled();
+  expect(swapButton()).toBeDisabled();
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(60);
+  fireEvent.keyDown(screen.getByLabelText("MIDI pitch"), { key: "Escape" });
+  expect(swaps()).toEqual([]);
+  expect(requests()).toEqual([]);
+  expect(addButton()).toBeEnabled();
+  expect(swapButton()).toBeEnabled();
+  fireEvent.click(addButton());
+  await waitFor(() => expect(combo()).toHaveFocus());
+  key("Escape");
 });
