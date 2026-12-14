@@ -52,6 +52,7 @@ pub fn write_new(path: &Path, source: &str) -> Result<(), String> {
 }
 
 /// Publish DSL last, so a failed Save As does not replace a valid saved project.
+#[cfg(test)]
 pub fn save(project: &Project, source: &str, old: Option<&Path>, new: &Path) -> Result<(), String> {
     stage_score(project, source, old, new, None)?.file.publish()
 }
