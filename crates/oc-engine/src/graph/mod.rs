@@ -3078,9 +3078,57 @@ impl AudioGraph {
         bus_workers: usize,
         block_workers: Option<&mut crate::block_workers::BlockWorkers>,
     ) -> Vec<f32> {
+        let Some(prepared) = self.mix_to_scratch(
+            track_buffers,
+            transport,
+            stems,
+            aux_buffers,
+            bus_workers,
+            block_workers,
+        ) else {
+            return Vec::new();
+        };
+        let output = prepared.master.clone();
+        self.prepared = Some(prepared);
+        output
+    }
+
+    /// Final mix on a disposable offline graph. Move its completed master
+    /// out of scratch. The effect chains remain on the graph for teardown
+    /// and error checks. Reusable graphs keep their entire prepared block.
+    #[cfg(any(feature = "plugin-host", test))]
+    pub(crate) fn mix_processed_once(
+        &mut self,
+        track_buffers: &mut [Vec<f32>],
+        transport: Option<PluginTransport>,
+        stems: Option<&mut StemCapture>,
+        aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
+        bus_workers: usize,
+    ) -> Vec<f32> {
+        self.mix_to_scratch(
+            track_buffers,
+            transport,
+            stems,
+            aux_buffers,
+            bus_workers,
+            None,
+        )
+        .map(|prepared| prepared.master)
+        .unwrap_or_default()
+    }
+
+    fn mix_to_scratch(
+        &mut self,
+        track_buffers: &mut [Vec<f32>],
+        transport: Option<PluginTransport>,
+        stems: Option<&mut StemCapture>,
+        aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
+        bus_workers: usize,
+        block_workers: Option<&mut crate::block_workers::BlockWorkers>,
+    ) -> Option<PreparedGraph> {
         let samples = track_buffers.iter().map(Vec::len).max().unwrap_or(0);
         if samples == 0 {
-            return Vec::new();
+            return None;
         }
         self.ensure_prepared(track_buffers, aux_buffers, samples);
         let mut prepared = self.prepared.take().unwrap();
@@ -3098,9 +3146,7 @@ impl AudioGraph {
             },
             &mut prepared,
         );
-        let output = prepared.master.clone();
-        self.prepared = Some(prepared);
-        output
+        Some(prepared)
     }
 
     /// An authored export prepares its graph once. A fallback preparation
@@ -3116,7 +3162,7 @@ impl AudioGraph {
         contributions: Option<&mut contributions::Capture>,
     ) -> Result<Vec<f32>, PreparationError> {
         let Some(capture) = contributions else {
-            return Ok(self.mix_processed_with_workers(
+            return Ok(self.mix_processed_once(
                 track_buffers,
                 transport,
                 stems,
