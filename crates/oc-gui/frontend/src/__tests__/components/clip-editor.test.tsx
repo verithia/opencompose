@@ -97,6 +97,31 @@ it("keeps one local performance and its note selection across audio outputs", ()
   expect(screen.getAllByRole("group")).toHaveLength(1);
 });
 
+it("exposes full names and the active use on keyboard focus and hover", () => {
+  render(() => <><ClipEditor /><TooltipLayer /></>);
+  fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
+  const clip = button(/^Theme$/);
+  fireEvent.focusIn(clip);
+  expect(clip).toHaveAccessibleDescription(/Theme · Phrases · Repeat · 2:1:0/);
+  fireEvent.focusOut(clip);
+  const part = button(/^Upper/);
+  fireEvent.focusIn(part);
+  expect(part).toHaveAccessibleDescription(/Keys · CLAP · Bright Keys/);
+  fireEvent.focusOut(part);
+  fireEvent.click(button(/^Groove/));
+  const port = button(/^Hats/);
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseEnter(port);
+    vi.advanceTimersByTime(450);
+    expect(port).toHaveAccessibleDescription("Hats");
+    fireEvent.mouseLeave(port);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("uses real kit lanes and keeps the chosen named port across refresh, remount and isolation", async () => {
   const first = render(() => <ClipEditor />);
   fireEvent.keyDown(button(/^Upper/), { key: "End" });

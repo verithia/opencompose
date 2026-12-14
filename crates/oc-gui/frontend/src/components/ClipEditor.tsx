@@ -177,7 +177,9 @@ export function ClipEditor() {
             const active = () => item()?.clipId === id;
             return <button type="button" aria-pressed={active()} tabIndex={active() || (!item() && index() === 0) ? 0 : -1}
               style={{ "--ce-ink": use().color }} onClick={() => show(active() ? item()!.id : use().item.id)}
-              title={use().item.clipName + " · " + useLabel(use())}>{use().item.clipName}</button>;
+              {...useTooltip(() => use().item.clipName + " · " + useLabel(active() ? current()! : use()))}>
+              {use().item.clipName}
+            </button>;
           }}</For>
         </div>
       </section>
@@ -222,7 +224,7 @@ export function ClipEditor() {
                 const out = () => selected()!.ports[index()];
                 const active = () => portKey(output()!.selector) === key;
                 return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
-                  title={portName(out())} onClick={() => selectPart(selected()!.part, out())}>
+                  {...useTooltip(() => portName(out()))} onClick={() => selectPart(selected()!.part, out())}>
                   <span>{portName(out())}</span><span>{level(out().mix.gain)}</span>
                 </button>;
               }}</For>
