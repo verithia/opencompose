@@ -508,11 +508,37 @@ pub(crate) fn clip_playback_pcm(
     ),
     String,
 > {
+    clip_playback_pcm_with_cancel(
+        cache,
+        derived,
+        project,
+        clip,
+        sample_rate,
+        root,
+        Default::default(),
+    )
+}
+
+fn clip_playback_pcm_with_cancel(
+    cache: &crate::media_cache::MediaCache,
+    derived: &crate::derived_cache::DerivedCache,
+    project: &Project,
+    clip: &AudioClip,
+    sample_rate: u32,
+    root: Option<&Path>,
+    cancellation: crate::clip_pcm::ClipCancellation<'_>,
+) -> Result<
+    (
+        crate::derived_cache::StretchKey,
+        crate::clip_pcm::ClipPcm,
+        SourceClock,
+    ),
+    String,
+> {
     use crate::clip_pcm::ClipPcm;
 
     let quality = crate::resample::render_quality(project);
-    let (media, samples) =
-        project_rate_pcm(cache, clip, sample_rate, quality, root, Default::default())?;
+    let (media, samples) = project_rate_pcm(cache, clip, sample_rate, quality, root, cancellation)?;
     let plan = crate::stretch::resolve(project, clip, sample_rate, samples.frames())?;
     let clock = SourceClock::from_plan(&plan, sample_rate);
     let key = crate::derived_cache::StretchKey::for_clip(&media, sample_rate, &plan, quality, clip);
@@ -523,15 +549,9 @@ pub(crate) fn clip_playback_pcm(
         .output_frames(samples.frames(), sample_rate)
         .saturating_mul(8);
     let pcm = match samples {
-        _ if samples.is_resident() && bytes <= derived.memory_cap() => {
-            ClipPcm::Resident(derived.stretch_cancellable(
-                key.clone(),
-                &samples,
-                &plan,
-                quality,
-                Default::default(),
-            )?)
-        }
+        _ if samples.is_resident() && bytes <= derived.memory_cap() => ClipPcm::Resident(
+            derived.stretch_cancellable(key.clone(), &samples, &plan, quality, cancellation)?,
+        ),
         _ => {
             let dir = derived.spool_dir(bytes).ok_or_else(|| {
                 format!(
@@ -540,7 +560,7 @@ pub(crate) fn clip_playback_pcm(
                 )
             })?;
             let (key, pcm) =
-                derived.spool_stretch(dir, key, &samples, &plan, quality, Default::default())?;
+                derived.spool_stretch(dir, key, &samples, &plan, quality, cancellation)?;
             return Ok((key, pcm, clock));
         }
     };
@@ -618,6 +638,75 @@ pub fn mix_into_track_with_caches(
     )
 }
 
+fn validate_mix(clip: &AudioClip) -> Result<(), String> {
+    if !clip.gain_db.is_finite()
+        || !clip.offset_seconds.is_finite()
+        || !clip.fade_in_seconds.is_finite()
+        || !clip.fade_out_seconds.is_finite()
+        || !clip.crossfade_seconds.is_finite()
+        || clip.crossfade_seconds < 0.0
+        || !clip.loop_seconds.is_finite()
+        || clip.loop_seconds < 0.0
+    {
+        return Err(format!(
+            "audio clip '{}': non-finite or negative gain, offset, fade, crossfade or loop",
+            clip.name
+        ));
+    }
+    Ok(())
+}
+
+/// Prepare an ordinary, untuned lane even for a placement before the seek.
+/// Keep media validation and stretch errors, skipping only the earlier mix.
+#[cfg(feature = "plugin-host")]
+pub(crate) fn mix_direct_clip(
+    buffer: &mut [f32],
+    start: u64,
+    project: &Project,
+    clip: &AudioClip,
+    sample_rate: u32,
+    root: Option<&Path>,
+    cancel: crate::clip_pcm::ClipCancellation<'_>,
+) -> Result<(), String> {
+    cancel.check()?;
+    validate_mix(clip)?;
+    let (key, audio, clock) = clip_playback_pcm_with_cancel(
+        crate::media_cache::shared(),
+        crate::derived_cache::shared(),
+        project,
+        clip,
+        sample_rate,
+        root,
+        cancel,
+    )?;
+    let offset = (clip.offset_seconds * f64::from(sample_rate)).round() as usize;
+    if offset >= audio.frames() {
+        return Ok(());
+    }
+    let lane = crate::clip_lane::ClipLane::from_samples(
+        project,
+        clip,
+        0,
+        sample_rate,
+        key.media,
+        audio,
+        clock,
+    )?;
+    const BLOCK_FRAMES: usize = 16_384;
+    let end = lane
+        .start_frame()
+        .saturating_add(lane.length_frames() as u64);
+    let index = |frame: u64| frame.saturating_sub(start).min((buffer.len() / 2) as u64) as usize;
+    let first = index(lane.start_frame());
+    let last = index(end);
+    for frame in (first..last).step_by(BLOCK_FRAMES) {
+        cancel.check()?;
+        let next = last.min(frame + BLOCK_FRAMES);
+        lane.mix_into(start + frame as u64, &mut buffer[frame * 2..next * 2])?;
+    }
+    Ok(())
+}
+
 fn mix_into_track_at(
     cache: &crate::media_cache::MediaCache,
     derived: &crate::derived_cache::DerivedCache,
@@ -634,20 +723,7 @@ fn mix_into_track_at(
     if clip.muted {
         return Ok(());
     }
-    if !clip.gain_db.is_finite()
-        || !clip.offset_seconds.is_finite()
-        || !clip.fade_in_seconds.is_finite()
-        || !clip.fade_out_seconds.is_finite()
-        || !clip.crossfade_seconds.is_finite()
-        || clip.crossfade_seconds < 0.0
-        || !clip.loop_seconds.is_finite()
-        || clip.loop_seconds < 0.0
-    {
-        return Err(format!(
-            "audio clip '{}': non-finite or negative gain, offset, fade, crossfade or loop",
-            clip.name
-        ));
-    }
+    validate_mix(clip)?;
     // A stored tuning block moves the audible window through the same bake
     // `ocp vocal apply` writes, so a project renders tuned without applying it.
     let harmony = crate::vocal_harmony::harmony_for_clip(project, clip);

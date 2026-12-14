@@ -15,6 +15,52 @@ pub(super) mod width;
 use bounded::BoundedRange;
 use width::{cold_track_width_is_final, cold_window_matches_full, has_unisolated_clap};
 
+/// Only a static, direct audio-clip fader can discard its earlier mix.
+/// A send, latency offset, control feed or insert can carry history into
+/// the requested samples. Clip fades and offsets run on the source pass.
+fn direct_clips(project: &Project) -> bool {
+    let properties = &project.properties;
+    project.sections.is_empty()
+        && project.presets.is_empty()
+        && project.patterns.is_empty()
+        && project.buses.is_empty()
+        && properties.control_sources.is_empty()
+        && properties.control_links.is_empty()
+        && properties.vocal_tunes.is_empty()
+        && properties.vocal_harmonies.is_empty()
+        && project.master.iter().all(|master| {
+            master.effects.is_empty()
+                && master.input_routes.is_empty()
+                && master.gain_automation.is_empty()
+                && master.automation.is_empty()
+        })
+        && !project.tracks.is_empty()
+        && project.tracks.iter().all(|track| {
+            track.instrument.category == "audio"
+                && track.instrument.name == "clip"
+                && track.preset.is_none()
+                && track.performance.is_none()
+                && track.engine.is_none()
+                && track.engine_params.is_none()
+                && track.phrases.is_empty()
+                && track.patterns.is_empty()
+                && track.inline_patterns.is_empty()
+                && !track.clips.is_empty()
+                && track
+                    .clips
+                    .iter()
+                    .all(|clip| clip.as_audio().is_some_and(|c| c.track == track.name))
+                && track.effects.is_empty()
+                && track.input_routes.is_empty()
+                && track.gain_automation.is_empty()
+                && track.output_pair.is_none()
+                && track.mix.sends.is_empty()
+                && track.mix.output.is_none()
+                && track.mix.control_gain.is_none()
+                && track.mix.latency_offset == 0
+        })
+}
+
 /// Track buffers a window mixes instead of re-running their chains.
 pub(super) struct WindowMix<'a> {
     /// Widths the cached full mix classified, so the pan law cannot depend on
@@ -347,14 +393,26 @@ impl RenderCache {
         if pass.request.stems || pass.request.tracks.is_some() || self.stem_capture.is_some() {
             return Ok(None);
         }
-        // A request beyond the authored program is cheaper and safer as a
-        // full render followed by padding; its offset must not size a prefix.
         let content_end =
             authored_content_end_sample(project, sample_rate, pass.request.end_sample)?;
-        if pass.request.end_sample >= content_end {
+        let terminal = pass.request.end_sample >= content_end;
+        let direct = plugin_instances.is_empty() && direct_clips(project);
+        // A complete render from zero still builds the reusable master.
+        // Only a history-free graph can bound its tail by the last clip.
+        if terminal && (!direct || pass.request.start_sample == 0) {
             return Ok(None);
         }
-        let mut candidate = plugin_instances.is_empty();
+        let (start, end) = if direct {
+            let last = crate::audio_clip::project_end_frame(project, sample_rate)?;
+            if terminal && last > pass.request.end_sample {
+                return Ok(None);
+            }
+            let end = pass.request.end_sample.min(last);
+            (pass.request.start_sample.min(end), end)
+        } else {
+            (0, pass.request.end_sample)
+        };
+        let mut candidate = !direct && plugin_instances.is_empty();
         if let Some(BoundedRange::Sampler(mut prefix)) = self.bounded_range.take()
             && candidate
             && prefix.matches(project, self, sample_rate)
@@ -373,13 +431,19 @@ impl RenderCache {
             return Ok(None);
         }
         let guard = (f64::from(sample_rate) * COLD_WINDOW_GUARD_SECONDS).round() as u64;
+        let window_end = end.saturating_add(guard);
+        if direct && window_end - start > (isize::MAX as usize / size_of::<[f32; 2]>()) as u64 {
+            return Err("clip range length exceeds platform size".into());
+        }
         let (mut scratch, master) = self.render_selection_scratch(
             project,
             soundfont_path,
             sample_rate,
             plugin_instances,
             ScratchRenderPass {
-                purpose: if candidate && sampler::eligible(project, sample_rate) {
+                purpose: if direct {
+                    ScratchPurpose::DirectClips { start }
+                } else if candidate && sampler::eligible(project, sample_rate) {
                     ScratchPurpose::Sampler {
                         end: pass.request.end_sample,
                     }
@@ -388,7 +452,7 @@ impl RenderCache {
                 },
                 selected: &selected,
                 stems: false,
-                window_end: Some(pass.request.end_sample.saturating_add(guard)),
+                window_end: Some(window_end),
                 control_only: &[],
                 workers: pass.workers,
             },
@@ -401,30 +465,43 @@ impl RenderCache {
         if u64::from(scratch.master_latency_samples) > guard {
             return Ok(None);
         }
-        let ambiguous: Vec<_> = selected
-            .iter()
-            .copied()
-            .filter(|&index| !cold_track_width_is_final(&scratch, project, index))
-            .collect();
-        if !ambiguous.is_empty()
-            && !self.resolve_mono_widths(
-                project,
-                soundfont_path,
-                sample_rate,
-                plugin_instances,
-                &scratch,
-                &ambiguous,
-                pass.workers,
-            )?
-        {
-            return Ok(None);
+        if direct {
+            // Refuse unexpected latency or tails instead of padding real audio.
+            if scratch.master_latency_samples != 0
+                || (master.len() / 2) as u64 != window_end - start
+            {
+                return Ok(None);
+            }
+            #[cfg(test)]
+            {
+                self.counters.direct_clip_mix_frames += master.len() / 2;
+            }
+        } else {
+            let ambiguous: Vec<_> = selected
+                .iter()
+                .copied()
+                .filter(|&index| !cold_track_width_is_final(&scratch, project, index))
+                .collect();
+            if !ambiguous.is_empty()
+                && !self.resolve_mono_widths(
+                    project,
+                    soundfont_path,
+                    sample_rate,
+                    plugin_instances,
+                    &scratch,
+                    &ambiguous,
+                    pass.workers,
+                )?
+            {
+                return Ok(None);
+            }
         }
         #[cfg(any(test, feature = "test-support"))]
         {
             self.counters.source_renders += scratch.counters.source_renders;
         }
         let output = RangeRenderOutput {
-            audio: slice_stereo_range(&master, pass.request.start_sample, pass.frames),
+            audio: slice_stereo_range(&master, pass.request.start_sample - start, pass.frames),
             stems: Vec::new(),
             sample_rate,
             frames: pass.frames,
@@ -432,13 +509,16 @@ impl RenderCache {
             cache_hit: false,
             window: None,
         };
-        self.remember_bounded_prefix(
-            project,
-            soundfont_path,
-            pass.request.end_sample,
-            None,
-            scratch,
-        );
+        // A cropped mix cannot answer a later request for a prefix.
+        if !direct {
+            self.remember_bounded_prefix(
+                project,
+                soundfont_path,
+                pass.request.end_sample,
+                None,
+                scratch,
+            );
+        }
         Ok(Some(output))
     }
 
@@ -478,7 +558,10 @@ impl RenderCache {
             }
         }
         let window = window_end.map(|end| RangeRenderRequest {
-            start_sample: 0,
+            start_sample: match purpose {
+                ScratchPurpose::DirectClips { start } => start,
+                _ => 0,
+            },
             end_sample: end,
             tracks: Some(selected.to_vec()),
             stems,
@@ -498,6 +581,9 @@ impl RenderCache {
                 window.as_ref().expect("sampler prefix requires window"),
                 end,
             ),
+            ScratchPurpose::DirectClips { .. } => {
+                RenderScope::DirectClips(window.as_ref().expect("direct clips require a window"))
+            }
             ScratchPurpose::Audio => match &window {
                 Some(request) => RenderScope::Window(request),
                 None => RenderScope::Tracks(selected),

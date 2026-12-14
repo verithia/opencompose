@@ -5,6 +5,7 @@ mod arrangement;
 mod au;
 mod builtin_failure;
 mod clips;
+mod direct_audio;
 mod drumkit;
 mod mix;
 mod mixer_routing;

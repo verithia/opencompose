@@ -349,6 +349,33 @@ pub(super) fn copy_stereo_range(buffer: &[f32], start_sample: u64, output: &mut 
     }
 }
 
+/// Project audio clips are sorted by global document order. Build the
+/// per-track views once without changing summation or fingerprint order.
+pub(super) fn clips_by_track(project: &Project) -> HashMap<&str, Vec<&oc_dsl::ast::AudioClip>> {
+    let mut tracks = HashMap::<_, Vec<_>>::new();
+    for clip in project.audio_clips() {
+        tracks.entry(clip.track.as_str()).or_default().push(clip);
+    }
+    tracks
+}
+
+#[cfg(test)]
+pub(super) fn track_clip_fingerprint(
+    project: &Project,
+    track: &oc_dsl::ast::Track,
+    sample_rate: u32,
+    root: Option<&std::path::Path>,
+) -> u64 {
+    let clips = clips_by_track(project);
+    fingerprint_with_clips(
+        project,
+        track,
+        sample_rate,
+        root,
+        clips.get(track.name.as_str()).map_or(&[], Vec::as_slice),
+    )
+}
+
 /// Content hash of one track's audio clips, including the frames the clock
 /// derives, the media stamp of each clip's file, and the preset that plays each
 /// of its musical containers.
@@ -356,11 +383,12 @@ pub(super) fn copy_stereo_range(buffer: &[f32], start_sample: u64, output: &mut 
 /// A pattern's preset overrides the hosting track's preset, so it belongs to
 /// the track's cache key: a changed pattern preset must not reuse the audio
 /// rendered with the old instrument.
-pub(super) fn track_clip_fingerprint(
+pub(super) fn fingerprint_with_clips(
     project: &Project,
     track: &oc_dsl::ast::Track,
     sample_rate: u32,
     root: Option<&std::path::Path>,
+    clips: &[&oc_dsl::ast::AudioClip],
 ) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     // Source content and inserts can change without changing lane count or a
@@ -415,11 +443,7 @@ pub(super) fn track_clip_fingerprint(
         );
     }
     let quality = crate::resample::render_quality(project);
-    for clip in project
-        .audio_clips()
-        .iter()
-        .filter(|clip| clip.track == track.name)
-    {
+    for clip in clips {
         hash_audio_clip(&mut hash, clip, root);
         // A different rung is different audio for this clip.
         hash_u64(&mut hash, u64::from(quality.step()));
