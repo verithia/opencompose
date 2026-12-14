@@ -1627,6 +1627,42 @@ fn a_backward_seek_rebuilds_only_a_lane_that_cannot_rewind() {
 }
 
 #[test]
+fn authored_sustain_survives_key_up_during_a_zero_budget_seek() {
+    use super::*;
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip c
+  - keys | preset: p
+    @0 cc64 127
+    @0 C4 q
+@track t
+  clip: c [0 - 4]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let at_target = |playing| {
+        let mut state = RenderState::new(8000);
+        state.preroll_budget = std::time::Duration::ZERO;
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.seek_to(12000).unwrap();
+        if playing {
+            state.start_playing();
+        }
+        assert!(!state.preroll_expired());
+        while state.seek_target.is_some() {
+            assert!(state.preroll_chunk() > 0);
+        }
+        state.render_chunk(CHUNK_FRAMES)
+    };
+    let expected = at_target(false);
+    assert!(expected.iter().any(|s| s.abs() > 0.001));
+    assert_eq!(at_target(true), expected);
+}
+
+#[test]
 fn playing_during_a_paused_seek_limits_preroll() {
     let project = tone_project();
     let mut state = RenderState::new(8000);

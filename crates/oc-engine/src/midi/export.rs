@@ -55,6 +55,7 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
     // but cannot supply setup or automation to the file.
     channels.retain(|index, _| selected.binary_search(index).is_ok());
     let mut losses = LossBook::default();
+    let mut pedal_owners = BTreeMap::new();
     let mut wheel_users = BTreeMap::new();
     let mut bends = bend::plan(project, &channels, &clock, options.ppq, &mut wheel_users)?;
     let mut payloads = Vec::with_capacity(selected.len());
@@ -86,6 +87,25 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
             pedals,
             expression,
         } = collect_music(project, index, channel, &clock, options.ppq, &mut losses)?;
+        if track
+            .phrases
+            .iter()
+            .any(|phrase| !phrase.controllers.is_empty())
+        {
+            if track.channel.is_some_and(|authored| authored != channel) {
+                return Err(MidiError::InvalidExport {
+                    message: "Keep the authored channel for tracks with sustain.".into(),
+                });
+            }
+            for pedal in &pedals {
+                pedal_owners.insert(pedal.channel, index);
+            }
+            if notes.iter().any(|note| note.widened) {
+                return Err(MidiError::InvalidExport {
+                    message: "Increase PPQ to preserve short notes under sustain.".into(),
+                });
+            }
+        }
         for note in &notes {
             // Notes can override both track and phrase channels.
             if let Some(users) = wheel_users.get_mut(&note.channel) {
@@ -166,6 +186,21 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
         });
     }
 
+    // Separate synth instances can share a public channel. An SMF player
+    // would let one performance's pedal release the other's held voices.
+    if !pedal_owners.is_empty() {
+        for (index, payload) in selected.iter().zip(&payloads) {
+            if payload.events.iter().any(|e| {
+                pedal_owners
+                    .get(&e.channel)
+                    .is_some_and(|owner| owner != index)
+            }) {
+                return Err(MidiError::InvalidExport {
+                    message: "Independent sustain requires separate output channels.".into(),
+                });
+            }
+        }
+    }
     for (channel, users) in wheel_users {
         if users.len() > 1 {
             losses.add(
@@ -401,6 +436,22 @@ fn collect_unplaced_pattern_losses(project: &Project, losses: &mut LossBook) {
     }
 }
 
+// The SMF writer rounds onset and duration separately. With sustain, a
+// one-tick shift can move a key release across the pedal edge and strand it.
+fn sustain_tick(quarter: f64, ppq: u16) -> Result<u64, MidiError> {
+    let tick = quarter * f64::from(ppq);
+    if !tick.is_finite()
+        || tick < 0.0
+        || tick >= u64::MAX as f64
+        || (tick - tick.round()).abs() > 1e-7
+    {
+        return Err(MidiError::InvalidExport {
+            message: "Choose a PPQ that represents every note and sustain change exactly.".into(),
+        });
+    }
+    Ok(tick.round() as u64)
+}
+
 fn collect_music(
     project: &Project,
     track_index: usize,
@@ -448,15 +499,20 @@ fn collect_music(
             for segment in segments {
                 let written =
                     offset + note.start_beat + arpeggio_offsets[index] + segment.offset_quarters;
+                let onset = written
+                    + swing_offset_quarters(
+                        offset + note.start_beat,
+                        project_swing,
+                        project.properties.swing_subdivision,
+                    );
+                if !phrase.controllers.is_empty() {
+                    sustain_tick(onset, ppq)?;
+                    sustain_tick(segment.duration_quarters, ppq)?;
+                }
                 push_note(
                     &mut music.notes,
                     ppq,
-                    written
-                        + swing_offset_quarters(
-                            offset + note.start_beat,
-                            project_swing,
-                            project.properties.swing_subdivision,
-                        ),
+                    onset,
                     segment.duration_quarters,
                     NoteMessage {
                         key: segment.pitch.checked_to_midi().ok_or_else(|| {
@@ -486,6 +542,29 @@ fn collect_music(
                     });
                 }
             }
+        }
+        let mut previous = BTreeMap::new();
+        for control in &phrase.controllers {
+            let value = control
+                .kind
+                .binary_sustain()
+                .ok_or_else(|| MidiError::InvalidExport {
+                    message: "Unsupported phrase controller. Only binary sustain is available."
+                        .into(),
+                })?;
+            let tick = sustain_tick(offset + control.start_beat, ppq)?;
+            let channel =
+                resolve_export_channel(control.channel.unwrap_or(phrase_channel), "sustain")?;
+            if previous.insert(channel, tick) == Some(tick) {
+                return Err(MidiError::InvalidExport {
+                    message: "Increase PPQ to keep distinct sustain changes.".into(),
+                });
+            }
+            music.pedals.push(PedalOut {
+                tick,
+                down: value != 0,
+                channel,
+            });
         }
         if !phrase.pedals.is_empty() {
             let phrase_end = phrase
