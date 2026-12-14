@@ -453,9 +453,11 @@ pub fn inline_media(block: &Block) -> Result<(MediaKind, &str, &str), ProviderEr
     }
 }
 
-/// One inline `input_audio` part the panel delivers for a listening tool call.
-/// The bytes stay in memory for one request and never become a file.
-pub fn inline_audio(value: &serde_json::Value) -> Result<Block, ProviderError> {
+/// Validate the encoded part once, retaining the original spelling for delivery
+/// and the exact decoded bytes for the session archive.
+pub(super) fn decode_inline_audio(
+    value: &serde_json::Value,
+) -> Result<(&str, Vec<u8>), ProviderError> {
     let invalid = || ProviderError::config("Invalid inline audio part");
     let data = value["data"]
         .as_str()
@@ -472,6 +474,13 @@ pub fn inline_audio(value: &serde_json::Value) -> Result<Block, ProviderError> {
             megabytes(MAX_FILE_BYTES)
         )));
     }
+    Ok((data, bytes))
+}
+
+/// One inline `input_audio` part the panel delivers for a listening tool call.
+/// The bytes stay in memory for one request and never become a file.
+pub fn inline_audio(value: &serde_json::Value) -> Result<Block, ProviderError> {
+    let (data, bytes) = decode_inline_audio(value)?;
     Ok(Block::Media {
         kind: MediaKind::Audio,
         mime: "audio/wav".into(),
@@ -1362,7 +1371,11 @@ mod tests {
     #[test]
     fn an_inline_audio_part_is_media_that_never_touches_disk() {
         let data = STANDARD.encode(b"RIFF-inline-wav");
-        let block = inline_audio(&json!({"data": data, "format": "wav"})).unwrap();
+        let part = json!({"data": data, "format": "wav"});
+        let (encoded, decoded) = decode_inline_audio(&part).unwrap();
+        assert_eq!(encoded, data);
+        assert_eq!(decoded, b"RIFF-inline-wav");
+        let block = inline_audio(&part).unwrap();
         let Block::Media {
             kind,
             mime,

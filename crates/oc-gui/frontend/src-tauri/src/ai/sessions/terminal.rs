@@ -1,8 +1,7 @@
 //! External activity is host context, never an assistant reply or a human
 //! prompt. Archive audio and append its references under the same store lock.
 use super::{
-    MessageKind, Store, message_meta, now, persist_auditions, read_view, saved_message,
-    turn_record, write_meta,
+    MessageKind, Store, message_meta, now, read_view, saved_message, turn_record, write_meta,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -32,9 +31,10 @@ impl Store {
                 "{text} Rendered {} to {} seconds for the external client.",
                 result["start_s"], result["end_s"]
             ));
-            persist_auditions(
+            super::audition_archive::persist_terminal_audition(
                 &self.root,
-                std::slice::from_mut(&mut row),
+                &mut row,
+                result,
                 &crate::gui_settings::load().session_audio,
             )?;
             let object = result.as_object_mut().ok_or("Missing render")?;
