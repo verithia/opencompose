@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use oc_dsl::authored::lowering::ScorePurpose;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -1293,7 +1294,14 @@ fn run() -> Result<()> {
             }
 
             // Parse
-            let (mut project, _) = project::render(&input)?;
+            // Bus-only exports also capture insert stages before a disconnected
+            // output reaches its muted sink.
+            let purpose = if stems.is_some() {
+                ScorePurpose::FullPerformance
+            } else {
+                ScorePurpose::Playback
+            };
+            let (mut project, _) = project::render(&input, purpose)?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -1629,7 +1637,7 @@ fn run() -> Result<()> {
             soundfont,
             sample_rate,
         } => {
-            let (mut project, document) = project::render(&input)?;
+            let (mut project, document) = project::render(&input, ScorePurpose::FullPerformance)?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -1862,7 +1870,12 @@ fn run() -> Result<()> {
             soundfont,
             sample_rate,
         } => {
-            let project = project::read(&input)?.lower()?;
+            let purpose = if midi_out.is_some() {
+                ScorePurpose::FullPerformance
+            } else {
+                ScorePurpose::Playback
+            };
+            let project = project::read(&input)?.lower_for(purpose)?;
             play::run(
                 &project,
                 input.parent(),
@@ -2429,7 +2442,7 @@ fn level_bake(
     if write || output.is_some() {
         anyhow::bail!("Cannot write a post-insert track gain lane into a playlist row");
     }
-    let mut project = document.lower()?;
+    let mut project = document.lower_for(ScorePurpose::FullPerformance)?;
     let key = project::level_source(&document, &mut project, index)?;
     let mut plugins = load_project_clap_instances(&project, sample_rate)
         .map_err(|error| anyhow::anyhow!("{error}"))?;

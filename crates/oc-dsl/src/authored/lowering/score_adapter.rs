@@ -7,10 +7,21 @@ impl Project {
     /// Build an ephemeral playback score. Never serialize this projection
     /// back into the authored document.
     pub fn lower(&self) -> Result<score::Project> {
-        self.lower_with_mpe(None)
+        self.lower_for(ScorePurpose::Playback)
+    }
+    /// Keep disconnected voices when a consumer reads the source performance.
+    pub fn lower_for(&self, purpose: ScorePurpose) -> Result<score::Project> {
+        self.project_score(purpose, None)
     }
     /// Supply a prepared receiver zone when the host allocates MPE notes.
     pub fn lower_with_mpe(&self, mpe: Option<score::MpeConfig>) -> Result<score::Project> {
+        self.project_score(ScorePurpose::Playback, mpe)
+    }
+    fn project_score(
+        &self,
+        purpose: ScorePurpose,
+        mpe: Option<score::MpeConfig>,
+    ) -> Result<score::Project> {
         let mut plan = self.schedule()?;
         let mut output = score::Project {
             name: self.name.clone(),
@@ -72,7 +83,7 @@ impl Project {
                 .push(track(key, instance, end, &mut plan.budget)?);
         }
         let samples = media::samples(&plan, &mut output)?;
-        let nodes = mixer::project(self, &mut plan, &mut output, &samples)?;
+        let nodes = mixer::project(self, &mut plan, &mut output, &samples, purpose)?;
         lanes::project(self, &mut plan, &mut output, &nodes)?;
         for (i, instance) in plan.instances.values().enumerate() {
             ownership::check(&output.tracks[i], &output.presets[i], instance, mpe)?;

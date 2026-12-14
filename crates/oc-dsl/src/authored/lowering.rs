@@ -5,6 +5,14 @@ use super::*;
 use crate::{ast as score, error::PlaybackGap, units::UnitError};
 use std::collections::BTreeMap;
 
+/// A disconnected audio output still owns its MIDI performance and can
+/// still be requested explicitly as an isolated source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScorePurpose {
+    Playback,
+    FullPerformance,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LowerError {
     #[error("invalid project snapshot")]
