@@ -99,22 +99,46 @@ export function ClipRoll(props: Props) {
     part: props.part, scope: props.scope, note: selected(), draft: store.dslDraft(), division: gridDivision(),
   }));
   let viewport!: HTMLDivElement;
+  let lanes!: HTMLDivElement;
   let grid!: HTMLDivElement;
   let add!: HTMLButtonElement;
   let cancel: (() => void) | undefined;
+  const defaultLane = () => roll().pads[0] ?? 60;
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[aria-pressed=true]");
   const focusNote = () => (active() ?? add)?.focus({ preventScroll: true });
   createEffect(on(context, () => { cancel?.(); insert(undefined); }));
   onCleanup(() => cancel?.());
   createEffect(() => {
-    if (!selected()) return;
-    const key = active();
-    if (!key) return;
-    const top = key.offsetTop, left = key.offsetLeft;
-    if (top < viewport.scrollTop || top + key.offsetHeight > viewport.scrollTop + viewport.clientHeight)
-      viewport.scrollTop = Math.max(0, top - viewport.clientHeight / 2);
-    if (left < viewport.scrollLeft || left + key.offsetWidth + grid.offsetLeft > viewport.scrollLeft + viewport.clientWidth)
-      viewport.scrollLeft = Math.max(0, left - viewport.clientWidth / 4);
+    const note = selected();
+    // Empty parts open at the same pad or pitch as Insert.
+    const row = note ? undefined : roll().indices.get(defaultLane());
+    if (!note && row == null) return;
+    const reveal = () => {
+      const height = viewport.clientHeight, width = viewport.clientWidth - grid.offsetLeft;
+      if (height <= 0 || width <= 0) return false;
+      const target = row == null ? active() : lanes.children.item(row);
+      if (!(target instanceof HTMLElement)) return false;
+      const top = target.offsetTop, left = note ? target.offsetLeft : 0;
+      const span = note ? target.offsetWidth : 0;
+      if (top < viewport.scrollTop || top + target.offsetHeight > viewport.scrollTop + height)
+        viewport.scrollTop = Math.max(0, top - Math.max(0, height - target.offsetHeight) / 2);
+      if (left < viewport.scrollLeft || left + span > viewport.scrollLeft + width)
+        viewport.scrollLeft = Math.max(0, left - Math.max(0, width - span) / 4);
+      return true;
+    };
+    // In the compact editor a part can change while the roll is display:none.
+    // Wait for its first usable layout only. Later resizes respect manual scroll.
+    if (reveal() || typeof ResizeObserver === "undefined") return;
+    let waiting = true;
+    const observer = new ResizeObserver(() => {
+      if (waiting && reveal()) stop();
+    });
+    function stop() {
+      waiting = false;
+      observer.disconnect();
+    }
+    observer.observe(viewport);
+    onCleanup(stop);
   });
   async function commit(change: ClipNoteChange) {
     if (blocked()) return;
@@ -171,7 +195,7 @@ export function ClipRoll(props: Props) {
   function beginInsert(lane?: Lane, start?: number) {
     if (blocked()) return;
     const note = selected();
-    const key = lane ?? note?.lane ?? roll().pads[0] ?? 60;
+    const key = lane ?? note?.lane ?? defaultLane();
     // Kits can be authored with pitched notes or pad names. Do not mix
     // those two event families when a mapped note displays a pad label.
     const pitch = typeof key === "number" ? key : note?.pitch != null ? mappedPitch(key) : undefined;
@@ -289,7 +313,7 @@ export function ClipRoll(props: Props) {
     </header>
     <div class="ce-roll" ref={viewport}>
       <div class="ce-board" style={{ "min-width": Math.min(64000, 96 + roll().end * 50) + "px" }}>
-        <div class="ce-lanes">
+        <div class="ce-lanes" ref={lanes}>
           <For each={roll().lanes}>{lane => {
             const name = typeof lane === "number" ? midiNoteName(lane) : lane;
             return <div classList={{ accidental: typeof lane === "number" && name.includes("#") }} title={name}>{name}</div>;

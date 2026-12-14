@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { TooltipLayer } from "../../components/Tooltip";
@@ -581,4 +581,73 @@ it("does not display an uncommitted channel when validation refuses an edit", as
   await waitFor(() => expect(store.error()).toBe("Unsupported routing"));
   expect(screen.getByLabelText("MIDI channel")).toHaveValue("6");
   expect(store.documentRevision()).toBe(1);
+});
+// The narrow editor removes the inactive column from layout. Simulate
+// WebKit delivering a zero size followed by the first visible layout.
+function hiddenRoll() {
+  const observers = new Set<() => void>();
+  vi.stubGlobal("ResizeObserver", class {
+    private notify: () => void;
+    constructor(notify: () => void) { this.notify = notify; }
+    observe(target: Element) { if (target.matches(".ce-roll")) observers.add(this.notify); }
+    disconnect() { observers.delete(this.notify); }
+  });
+  const { container } = render(() => <ClipEditor />);
+  const columns = container.querySelectorAll<HTMLButtonElement>(".ce-switch button");
+  const resize = () => observers.forEach(notify => notify());
+  const show = (anchor: HTMLElement) => {
+    const viewport = container.querySelector<HTMLElement>(".ce-roll")!;
+    resize();
+    expect(viewport.scrollTop).toBe(0);
+    Object.defineProperties(viewport, { clientHeight: { value: 100 }, clientWidth: { value: 160 } });
+    Object.defineProperty(container.querySelector(".ce-grid")!, "offsetLeft", { value: 96 });
+    Object.defineProperties(anchor, { offsetTop: { value: 1340 }, offsetHeight: { value: 20 },
+      offsetLeft: { value: 950 }, offsetWidth: { value: 10 } });
+    columns[3].focus();
+    fireEvent.click(columns[3]);
+    resize();
+    expect(columns[3]).toHaveFocus();
+    expect(viewport.scrollTop).toBeLessThanOrEqual(1340);
+    expect(viewport.scrollTop + 100).toBeGreaterThanOrEqual(1360);
+    expect(edits()).toEqual([]);
+    return viewport;
+  };
+  return { columns, resize, show, container };
+}
+
+it("reveals the latest instrument's note when its hidden column opens, then respects manual scroll", () => {
+  try {
+    const snap = fixture(2);
+    Object.assign(snap.authored.project.clips[0].content.Instrument.instruments[0].events[0], { position: at(6) });
+    store.applyPreviewSnapshot(snap);
+    const { columns, resize, show } = hiddenRoll();
+    fireEvent.click(columns[1]);
+    fireEvent.click(button(/^Groove/));
+    fireEvent.click(button(/^Upper/));
+    const key = button(/^C4 ·/);
+    const viewport = show(key);
+    expect(key).toHaveAttribute("aria-pressed", "true");
+    expect(viewport.scrollLeft).toBeLessThanOrEqual(950);
+    expect(viewport.scrollLeft + 64).toBeGreaterThanOrEqual(960);
+    viewport.scrollTop = 80;
+    viewport.scrollLeft = 30;
+    resize();
+    expect([viewport.scrollTop, viewport.scrollLeft]).toEqual([80, 30]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("starts an empty piano roll on the default insertion lane", () => {
+  const snap = fixture(2);
+  snap.authored.project.clips[0].content.Instrument.instruments[0].events = [];
+  store.applyPreviewSnapshot(snap);
+  try {
+    const { show, container } = hiddenRoll();
+    expect(container.querySelector(".ce-key")).toBeNull();
+    const viewport = show(container.querySelector<HTMLElement>('.ce-lanes > [title="C4"]')!);
+    expect(viewport.scrollLeft).toBe(0);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
