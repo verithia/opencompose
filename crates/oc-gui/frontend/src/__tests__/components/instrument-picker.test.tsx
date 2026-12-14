@@ -1,12 +1,14 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { emit } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { store } from "../../stores/project";
+import { mountExternalProjectChanges } from "../../stores/externalProjectChanges";
 import { panelStore } from "../../stores/panels";
 import { i18n, LOCALES } from "../../stores/i18n";
-import { invokeMock, makeSnapshot } from "../setup";
+import { invokeMock, listenMock, makeSnapshot } from "../setup";
 
 function fixture(revision = 10, added = false, start = 3) {
   const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
@@ -154,6 +156,51 @@ it("opens with Tab on a selected placement, returns focus on escape and allows t
   expect(fireEvent.keyDown(block, { key: "Tab" })).toBe(true);
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(storage.has("opencompose.instrument-picker.recent")).toBe(false);
+  expect(requests()).toEqual([]);
+});
+
+async function mountTerminal() {
+  listenMock.mockClear();
+  onTestFinished(mountExternalProjectChanges(Promise.resolve()));
+  await Promise.resolve();
+  const check = listenMock.mock.calls.find(([name]) => name === "terminal_edit_check")![1];
+  const reply = "terminal-ready-" + "a".repeat(64);
+  return (accepted: boolean) => {
+    vi.mocked(emit).mockClear();
+    check({ payload: { revision: 10, reply } });
+    expect(emit).toHaveBeenCalledExactlyOnceWith(reply, accepted);
+  };
+}
+
+it("refuses terminal edits during a picker search and releases on Escape or unmount", async () => {
+  const probe = await mountTerminal();
+  const editor = render(() => <ClipEditor />);
+  probe(true);
+  fireEvent.click(addButton());
+  await waitFor(() => expect(combo()).toHaveFocus());
+  find("studio bright");
+  probe(false);
+  expect(combo()).toHaveValue("studio bright");
+  key("Escape");
+  probe(true);
+  fireEvent.click(addButton());
+  probe(false);
+  editor.unmount();
+  probe(true);
+  expect(requests()).toEqual([]);
+});
+
+it("adopts an already approved terminal edit without dispatching a stale picker choice", async () => {
+  const probe = await mountTerminal();
+  render(() => <ClipEditor />);
+  probe(true);
+  fireEvent.click(addButton());
+  find("OpenSynth");
+  const input = combo();
+  const publish = listenMock.mock.calls.find(([name]) => name === "agent_project_changed")![1];
+  publish({ payload: { snapshot: fixture(11, true), replaces_document: false } });
+  expect(store.documentRevision()).toBe(11);
+  fireEvent.keyDown(input, { key: "Enter" });
   expect(requests()).toEqual([]);
 });
 

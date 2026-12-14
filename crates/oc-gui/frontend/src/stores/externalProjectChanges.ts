@@ -1,6 +1,7 @@
 import { createComputed, createRoot, createSignal } from "solid-js";
 import { emit, listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
+import { dialogOpen } from "./dialogs";
 import { store } from "./project";
 import { log } from "./log";
 
@@ -56,7 +57,8 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
     listen<{ revision: number; reply: string }>("terminal_edit_check", ({ payload }) => {
       if (!alive || !/^terminal-ready-[a-f0-9]{64}$/.test(payload.reply)) return;
       setTerminalAttached(true);
-      void emit(payload.reply, ready && store.acceptsTerminalEdit(payload.revision))
+      // A picker can own an unsaved draft in a portal outside the project store.
+      void emit(payload.reply, ready && !dialogOpen() && store.acceptsTerminalEdit(payload.revision))
         .catch(error => log.warn("project", String(error)));
     }),
   ];
