@@ -1,14 +1,16 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
-import { createRoot, createSignal } from "solid-js";
+import { createEffect, createRoot, createSignal } from "solid-js";
 import { invokeMock, listenMock, makeSavedFile, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { mountOsProjectOpen } from "../../stores/osProjectOpen";
 import { store } from "../../stores/project";
+import { workspaceStore } from "../../stores/workspace";
 
 let pending: { id: number; path: string }[];
 let dispose: (() => void) | undefined;
 let stop: (() => void) | undefined;
 let dirty = false, failOpen = false, failSave = false;
 beforeEach(async () => {
+  workspaceStore.reset();
   pending = []; dirty = false; failOpen = false; failSave = false;
   invokeMock.mockClear(); listenMock.mockClear();
   invokeMock.mockImplementation(async (command: string, args?: unknown) => {
@@ -47,7 +49,7 @@ describe("OS project delivery", () => {
     mount(new Promise<void>(resolve => { finish = resolve; }));
     await Promise.resolve(); wake(); expect(opened()).toHaveLength(0); finish();
     await vi.waitFor(() => expect(opened()).toHaveLength(1));
-    expect(opened()[0][1]).toEqual({path:"/music/cold.ocp", create: false, expectedRevision: 0});
+    expect(opened()[0][1]).toEqual({path:"/music/cold.ocp", create: false, expectedRevision: 0, restoreWorkspace: true});
     await vi.waitFor(() => expect(pending).toHaveLength(0));
   });
   it("handles warm notifications once and ignores current-document delivery", async () => {
@@ -56,6 +58,33 @@ describe("OS project delivery", () => {
     await vi.waitFor(() => expect(acked()).toHaveLength(1));
     pending.push({id:2,path:"/music/warm.ocp"}); wake();
     await vi.waitFor(() => expect(acked()).toHaveLength(2)); expect(opened()).toHaveLength(1);
+  });
+  it("publishes a warm nested file and its restored scope together", async () => {
+    const path = "/music/sub/next.ocp";
+    const observed: (string | null)[] = [];
+    const original = invokeMock.getMockImplementation()!;
+    let finish!: () => void;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "workspace_current") return new Promise(resolve => {
+        finish = () => resolve({ path: "/music", chosen: true, detached: false, projects: [] });
+      });
+      return original(command, args);
+    });
+    createRoot(end => {
+      dispose = end;
+      createEffect(() => { observed.push(workspaceStore.scopePath()); });
+      stop = mountOsProjectOpen(Promise.resolve());
+    });
+    pending.push({ id: 1, path });
+    wake();
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(acked()).toHaveLength(0);
+    finish();
+    await vi.waitFor(() => expect(acked()).toHaveLength(1));
+    expect(store.filePath()).toBe(path);
+    expect(workspaceStore.scopePath()).toBe("/music");
+    expect(observed).toContain("/music");
+    expect(observed).not.toContain("/music/sub");
   });
   it("opens a score path as authored when delivered through the OS", async () => {
     expect(store.authored()).toBeFalsy();
@@ -118,6 +147,7 @@ describe("OS project delivery", () => {
     failOpen = true; pending.push({id:1,path:"/music/missing.ocp"}); mount();
     await vi.waitFor(() => expect(acked()).toHaveLength(1)); expect(store.filePath()).toBe("/music/current.ocp");
     expect(store.error()).toContain("Open failed");
+    expect(invokeMock.mock.calls.some(([command]) => command === "workspace_current")).toBe(false);
   });
   it("defers while another modal owns the document", async () => {
     const [blocked, setBlocked] = createSignal(true); pending.push({id:1,path:"/music/later.ocp"});

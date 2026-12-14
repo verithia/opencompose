@@ -258,6 +258,7 @@ pub async fn clip_project(
     path: String,
     create: bool,
     expected_revision: u64,
+    restore_workspace: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, ProjectError> {
     let state = app.state::<AppState>();
@@ -266,9 +267,25 @@ pub async fn clip_project(
     let load_epoch = begin_project_load(&state);
     let path = PathBuf::from(path);
     let input = path.clone();
-    let candidate = run_blocking(move || {
+    let restore = !create && restore_workspace == Some(true);
+    let (previous, forget_epoch) = if restore {
+        let inner = state.lock_inner();
+        let previous = if inner.session_lock.is_some()
+            && !matches!(
+                inner.workspace,
+                Some(crate::state::WorkspaceChoice::Folder(_))
+            ) {
+            inner.file_path.clone()
+        } else {
+            None
+        };
+        (previous, inner.workspace_forget_epoch)
+    } else {
+        (None, 0)
+    };
+    let (candidate, scope) = run_blocking(move || {
         use crate::state::clip_document::Candidate;
-        if create {
+        let candidate = if create {
             let name = input
                 .file_stem()
                 .map(|name| name.to_string_lossy().into_owned());
@@ -287,13 +304,23 @@ pub async fn clip_project(
             )?;
             let source = String::from_utf8(bytes).map_err(|e| e.to_string())?;
             Candidate::parse(source).map_err(|e| e.message)
-        }
+        }?;
+        let scope =
+            restore.then(|| super::workspace::LaunchScope::prepare(&input, previous, forget_epoch));
+        Ok((candidate, scope))
     })
     .await
     .map_err(ProjectError::other)?;
     save_before_replacement(&app);
     let result = dispatch_replacement(app.clone(), load_epoch, move |inner| {
-        install_requested_clip(inner, path, candidate, create, expected_revision)?;
+        let install = |inner: &mut AppStateInner| {
+            install_requested_clip(inner, path, candidate, create, expected_revision)
+        };
+        if let Some(scope) = scope {
+            scope.install(inner, install)?;
+        } else {
+            install(inner)?;
+        }
         Ok(())
     })
     .await?;

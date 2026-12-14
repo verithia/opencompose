@@ -3084,6 +3084,7 @@ fn open_clip(
         path,
         create,
         expected,
+        None,
         app.clone(),
     ))?)
 }

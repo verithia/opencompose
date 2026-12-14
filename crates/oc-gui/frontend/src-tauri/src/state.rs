@@ -1391,6 +1391,8 @@ pub struct AppStateInner {
     pub session_id: String,
     /// The workspace this run works in, once the operator has chosen one.
     pub workspace: Option<WorkspaceChoice>,
+    /// Invalidate an in-flight Finder workspace lookup after Forget.
+    pub workspace_forget_epoch: u64,
     pub dirty: bool,
     /// The operator answered Don't Save: the document must never reach the file.
     /// An edit or a project load clears it, because both are about a document
@@ -1588,6 +1590,7 @@ impl AppState {
                 session_lock: None,
                 session_id: crate::autosave::new_session_id(),
                 workspace: None,
+                workspace_forget_epoch: 0,
                 dirty: false,
                 discard_pending: false,
                 exit_ready: false,

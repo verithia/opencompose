@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::ai::sessions;
 use crate::commands::workspace::{
-    MAX_PROJECTS, current_for, detached_for, open_folder_for, open_folder_with, open_for,
+    LaunchScope, MAX_PROJECTS, current_for, detached_for, open_folder_for, open_folder_with,
+    open_for, scoped_workspace,
 };
-use crate::commands::{list_for, new_for};
+use crate::commands::{list_for, new_for, open_session_from};
 use crate::state::AppState;
 use crate::workspaces::{self, FILE_NAME, Registry};
 
@@ -275,4 +276,241 @@ fn detached_still_follows_the_open_project() {
     let session = new_for(&state, None, Some("no workspace"), None).unwrap();
     assert_ne!(session.workspace_key, sessions::DETACHED_KEY);
     assert_eq!(session.workspace.as_deref(), Some(canonical(&b).as_str()));
+}
+
+fn restore_selected(inner: &mut crate::state::AppStateInner) {
+    let path = inner.file_path.clone().unwrap();
+    LaunchScope::prepare(&path, None, inner.workspace_forget_epoch)
+        .install(inner, |_| Ok::<_, ()>(()))
+        .unwrap();
+}
+
+#[test]
+fn launched_nested_project_recovers_only_the_selected_workspace_and_its_conversations() {
+    let fixture = fixture("launch-nested");
+    let root = folder(&fixture.dir, "work").canonicalize().unwrap();
+    let sub = folder(&root, "new");
+    let path = project(&sub, "Song.ocp");
+    project(&sub, "NotListed.ocp");
+    let registry = Registry::config();
+    let state = AppState::new();
+    open_project(&state, &path);
+    let chosen = open_folder_for(&state, &root).unwrap();
+    assert_eq!(chosen.total_projects, 1);
+    assert_eq!(
+        chosen.projects[0].name,
+        Path::new("new")
+            .join("Song.ocp")
+            .to_string_lossy()
+            .into_owned()
+    );
+    assert_eq!(chosen.projects[0].path, canonical(&path));
+    let saved = new_for(&state, None, Some("Nested song"), None).unwrap();
+    let before = registry.list().unwrap();
+    drop(state);
+
+    let next = AppState::new();
+    assert_eq!(current_for(&next).path, None);
+    open_project(&next, &path);
+    assert!(!current_for(&next).chosen);
+    restore_selected(&mut next.lock_inner());
+    assert_eq!(current_for(&next), chosen);
+    assert_eq!(list_for(&next, None, false).unwrap()[0].id, saved.id);
+    assert_eq!(registry.list().unwrap(), before);
+    assert_eq!(scoped_workspace(&next.lock_inner(), Some(&path)), Some(sub));
+}
+
+#[test]
+fn a_picked_descendant_adopts_its_own_directory_after_file_installation() {
+    let fixture = fixture("picker");
+    let root = folder(&fixture.dir, "songs").canonicalize().unwrap();
+    let direct = project(&root, "First.ocp");
+    let sub = folder(&root, "versions");
+    let nested = project(&sub, "Second.ocp");
+    let registry = Registry::config();
+    for explicit in [false, true] {
+        let state = AppState::new();
+        if explicit {
+            open_folder_for(&state, &root).unwrap();
+        }
+        open_project(&state, &direct);
+        open_for(&state, direct.to_str().unwrap()).unwrap();
+        assert_eq!(registry.selected(), explicit.then(|| root.clone()));
+        // The chooser has already installed the new picker result when
+        // workspace_open runs. Being the current file does not prove a re-click.
+        open_project(&state, &nested);
+        let view = open_for(&state, nested.to_str().unwrap()).unwrap();
+        assert_eq!(view.path.as_deref(), sub.to_str());
+        assert_eq!(registry.selected(), None);
+        assert_eq!(
+            scoped_workspace(&state.lock_inner(), None),
+            Some(sub.clone())
+        );
+    }
+}
+
+#[test]
+fn a_warm_launch_compares_the_outgoing_and_final_conversation_scopes_only_on_success() {
+    let fixture = fixture("warm-launch");
+    let root = folder(&fixture.dir, "songs").canonicalize().unwrap();
+    let top = project(&root, "Song.ocp");
+    let nested = project(&folder(&root, "versions"), "Other.ocp");
+    let outside = project(&folder(&fixture.dir, "outside"), "First.ocp")
+        .canonicalize()
+        .unwrap();
+    open_folder_for(&AppState::new(), &root).unwrap();
+    for (from, to, keep) in [
+        (&outside, &top, false),
+        (&top, &nested, true),
+        (&top, &outside, false),
+    ] {
+        let state = AppState::new();
+        open_project(&state, from);
+        let session = new_for(&state, None, Some("Previous"), None).unwrap();
+        open_session_from(&state, &sessions::Store::config(), &session.id, None).unwrap();
+        let held = || {
+            state
+                .lock_inner()
+                .session_lock
+                .as_ref()
+                .map(|lock| lock._guard.generation())
+        };
+        let generation = held().unwrap();
+        let scope = || LaunchScope::prepare(to, Some(from.to_path_buf()), 0);
+        let refused = scope().install(&mut state.lock_inner(), |_| Err::<(), _>("refused"));
+        assert!(refused.is_err());
+        assert_eq!(held(), Some(generation));
+        assert_eq!(state.lock_inner().file_path.as_ref(), Some(from));
+        assert!(state.lock_inner().workspace.is_none());
+        scope()
+            .install(&mut state.lock_inner(), |inner| {
+                inner.file_path = Some(to.to_path_buf());
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(held(), keep.then_some(generation));
+        let expected = if to == &outside {
+            outside.parent().unwrap()
+        } else {
+            &root
+        };
+        assert_eq!(
+            scoped_workspace(&state.lock_inner(), None).as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn forget_between_worker_lookup_and_project_install_prevents_restoration() {
+    let fixture = fixture("launch-forget");
+    let root = folder(&fixture.dir, "work").canonicalize().unwrap();
+    let song = project(&folder(&root, "sub"), "Song.ocp");
+    open_folder_for(&AppState::new(), &root).unwrap();
+    let state = AppState::new();
+    let scope = LaunchScope::prepare(&song, None, state.lock_inner().workspace_forget_epoch);
+    crate::commands::workspace::forget_for(&state, &root).unwrap();
+    scope
+        .install(&mut state.lock_inner(), |inner| {
+            inner.file_path = Some(song.clone());
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    let view = current_for(&state);
+    assert!(!view.chosen);
+    assert_eq!(view.path.as_deref(), song.parent().unwrap().to_str());
+}
+
+#[test]
+fn launched_project_never_uses_mru_siblings_or_a_forgotten_or_detached_choice() {
+    let fixture = fixture("launch-boundary");
+    let root = folder(&fixture.dir, "work").canonicalize().unwrap();
+    let song = project(&folder(&root, "sub"), "Song.ocp");
+    let sibling = folder(&fixture.dir, "work-archive").canonicalize().unwrap();
+    let other = project(&sibling, "Other.ocp");
+    let registry = Registry::config();
+    let launch = |path: &Path| {
+        let state = AppState::new();
+        open_project(&state, path);
+        restore_selected(&mut state.lock_inner());
+        current_for(&state)
+    };
+    registry.remember(&root, "before-selection").unwrap();
+    assert!(!launch(&song).chosen);
+    let explicit_file = project(&root, "Other.ocp");
+    open_for(&AppState::new(), explicit_file.to_str().unwrap()).unwrap();
+    assert!(!launch(&song).chosen);
+    let state = AppState::new();
+    open_folder_for(&state, &root).unwrap();
+    assert!(!launch(&other).chosen);
+    let detached = AppState::new();
+    detached_for(&detached);
+    open_project(&detached, &song);
+    restore_selected(&mut detached.lock_inner());
+    assert!(current_for(&detached).detached);
+    assert!(!current_for(&detached).chosen);
+    registry.clear_selection().unwrap();
+    assert!(!launch(&song).chosen);
+    assert_eq!(registry.list().unwrap().len(), 1);
+    open_folder_for(&state, &root).unwrap();
+    registry.forget(&root).unwrap();
+    assert!(!launch(&song).chosen);
+    open_folder_for(&state, &root).unwrap();
+    let live = AppState::new();
+    open_folder_for(&live, &sibling).unwrap();
+    open_folder_for(&state, &root).unwrap();
+    open_project(&live, &song);
+    restore_selected(&mut live.lock_inner());
+    assert_eq!(current_for(&live).path.as_deref(), sibling.to_str());
+}
+
+#[test]
+fn active_nested_project_keeps_the_view_bounded_and_disambiguates_names() {
+    let fixture = fixture("launch-cap");
+    let root = folder(&fixture.dir, "work").canonicalize().unwrap();
+    for index in 0..MAX_PROJECTS {
+        project(&root, &format!("{index:03}.ocp"));
+    }
+    let song = project(&folder(&root, "z"), "000.ocp");
+    let state = AppState::new();
+    open_project(&state, &song);
+    let view = open_folder_for(&state, &root).unwrap();
+    assert_eq!(view.projects.len(), MAX_PROJECTS);
+    assert_eq!(view.total_projects, MAX_PROJECTS + 1);
+    assert_eq!(view.projects[0].path, canonical(&song));
+    assert_eq!(view.projects[1].name, "000.ocp");
+    open_project(&state, &root.join("000.ocp"));
+    assert_eq!(current_for(&state).total_projects, MAX_PROJECTS);
+    std::fs::remove_file(&song).unwrap();
+    open_project(&state, &song);
+    assert_eq!(current_for(&state).total_projects, MAX_PROJECTS);
+}
+
+#[cfg(unix)]
+#[test]
+fn launched_nested_scope_refuses_symlink_escapes_and_a_retargeted_root() {
+    use std::os::unix::fs::symlink;
+    let fixture = fixture("launch-symlink");
+    let root = folder(&fixture.dir, "work").canonicalize().unwrap();
+    let outside = folder(&fixture.dir, "outside").canonicalize().unwrap();
+    let other = project(&folder(&outside, "sub"), "Other.ocp");
+    let sub = folder(&root, "sub");
+    let selected = AppState::new();
+    open_folder_for(&selected, &root).unwrap();
+    symlink(&other, sub.join("escape.ocp")).unwrap();
+    symlink(&outside, root.join("alias")).unwrap();
+    let check = |path: &Path| {
+        let state = AppState::new();
+        open_project(&state, path);
+        restore_selected(&mut state.lock_inner());
+        assert!(!current_for(&state).chosen);
+        open_project(&selected, path);
+        assert!(current_for(&selected).projects.is_empty());
+    };
+    check(&sub.join("escape.ocp"));
+    check(&root.join("alias/sub/Other.ocp"));
+    std::fs::rename(&root, root.with_extension("old")).unwrap();
+    symlink(&outside, &root).unwrap();
+    check(&root.join("sub/Other.ocp"));
+    assert!(!current_for(&selected).exists);
 }
