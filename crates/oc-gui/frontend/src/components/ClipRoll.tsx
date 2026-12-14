@@ -1,3 +1,4 @@
+import { createRollZoom } from "./ClipRollZoom";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
@@ -103,6 +104,7 @@ export function ClipRoll(props: Props) {
   let grid!: HTMLDivElement;
   let add!: HTMLButtonElement;
   let cancel: (() => void) | undefined;
+  const zoom = createRollZoom(() => ({ viewport, grid, lanes }), () => roll().end, () => cancel?.());
   const defaultLane = () => roll().pads[0] ?? 60;
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[aria-pressed=true]");
   const focusNote = () => (active() ?? add)?.focus({ preventScroll: true });
@@ -291,6 +293,7 @@ export function ClipRoll(props: Props) {
   const fields = createMemo(() => ({ owner: context(), data: insertion() ?? selected(), insert: !!insertion(), reset: reset() }));
   return <section class="ce-performance" role="group" aria-label={title()}>
     <header><strong>{title()}</strong><span>{props.part.name}</span>
+      <zoom.Controls />
       <label>{t("clipEditor.channel")} <select aria-label={t("clipEditor.channel")} disabled={blocked()} value={props.part.midi_channel ?? ""}
         onChange={e => {
           const channel = Number(e.currentTarget.value) || null;
@@ -311,8 +314,8 @@ export function ClipRoll(props: Props) {
         </Show>
       </Show>
     </header>
-    <div class="ce-roll" ref={viewport}>
-      <div class="ce-board" style={{ "min-width": Math.min(64000, 96 + roll().end * 50) + "px" }}>
+    <div class="ce-roll" ref={viewport} style={{ "--ce-height": zoom.height() }}>
+      <div class="ce-board" style={zoom.board()}>
         <div class="ce-lanes" ref={lanes}>
           <For each={roll().lanes}>{lane => {
             const name = typeof lane === "number" ? midiNoteName(lane) : lane;

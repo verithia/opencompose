@@ -75,6 +75,9 @@
 .ce-mix, .ce-details { overflow: auto; padding: 6px 8px; overflow-wrap: anywhere; line-height: 1.5; }
 .ce-mix strong { display: block; margin-top: 4px; color: var(--text-secondary); }
 .ce-performance footer { border-top: 1px solid var(--border); }
+.ce-zoom { display: flex; gap: 2px; align-items: center; }
+.clip-editor .ce-zoom button { min-width: 22px; min-height: 22px; padding: 1px 4px; }
+.ce-zoom button[data-zoom=row-out] { margin-inline-start: 4px; }
 .ce-roll { flex: 1; min-height: 0; overflow: auto; }
 .ce-board { position: relative; min-height: 100%; display: grid; grid-template-columns: 96px 1fr; }
 .ce-lanes { position: sticky; z-index: 2; left: 0; background: var(--bg-secondary); border-right: 1px solid var(--border); }

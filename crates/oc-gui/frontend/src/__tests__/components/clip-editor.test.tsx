@@ -651,3 +651,133 @@ it("starts an empty piano roll on the default insertion lane", () => {
     vi.unstubAllGlobals();
   }
 });
+
+it("keeps a short roll zoomable after shrinking a long definition", async () => {
+  const snap = fixture(2, true);
+  snap.authored.project.tracks[0].placements[0].pass.end = at(257);
+  invokeMock.mockResolvedValueOnce(snap);
+  await store.initProject();
+  const { container } = render(() => <ClipEditor />);
+  const zoom = (name: string) =>
+    fireEvent.click(container.querySelector<HTMLButtonElement>('[data-zoom="' + name + '"]')!);
+  function layout() {
+    const grid = container.querySelector<HTMLElement>(".ce-grid")!;
+    const board = grid.parentElement!;
+    const width = () => Math.round(parseFloat(board.style.width || board.style.minWidth) - 96);
+    Object.defineProperty(grid, "offsetWidth", { configurable: true, get: width });
+    grid.getBoundingClientRect = () => new DOMRect(96, 0, width(), 2560);
+    return width;
+  }
+  const long = layout();
+  expect(long()).toBe(51200);
+  for (let i = 0; i < 30; i++) zoom("time-out");
+  expect(long()).toBe(96);
+  fireEvent.click(button(/^Theme$/));
+  expect(store.selectedPlacementId()).toBe(4);
+  const short = layout();
+  const before = short();
+  expect(before).toBeGreaterThanOrEqual(96);
+  zoom("time-in");
+  expect(short()).toBeGreaterThan(before);
+  expect(edits()).toEqual([]);
+});
+
+it("accumulates subpixel pinch changes on a narrow roll", () => {
+  const { container } = render(() => <ClipEditor />);
+  const grid = container.querySelector<HTMLElement>(".ce-grid")!;
+  const board = grid.parentElement!;
+  const width = () => board.style.width ? Math.round(parseFloat(board.style.width) - 96) : 200;
+  Object.defineProperty(grid, "offsetWidth", { get: width });
+  grid.getBoundingClientRect = () => new DOMRect(96, 0, width(), 2560);
+  const gesture = (type: string, scale: number) =>
+    fireEvent(grid, Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: 196, clientY: 40, scale }));
+  gesture("gesturestart", 1);
+  for (let i = 1; i <= 100; i++) gesture("gesturechange", 1 + i / 500);
+  gesture("gestureend", 1.2);
+  expect(Math.abs(width() - 240)).toBeLessThanOrEqual(1);
+  expect(edits()).toEqual([]);
+});
+
+it("cancels a pad drag on zoom and keeps a draft when fitting", () => {
+  const { container } = render(() => <ClipEditor />);
+  const { key, grid } = drumsBoard();
+  Object.defineProperty(grid, "offsetWidth", { value: 400 });
+  const release = { pointerId: 7, clientX: 210, clientY: 30 };
+  fireEvent.pointerDown(key, { button: 0, pointerId: 7, clientX: 10, clientY: 10 });
+  fireEvent.pointerMove(window, release);
+  expect(grid.querySelector(".ce-ghost")).toBeTruthy();
+  fireEvent.wheel(grid, { cancelable: true, ctrlKey: true, deltaY: -90, clientX: 210, clientY: 30 });
+  expect(grid.querySelector(".ce-ghost")).toBeNull();
+  fireEvent.pointerUp(window, release);
+  enter("Velocity", "99");
+  fireEvent.click(container.querySelector<HTMLButtonElement>('[data-zoom="fit"]')!);
+  expect(screen.getByLabelText("Velocity")).toHaveValue(99);
+  expect(edits()).toEqual([]);
+});
+
+it("zooms only the local roll, holding time and pitch under the pointer", () => {
+  const { container } = render(() => <ClipEditor />);
+  const roll = container.querySelector<HTMLElement>(".ce-roll")!;
+  const grid = roll.querySelector<HTMLElement>(".ce-grid")!;
+  const labels = roll.querySelector<HTMLElement>(".ce-lanes")!;
+  const board = grid.parentElement!;
+  const row = labels.firstElementChild as HTMLElement;
+  const width = () => parseFloat(board.style.width) - 96 || 600;
+  const height = () => parseFloat(roll.style.getPropertyValue("--ce-height")) || 20;
+  Object.defineProperties(roll, { clientWidth: { value: 496 }, clientHeight: { value: 160 } });
+  Object.defineProperties(grid, { offsetLeft: { value: 96 }, offsetWidth: { get: width } });
+  roll.getBoundingClientRect = () => new DOMRect(20, 100, 496, 160);
+  grid.getBoundingClientRect = () => new DOMRect(116 - roll.scrollLeft, 100 - roll.scrollTop, width(), height() * 128);
+  row.getBoundingClientRect = () => new DOMRect(20, 100 - roll.scrollTop, 96, height());
+  roll.scrollLeft = 100;
+  roll.scrollTop = 600;
+  const wheel = (mod: WheelEventInit) => fireEvent.wheel(grid, {
+    bubbles: true, cancelable: true, deltaY: -100, clientX: 216, clientY: 140, ...mod,
+  });
+  expect(wheel({})).toBe(true);
+  expect(board.style.width).toBe("");
+  expect(wheel({ metaKey: true })).toBe(false);
+  expect(width()).toBeGreaterThan(600);
+  expect((roll.scrollLeft + 100) / width()).toBeCloseTo(1 / 3);
+  expect(roll.scrollTop).toBe(600);
+  const enlarged = width();
+  expect(wheel({ ctrlKey: true, deltaY: 100 })).toBe(false);
+  expect(width()).toBeLessThan(enlarged);
+  expect(wheel({ altKey: true })).toBe(false);
+  expect(height()).toBeGreaterThan(20);
+  expect((roll.scrollTop + 40) / height()).toBeCloseTo(32);
+  expect(edits()).toEqual([]);
+});
+
+it("offers keyboard-accessible time and row controls on both rolls without writing the project", () => {
+  const { container } = render(() => <ClipEditor />);
+  for (const drums of [false, true]) {
+    if (drums) fireEvent.click(button(/^Groove/));
+    const panel = screen.getByRole("group", { name: drums ? "Drum roll" : "Piano roll" });
+    const zoom = (action: string) => {
+      const control = panel.querySelector<HTMLButtonElement>('[data-zoom="' + action + '"]')!;
+      expect(control).toHaveAccessibleName();
+      fireEvent.click(control);
+    };
+    const board = container.querySelector<HTMLElement>(".ce-board")!;
+    const roll = container.querySelector<HTMLElement>(".ce-roll")!;
+    const grid = container.querySelector<HTMLElement>(".ce-grid")!;
+    Object.defineProperty(grid, "offsetWidth", { configurable: true, get: () => parseFloat(board.style.width) - 96 || 480 });
+    Object.defineProperty(grid, "offsetLeft", { configurable: true, value: 96 });
+    const row = container.querySelector<HTMLElement>(".ce-lanes > div")!;
+    row.getBoundingClientRect = () => new DOMRect(0, 0, 96, parseFloat(roll.style.getPropertyValue("--ce-height")) || 20);
+    zoom("time-out");
+    const small = parseFloat(board.style.width);
+    expect(small).toBeLessThan(576);
+    zoom("time-in");
+    expect(parseFloat(board.style.width)).toBeGreaterThan(small);
+    zoom("row-in");
+    const tall = parseFloat(roll.style.getPropertyValue("--ce-height"));
+    expect(tall).toBeGreaterThan(20);
+    zoom("row-out");
+    expect(parseFloat(roll.style.getPropertyValue("--ce-height"))).toBeLessThan(tall);
+    zoom("fit");
+    expect(roll.scrollLeft).toBe(0);
+    expect(edits()).toEqual([]);
+  }
+});
