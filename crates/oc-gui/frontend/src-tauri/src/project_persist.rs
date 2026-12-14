@@ -166,9 +166,14 @@ pub(crate) fn flush_receipt(
         return Ok(None);
     }
     let mut inner = state.lock_inner();
-    if receipt["revision"]
-        .as_u64()
-        .is_some_and(|revision| revision != inner.revision)
+    // Score project edits and plugin state changes can return a snapshot
+    // alongside other data. Every reported revision must own the live file.
+    if receipt
+        .get("revision")
+        .is_some_and(|revision| revision.as_u64() != Some(inner.revision))
+        || receipt
+            .get("snapshot")
+            .is_some_and(|snapshot| snapshot["revision"].as_u64() != Some(inner.revision))
     {
         return Err("The project changed before the tool could save it.".into());
     }
@@ -847,6 +852,40 @@ mod backup_tests {
         let receipt = serde_json::json!({"revision":revision});
         flush_receipt(&state, &receipt).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_delayed_nested_receipt_cannot_save_a_different_score() {
+        let (dir, first, state, _) = dirty_score();
+        let prior = crate::commands::snapshot(&state.lock_inner());
+        let path = dir.path().join("other.ocp");
+        let (source, current) = {
+            let mut inner = state.lock_inner();
+            crate::commands::create_project_in(&mut inner, Some(path.clone())).unwrap();
+            inner.dsl_source.push_str("\n// unsaved edit\n");
+            inner.dirty = true;
+            inner.bump_revision();
+            (inner.dsl_source.clone(), crate::commands::snapshot(&inner))
+        };
+        let before = fs::read_to_string(&path).unwrap();
+        assert_ne!(before, source);
+        for mut late in [
+            serde_json::json!({"snapshot": prior}),
+            serde_json::json!({"snapshot": prior, "revision": current.revision}),
+            serde_json::json!({"snapshot": {}}),
+            serde_json::json!({"snapshot": current, "revision": null}),
+        ] {
+            after_tool(&state, "plugins_apply_state", &mut late);
+            assert_eq!(late["project_file_saved"], false);
+            assert_eq!(fs::read_to_string(&path).unwrap(), before);
+            assert!(!backup_path(&path).exists());
+        }
+        let mut valid = serde_json::json!({"snapshot": current});
+        after_tool(&state, "project_edit", &mut valid);
+        assert!(valid.get("project_file_error").is_none(), "{valid}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), before);
+        assert_eq!(fs::read_to_string(first).unwrap(), "original");
     }
 
     #[test]
