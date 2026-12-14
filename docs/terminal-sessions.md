@@ -169,6 +169,13 @@ An untitled project still waits for the first message. Save it and choose
 **New conversation** to attach before sending anything.
 
 In a terminal using that profile, run `ocp session discover`.
+After a restart, the desktop can reopen the project before the assistant
+panel restores its conversation. If discovery returns `binding` and asks
+you to select a conversation, open the panel and check the selection.
+Select the project's conversation if needed, then run discovery again.
+You can close the panel after selection. Discovery itself never opens or
+creates a conversation.
+
 Verify `mode` is `desktop` and check all four identities yourself.
 With the same shell function above, set `work`,
 the project filename, `conversation` and `host` to the selected values.
