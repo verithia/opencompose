@@ -35,7 +35,8 @@ export function destination(route: Destination): string {
   if (route === "Master") return t("mixer.master");
   if ("Bus" in route) return busName(route.Bus);
   const { owner, effect, input } = route.Sidechain;
-  const source = "Bus" in owner ? busName(owner.Bus) : [owner.Clip.clip, owner.Clip.instrument, port(owner.Clip.output)].join(" / ");
+  const source = owner === "Master" ? t("mixer.master")
+    : "Bus" in owner ? busName(owner.Bus) : [owner.Clip.clip, owner.Clip.instrument, port(owner.Clip.output)].join(" / ");
   return source + " · " + ("Label" in effect ? effect.Label : "FX " + effect.Position) + " · SC " + input;
 }
 

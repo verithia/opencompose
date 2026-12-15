@@ -26,6 +26,7 @@ import { addPresetTrack, PRESET_DOCUMENT_TYPE, presetInstrument } from "./preset
 import { PresetPicker, type SoundSource } from "./PresetPicker";
 import { useTooltip } from "./Tooltip";
 import { resolvePresetForDisplay } from "../utils/presetInheritance";
+import { automationClipRange } from "../utils/automationClipRange";
 
 /** Human name of the instrument a preset belongs to, e.g. a VST3 name or `OpenSynth`. */
 export function instrumentLabel(preset: Pick<PresetDef, "source" | "plugin" | "program">): string {
@@ -482,7 +483,8 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
   const [pluginError, setPluginError] = createSignal<string | null>(null);
   const [hasGui, setHasGui] = createSignal(false);
   const [editorBlocked, setEditorBlocked] = createSignal<string | null>(null);
-  const [guiOpen, setGuiOpen] = createSignal(false);
+  const [guiSession, setGuiSession] = createSignal<number | null>();
+  const guiOpen = () => guiSession() !== undefined;
   /** The editor runs in a helper process and can take seconds to answer. */
   const [guiOpening, setGuiOpening] = createSignal(false);
   const [expandedModules, setExpandedModules] = createSignal<Set<string>>(new Set());
@@ -664,7 +666,7 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
       setPluginError(null);
       setHasGui(false);
       setEditorBlocked(null);
-      setGuiOpen(false);
+      setGuiSession(undefined);
       setExpandedModules(new Set<string>());
       if (!isExternalPlugin()) return;
       const cached = readCachedPluginPanel(p());
@@ -683,64 +685,142 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
   ));
 
   const handleOpenGui = async () => {
-    log.info("plugin", `Opening GUI for '${p().name}'...`);
+    const { name: preset, source, plugin } = p();
+    const ownsDocument = store.parameterRequestOwner();
+    const ownsEditor = () => !disposed && ownsDocument() && p().name === preset
+      && p().source === source && p().plugin === plugin;
+    log.info("plugin", `Opening GUI for '${preset}'...`);
     setGuiOpening(true);
     try {
-      const result = await api.openPluginGui(p().name);
-      setGuiOpen(true);
-      log.info("plugin", `GUI opened for '${p().name}' (${result[0]}x${result[1]})`);
+      const [width, height, session] = await api.openPluginGui(preset);
+      if (!ownsEditor()) {
+        if (session != null) void api.closePluginGui(preset, undefined, session).catch(() => {});
+        return;
+      }
+      setGuiSession(session);
+      log.info("plugin", `GUI opened for '${preset}' (${width}x${height})`);
     } catch (e) {
-      setPluginError(String(e));
-      log.error("plugin", `Failed to open GUI for '${p().name}': ${e}`);
+      if (ownsEditor()) setPluginError(String(e));
+      log.error("plugin", `Failed to open GUI for '${preset}': ${e}`);
     } finally {
       setGuiOpening(false);
     }
   };
 
   const handleCloseGui = async () => {
+    const session = guiSession();
+    if (session === undefined) return;
     log.info("plugin", `Closing GUI for '${p().name}'...`);
     try {
-      await api.closePluginGui(p().name);
+      await api.closePluginGui(p().name, undefined, session);
     } catch (_) {}
-    setGuiOpen(false);
+    if (guiSession() === session) setGuiSession(undefined);
   };
 
   // Poll for GUI close (native X button) and for the notifications the plugin
   // reports. The parameter list is re-read only when one of them says a value
   // or the inventory moved: enumerating every parameter four times a second
   // stuttered the plugin's own window and every other command.
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  const [nativePick, setNativePick] = createSignal<{
+    preset: string;
+    track: number;
+    revision: number;
+    session: number | null;
+    baseline: number;
+    touch?: api.NativePluginTouch;
+  } | null>(null);
+  const [nativePickPending, setNativePickPending] = createSignal(false);
+  const nativePickTrack = () => {
+    const selected = store.selectedTrackIndex();
+    if (selected !== null && store.project.tracks[selected]?.preset === p().name) return selected;
+    return usedBy().length === 1
+      ? store.project.tracks.findIndex(track => track.preset === p().name) : -1;
+  };
+  const nativePickedLabel = () => {
+    const pick = nativePick();
+    if (!pick?.touch) return null;
+    return pluginParams().find(param => param.id === pick.touch!.parameter_id)?.name ?? null;
+  };
+
+  createEffect(on(() => [p().name, guiSession(), store.documentIdentity()], () => setNativePick(null)));
+
+  async function pickNativeParameter() {
+    const session = guiSession();
+    if (nativePickPending() || session === undefined) return;
+    const preset = p().name;
+    const track = nativePickTrack();
+    if (track < 0) return;
+    const revision = store.projectRevision;
+    const owns = store.parameterRequestOwner();
+    setNativePickPending(true);
+    try {
+      const current = await api.pollPluginHostEvents(preset, session);
+      if (owns() && p().name === preset && guiSession() === session) {
+        setNativePick({ preset, track, revision, session, baseline: current.native_touch?.generation ?? 0 });
+      }
+    } catch (error) {
+      if (owns()) setProfileError(String(error));
+    } finally {
+      setNativePickPending(false);
+    }
+  }
+
+  async function createNativeClip(useLoop: boolean) {
+    const pick = nativePick();
+    if (!pick?.touch || nativePickPending() || p().name !== pick.preset || guiSession() !== pick.session) return;
+    const owns = store.parameterRequestOwner();
+    const range = automationClipRange(store.project.properties, store.transport().position_beats, useLoop ? store.loopRegion() : null);
+    setNativePickPending(true);
+    try {
+      const result = await api.createNativePluginAutomationClip({
+        preset: pick.preset, track: pick.track, touch: pick.touch, range, revision: pick.revision,
+      });
+      if (owns() && p().name === pick.preset) {
+        store.applyAiSnapshot(result);
+        setNativePick(null);
+      }
+    } catch (error) {
+      if (owns()) setProfileError(String(error));
+    } finally {
+      setNativePickPending(false);
+    }
+  }
 
   createEffect(() => {
-    if (guiOpen()) {
+    const session = guiSession();
+    if (session !== undefined) {
       // Start polling at 4Hz
-      pollTimer = setInterval(async () => {
+      const timer = setInterval(async () => {
         const name = p().name;
         const generation = inventoryGeneration;
         const ownsDocument = store.parameterRequestOwner();
-        const ownsPoll = () => !disposed && ownsDocument() && p().name === name && inventoryGeneration === generation;
+        const ownsPoll = () => !disposed && ownsDocument() && p().name === name
+          && inventoryGeneration === generation && guiSession() === session;
         try {
           // Check if GUI was closed externally
-          const closed = await api.pollPluginGuiClosed(name);
+          const closed = await api.pollPluginGuiClosed(name, session);
           if (!ownsPoll()) return;
-          if (closed) {
-            setGuiOpen(false);
-            log.info("plugin", `GUI closed externally for '${p().name}'`);
-          }
+          if (closed) log.info("plugin", `GUI closed externally for '${p().name}'`);
           // A helper that crashed reports a sentence here; keep the inspector usable.
           const failure = await api.pluginEditorStatus(name);
           if (!ownsPoll()) return;
           if (failure) {
             setEditorBlocked(failure);
-            setGuiOpen(false);
+            setGuiSession(undefined);
             setPluginError(failure);
             log.error("plugin", `Editor failed for '${p().name}': ${failure}`);
           }
-          if (!guiOpen()) return;
+          if (closed) setGuiSession(undefined);
+          if (!ownsPoll()) return;
           // Refresh params only when the plugin reported a change (a knob move,
           // a program change, a reload), not on a fixed timer.
-          const report = await api.pollPluginHostEvents(name);
+          const report = await api.pollPluginHostEvents(name, session);
           if (!ownsPoll()) return;
+          const pick = nativePick();
+          if (pick?.preset === name && pick.session === session && report.native_touch
+            && report.native_touch.generation !== pick.baseline) {
+            setNativePick({ ...pick, touch: report.native_touch });
+          }
           if (report.params_changed) {
             const refresh = ++inventoryGeneration;
             const params = await api.getPluginParams(name);
@@ -750,17 +830,12 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
           }
         } catch (_) {}
       }, 250);
-    } else {
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
-      }
+      onCleanup(() => clearInterval(timer));
     }
   });
 
   onCleanup(() => {
     cancelAutoLoad();
-    if (pollTimer) clearInterval(pollTimer);
     disposed = true;
     for (const session of activeParamGestures) void endParamGesture(session);
   });
@@ -1268,6 +1343,33 @@ function PresetDetail(props: { preset: PresetDef; onSelect?: (name: string | nul
                 {pluginLoaded() || pluginError() ? "\u21BB" : i18n.t("preset.reloadParams")}
               </button>
           </div>
+          <Show when={(p().source === "vst3" || p().source === "clap") && guiOpen()}>
+            <div class="clap-btn-row">
+              <button type="button" class="clap-gui-btn"
+                disabled={nativePickPending() || nativePickTrack() < 0}
+                onClick={() => {
+                  if (nativePick()) setNativePick(null);
+                  else void pickNativeParameter();
+                }}>
+                {i18n.t(nativePick() ? "preset.nativeCancelPick" : "preset.nativePick")}
+              </button>
+              <Show when={nativePick()}>
+                <span role="status">{nativePickedLabel() ?? i18n.t("preset.nativeTouchParameter")}</span>
+              </Show>
+              <Show when={nativePickedLabel()}>
+                <button type="button" class="clap-gui-btn" disabled={nativePickPending()}
+                  onClick={() => void createNativeClip(false)}>
+                  {i18n.t("preset.nativeCreateClip")}
+                </button>
+                <Show when={store.loopRegion()}>
+                  <button type="button" class="clap-gui-btn" disabled={nativePickPending()}
+                    onClick={() => void createNativeClip(true)}>
+                    {i18n.t("preset.nativeCreateLoopClip")}
+                  </button>
+                </Show>
+              </Show>
+            </div>
+          </Show>
           <Show when={editorBlocked()}>
             <div style={{ color: "var(--stop-red)", "font-size": "var(--font-size-xs)", "margin-top": "4px" }}>
               {editorBlocked()}

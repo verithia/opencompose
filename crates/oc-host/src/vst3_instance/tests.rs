@@ -663,11 +663,72 @@ fn sidechain_audio_reaches_the_selected_input_bus() {
 
 #[test]
 fn sidechain_index_skips_a_zero_channel_bus() {
-    let (mut instance, _) = test_support::fake_instance_with_buses(1, 3, 512);
-    instance.input_bus_channels[1] = 0;
+    let control = Arc::new(test_support::FakeControl::default());
+    control.input_bus_count.store(3, Ordering::Relaxed);
+    *control.empty_input_bus.lock().unwrap() = Some(1);
+    let instance = test_support::fake_effect_instance(&control, 2, 512);
     assert_eq!(instance.sidechain_input_count(), 1);
     assert_eq!(instance.sidechain_input_bus(0), Some(2));
     assert_eq!(instance.sidechain_input_bus(1), None);
+    assert_eq!(instance.sidechain_input_labels(), ["Input 2"]);
+    assert_eq!(
+        instance.output_port_names().collect::<Vec<_>>(),
+        [Some("Bus 1")]
+    );
+}
+
+#[test]
+fn native_automation_key_uses_controller_id_across_label_changes() {
+    let control = Arc::new(test_support::FakeControl::default());
+    control.input_bus_count.store(1, Ordering::Relaxed);
+    let mut plugin = test_support::fake_effect_instance(&control, 2, 512);
+    let id = test_support::FAKE_PARAM_ID;
+    let key = plugin.automation_key(id, "Previous name");
+    assert!(plugin.queue_param_by_name(&key, 0.375, 7));
+    let foreign = oc_dsl::automation::vst3_automation_key([9; 16], id, "Gain");
+    assert!(!plugin.queue_param_by_name(&foreign, 0.8, 0));
+    assert!(!plugin.queue_param_by_name(&key, 1.1, 0));
+    plugin.process_with_transport(&mut [0.1; 64], 48_000, None);
+    let events = control.param_changes.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].param_id, id);
+    assert_eq!(events[0].sample_offset, 7);
+    assert_eq!(events[0].value, 0.375);
+}
+
+#[test]
+fn native_automation_touch_tracks_performed_edits_only() {
+    let control = Arc::new(test_support::FakeControl::default());
+    let mut editor = test_support::fake_editor_instance(&control, 2, 512);
+    let bus = editor.bind_local_edits();
+    let id = test_support::FAKE_PARAM_ID;
+    assert_eq!(bus.native_touch(), None);
+    assert_eq!(bus.value_for(id), Some(0.5));
+
+    assert_eq!(test_support::editor_begin_edit(&control, id), kResultOk);
+    assert_eq!(test_support::editor_end_edit(&control, id), kResultOk);
+    assert_eq!(bus.native_touch(), None);
+
+    assert_eq!(
+        test_support::editor_perform_edit(&control, id + 1, 0.3),
+        kResultOk
+    );
+    assert_eq!(bus.native_touch(), None);
+    assert_eq!(test_support::editor_begin_edit(&control, id), kResultOk);
+    assert_eq!(
+        test_support::editor_perform_edit(&control, id, 0.75),
+        kResultOk
+    );
+    assert_eq!(bus.native_touch(), Some((1, id)));
+    assert_eq!(bus.value_for(id), Some(0.75));
+    assert_eq!(test_support::editor_end_edit(&control, id), kResultOk);
+    assert_eq!(bus.native_touch(), Some((1, id)));
+    assert_eq!(
+        test_support::editor_perform_edit(&control, id, 0.25),
+        kResultOk
+    );
+    assert_eq!(bus.native_touch(), Some((2, id)));
+    assert_eq!(bus.value_for(id), Some(0.25));
 }
 
 #[test]
@@ -754,6 +815,10 @@ fn state_load_negotiates_output_buses_once_not_per_block() {
     instance.set_component_state_bytes(&[]).unwrap();
 
     assert_eq!(instance.output_count(), 2);
+    assert_eq!(
+        instance.output_port_names().collect::<Vec<_>>(),
+        [Some("Bus 1"), Some("Bus 2")]
+    );
     let queries_after_state = control
         .bus_queries
         .load(std::sync::atomic::Ordering::Relaxed);

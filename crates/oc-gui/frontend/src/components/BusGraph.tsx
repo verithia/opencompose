@@ -20,6 +20,8 @@ import type { DeviceDef } from "../types/devices";
 import { FALLBACK_DEVICES, findDevice, loadDevicesCatalog } from "../devices/catalog";
 import { EffectGlyph, effectLabel } from "./effectIcons";
 import { effectDeviceId } from "./EffectsRack";
+import { sidechainPort, sidechainSource } from "./SidechainInput";
+import type { InputRoute } from "../types/project";
 
 // ============================================================================
 // DAG Model
@@ -45,7 +47,7 @@ export interface GraphNode {
   controlOutputs?: string[];
 }
 
-export type RoutingEdgeKind = "main" | "send" | "route" | "control";
+export type RoutingEdgeKind = "main" | "send" | "route" | "control" | "sidechain";
 
 /** One editable connection in the routing graph. */
 export interface RoutingEdge {
@@ -65,6 +67,7 @@ export interface RoutingEdge {
   controlOwner?: string;
   /** Human label of the device whose control input this edge lands on. */
   controlDevice?: string;
+  sidechain?: { source: string; sourceNode: string; owner: string; index: number; device: string };
 }
 
 export interface GraphEdge extends RoutingEdge {
@@ -77,6 +80,8 @@ export interface GraphEdge extends RoutingEdge {
 /** Stable identity for edge selection; target and tap are part of it. */
 export function edgeId(edge: RoutingEdge): string {
   switch (edge.kind) {
+    case "sidechain":
+      return "sidechain:" + encodeURIComponent(edge.sidechain?.owner ?? "") + ":" + edge.sidechain?.index;
     case "main":
       return `main:${edge.trackIndex}`;
     case "send":
@@ -94,6 +99,7 @@ export function edgeId(edge: RoutingEdge): string {
 
 /** The node an edge leaves from, so a selection can follow it. */
 export function edgeSourceNode(edge: RoutingEdge): string {
+  if (edge.kind === "sidechain") return edge.sidechain?.sourceNode ?? "";
   if (edge.kind === "route") return `bus:${edge.bus}`;
   if (edge.kind === "control") return `track:${edge.controlFeed}`;
   return `track:${edge.trackIndex}`;
@@ -213,9 +219,21 @@ function buildGraph(
   const collectControlRoutes = (
     ownerId: string,
     effects: Effect[],
-    routes: { kind: string; source: string; target: string }[] | undefined,
+    routes: InputRoute[] | undefined,
     trackIndex?: number,
   ) => {
+    effects.forEach((effect, index) => {
+      const source = sidechainSource(effects, routes, index);
+      if (!source) return;
+      const sourceIndex = tracks.findIndex(track => track.name === source);
+      const sourceNode = sourceIndex >= 0 ? "track:" + sourceIndex : "bus:" + source;
+      if (sourceIndex < 0 && !buses.some(bus => bus.name === source)) return;
+      const ref: RoutingEdge = {
+        kind: "sidechain", target: "fx" + (index + 1),
+        sidechain: { source, sourceNode, owner: ownerId, index, device: effectLabel(effect.effect_type) },
+      };
+      edges.push({ ...ref, id: edgeId(ref), from: sourceNode, to: ownerId });
+    });
     for (const route of routes ?? []) {
       if (route.kind !== "control") continue;
       const feed = feedOf(route.source);
@@ -343,6 +361,9 @@ function nodePreview(node: GraphNode): string {
 
 /** Accessible name for one edge, e.g. "Drums: send to reverb_bus". */
 function edgePreview(edge: GraphEdge): string {
+  if (edge.sidechain) {
+    return i18n.t("routing.sidechainEdge", { source: edge.sidechain.source, target: edge.sidechain.device + " · " + edge.target });
+  }
   if (edge.kind === "control") {
     return i18n.t("routing.controlEdgeLabel", {
       source: edge.controlSource ?? "",
@@ -366,6 +387,9 @@ function edgePreview(edge: GraphEdge): string {
 // Component
 // ============================================================================
 
+type CableSource = { kind: "control"; feed: number; source: string }
+  | { kind: "sidechain"; node: string; source: string; revision: number; document: ReturnType<typeof store.documentIdentity> };
+
 export function BusGraph(props: {
   selectedNode: string | null;
   onSelectNode: (id: string) => void;
@@ -377,11 +401,11 @@ export function BusGraph(props: {
   const [hoveredEdge, setHoveredEdge] = createSignal<string | null>(null);
   const [devices, setDevices] = createSignal<DeviceDef[]>(FALLBACK_DEVICES);
   const [status, setStatus] = createSignal<{ tone: "info" | "error"; text: string } | null>(null);
-  const [armed, setArmed] = createSignal<{ feed: number; source: string } | null>(null);
+  const [armed, setArmed] = createSignal<CableSource | null>(null);
   const [dragging, setDragging] = createSignal<{
-    feed: number; source: string; x1: number; y1: number; x2: number; y2: number;
+    cable: CableSource; x1: number; y1: number; x2: number; y2: number;
   } | null>(null);
-  let dragPointer: { pointerId: number; feed: number; source: string } | null = null;
+  let dragPointer: number | null = null;
   let svgRef: SVGSVGElement | null = null;
 
   onMount(() => {
@@ -432,7 +456,7 @@ export function BusGraph(props: {
     suppressClick = false; // a fresh press re-arms node selection
     if (e.button !== 0 || graphRef === null) return;
     const target = e.target as Element | null;
-    if (target?.closest?.(".bus-graph-node") || target?.closest?.(".bus-graph-edge")) return;
+    if (target?.closest?.(".bus-graph-node, .bus-graph-edge, [data-sc-target], [data-sc-output]")) return;
     pan = {
       pointerId: e.pointerId,
       x: e.clientX, y: e.clientY,
@@ -595,6 +619,55 @@ export function BusGraph(props: {
     return sockets;
   });
 
+  const sidechainInputs = createMemo(() => {
+    const devicesById = new Map(devices().map(device => [device.id, device]));
+    return graph().nodes.flatMap(node => {
+      const position = nodePositions().get(node.id);
+      if (!position) return [];
+      const slots = node.effects.flatMap((effect, index) => {
+        const id = effectDeviceId(effect.effect_type);
+        const hosted = typeof effect.effect_type === "object";
+        const supported = id && devicesById.get(id)?.ports?.some(port => port.kind === "audio" && !port.sums);
+        return hosted || supported ? [{ effect, hosted, index }] : [];
+      });
+      return slots.map((slot, ordinal) => ({ ...slot, node: node.id, key: `${node.id}:${slot.index}`,
+        x: position.x + 18 + ordinal * Math.min(26, (NODE_W - 36) / slots.length),
+        y: position.y + NODE_H + 1,
+      }));
+    });
+  });
+
+  const sidechainOffsets = createMemo(() => new Map(sidechainInputs().map(input => [input.key, input])));
+  const sidechainCable = (node: GraphNode): CableSource => ({
+    kind: "sidechain",
+    node: node.id,
+    source: node.kind === "track" ? store.project.tracks[Number(node.id.slice(6))].name : node.id.slice(4),
+    revision: store.projectRevision,
+    document: store.documentIdentity(),
+  });
+
+  const connectSidechain = async (cable: Extract<CableSource, { kind: "sidechain" }>, key: string) => {
+    setArmed(null);
+    if (store.documentIdentity() !== cable.document || store.projectRevision !== cable.revision) return;
+    const target = sidechainOffsets().get(key);
+    if (!target) return;
+    if (target.node === cable.node || (cable.node.startsWith("bus:") && target.node.startsWith("track:"))) {
+      setStatus({ tone: "error", text: i18n.t("routing.sidechainConnectionRefused") });
+      return;
+    }
+    const connected = await store.setEffectSidechain(target.node, target.index, cable.source, cable.revision,
+      target.hosted ? sidechainPort(target.effect) : undefined);
+    if (store.documentIdentity() !== cable.document) return;
+    setStatus(connected ? { tone: "info", text: i18n.t("routing.sidechainConnected", { source: cable.source, node: nodeLabel(target.node) }) }
+      : { tone: "error", text: i18n.t("routing.sidechainConnectionRefused") });
+  };
+
+  const armSidechain = (node: GraphNode) => {
+    const cable = sidechainCable(node);
+    setArmed(cable);
+    setStatus({ tone: "info", text: i18n.t("routing.sidechainArmHint", { source: cable.source }) });
+  };
+
   const connectControl = async (feed: number, source: string, targetId: string) => {
     setArmed(null);
     if (targetId === `track:${feed}`) {
@@ -624,7 +697,7 @@ export function BusGraph(props: {
   };
 
   const armControl = (feed: number, source: string) => {
-    setArmed({ feed, source });
+    setArmed({ kind: "control", feed, source });
     setStatus({
       tone: "info",
       text: i18n.t("routing.controlArmHint", { source }),
@@ -663,7 +736,7 @@ export function BusGraph(props: {
 
   const moveControlDrag = (event: PointerEvent) => {
     const cable = dragging();
-    if (!cable || !dragPointer || event.pointerId !== dragPointer.pointerId) return;
+    if (!cable || event.pointerId !== dragPointer) return;
     const point = svgPoint(event);
     if (!point) return;
     setDragging({ ...cable, x2: point.x, y2: point.y });
@@ -678,13 +751,20 @@ export function BusGraph(props: {
   };
 
   const endControlDrag = (event: PointerEvent) => {
-    if (!dragPointer || event.pointerId !== dragPointer.pointerId) return;
+    if (event.pointerId !== dragPointer) return;
     const cable = dragging();
     const point = svgPoint(event) ?? (cable ? { x: cable.x2, y: cable.y2 } : null);
     detachControlDrag();
     if (!cable || !point) return;
+    if (cable.cable.kind === "sidechain") {
+      const element = event.target instanceof Element ? event.target.closest("[data-sc-target]") : null;
+      const socket = element?.getAttribute("data-sc-target") ?? sidechainInputs().find(input =>
+        Math.abs(input.x - point.x) <= 7 && Math.abs(input.y - point.y) <= 7)?.key;
+      if (socket) void connectSidechain(cable.cable, socket);
+      return;
+    }
     const targetId = nodeAt(point);
-    if (targetId) void connectControl(cable.feed, cable.source, targetId);
+    if (targetId) void connectControl(cable.cable.feed, cable.cable.source, targetId);
   };
 
   const cancelControlDrag = () => {
@@ -693,8 +773,7 @@ export function BusGraph(props: {
 
   const startControlDrag = (
     event: PointerEvent,
-    feed: number,
-    source: string,
+    cable: CableSource,
     x: number,
     y: number,
   ) => {
@@ -702,9 +781,9 @@ export function BusGraph(props: {
     event.preventDefault();
     event.stopPropagation();
     suppressClick = true;
-    dragPointer = { pointerId: event.pointerId, feed, source };
+    dragPointer = event.pointerId;
     setStatus(null);
-    setDragging({ feed, source, x1: x, y1: y, x2: x, y2: y });
+    setDragging({ cable, x1: x, y1: y, x2: x, y2: y });
     document.addEventListener("pointermove", moveControlDrag);
     document.addEventListener("pointerup", endControlDrag);
     document.addEventListener("pointercancel", cancelControlDrag);
@@ -773,8 +852,9 @@ export function BusGraph(props: {
               // Two tracks share a column: a control cable between them loops
               // out to the right so it never runs through the node stack.
               const sameColumn = fp.x === tp.x;
-              const x2 = sameColumn ? tp.x + NODE_W + 10 : tp.x;
-              const y2 = tp.y + NODE_H / 2;
+              const keyInput = edge.sidechain && sidechainOffsets().get(`${edge.to}:${edge.sidechain.index}`);
+              const x2 = keyInput ? keyInput.x : sameColumn ? tp.x + NODE_W + 10 : tp.x;
+              const y2 = keyInput ? keyInput.y : tp.y + NODE_H / 2;
               const dx = Math.max(24, Math.abs(x2 - x1) * 0.5);
               return { x1, y1, x2, y2, d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}` };
             };
@@ -793,6 +873,7 @@ export function BusGraph(props: {
                     classList={{
                       send: edge.amount !== undefined,
                       control: edge.kind === "control",
+                      sidechain: edge.kind === "sidechain",
                       active: focused(),
                       selected: selected(),
                     }}
@@ -803,13 +884,19 @@ export function BusGraph(props: {
                     <path
                       d={geo().d}
                       fill="none"
-                      stroke={edge.kind === "control"
+                      stroke={edge.kind === "control" || edge.kind === "sidechain"
                         ? "var(--accent-cool)"
                         : edge.amount !== undefined || focused() ? "var(--accent)" : "var(--text-muted)"}
                       stroke-opacity={selected() ? 1 : focused() ? 0.95 : edge.kind === "control" ? 0.9 : edge.amount !== undefined ? 0.3 + edge.amount * 0.4 : 0.35}
                       stroke-width={edge.kind === "control" ? (selected() ? 2.6 : 1.8) : selected() ? 2.6 : focused() ? 1.8 : edge.amount !== undefined ? 1.1 + edge.amount * 1.1 : 1}
-                      stroke-dasharray={edge.kind === "control" ? "2,3" : edge.amount !== undefined ? "4,3" : "none"}
+                      stroke-dasharray={edge.kind === "sidechain" ? "7,3" : edge.kind === "control" ? "2,3" : edge.amount !== undefined ? "4,3" : "none"}
                     />
+                    <Show when={edge.sidechain}>
+                      <circle cx={geo().x2} cy={geo().y2} r={3} fill="var(--accent-cool)" />
+                      <text x={(geo().x1 + geo().x2) / 2} y={(geo().y1 + geo().y2) / 2 + 10} text-anchor="end"
+                        font-size="10" fill="var(--accent-cool)" stroke="var(--bg-primary)"
+                        stroke-width={3} paint-order="stroke">SC · {edge.target}</text>
+                    </Show>
                     {/* A control cable ends in a diamond so its kind survives a
                         grayscale or colour-blind rendering. */}
                     <Show when={edge.kind === "control"}>
@@ -907,7 +994,7 @@ export function BusGraph(props: {
             const label = () => node.label.length > 18 ? node.label.slice(0, 17) + "…" : node.label;
             const activate = () => {
               const pending = armed();
-              if (pending) {
+              if (pending?.kind === "control") {
                 void connectControl(pending.feed, pending.source, node.id);
                 return;
               }
@@ -1061,12 +1148,59 @@ export function BusGraph(props: {
           }}
         </For>
 
+        <Show when={sidechainInputs().length > 0}>
+          <For each={graph().nodes.filter(node => node.kind !== "master")}>
+            {node => {
+              const position = () => nodePositions().get(node.id);
+              const label = () => i18n.t("routing.sidechainOut", { node: node.label });
+              return <Show when={position()}>{point => {
+                const x = () => point().x + NODE_W + 8;
+                const y = () => point().y + NODE_H - 5;
+                return <g data-sc-output={node.id} role="button" tabIndex={0} aria-label={label()}
+                  class="bus-graph-control-socket"
+                  transform={`translate(${x()} ${y()})`}
+                  onPointerDown={event => startControlDrag(event, sidechainCable(node), x(), y())}
+                  onClick={event => { event.stopPropagation(); suppressClick = false; armSidechain(node); }}
+                  onKeyDown={event => {
+                    if (event.key !== "Enter" && event.key !== " ") return;
+                    event.preventDefault(); event.stopPropagation(); armSidechain(node);
+                  }}>
+                  <title>{label()}</title>
+                  <circle r={5} stroke="var(--accent-cool)" stroke-width={1.6} fill="var(--bg-primary)" />
+                </g>;
+              }}</Show>;
+            }}
+          </For>
+        </Show>
+        <Show when={armed()?.kind === "sidechain" || dragging()?.cable.kind === "sidechain"}>
+          <For each={sidechainInputs()}>{input => {
+            const label = () => i18n.t("routing.sidechainIn", {
+              node: nodeLabel(input.node), effect: effectLabel(input.effect.effect_type), index: input.index + 1,
+            });
+            const activate = () => {
+              const cable = armed();
+              if (cable?.kind === "sidechain") void connectSidechain(cable, input.key);
+            };
+            return <g data-sc-target={input.key} role="button" tabIndex={0} aria-label={label()}
+              class="bus-graph-control-socket" transform={`translate(${input.x} ${input.y})`}
+              onClick={event => { event.stopPropagation(); suppressClick = false; activate(); }}
+              onKeyDown={event => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault(); event.stopPropagation(); activate();
+              }}>
+              <title>{label()}</title>
+              <rect x={-6} y={-5} width={12} height={10} rx={2} stroke="var(--accent-cool)" fill="var(--bg-primary)" />
+              <text y={2.5} text-anchor="middle" font-size="7" fill="var(--text-primary)">{input.index + 1}</text>
+            </g>;
+          }}</For>
+        </Show>
+
         {/* Control outputs: one socket per @control_source fed by a track. */}
         <For each={controlSockets()}>
           {(socket) => (
             <g
               class="bus-graph-control-socket"
-              classList={{ armed: armed()?.source === socket.source }}
+              classList={{ armed: armed()?.kind === "control" && armed()?.source === socket.source }}
               data-control-socket={`${socket.feed}:${socket.source}`}
               data-control-source={socket.source}
               role="button"
@@ -1074,7 +1208,7 @@ export function BusGraph(props: {
               aria-label={i18n.t("routing.controlSocket", { source: socket.source })}
               transform={`translate(${socket.x} ${socket.y})`}
               onPointerDown={(event) =>
-                startControlDrag(event, socket.feed, socket.source, socket.x, socket.y)}
+                startControlDrag(event, { kind: "control", feed: socket.feed, source: socket.source }, socket.x, socket.y)}
               onClick={(event) => {
                 event.stopPropagation();
                 if (suppressClick) { suppressClick = false; return; }
@@ -1112,7 +1246,7 @@ export function BusGraph(props: {
               fill="none"
               stroke="var(--accent-cool)"
               stroke-width={1.8}
-              stroke-dasharray="2,3"
+              stroke-dasharray={cable().cable.kind === "sidechain" ? "7,3" : "2,3"}
               pointer-events="none"
             />
           )}

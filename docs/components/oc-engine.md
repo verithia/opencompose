@@ -42,6 +42,14 @@ generation also rechecks load eligibility and the executable digest. A lost
 or refused bundle invalidates retained PCM even when its executable bytes
 still match.
 
+## Hosted insert inspection
+
+The insert inspector uses the render path's plug-in selection, state restoration,
+and static control assignments. It exposes the restored editor or named
+parameter surface and the routable sidechain input labels. VST2 and VST3
+inspection can return the control owner without running a render probe in
+that owner.
+
 ## Offline PCM allocation
 
 The whole-span renderer checks a 1 GiB PCM budget before allocating source

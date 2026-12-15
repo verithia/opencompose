@@ -5,12 +5,14 @@ import { i18n } from "../stores/i18n";
 import { resolveBinding } from "../stores/keymap";
 import { store } from "../stores/project";
 import { hasNoteDraft, useDocumentDraft } from "../stores/documentAdmission";
-import type { BusRouteOption, BusTarget, ClipScope, OutputAction } from "../stores/projectApi";
+import { clipDetectorPorts, type BusTarget, type ClipScope, type DetectorReceiver, type OutputAction,
+  type RouteOptions } from "../stores/projectApi";
 import { destination, level, port, routes } from "../utils/clipInfo";
-import { outputEffects, portKey, type Mix, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
+import { isAutomationHostedInsert, outputEffects, portKey, type Mix, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
 import type { ClipRowPlacement } from "../utils/clipRows";
 import { useDialogFocus } from "./dialogFocus";
 import { dialogOpen, useTopmostEscape } from "./modalEscape";
+import { InsertAutomationControls } from "./InsertAutomationControls";
 import "./InstrumentPicker.css";
 import "./ClipRoutes.css";
 
@@ -23,7 +25,7 @@ function sendText(send: Send) {
 }
 
 type RouteProject = { buses: { id: number; name: string; mix?: Mix }[] };
-type BusChoice = { name: string; bus?: string; context: string; to: BusTarget };
+type BusChoice = { name: string; bus?: string; context: string; to: BusTarget | { kind: "inspect_detector"; receiver: DetectorReceiver } };
 
 type Props = { placement: ClipRowPlacement; part: Part; output: Output; preset?: Preset; scope: ClipScope; uses: number };
 const stamp = () => ({ generation: store.documentIdentity().generation, revision: store.documentRevision(), path: store.filePath() });
@@ -37,6 +39,11 @@ export function ClipRoutes(props: Props) {
   const part = props.part.name;
   const current: Send[] = !output.mix.routes || output.mix.routes === "Omitted"
     ? [{ destination: "Master" }] : output.mix.routes.Explicit;
+  const hostedInserts = () => portKey(output.selector) === "out1" && props.preset?.id != null
+    ? props.preset.effects?.find(group => portKey(group.selector) === "out1")?.chain.flatMap((effect, slot) =>
+      effect.id != null && isAutomationHostedInsert(effect.device)
+        ? [{ id: effect.id, label: effect.label, plugin: effect.device.Plugin, slot }] : []) ?? []
+    : [];
   const label = () => [placement.clipName, part, port(output.selector)].join(" / ");
   const [intent, setIntent] = createSignal<Intent>();
   const [error, setError] = createSignal("");
@@ -111,6 +118,13 @@ export function ClipRoutes(props: Props) {
     <Show when={output.mix.pan != null}><div>{pan(output.mix.pan!)}</div></Show>
     <strong>{t("clip.info.effects")}</strong>
     <div>{outputEffects(props.preset, output.selector).join(" → ") || t("effects.empty")}</div>
+    <For each={hostedInserts()}>{effect => {
+      return <details class="cr-hosted-insert">
+        <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>
+        <InsertAutomationControls plugin={effect.plugin} authored={{ kind: "clip", placement_id: placement.id,
+          clip_id: placement.clipId, instrument_id: output.instrument, preset_id: props.preset!.id!, effect_id: effect.id }} />
+      </details>;
+    }}</For>
     <div class="cr-heading">
       <strong>{t("clipEditor.routes")}</strong>
       <button type="button" data-add-route="" aria-keyshortcuts={shortcut()} aria-label={t("mixer.addSendTarget", { name: label() })}
@@ -156,17 +170,26 @@ function RoutePicker(props: PickerProps) {
   useDocumentDraft(() => query() || undefined);
   const [index, setIndex] = createSignal(0);
   const [creating, setCreating] = createSignal(false);
+  const [detector, setDetector] = createSignal<{ receiver: DetectorReceiver; name: string }>();
   let root!: HTMLDivElement;
   function cancelCreate() {
     props.clearError();
     setCreating(false);
     root.querySelector<HTMLInputElement>('input[type="search"]')?.focus({ preventScroll: true });
   }
-  const active = useTopmostEscape(() => creating() ? cancelCreate() : props.close(), () => !pending());
+  function cancelDetector() {
+    props.clearError();
+    setDetector(undefined);
+    root.querySelector<HTMLInputElement>('input[type="search"]')?.focus({ preventScroll: true });
+  }
+  const active = useTopmostEscape(() => detector() ? cancelDetector() : creating() ? cancelCreate() : props.close(), () => !pending());
   useDialogFocus(() => root, active);
-  const [options, setOptions] = createSignal<BusRouteOption[]>();
+  const [options, setOptions] = createSignal<RouteOptions>();
   const [optionsError, setOptionsError] = createSignal(false);
-  const needsOutputFacts = () => options()?.some(option => option.refusal === "needs_output_facts");
+  const refused = (reason: "duplicate" | "feedback" | "needs_output_facts") =>
+    options()?.choices.some(option => option.refusal === reason) ||
+    options()?.detectors?.some(option => option.refusal === reason);
+  const needsOutputFacts = () => refused("needs_output_facts");
   onMount(() => {
     let live = true;
     onCleanup(() => { live = false; });
@@ -185,7 +208,7 @@ function RoutePicker(props: PickerProps) {
   const choices = createMemo(() => {
     const buses = new Map(props.project.buses.map(bus => [bus.id, bus]));
     const result: BusChoice[] = [];
-    for (const { to, refusal } of options() ?? []) {
+    for (const { to, refusal } of options()?.choices ?? []) {
       if (refusal) continue;
       if (to.kind === "master") {
         result.push({ name: destination("Master"), context: t("routing.kindMain"), to });
@@ -195,6 +218,17 @@ function RoutePicker(props: PickerProps) {
           name: destination({ Bus: bus.name }), bus: bus.name, context: "→ " + routes(bus.mix), to,
         });
       }
+    }
+    for (const { owner, slot, label, receiver, refusal } of options()?.detectors ?? []) {
+      if (refusal) continue;
+      const node = owner === "Master" ? t("mixer.master") : "Bus" in owner ? owner.Bus
+        : [owner.Clip.clip, owner.Clip.instrument,
+          portKey(owner.Clip.output) === "out1" ? undefined : port(owner.Clip.output)].filter(Boolean).join(" / ");
+      result.push({
+        name: t("routing.sidechainIn", { node, index: slot + 1, effect: label }),
+        context: t("routing.kindSidechain"),
+        to: { kind: "inspect_detector", receiver },
+      });
     }
     return result;
   });
@@ -216,7 +250,14 @@ function RoutePicker(props: PickerProps) {
     return labels.concat(literal, direct, paths);
   });
   function choose(at: number) {
-    if (active() && !pending() && !creating() && matches()[at]) props.choose(matches()[at].to, props.intent.index);
+    const choice = matches()[at];
+    if (!active() || pending() || creating() || detector() || !choice) return;
+    if (choice.to.kind === "inspect_detector") {
+      props.clearError();
+      setDetector({ receiver: choice.to.receiver, name: choice.name });
+    } else {
+      props.choose(choice.to, props.intent.index);
+    }
   }
   function keydown(event: KeyboardEvent) {
     const length = matches().length;
@@ -241,6 +282,13 @@ function RoutePicker(props: PickerProps) {
     }}>
       <div ref={root} class="ce-dialog cr-picker" role="dialog" aria-modal="true" aria-label={creating() ? t("routing.createBus") : heading()}
         aria-busy={pending()} aria-describedby={id + "-scope"} tabIndex={-1}>
+        <Show when={!detector()} fallback={<DetectorPorts {...detector()!}
+          scopeId={id + "-scope"} scopeLabel={scopeLabel()} cancel={cancelDetector} error={props.error}
+          choose={(input, port_label) => {
+            const chosen = detector();
+            if (chosen && active() && !pending())
+              props.choose({ kind: "detector", receiver: chosen.receiver, input, port_label }, props.intent.index);
+          }} />}>
         <Show when={!creating()} fallback={<NewBus {...props} initial={query()} scopeId={id + "-scope"} scopeLabel={scopeLabel()} cancel={cancelCreate}
           create={(name, index) => {
             if (active() && creating() && !pending()) props.choose({ kind: "new_bus", name }, index);
@@ -260,8 +308,8 @@ function RoutePicker(props: PickerProps) {
               {(send, at) => <div classList={{ "cr-current": props.intent.index === at() }}>→ {sendText(send)}</div>}
             </For>
           </div>
-          <Show when={options()?.some(option => option.refusal === "duplicate")}><p>{t("clipEditor.duplicateRoute")}</p></Show>
-          <Show when={options()?.some(option => option.refusal === "feedback")}><p>{t("clipEditor.feedbackRoute")}</p></Show>
+          <Show when={refused("duplicate")}><p>{t("clipEditor.duplicateRoute")}</p></Show>
+          <Show when={refused("feedback")}><p>{t("clipEditor.feedbackRoute")}</p></Show>
           <Show when={needsOutputFacts()}><p role="status">{t("clipEditor.routeOutputFacts")}</p></Show>
           <Show when={optionsError()}><p role="alert">{t("clipEditor.routeOptionsError")}</p></Show>
           <div class="ce-results" id={id} role="listbox" aria-label={t("routing.targetLabel")}>
@@ -281,9 +329,56 @@ function RoutePicker(props: PickerProps) {
             <span>{t("palette.hint")}</span>
           </footer>
         </Show>
+        </Show>
       </div>
     </div>
   </Portal>;
+}
+
+function DetectorPorts(props: { receiver: DetectorReceiver; name: string; scopeId: string; scopeLabel: string;
+  cancel: () => void; error: string; choose: (input: number, label: string) => void }) {
+  const [ports, setPorts] = createSignal<string[]>();
+  const [failed, setFailed] = createSignal(false);
+  const [input, setInput] = createSignal(1);
+  let select: HTMLSelectElement | undefined;
+  let cancel!: HTMLButtonElement;
+  let active = true;
+  onCleanup(() => { active = false; });
+  onMount(async () => {
+    cancel.focus({ preventScroll: true });
+    const base = store.moveBase();
+    if (!base) { setFailed(true); return; }
+    try {
+      const labels = await clipDetectorPorts(base, props.receiver);
+      if (!active) return;
+      setPorts(labels);
+      select?.focus({ preventScroll: true });
+    } catch {
+      if (active) setFailed(true);
+    }
+  });
+  return <div class="cr-new-bus">
+    <strong>{props.name} · <span id={props.scopeId}>{props.scopeLabel}</span></strong>
+    <Show when={!ports() && !failed()}><span role="status">{t("routing.readingSidechainPorts")}</span></Show>
+    <Show when={failed()}><p role="alert">{t("routing.sidechainPortsFailed")}</p></Show>
+    <Show when={ports()?.length === 0}><p role="status">{t("routing.noSidechainPorts")}</p></Show>
+    <Show when={ports()?.length}>
+      <label>{t("routing.sidechainPort")}
+        <select ref={select} disabled={pending()} value={input()} onChange={e => setInput(Number(e.currentTarget.value))}>
+          <For each={ports()}>{(label, index) => <option value={index() + 1}>
+            {label || t("routing.sidechainPortNumber", { index: index() + 1 })}
+          </option>}</For>
+        </select>
+      </label>
+    </Show>
+    <Show when={props.error}><p role="alert">{props.error}</p></Show>
+    <button ref={cancel} type="button" disabled={pending()} onClick={props.cancel}>{t("routing.cancel")}</button>
+    <button type="button" disabled={!ports()?.length || pending()}
+      onClick={() => {
+        const label = ports()?.[input() - 1];
+        if (label !== undefined) props.choose(input(), label);
+      }}>{t("clipEditor.connectDetector")}</button>
+  </div>;
 }
 
 function NewBus(props: PickerProps & {

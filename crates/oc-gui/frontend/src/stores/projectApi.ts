@@ -7,6 +7,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ParameterTargetStamp, Project, ProjectSnapshot, RecoveryEntry } from "../types/project";
 import type { TransportSnapshot } from "../types/transport";
+import type { Destination } from "../utils/clipMusic";
 import { startNativeAudio } from "./webAudioFocus";
 
 import type {
@@ -132,7 +133,12 @@ export const clipClock = (request: {
   document_start: number; revision: number; content_epoch: number; save_epoch: number; edit: ClockEdit;
 }) => invoke<ProjectSnapshot>("clip_clock", { request });
 
-export type BusTarget = { kind: "master" } | { kind: "bus"; bus_id: number } | { kind: "new_bus"; name: string };
+export type DetectorReceiver =
+  | { kind: "master"; effect_id: number }
+  | { kind: "bus"; bus_id: number; effect_id: number }
+  | { kind: "clip"; clip_id: number; instrument_id: number; output_id?: number | null; preset_id: number; effect_id: number };
+export type BusTarget = { kind: "master" } | { kind: "bus"; bus_id: number } | { kind: "new_bus"; name: string }
+  | { kind: "detector"; receiver: DetectorReceiver; input: number; port_label: string };
 export type OutputAction = { kind: "add"; to: BusTarget } | { kind: "retarget"; index: number; to: BusTarget }
   | { kind: "remove"; index: number };
 export type OutputEdit = {
@@ -142,11 +148,19 @@ export type OutputEdit = {
 export const editOutput = (base: ClipBase, request: OutputEdit) =>
   invoke<ProjectSnapshot>("clip_edit_output", { request: { base, ...request } });
 
-export type ExistingBusTarget = Exclude<BusTarget, { kind: "new_bus" }>;
-export type BusRouteOption = { to: ExistingBusTarget; refusal: "duplicate" | "feedback" | "needs_output_facts" | null };
+type RouteRefusal = "duplicate" | "feedback" | "needs_output_facts" | null;
+export type BusRouteOption = { to: Extract<BusTarget, { kind: "master" | "bus" }>; refusal: RouteRefusal };
+export type DetectorRouteOption = {
+  receiver: DetectorReceiver; owner: Extract<Destination, { Sidechain: unknown }>["Sidechain"]["owner"];
+  slot: number; label: string; refusal: RouteRefusal;
+};
+export type RouteOptions = { choices: BusRouteOption[]; detectors: DetectorRouteOption[] };
 export type RouteOptionsRequest = Omit<OutputEdit, "action"> & { replace?: number };
 export const clipRouteOptions = (base: ClipBase, request: RouteOptionsRequest) =>
-  invoke<{ base: ClipBase; choices: BusRouteOption[] }>("clip_route_options", { request: { base, ...request } });
+  invoke<{ base: ClipBase } & RouteOptions>("clip_route_options", { request: { base, ...request } });
+
+export const clipDetectorPorts = (base: ClipBase, receiver: DetectorReceiver) =>
+  invoke<string[]>("clip_detector_ports", { request: { base, receiver } });
 
 type ClipNoteKey = { pitch: number } | { pad: string };
 export type ClipNoteUpdate = { pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number };

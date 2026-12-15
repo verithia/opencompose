@@ -90,6 +90,7 @@ impl Fixture {
             audio_busy: AtomicBool::new(false),
             main_callback_pending: AtomicBool::new(false),
             gui_close_pending: AtomicBool::new(false),
+            native_touches: NativeTouches::default(),
             flush_requested: AtomicBool::new(false),
             gui_closed: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
@@ -149,6 +150,7 @@ impl Fixture {
             prepared_gui: 0,
             prepared_midi1: false,
             prepared_parameters: Vec::new(),
+            prepared_parameter_revision: 0,
         };
         Self {
             instance: Some(instance),

@@ -59,6 +59,8 @@ AI 助手排除以下工具：
 
 使用 `project_edit` 替换片段中的一个子树时，传入路径、替换文本、当前修订号，以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`。也可以传入完整的当前源码 `expected_dsl`，每次调用只选一种形式。检查修改回执。需要刷新目标列表时，再调用 `project_get`。
 
+编辑已获取的托管乐器自动化片段时，请保留原生参数编号和 `receiver:` 插件选择器。更改显示名称会保留同一个目标。如果接收插件已更换，`project_validate` 会返回 `authored.hosted_receiver_changed` 警告，`project_get.authored.dormant_hosted_automation` 会列出未生效的片段编号。仍可编辑源码，未生效的片段会暂停参数写入。
+
 ## 工具集 {#toolsets}
 
 一个对话可以把 AI 助手的工具缩小到若干个具名工具集。工具集就是一组工具名称。对话提供你所选工具集的并集，所以取消选择某个工具集，会把它的工具同时从公布的列表和请求中移除。

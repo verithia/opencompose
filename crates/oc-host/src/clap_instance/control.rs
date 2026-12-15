@@ -110,20 +110,7 @@ impl ClapInstance {
         self.core
             .retired
             .store(true, std::sync::atomic::Ordering::Release);
-        match ClapMainExecutor::registered() {
-            Ok(executor) => {
-                if let Err((error, task)) = executor.defer_retirement(Box::new(move || drop(self)))
-                {
-                    log::error!("CLAP retirement retained: {error}");
-                    std::mem::forget(task);
-                }
-            }
-            Err(_) => {
-                // No main loop can prove safe foreign destruction here.
-                log::error!("CLAP retirement retained because no main executor is registered");
-                std::mem::forget(self);
-            }
-        }
+        ClapMainExecutor::retire_deferred(self);
     }
 
     /// Capture an owned plan to save state later.
@@ -253,7 +240,7 @@ impl ClapCore {
     }
 }
 
-fn bounded_parameter_text<const N: usize>(text: &[std::ffi::c_char; N]) -> String {
+pub(super) fn bounded_parameter_text<const N: usize>(text: &[std::ffi::c_char; N]) -> String {
     let bytes: Vec<_> = text
         .iter()
         .take_while(|byte| **byte != 0)
@@ -263,33 +250,39 @@ fn bounded_parameter_text<const N: usize>(text: &[std::ffi::c_char; N]) -> Strin
 }
 impl ClapCore {
     fn parameter_extension(&self) -> Option<*const clap_sys::ext::params::clap_plugin_params> {
-        self.can_flush
-            .store(false, std::sync::atomic::Ordering::Release);
         // SAFETY: a strong core retains its initialized immutable descriptor.
-        let query = unsafe { (*self.plugin).get_extension }?;
-        self.control_call(ClapOperation::GetExtension, || {
-            // SAFETY: the static ID and retained descriptor satisfy the exact query ABI.
-            unsafe {
-                clap_guard::extension(
-                    query,
-                    self.plugin,
-                    clap_sys::ext::params::CLAP_EXT_PARAMS.as_ptr(),
-                )
-            }
-        })
-        .ok()
-        .filter(|extension| !extension.is_null())
-        .map(|extension| {
-            let extension = extension as *const clap_sys::ext::params::clap_plugin_params;
-            // SAFETY: the live strong core retains this returned immutable extension.
-            self.can_flush.store(
-                // SAFETY: The strong Core retains the initialized plugin and its SDK params-extension table until destruction; metadata preparation reads its immutable callback slots on main.
-                unsafe { (*extension).flush.is_some() },
-                std::sync::atomic::Ordering::Release,
-            );
-            extension
-        })
+        let extension = unsafe { (*self.plugin).get_extension }
+            .and_then(|query| {
+                self.control_call(ClapOperation::GetExtension, || {
+                    // SAFETY: the static ID and retained descriptor satisfy the exact query ABI.
+                    unsafe {
+                        clap_guard::extension(
+                            query,
+                            self.plugin,
+                            clap_sys::ext::params::CLAP_EXT_PARAMS.as_ptr(),
+                        )
+                    }
+                })
+                .ok()
+            })
+            .unwrap_or(ptr::null())
+            .cast::<clap_sys::ext::params::clap_plugin_params>();
+        self.parameter_extension
+            .store(extension.cast_mut(), Ordering::Release);
+        // SAFETY: the live strong core retains the extension table and its callback.
+        self.can_flush.store(
+            unsafe { extension.as_ref() }.is_some_and(|params| params.flush.is_some()),
+            Ordering::Release,
+        );
+        (!extension.is_null()).then_some(extension)
     }
+
+    pub(super) fn cached_parameter_flush(&self) -> Option<ClapParamFlush> {
+        let extension = self.parameter_extension.load(Ordering::Acquire);
+        // SAFETY: the initialized Core retains the published immutable extension table.
+        unsafe { extension.as_ref() }?.flush
+    }
+
     fn read_parameters(&self) -> Result<Vec<PluginParam>, String> {
         let mut params = Vec::new();
 
@@ -405,11 +398,14 @@ impl ClapCore {
     }
     pub(super) fn refresh_parameters(&self) -> Result<Vec<PluginParam>, String> {
         self.check_control_thread()?;
+        let revision = self.host.native_touches.inventory_revision();
         let parameters = self.read_parameters()?;
-        *self
+        let mut cached = self
             .parameters
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = parameters.clone();
+            .unwrap_or_else(|error| error.into_inner());
+        *cached = parameters.clone();
+        self.parameter_revision.store(revision, Ordering::Release);
         Ok(parameters)
     }
     pub(super) fn apply_control_changes(&self) -> Result<(), String> {
@@ -492,10 +488,27 @@ impl ClapCore {
             size: Some(input_events_size),
             get: Some(input_events_get),
         };
-        let output = clap_output_events {
-            ctx: ptr::null_mut(),
-            try_push: Some(output_events_push),
+        let mut selectable: Vec<_> = if requested && self.host.native_touches.editor_is_open() {
+            self.parameters
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .filter(|parameter| parameter.automatable())
+                .map(CachedParam::from)
+                .collect()
+        } else {
+            Vec::new()
         };
+        selectable.sort_unstable_by_key(|parameter| parameter.id);
+        let revision = self.parameter_revision.load(Ordering::Acquire);
+        let mut edits = NativeParamOutput::for_control_flush(
+            &self.host,
+            &selectable,
+            revision,
+            &events,
+            requested,
+        );
+        let output = edits.events();
         // SAFETY: event/stream storage is borrowed only for this exact flush;
         // main is temporarily the symbolic audio thread while the owner is active.
         let result = unsafe { clap_guard::flush(flush, self.plugin, &input, &output) };
@@ -503,9 +516,23 @@ impl ClapCore {
             self.failure.record(ClapOperation::ParameterFlush, fault);
             return Err(fault.describe_for("CLAP"));
         }
+        let latest = edits.commit();
         drop(_audio);
         drop(_main);
         self.refresh_parameters()?;
+        if let Some((id, value)) = latest {
+            let mut parameters = self
+                .parameters
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(parameter) = parameters.iter_mut().find(|param| {
+                param.id == id
+                    && param.automatable()
+                    && param.flags & clap_sys::ext::params::CLAP_PARAM_IS_HIDDEN == 0
+            }) {
+                parameter.current = value.clamp(parameter.min, parameter.max);
+            }
+        }
         let queue = self
             .controls
             .lock()

@@ -2,6 +2,8 @@
 
 mod owned_gestures;
 pub use owned_gestures::*;
+mod native_automation;
+pub use native_automation::*;
 
 use std::sync::{Arc, Mutex};
 
@@ -14,8 +16,8 @@ use oc_dsl::{
     authored::{Project as AuthoredProject, validation::Capabilities},
 };
 
-use crate::state::AppState;
 use crate::state::clip_document::RouteFactsStamp;
+use crate::state::{AppState, Vst3EditorSession, Vst3EditorTouches};
 use crate::state::{UndoEdit, UndoScope, lock_vst3_preview};
 
 use super::plugin_catalog::find_plugin_requirement;
@@ -1306,12 +1308,7 @@ fn plugin_gesture_key(preset_name: &str, param_name: &str) -> String {
 }
 
 pub(crate) fn plugin_automation_lane_name(param_name: &str) -> String {
-    let mut encoded = String::from("pluginparam_");
-    for byte in param_name.as_bytes() {
-        use std::fmt::Write;
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
+    oc_dsl::automation::encode_plugin_automation_param(param_name)
 }
 
 pub(crate) fn upsert_plugin_automation_point(
@@ -2296,32 +2293,40 @@ fn editor_is_out_of_process(inner: &crate::state::AppStateInner, preset_name: &s
     }
 }
 
+fn editor_base(
+    inner: &crate::state::AppStateInner,
+    expected: Option<super::shared::DocumentBase>,
+) -> Result<super::shared::DocumentBase, String> {
+    if expected.is_some_and(|base| !base.matches(inner)) {
+        return Err("The document changed before this plug-in editor request.".into());
+    }
+    Ok(super::shared::DocumentBase::capture(inner))
+}
+
 /// Open the native GUI window for a loaded CLAP or VST3 plugin.
 ///
 /// VST2 editors are not implemented; a loaded VST2 instance returns an error.
+/// The return value contains the editor size and its VST3 window token.
 /// GUI operations MUST run on the main thread (macOS Cocoa requirement).
 #[tauri::command]
 pub async fn open_plugin_gui(
     preset_name: String,
+    base: Option<super::shared::DocumentBase>,
     app: tauri::AppHandle,
-) -> Result<(u32, u32), String> {
-    if app
-        .state::<AppState>()
-        .lock_inner()
-        .vst2_plugin_instances
-        .contains_key(&preset_name)
-    {
-        return Err("VST2 plugin editors are not supported in this build".into());
-    }
+) -> Result<(u32, u32, Option<u64>), String> {
     let state = app.state::<AppState>();
-    let out_of_process = {
+    let (base, out_of_process) = {
         let inner = state.lock_inner();
+        let base = editor_base(&inner, base)?;
+        if inner.vst2_plugin_instances.contains_key(&preset_name) {
+            return Err("VST2 plugin editors are not supported in this build".into());
+        }
         if let Some(helper) = inner.editor_helpers.get(&preset_name)
             && helper.outcome().is_none()
         {
             return Err(format!("Plugin editor '{preset_name}' is already open"));
         }
-        editor_is_out_of_process(&inner, &preset_name)
+        (base, editor_is_out_of_process(&inner, &preset_name))
     };
     if out_of_process {
         let plan = plugin_load_plan(&state, &preset_name)?;
@@ -2330,27 +2335,49 @@ pub async fn open_plugin_gui(
             None => oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format)
                 .map_err(|error| error.to_string())?,
         };
-        {
+        let preview = {
             let mut inner = state.lock_inner();
+            editor_base(&inner, Some(base))?;
             if let Some(previous) = inner.editor_helpers.remove(&preset_name)
                 && previous.outcome().is_none()
             {
                 inner.editor_helpers.insert(preset_name.clone(), previous);
                 return Err(format!("Plugin editor '{preset_name}' is already open"));
             }
-        }
+            inner.vst3_editor_sessions.remove(&preset_name);
+            inner
+                .vst3_plugin_instances
+                .get(&preset_name)
+                .cloned()
+                .ok_or("The VST3 preview is no longer available.")?
+        };
         let state_bytes = capture_vst3_state(&app, &preset_name).await?;
-        let (helper, size) = crate::editor_helper::spawn(
+        editor_base(&state.lock_inner(), Some(base))?;
+        let touches = oc_host::param_edit::HelperTouchBus::default();
+        let (helper, (width, height)) = crate::editor_helper::spawn(
             std::path::Path::new(&info.path),
             oc_host::vst3_load_selector(&info),
             &preset_name,
             Some(&state_bytes),
+            Arc::clone(&touches),
         )?;
-        state
-            .lock_inner()
-            .editor_helpers
-            .insert(preset_name.clone(), helper);
-        return Ok(size);
+        let mut inner = state.lock_inner();
+        if !base.matches(&inner)
+            || inner.editor_helpers.contains_key(&preset_name)
+            || !inner
+                .vst3_plugin_instances
+                .get(&preset_name)
+                .is_some_and(|current| Arc::ptr_eq(current, &preview))
+        {
+            drop(inner);
+            helper.kill();
+            return Err("The document or editor changed while opening the plug-in.".into());
+        }
+        let session = Vst3EditorSession::new(&preview, Vst3EditorTouches::Helper(touches));
+        let id = session.id;
+        inner.editor_helpers.insert(preset_name.clone(), helper);
+        inner.vst3_editor_sessions.insert(preset_name, session);
+        return Ok((width, height, Some(id)));
     }
     let clap_gui = {
         let inner = state.lock_inner();
@@ -2365,18 +2392,37 @@ pub async fn open_plugin_gui(
         // Resolve pointers here, not before dispatch: a queued project replacement
         // may have destroyed the old instance in the meantime.
         let state = handle.state::<AppState>();
-        // Only the macOS VST3 editor branch below records a keep-alive.
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-        let mut inner = state.lock_inner();
+        let inner = state.lock_inner();
         let result = (|| {
+            editor_base(&inner, Some(base))?;
             #[cfg(target_os = "macos")]
             if let Some(preview) = inner.vst3_plugin_instances.get(&preset_name).cloned() {
+                drop(inner);
                 let editor = {
                     let instance = lock_vst3_preview(&preview);
                     instance.try_gui_handle()?
                 };
                 if let Some(gui) = editor {
-                    let size = gui.open(&preset_name)?;
+                    editor_base(&state.lock_inner(), Some(base))?;
+                    let (width, height) = gui.open(&preset_name)?;
+                    // Ignore shared-bus edits from a previous window or from attachment.
+                    let touches =
+                        Vst3EditorTouches::preview(oc_host::param_edit::existing_bus(&preset_name));
+                    let session = Vst3EditorSession::new(&preview, touches);
+                    let id = session.id;
+                    let mut inner = state.lock_inner();
+                    if !base.matches(&inner)
+                        || !inner
+                            .vst3_plugin_instances
+                            .get(&preset_name)
+                            .is_some_and(|current| Arc::ptr_eq(current, &preview))
+                    {
+                        drop(inner);
+                        let _ = gui.close();
+                        return Err(
+                            "The document or plug-in changed while opening its editor.".into()
+                        );
+                    }
                     // The editor's instance is not in the playback graph, so
                     // keep it processing or the plugin paints "audio processing
                     // disabled". The worker owns the instance from here on: it
@@ -2406,8 +2452,10 @@ pub async fn open_plugin_gui(
                         preset_name.clone(),
                         crate::plugin_keepalive::EditorKeepAlive::spawn(setup),
                     );
-                    return Ok(size);
+                    inner.vst3_editor_sessions.insert(preset_name, session);
+                    return Ok((width, height, Some(id)));
                 }
+                return Err("The VST3 plug-in does not expose an editor.".into());
             }
             if inner.open_clap_editors.contains(&preset_name) {
                 return Err(format!("Plugin editor '{preset_name}' is already open"));
@@ -2422,19 +2470,20 @@ pub async fn open_plugin_gui(
                 return Err("The CLAP editor request belongs to a replaced instance".into());
             }
             drop(inner);
-            let size = gui.open()?;
+            let (width, height) = gui.open()?;
             let mut inner = state.lock_inner();
-            if !inner
-                .plugin_instances
-                .get(&preset_name)
-                .is_some_and(|instance| gui.is_for(instance))
+            if !base.matches(&inner)
+                || !inner
+                    .plugin_instances
+                    .get(&preset_name)
+                    .is_some_and(|instance| gui.is_for(instance))
             {
                 drop(inner);
                 let _ = gui.close();
                 return Err("The CLAP instance changed while its editor opened".into());
             }
             inner.open_clap_editors.insert(preset_name);
-            Ok(size)
+            Ok((width, height, None))
         })();
         let _ = tx.send(result);
     })
@@ -2443,23 +2492,45 @@ pub async fn open_plugin_gui(
         .map_err(|e| format!("Editor open channel error: {e}"))?
 }
 
-/// Close the native GUI window for a loaded CLAP plugin.
+/// Close the native editor. A VST3 token addresses only the window it opened.
 #[tauri::command]
-pub async fn close_plugin_gui(preset_name: String, app: tauri::AppHandle) -> Result<(), String> {
-    let clap_gui = {
+pub async fn close_plugin_gui(
+    preset_name: String,
+    base: Option<super::shared::DocumentBase>,
+    editor_session: Option<u64>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let (base, clap_gui) = {
         let state = app.state::<AppState>();
         let inner = state.lock_inner();
-        inner
-            .plugin_instances
-            .get(&preset_name)
-            .and_then(|instance| instance.gui_ptrs())
+        (
+            editor_base(&inner, base)?,
+            inner
+                .plugin_instances
+                .get(&preset_name)
+                .and_then(|instance| instance.gui_ptrs()),
+        )
     };
     let handle = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
         let state = handle.state::<AppState>();
         let mut inner = state.lock_inner();
+        if let Err(error) = editor_base(&inner, Some(base)) {
+            let _ = tx.send(Err(error));
+            return;
+        }
+        if editor_session.is_some_and(|id| {
+            inner
+                .vst3_editor_sessions
+                .get(&preset_name)
+                .is_none_or(|open| open.id != id)
+        }) {
+            let _ = tx.send(Ok(()));
+            return;
+        }
         if let Some(helper) = inner.editor_helpers.remove(&preset_name) {
+            inner.vst3_editor_sessions.remove(&preset_name);
             drop(inner);
             if helper.outcome().is_none() {
                 helper.kill();
@@ -2469,6 +2540,7 @@ pub async fn close_plugin_gui(preset_name: String, app: tauri::AppHandle) -> Res
         }
         #[cfg(target_os = "macos")]
         if let Some(preview) = inner.vst3_plugin_instances.get(&preset_name).cloned() {
+            inner.vst3_editor_sessions.remove(&preset_name);
             drop(inner);
             let result = lock_vst3_preview(&preview)
                 .try_gui_handle()
@@ -2543,6 +2615,7 @@ pub(crate) fn take_helper_exit(
 ) -> Option<crate::editor_helper::HelperExit> {
     let exit = inner.editor_helpers.get(preset_name)?.outcome()?;
     inner.editor_helpers.remove(preset_name);
+    inner.vst3_editor_sessions.remove(preset_name);
     Some(exit)
 }
 
@@ -2586,10 +2659,31 @@ pub fn plugin_editor_status(
 }
 
 /// Check if the plugin GUI was closed externally (via native X button).
-/// Returns true once, then resets the flag.
+/// An editor token keeps reporting closed after that window is gone.
 #[tauri::command]
-pub fn poll_plugin_gui_closed(preset_name: String, state: State<AppState>) -> Result<bool, String> {
-    plugin_gui_closed(&state, &preset_name)
+pub fn poll_plugin_gui_closed(
+    preset_name: String,
+    editor_session: Option<u64>,
+    state: State<AppState>,
+) -> Result<bool, String> {
+    if editor_session.is_some_and(|id| {
+        state
+            .lock_inner()
+            .vst3_editor_sessions
+            .get(&preset_name)
+            .is_none_or(|open| open.id != id)
+    }) {
+        return Ok(true);
+    }
+    if plugin_gui_closed(&state, &preset_name)? {
+        return Ok(true);
+    }
+    Ok(editor_session.is_some_and(|id| {
+        state
+            .lock_inner()
+            .vst3_editor_session(&preset_name, id)
+            .is_none()
+    }))
 }
 
 /// Whether the operator closed the editor window from its own title bar.
@@ -2632,39 +2726,44 @@ pub(crate) fn plugin_gui_closed(state: &AppState, preset_name: &str) -> Result<b
 /// AppKit main thread, which is where [`poll_plugin_gui_closed`] runs.
 #[cfg(target_os = "macos")]
 fn vst3_editor_closed(state: &AppState, preset_name: &str) -> Option<bool> {
-    let (preview, editor_open, reported_closed) = {
+    let (preview, session, reported_closed) = {
         let inner = state.lock_inner();
         let preview = inner.vst3_plugin_instances.get(preset_name)?.clone();
-        let keepalive = inner.vst3_editor_keepalives.get(preset_name);
+        let Some(keepalive) = inner.vst3_editor_keepalives.get(preset_name) else {
+            return Some(false);
+        };
         (
             preview,
-            keepalive.is_some(),
-            keepalive.is_some_and(|keepalive| keepalive.window_closed()),
+            inner
+                .vst3_editor_sessions
+                .get(preset_name)
+                .map(|open| open.id),
+            keepalive.window_closed(),
         )
     };
-    if !editor_open {
-        // Never opened, or already reported closed.
-        return Some(false);
-    }
-    let gone = reported_closed || {
-        let instance = lock_vst3_preview(&preview);
-        match instance.gui_handle() {
-            Some(gui) => {
-                let gone = gui.window_gone();
-                if gone {
-                    // Detach the view the closed window still holds.
-                    let _ = gui.close();
-                }
-                gone
-            }
-            None => false,
-        }
-    };
+    let gui = lock_vst3_preview(&preview).gui_handle();
+    let gone = reported_closed || gui.as_ref().is_none_or(|gui| gui.window_gone());
     if gone {
-        state
-            .lock_inner()
-            .vst3_editor_keepalives
-            .remove(preset_name);
+        {
+            let mut inner = state.lock_inner();
+            if inner
+                .vst3_editor_sessions
+                .get(preset_name)
+                .map(|open| open.id)
+                != session
+                || !inner
+                    .vst3_plugin_instances
+                    .get(preset_name)
+                    .is_some_and(|current| Arc::ptr_eq(current, &preview))
+            {
+                return Some(true);
+            }
+            inner.vst3_editor_sessions.remove(preset_name);
+            inner.vst3_editor_keepalives.remove(preset_name);
+        }
+        if let Some(gui) = gui {
+            let _ = gui.close();
+        }
         log::info!("[editor-monitor] '{preset_name}' was closed from its window");
     }
     Some(gone)
@@ -2686,6 +2785,7 @@ pub struct PluginHostEvents {
     pub open_editor: Option<String>,
     /// A parameter value or the inventory itself changed.
     pub params_changed: bool,
+    pub native_touch: Option<NativePluginTouch>,
 }
 
 impl PluginHostEvents {
@@ -2701,36 +2801,75 @@ impl PluginHostEvents {
 /// reports invalidates the cached inventory so the next
 /// [`get_plugin_params`] — and only that call — reads it again.
 #[tauri::command]
-pub fn poll_plugin_host_events(
+pub async fn poll_plugin_host_events(
     preset_name: String,
+    editor_session: Option<u64>,
     app: tauri::AppHandle,
-    state: State<AppState>,
 ) -> Result<PluginHostEvents, String> {
+    let handle = app.clone();
+    on_main(&app, move |state| {
+        plugin_host_events(state, &preset_name, editor_session, &handle)
+    })
+}
+
+fn plugin_host_events(
+    state: &AppState,
+    preset_name: &str,
+    editor_session: Option<u64>,
+    app: &tauri::AppHandle,
+) -> Result<PluginHostEvents, String> {
+    // A stale poll must not consume notifications or touches of a later editor.
+    if let Some(id) = editor_session {
+        let session_open = state
+            .lock_inner()
+            .vst3_editor_session(preset_name, id)
+            .is_some();
+        if !session_open || plugin_gui_closed(state, preset_name)? {
+            return Ok(PluginHostEvents::default());
+        }
+    }
     let payload = {
         let preview = {
             let inner = state.lock_inner();
-            inner.vst3_plugin_instances.get(&preset_name).cloned()
+            inner.vst3_plugin_instances.get(preset_name).cloned()
         };
         let Some(preview) = preview else {
-            return Ok(PluginHostEvents::default());
+            // The main-loop service owns CLAP flushes. Poll only the receipt.
+            let inner = state.lock_inner();
+            let native_touch = inner
+                .plugin_instances
+                .get(preset_name)
+                .filter(|_| inner.open_clap_editors.contains(preset_name))
+                .and_then(|instance| instance.native_touch())
+                .map(Into::into);
+            return Ok(PluginHostEvents {
+                native_touch,
+                ..Default::default()
+            });
         };
         let mut instance = lock_vst3_preview(&preview);
         let events = instance.poll_host_events();
         let dirty = instance.take_document_dirty();
         let open_editor = instance.take_editor_request();
         let params_changed = instance.absorb_editor_edits() > 0 || !events.is_empty() || dirty;
+        drop(instance);
+        let native_touch = editor_session.and_then(|id| {
+            let inner = state.lock_inner();
+            native_automation::vst3_native_touch(&inner, preset_name, id)
+        });
         PluginHostEvents {
             events,
             dirty,
             open_editor,
             params_changed,
+            native_touch,
         }
     };
     if payload.params_changed {
         state
             .lock_inner()
             .plugin_param_cache
-            .invalidate(&preset_name);
+            .invalidate(preset_name);
     }
     if !payload.is_empty() {
         use tauri::Emitter;

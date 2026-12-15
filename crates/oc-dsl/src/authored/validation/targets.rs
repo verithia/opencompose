@@ -8,7 +8,7 @@ use FindingKind as F;
 use synth_control::SynthControl;
 use values::ValueRule;
 
-use crate::authored::routing::{RouteIssue, resolve_effect as effect};
+use crate::authored::routing::{OutputLookup, RouteIssue, resolve_effect as effect};
 
 fn has_send(mix: Option<&OutputMix>, control: &MixControl) -> bool {
     let MixControl::To { destination } = control else {
@@ -192,6 +192,11 @@ impl<'a> Context<'a> {
                 *effect = CanonicalEffect::Resolved(index);
                 match parameter {
                     CanonicalParameter::Schema(key) => {
+                        if key.starts_with(automation::NAMED_INSERT_AUTOMATION_PREFIX)
+                            && !automation::named_insert_automation_matches(&fx.device, key)
+                        {
+                            return Err(Box::new(F::HostedReceiverChanged { target: a.clone() }));
+                        }
                         automation::validate_effect_parameter(&fx.device, key)
                             .map_err(|_| bad())?;
                         if let Some(bounds) = mapped {
@@ -334,7 +339,24 @@ impl<'a> Context<'a> {
         Ok(out)
     }
 
-    pub(super) fn automation(&self, r: &mut Report) -> Check {
+    pub(super) fn automation(&mut self, r: &mut Report) -> Check {
+        let lookup = OutputLookup::new(self.project, &self.ports, self.caps);
+        // An unavailable captured owner does not displace inherited controls.
+        self.local = self
+            .project
+            .definitions()
+            .filter_map(|clip| match &clip.content {
+                ClipContent::Automation(lane) if lookup.accepts_automation_receiver(lane) => {
+                    match &lane.target {
+                        Address::ClipParameter {
+                            clip, instrument, ..
+                        } => Some((clip.as_str(), instrument.as_str())),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
         let mut targets = HashMap::new();
         let mut ids = HashMap::new();
         let mut streams = Vec::new();
@@ -347,6 +369,24 @@ impl<'a> Context<'a> {
             let site = r
                 .site(clip.id.0, &clip.name)
                 .at(r.field(clip.id.0, "automation"));
+            if !a.has_valid_receiver_target() {
+                r.issue(
+                    site,
+                    F::UnknownTarget {
+                        target: a.target.clone(),
+                    },
+                )?;
+                continue;
+            }
+            if !lookup.accepts_automation_receiver(a) {
+                r.issue(
+                    site,
+                    F::HostedReceiverChanged {
+                        target: a.target.clone(),
+                    },
+                )?;
+                continue;
+            }
             let mapped = match a.mapped_bounds() {
                 Ok(bounds) => bounds,
                 Err(reason) => {

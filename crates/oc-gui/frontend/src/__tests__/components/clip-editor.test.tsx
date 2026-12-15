@@ -77,6 +77,139 @@ afterEach(() => {
 });
 
 const button = (name: RegExp) => screen.getByRole("button", { name });
+
+it("captures the selected hosted instrument and parameter on the captured document", async () => {
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_hosted_automation_controls") {
+      return { preset: "clip.Theme.Upper@3", controls: [{ id: 0, label: "Cutoff" }, { id: 43, label: "Cutoff" }] };
+    }
+    if (command === "create_clip_hosted_automation") return fixture(2);
+    return fallback?.(command, args);
+  });
+  render(() => <ClipEditor />);
+  const picker = button(/^Pick parameter$/);
+  fireEvent.click(picker);
+  expect(await screen.findByRole("option", { name: "Cutoff · #43" })).toBeVisible();
+  fireEvent.change(screen.getByRole("combobox", { name: "Parameter" }), { target: { value: "0" } });
+  fireEvent.click(button(/^Create automation clip$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  const target = { placement_id: 3, clip_id: 2, instrument_id: 10,
+    base: { document_start: 3, revision: 1, content_epoch: 1, save_epoch: 5 } };
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_hosted_automation_controls")?.[1])
+    .toMatchObject({ target });
+  expect(invokeMock.mock.calls.find(([command]) => command === "create_clip_hosted_automation")?.[1])
+    .toMatchObject({ request: { target, parameter_id: 0, range: { start: at(1), end: at(2) } } });
+  await waitFor(() => expect(picker).toHaveFocus());
+});
+
+it("discards hosted choices when the selected authored instrument changes", async () => {
+  const fallback = invokeMock.getMockImplementation();
+  let reply!: (catalogue: { preset: string; controls: { id: number; label: string }[] }) => void;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_hosted_automation_controls") return new Promise(resolve => { reply = resolve; });
+    return fallback?.(command, args);
+  });
+  render(() => <ClipEditor />);
+  fireEvent.click(button(/^Pick parameter$/));
+  fireEvent.click(button(/^Groove/));
+  reply({ preset: "clip.Theme.Upper@3", controls: [{ id: 7, label: "Stale Cutoff" }] });
+  await new Promise(resolve => queueMicrotask(() => resolve(undefined)));
+  expect(screen.queryByText("Stale Cutoff")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Create automation clip" })).toBeNull();
+});
+
+it("captures a fresh native touch on the exact authored receiver and closes its editor", async () => {
+  const fallback = invokeMock.getMockImplementation();
+  const presetName = "clip.Theme.Upper@3";
+  let touch = { generation: 9, parameter_id: 42, editor_session: 13 };
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_hosted_automation_controls") {
+      return { preset: presetName, controls: [{ id: 42, label: "Tone" }, { id: 43, label: "Drive" }] };
+    }
+    if (command === "open_plugin_gui") return [320, 200, 13];
+    if (command === "poll_plugin_gui_closed") return false;
+    if (command === "poll_plugin_host_events") return { native_touch: touch };
+    if (command === "create_clip_hosted_automation") return fixture(2);
+    if (command === "close_plugin_gui") return;
+    return fallback?.(command, args);
+  });
+  render(() => <ClipEditor />);
+  fireEvent.click(button(/^Pick parameter$/));
+  fireEvent.click(await screen.findByRole("button", { name: "Open plug-in editor" }));
+  await screen.findByText("Touch a control in the plug-in window.");
+  await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "poll_plugin_host_events").length)
+    .toBeGreaterThan(1));
+  expect(button(/^Create automation clip$/)).toBeDisabled();
+  touch = { generation: 10, parameter_id: 43, editor_session: 13 };
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Drive"));
+  fireEvent.click(button(/^Create automation clip$/));
+  await waitFor(() => expect(invokeMock.mock.calls.find(([command]) => command === "close_plugin_gui")?.[1])
+    .toMatchObject({ presetName, editorSession: 13, base: { document_start: 3, revision: 2 } }));
+  expect(invokeMock.mock.calls.find(([command]) => command === "open_plugin_gui")?.[1])
+    .toMatchObject({ presetName, base: { document_start: 3, revision: 1 } });
+  expect(invokeMock.mock.calls.find(([command]) => command === "create_clip_hosted_automation")?.[1])
+    .toMatchObject({ request: { target: { placement_id: 3, instrument_id: 10 },
+      parameter_id: 43, touch: { generation: 10, parameter_id: 43, editor_session: 13 } } });
+});
+
+it.each(["Vst2", "Au", "Lv2"])("binds a listed %s instrument by name without an editor", async kind => {
+  const snap = fixture(2);
+  Object.assign(snap.authored.project.presets[0], { source: { Device: { kind, plugin: "fixture" } } });
+  store.applyPreviewSnapshot(snap);
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_hosted_automation_controls") {
+      return { preset: "Upper", listed: true, controls: [{ id: 0, label: "Output Level" }] };
+    }
+    if (command === "create_clip_hosted_automation") return fixture(3);
+    return fallback?.(command, args);
+  });
+  render(() => <ClipEditor />);
+  fireEvent.click(button(/^Pick parameter$/));
+  expect(await screen.findByRole("option", { name: "Output Level · #0" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Open plug-in editor" })).toBeNull();
+  fireEvent.change(screen.getByRole("combobox", { name: "Parameter" }), { target: { value: "0" } });
+  fireEvent.click(button(/^Create automation clip$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(invokeMock.mock.calls.find(([command]) => command === "create_clip_hosted_automation")?.[1])
+    .toMatchObject({ request: { parameter_id: 0, expected_label: "Output Level" } });
+});
+
+it("lists an authored LV2 insert without offering a native editor", async () => {
+  const snap = fixture(2);
+  Object.assign(snap.authored.project.presets[0], { effects: [
+    { selector: "Main", chain: [{ id: 1003, label: "Trim", device: { Plugin: "lv2.urn:fixture" } }] },
+  ] });
+  store.applyPreviewSnapshot(snap);
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "open_insert_automation_controls") {
+      return { session: 42, controls: [{ id: 4, title: "Gain" }], editor_open: false, has_editor: false };
+    }
+    if (command === "close_insert_automation_editor") return;
+    return fallback?.(command, args);
+  });
+  render(() => <ClipEditor />);
+  fireEvent.click(screen.getByText("Trim · 1"));
+  expect(screen.queryByRole("button", { name: "Open plug-in editor" })).toBeNull();
+  fireEvent.click(button(/^List automation parameters$/));
+  await screen.findByRole("option", { name: "Gain" });
+  expect(invokeMock.mock.calls.find(([command]) => command === "open_insert_automation_controls")?.[1])
+    .toMatchObject({ editor: false, authored: { kind: "clip", preset_id: 1001, effect_id: 1003 } });
+});
+
+it("explains why a captured placement is inactive after its hosted source changes", () => {
+  const snap = fixture(2);
+  const automation = { id: 65, name: "Cutoff", content: { Automation: { target: "cutoff", points: [] } } };
+  Object.assign(snap.authored.project.tracks[1].placements[0], { content: { Inline: automation } });
+  Object.assign(snap.authored, { dormant_hosted_automation: [65] });
+  store.applyPreviewSnapshot(snap);
+  store.setSelectedPlacementId(8);
+  render(() => <ClipEditor />);
+  expect(screen.getByText("Automation is inactive because the plug-in changed.")).toBeVisible();
+});
+
 it("keeps one local performance and its note selection across audio outputs", () => {
   render(() => <><ClipEditor /><TooltipLayer /></>);
   const roll = screen.getByRole("group", { name: "Piano roll" });

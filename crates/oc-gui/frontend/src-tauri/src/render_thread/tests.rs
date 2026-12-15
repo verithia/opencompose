@@ -580,6 +580,62 @@ fn authored_auxiliary_insert_automation_reaches_the_streaming_graph() {
 }
 
 #[test]
+fn authored_auxiliary_detector_ducks_only_the_selected_output() {
+    use oc_dsl::authored::lowering::ScorePurpose;
+
+    let render = |receiver: &str, key: &str, program: &str| {
+        let project = oc_dsl::authored::parse(&format!(
+            r#"@project "Auxiliary detector"
+  tempo: 120
+@preset source | source: vst3, plugin: "test.fake.two_bus_unity"
+  effects:
+    out("Bus 2"):
+      - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
+@preset trigger | source: vst3, plugin: "test.fake.one_bus_unity"
+@clip program
+  - i | preset: source, routes: [master: {{pan: -1, level: {program}}}]
+    C4 q
+  - i.out2 | routes: [master: {{pan: 1, level: {program}}}]
+@clip key
+  - i | preset: trigger, routes: [clip(program).i.out({receiver}).fx(duck).sidechain1: {key}]
+    C4 q
+@track t
+  clip: program [0 - 1]
+@track k
+  clip: key [0 - 1]
+"#,
+        ))
+        .unwrap();
+        let score =
+            oc_engine::authored_routes::lower(&project, ScorePurpose::Playback, 48_000, None)
+                .unwrap();
+        let mut state = super::RenderState::new(48_000);
+        state
+            .load_project(&score, std::path::PathBuf::new())
+            .unwrap();
+        state.render_chunk(super::CHUNK_FRAMES);
+        state.render_chunk(super::CHUNK_FRAMES).to_vec()
+    };
+
+    let dry = render("out2", "0%", "25%");
+    let keyed = render("out2", "100%", "25%");
+    let alias = render(r#""Bus 2""#, "100%", "25%");
+    assert_eq!(
+        keyed, alias,
+        "numbered and named receivers should sound the same"
+    );
+    for ([dry_left, dry_right], [keyed_left, keyed_right]) in
+        dry.as_chunks::<2>().0.iter().zip(keyed.as_chunks::<2>().0)
+    {
+        assert!(*dry_left > 0.0 && *dry_right > 0.0);
+        assert_eq!(dry_left, keyed_left, "the main output should stay dry");
+        assert!(*keyed_right > 0.0 && *keyed_right < dry_right * 0.5);
+    }
+    let key_only = render("out2", "100%", "0%");
+    assert!(key_only.iter().all(|sample| *sample == 0.0));
+}
+
+#[test]
 fn streaming_reads_the_track_output_port() {
     use super::*;
     let text = "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"test.fake.four_bus\"\n@track host | preset: fake, instrument: keys/kontakt, port: 2\n  @phrase line [1:1 - 2:1]\n    C4 q\n";

@@ -53,7 +53,41 @@ An ordinary placement releases its target at the end. Add `hold` to retain its l
 | Bus insert | `bus(hall).fx(air).mix` |
 | Master fader | `master.vol` |
 
-See [Addresses](manual/syntax.md#addresses) for other spellings. The playback adapter rejects unsupported targets including hosted parameter IDs, auxiliary output automation, route levels and pan. Pitch-bend points need `st` or `ct`. Continuous pitch ramps can also prevent playback.
+See [Addresses](manual/syntax.md#addresses) for other spellings. The playback adapter rejects auxiliary output automation, route levels and pan. Pitch-bend points need `st` or `ct`. Continuous pitch ramps can also prevent playback.
+
+### Capture a hosted instrument control
+
+In the clip editor, select the instrument and choose **Pick parameter**.
+Choose an automatable VST3 or CLAP control from the list, or choose **Open
+plug-in editor** and touch a control in its native window. Create a clip
+for the current bar or loop region. The clip starts with the control's
+current value. Its held value lasts until another writer takes over or the
+arrangement ends. The lane targets the selected clip's instrument, which
+all uses of that clip share. Creating it is one undo step.
+
+For a hosted insert on the instrument's main output, open its controls in
+the same clip editor. Choose a listed control or touch one in the insert's
+editor. A captured lane addresses the insert by label. If the slot has no
+label, creating the clip adds one as part of the same undo step.
+
+For a bus or master insert, open **Mixer**, select the channel and expand
+the insert. VST2, Audio Unit and LV2 instruments and inserts also support
+the parameter list. Select a uniquely named control. The lane keeps the
+original plug-in selector and parameter name. Instrument values are
+normalized to 0–1. VST2, Audio Unit and LV2 inserts use the plug-in's own units.
+Audio Units require macOS. Native editor touch capture is available for
+VST3 and CLAP.
+
+The saved VST3 and CLAP address uses the control label and native ID, for example
+`clip(chord).keys."Cutoff"#42`. The label is for display. The optional
+`receiver:` property on a hosted instrument or a labelled instrument, bus or master insert pins the exact
+`vst3:cid:<class>` selector, including any installation qualifier, or
+`clap:<descriptor-id>`. If the instrument or insert changes to a different receiver,
+the clip stays visible and inactive. Restore the original plug-in to
+reactivate it, or capture a control on the current plug-in. The source
+validator reports inactive bindings so editors and tools can identify them.
+Use `hold` for hosted controls. For CLAP and VST3, use normalized values
+from 0 to 1 or 0% to 100%. LFO and value mapping are unavailable on these lanes.
 
 ## Saved plugin effect state
 

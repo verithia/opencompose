@@ -1189,7 +1189,7 @@ async function routeOptions(expected: number, request: api.RouteOptionsRequest) 
   if (!current || !options || generation !== documentIdentity().generation ||
     options.base.document_start !== current.document_start || options.base.revision !== current.revision ||
     options.base.content_epoch !== current.content_epoch || options.base.save_epoch !== current.save_epoch) return;
-  return options.choices;
+  return options;
 }
 
 /** Keep menu actions on the captured publication and inline names on the captured content. */

@@ -236,7 +236,13 @@ impl<'a> Vst3AuthoredParameterOwner<'a> {
     }
     pub(super) fn normalized_binding(&mut self, name: &str) -> Result<ParamID, ParameterErrorKind> {
         self.check_parameter_authority()?;
-        let id = self.inventory.resolve(name)?;
+        let id = if oc_dsl::automation::is_native_automation_key(name) {
+            oc_dsl::automation::vst3_automation_id(name, self.instance.class_info.cid)
+                .filter(|id| self.inventory.writable.contains_key(id))
+                .ok_or(ParameterErrorKind::Unknown)?
+        } else {
+            self.inventory.resolve(name)?
+        };
         if !self.inventory.writable[&id] {
             return Err(ParameterErrorKind::ReadOnly);
         }
@@ -533,6 +539,25 @@ mod tests {
         ));
         assert!(matches!(
             inventory.resolve(""),
+            Err(ParameterErrorKind::Unknown)
+        ));
+    }
+
+    #[test]
+    fn native_automation_key_resolves_in_checked_runtime_bindings() {
+        let control = Arc::new(test_support::FakeControl::default());
+        let mut instance = test_support::fake_effect_instance(&control, 2, 512);
+        let id = test_support::FAKE_PARAM_ID;
+        let renamed = instance.automation_key(id, "Old Title");
+        let foreign = oc_dsl::automation::vst3_automation_key([9; 16], id, "Gain");
+        let mut owner = Vst3AuthoredParameterOwner::new(
+            &mut instance,
+            PreparationAuthority::Creation(std::thread::current().id()),
+        )
+        .unwrap();
+        assert_eq!(owner.normalized_binding(&renamed).unwrap(), id);
+        assert!(matches!(
+            owner.normalized_binding(&foreign),
             Err(ParameterErrorKind::Unknown)
         ));
     }

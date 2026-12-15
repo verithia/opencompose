@@ -23,7 +23,7 @@ const CHAIN: &str = r#"@ocp "0.2.0"
 
 @master
   effects:
-    - limiter: ceiling=-1dB
+    - compression: ratio=4:1
 
 @track lead | instrument: synth/lead_square
   effects:
@@ -124,6 +124,18 @@ fn a_bus_key_on_the_master_chain_is_accepted() {
 }
 
 #[test]
+fn refusing_a_key_for_a_device_without_a_key_input_is_atomic() {
+    let mut inner = chain_state();
+    let effect = &mut inner.project.master.as_mut().unwrap().effects[0];
+    effect.effect_type = oc_dsl::ast::EffectType::Limiter;
+    effect.params.clear();
+    let before = inner.project.clone();
+    assert!(set_effect_sidechain_inner(&mut inner, "master", 0, Some("plate".into())).is_err());
+    assert_eq!(inner.project, before);
+    assert!(inner.undo.undo_entries().is_empty());
+}
+
+#[test]
 fn clearing_the_key_is_accepted() {
     let mut inner = chain_state();
     set_effect_sidechain_inner(&mut inner, "track:0", 0, Some("drum".to_string())).unwrap();
@@ -205,5 +217,27 @@ fn accepted_keys_write_documents_that_validate() {
         };
         assert_eq!(effect.sidechain_source.as_deref(), expected, "{name}");
         std::fs::write(dir.join(format!("{name}.ocp")), &text).unwrap();
+    }
+}
+
+#[test]
+fn changing_a_compressor_key_replaces_the_explicit_route_and_preserves_the_send() {
+    let mut inner = chain_state();
+    inner.project = oc_dsl::parse(&CHAIN.replace(
+        "    - compression: ratio=4:1\n\n@master",
+        "    - compression: ratio=4:1\n  route: audio drum -> fx01\n\n@master",
+    ))
+    .unwrap();
+    oc_dsl::validate(&inner.project).unwrap();
+    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    let output = inner.project.tracks[1].mix.output.clone();
+    assert_eq!(inner.project.buses[1].input_routes.len(), 1);
+    for source in [Some("lead"), None] {
+        set_effect_sidechain_inner(&mut inner, "bus:plate", 0, source.map(String::from)).unwrap();
+        let bus = &inner.project.buses[1];
+        assert!(bus.input_routes.is_empty());
+        assert_eq!(bus.effects[0].sidechain_source.as_deref(), source);
+        assert_eq!(inner.project.tracks[1].mix.output, output);
+        oc_dsl::validate(&oc_dsl::parse(&document(&inner)).unwrap()).unwrap();
     }
 }

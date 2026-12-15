@@ -100,6 +100,14 @@ open document.
    Save the returned paths and `clip_evidence`. Check levels with
    `audio_analyze` and use `audition_range` for a listening excerpt.
 
+For hosted instrument automation, keep the native parameter ID and
+`receiver:` class selector when editing a captured clip. Changing the label
+keeps the same target. If the receiver changes, `project_validate` reports
+the warning `authored.hosted_receiver_changed`, and
+`project_get.authored.dormant_hosted_automation` lists the inactive clip IDs
+when present. The source remains editable and the inactive clip emits no
+parameter writes.
+
 A complete replacement for `project` follows. The track plays two passes.
 
 ```ocp

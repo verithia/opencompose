@@ -203,8 +203,16 @@ impl Reader {
         } else {
             None
         };
-        Ok(AutomationClip {
+        let receiver_token = f.take("receiver")?;
+        let receiver = receiver_token
+            .map(|token| {
+                HostedReceiver::parse(&quoted(token)?)
+                    .ok_or_else(|| expected(token, "a canonical VST3 or CLAP receiver selector"))
+            })
+            .transpose()?;
+        let lane = AutomationClip {
             target,
+            receiver,
             value_mapping: f.mapping()?,
             step,
             points,
@@ -215,7 +223,16 @@ impl Reader {
                 .transpose()?,
             lfo,
             amount: f.get("amount", |s| numeric_value(&mut self.lengths, s))?,
-        })
+        };
+        if let Some(token) = receiver_token
+            && !lane.has_valid_receiver_target()
+        {
+            return Err(expected(
+                token,
+                "a receiver on a hosted clip instrument or labelled main insert",
+            ));
+        }
+        Ok(lane)
     }
     fn lfo<'s>(&mut self, mode: &'s str, f: &mut Fields<'s>) -> Read<'s, Lfo> {
         let speed = match (f.take("rate")?, f.take("period")?) {

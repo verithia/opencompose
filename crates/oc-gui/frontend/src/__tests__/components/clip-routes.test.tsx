@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, onTestFinished } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { i18n, LOCALES } from "../../stores/i18n";
-import type { BusRouteOption, ClipBase, RouteOptionsRequest } from "../../stores/projectApi";
+import type { BusRouteOption, ClipBase, DetectorReceiver, DetectorRouteOption, RouteOptionsRequest } from "../../stores/projectApi";
 import { store } from "../../stores/project";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
 import { invokeMock, listenMock, makeSnapshot } from "../setup";
@@ -60,7 +60,11 @@ function nativeOptions(request: OptionsRequest) {
     to: { kind: "bus", bus_id: bus.id },
     refusal: !disconnected && [14, 15].includes(bus.id) ? "feedback" : null,
   }));
-  return { base: request.base, choices: [master, ...choices] };
+  const detectors: DetectorRouteOption[] = buses.some(bus => bus.id === 12) ? [{
+    receiver: { kind: "bus", bus_id: 12, effect_id: 22 },
+    owner: { Bus: "Room" }, slot: 1, label: "duck", refusal: null,
+  }] : [];
+  return { base: request.base, choices: [master, ...choices], detectors };
 }
 
 beforeEach(async () => {
@@ -92,10 +96,130 @@ it("shows the existing graph, skips duplicate, feedback and unsupported inputs, 
   expect(list.queryByRole("option", { name: /feedback/i })).toBeNull();
   expect(list.queryByRole("option", { name: /trim/ })).toBeNull();
   key("PageDown");
-  expect(list.getByRole("option", { selected: true })).toHaveAccessibleName("Bus · Return · → Master");
+  expect(list.getByRole("option", { selected: true })).toHaveAccessibleName(/Room, sidechain input for slot 2, duck/);
   key("Escape");
   expect(opener).toHaveFocus();
   expect(requests()).toEqual([]);
+});
+
+it("adds the selected authored detector port with its guarded receiver identity", async () => {
+  const native = fixture(11);
+  Object.assign(native.authored.project.buses[0].effects[1], { device: { Plugin: "clap:org.opencompose.ducker" } });
+  store.applyPreviewSnapshot(native);
+  edit = async () => fixture(12);
+  const previous = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_detector_ports") return ["External key", "Auxiliary key"];
+    return previous(command, args);
+  });
+  fireEvent.click(add());
+  const option = await screen.findByRole("option", { name: /^Room, sidechain input for slot 2, duck/ });
+  fireEvent.click(option);
+  fireEvent.change(await screen.findByRole("combobox", { name: "Key input" }), { target: { value: "2" } });
+  fireEvent.click(button(/^Connect sidechain$/));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  const receiver = { kind: "bus", bus_id: 12, effect_id: 22 };
+  expect(requests()[0]).toMatchObject({ placement_id: 2, instrument_id: 21,
+    action: { kind: "add", to: { kind: "detector", receiver, input: 2, port_label: "Auxiliary key" } } });
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_detector_ports")?.[1])
+    .toMatchObject({ request: { base: { document_start: 3, revision: 11, content_epoch: 12, save_epoch: 4 }, receiver } });
+});
+
+it("sends a clip output to the master insert's selected key input", async () => {
+  const native = fixture(11);
+  Object.assign(native.authored.project, { master: { effects: [
+    { id: 27, label: "Duck", device: { Plugin: "clap:org.opencompose.master" } },
+  ] } });
+  store.applyPreviewSnapshot(native);
+  edit = async () => fixture(12);
+  const previous = invokeMock.getMockImplementation()!;
+  const receiver: DetectorReceiver = { kind: "master", effect_id: 27 };
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_route_options") {
+      const result = nativeOptions(args.request);
+      result.detectors.push({ receiver, owner: "Master", slot: 0, label: "Duck", refusal: null });
+      return result;
+    }
+    if (command === "clip_detector_ports") {
+      expect(args).toMatchObject({ request: { receiver, base: { revision: 11 } } });
+      return ["External key", "Auxiliary key"];
+    }
+    return previous(command, args);
+  });
+  fireEvent.click(add());
+  fireEvent.click(await screen.findByRole("option", { name: /^Master, sidechain input for slot 1, Duck/ }));
+  fireEvent.change(await screen.findByRole("combobox", { name: "Key input" }), { target: { value: "2" } });
+  fireEvent.click(button(/^Connect sidechain$/));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ placement_id: 2, action: {
+    kind: "add", to: { kind: "detector", receiver, input: 2, port_label: "Auxiliary key" },
+  } });
+});
+
+it.each([
+  { selector: { Output: 2 }, label: "out2" },
+  { selector: { Port: "Snare" }, label: "Snare" },
+])("routes to a detector on the selected $label instrument output", async ({ selector, label }) => {
+  const update = fixture(11);
+  const score = update.authored.project.clips[0].content.Instrument;
+  Object.assign(score.outputs[0], { selector });
+  Object.assign(update.authored.project.presets[0], { effects: [{ selector, chain: [
+    { id: 45, label: "Aux compressor", device: "Compression" },
+  ] }] });
+  store.applyPreviewSnapshot(update);
+  edit = async () => fixture(12);
+  const previous = invokeMock.getMockImplementation()!;
+  const receiver: DetectorReceiver = { kind: "clip", clip_id: 8, instrument_id: 21, output_id: 33, preset_id: 11, effect_id: 45 };
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_route_options") {
+      const result = nativeOptions(args.request);
+      result.detectors.push({ receiver, owner: { Clip: { clip: "Song", instrument: "Keys", output: selector } },
+        slot: 0, label: "Aux compressor", refusal: null });
+      return result;
+    }
+    if (command === "clip_detector_ports") {
+      expect(args).toMatchObject({ request: { receiver, base: { revision: 11 } } });
+      return ["External key"];
+    }
+    return previous(command, args);
+  });
+  fireEvent.click(add());
+  fireEvent.click(await screen.findByRole("option", {
+    name: new RegExp(`^Song / Keys / ${label}, sidechain input for slot 1, Aux compressor`),
+  }));
+  await screen.findByRole("option", { name: "External key" });
+  fireEvent.click(button(/^Connect sidechain$/));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ placement_id: 2, action: {
+    kind: "add", to: { kind: "detector", receiver, input: 1, port_label: "External key" },
+  } });
+});
+
+it("opens the hosted insert picker from the authored main output", async () => {
+  const update = fixture(11);
+  Object.assign(update.authored.project.presets[0], { effects: [{ selector: "Main", chain: [
+    { id: 45, label: "Tone filter", device: { Plugin: "clap:org.opencompose.filter" } },
+  ] }] });
+  store.applyPreviewSnapshot(update);
+  const previous = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "open_insert_automation_controls")
+      return { session: 87, controls: [{ id: 3, title: "Cutoff" }], editor_open: false, has_editor: true };
+    if (command === "create_insert_automation_clip") return fixture(12);
+    if (command === "close_insert_automation_editor") return;
+    return previous(command, args);
+  });
+  const slot = screen.getByText("Tone filter · 1").closest("details")!;
+  slot.open = true;
+  fireEvent.click(within(slot).getByRole("button", { name: "List automation parameters" }));
+  fireEvent.change(await within(slot).findByRole("combobox", { name: "Automation parameter" }), { target: { value: "3" } });
+  fireEvent.click(within(slot).getByRole("button", { name: "Create automation clip" }));
+  await waitFor(() => expect(store.documentRevision()).toBe(12));
+  expect(invokeMock.mock.calls.find(([command]) => command === "open_insert_automation_controls")?.[1])
+    .toMatchObject({ authored: { kind: "clip", preset_id: 11, effect_id: 45,
+      target: { placement_id: 2, clip_id: 8, instrument_id: 21, base: { revision: 11 } } }, editor: false });
+  expect(invokeMock.mock.calls.find(([command]) => command === "create_insert_automation_clip")?.[1])
+    .toMatchObject({ request: { session: 87, parameter: 3 } });
 });
 
 it("keeps a route search usable when an admitted replacement fails", async () => {

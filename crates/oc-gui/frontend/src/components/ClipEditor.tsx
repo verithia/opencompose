@@ -9,6 +9,7 @@ import { outputs, outputEffects, portKey, type Output, type Part, type Preset, t
 import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
 import { projectClock } from "../utils/projectClock";
 import { createInstrumentPicker } from "./InstrumentPicker";
+import { ClipHostedControls } from "./ClipHostedControls";
 import { ClipRoutes } from "./ClipRoutes";
 import { ClipRoll } from "./ClipRoll";
 import { showClipSource } from "./ClipTimeline";
@@ -85,6 +86,10 @@ export function ClipEditor() {
       (pick?.placement === item()?.id && pick?.name === voice.part.name);
     return (same && voice.ports.find(p => portKey(p.selector) === pick?.output)) || voice.ports[0];
   });
+  const hosted = () => {
+    const source = selected()?.preset?.source.Device;
+    return !!source && ["Vst3", "Clap", "Vst2", "Lv2", "Au"].includes(source.kind);
+  };
   const routeTarget = createMemo(() => {
     const placement = item(), voice = selected(), out = output();
     return placement && voice && out && { placement, part: voice.part, preset: voice.preset, output: out };
@@ -184,6 +189,9 @@ export function ClipEditor() {
       </section>
       <Show when={score()} fallback={
         <div class="ce-details">
+          <Show when={store.authored()?.dormant_hosted_automation?.includes(item()?.clipId ?? 0)}>
+            <p role="status">{t("clipEditor.hostedReceiverChanged")}</p>
+          </Show>
           <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length) : []}>{detail =>
             <div><strong>{detail.label}</strong> {detail.value}</div>
           }</For>
@@ -212,6 +220,9 @@ export function ClipEditor() {
               </button>;
             }}</For>
           </div>
+          <Show when={hosted() && item()}>
+            <ClipHostedControls placement={item()!.id} clip={item()!.clipId} instrument={selected()!.part.id} />
+          </Show>
         </section>
         <section class="ce-outputs" aria-label={t("clipEditor.output")}>
           <header>{t("clipEditor.output")}</header>

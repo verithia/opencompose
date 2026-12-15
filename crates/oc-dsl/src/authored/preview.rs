@@ -184,6 +184,7 @@ impl<'a> Receivers<'a> {
                     }
                     for receiver in receivers {
                         let (to, performance, effect) = match receiver {
+                            DetectorReceiver::Master { effect, .. } => (Node::Master, None, effect),
                             DetectorReceiver::Bus { bus, effect, .. } => {
                                 (Node::Bus(bus), None, effect)
                             }

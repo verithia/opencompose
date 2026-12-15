@@ -180,3 +180,17 @@ describe("EQ parameter admission", () => {
     expect((container.querySelector('[data-peq-field="band1_freq"]') as HTMLInputElement).value).toBe("1000");
   });
 });
+
+it("shows the same effective key as the mixer when two addresses resolve to one slot", async () => {
+  await load(true);
+  const updated = structuredClone(current);
+  updated.revision++;
+  updated.project.tracks.push(makeTrack("Kick", 1), makeTrack("Snare", 2));
+  updated.project.tracks[0].input_routes = [
+    { kind: "audio", source: "Kick", target: "fx1" },
+    { kind: "audio", source: "Snare", target: "fx01" },
+  ];
+  store.applyAiSnapshot(updated);
+  const { container } = mount(true);
+  expect(container.querySelector("[data-peq-sidechain]")).toHaveValue("Snare");
+});

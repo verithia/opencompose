@@ -29,6 +29,8 @@ pub struct ClipDocument {
     /// None means the engine can attempt preparation. Resource loading and
     /// rendering are separate checks and can still fail.
     pub playback_gap: Option<PlaybackGap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dormant_hosted_automation: Vec<authored::ClipId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -353,6 +355,16 @@ impl Candidate {
         if let Ok(high_water) = project.checked_last_id() {
             project.identity_high_water = high_water;
         }
+        let dormant: std::collections::HashSet<_> = warnings
+            .iter()
+            .filter(|issue| issue.code == "authored.hosted_receiver_changed")
+            .filter_map(|issue| issue.owner.as_deref())
+            .collect();
+        let dormant_hosted_automation = project
+            .definitions()
+            .filter(|clip| dormant.contains(clip.name.as_str()))
+            .map(|clip| clip.id)
+            .collect();
         let (score, playback_gap) = match project.lower() {
             Ok(score) => (score, None),
             Err(error) => {
@@ -382,6 +394,7 @@ impl Candidate {
             document: ClipDocument {
                 project,
                 playback_gap,
+                dormant_hosted_automation,
             },
             score,
             source,

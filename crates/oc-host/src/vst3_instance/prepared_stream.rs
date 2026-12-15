@@ -11,6 +11,8 @@ pub struct PreparedVst3Instance {
     instance: Option<Box<Vst3Instance>>,
     #[cfg(any(target_os = "macos", test))]
     owner: Option<ApplicationMainExecutor>,
+    #[cfg(target_os = "macos")]
+    close_editor: bool,
 }
 
 impl PreparedVst3Instance {
@@ -31,6 +33,38 @@ impl PreparedVst3Instance {
             prepare(&mut instance)?;
             Ok(instance)
         })
+    }
+
+    /// Restore an inspection instance under the native editor owner.
+    pub fn load_for_inspection(
+        bundle: &Path,
+        name: &str,
+        sample_rate: u32,
+        max_frames: u32,
+        prepare: impl FnOnce(&mut Vst3Instance) -> Result<(), String> + Send + 'static,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let bundle = bundle.to_owned();
+            let name = name.to_owned();
+            let owner = crate::application_main::registered_ui_executor()
+                .map_err(|error| error.to_string())?;
+            Self::prepare_on(&owner, move || {
+                crate::application_main::check_ui_authority().map_err(|error| error.to_string())?;
+                let mut instance =
+                    Vst3Instance::load_class(&bundle, &name, sample_rate, max_frames)?;
+                prepare(&mut instance)?;
+                Ok(instance)
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self::load(bundle, name, sample_rate, max_frames, prepare)
+    }
+
+    /// Retire the insert editor on the same owner as its component.
+    #[cfg(target_os = "macos")]
+    pub fn close_editor_on_retirement(&mut self) {
+        self.close_editor = true;
     }
 
     /// Materialized state and ordered authored values are admitted before the
@@ -108,6 +142,8 @@ impl PreparedVst3Instance {
                 Ok(Self {
                     instance: Some(Box::new(load()?)),
                     owner: Some(retirement),
+                    #[cfg(target_os = "macos")]
+                    close_editor: false,
                 })
             })?
             .wait()
@@ -118,6 +154,8 @@ impl PreparedVst3Instance {
             instance: Some(Box::new(instance)),
             #[cfg(any(target_os = "macos", test))]
             owner: None,
+            #[cfg(target_os = "macos")]
+            close_editor: false,
         }
     }
 
@@ -152,10 +190,27 @@ impl AsMut<Vst3Instance> for PreparedVst3Instance {
 #[cfg(any(target_os = "macos", test))]
 impl Drop for PreparedVst3Instance {
     fn drop(&mut self) {
-        if let Some(owner) = &self.owner
-            && let Some(instance) = self.instance.take()
-            && let Err((error, task)) = owner.defer_retirement(Box::new(move || drop(instance)))
-        {
+        let Some(owner) = &self.owner else {
+            return;
+        };
+        let Some(instance) = self.instance.take() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let close_editor = self.close_editor;
+        let task = Box::new(move || {
+            #[cfg(target_os = "macos")]
+            if close_editor {
+                let result = instance
+                    .try_gui_handle()
+                    .and_then(|gui| gui.map_or(Ok(()), |gui| gui.close()));
+                if let Err(error) = result {
+                    log::error!("VST3 editor retirement failed: {error}");
+                }
+            }
+            drop(instance);
+        });
+        if let Err((error, task)) = owner.defer_retirement(task) {
             // Never fall back to foreign teardown on a worker. Queue exhaustion
             // closes further control admission and retains this ownership.
             std::mem::forget(task);
@@ -192,6 +247,10 @@ impl AudioEffect for PreparedVst3Instance {
 
     fn supports_sidechain(&self) -> bool {
         self.deref().supports_sidechain()
+    }
+
+    fn sidechain_input_labels(&self) -> Vec<String> {
+        self.deref().sidechain_input_labels()
     }
 
     fn set_param(&mut self, name: &str, value: f64) {

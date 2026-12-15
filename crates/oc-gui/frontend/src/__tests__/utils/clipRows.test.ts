@@ -80,6 +80,8 @@ describe("authored timeline rows", () => {
   });
 
   it.each([
+    [{ ClipParameter: { clip: "kit", instrument: "kick", parameter: { SchemaPath: ["named_plugin_61752e78_4761696e"] } } },
+      "clip(kit).kick.Gain"],
     [{ BusMix: { bus: "room", control: "Vol" } }, "bus(room).vol"],
     [{ PresetParameter: { preset: "keys", parameter: { Hosted: { label: "Cutoff", id: 7 } } } }, 'preset(keys)."Cutoff"#7'],
     [{ BusEffect: { bus: "Side bus", effect: { Label: "tone" }, parameter: { SchemaPath: ["eq", "gain"] } } },

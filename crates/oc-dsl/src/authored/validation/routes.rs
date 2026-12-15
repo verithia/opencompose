@@ -1,5 +1,5 @@
 use super::*;
-use crate::address::{CanonicalOwner, CanonicalPoint};
+use crate::address::{CanonicalOwner, CanonicalPoint, SidechainOwner};
 use FindingKind as F;
 use routing::{DetectorReceiver, DetectorRequest, OutputLookup, ReceiverExpansion, RouteIssue};
 
@@ -31,25 +31,60 @@ pub struct BusRouteOption {
     pub refusal: Option<RouteRefusal>,
 }
 
+/// Stable identity of the insert selected by the detector picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DetectorRouteReceiver {
+    Master {
+        effect_id: EffectId,
+    },
+    Bus {
+        bus_id: BusId,
+        effect_id: EffectId,
+    },
+    Clip {
+        clip_id: ClipId,
+        instrument_id: InstrumentId,
+        output_id: Option<OutputConfigurationId>,
+        preset_id: PresetId,
+        effect_id: EffectId,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct DetectorRouteOption {
+    pub receiver: DetectorRouteReceiver,
+    pub owner: SidechainOwner,
+    pub slot: usize,
+    pub label: String,
+    pub refusal: Option<RouteRefusal>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OutputRouteOptions {
+    pub choices: Vec<BusRouteOption>,
+    pub detectors: Vec<DetectorRouteOption>,
+}
+
 impl Project {
-    /// Inspect existing master and bus connections for one output. The optional
+    /// Inspect existing main and detector destinations for one output. The optional
     /// index replaces a send in the effective route list. The caller supplies
     /// the staged project for an occurrence edit. An absent result means the
     /// output or editable send no longer exists.
-    pub fn bus_route_options(
+    pub fn output_route_options(
         &self,
         clip: &str,
         instrument: &str,
         output: &OutputSelector,
         replace: Option<usize>,
         caps: &Capabilities,
-    ) -> Result<Option<Vec<BusRouteOption>>, Box<Finding>> {
+    ) -> Result<Option<OutputRouteOptions>, Box<Finding>> {
         let mut report = Report::new(None, caps);
         let mut context = Context::new(self, caps);
         let result = context.check(&mut report).and_then(|()| {
-            let graph = context.graph(&mut report)?;
+            let graph = context.graph(&mut report, true)?;
             graph.0.check(&mut report)?;
-            context.bus_options(&graph, clip, instrument, output, replace, &mut report)
+            context.route_options(&graph, clip, instrument, output, replace, &mut report)
         });
         // A validation failure must never look like an empty, valid catalog.
         let status = result.as_ref().map(|_| ()).map_err(|span| *span);
@@ -95,9 +130,22 @@ struct Edge<'a> {
     kind: DependencyKind,
     site: Site<'a>,
 }
+// Retain the exact outputs visited by the route graph only for picker requests.
+// Rebuilding selected_outputs for each instrument rescans the entire clip.
+struct PickerOutput<'a> {
+    node: usize,
+    clip: &'a ClipDefinition,
+    instrument: &'a InstrumentDefinition,
+    output: Option<OutputConfigurationId>,
+    selector: &'a OutputSelector,
+    preset: PresetId,
+    chain: &'a [Effect],
+}
+
 #[derive(Default)]
 struct Graph<'a> {
     ids: HashMap<Node, usize>,
+    picker_outputs: Vec<PickerOutput<'a>>,
     names: Vec<String>,
     edges: Vec<Vec<Edge<'a>>>,
     needs_output_facts: bool,
@@ -191,12 +239,12 @@ impl<'a> Graph<'a> {
 
 impl<'a> Context<'a> {
     pub(super) fn routes(&self, r: &mut Report) -> Check<bool> {
-        let (graph, _) = self.graph(r)?;
+        let (graph, _) = self.graph(r, false)?;
         graph.check(r)?;
         Ok(graph.needs_output_facts)
     }
 
-    fn graph(&self, r: &mut Report) -> Check<(Graph<'a>, OutputLookup<'_>)> {
+    fn graph(&self, r: &mut Report, for_picker: bool) -> Check<(Graph<'a>, OutputLookup<'_>)> {
         let lookup = OutputLookup::new(self.project, &self.ports, self.caps);
         let mut graph = Graph::default();
         graph.node(Node::Master, || "master".into());
@@ -204,6 +252,22 @@ impl<'a> Context<'a> {
             graph.node(Node::Bus(bus.id), || {
                 format!("bus({})", crate::address::format_address_name(&bus.name))
             });
+        }
+        let mut chains = HashMap::new();
+        if for_picker {
+            for preset in &self.project.presets {
+                let at = r.site(preset.id.0, &preset.name);
+                r.expand::<((PresetId, CanonicalOutput), &[Effect])>(preset.effects.len(), at)?;
+                for group in &preset.effects {
+                    if let Ok(port) = self.ports.resolve(preset.id, &group.selector)
+                        && !matches!(port.support, routing::PortSupport::Unsupported(_))
+                    {
+                        chains
+                            .entry((preset.id, port.canonical()))
+                            .or_insert(group.chain.as_slice());
+                    }
+                }
+            }
         }
         let mut sends = vec![];
         for c in self.project.definitions() {
@@ -228,7 +292,8 @@ impl<'a> Context<'a> {
                             entry: Some(&d.name),
                             ..r.site(d.id.0, &c.name)
                         };
-                        let mut add = |selector: &OutputSelector,
+                        let mut add = |selector: &'a OutputSelector,
+                                       configuration: Option<OutputConfigurationId>,
                                        id: u64,
                                        mix: Option<&'a OutputMix>|
                          -> Check {
@@ -245,6 +310,11 @@ impl<'a> Context<'a> {
                                 2 * (c.name.len() + d.name.len() + selector_bytes) + 40,
                                 site,
                             )?;
+                            let chain = if chains.is_empty() {
+                                None
+                            } else {
+                                chains.get(&(preset.id, output.clone())).copied()
+                            };
                             let src = graph.node(Node::Output(d.id, output), || {
                                 ControlTapAddress::Clip {
                                     clip: c.name.clone(),
@@ -253,16 +323,28 @@ impl<'a> Context<'a> {
                                 }
                                 .canonical_text()
                             });
+                            if let Some(chain) = chain {
+                                r.expand::<PickerOutput>(1, site)?;
+                                graph.picker_outputs.push(PickerOutput {
+                                    node: src,
+                                    clip: c,
+                                    instrument: d,
+                                    output: configuration,
+                                    selector,
+                                    preset: preset.id,
+                                    chain,
+                                });
+                            }
                             if let Some(m) = mix {
                                 sends.push((src, site, id, m));
                             }
                             Ok(())
                         };
                         if self.mixes.contains_key(&(d.id, CanonicalOutput::Port(1))) {
-                            add(&OutputSelector::Main, d.id.0, d.main_mix.as_ref())?;
+                            add(&OutputSelector::Main, None, d.id.0, d.main_mix.as_ref())?;
                         }
                         for o in aux.remove(&d.id).unwrap_or_default() {
-                            add(&o.selector, o.id.0, Some(&o.mix))?;
+                            add(&o.selector, Some(o.id), o.id.0, Some(&o.mix))?;
                         }
                     }
                 }
@@ -322,7 +404,7 @@ impl<'a> Context<'a> {
         Ok((graph, lookup))
     }
 
-    fn bus_options(
+    fn route_options(
         &self,
         (graph, lookup): &(Graph, OutputLookup),
         clip: &str,
@@ -330,7 +412,7 @@ impl<'a> Context<'a> {
         output: &OutputSelector,
         replace: Option<usize>,
         report: &mut Report,
-    ) -> Check<Option<Vec<BusRouteOption>>> {
+    ) -> Check<Option<OutputRouteOptions>> {
         let Some(source) = self.output_node(graph, clip, instrument, output) else {
             return Ok(None);
         };
@@ -371,29 +453,137 @@ impl<'a> Context<'a> {
                 Some(unnamed_key(endpoint, route.scope.as_ref()))
             })
             .collect();
-        let choice = |to, node| {
-            let key = unnamed_key((node, None), replaced.and_then(|r| r.scope.as_ref()));
-            let refusal = if graph.needs_output_facts {
+        let scope = replaced.and_then(|route| route.scope.as_ref());
+        let unnamed = replaced.is_none_or(|route| route.name.is_none());
+        let refusal = |node: usize, inputs: Option<(EffectId, u32)>| {
+            if graph.needs_output_facts {
                 Some(RouteRefusal::NeedsOutputFacts)
             } else if upstream[node] {
                 Some(RouteRefusal::Feedback)
-            } else if replaced.is_none_or(|r| r.name.is_none()) && occupied.contains(&key) {
+            } else if unnamed
+                && match inputs {
+                    None => occupied.contains(&unnamed_key((node, None), scope)),
+                    Some((effect, count)) if count != 0 => {
+                        let key = unnamed_key((node, Some((effect, 1))), scope);
+                        occupied.contains(&key)
+                            && (2..=count).all(|input| {
+                                occupied
+                                    .contains(&unnamed_key((node, Some((effect, input))), scope))
+                            })
+                    }
+                    Some(_) => false,
+                }
+            {
                 Some(RouteRefusal::Duplicate)
             } else {
                 None
-            };
-            BusRouteOption { to, refusal }
+            }
         };
-        Ok(Some(
-            std::iter::once(choice(BusRouteTarget::Master, graph.ids[&Node::Master]))
-                .chain(self.project.buses.iter().map(|bus| {
-                    choice(
-                        BusRouteTarget::Bus { bus_id: bus.id },
-                        graph.ids[&Node::Bus(bus.id)],
-                    )
-                }))
-                .collect(),
-        ))
+        let choice = |to, node| BusRouteOption {
+            to,
+            refusal: refusal(node, None),
+        };
+        let choices = std::iter::once(choice(BusRouteTarget::Master, graph.ids[&Node::Master]))
+            .chain(self.project.buses.iter().map(|bus| {
+                choice(
+                    BusRouteTarget::Bus { bus_id: bus.id },
+                    graph.ids[&Node::Bus(bus.id)],
+                )
+            }))
+            .collect();
+        let mut detectors = Vec::new();
+        let mut add_chain = |node: usize,
+                             owner: SidechainOwner,
+                             chain: &[Effect],
+                             receiver: &dyn Fn(EffectId) -> DetectorRouteReceiver|
+         -> Check {
+            report.charge(chain.len(), at)?;
+            for (slot, effect) in chain.iter().enumerate() {
+                let count = match &effect.device {
+                    EffectType::Plugin(id) if HostedReceiver::parse(id).is_some() => {
+                        match self.caps.sidechain_inputs.get(&effect.id).copied() {
+                            Some(0) => continue,
+                            Some(count) => count,
+                            None => 0,
+                        }
+                    }
+                    device if crate::validator::sidechain_inputs(device).is_some_and(|n| n > 0) => {
+                        1
+                    }
+                    _ => continue,
+                };
+                let label = effect
+                    .label
+                    .as_deref()
+                    .unwrap_or_else(|| match &effect.device {
+                        EffectType::Plugin(id) => id,
+                        device => device.lane_name(),
+                    });
+                report.expand::<DetectorRouteOption>(1, at)?;
+                report.reserve(label.len() + graph.names[node].len(), at)?;
+                detectors.push(DetectorRouteOption {
+                    receiver: receiver(effect.id),
+                    owner: owner.clone(),
+                    slot,
+                    label: label.to_owned(),
+                    refusal: refusal(node, Some((effect.id, count))),
+                });
+            }
+            Ok(())
+        };
+        if let Some(master) = &self.project.master {
+            add_chain(
+                graph.ids[&Node::Master],
+                SidechainOwner::Master,
+                &master.effects,
+                &|effect_id| DetectorRouteReceiver::Master { effect_id },
+            )?;
+        }
+        for bus in &self.project.buses {
+            add_chain(
+                graph.ids[&Node::Bus(bus.id)],
+                SidechainOwner::Bus(bus.name.clone()),
+                &bus.effects,
+                &|effect_id| DetectorRouteReceiver::Bus {
+                    bus_id: bus.id,
+                    effect_id,
+                },
+            )?;
+        }
+        let active: HashSet<_> = self
+            .project
+            .tracks
+            .iter()
+            .filter(|row| !row.muted)
+            .flat_map(|row| &row.placements)
+            .filter(|placement| !placement.muted)
+            .filter_map(|placement| match &placement.content {
+                PlacedContent::Inline(clip) => Some(clip.id),
+                PlacedContent::Shared(reference) => reference.id,
+            })
+            .collect();
+        for output in &graph.picker_outputs {
+            if !active.contains(&output.clip.id) {
+                continue;
+            }
+            add_chain(
+                output.node,
+                SidechainOwner::Clip {
+                    clip: output.clip.name.clone(),
+                    instrument: output.instrument.name.clone(),
+                    output: output.selector.clone(),
+                },
+                output.chain,
+                &|effect_id| DetectorRouteReceiver::Clip {
+                    clip_id: output.clip.id,
+                    instrument_id: output.instrument.id,
+                    output_id: output.output,
+                    preset_id: output.preset,
+                    effect_id,
+                },
+            )?;
+        }
+        Ok(Some(OutputRouteOptions { choices, detectors }))
     }
 
     fn output_node(
@@ -461,6 +651,7 @@ impl<'a> Context<'a> {
                         _ => bad(),
                     })?;
                 let (node, effect) = match receivers.first().ok_or_else(bad)? {
+                    DetectorReceiver::Master { effect, .. } => (Node::Master, *effect),
                     DetectorReceiver::Bus { bus, effect, .. } => (Node::Bus(*bus), *effect),
                     DetectorReceiver::Clip {
                         instrument,

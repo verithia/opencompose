@@ -12,7 +12,8 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 
 import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
-import type { PluginPanelParam } from "../stores/api";
+import { createListedPluginAutomationClip, type PluginPanelParam } from "../stores/api";
+import { automationClipRange } from "../utils/automationClipRange";
 import {
   automatePluginParam,
   beginPluginParamDrag,
@@ -217,12 +218,44 @@ function ParamRow(props: { preset: string; param: PluginPanelParam; track: strin
         onSelect: () => {},
       });
     } else {
-      const automated = hasPluginAutomation(props.preset, props.param.name);
+      const preset = props.preset;
+      const parameterIndex = props.param.index;
+      const expectedLabel = props.param.name;
+      const own = store.parameterRequestOwner();
+      const isCurrent = () => own() && props.preset === preset;
+      const makeClip = async (useLoop: boolean) => {
+        if (!isCurrent()) return;
+        const track = panelTrackIndex(preset);
+        if (track < 0) return;
+        const range = automationClipRange(
+          store.project.properties,
+          store.transport().position_beats,
+          useLoop ? store.loopRegion() : null,
+        );
+        try {
+          const snapshot = await createListedPluginAutomationClip({
+            preset,
+            track,
+            parameter_index: parameterIndex,
+            expected_label: expectedLabel,
+            range,
+            revision: store.projectRevision,
+          });
+          if (isCurrent()) store.applyAiSnapshot(snapshot);
+        } catch (reason) {
+          if (isCurrent()) store.setError(String(reason));
+        }
+      };
+      const automated = hasPluginAutomation(preset, expectedLabel);
       items.push({
         type: "item",
         label: i18n.t("plugin.panel.automate"),
         onSelect: () => void automatePluginParam(props.preset, props.param, value().normalized),
       });
+      items.push({ type: "item", label: i18n.t("preset.nativeCreateClip"), onSelect: () => void makeClip(false) });
+      if (store.loopRegion()) {
+        items.push({ type: "item", label: i18n.t("preset.nativeCreateLoopClip"), onSelect: () => void makeClip(true) });
+      }
       items.push({
         type: "item",
         label: i18n.t("plugin.panel.reset"),

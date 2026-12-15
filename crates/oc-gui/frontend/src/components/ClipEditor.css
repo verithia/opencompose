@@ -68,6 +68,15 @@
 .ce-clips button, .ce-list button > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ce-parts button { flex-direction: column; gap: 2px; }
 .ce-parts button span, .ce-parts small { color: var(--text-secondary); }
+.ce-hosted-controls {
+  display: grid;
+  gap: 4px;
+  max-height: 60%;
+  overflow: auto;
+  padding: 4px 8px;
+  border-top: 1px solid var(--border);
+}
+.ce-hosted-controls select { min-width: 0; }
 .ce-outputs button { justify-content: space-between; gap: 6px; }
 .ce-single { padding: 5px 8px; overflow-wrap: anywhere; }
 .ce-outputs button span:last-child { flex: none; }

@@ -263,7 +263,20 @@ export function automationLaneName(key: string): string {
 /** Decode a lane back to its parameter key; null for non-pluginparam lanes. */
 export function automationLaneKey(lane: string): string | null {
   if (!lane.startsWith(LANE_PREFIX)) return null;
-  const encoded = lane.slice(LANE_PREFIX.length);
+  return decodeHexLabel(lane.slice(LANE_PREFIX.length));
+}
+
+export function nativeAutomationLabel(key: string): string | null {
+  const native = /^native_(?:vst3_[\da-f]{32}|clap_[\da-f]+)_\d+_([\da-f]*)$/i.exec(key);
+  return native ? decodeHexLabel(native[1]) : null;
+}
+
+export function namedInsertAutomationLabel(key: string): string | null {
+  const named = /^named_plugin_[\da-f]+_([\da-f]+)$/i.exec(key);
+  return named ? decodeHexLabel(named[1]) : null;
+}
+
+function decodeHexLabel(encoded: string): string | null {
   if (!/^(?:[0-9a-fA-F]{2})+$/.test(encoded)) return null;
   const bytes = new Uint8Array(encoded.length / 2);
   for (let index = 0; index < bytes.length; index += 1) {

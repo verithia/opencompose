@@ -1,6 +1,9 @@
 /** Columns follow the language chooser. */
 const rows = {
   "clipEditor.title": ["Clip editor", "片段编辑器", "片段編輯器", "クリップエディター", "Editor de clips"],
+  "clipEditor.hostedReceiverChanged": ["Automation is inactive because the plug-in changed.", "插件已更换，自动化已暂停。", "外掛已更換，自動化已暫停。", "プラグインが変わったため、オートメーションは無効です。", "La automatización está inactiva porque cambió el complemento."],
+  "clipEditor.connectDetector": ["Connect sidechain", "连接侧链", "連接側鏈", "サイドチェインを接続", "Conectar cadena lateral"],
+  "clipEditor.hostedNoControls": ["No automatable parameters are available.", "没有可自动化的参数。", "沒有可自動化的參數。", "オートメーションに対応するパラメーターがありません。", "No hay parámetros que se puedan automatizar."],
   "clipEditor.empty": ["Select a clip on the timeline.", "在时间线上选择一个片段。", "在時間軸上選取片段。", "タイムラインでクリップを選択します。", "Selecciona un clip en la línea de tiempo."],
   "clipEditor.shared": ["Shared clip", "共享片段", "共用片段", "共有クリップ", "Clip compartido"],
   "clipEditor.single": ["This occurrence", "仅此处", "僅此處", "この配置のみ", "Solo esta instancia"],

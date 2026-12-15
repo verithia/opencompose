@@ -1,10 +1,14 @@
 //! Built-in effect parameters, sidechain routing, meters, and spectrum state.
 
-use tauri::State;
+use tauri::{Manager, State};
 
 mod curve_import;
+pub(super) mod detector_inventory;
+use detector_inventory::{DetectorInventory, NativeProof};
+mod native_insert;
 mod owned_gestures;
 pub use curve_import::*;
+pub use native_insert::*;
 pub use owned_gestures::*;
 
 use oc_dsl::ast;
@@ -49,24 +53,10 @@ fn effect_chain_mut<'a>(
             .ok_or_else(|| format!("Preset '{name}' not found"))?
             .effects);
     }
-    match parse_target(target) {
-        Ok(Target::Track(index)) => Ok(&mut project
-            .tracks
-            .get_mut(index)
-            .ok_or_else(|| format!("Track {index} out of range"))?
-            .effects),
-        Ok(Target::Bus(name)) => Ok(&mut project
-            .buses
-            .iter_mut()
-            .find(|bus| bus.name == name)
-            .ok_or_else(|| format!("Bus '{name}' not found"))?
-            .effects),
-        Ok(Target::Master) => Ok(&mut project.master.get_or_insert_with(empty_master).effects),
-        Err(_) => Err(format!(
-            "Effects can be reordered only in a track, bus, master, or preset chain; \
-             '{target}' is not one of them"
-        )),
-    }
+    sidechain_owner_mut(project,target).map(|(effects,_)| effects)
+        .map_err(|error| if parse_target(target).is_err() {
+            format!("Effects can be reordered only in a track, bus, master, or preset chain; '{target}' is not one of them")
+        } else { error })
 }
 
 /// Publish an effect-chain edit.
@@ -144,6 +134,77 @@ pub fn add_effect(
     Ok(snapshot(&inner))
 }
 
+/// Resolve against the original chain. Labels and unique aliases survive
+/// moves, but a deleted receiver must not transfer its keys or automation.
+fn remap_insert_bindings(
+    before: &ast::Project,
+    after: &mut ast::Project,
+    target: &str,
+    from: usize,
+    to: Option<usize>,
+) -> Result<(), String> {
+    if target.starts_with("preset:") {
+        return Ok(());
+    }
+    let chain = channel_effects(before, target)?;
+    let owner = parse_target(target)?.automation_owner();
+    let remap = |slot: &str| -> Option<Option<usize>> {
+        let index = oc_dsl::automation::resolve_effect(chain, slot).ok()?;
+        if index == from && to.is_none() {
+            return Some(None);
+        }
+        slot.strip_prefix("fx")?.parse::<usize>().ok()?;
+        let position = if index == from {
+            to?
+        } else if index > from && to.is_none_or(|end| index <= end) {
+            index - 1
+        } else if index < from && to.is_some_and(|end| index >= end) {
+            index + 1
+        } else {
+            return None;
+        };
+        Some(Some(position + 1))
+    };
+    let mut last = after
+        .automation(&owner)
+        .iter()
+        .filter_map(|lane| {
+            lane.param
+                .strip_prefix("detached_fx")?
+                .split_once('.')?
+                .0
+                .parse::<u64>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0);
+    for lane in after.automation_mut(&owner) {
+        let Some((slot, key)) = lane.effect_lane() else {
+            continue;
+        };
+        match remap(slot) {
+            Some(None) => {
+                last = last
+                    .checked_add(1)
+                    .ok_or("Too many detached automation targets.")?;
+                lane.param = format!("detached_fx{last}.{key}");
+                lane.muted = true;
+            }
+            Some(Some(slot)) => lane.param = format!("fx{slot}.{key}"),
+            None => {}
+        }
+    }
+    sidechain_owner_mut(after, target)?.1.retain_mut(|route| {
+        match remap(&route.target) {
+            Some(None) => return false,
+            Some(Some(slot)) => route.target = format!("fx{slot}"),
+            None => {}
+        }
+        true
+    });
+    Ok(())
+}
+
 pub(crate) fn remove_effect_inner(
     inner: &mut crate::state::AppStateInner,
     target: &str,
@@ -156,6 +217,7 @@ pub(crate) fn remove_effect_inner(
         return Err(format!("Effect index {effect_index} out of range"));
     }
     effects.remove(effect_index);
+    remap_insert_bindings(&inner.project, &mut candidate, target, effect_index, None)?;
     let old_project = std::mem::replace(&mut inner.project, candidate);
     inner.invalidate_parameter_owners();
     resync_effect_edit(
@@ -207,6 +269,13 @@ pub(crate) fn move_effect_inner(
     let effects = effect_chain_mut(&mut candidate, target)?;
     let effect = effects.remove(effect_index);
     effects.insert(new_index, effect);
+    remap_insert_bindings(
+        &inner.project,
+        &mut candidate,
+        target,
+        effect_index,
+        Some(new_index),
+    )?;
     let old_project = std::mem::replace(&mut inner.project, candidate);
     inner.invalidate_parameter_owners();
     resync_effect_edit(
@@ -471,50 +540,102 @@ pub fn reset_meter_clip(state: State<AppState>) {
 
 /// The effect a sidechain edit resolves. A preset chain takes its host at
 /// render time, so it names no owner here.
-fn sidechain_effect_mut<'a>(
+fn sidechain_owner_mut<'a>(
     project: &'a mut ast::Project,
     target: &str,
-    effect_index: usize,
-) -> Result<&'a mut ast::Effect, String> {
-    let effects = match parse_target(target)? {
+) -> Result<(&'a mut Vec<ast::Effect>, &'a mut Vec<ast::InputRoute>), String> {
+    Ok(match parse_target(target)? {
         Target::Track(index) => {
-            &mut project
+            let track = project
                 .tracks
                 .get_mut(index)
-                .ok_or_else(|| format!("Track {index} out of range"))?
-                .effects
+                .ok_or_else(|| format!("Track {index} out of range"))?;
+            (&mut track.effects, &mut track.input_routes)
         }
         Target::Bus(name) => {
-            &mut project
+            let bus = project
                 .buses
                 .iter_mut()
                 .find(|bus| bus.name == name)
-                .ok_or_else(|| format!("Bus '{name}' not found"))?
-                .effects
+                .ok_or_else(|| format!("Bus '{name}' not found"))?;
+            (&mut bus.effects, &mut bus.input_routes)
         }
-        Target::Master => &mut project.master.get_or_insert_with(empty_master).effects,
-    };
-    effects
-        .get_mut(effect_index)
-        .ok_or_else(|| format!("Effect index {effect_index} out of range"))
+        Target::Master => {
+            let master = project.master.get_or_insert_with(empty_master);
+            (&mut master.effects, &mut master.input_routes)
+        }
+    })
 }
 
 /// Route an effect's detector key from another track or bus, or clear it.
+#[cfg(test)]
 pub(crate) fn set_effect_sidechain_inner(
     inner: &mut crate::state::AppStateInner,
     target: &str,
     effect_index: usize,
     source: Option<String>,
 ) -> Result<(), String> {
+    edit_sidechain(inner, target, effect_index, source, None)
+}
+
+fn edit_sidechain(
+    inner: &mut crate::state::AppStateInner,
+    target: &str,
+    effect_index: usize,
+    source: Option<String>,
+    port: Option<u32>,
+) -> Result<(), String> {
     let source = source
         .map(|source| source.trim().to_string())
         .filter(|source| !source.is_empty());
     let mut next = inner.project.clone();
-    let effect = sidechain_effect_mut(&mut next, target, effect_index)?;
-    if effect.sidechain_source == source {
+    let (effects, routes) = sidechain_owner_mut(&mut next, target)?;
+    let effect = effects
+        .get(effect_index)
+        .ok_or_else(|| format!("Effect index {effect_index} out of range"))?;
+    if source.is_some()
+        && !matches!(effect.effect_type, ast::EffectType::Plugin(_))
+        && !effect
+            .effect_type
+            .device_id()
+            .and_then(oc_device_schema::find_device)
+            .is_some_and(|device| {
+                device
+                    .ports
+                    .iter()
+                    .any(|port| port.kind == oc_device_schema::PortKind::Audio && !port.sums)
+            })
+    {
+        return Err("This device does not have an audio sidechain input.".into());
+    }
+    if source.is_some()
+        && routes.iter().any(|route| {
+            route.kind == ast::RouteKind::Control
+                && oc_dsl::automation::resolve_effect(effects, &route.target).ok()
+                    == Some(effect_index)
+        })
+    {
+        return Err("Disconnect the control input before adding an audio sidechain.".into());
+    }
+    let route_count = routes.len();
+    routes.retain(|route| {
+        route.kind != ast::RouteKind::Audio
+            || oc_dsl::automation::resolve_effect(effects, &route.target).ok() != Some(effect_index)
+    });
+    let effect = &mut effects[effect_index];
+    if effect.sidechain_source == source && routes.len() == route_count && port.is_none() {
         return Ok(());
     }
     effect.sidechain_source = source;
+    if let Some(port) = port {
+        effect.params.retain(|(name, _)| name != "sidechain_input");
+        if port != 0 {
+            effect.params.push((
+                "sidechain_input".into(),
+                ast::ParamValue::Number(f64::from(port)),
+            ));
+        }
+    }
     // A key re-wires the graph's detector edges and their alignment, which is a
     // structural change to the graph, so it keeps the full rebuild.
     // The validator owns which key an owner may read: a track chain reads a
@@ -528,16 +649,106 @@ pub(crate) fn set_effect_sidechain_inner(
     )
 }
 
-/// Set the sidechain source for a track effect.
+/// Read a hosted insert's declared key inputs without opening its editor.
 #[tauri::command]
-pub fn set_effect_sidechain(
+pub async fn effect_sidechain_ports(
+    target: String,
+    effect_index: usize,
+    app: tauri::AppHandle,
+) -> Result<DetectorInventory, String> {
+    query_sidechain_ports(&app, target, effect_index, None)
+}
+
+fn find_channel_effect<'a>(
+    project: &'a ast::Project,
+    target: &str,
+    index: usize,
+) -> Result<&'a ast::Effect, String> {
+    channel_effects(project, target)?
+        .get(index)
+        .ok_or_else(|| "The effect slot no longer exists.".to_string())
+}
+
+fn channel_effects<'a>(
+    project: &'a ast::Project,
+    target: &str,
+) -> Result<&'a [ast::Effect], String> {
+    let effects = match parse_target(target)? {
+        Target::Track(index) => project.tracks.get(index).map(|track| &track.effects),
+        Target::Bus(name) => project
+            .buses
+            .iter()
+            .find(|bus| bus.name == name)
+            .map(|bus| &bus.effects),
+        Target::Master => project.master.as_ref().map(|master| &master.effects),
+    }
+    .ok_or("The effect chain no longer exists.")?;
+    Ok(effects)
+}
+
+fn query_sidechain_ports(
+    app: &tauri::AppHandle,
+    target: String,
+    index: usize,
+    revision: Option<u64>,
+) -> Result<DetectorInventory, String> {
+    super::plugin_host::on_main(app, move |state| {
+        let (revision, mut effect, proof, root) = {
+            let inner = state.lock_inner();
+            super::arrangement::guard_gui_clip_edit(&inner, revision)?;
+            let effect = find_channel_effect(&inner.project, &target, index)?.clone();
+            (
+                inner.revision,
+                effect,
+                NativeProof::current(inner.audio.sample_rate),
+                super::shared::project_root(&inner),
+            )
+        };
+        // Query the current inventory even if the saved port disappeared after a plugin update.
+        effect.params.retain(|(name, _)| name != "sidechain_input");
+        let ports = oc_engine::dsp::inspect_insert(&effect, proof.sample_rate, root.as_deref())?
+            .sidechain_input_labels();
+        let inner = state.lock_inner();
+        super::arrangement::guard_gui_clip_edit(&inner, Some(revision))?;
+        let _permit = proof.admit(inner.audio.sample_rate)?;
+        Ok(DetectorInventory {
+            revision,
+            labels: ports,
+            proof,
+        })
+    })
+}
+
+/// Set the source and optional hosted input in one undoable route edit.
+#[tauri::command]
+pub async fn set_effect_sidechain(
     target: String,
     effect_index: usize,
     source: Option<String>,
-    state: State<AppState>,
+    expected_revision: Option<u64>,
+    input_port: Option<u32>,
+    expected_ports: Option<DetectorInventory>,
+    app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, String> {
+    let inspected = if let Some(port) = input_port {
+        let current = query_sidechain_ports(&app, target.clone(), effect_index, expected_revision)?;
+        current.check(port, expected_ports.as_ref())?;
+        Some(current)
+    } else {
+        None
+    };
+    let state = app.state::<AppState>();
     let mut inner = state.lock_inner();
-    set_effect_sidechain_inner(&mut inner, &target, effect_index, source)?;
+    let revision = inspected
+        .as_ref()
+        .map(|ports| ports.revision)
+        .or(expected_revision);
+    super::arrangement::guard_gui_clip_edit(&inner, revision)?;
+    let _permit = inspected
+        .as_ref()
+        .map(|ports| ports.proof.admit(inner.audio.sample_rate))
+        .transpose()?;
+    edit_sidechain(&mut inner, &target, effect_index, source, input_port)?;
     Ok(snapshot(&inner))
 }
 

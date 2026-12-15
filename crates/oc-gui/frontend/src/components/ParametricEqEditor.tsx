@@ -26,6 +26,7 @@ import {
   spectrumBandCenter,
   spectrumDisplayDb,
 } from "../devices/parametricEq";
+import { sidechainOwner, sidechainSource as resolvedSidechain } from "./SidechainInput";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
 import { audioIoStore } from "../stores/audioIo";
@@ -249,7 +250,11 @@ export function ParametricEqEditor(props: {
     return `M${points} L${PLOT.left + PLOT.width},${PLOT.top + PLOT.height} L${PLOT.left},${PLOT.top + PLOT.height} Z`;
   });
 
-  const sidechainSource = () => props.effect.sidechain_source ?? "";
+  const sidechainSource = () => {
+    const owner = sidechainOwner(props.target);
+    return (owner ? resolvedSidechain(owner.effects, owner.input_routes, props.index)
+      : props.effect.sidechain_source) ?? "";
+  };
   // Same rule as the validator's SidechainKeyBusOnTrack: a track chain reads a
   // track only; a bus or the master also reads buses.
   const sidechainOptions = createMemo(() => {
@@ -636,6 +641,7 @@ export function ParametricEqEditor(props: {
               props.target,
               props.index,
               event.currentTarget.value || null,
+              store.projectRevision,
             )
           }
         >

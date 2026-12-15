@@ -339,6 +339,22 @@ pub(super) fn compile(
         }
         let (_, parameter) = oc_dsl::automation::effect_lane(&lane.param)
             .ok_or_else(|| format!("'{}' is not an effect parameter lane", lane.param))?;
+        let named;
+        let parameter = if parameter.starts_with(oc_dsl::automation::NAMED_INSERT_AUTOMATION_PREFIX)
+        {
+            let oc_dsl::ast::EffectType::Plugin(id) = &effect.effect_type else {
+                continue;
+            };
+            let Some(resolved) =
+                oc_dsl::automation::named_insert_automation_parameter(parameter, id)
+            else {
+                continue;
+            };
+            named = resolved;
+            named.as_str()
+        } else {
+            parameter
+        };
         compiled.push(compile_lane(
             parameter,
             lane,
@@ -1096,6 +1112,39 @@ mod tests {
             bypass: false,
             sidechain_source: None,
         }
+    }
+
+    #[test]
+    fn native_automation_named_insert_uses_the_exact_plugin_and_original_control_name() {
+        let effect = plugin_effect();
+        let EffectType::Plugin(id) = &effect.effect_type else {
+            unreachable!()
+        };
+        let key = oc_dsl::automation::named_insert_automation_key(id, "Input Gain");
+        let lane = AutomationLane {
+            param: format!("fx1.{key}"),
+            points: vec![AutomationPoint {
+                position: BarBeat::new(1, 1, 0),
+                value: ParamValue::Number(0.75),
+                curve: Curve::Linear,
+                tension: None,
+                curvature: None,
+            }],
+            ..Default::default()
+        };
+        let properties = ProjectProperties::default();
+        let prepared = compile(&effect, &[&lane], &properties, 48_000, "track:0", 0).unwrap();
+        assert_eq!(prepared.lanes[0].name, "Input Gain");
+        let replacement = Effect {
+            effect_type: EffectType::Plugin("vst3.different".into()),
+            ..effect
+        };
+        assert!(
+            compile(&replacement, &[&lane], &properties, 48_000, "track:0", 0)
+                .unwrap()
+                .lanes
+                .is_empty()
+        );
     }
 
     /// A plain device that records the value applied to each render segment.

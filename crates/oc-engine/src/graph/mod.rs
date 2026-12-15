@@ -4810,6 +4810,9 @@ fn effect_lanes_by_index<'a>(
 ) -> Result<HashMap<usize, Vec<&'a oc_dsl::ast::AutomationLane>>, String> {
     let mut lanes: HashMap<usize, Vec<&oc_dsl::ast::AutomationLane>> = HashMap::new();
     for lane in automation {
+        if lane.muted && oc_dsl::automation::is_detached_effect_lane(&lane.param) {
+            continue;
+        }
         let Some((target, _)) = oc_dsl::automation::effect_lane(&lane.param) else {
             continue;
         };

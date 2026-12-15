@@ -884,6 +884,7 @@ describe("PresetEditor", () => {
 
   it("re-reads plugin parameters only when the plugin reports a change", async () => {
     let paramsChanged = false;
+    let touched = 0;
     const snapshot = makeSnapshot({
       presets: [{
         name: "Synth",
@@ -910,13 +911,14 @@ describe("PresetEditor", () => {
       }];
       if (cmd === "plugin_has_gui") return true;
       if (cmd === "plugin_editor_status") return null;
-      if (cmd === "open_plugin_gui") return [800, 600];
+      if (cmd === "open_plugin_gui") return [800, 600, 17];
       if (cmd === "poll_plugin_gui_closed") return false;
       if (cmd === "poll_plugin_host_events") return {
         events: paramsChanged ? ["ParamValuesChanged"] : [],
         dirty: false,
         open_editor: null,
         params_changed: paramsChanged,
+        native_touch: touched > 0 ? { generation: touched, parameter_id: 1, editor_session: 17 } : null,
       };
       if (cmd === "get_plugin_params") return [{
         id: 1, name: "Gain", module: "VST3", min: 0, max: 1,
@@ -945,6 +947,18 @@ describe("PresetEditor", () => {
       () => expect(invokeMock).toHaveBeenCalledWith("get_plugin_params", { presetName: "Synth" }),
       { timeout: 3000 },
     );
+    paramsChanged = false;
+    fireEvent.click(await findByText("Pick parameter"));
+    await findByText("Touch a control in the plug-in window.");
+    touched = 1;
+    fireEvent.click(await findByText("Create automation clip"));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith(
+      "create_native_plugin_automation_clip", { request: expect.objectContaining({
+        preset: "Synth", track: 0,
+        touch: { generation: 1, parameter_id: 1, editor_session: 17 },
+        range: { start: { bar: 1, beat: 1, subdivision: 0 }, end: { bar: 2, beat: 1, subdivision: 0 } },
+      }) },
+    ));
   });
 
   it("browses for Scala tuning files", async () => {

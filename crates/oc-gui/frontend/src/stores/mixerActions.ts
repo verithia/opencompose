@@ -297,10 +297,17 @@ export function createMixerActions(
     return snap;
   }
 
-  async function setEffectSidechain(target: string, effectIndex: number, source: string | null) {
+  async function setEffectSidechain(target: string, effectIndex: number, source: string | null, expectedRevision?: number, inputPort?: number, expectedPorts?: api.DetectorInventory) {
+    const owns = requestOwner();
     try {
-      applyWithUndo(await api.setEffectSidechain(target, effectIndex, source));
-    } catch (e) { setError(String(e)); }
+      const snapshot = await api.setEffectSidechain(target, effectIndex, source, expectedRevision, inputPort, expectedPorts);
+      if (!owns()) return false;
+      applyWithUndo(snapshot);
+      return true;
+    } catch (e) {
+      if (owns()) setError(String(e));
+      return false;
+    }
   }
 
   async function setAutomationSmoothing(

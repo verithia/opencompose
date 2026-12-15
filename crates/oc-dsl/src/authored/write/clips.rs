@@ -70,6 +70,10 @@ pub(super) fn clip(
         }
         ClipContent::Automation(a) => {
             step(lengths, &mut f, a.step);
+            f.opt(
+                "receiver",
+                a.receiver.as_ref().map(|r| quote(&r.canonical_selector())),
+            );
             f.opt("smoothing", a.smoothing.map(|v| lengths.seconds(v)));
             f.opt("mode", a.mode.map(|m| m.keyword()));
             if let Some(lfo) = a.lfo {

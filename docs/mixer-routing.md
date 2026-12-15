@@ -63,7 +63,22 @@ The kick below goes to master and to the detector of the bass compressor. The de
     - duck | compression: threshold=-24dB, ratio=4:1
 ```
 
-Playback requires a supported detector on the first sidechain input of a built-in effect on a bus or main instrument output. Custom layouts and restricted placement scopes can prevent playback. Check the [address grammar](manual/syntax.md#addresses) before adding an [auxiliary output](multi-output-routing.md).
+In the clip editor, open the source output's routing picker and select the
+detector on a bus, the master or an instrument output. Check the output
+name or port number to pick the correct insert. Choose a declared key input
+and connect the sidechain. Adding a send keeps the source's ordinary outputs.
+Select an existing send to replace its target instead.
+
+In the bus graph, drag the sidechain output to the numbered detector socket.
+With the keyboard, focus each socket in order and press Enter or Space.
+Escape cancels a pending connection. A dashed cable marks a detector feed.
+
+Playback supports the first sidechain input of a built-in detector and one
+selected input per VST3 or CLAP insert that declares native key inputs.
+Several sends can feed that same input. Remove the sends to the previous
+input before selecting a different input on the same insert. Custom layouts
+and restricted placement scopes can prevent playback. Check the [address grammar](manual/syntax.md#addresses)
+before adding an [auxiliary output](multi-output-routing.md).
 
 ## Send level and headroom
 

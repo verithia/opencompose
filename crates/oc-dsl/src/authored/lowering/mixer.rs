@@ -107,7 +107,8 @@ struct Mixer<'a, 'g, 'm> {
     buses: Vec<score::Bus>,
     by_name: BTreeMap<String, usize>,
     nodes: Nodes,
-    keys: BTreeMap<(usize, usize), usize>,
+    keys: BTreeMap<(Target, usize), (u32, usize)>,
+    master_chain: Option<score::Master>,
     sink: Option<usize>,
     master: Option<usize>,
 }
@@ -193,10 +194,32 @@ impl Mixer<'_, '_, '_> {
         self.output(source, track, sink);
         Ok(())
     }
-    fn detector(&mut self, receiver: Receiver, slot: usize, input: u32) -> Result<Target> {
-        if let Receiver::Inserts(receiver) = receiver
-            && let Some(&index) = self.keys.get(&(receiver, slot))
+    fn detector(
+        &mut self,
+        receiver: Receiver,
+        slot: usize,
+        input: u32,
+        route: &Route,
+    ) -> Result<Target> {
+        let unsupported = || {
+            gap(
+                route.destination.canonical_text(),
+                PlaybackGap::SidechainSend,
+            )
+        };
+        let target = match receiver {
+            Receiver::Master => Some(Target::Master),
+            Receiver::Inserts(index) => Some(Target::Bus(index)),
+            Receiver::Dormant { .. } => None,
+        };
+        if let Some(target) = target
+            && let Some(&(selected, index)) = self.keys.get(&(target, slot))
         {
+            // The mixer sums feeds for a single detector. Never fold two
+            // distinct native input ports into that same detector.
+            if selected != input {
+                return Err(unsupported());
+            }
             return Ok(Target::Bus(index));
         }
         // Dormant keys still need distinct destinations when multiple
@@ -208,15 +231,35 @@ impl Mixer<'_, '_, '_> {
         })?;
         let sink = self.sink()?;
         self.connect(key, sink, Link::Internal);
-        if let Receiver::Inserts(receiver) = receiver {
-            self.buses[receiver].effects[slot].sidechain_source =
-                Some(self.buses[key].name.clone());
-            self.keys.insert((receiver, slot), key);
-            self.record(
-                EdgeId::Sidechain { detector: key },
-                Target::Bus(receiver),
-                Link::Internal,
-            );
+        if let Some(target) = target {
+            let source = self.buses[key].name.clone();
+            let chain = match target {
+                Target::Master => &mut self.master_chain.as_mut().ok_or_else(unsupported)?.effects,
+                Target::Bus(index) => &mut self.buses[index].effects,
+            };
+            let effect = chain.get_mut(slot).ok_or_else(unsupported)?;
+            if matches!(&effect.effect_type, EffectType::Plugin(_)) {
+                // An explicit host index is checked against the loaded inventory
+                // at preparation, including the first input.
+                let index = ParamValue::Number(f64::from(input - 1));
+                if effect
+                    .params
+                    .iter()
+                    .any(|(name, value)| name == "sidechain_input" && value != &index)
+                {
+                    return Err(unsupported());
+                }
+                if !effect
+                    .params
+                    .iter()
+                    .any(|(name, _)| name == "sidechain_input")
+                {
+                    effect.params.push(("sidechain_input".into(), index));
+                }
+            }
+            effect.sidechain_source = Some(source);
+            self.keys.insert((target, slot), (input, key));
+            self.record(EdgeId::Sidechain { detector: key }, target, Link::Internal);
         }
         Ok(Target::Bus(key))
     }
@@ -269,6 +312,9 @@ impl Mixer<'_, '_, '_> {
                 let mut targets = Vec::new();
                 for receiver in receivers {
                     let (receiver, slot, support) = match receiver {
+                        DetectorReceiver::Master { slot, support, .. } => {
+                            (Receiver::Master, slot, support)
+                        }
                         DetectorReceiver::Bus {
                             bus, slot, support, ..
                         } => {
@@ -313,7 +359,9 @@ impl Mixer<'_, '_, '_> {
                         }
                     };
                     match support {
-                        PortSupport::Ready => targets.push(self.detector(receiver, slot, *input)?),
+                        PortSupport::Ready => {
+                            targets.push(self.detector(receiver, slot, *input, route)?)
+                        }
                         PortSupport::Unsupported(form) => return Err(unsupported(form)),
                         PortSupport::NeedsFacts => {
                             return Err(unsupported(PlaybackGap::OutputSelector));
@@ -449,6 +497,20 @@ pub(super) fn project(
         by_name: BTreeMap::new(),
         nodes: Nodes::default(),
         keys: BTreeMap::new(),
+        master_chain: input
+            .master
+            .as_ref()
+            .map(|master| -> Result<_> {
+                Ok(score::Master {
+                    effects: effects(&master.effects, &mut plan.budget)?,
+                    gain_automation: vec![],
+                    automation: vec![],
+                    volume_db: db(master.gain)?,
+                    loudness_target: master.loudness,
+                    input_routes: vec![],
+                })
+            })
+            .transpose()?,
         sink: None,
         master: None,
     };
@@ -656,15 +718,6 @@ pub(super) fn project(
         }
     }
     output.buses = mixer.buses;
-    if let Some(m) = &input.master {
-        output.master = Some(score::Master {
-            effects: effects(&m.effects, &mut plan.budget)?,
-            gain_automation: vec![],
-            automation: vec![],
-            volume_db: db(m.gain)?,
-            loudness_target: m.loudness,
-            input_routes: vec![],
-        })
-    }
+    output.master = mixer.master_chain;
     Ok(mixer.nodes)
 }

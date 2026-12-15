@@ -128,6 +128,7 @@ pub fn spawn(
     class: &str,
     preset_name: &str,
     state: Option<&[u8]>,
+    _touches: oc_host::param_edit::HelperTouchBus,
 ) -> Result<(EditorHelper, (u32, u32)), String> {
     let directory = std::env::temp_dir().join(format!(
         "ocp-editor-{}-{}",
@@ -155,7 +156,7 @@ pub fn spawn(
     #[cfg(unix)]
     let edit_socket = {
         let path = directory.join("edits");
-        oc_host::param_edit::listen_for_edits(&path, preset_name)?;
+        oc_host::param_edit::listen_for_session(&path, preset_name, _touches)?;
         Some(path)
     };
     #[cfg(not(unix))]

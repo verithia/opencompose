@@ -11,14 +11,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{PluginFormat, PluginInfo};
 
-/// A parsed `vst3:cid:<hex>[#<bundle key>]` selector.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vst3ClassSelector {
-    pub cid: [u8; 16],
-    pub bundle: Option<String>,
-}
-
 pub use crate::vst3_instance::vst3_class_id_bytes;
+pub use oc_dsl::authored::{Vst3ClassSelector, parse_vst3_class_selector};
 
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
@@ -30,58 +24,12 @@ fn hex(bytes: &[u8]) -> String {
     output
 }
 
-fn parse_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
-        let high = (pair[0] as char).to_digit(16)?;
-        let low = (pair[1] as char).to_digit(16)?;
-        bytes.push(((high << 4) | low) as u8);
-    }
-    Some(bytes)
-}
-
-fn parse_cid(text: &str) -> Option<[u8; 16]> {
-    if text.len() != 32 {
-        return None;
-    }
-    let bytes = parse_hex(text)?;
-    bytes.try_into().ok()
-}
-
 /// The canonical selector for one VST3 class.
 pub fn vst3_class_id_selector(factory: [i8; 16]) -> String {
     format!(
         "vst3:cid:{}",
         hex(&vst3_class_id_bytes(factory)).to_lowercase()
     )
-}
-
-/// Parse only the native-class selector form; return `None` for every legacy
-/// name, path, or non-VST3 selector.
-pub fn parse_vst3_class_selector(selector: &str) -> Option<Vst3ClassSelector> {
-    let prefix = selector.get(..9)?;
-    if !prefix.eq_ignore_ascii_case("vst3:cid:") {
-        return None;
-    }
-    let rest = &selector[9..];
-    let (cid_text, bundle) = match rest.split_once('#') {
-        Some((cid, bundle)) => (cid, Some(bundle.to_string())),
-        None => (rest, None),
-    };
-    let cid = parse_cid(cid_text)?;
-    if bundle
-        .as_deref()
-        .is_some_and(|key| key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return None;
-    }
-    Some(Vst3ClassSelector {
-        cid,
-        bundle: bundle.map(|key| key.to_ascii_lowercase()),
-    })
 }
 
 /// The bundle's stable installation identity.

@@ -5,7 +5,7 @@
  * imported as types from their owners.
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { BarBeat, ParameterTargetStamp, ProjectSnapshot } from "../types/project";
+import type { BarBeat, ParameterTargetStamp, ProjectSnapshot, TimeRange } from "../types/project";
 import type { OwnedParameterGestureEnd, UndoGestureToken } from "./api";
 import { startNativeAudio } from "./webAudioFocus";
 
@@ -562,11 +562,11 @@ export const savePluginStateFile = (presetName: string, path: string) =>
 export const savePluginStateEmbedded = (presetName: string) =>
   invoke<ProjectSnapshot>("save_plugin_state_embedded", { presetName });
 
-export const openPluginGui = (presetName: string) =>
-  startNativeAudio(() => invoke<[number, number]>("open_plugin_gui", { presetName }));
+export const openPluginGui = (presetName: string, base?: import("./projectApi").ClipBase) =>
+  startNativeAudio(() => invoke<[number, number, number | null]>("open_plugin_gui", { presetName, ...(base && { base }) }));
 
-export const closePluginGui = (presetName: string) =>
-  invoke<void>("close_plugin_gui", { presetName });
+export const closePluginGui = (presetName: string, base?: import("./projectApi").ClipBase, editorSession?: number | null) =>
+  invoke<void>("close_plugin_gui", { presetName, ...(base && { base }), editorSession });
 
 /// Null when the native editor can be hosted; a reason otherwise.
 export const pluginEditorStatus = (presetName: string) =>
@@ -575,8 +575,8 @@ export const pluginEditorStatus = (presetName: string) =>
 export const pluginHasGui = (presetName: string) =>
   invoke<boolean>("plugin_has_gui", { presetName });
 
-export const pollPluginGuiClosed = (presetName: string) =>
-  invoke<boolean>("poll_plugin_gui_closed", { presetName });
+export const pollPluginGuiClosed = (presetName: string, editorSession?: number | null) =>
+  invoke<boolean>("poll_plugin_gui_closed", { presetName, editorSession });
 
 /// Host-level notifications a loaded plugin reported since the last poll.
 ///
@@ -587,10 +587,54 @@ export interface PluginHostEvents {
   dirty: boolean;
   open_editor: string | null;
   params_changed: boolean;
+  native_touch?: NativePluginTouch | null;
 }
 
-export const pollPluginHostEvents = (presetName: string) =>
-  invoke<PluginHostEvents>("poll_plugin_host_events", { presetName });
+export interface NativePluginTouch {
+  generation: number;
+  parameter_id: number;
+  editor_session?: number;
+}
+
+export const createNativePluginAutomationClip = (request: {
+  preset: string;
+  track: number;
+  touch: NativePluginTouch;
+  range: TimeRange;
+  revision: number;
+}) => invoke<ProjectSnapshot>("create_native_plugin_automation_clip", { request });
+
+export const createListedPluginAutomationClip = (request: {
+  preset: string;
+  track: number;
+  parameter_index: number;
+  expected_label: string;
+  range: TimeRange;
+  revision: number;
+}) => invoke<ProjectSnapshot>("create_listed_plugin_automation_clip", { request });
+
+export interface InsertAutomationControls {
+  session: number;
+  controls: { id: number; title: string }[];
+  editor_open: boolean;
+  has_editor: boolean;
+}
+
+export const openInsertAutomationControls = (owner: string, index: number, revision: number, editor: boolean) =>
+  invoke<InsertAutomationControls>("open_insert_automation_controls", { owner, index, revision, editor });
+
+export const pollInsertAutomationEditor = (session: number) =>
+  invoke<{ editor_open: boolean; touch: NativePluginTouch | null }>("poll_insert_automation_editor", { session });
+
+export const closeInsertAutomationEditor = (session: number) =>
+  invoke<void>("close_insert_automation_editor", { session });
+
+export const createInsertAutomationClip = (request: {
+  session: number; parameter: number; touch?: NativePluginTouch; range: TimeRange;
+}) => invoke<ProjectSnapshot>("create_insert_automation_clip", { request });
+
+export const pollPluginHostEvents = (presetName: string, editorSession?: number | null) =>
+  invoke<PluginHostEvents>("poll_plugin_host_events", { presetName, editorSession });
 
 /** Select a plugin bundle or sample file in the platform's file manager. */
 export const revealPath = (path: string) => invoke<void>("reveal_path", { path });

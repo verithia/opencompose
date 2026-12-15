@@ -7,7 +7,7 @@ use crate::preset_parameters::{
     AuthoredParameter, AuthoredParameterOwner, ParameterApplyError, ParameterErrorKind,
     ParameterRange, ParameterWriteDomain, PreparedParameterValue, ResolvedParameter,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 fn validate_control_metadata(port: &metadata::Port) -> Result<(), ParameterErrorKind> {
     if !port.minimum.is_finite()
@@ -22,21 +22,25 @@ fn validate_control_metadata(port: &metadata::Port) -> Result<(), ParameterError
     Ok(())
 }
 
-fn resolve_control_parameter(
+pub(super) fn resolve_control_parameter(
     ports: &[metadata::Port],
     name: &str,
 ) -> Result<ResolvedParameter<u32>, ParameterErrorKind> {
-    let target = normalize(name);
     let mut matching = ports.iter().filter(|port| {
         port.is_control()
-            && (normalize(&port.name) == target
-                || normalize(&port.symbol) == target
-                || normalize(&format!("{}{}", port.symbol, port.name)) == target)
+            && parameter_aliases(&port.name, &port.symbol)
+                .any(|alias| alias.eq(normalized_name(name)))
     });
     let port = matching.next().ok_or(ParameterErrorKind::Unknown)?;
     if matching.next().is_some() {
         return Err(ParameterErrorKind::Ambiguous);
     }
+    resolve_control_port(port)
+}
+
+fn resolve_control_port(
+    port: &metadata::Port,
+) -> Result<ResolvedParameter<u32>, ParameterErrorKind> {
     validate_control_metadata(port)?;
     Ok(ResolvedParameter {
         key: port.index,
@@ -50,6 +54,34 @@ fn resolve_control_parameter(
             max: f64::from(port.maximum),
         }),
     })
+}
+
+pub(super) fn control_alias_index(
+    ports: &[metadata::Port],
+) -> HashMap<String, Option<&metadata::Port>> {
+    let mut aliases = HashMap::new();
+    for port in ports.iter().filter(|port| port.is_control()) {
+        for alias in parameter_aliases(&port.name, &port.symbol) {
+            let binding = aliases.entry(alias.collect()).or_insert(Some(port));
+            if binding.is_some_and(|previous| !std::ptr::eq(previous, port)) {
+                *binding = None;
+            }
+        }
+    }
+    aliases
+}
+
+pub(super) fn can_automate_by_name(
+    aliases: &HashMap<String, Option<&metadata::Port>>,
+    name: &str,
+    index: u32,
+) -> bool {
+    aliases
+        .get(&normalize(name))
+        .copied()
+        .flatten()
+        .and_then(|port| resolve_control_port(port).ok())
+        .is_some_and(|parameter| parameter.writable && parameter.key == index)
 }
 
 impl Lv2Instance {
@@ -141,20 +173,10 @@ impl AuthoredParameterOwner for CheckedLv2Parameters<'_> {
         value: f64,
         _: ParameterWriteDomain,
     ) -> Result<(), ParameterErrorKind> {
-        let parameter = self
-            .instance
-            .params
-            .iter_mut()
-            .find(|slot| slot.param.port == *key)
-            .ok_or(ParameterErrorKind::InventoryChanged)?;
-        let destination = self
-            .instance
-            .control_values
-            .get_mut(parameter.slot)
-            .ok_or(ParameterErrorKind::InventoryChanged)?;
-        *destination = value as f32;
-        parameter.param.current = value;
-        Ok(())
+        self.instance
+            .write_control_value(*key, value)
+            .then_some(())
+            .ok_or(ParameterErrorKind::InventoryChanged)
     }
 }
 
@@ -209,6 +231,26 @@ mod tests {
             resolve_control_parameter(&[input], "missing"),
             Err(ParameterErrorKind::Unknown)
         ));
+    }
+
+    #[test]
+    fn listed_name_cannot_target_another_ports_symbol() {
+        let input = port(4, "Mix", "wet", PortDirection::Input);
+        let output = port(9, "Meter", "mix", PortDirection::Output);
+        let ports = [input, output];
+        assert!(can_automate_by_name(
+            &control_alias_index(&ports[..1]),
+            "Mix",
+            4
+        ));
+        assert!(!can_automate_by_name(
+            &control_alias_index(&ports),
+            "Mix",
+            4
+        ));
+
+        let ports = [port(4, "Mix", "mix", PortDirection::Input)];
+        assert!(can_automate_by_name(&control_alias_index(&ports), "Mix", 4));
     }
 
     #[test]

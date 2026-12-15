@@ -179,11 +179,22 @@ impl EditSink {
 
     /// The entry point `IComponentHandler::performEdit` calls.
     pub fn perform(&self, id: ParamID, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         self.performed
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(id, value);
-        self.publish_only(id, value);
+        if let Some(bus) = self.bus() {
+            bus.perform_native_edit(id, value);
+        }
+        #[cfg(unix)]
+        if let Ok(socket) = self.socket.lock()
+            && let Some(socket) = socket.as_ref()
+        {
+            socket.perform(id, value);
+        }
     }
 
     /// Publish a value without recording it as a performed edit.

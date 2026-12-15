@@ -73,12 +73,6 @@ impl<'a> Context<'a> {
             match &clip.content {
                 ClipContent::Instrument(c) => self.instrument(clip, c, r)?,
                 ClipContent::Automation(a) => {
-                    if let Address::ClipParameter {
-                        clip, instrument, ..
-                    } = &a.target
-                    {
-                        self.local.insert((clip, instrument));
-                    }
                     if let Some(point) = timing::unordered_point(a) {
                         dependent.remove(&clip.id);
                         r.issue(r.site(point.0, &clip.name), F::LocalPosition)?;

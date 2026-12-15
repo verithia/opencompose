@@ -1025,6 +1025,66 @@ pub fn lock_vst3_preview(preview: &Vst3Preview) -> MutexGuard<'_, Vst3Instance> 
     preview.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// The controller-edit source of a single open VST3 preset editor.
+pub(crate) enum Vst3EditorTouches {
+    #[cfg(any(target_os = "macos", test))]
+    Preview {
+        bus: Option<Arc<oc_host::param_edit::ParamEditBus>>,
+        opening_touch: Option<(u32, u32)>,
+    },
+    Helper(oc_host::param_edit::HelperTouchBus),
+}
+
+impl Vst3EditorTouches {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn preview(bus: Option<Arc<oc_host::param_edit::ParamEditBus>>) -> Self {
+        let opening_touch = bus.as_ref().and_then(|bus| bus.native_touch());
+        Self::Preview { bus, opening_touch }
+    }
+
+    pub(crate) fn bus(&self, _preset: &str) -> Option<Arc<oc_host::param_edit::ParamEditBus>> {
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Preview { bus, .. } => {
+                let bus = bus.as_ref()?;
+                let current = oc_host::param_edit::existing_bus(_preset)?;
+                Arc::ptr_eq(&current, bus).then_some(current)
+            }
+            Self::Helper(bus) => bus.get().cloned(),
+        }
+    }
+
+    pub(crate) fn after_open(&self, _receipt: (u32, u32)) -> bool {
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Preview { opening_touch, .. } => *opening_touch != Some(_receipt),
+            Self::Helper(_) => true,
+        }
+    }
+}
+
+/// An open window owns this token even when the preview instance is reused.
+pub(crate) struct Vst3EditorSession {
+    pub(crate) id: u64,
+    preview: Weak<Mutex<Vst3Instance>>,
+    pub(crate) touches: Vst3EditorTouches,
+}
+
+impl Vst3EditorSession {
+    pub(crate) fn new(preview: &Vst3Preview, touches: Vst3EditorTouches) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            preview: Arc::downgrade(preview),
+            touches,
+        }
+    }
+
+    fn owns(&self, preview: &Vst3Preview) -> bool {
+        std::ptr::eq(self.preview.as_ptr(), Arc::as_ptr(preview))
+    }
+}
+
 /// Parameter inventory last handed to the UI, per preset.
 ///
 /// Enumerating is the expensive part of a plugin poll — a documented
@@ -1451,6 +1511,7 @@ pub struct AppStateInner {
     /// Live AudioUnit instances used by the generated parameter panel.
     #[cfg(target_os = "macos")]
     pub au_plugin_instances: HashMap<String, AuInstance>,
+    pub(crate) vst3_editor_sessions: HashMap<String, Vst3EditorSession>,
     /// Silent-block keep-alive threads for VST3 editors that are open.
     pub vst3_editor_keepalives: HashMap<String, crate::plugin_keepalive::EditorKeepAlive>,
     /// One undo transaction per live plugin-parameter drag/recording gesture.
@@ -1467,6 +1528,8 @@ pub struct AppStateInner {
     pub open_clap_editors: HashSet<String>,
     /// Out-of-process editor hosts, keyed by preset name.
     pub editor_helpers: HashMap<String, crate::editor_helper::EditorHelper>,
+    pub(crate) insert_editor_serial: Option<u64>,
+    pub(crate) insert_editor: Option<crate::commands::InsertEditorSession>,
     /// Cached scan results from startup (avoids re-scanning)
     pub scanned_plugins: Vec<PluginInfo>,
     /// Backend-managed undo/redo stack (patch-based)
@@ -1634,6 +1697,7 @@ impl AppState {
                 lv2_plugin_instances: HashMap::new(),
                 #[cfg(target_os = "macos")]
                 au_plugin_instances: HashMap::new(),
+                vst3_editor_sessions: HashMap::new(),
                 vst3_editor_keepalives: HashMap::new(),
                 plugin_automation_gestures: HashMap::new(),
                 plugin_param_cache: ParamCache::default(),
@@ -1641,6 +1705,8 @@ impl AppState {
                 mixer_touch: None,
                 open_clap_editors: HashSet::new(),
                 editor_helpers: HashMap::new(),
+                insert_editor_serial: None,
+                insert_editor: None,
                 scanned_plugins: plugins,
                 undo: UndoStack::new(),
                 history_move: None,
@@ -1996,12 +2062,36 @@ impl AppStateInner {
         self.preview.is_some()
     }
 
+    pub(crate) fn vst3_editor_session(&self, preset: &str, id: u64) -> Option<&Vst3EditorSession> {
+        let session = self.vst3_editor_sessions.get(preset)?;
+        if session.id != id || !session.owns(self.vst3_plugin_instances.get(preset)?) {
+            return None;
+        }
+        let open = match &session.touches {
+            #[cfg(any(target_os = "macos", test))]
+            Vst3EditorTouches::Preview { .. } => self
+                .vst3_editor_keepalives
+                .get(preset)
+                .is_some_and(|editor| !editor.window_closed()),
+            Vst3EditorTouches::Helper(_) => self
+                .editor_helpers
+                .get(preset)
+                .is_some_and(|helper| helper.outcome().is_none()),
+        };
+        open.then_some(session)
+    }
+
     /// Stop every out-of-process editor helper.
     ///
     /// A helper owns a separate plugin instance loaded from this project, so it
     /// belongs to the document. A replacement, a close and the exit path all
     /// call this; nothing the helper opened outlives the project.
     pub fn close_editor_helpers(&mut self) {
+        self.vst3_editor_sessions.clear();
+        self.insert_editor_serial = None;
+        if let Some(editor) = self.insert_editor.take() {
+            oc_host::application_main::ApplicationMainExecutor::retire_deferred(editor);
+        }
         for (_, helper) in self.editor_helpers.drain() {
             helper.kill();
         }

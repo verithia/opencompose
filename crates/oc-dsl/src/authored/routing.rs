@@ -556,6 +556,12 @@ pub enum RouteIssue {
 /// resolved insert chain and endpoint, not by a second pass over the document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectorReceiver {
+    Master {
+        effect: EffectId,
+        slot: usize,
+        input: u32,
+        support: PortSupport,
+    },
     Bus {
         bus: BusId,
         effect: EffectId,
@@ -599,6 +605,7 @@ pub struct OutputLookup<'a> {
     clips: BTreeMap<&'a str, &'a ClipDefinition>,
     presets: BTreeMap<&'a str, &'a PresetDefinition>,
     buses: BTreeMap<&'a str, &'a Bus>,
+    master: Option<&'a Master>,
     names: BTreeMap<&'a str, (bool, &'a Placement)>,
     placements: BTreeMap<ClipId, Vec<(bool, &'a Placement)>>,
     catalog: &'a PortCatalog,
@@ -636,6 +643,7 @@ impl<'a> OutputLookup<'a> {
                 .map(|p| (p.name.as_str(), p))
                 .collect(),
             buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
+            master: project.master.as_ref(),
             names,
             placements,
             catalog,
@@ -653,6 +661,73 @@ impl<'a> OutputLookup<'a> {
 
     fn preset(&self, name: &str) -> Option<&'a PresetDefinition> {
         self.presets.get(name).copied()
+    }
+
+    fn instrument_preset(&self, clip: &str, instrument: &str) -> Option<&'a PresetDefinition> {
+        let ClipContent::Instrument(content) = &self.clip(clip)?.content else {
+            return None;
+        };
+        let part = content
+            .instruments
+            .iter()
+            .find(|part| part.name == instrument)?;
+        self.preset(&part.preset)
+    }
+
+    pub(super) fn accepts_automation_receiver(&self, lane: &AutomationClip) -> bool {
+        if let Address::ClipParameter {
+            clip,
+            instrument,
+            parameter: ParameterIdentity::SchemaPath(path),
+        } = &lane.target
+            && let [key] = path.parts()
+            && key.starts_with(crate::automation::NAMED_INSERT_AUTOMATION_PREFIX)
+        {
+            return lane.receiver.is_none()
+                && self
+                    .instrument_preset(clip, instrument)
+                    .and_then(|preset| listed_instrument_selector(&preset.source))
+                    .and_then(|selector| {
+                        crate::automation::named_insert_automation_parameter(key, &selector)
+                    })
+                    .is_some_and(|name| !name.trim().is_empty());
+        }
+        if lane.receiver.is_none() {
+            return true;
+        }
+        let plugin =
+            |chain: &[Effect], selector: &EffectSelector| match &resolve_effect(chain, selector)?
+                .1
+                .device
+            {
+                EffectType::Plugin(selector) => HostedReceiver::parse(selector),
+                _ => None,
+            };
+        let current = match &lane.target {
+            Address::ClipParameter {
+                clip, instrument, ..
+            } => self
+                .instrument_preset(clip, instrument)
+                .and_then(|preset| HostedReceiver::for_source(&preset.source)),
+            Address::ClipOutputEffect {
+                clip,
+                instrument,
+                effect,
+                ..
+            } => self
+                .instrument_preset(clip, instrument)
+                .and_then(main_effects)
+                .and_then(|chain| plugin(chain, effect)),
+            Address::BusEffect { bus, effect, .. } => self
+                .buses
+                .get(bus.as_str())
+                .and_then(|bus| plugin(&bus.effects, effect)),
+            Address::MasterEffect { effect, .. } => self
+                .master
+                .and_then(|master| plugin(&master.effects, effect)),
+            _ => None,
+        };
+        lane.accepts_receiver(current)
     }
 
     fn uses_for(
@@ -717,26 +792,55 @@ impl<'a> OutputLookup<'a> {
         let available = crate::validator::sidechain_inputs(&effect.device)
             .map(|count| count as u32)
             .or_else(|| self.caps.sidechain_inputs.get(&effect.id).copied());
-        if let Some(count) = available
-            && (input == 0 || input > count)
-        {
-            return Err(RouteIssue::SidechainInput { available: count });
+        if input == 0 || available.is_some_and(|count| input > count) {
+            return Err(RouteIssue::SidechainInput {
+                available: available.unwrap_or_default(),
+            });
         }
-        if input != 1 || effect.device.device_id().is_none() {
+        // Hosted insert preparation verifies the selected input against
+        // the live device even when validation has no scanned inventory.
+        let hosted =
+            matches!(&effect.device, EffectType::Plugin(id) if HostedReceiver::parse(id).is_some());
+        if !hosted && (input != 1 || effect.device.device_id().is_none()) {
             return Ok(PortSupport::Unsupported(PlaybackGap::SidechainSend));
         }
         Ok(base)
     }
 
+    fn channel_detector_support(
+        &self,
+        effect: &Effect,
+        request: &DetectorRequest<'_>,
+    ) -> Result<PortSupport, RouteIssue> {
+        let support = self.detector_support(effect, request.input, PortSupport::Ready)?;
+        if request.layout.is_some() {
+            return Ok(PortSupport::Unsupported(PlaybackGap::SendRouteLayout));
+        }
+        if matches!(request.scope, Some(RouteScope::Placement(_))) {
+            return Ok(PortSupport::Unsupported(PlaybackGap::BusRouteScope));
+        }
+        Ok(support)
+    }
+
     /// Resolve every receiver a detector route names. A placement scope
-    /// narrows a clip receiver to that placement's output insert. A bus
-    /// receiver ignores placement scope and is left explicit as unsupported so
-    /// it cannot silently widen to all placements.
+    /// narrows a clip receiver to that placement's output insert. A channel
+    /// receiver rejects placement scope so it cannot widen to all placements.
     pub fn detectors(
         &self,
         request: DetectorRequest<'_>,
     ) -> Result<Vec<DetectorReceiver>, RouteIssue> {
         match request.owner {
+            SidechainOwner::Master => {
+                let master = self.master.ok_or(RouteIssue::UnknownRoute)?;
+                let (slot, effect) = resolve_effect(&master.effects, request.effect)
+                    .ok_or(RouteIssue::UnknownRoute)?;
+                Ok(vec![DetectorReceiver::Master {
+                    effect: effect.id,
+                    slot,
+                    input: request.input,
+                    support: self.channel_detector_support(effect, &request)?,
+                }])
+            }
             SidechainOwner::Bus(name) => {
                 let bus = self
                     .buses
@@ -744,19 +848,12 @@ impl<'a> OutputLookup<'a> {
                     .ok_or(RouteIssue::UnknownRoute)?;
                 let (slot, effect) =
                     resolve_effect(&bus.effects, request.effect).ok_or(RouteIssue::UnknownRoute)?;
-                let mut support =
-                    self.detector_support(effect, request.input, PortSupport::Ready)?;
-                if request.layout.is_some() {
-                    support = PortSupport::Unsupported(PlaybackGap::SendRouteLayout);
-                } else if matches!(request.scope, Some(RouteScope::Placement(_))) {
-                    support = PortSupport::Unsupported(PlaybackGap::BusRouteScope);
-                }
                 Ok(vec![DetectorReceiver::Bus {
                     bus: bus.id,
                     effect: effect.id,
                     slot,
                     input: request.input,
-                    support,
+                    support: self.channel_detector_support(effect, &request)?,
                 }])
             }
             SidechainOwner::Clip {

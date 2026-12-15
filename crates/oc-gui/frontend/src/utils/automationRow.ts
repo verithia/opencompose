@@ -20,9 +20,12 @@ import {
   automationLaneKey,
   automationTarget,
   effectLaneTarget,
+  namedInsertAutomationLabel,
+  nativeAutomationLabel,
 } from "./automationTarget";
 import { devicesCatalog, findDevice, findParam } from "../devices/catalog";
 import { effectDeviceId, effectLaneName } from "../devices/effectIds";
+import { i18n } from "../stores/i18n";
 
 /** Height one lane row occupies under its track lane, in px. */
 export const AUTOMATION_ROW_HEIGHT = 38;
@@ -58,7 +61,14 @@ export function automationTargetKind(lane: AutomationLane): AutomationTargetKind
  */
 export function automationLaneLabel(lane: AutomationLane): string {
   const key = automationLaneKey(lane.param);
-  return key === null ? lane.param : automationLabel(key);
+  if (key !== null) return nativeAutomationLabel(key) ?? automationLabel(key);
+  const effect = effectLaneTarget(lane.param);
+  if (!effect) return lane.param;
+  const label = nativeAutomationLabel(effect.parameter) ?? namedInsertAutomationLabel(effect.parameter);
+  if (/^detached_fx\d+$/.test(effect.target)) {
+    return i18n.t("timeline.automation.detached", { parameter: label ?? effect.parameter });
+  }
+  return label ? `${effect.target} · ${label}` : lane.param;
 }
 
 /**
@@ -91,6 +101,7 @@ export function laneTargetDomain(
 ): LaneDomain | null {
   const key = automationLaneKey(lane.param);
   if (key !== null) {
+    if (nativeAutomationLabel(key) !== null) return { min: 0, max: 1 };
     const target = automationTarget(key);
     return target.available ? { min: target.domain[0], max: target.domain[1] } : null;
   }
@@ -100,6 +111,7 @@ export function laneTargetDomain(
     if (name === "volume" || name === "vol") return VOLUME_DOMAIN;
     return name === "pan" ? PAN_DOMAIN : null;
   }
+  if (nativeAutomationLabel(parts.parameter) !== null) return { min: 0, max: 1 };
   if (!effects) return null;
   const effect = effectAt(effects, parts.target);
   if (!effect) return null;

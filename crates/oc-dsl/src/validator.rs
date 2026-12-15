@@ -3037,6 +3037,9 @@ fn validate_automation_lanes<'a>(
                         _ => Err("mapped automation currently requires numeric anchors".into()),
                     })
                     .and_then(|_curve| {
+                        if lane.muted && crate::automation::is_detached_effect_lane(&lane.param) {
+                            return Ok(());
+                        }
                         let (target, parameter) = lane
                             .effect_lane()
                             .ok_or("mapped automation requires an effect target")?;
@@ -3369,6 +3372,9 @@ fn validate_effect_lane(
     synth: Option<&SynthControls>,
     errors: &mut Vec<ValidationError>,
 ) {
+    if lane.muted && crate::automation::is_detached_effect_lane(&lane.param) {
+        return;
+    }
     if synth.is_some() && oc_device_schema::synth::is_known_param(&lane.param) {
         errors.push(ValidationError::InvalidAutomationLane {
             owner: owner.to_string(),
@@ -5437,6 +5443,22 @@ fn validate_route_destination(
             validate_sidechain_input(&bus.effects[index], *input)
         }
         RouteDestination::Sidechain {
+            owner: SidechainOwner::Master,
+            effect,
+            input,
+        } => {
+            let master = project.master.as_ref().ok_or_else(|| {
+                RouteTargetIssue::new(
+                    RouteTargetErrorKind::UnknownEffect,
+                    "the master has no effect chain",
+                )
+            })?;
+            let index = resolve_effect_index(&master.effects, effect).map_err(|issue| {
+                RouteTargetIssue::new(RouteTargetErrorKind::UnknownEffect, issue.reason)
+            })?;
+            validate_sidechain_input(&master.effects[index], *input)
+        }
+        RouteDestination::Sidechain {
             owner: SidechainOwner::Clip { clip, .. },
             ..
         } => {
@@ -5800,7 +5822,8 @@ fn canonical_lane_target(
         LegacyOwnerKind::Bus(name) => CanonicalOwner::Bus(name),
         LegacyOwnerKind::Master => CanonicalOwner::Master,
     };
-    let point = if let Some((target, parameter)) = lane.effect_lane() {
+    let identity = crate::automation::automation_target_identity(&lane.param);
+    let point = if let Some((target, parameter)) = crate::automation::effect_lane(&identity) {
         let effect = crate::automation::resolve_effect(effects, target)
             .map(CanonicalEffect::Resolved)
             .unwrap_or_else(|_| CanonicalEffect::Label(target.to_string()));
@@ -5813,7 +5836,7 @@ fn canonical_lane_target(
             "volume" | "vol" => CanonicalPoint::Mix(MixCanonical::Vol),
             "pan" => CanonicalPoint::Mix(MixCanonical::Pan),
             _ => CanonicalPoint::LegacyControlLane {
-                parameter: lane.param.clone(),
+                parameter: identity.into_owned(),
             },
         }
     };
@@ -5849,18 +5872,32 @@ fn resolved_destination_identity(
     destination: &RouteDestination,
 ) -> CanonicalRouteDestination {
     if let RouteDestination::Sidechain {
-        owner: SidechainOwner::Bus(name),
+        owner,
         effect,
         input,
     } = destination
-        && let Some(bus) = project.buses.iter().find(|bus| &bus.name == name)
-        && let Ok(index) = crate::automation::resolve_effect_selector(&bus.effects, effect)
     {
-        return CanonicalRouteDestination::Sidechain {
-            owner: CanonicalSidechainOwner::Bus(name.clone()),
-            effect: CanonicalEffect::Resolved(index),
-            input: *input,
+        let chain = match owner {
+            SidechainOwner::Master => project
+                .master
+                .as_ref()
+                .map(|master| (CanonicalSidechainOwner::Master, &master.effects)),
+            SidechainOwner::Bus(name) => project
+                .buses
+                .iter()
+                .find(|bus| &bus.name == name)
+                .map(|bus| (CanonicalSidechainOwner::Bus(name.clone()), &bus.effects)),
+            SidechainOwner::Clip { .. } => None,
         };
+        if let Some((owner, chain)) = chain
+            && let Ok(index) = crate::automation::resolve_effect_selector(chain, effect)
+        {
+            return CanonicalRouteDestination::Sidechain {
+                owner,
+                effect: CanonicalEffect::Resolved(index),
+                input: *input,
+            };
+        }
     }
     destination.canonical_destination()
 }
@@ -7444,6 +7481,35 @@ mod tests {
             "@project\n  tempo: 120\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - gain: factor=1\n  automation: gain.factor smoothing=120s {1:1=1}\n",
         );
         assert!(text.contains("smoothing"), "{text}");
+    }
+
+    #[test]
+    fn native_control_relabeling_cannot_bypass_overlap_and_detached_lanes_stay_muted() {
+        let key = |label| crate::automation::vst3_automation_key([5; 16], 42, label);
+        let check = |lanes: &str| {
+            let p = crate::parse(&format!(
+                "@project\n@bus b\n  effects:\n    - plugin(\"vst3.test\")\n{lanes}"
+            ))
+            .unwrap();
+            validate(&p)
+        };
+        let overlap = format!(
+            "  automation: fx1.{} [1:1 - 3:1] {{1:1=0.3}}\n  automation: fx1.{} [2:1 - 4:1] {{2:1=0.8}}\n",
+            key("Cutoff"),
+            key("Tone")
+        );
+        assert!(
+            check(&overlap)
+                .unwrap_err()
+                .iter()
+                .any(|e| matches!(e, ValidationError::AutomationOverlap { .. }))
+        );
+        let detached = format!(
+            "  automation: detached_fx1.{} [1:1 - 3:1] muted {{1:1=0.3}}\n",
+            key("Tone")
+        );
+        check(&detached).unwrap();
+        assert!(check(&detached.replace(" muted", "")).is_err());
     }
 
     /// One target carries clips that hand over at an edge, and never two lanes

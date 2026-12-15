@@ -4022,13 +4022,18 @@ fn dispatch_tool(
         ToolId::PluginsOpenGui => {
             let request = crate::agent_tools::plugins::PluginsOpenGuiArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            let size = block_on(commands::open_plugin_gui(request.preset, app.clone()))?;
+            let size = block_on(commands::open_plugin_gui(request.preset, None, app.clone()))?;
             Ok(json!({ "width": size.0, "height": size.1 }))
         }
         ToolId::PluginsCloseGui => {
             let request = crate::agent_tools::plugins::PluginsCloseGuiArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            block_on(commands::close_plugin_gui(request.preset, app.clone()))?;
+            block_on(commands::close_plugin_gui(
+                request.preset,
+                None,
+                None,
+                app.clone(),
+            ))?;
             Ok(json!({ "closed": true }))
         }
         ToolId::PluginsHasGui => {

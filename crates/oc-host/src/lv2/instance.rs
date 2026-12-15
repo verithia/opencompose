@@ -613,6 +613,7 @@ impl Lv2Instance {
     /// and are left out; `lv2:enabled` is the bundle's own bypass switch, so its
     /// current state is reported as `by_passing`.
     pub fn parameter_surface(&self) -> crate::params::ParamSurface {
+        let aliases = authored_parameters::control_alias_index(&self.plugin.ports);
         let descriptors = self
             .params()
             .into_iter()
@@ -636,7 +637,11 @@ impl Lv2Instance {
                 normalized: crate::params::normalize(param.current, param.min, param.max),
                 default: Some(param.default),
                 steps: param.steps,
-                automatable: true,
+                automatable: authored_parameters::can_automate_by_name(
+                    &aliases,
+                    &param.name,
+                    param.port,
+                ),
                 by_passing: param.designation.as_deref() == Some(LV2__ENABLED)
                     && param.current < 0.5,
                 group: param.group.clone(),
@@ -649,9 +654,8 @@ impl Lv2Instance {
     pub fn set_param(&mut self, name: &str, value: f64) -> bool {
         let target = normalize(name);
         let Some(index) = self.params.iter().position(|slot| {
-            normalize(&slot.param.name) == target
-                || normalize(&slot.param.symbol) == target
-                || normalize(&format!("{}{}", slot.param.symbol, slot.param.name)) == target
+            parameter_aliases(&slot.param.name, &slot.param.symbol)
+                .any(|alias| alias.eq(target.chars()))
         }) else {
             return false;
         };
@@ -688,6 +692,35 @@ impl Lv2Instance {
     /// Queue a parameter write at a sample offset.
     pub fn queue_param_by_name(&mut self, name: &str, value: f64, sample_offset: u32) -> bool {
         self.set_param_at(name, value, sample_offset)
+    }
+
+    /// Apply a score lane's normalized value at the next block boundary.
+    pub fn set_normalized_instrument_param(&mut self, name: &str, normalized: f64) -> bool {
+        if !normalized.is_finite() {
+            return false;
+        }
+        let Ok(parameter) =
+            authored_parameters::resolve_control_parameter(&self.plugin.ports, name)
+        else {
+            return false;
+        };
+        let Some(range) = parameter.plain_range.filter(|_| parameter.writable) else {
+            return false;
+        };
+        let value = crate::params::denormalize(normalized, range.min, range.max);
+        self.write_control_value(parameter.key, f64::from(value as f32))
+    }
+
+    fn write_control_value(&mut self, port: u32, value: f64) -> bool {
+        let Some(parameter) = self.params.iter_mut().find(|slot| slot.param.port == port) else {
+            return false;
+        };
+        let Some(destination) = self.control_values.get_mut(parameter.slot) else {
+            return false;
+        };
+        *destination = value as f32;
+        parameter.param.current = value;
+        true
     }
 
     /// Current value of a control output by symbol.
@@ -1136,10 +1169,22 @@ fn validate_ports(plugin: &Plugin) -> Result<(), String> {
 }
 
 fn normalize(name: &str) -> String {
+    normalized_name(name).collect()
+}
+
+fn parameter_aliases<'a>(
+    name: &'a str,
+    symbol: &'a str,
+) -> impl Iterator<Item = impl Iterator<Item = char> + 'a> + 'a {
+    [("", name), ("", symbol), (symbol, name)]
+        .into_iter()
+        .map(|(prefix, name)| normalized_name(prefix).chain(normalized_name(name)))
+}
+
+fn normalized_name(name: &str) -> impl Iterator<Item = char> + '_ {
     name.chars()
         .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+        .map(|character| character.to_ascii_lowercase())
 }
 
 /// # Safety
