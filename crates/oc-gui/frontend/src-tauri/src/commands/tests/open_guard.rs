@@ -76,3 +76,29 @@ fn replacement_is_allowed_once_the_batch_is_closed() {
     assert_eq!(snapshot.project.name.as_deref(), Some("Another song"));
     assert!(inner.transaction.is_none());
 }
+
+#[test]
+fn open_checks_the_same_edit_base_at_admission_and_installation() {
+    use crate::commands::DocumentBase;
+    let dir = TempDir::new("open-base");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    let state = state_with_project(SONG, dir.path());
+    let revision = state.lock_inner().revision;
+    let base = DocumentBase::admit_open(&state, None, revision).unwrap();
+    let admitted = DocumentBase::admit_open(&state, Some(base), revision).unwrap();
+    assert!(DocumentBase::admit_open(&state, None, revision + 1).is_err());
+    let mut inner = state.lock_inner();
+    admitted.check_open(&inner).unwrap();
+    inner.content_epoch += 1;
+    assert!(admitted.check_open(&inner).is_err());
+    inner.content_epoch -= 1;
+    inner.document_start += 1;
+    assert!(admitted.check_open(&inner).is_err());
+    inner.document_start -= 1;
+    inner.save_epoch += 1;
+    assert!(admitted.check_open(&inner).is_err());
+    drop(inner);
+    assert!(DocumentBase::admit_open(&state, Some(base), revision).is_err());
+    assert!(DocumentBase::admit_open(&state, None, revision).is_ok());
+    assert!(serde_json::from_str::<DocumentBase>(r#"{"revision":0,"save_epoch":1}"#).is_err());
+}

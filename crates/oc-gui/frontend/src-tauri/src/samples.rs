@@ -919,7 +919,10 @@ fn pull_local(project_root: Option<&Path>, roots: &[PathBuf], path: &str) -> Res
         Ok(copy) => copy,
         Err(error) => return refusal(error),
     };
-    let copied = copy.path.clone();
+    let copied = match copy.accept() {
+        Ok(accepted) => accepted.path().to_owned(),
+        Err(error) => return refusal(error),
+    };
     copy.keep();
     let media_path = copied
         .strip_prefix(root)

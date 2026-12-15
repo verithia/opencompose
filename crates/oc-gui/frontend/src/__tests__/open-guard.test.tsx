@@ -103,6 +103,18 @@ describe("the Open guard", () => {
     expect(store.dirty()).toBe(true);
   });
 
+  it.each([["clip", "clip_project"], ["score", "open_file"]] as const)(
+    "binds the %s reader to the complete admitted edit base", async (reader, command) => {
+      const base = { document_start: 7, revision: 11, content_epoch: 9, save_epoch: 3 };
+      mockBackend({ project: () => ({ ...cleanSnapshot(), ...base }) });
+      await store.initProject();
+      await store.openFile(NEW_PATH, reader);
+      expect(invokeMock).toHaveBeenCalledWith(command, expect.objectContaining({
+        path: NEW_PATH, expectedRevision: base.revision, base,
+      }));
+    },
+  );
+
   it("opens the picked file after Don't Save", async () => {
     mockBackend({ project: dirtySnapshot });
     await store.initProject();

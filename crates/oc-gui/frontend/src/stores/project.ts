@@ -725,7 +725,8 @@ async function newProjectAt(path: string, template: ProjectReader | "starter" = 
 
 function clipProject(path: string, create: boolean) {
   const expected = Math.max(0, appliedRevision);
-  return installNewProject(() => api.clipProject(path, create, expected));
+  const base = create ? undefined : documentBase(expected);
+  return installNewProject(() => api.clipProject(path, create, expected, base));
 }
 
 async function installNewProject(create: () => Promise<ProjectSnapshot>): Promise<boolean> {
@@ -765,13 +766,14 @@ async function setProjectName(name: string): Promise<boolean> {
 async function openFile(path: string, reader: ProjectReader = "clip"): Promise<boolean> {
   if (reader === "clip") return clipProject(path, false);
   const expected = Math.max(0, appliedRevision);
+  const base = documentBase(expected);
   const loadEpoch = await prepareProjectReplacement();
   if (loadEpoch !== projectLoadEpoch) return false;
   setLoading(true);
   invalidatePluginPanelCache();
   try {
     const started = performance.now();
-    const snap = await api.openFile(path, expected);
+    const snap = await api.openFile(path, expected, base);
     const fetched = performance.now();
     if (loadEpoch !== projectLoadEpoch) return false;
     applySnapshot(snap, loadEpoch);
@@ -1007,12 +1009,16 @@ function captureLabelEdit() {
   };
 }
 
-async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>) {
+function documentBase(expected: number): api.ClipBase | undefined {
   const contentEpoch = appliedContentEpoch();
-  if (documentStart === undefined || contentEpoch === undefined) return false;
-  const base = { document_start: documentStart, revision: expected,
+  if (documentStart === undefined || contentEpoch === undefined) return undefined;
+  return { document_start: documentStart, revision: expected,
     content_epoch: contentEpoch, save_epoch: appliedSaveEpoch };
-  return placementEdit(expected, () => submit(base));
+}
+
+async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>) {
+  const base = documentBase(expected);
+  return base ? placementEdit(expected, () => submit(base)) : false;
 }
 
 async function placementEdit(expected: number, submit: () => Promise<ProjectSnapshot>) {
