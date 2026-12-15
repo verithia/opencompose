@@ -211,6 +211,34 @@ fn save_as_checks_the_callers_revision_before_writing() {
 }
 
 #[test]
+fn save_as_locks_a_hard_link_by_its_destination_name() {
+    use crate::private_fs::{LockMode, LockWait, lock};
+    let (dir, state) = saved_state("save-as-alias");
+    let saved = save_document(None, &state, None).unwrap();
+    let alias = dir.path().join("alias.ocp");
+    std::fs::hard_link(&saved.path, &alias).unwrap();
+    let key = crate::project_data::project_lock_path(&alias);
+    crate::private_fs::ensure_dir(key.parent().unwrap()).unwrap();
+    let other = lock(&key, LockMode::Exclusive, LockWait::NoWait).unwrap();
+    let save = || save_document(Some(alias.display().to_string()), &state, None);
+    assert!(save().is_err());
+    assert_eq!(
+        state.lock_inner().file_path.as_deref(),
+        Some(Path::new(&saved.path))
+    );
+    drop(other);
+    assert!(save().unwrap().published);
+    assert_eq!(
+        lock(&key, LockMode::Exclusive, LockWait::NoWait)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(state);
+    lock(&key, LockMode::Exclusive, LockWait::NoWait).unwrap();
+}
+
+#[test]
 fn save_as_publishes_a_new_name_without_repointing_playback() {
     let (dir, state) = saved_state("save-as-name");
     save_document(None, &state, None).unwrap();

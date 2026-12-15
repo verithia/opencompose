@@ -7,7 +7,7 @@
 //! those folders, so the webview cannot name an arbitrary file.
 
 use std::collections::HashSet;
-use std::io::{self, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +39,12 @@ pub const PROJECT_DIR: &str = "media/local-samples";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalSampleRefusal {
     NotFound,
+    SourceDenied,
+    SourceUnavailable,
+    SourceTimeout,
+    DestinationDenied,
+    DestinationUnavailable,
+    DestinationTimeout,
     OutsideFolders,
     NotAudio,
     TooLarge,
@@ -50,6 +56,12 @@ impl LocalSampleRefusal {
     pub fn code(self) -> &'static str {
         match self {
             Self::NotFound => "not_found",
+            Self::SourceDenied => "sample_source_denied",
+            Self::SourceUnavailable => "sample_source_unavailable",
+            Self::SourceTimeout => "sample_source_timeout",
+            Self::DestinationDenied => "project_media_denied",
+            Self::DestinationUnavailable => "project_media_unavailable",
+            Self::DestinationTimeout => "project_media_timeout",
             Self::OutsideFolders => "outside_folders",
             Self::NotAudio => "not_audio",
             Self::TooLarge => "too_large",
@@ -78,6 +90,39 @@ impl LocalSampleError {
         Self {
             refusal: None,
             message: message.into(),
+        }
+    }
+
+    // The same refusal reaches unattended callers. Keep OS details and
+    // filesystem paths local to the operation.
+    fn source(error: io::Error) -> Self {
+        use LocalSampleRefusal::*;
+        match error.kind() {
+            ErrorKind::NotFound => Self::refused(NotFound, "The sample was not found."),
+            ErrorKind::PermissionDenied => {
+                Self::refused(SourceDenied, "Access to the source sample was denied.")
+            }
+            ErrorKind::TimedOut => {
+                Self::refused(SourceTimeout, "Reading the source sample timed out.")
+            }
+            _ => Self::refused(SourceUnavailable, "Cannot read the source sample."),
+        }
+    }
+
+    fn destination(error: io::Error) -> Self {
+        use LocalSampleRefusal::*;
+        match error.kind() {
+            ErrorKind::PermissionDenied => Self::refused(
+                DestinationDenied,
+                "Access to the project media folder was denied.",
+            ),
+            ErrorKind::TimedOut => {
+                Self::refused(DestinationTimeout, "The project media folder timed out.")
+            }
+            _ => Self::refused(
+                DestinationUnavailable,
+                "Cannot use the project media folder.",
+            ),
         }
     }
 }
@@ -347,32 +392,37 @@ impl Catalogue {
 /// `roots`, which need not be canonical.
 pub fn resolve_in(roots: &[PathBuf], path: &str) -> Result<PathBuf, LocalSampleError> {
     let requested = Path::new(path);
-    let file = requested.canonicalize().map_err(|_| {
-        LocalSampleError::refused(
-            LocalSampleRefusal::NotFound,
-            format!("'{path}' is no longer on this computer."),
-        )
-    })?;
-    if !file.is_file() {
+    let file = requested.canonicalize().map_err(LocalSampleError::source)?;
+    if !file.metadata().map_err(LocalSampleError::source)?.is_file() {
         return Err(LocalSampleError::refused(
             LocalSampleRefusal::NotFound,
-            format!("'{path}' is not a file."),
+            "The sample is not a regular file.",
         ));
     }
     if !crate::local_content::is_sample_file(&file) {
         return Err(LocalSampleError::refused(
             LocalSampleRefusal::NotAudio,
-            format!("'{path}' is not a sample file."),
+            "The selected file is not a sample.",
         ));
     }
-    let inside = roots.iter().any(|root| {
-        root.canonicalize()
-            .is_ok_and(|root| file.starts_with(&root))
+    let mut unavailable = None;
+    let inside = roots.iter().any(|root| match root.canonicalize() {
+        Ok(root) => file.starts_with(root),
+        Err(error) => {
+            // An unrelated inaccessible library says nothing about this file.
+            if file.starts_with(root) || requested.starts_with(root) {
+                unavailable = Some(error);
+            }
+            false
+        }
     });
     if !inside {
+        if let Some(error) = unavailable {
+            return Err(LocalSampleError::source(error));
+        }
         return Err(LocalSampleError::refused(
             LocalSampleRefusal::OutsideFolders,
-            format!("'{path}' is not in a sound folder the app searches."),
+            "The selected file is outside the searched sound folders.",
         ));
     }
     Ok(file)
@@ -526,6 +576,29 @@ fn media_directory(root: &Path) -> io::Result<PathBuf> {
     Ok(directory)
 }
 
+/// A failed read and a failed destination write need different recovery.
+fn stage_bytes(source: impl Read, destination: &mut impl Write) -> Result<(), LocalSampleError> {
+    let mut source = source.take(MAX_COPY_BYTES + 1);
+    let mut block = vec![0; 64 * 1024];
+    loop {
+        let count = match source.read(&mut block) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(LocalSampleError::source(error)),
+        };
+        if source.limit() == 0 {
+            return Err(LocalSampleError::refused(
+                LocalSampleRefusal::TooLarge,
+                "The sample exceeds the project copy limit.",
+            ));
+        }
+        destination
+            .write_all(&block[..count])
+            .map_err(LocalSampleError::destination)?;
+    }
+}
+
 /// Copy `source` into [`PROJECT_DIR`] under `project_root`. The copy's path
 /// starts with `project_root` as given, so a clip path can be made relative to
 /// it. A file with the same name and bytes is reused, so adding one sample
@@ -534,9 +607,8 @@ pub fn copy_into_project(
     source: &Path,
     project_root: &Path,
 ) -> Result<ProjectCopy, LocalSampleError> {
-    let source_error = |error: io::Error| {
-        LocalSampleError::failed(format!("Cannot read '{}': {error}", source.display()))
-    };
+    let source_error = LocalSampleError::source;
+    let target_error = LocalSampleError::destination;
     let mut input = open_regular_no_follow(source).map_err(source_error)?;
     let initial = FileStamp::read(&input).map_err(source_error)?;
     let bytes = input.metadata().map_err(source_error)?.len();
@@ -551,9 +623,7 @@ pub fn copy_into_project(
         ));
     }
     let directory = project_root.join(PROJECT_DIR);
-    let canonical_directory = media_directory(project_root).map_err(|error| {
-        LocalSampleError::failed(format!("Cannot open the project media folder: {error}"))
-    })?;
+    let canonical_directory = media_directory(project_root).map_err(target_error)?;
     let stem = safe_stem(source);
     let extension = source
         .extension()
@@ -562,29 +632,26 @@ pub fn copy_into_project(
     let mut staged = tempfile::Builder::new()
         .prefix(".local-sample-")
         .tempfile_in(&canonical_directory)
-        .map_err(|error| LocalSampleError::failed(format!("Cannot stage the sample: {error}")))?;
-    let copied = io::copy(
-        &mut Read::by_ref(&mut input).take(bytes + 1),
+        .map_err(target_error)?;
+    stage_bytes(
+        Read::by_ref(&mut input).take(bytes + 1),
         staged.as_file_mut(),
-    )
-    .map_err(|error| {
-        LocalSampleError::failed(format!("Cannot copy '{}': {error}", source.display()))
-    })?;
-    if copied != bytes {
-        return Err(LocalSampleError::failed(
-            "The source sample changed while it was copied.",
-        ));
+    )?;
+    if staged.as_file().metadata().map_err(target_error)?.len() != bytes {
+        return Err(LocalSampleError::source(ErrorKind::InvalidData.into()));
     }
-    staged.as_file().sync_all().map_err(|error| {
-        LocalSampleError::failed(format!("Cannot sync the sample copy: {error}"))
-    })?;
+    staged.as_file().sync_all().map_err(target_error)?;
     let fingerprint =
-        FileFingerprint::of_handle(staged.as_file_mut(), MAX_COPY_BYTES).map_err(|error| {
-            LocalSampleError::failed(format!("Cannot verify the sample copy: {error}"))
-        })?;
-    let guard = ResourceLocks::reserve_sample_directory(&canonical_directory).map_err(|error| {
-        LocalSampleError::failed(format!("The project media folder is busy: {error}"))
-    })?;
+        FileFingerprint::of_handle(staged.as_file_mut(), bytes).map_err(target_error)?;
+    let guard =
+        ResourceLocks::reserve_sample_directory(&canonical_directory).map_err(
+            |error| match error {
+                crate::process_lock::LockError::Io(error) => target_error(error),
+                crate::process_lock::LockError::InUse => {
+                    LocalSampleError::failed("The project media folder is busy.")
+                }
+            },
+        )?;
     let current = open_regular_no_follow(source).map_err(source_error)?;
     if FileStamp::read(&input).map_err(source_error)? != initial
         || FileStamp::read(&current).map_err(source_error)? != initial
@@ -601,9 +668,6 @@ pub fn copy_into_project(
             format!("{stem}-{index}.{extension}")
         };
         let target = canonical_directory.join(&name);
-        let target_error = |error: io::Error| {
-            LocalSampleError::failed(format!("Cannot verify '{}': {error}", target.display()))
-        };
         match target.symlink_metadata() {
             Ok(metadata) if metadata.is_file() && metadata.len() == bytes => {
                 comparison_budget = comparison_budget.checked_sub(bytes).ok_or_else(|| {
@@ -657,10 +721,7 @@ pub fn copy_into_project(
                 staged = error.file;
             }
             Err(error) => {
-                return Err(LocalSampleError::failed(format!(
-                    "Cannot publish the sample copy: {}",
-                    error.error
-                )));
+                return Err(target_error(error.error));
             }
         }
     }
@@ -672,6 +733,52 @@ pub fn copy_into_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_access_reports_read_and_write_errors_without_echoing_paths() {
+        struct Refuse(ErrorKind);
+        impl Read for Refuse {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "private source path"))
+            }
+        }
+        impl Write for Refuse {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "private destination path"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for (kind, source, destination) in [
+            (
+                ErrorKind::PermissionDenied,
+                "sample_source_denied",
+                "project_media_denied",
+            ),
+            (
+                ErrorKind::NotFound,
+                "not_found",
+                "project_media_unavailable",
+            ),
+            (
+                ErrorKind::TimedOut,
+                "sample_source_timeout",
+                "project_media_timeout",
+            ),
+            (
+                ErrorKind::Other,
+                "sample_source_unavailable",
+                "project_media_unavailable",
+            ),
+        ] {
+            let read = stage_bytes(Refuse(kind), &mut Vec::new()).unwrap_err();
+            let write = stage_bytes(&b"sample"[..], &mut Refuse(kind)).unwrap_err();
+            assert_eq!(read.refusal.unwrap().code(), source);
+            assert_eq!(write.refusal.unwrap().code(), destination);
+            assert!(!read.message.contains("private") && !write.message.contains("private"));
+        }
+    }
 
     fn wav(path: &Path, seconds: f64) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

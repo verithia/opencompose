@@ -6,6 +6,7 @@
  */
 import { createSignal, type Accessor } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import type { I18nKey } from "./i18n";
 import type { ProjectSnapshot } from "../types/project";
 import { startNativeAudio } from "./webAudioFocus";
 
@@ -130,6 +131,30 @@ export class SampleMarketError extends Error {
   override toString() {
     return this.message;
   }
+}
+
+/** Refusal codes the panel can name without reading the backend sentence. */
+const COMMAND_ERROR_KEYS: Record<string, I18nKey> = {
+  licence_notice: "sample.error.licenceNotice",
+  key_required: "sample.error.keyRequired",
+  invalid_cursor: "sample.error.invalidCursor",
+  checksum_mismatch: "sample.error.checksumMismatch",
+  size_mismatch: "sample.error.sizeMismatch",
+  project_unsaved: "sample.error.projectUnsaved",
+  not_found: "sample.error.notFound",
+  outside_folders: "sample.error.outsideFolders",
+  sample_source_denied: "sample.error.sourceDenied",
+  sample_source_unavailable: "sample.error.sourceUnavailable",
+  sample_source_timeout: "sample.error.sourceTimeout",
+  project_media_denied: "sample.error.destinationDenied",
+  project_media_unavailable: "sample.error.destinationUnavailable",
+  project_media_timeout: "sample.error.destinationTimeout",
+  not_audio: "sample.error.notAudio",
+  too_large: "sample.error.tooLarge",
+};
+
+export function sampleErrorKey(code: string | null): I18nKey | undefined {
+  return code && Object.hasOwn(COMMAND_ERROR_KEYS, code) ? COMMAND_ERROR_KEYS[code] : undefined;
 }
 
 /** Normalize what a sample-market command rejected with. */

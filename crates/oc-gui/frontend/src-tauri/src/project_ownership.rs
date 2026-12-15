@@ -328,22 +328,29 @@ fn restore_parked_file(parked: tempfile::TempPath, path: &Path) -> io::Result<()
 }
 
 pub(crate) fn withdraw_owned_file(path: &Path, expected: &FileFingerprint) -> io::Result<()> {
-    let mut file = match open_regular_no_follow(path) {
-        Ok(file) => file,
+    withdraw_checked(path, |current| {
+        let mut file = open_regular_no_follow(current)?;
+        Ok(identity_of(&file)? == expected.identity
+            && file.metadata()?.len() == expected.length
+            && FileFingerprint::of_handle(&mut file, expected.length)? == *expected)
+    })
+}
+
+pub(crate) fn withdraw_if(path: &Path, ours: impl Fn(&Path) -> bool) -> io::Result<()> {
+    withdraw_checked(path, |current| Ok(ours(current)))
+}
+
+fn withdraw_checked(path: &Path, ours: impl Fn(&Path) -> io::Result<bool>) -> io::Result<()> {
+    match ours(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
-    };
-    if identity_of(&file)? != expected.identity
-        || file.metadata()?.len() != expected.length
-        || FileFingerprint::of_handle(&mut file, expected.length)? != *expected
-    {
-        return Ok(());
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
     }
+    // The entry may have changed between the first check and the rename.
+    // On any verification error restore it, even when we cannot identify it.
     let parked = park_file(path)?;
-    let still_ours = open_regular_no_follow(&parked)
-        .and_then(|mut file| FileFingerprint::of_handle(&mut file, expected.length))
-        .is_ok_and(|actual| actual == *expected);
-    if !still_ours {
+    if !matches!(ours(&parked), Ok(true)) {
         restore_parked_file(parked, path)?;
     }
     Ok(())

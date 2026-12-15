@@ -1,0 +1,174 @@
+//! One reservation namespace for provisional sample placement and Save As.
+//! Readers declare their direct dependencies without opening the media.
+use super::{Collection, MAX_FILES};
+use crate::private_fs::{LockMode, LockWait};
+use crate::process_lock::{LockError, ProcessLock};
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+// Reading references in a plain save must not incur the file-copy limit.
+const EXACT_REFERENCE_LIMIT: usize = 32;
+
+// A collecting writer takes shared intent on each group it touches. A reader
+// with too many direct references takes the corresponding exclusive intents.
+// Grouping a short lexical prefix keeps nearby directories together. Never
+// inspect a referenced path just to calculate its reservation.
+fn intent_group(path: &Path) -> char {
+    let prefix: PathBuf = path.components().take(6).collect();
+    let key = crate::project_data::canonical_key(&prefix);
+    char::from(key.as_bytes()[0])
+}
+
+#[derive(Debug, Default)]
+pub(super) struct References {
+    parents: BTreeSet<PathBuf>,
+    groups: BTreeSet<char>,
+}
+
+impl References {
+    pub(super) fn insert(&mut self, root: &Path, parent: PathBuf) {
+        if self.groups.is_empty() {
+            self.parents.insert(parent);
+            if self.parents.len() > EXACT_REFERENCE_LIMIT {
+                for parent in std::mem::take(&mut self.parents) {
+                    self.groups.insert(intent_group(&root.join(parent)));
+                }
+            }
+        } else {
+            self.groups.insert(intent_group(&root.join(parent)));
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ResourceLocks {
+    pub(super) files: Vec<std::fs::File>,
+    pub(super) intents: Vec<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl Drop for ResourceLocks {
+    fn drop(&mut self) {
+        for file in self.files.iter().chain(&self.intents) {
+            if let Err(error) = crate::private_fs::unlock(file) {
+                log::warn!("Could not release the staged media lock: {error}");
+            }
+        }
+    }
+}
+
+impl ResourceLocks {
+    // Project locks are reentrant within one process. A separate description
+    // excludes overlapping operations even when they belong to the same app.
+    fn acquire(
+        account: &Path,
+        directories: BTreeSet<String>,
+        mode: LockMode,
+        intents: BTreeSet<char>,
+        intent_mode: LockMode,
+    ) -> Result<Self, LockError> {
+        let locks = ProcessLock::shared_directory(account);
+        if locks.symlink_metadata().is_ok_and(|entry| !entry.is_dir()) {
+            return Err(LockError::Io(io::ErrorKind::PermissionDenied.into()));
+        }
+        crate::private_fs::ensure_dir(&locks).map_err(LockError::Io)?;
+        let acquire = |key: &str, mode| {
+            crate::private_fs::lock(
+                &locks.join(format!("resources-{key}.lock")),
+                mode,
+                LockWait::NoWait,
+            )
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::WouldBlock => LockError::InUse,
+                _ => LockError::Io(error),
+            })
+        };
+        let mut guards = Self {
+            files: Vec::with_capacity(directories.len()),
+            intents: Vec::with_capacity(intents.len()),
+        };
+        for group in intents {
+            guards
+                .intents
+                .push(acquire(&format!("intent-{group}"), intent_mode)?);
+        }
+        for key in directories {
+            guards.files.push(acquire(&key, mode)?);
+        }
+        Ok(guards)
+    }
+
+    pub(crate) fn reserve_sample_directory(directory: &Path) -> Result<Self, LockError> {
+        Self::sample_in(&ProcessLock::account_data()?, directory)
+    }
+
+    pub(super) fn sample_in(account: &Path, directory: &Path) -> Result<Self, LockError> {
+        Self::acquire(
+            account,
+            BTreeSet::from([crate::project_data::canonical_key(directory)]),
+            LockMode::Exclusive,
+            BTreeSet::from([intent_group(directory)]),
+            LockMode::Shared,
+        )
+    }
+
+    pub(super) fn for_save(
+        account: &Path,
+        destination: &Path,
+        collection: &Collection,
+    ) -> Result<Self, String> {
+        // A collector can overlap a nested project at any intermediate
+        // directory. An in-place save can also refer down into a collector.
+        let mut directories = BTreeSet::from([crate::project_data::path_key(destination)]);
+        let mut intents = BTreeSet::new();
+        if let Some(references) = &collection.in_place {
+            // The destination is already canonical. Do not open, stat or
+            // resolve any declared media during a plain save.
+            intents.extend(references.groups.iter().copied());
+            for parent in &references.parents {
+                directories.insert(crate::project_data::canonical_key(
+                    &destination.join(parent),
+                ));
+            }
+        }
+        let intent_mode = if intents.is_empty() {
+            LockMode::Shared
+        } else {
+            LockMode::Exclusive
+        };
+        if !collection.files.is_empty() {
+            intents.insert(intent_group(destination));
+        }
+        let mut receiving = BTreeSet::new();
+        for path in collection.files.keys() {
+            for parent in path.ancestors().skip(1) {
+                if parent.as_os_str().is_empty() || !receiving.insert(parent) {
+                    break;
+                }
+                if receiving.len() > MAX_FILES {
+                    return Err("Too many resource directories to reserve".into());
+                }
+            }
+        }
+        for parent in receiving {
+            let path = destination.join(parent);
+            if path
+                .symlink_metadata()
+                .is_ok_and(|entry| entry.file_type().is_symlink())
+            {
+                return Err("Save destination contains a symlink".into());
+            }
+            directories.insert(crate::project_data::path_key(&path));
+            intents.insert(intent_group(&path));
+        }
+        let mode = if collection.files.is_empty() {
+            LockMode::Shared
+        } else {
+            LockMode::Exclusive
+        };
+
+        Self::acquire(account, directories, mode, intents, intent_mode)
+            .map_err(|error| error.to_string())
+    }
+}

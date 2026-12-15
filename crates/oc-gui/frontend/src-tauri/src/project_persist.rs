@@ -528,39 +528,12 @@ fn restore_backup(parked: tempfile::TempPath, path: &Path) -> Result<(), String>
 }
 
 fn withdraw_backup(path: &Path, installed: &std::fs::File, bytes: &[u8]) -> Result<(), String> {
-    use crate::project_ownership::identity_of;
-    use oc_audio::bounded_file::open_regular_no_follow;
-    use std::io::Read;
-    let identity = identity_of(installed)
-        .ok()
-        .flatten()
+    use crate::project_ownership::{FileFingerprint, identity_of, withdraw_owned_file};
+    let id = identity_of(installed)
+        .map_err(|error| error.to_string())?
         .ok_or("could not identify the installed backup")?;
-    let ours = |candidate: &Path| {
-        let Ok(file) = open_regular_no_follow(candidate) else {
-            return false;
-        };
-        if identity_of(&file).ok().flatten() != Some(identity)
-            || !file
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
-        {
-            return false;
-        }
-        let mut current = Vec::with_capacity(bytes.len());
-        file.take(bytes.len() as u64 + 1)
-            .read_to_end(&mut current)
-            .is_ok()
-            && current == bytes
-    };
-    // Recheck the entry after moving it aside. A replacement between the
-    // first check and the rename belongs to its writer and must survive.
-    if ours(path)
-        && let Some(parked) = park_backup(path).map_err(|error| error.to_string())?
-        && !ours(&parked)
-    {
-        restore_backup(parked, path)?;
-    }
-    Ok(())
+    withdraw_owned_file(path, &FileFingerprint::of_bytes(Some(id), bytes))
+        .map_err(|error| error.to_string())
 }
 
 /// Two filenames cannot be committed in one rename. Finish both staged

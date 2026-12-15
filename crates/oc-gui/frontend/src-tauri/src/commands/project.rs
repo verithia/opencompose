@@ -1226,7 +1226,12 @@ fn capture_save(
         .is_some_and(|path| same_project_file(&save_path, path));
     // Save As reserves its destination before it writes, so a path another
     // process holds leaves both files and this document unchanged.
-    let target_lock = if !same_file {
+    // A hard link names the same bytes but owns a distinct path lock.
+    // Atomic publication splits the links and must leave the new name locked.
+    let same_lock = inner.file_path.as_deref().is_some_and(|path| {
+        crate::project_data::path_key(path) == crate::project_data::path_key(&save_path)
+    });
+    let target_lock = if !same_lock {
         Some(acquire_project_lock(&save_path)?)
     } else {
         None
