@@ -41,13 +41,9 @@ describe("Mixer (split view)", () => {
     chooseDropdown(getByLabelText("Channel"), "Bus: reverb_bus");
     expect(getByLabelText('Bus route target')).toBeTruthy();
   });
-  it("renders without crashing", () => {
-    const { container } = render(() => <Mixer />);
-    expect(container.querySelector(".mixer-panel")).toBeTruthy();
-  });
-
   it("renders the NodeMixer detail panel", () => {
     const { container } = render(() => <Mixer />);
+    expect(container.querySelector(".mixer-panel")).toBeTruthy();
     const detail = container.querySelector(".node-mixer");
     expect(detail).toBeTruthy();
   });
