@@ -69,7 +69,13 @@ fn clip_history_does_not_clear_dirty_after_external_replacement_or_deletion() {
         match action {
             "remove" => fs::remove_file(&path).unwrap(),
             "move" => {
-                commands::move_project_inner(&state, dir.path().join("new.ocp")).unwrap();
+                let target = dir.path().join("new.ocp");
+                assert!(matches!(
+                    commands::move_project_inner(&state, target.clone()),
+                    Err(commands::ProjectError::SaveChanged { .. })
+                ));
+                assert!(!target.exists());
+                assert_eq!(state.lock_inner().file_path.as_ref(), Some(&path));
             }
             "conflict" => {
                 crate::project_persist::flush_checked(&mut state.lock_inner(), Some(&expected))
