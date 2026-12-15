@@ -608,7 +608,9 @@ render sidecar, the opening tempo and meter of the `.ocp` file supplied as
 stays constant even if the project changes tempo or meter. Set both
 `tempo` and `time_signature` to skip reading either fallback. An unreadable
 sidecar or one larger than 4 KiB is ignored. If a missing field requires
-the supplied project, an unreadable project returns an error.
+the supplied project, an unreadable file or invalid clock header returns an error.
+The reader accepts both score and clip headers. It skips the musical body
+and does not validate placements or resolve media.
 
 Each note carries:
 

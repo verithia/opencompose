@@ -50,10 +50,12 @@ pub(crate) fn resolve(
             ),
         })?;
         // Reading the opening clock does not require playable media or devices.
-        let document = oc_dsl::authored::parse_bytes(&bytes, limits)
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|error| format!("could not parse project '{project_path}': {error}"))?;
+        let properties = oc_dsl::parser::parse_project_clock(text, limits)
             .map_err(|error| format!("could not parse project '{project_path}': {error}"))?;
         Some((
-            crate::render_grid::RenderGrid::from_properties(&document.project.properties()),
+            crate::render_grid::RenderGrid::from_properties(&properties),
             GridOrigin::Project(project_path),
         ))
     } else {
@@ -199,13 +201,13 @@ mod tests {
         let project = dir.path().join("grid.ocp");
         std::fs::write(
             &project,
-            r#"@project
+            r#"@track drums
+  @clip hit [1:1 - 2:1] | sample: "missing.wav"
+@project // Clock follows the track declaration.
   tempo: 110
     @2:1 80
   time_signature: 4/4
     @3:1 7/8
-@track drums
-  @clip hit [1:1 - 2:1] | sample: "missing.wav"
 "#,
         )
         .unwrap();
@@ -220,6 +222,56 @@ mod tests {
         assert_eq!(result.grid.tempo_bpm, 110.0);
         assert_eq!(result.grid.time_signature(), "3/4");
         assert_eq!(result.warnings.len(), 2);
+    }
+
+    #[test]
+    fn a_score_clock_is_read_without_lowering_or_loading_its_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("range.wav");
+        let project = dir.path().join("grid.ocp");
+        let source = r#"@ocp "0.2.0"
+@project "Score clock" | tempo: 105, time_signature: 6/8
+  automation_normalization: 2
+@audio_clip hit [1:1 - 2:1] | track: drums
+  file: "missing.wav"
+@track drums | instrument: audio/clip
+"#;
+        assert!(oc_dsl::parse(source).is_ok());
+        std::fs::write(&project, source).unwrap();
+        let result = resolve(
+            wav.to_str().unwrap(),
+            None,
+            None,
+            Some(project.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert_eq!(result.grid.tempo_bpm, 105.0);
+        assert_eq!(result.grid.time_signature(), "6/8");
+    }
+
+    #[test]
+    fn malformed_project_headers_do_not_supply_grid_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("range.wav");
+        let project = dir.path().join("grid.ocp");
+        for source in [
+            "@project\n  tempo: invalid\n@track drums\n",
+            "@project\n  time_signature: 256/4\n@track drums\n",
+            "@project\n  tempo: 120\n  tempo: 100\n@track drums\n",
+            "@project\n  time_signature: 4/4\n    @2:2 3/4\n@track drums\n",
+            "@project\n  tempo: 120\n@track drums\n@project\n  tempo: 105\n",
+        ] {
+            std::fs::write(&project, source).unwrap();
+            let error = resolve(
+                wav.to_str().unwrap(),
+                None,
+                None,
+                Some(project.to_string_lossy().into_owned()),
+            )
+            .err()
+            .unwrap();
+            assert!(error.contains("could not parse project"), "{error}");
+        }
     }
 
     #[test]
