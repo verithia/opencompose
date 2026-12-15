@@ -2,10 +2,23 @@
 
 const MAX_OFFLINE_PCM_BYTES: usize = 1024 * 1024 * 1024;
 
-#[derive(Default)]
-pub(crate) struct PcmBudget(usize);
+#[derive(Clone, Copy)]
+pub(crate) struct PcmBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl Default for PcmBudget {
+    fn default() -> Self {
+        Self::with_limit(MAX_OFFLINE_PCM_BYTES)
+    }
+}
 
 impl PcmBudget {
+    pub(crate) fn with_limit(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
     pub(crate) fn stereo(&mut self, frames: usize, buffers: usize) -> Result<(), String> {
         self.charge(frames, buffers, size_of::<[f32; 2]>())
     }
@@ -18,12 +31,12 @@ impl PcmBudget {
         let used = frames
             .checked_mul(buffers)
             .and_then(|frames| frames.checked_mul(frame_bytes))
-            .and_then(|bytes| self.0.checked_add(bytes))
-            .filter(|bytes| *bytes <= MAX_OFFLINE_PCM_BYTES)
+            .and_then(|bytes| self.used.checked_add(bytes))
+            .filter(|bytes| *bytes <= self.limit)
             .ok_or_else(|| {
                 "Offline render exceeds the 1 GiB PCM buffer budget. Shorten the render or reduce the number of active tracks or stem taps.".to_owned()
             })?;
-        self.0 = used;
+        self.used = used;
         Ok(())
     }
 }

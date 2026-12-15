@@ -286,6 +286,7 @@ struct RenderPass<'a> {
 /// The offline graph stage a pass needs to complete.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GraphMixPurpose {
+    FullAudio,
     Audio,
     TrackWidths,
 }
@@ -299,6 +300,12 @@ struct GraphMixOptions<'a> {
     selection: Option<&'a [usize]>,
     window: Option<&'a WindowMix<'a>>,
     workers: crate::render_parallel::RenderWorkerOptions,
+}
+
+struct GraphMixOutput {
+    master: Vec<f32>,
+    layout: MixLayout,
+    spilled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -362,6 +369,7 @@ pub struct RenderCache {
     master_buffer: Option<Vec<f32>>,
     stem_capture: Option<crate::graph::StemCapture>,
     consume_source_buffers: bool,
+    mix_pcm_budget: crate::render_memory::PcmBudget,
     pub(crate) stem_block_sink: Option<StemBlockSink>,
     /// Directory used to resolve relative external plugin-state resources.
     /// CLI/GUI callers should bind this to the containing project directory.
@@ -460,6 +468,7 @@ impl RenderCache {
             master_buffer: None,
             stem_capture: None,
             consume_source_buffers: false,
+            mix_pcm_budget: crate::render_memory::PcmBudget::default(),
             stem_block_sink: None,
             resource_root: None,
             pre_roll_seconds: 0.0,

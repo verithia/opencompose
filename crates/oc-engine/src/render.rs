@@ -500,8 +500,9 @@ pub(crate) fn render_to_wav_with_options_and_cache(
     Ok(report)
 }
 
-/// Full mix for export: normalised samples plus the clean per-track cache.
-/// Callers own the cache, so they can publish it after an off-lock render.
+/// Full mix for export: normalised samples plus the per-track cache.
+/// Callers can publish the cache after an off-lock render. A disk-backed mix
+/// returns an invalidated cache because it releases its source PCM.
 #[allow(clippy::too_many_arguments)]
 pub fn render_full_for_export(
     project: &Project,

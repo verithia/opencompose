@@ -1673,6 +1673,8 @@ impl RenderCache {
                 GraphMixOptions {
                     purpose: if scope.widths_only() {
                         GraphMixPurpose::TrackWidths
+                    } else if scope.is_full() {
+                        GraphMixPurpose::FullAudio
                     } else {
                         GraphMixPurpose::Audio
                     },
@@ -1690,7 +1692,11 @@ impl RenderCache {
                 &mut capture,
             );
             self.stem_capture = capture;
-            let (master, layout) = mixed?;
+            let GraphMixOutput {
+                master,
+                layout,
+                spilled,
+            } = mixed?;
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(crate::render_cancel::cancelled());
             }
@@ -1702,11 +1708,13 @@ impl RenderCache {
                 self.mix_dirty = true;
                 return Ok(master);
             }
-            self.render_horizon_samples = layout.output_total;
             self.duration_seconds = layout.output_total as f64 / f64::from(sample_rate);
-            self.mix_dirty = false;
-            if !self.consume_source_buffers && matches!(target, RenderTarget::Cache) {
-                self.master_buffer = Some(master.clone());
+            if !spilled {
+                self.render_horizon_samples = layout.output_total;
+                self.mix_dirty = false;
+                if !self.consume_source_buffers && matches!(target, RenderTarget::Cache) {
+                    self.master_buffer = Some(master.clone());
+                }
             }
             self.report_progress(
                 crate::render_cancel::RenderStage::Mixing,
@@ -1756,7 +1764,7 @@ impl RenderCache {
         project: &Project,
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
-    ) -> Result<(Vec<f32>, MixLayout), String> {
+    ) -> Result<GraphMixOutput, String> {
         let graph = self.graph_for(
             project,
             options.sample_rate,
@@ -1777,7 +1785,7 @@ impl RenderCache {
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
         graph: AudioGraph,
-    ) -> Result<(Vec<f32>, MixLayout), String> {
+    ) -> Result<GraphMixOutput, String> {
         let result = self.mix_graph_inner(project, options, stems, graph);
         if result.is_err() {
             self.discard_cached_pcm();
@@ -1794,7 +1802,7 @@ impl RenderCache {
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
         mut graph: AudioGraph,
-    ) -> Result<(Vec<f32>, MixLayout), String> {
+    ) -> Result<GraphMixOutput, String> {
         let GraphMixOptions {
             purpose,
             sample_rate,
@@ -1856,7 +1864,7 @@ impl RenderCache {
             return Err(crate::render_cancel::cancelled());
         }
         let admit = || -> Result<(), String> {
-            let mut mix_memory = PcmBudget::default();
+            let mut mix_memory = self.mix_pcm_budget;
             let selected_tracks = selection.map_or(self.track_buffers.len(), <[usize]>::len);
             mix_memory.stereo(layout.render_total, selected_tracks)?;
             if !self.consume_source_buffers {
@@ -1864,7 +1872,7 @@ impl RenderCache {
                     mix_memory.mono(samples.capacity(), 1)?;
                 }
             }
-            if purpose == GraphMixPurpose::Audio {
+            if purpose != GraphMixPurpose::TrackWidths {
                 mix_memory.stereo(layout.render_total, self.aux_buffers.len())?;
                 if selection.is_some() {
                     for samples in self.aux_buffers.values() {
@@ -1876,13 +1884,16 @@ impl RenderCache {
             Ok(())
         };
         if let Err(error) = admit() {
-            if purpose == GraphMixPurpose::Audio
-                && self.stem_block_sink.is_some()
-                && selection.is_none()
-                && timeline_start == 0
+            if purpose == GraphMixPurpose::FullAudio
+                && (stems.is_none() || self.stem_block_sink.is_some())
                 && spill::eligible(project)
             {
-                return self.spill_cached_mix(project, total_samples, stems, graph);
+                let master = self.spill_cached_mix(project, &layout, stems, graph)?;
+                return Ok(GraphMixOutput {
+                    master,
+                    layout,
+                    spilled: true,
+                });
             }
             return Err(error);
         }
@@ -1997,7 +2008,11 @@ impl RenderCache {
         if purpose == GraphMixPurpose::TrackWidths {
             graph.detect_track_widths(&track_bufs);
             self.full_mix_widths = graph.track_widths().to_vec();
-            return Ok((Vec::new(), layout));
+            return Ok(GraphMixOutput {
+                master: Vec::new(),
+                layout,
+                spilled: false,
+            });
         }
 
         // A window keeps what it just processed for the next window on the
@@ -2085,7 +2100,11 @@ impl RenderCache {
             oc_diag::counter_in("render.cache.source_renders", "sources")
                 .add(self.counters.source_renders as u64);
         }
-        Ok((master_buf, layout))
+        Ok(GraphMixOutput {
+            master: master_buf,
+            layout,
+            spilled: false,
+        })
     }
 
     /// Render a window. Without `tracks` it is an exact slice of the cached

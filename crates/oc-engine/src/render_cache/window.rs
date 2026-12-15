@@ -238,7 +238,7 @@ impl RenderCache {
         );
         // Restore snapshots only after the whole graph succeeded. A failed
         // source/insert/master must not repopulate the invalidated cache.
-        let (master, _) = mixed?;
+        let master = mixed?.master;
         for (index, samples) in post_fx {
             self.remember_post_fx_snapshot(index, samples);
         }

@@ -70,9 +70,9 @@ fn admit_blocks(
     graph: &AudioGraph,
     tracks: usize,
     capture: Option<&crate::graph::StemCapture>,
+    mut memory: PcmBudget,
 ) -> Result<usize, String> {
     let block = layout.render_total.clamp(1, BLOCK_FRAMES);
-    let mut memory = PcmBudget::default();
     memory.stereo(layout.render_total, 1)?;
     memory.stereo(block, tracks + 1)?;
     graph.admit_offline_pcm(&mut memory, block, capture)?;
@@ -250,10 +250,10 @@ impl RenderCache {
     pub(super) fn spill_cached_mix(
         &mut self,
         project: &Project,
-        frames: usize,
+        layout: &MixLayout,
         capture: &mut Option<crate::graph::StemCapture>,
         graph: AudioGraph,
-    ) -> Result<(Vec<f32>, MixLayout), String> {
+    ) -> Result<Vec<f32>, String> {
         let dir =
             tempfile::tempdir().map_err(|error| format!("Cannot stage render PCM: {error}"))?;
         let mut spool = PcmBuilder::new(Some((dir.path(), 0, disk_pool())));
@@ -269,9 +269,10 @@ impl RenderCache {
             pcm: spool.finish()?,
             tracks,
         };
-        let layout = MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?;
-        let master = self.mix_spilled_blocks(project, &layout, graph, sources, capture)?;
-        Ok((master, layout))
+        // The spool owns the source PCM during playback. Clear cache products
+        // and keep the source slots dirty so the next request can refill them.
+        self.discard_cached_pcm();
+        self.mix_spilled_blocks(project, layout, graph, sources, capture)
     }
 
     fn mix_spilled_blocks(
@@ -285,7 +286,13 @@ impl RenderCache {
         let SpilledSources { pcm, tracks } = sources;
         let cancel = self.cancel.clone();
         let cancel = cancel.as_ref();
-        let block_frames = admit_blocks(layout, &graph, tracks.len(), capture.as_ref())?;
+        let block_frames = admit_blocks(
+            layout,
+            &graph,
+            tracks.len(),
+            capture.as_ref(),
+            self.mix_pcm_budget,
+        )?;
         let widths: Vec<_> = tracks.iter().map(|track| track.width).collect();
         graph.set_track_widths(&widths);
         graph
@@ -451,6 +458,55 @@ mod tests {
     }
 
     #[test]
+    fn offline_spill_routes_an_oversized_standalone_mix_and_invalidates_cached_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let score = fixture(dir.path());
+        let unused = Path::new("unused.sf2");
+        let mut cache = cache(dir.path(), &score);
+        cache.set_minimum_duration(5.0).unwrap();
+        let reference = cache
+            .render_full(&score, unused, 8000, &mut HashMap::new())
+            .unwrap();
+        assert!(!cache.is_dirty());
+        assert_eq!(cache.cached_count(), score.tracks.len());
+
+        // Source preparation fits. The cached sources plus the whole-span
+        // graph exceed the mix budget, while the master and block scratch fit.
+        cache.mix_pcm_budget = PcmBudget::with_limit(1024 * 1024);
+        let actual = cache
+            .render_full(&score, unused, 8000, &mut HashMap::new())
+            .unwrap();
+        assert!(bits(&actual).eq(bits(&reference)));
+        assert_eq!(cache.duration(), actual.len() as f64 / 16000.0);
+        assert!(cache.is_dirty());
+        assert!(cache.master_buffer().is_none());
+        assert_eq!(cache.cached_count(), 0);
+
+        cache.mix_pcm_budget = PcmBudget::default();
+        let rebuilt = cache
+            .render_incremental(&score, unused, 8000, &mut HashMap::new())
+            .unwrap();
+        assert!(bits(&rebuilt).eq(bits(&reference)));
+        assert!(!cache.is_dirty());
+        assert_eq!(cache.cached_count(), score.tracks.len());
+    }
+
+    #[test]
+    fn offline_spill_refuses_oversized_in_memory_taps() {
+        let dir = tempfile::tempdir().unwrap();
+        let score = fixture(dir.path());
+        let mut cache = cache(dir.path(), &score);
+        cache.set_minimum_duration(5.0).unwrap();
+        cache.mix_pcm_budget = PcmBudget::with_limit(1024 * 1024);
+        cache.capture_selected_stems(crate::graph::StemCaptureSelection::default());
+        let refused = cache.render_full(&score, Path::new("unused.sf2"), 8000, &mut HashMap::new());
+        assert!(refused.is_err());
+        assert!(cache.take_stems().is_none());
+        assert!(cache.is_dirty());
+        assert_eq!(cache.cached_count(), 0);
+    }
+
+    #[test]
     fn offline_spill_budgets_only_the_available_frames_of_a_short_render() {
         let project = oc_dsl::parse("@project").unwrap();
         let graph =
@@ -458,7 +514,10 @@ mod tests {
         let tracks = 20_000;
         assert!(PcmBudget::default().stereo(BLOCK_FRAMES, tracks).is_err());
         let layout = MixLayout::new(&graph, 8000, 16, &[]).unwrap();
-        assert_eq!(admit_blocks(&layout, &graph, tracks, None), Ok(16));
+        assert_eq!(
+            admit_blocks(&layout, &graph, tracks, None, PcmBudget::default()),
+            Ok(16)
+        );
     }
 
     #[test]
