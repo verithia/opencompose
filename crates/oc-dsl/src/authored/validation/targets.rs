@@ -1,23 +1,14 @@
 use super::*;
 use crate::address::{
     CanonicalEffect, CanonicalOwner, CanonicalParameter, CanonicalPoint, CanonicalTarget,
-    EffectSelector, MixCanonical, MixControl,
+    MixCanonical, MixControl,
 };
 use crate::automation;
 use FindingKind as F;
 use synth_control::SynthControl;
 use values::ValueRule;
 
-pub(super) fn effect<'a>(
-    chain: &'a [Effect],
-    selector: &EffectSelector,
-) -> Option<(usize, &'a Effect)> {
-    let i = match selector {
-        EffectSelector::Position(n) => n.checked_sub(1)?,
-        EffectSelector::Label(s) => chain.iter().position(|e| e.label.as_ref() == Some(s))?,
-    };
-    Some((i, chain.get(i)?))
-}
+use crate::authored::routing::resolve_effect as effect;
 
 fn has_send(mix: Option<&OutputMix>, control: &MixControl) -> bool {
     let MixControl::To { destination } = control else {
@@ -75,11 +66,7 @@ impl<'a> Context<'a> {
         preset: &'a PresetDefinition,
         port: &CanonicalOutput,
     ) -> Option<&'a [Effect]> {
-        preset
-            .effects
-            .iter()
-            .find(|group| self.output(preset.id, &group.selector).as_ref().ok() == Some(port))
-            .map(|g| g.chain.as_slice())
+        self.ports.chain_for(preset, port)
     }
     pub(super) fn target(
         &self,

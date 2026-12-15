@@ -194,7 +194,10 @@ fn root(input: &Path) -> &Path {
 /// Pair engine media diagnostics with the authored owners. Playback names
 /// identify instances and occurrences, not the user's preset or clip.
 fn declared_media(document: &Project, score: &ast::Project, input: &Path) -> Result<()> {
-    use authored::{ClipContent, PlacedContent, lowering::instance_key};
+    use authored::{
+        ClipContent, PlacedContent,
+        lowering::{instance_key, performance_key},
+    };
     use oc_dsl::source_map::SourceOwner;
     use std::collections::HashMap;
     let missing = oc_dsl::media::missing_diagnostics(score, root(input));
@@ -202,38 +205,37 @@ fn declared_media(document: &Project, score: &ast::Project, input: &Path) -> Res
         return Ok(());
     }
     let mut owners = HashMap::new();
-    let mut rows = HashMap::new();
+    let shared: HashMap<_, _> = document.clips.iter().map(|clip| (clip.id, clip)).collect();
     for row in &document.tracks {
         for placement in &row.placements {
-            let name = match &placement.content {
-                PlacedContent::Inline(c) => &c.name,
-                PlacedContent::Shared(r) => &r.name,
+            if row.muted || placement.muted {
+                continue;
+            }
+            let clip = match &placement.content {
+                PlacedContent::Inline(clip) => clip.as_ref(),
+                PlacedContent::Shared(reference) => {
+                    let Some(clip) = reference.id.and_then(|id| shared.get(&id)) else {
+                        continue;
+                    };
+                    *clip
+                }
             };
-            if !row.muted && !placement.muted {
-                rows.entry(name).or_insert(&row.name);
+            if let ClipContent::Instrument(content) = &clip.content {
+                for instrument in &content.instruments {
+                    owners.insert(
+                        performance_key(&clip.name, &instrument.name, placement.id),
+                        format!("Track '{}', preset '{}'", row.name, instrument.preset),
+                    );
+                }
             }
         }
     }
     for definition in document.definitions() {
-        match &definition.content {
-            ClipContent::Instrument(clip) => {
-                for instrument in &clip.instruments {
-                    let Some(row) = rows.get(&definition.name) else {
-                        continue;
-                    };
-                    owners.insert(
-                        instance_key(&definition.name, &instrument.name),
-                        format!("Track '{row}', preset '{}'", instrument.preset),
-                    );
-                }
-            }
-            ClipContent::Sample(_) => {
-                owners.insert(
-                    instance_key(&definition.name, "sample"),
-                    format!("audio clip '{}'", definition.name),
-                );
-            }
-            ClipContent::Automation(_) => {}
+        if let ClipContent::Sample(_) = &definition.content {
+            owners.insert(
+                instance_key(&definition.name, "sample"),
+                format!("audio clip '{}'", definition.name),
+            );
         }
     }
     let clips = score.audio_clips();
@@ -277,7 +279,10 @@ pub use diagnostics::check;
 /// may sound on several rows. A single-track operation needs a one-to-one
 /// mapping. Selecting a row must never include a neighbor's performance.
 pub fn track_index(project: &Project, score: &ast::Project, row_index: usize) -> Result<usize> {
-    use authored::{ClipContent, PlacedContent, lowering::instance_key};
+    use authored::{
+        ClipContent, PlacedContent,
+        lowering::{instance_key, performance_key},
+    };
     let row = project
         .tracks
         .get(row_index)
@@ -289,13 +294,17 @@ pub fn track_index(project: &Project, score: &ast::Project, row_index: usize) ->
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != row_index)
-        .flat_map(|(_, row)| &row.placements)
+        .filter(|(_, row)| !row.muted)
+        .flat_map(|(_, row)| row.placements.iter().filter(|placement| !placement.muted))
         .filter_map(|p| match &p.content {
             PlacedContent::Shared(r) => r.id,
             _ => None,
         })
         .collect();
     for placement in &row.placements {
+        if row.muted || placement.muted {
+            continue;
+        }
         let clip = match &placement.content {
             PlacedContent::Inline(c) => c.as_ref(),
             PlacedContent::Shared(r) => shared
@@ -303,16 +312,16 @@ pub fn track_index(project: &Project, score: &ast::Project, row_index: usize) ->
                 .copied()
                 .context("Missing clip")?,
         };
-        if other_uses.contains(&clip.id) {
-            bail!("Track '{}' shares a source with another row", row.name);
-        }
         match &clip.content {
             ClipContent::Instrument(content) => {
                 for entry in &content.instruments {
-                    keys.insert(instance_key(&clip.name, &entry.name));
+                    keys.insert(performance_key(&clip.name, &entry.name, placement.id));
                 }
             }
             ClipContent::Sample(_) => {
+                if other_uses.contains(&clip.id) {
+                    bail!("Track '{}' shares a source with another row", row.name);
+                }
                 keys.insert(instance_key(&clip.name, "sample"));
             }
             ClipContent::Automation(_) => {}
@@ -379,15 +388,15 @@ pub fn randomize(
         let schedule = document.schedule()?;
         let key = schedule
             .instances
-            .iter()
-            .find(|(_, instance)| instance.preset.id == target.id)
-            .map(|(key, _)| key)
+            .values()
+            .find(|instance| instance.preset.id == target.id)
+            .map(|instance| instance.name.as_str())
             .context("A patch using units needs an active instrument for conversion")?;
         let projected = document.lower()?;
         projected
             .presets
             .into_iter()
-            .find(|p| &p.name == key)
+            .find(|p| p.name == key)
             .context("Missing projected patch")?
             .params
     };
@@ -467,8 +476,7 @@ pub fn level_source(project: &Project, score: &mut ast::Project, row: usize) -> 
     let source = &mut score.tracks[index];
     let schedule = project.schedule()?;
     let chain = schedule
-        .instances
-        .get(&source.name)
+        .instance_by_name(&source.name)
         .and_then(|instance| {
             instance
                 .preset

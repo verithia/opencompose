@@ -34,26 +34,22 @@ pub(super) fn project(
     passes: &[&Occurrence],
     clock: &Clock,
     budget: &mut Budget,
-    key: &str,
     mpe: Option<score::MpeConfig>,
 ) -> Result<Vec<score::ControllerEvent>> {
-    let unsupported = || gap(key, PlaybackGap::ControllerEvent);
-    let plugin = instance.sustain_receiver().ok_or_else(unsupported)?;
+    let unsupported = || gap(&instance.label(), PlaybackGap::ControllerEvent);
+    instance.sustain_receiver().ok_or_else(unsupported)?;
     if mpe.is_some_and(|m| m.enabled()) {
         return Err(unsupported());
     }
-    // Playlist order need not be chronological. The sampler ignores
-    // already releasing voices when a later pedal lifts. Other receivers
-    // can restart their envelopes, so keep their ownership isolated.
+    // Playlist order need not be chronological. A performance owns only its
+    // placement's windows; a second placement has its own receiver and tail.
     let mut passes = passes.to_vec();
     passes.sort_by_key(|p| p.window.start);
-    for pair in passes.windows(2) {
-        let (previous, next) = (pair[0], pair[1]);
-        if previous.placement.id != next.placement.id
-            && (plugin != "builtin.sampler" || previous.window.end >= next.window.start)
-        {
-            return Err(unsupported());
-        }
+    if passes
+        .iter()
+        .any(|pass| pass.placement.id != instance.id.placement)
+    {
+        return Err(LowerError::InvalidProject);
     }
     let entry = instance.instrument;
     let ClipContent::Instrument(content) = &instance.clip.content else {

@@ -422,25 +422,51 @@ fn pedal_hold_does_not_move_the_key_release_or_other_messages() {
 }
 
 #[test]
-fn selection_refuses_a_source_shared_with_an_unselected_row_before_writing() {
+fn selection_exports_only_the_requested_placement_of_a_shared_clip() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("shared.ocp");
     let out = temp.path().join("shared.mid");
     let text = "@preset piano | source: soundfont, program: 0\n@clip line\n  - keys | preset: piano\n    C4 q\n@track first\n  clip: line [1:1 - 2:1]\n@track second\n  clip: line [2:1 - 3:1]\n";
     std::fs::write(&input, text).unwrap();
-    std::fs::write(&out, b"existing").unwrap();
-    let rejected = run(&[
+    let selected = run(&[
         "midi",
         "export",
         path(&input),
         "--out",
         path(&out),
         "--tracks",
-        "0",
+        "1",
     ]);
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("share MIDI source"));
-    assert_eq!(std::fs::read(&out).unwrap(), b"existing");
+    assert!(
+        selected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    let bytes = std::fs::read(&out).unwrap();
+    let score = Smf::parse(&bytes).unwrap();
+    let notes: Vec<_> = score
+        .tracks
+        .iter()
+        .flat_map(|track| {
+            let mut tick = 0;
+            track.iter().filter_map(move |event| {
+                tick += event.delta.as_int();
+                if let TrackEventKind::Midi {
+                    message: MidiMessage::NoteOn { key, vel },
+                    ..
+                } = event.kind
+                    && vel.as_int() > 0
+                {
+                    return Some((tick, key.as_int()));
+                }
+                None
+            })
+        })
+        .collect();
+    let Timing::Metrical(ppq) = score.header.timing else {
+        panic!("MIDI export must retain a musical tick clock");
+    };
+    assert_eq!(notes, vec![(4 * u32::from(ppq.as_int()), 60)]);
 }
 
 #[test]

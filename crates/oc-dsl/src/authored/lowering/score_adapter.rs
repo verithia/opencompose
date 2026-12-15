@@ -12,7 +12,15 @@ impl Project {
     }
     /// Keep disconnected voices when a consumer reads the source performance.
     pub fn lower_for(&self, purpose: ScorePurpose) -> Result<score::Project> {
-        self.project_score(purpose, None, None)
+        self.lower_with_capabilities(purpose, &validation::Capabilities::default())
+    }
+    /// Resolve outputs and detector inputs using locally available native facts.
+    pub fn lower_with_capabilities(
+        &self,
+        purpose: ScorePurpose,
+        capabilities: &validation::Capabilities,
+    ) -> Result<score::Project> {
+        self.project_score(purpose, capabilities, None, None)
     }
     /// Keep the complete source performance and record its authored owners
     /// alongside the score. Validation precedes publication of either part.
@@ -20,6 +28,7 @@ impl Project {
         let mut contributions = ContributionMap::default();
         let score = self.project_score(
             ScorePurpose::FullPerformance,
+            &validation::Capabilities::default(),
             None,
             Some(&mut contributions),
         )?;
@@ -30,11 +39,17 @@ impl Project {
     }
     /// Supply a prepared receiver zone when the host allocates MPE notes.
     pub fn lower_with_mpe(&self, mpe: Option<score::MpeConfig>) -> Result<score::Project> {
-        self.project_score(ScorePurpose::Playback, mpe, None)
+        self.project_score(
+            ScorePurpose::Playback,
+            &validation::Capabilities::default(),
+            mpe,
+            None,
+        )
     }
     fn project_score(
         &self,
         purpose: ScorePurpose,
+        capabilities: &validation::Capabilities,
         mpe: Option<score::MpeConfig>,
         mut contributions: Option<&mut ContributionMap>,
     ) -> Result<score::Project> {
@@ -64,14 +79,16 @@ impl Project {
         }
         // A pass may end in rests or contain no notes after a slip. Its
         // authored end still counts towards the arrangement's written length.
-        let mut passes = BTreeMap::<ClipId, Vec<&Occurrence>>::new();
+        // Passes belong to one placement's performance. Another placement of
+        // the same clip keeps a separate window list and instrument state.
+        let mut passes = BTreeMap::<(ClipId, PlacementId), Vec<&Occurrence>>::new();
         for occurrence in &plan.occurrences {
             if matches!(occurrence.clip.content, ClipContent::Sample(_)) {
                 continue;
             }
             if matches!(occurrence.clip.content, ClipContent::Instrument(_)) {
                 passes
-                    .entry(occurrence.clip.id)
+                    .entry((occurrence.clip.id, occurrence.placement.id))
                     .or_default()
                     .push(occurrence);
             }
@@ -87,12 +104,13 @@ impl Project {
             }
         }
         let mut clock = None;
-        for (key, instance) in &plan.instances {
+        for instance in plan.instances.values() {
+            let key = instance.name.as_str();
             output
                 .presets
                 .push(preset(key, instance.preset, &mut plan.budget)?);
             let windows = passes
-                .get(&instance.clip.id)
+                .get(&(instance.clip.id, instance.id.placement))
                 .ok_or(LowerError::InvalidProject)?;
             let end = windows
                 .iter()
@@ -118,20 +136,32 @@ impl Project {
                 }
                 let clock = clock.as_ref().ok_or(LowerError::InvalidProject)?;
                 source.phrases[0].controllers =
-                    sustain::project(instance, windows, clock, &mut plan.budget, key, mpe)?;
+                    sustain::project(instance, windows, clock, &mut plan.budget, mpe)?;
             }
             output.tracks.push(source);
         }
         let samples = media::samples(&plan, &mut output, contributions.as_deref_mut())?;
+        let catalog = routing::PortCatalog::new(self, capabilities);
+        let lookup = routing::OutputLookup::new(self, &catalog, capabilities);
         let nodes = mixer::project(
             self,
             &mut plan,
+            &catalog,
+            &lookup,
             &mut output,
             &samples,
             purpose,
             contributions,
         )?;
-        lanes::project(self, &mut plan, &mut output, &nodes)?;
+        lanes::project(
+            self,
+            &mut plan,
+            &mut output,
+            &nodes,
+            &catalog,
+            &lookup,
+            capabilities,
+        )?;
         for (i, instance) in plan.instances.values().enumerate() {
             let track = &output.tracks[i];
             if track.automation().next().is_some()
@@ -141,7 +171,7 @@ impl Project {
                     .iter()
                     .any(|e| matches!(e.kind, EventKind::Controller(_)))
             {
-                return Err(gap(&track.name, PlaybackGap::ControllerEvent));
+                return Err(gap(&instance.label(), PlaybackGap::ControllerEvent));
             }
             ownership::check(track, &output.presets[i], instance, mpe)?;
         }
@@ -298,7 +328,7 @@ fn track(
                 (std::borrow::Cow::Owned(notes), performance)
             }
             EventKind::Controller(_) => continue,
-            _ => return Err(gap(key, PlaybackGap::ClipSource)),
+            _ => return Err(gap(&instance.label(), PlaybackGap::ClipSource)),
         };
         budget.charge(pitches.len())?;
         let off = scheduled.end.ok_or(LowerError::InvalidProject)?;
@@ -308,7 +338,7 @@ fn track(
         let exact_start =
             controlled && scheduled.start.to_f64() + duration.to_f64() != off.to_f64();
         let available = scheduled.window_end.checked_sub(scheduled.start)?.to_f64();
-        let unsupported = || gap(key, PlaybackGap::ClipExpression);
+        let unsupported = || gap(&instance.label(), PlaybackGap::ClipExpression);
         if !performance.expression.is_empty() {
             return Err(unsupported());
         }
@@ -388,6 +418,7 @@ fn track(
         map.sources.push(Source {
             clip: instance.clip.id,
             performance: Performance::Instrument {
+                placement: instance.id.placement,
                 id: entry.id,
                 preset: instance.preset.id,
                 notes,

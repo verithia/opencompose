@@ -91,73 +91,35 @@ pub fn for_export(
     let scope = if matches!(requested, ExportScope::Project) {
         ExportScope::Project
     } else {
-        selection(document, &plan, &score, &placements)?
+        selection(&plan, &score, &placements)?
     };
     Ok((score, scope))
 }
 
-/// The SMF writer selects playback sources. Resolve playlist rows through
-/// stable placement IDs before turning the selected instances into a range.
+/// The SMF writer selects playback sources. Each score performance belongs to
+/// exactly one placement, so row selection addresses a performance rather than
+/// every use of its clip definition.
 fn selection(
-    document: &Project,
     plan: &Schedule<'_>,
     score: &ast::Project,
     placements: &HashSet<PlacementId>,
 ) -> Result<ExportScope> {
-    // An offset can leave only a synthetic entry and final pedal lift.
-    // Such a placement owns messages even when its event list is empty.
-    let mut included = HashSet::new();
-    let mut excluded = HashSet::new();
-    for placement in document
-        .tracks
-        .iter()
-        .filter(|row| !row.muted)
-        .flat_map(|row| &row.placements)
-        .filter(|p| !p.muted)
-    {
-        let clip = match &placement.content {
-            PlacedContent::Inline(c) => c.id,
-            PlacedContent::Shared(r) => {
-                r.id.ok_or_else(|| anyhow::anyhow!("Unresolved MIDI clip"))?
-            }
-        };
-        if placements.contains(&placement.id) {
-            included.insert(clip);
-        } else {
-            excluded.insert(clip);
-        }
-    }
     let mut chosen = Vec::new();
     for (index, track) in score.tracks.iter().enumerate() {
-        let Some(instance) = plan.instances.get(&track.name) else {
+        let Some(instance) = plan.instance_by_name(&track.name) else {
             continue;
         };
-        if track
-            .phrases
-            .iter()
-            .any(|phrase| !phrase.controllers.is_empty())
-        {
-            if included.contains(&instance.clip.id) {
-                ensure!(
-                    !excluded.contains(&instance.clip.id),
-                    "Selected rows share MIDI source '{}' with another row",
-                    track.name
-                );
-                chosen.push(index);
-            }
+        // A muted row or placement has no performance, and a controller-only
+        // pass still owns a synthetic entry and final pedal lift.
+        if !placements.contains(&instance.id.placement) {
             continue;
         }
-        let selected_count = instance
-            .events
-            .iter()
-            .filter(|e| placements.contains(&e.placement))
-            .count();
-        if selected_count > 0 {
-            ensure!(
-                selected_count == instance.events.len(),
-                "Selected rows share MIDI source '{}' with another row",
-                track.name
-            );
+        if !instance.events.is_empty()
+            || track
+                .phrases
+                .iter()
+                .any(|phrase| !phrase.controllers.is_empty())
+        {
             chosen.push(index);
         }
     }
@@ -244,7 +206,7 @@ fn with_controllers(document: &Project, plan: &Schedule<'_>, ppq: u16) -> Result
     }
     let mut score = notes.lower_for(ScorePurpose::FullPerformance)?;
     for track in &mut score.tracks {
-        if let Some(instance) = plan.instances.get(&track.name) {
+        if let Some(instance) = plan.instance_by_name(&track.name) {
             add_lanes(track, instance, ppq)?;
         }
     }
@@ -369,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn midi_row_selection_refuses_an_unselected_pedal_chase_without_any_notes() {
+    fn midi_row_selection_isolates_a_repeated_clips_pedal_chase() {
         let mut document = oc_dsl::authored::parse(
             r#"@preset p | source: builtin, plugin: "builtin.sampler"
   params: {sampler.sample_file: "tone.wav"}
@@ -384,8 +346,12 @@ mod tests {
         )
         .unwrap();
         let (score, _) = for_export(&document, 480, ExportScope::Project).unwrap();
-        assert_eq!(score.tracks[0].phrases[0].controllers.len(), 4);
-        assert!(for_export(&document, 480, ExportScope::Track(0)).is_err());
+        assert_eq!(score.tracks.len(), 2);
+        assert_eq!(score.tracks[0].phrases[0].controllers.len(), 2);
+        assert_eq!(score.tracks[1].phrases[0].controllers.len(), 2);
+        // The second placement's entry chase belongs to its own performance;
+        // selecting the first row no longer drags that chase into the export.
+        assert!(for_export(&document, 480, ExportScope::Track(0)).is_ok());
         document.tracks[1].muted = true;
         assert!(for_export(&document, 480, ExportScope::Track(0)).is_ok());
     }

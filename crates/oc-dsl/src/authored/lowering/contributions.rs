@@ -67,6 +67,9 @@ pub struct NoteOrigin {
 #[derive(Debug, PartialEq)]
 pub enum Performance {
     Instrument {
+        /// The placement owns one performance. Another placement of the same
+        /// clip and instrument is a different performance with its own tail.
+        placement: PlacementId,
         id: InstrumentId,
         preset: PresetId,
         /// One per score note in phrase order, including every chord tone.

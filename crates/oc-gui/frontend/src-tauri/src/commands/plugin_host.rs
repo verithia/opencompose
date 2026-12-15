@@ -230,6 +230,11 @@ pub(crate) fn collect_plugin_render_warnings(project: &ast::Project) -> Vec<Stri
 pub(crate) fn ensure_clap_instances_ready(state: &AppState) -> Vec<String> {
     let missing: Vec<_> = {
         let inner = state.lock_inner();
+        // Clip workspaces prepare independent processing lanes directly from
+        // authored preset state. They have no score-side native editor owner.
+        if inner.authored.is_some() {
+            return Vec::new();
+        }
         inner
             .project
             .presets

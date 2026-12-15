@@ -3,6 +3,25 @@
 use oc_dsl::ast::{KeyMode, NoteName};
 use oc_dsl::authored::{self, ClipContent, DeviceKind, PlacedContent, PresetSource, Project};
 
+/// Examples address definitions by the old rendered key. Each placement now
+/// has its own performance; tests that cover the whole definition aggregate
+/// its performances in musical order.
+fn events_by_key<'p, 'a>(
+    plan: &'p authored::lowering::Schedule<'a>,
+    key: &str,
+) -> Vec<&'p authored::lowering::ScheduledEvent<'a>> {
+    let mut events: Vec<_> = plan
+        .instances
+        .values()
+        .filter(|instance| {
+            authored::lowering::instance_key(&instance.clip.name, &instance.instrument.name) == key
+        })
+        .flat_map(|instance| instance.events.iter())
+        .collect();
+    events.sort_by_key(|event| event.start);
+    events
+}
+
 fn first_instrument(project: &Project, row: usize) -> &authored::InstrumentDefinition {
     let PlacedContent::Inline(c) = &project.tracks[row].placements[0].content else {
         panic!("expected inline clip")
@@ -185,9 +204,8 @@ fn scheduled_onsets(file: &str, key: &str, start_quarters: i128, eighths: &[i128
     let source = std::fs::read_to_string(examples_dir().join(file)).unwrap();
     let project = authored::parse(&source).unwrap();
     let plan = project.schedule().unwrap();
-    let onsets: Vec<_> = plan.instances[key]
-        .events
-        .iter()
+    let onsets: Vec<_> = events_by_key(&plan, key)
+        .into_iter()
         .map(|event| event.start)
         .collect();
     let expected: Vec<_> = eighths
@@ -286,8 +304,8 @@ fn muted_passing_note_and_exclusive_brass_end_are_independent() {
     };
     let project = authored::parse(&source).unwrap();
     let plan = project.schedule().unwrap();
-    assert!(!plan.instances.contains_key(bass));
-    let hits = &plan.instances[brass].events;
+    assert!(events_by_key(&plan, bass).is_empty());
+    let hits = events_by_key(&plan, brass);
     assert_eq!(hits.len(), 7);
     assert!(
         hits.iter()
@@ -301,11 +319,11 @@ fn muted_passing_note_and_exclusive_brass_end_are_independent() {
     );
     let project = authored::parse(&unmuted).unwrap();
     let plan = project.schedule().unwrap();
-    let passing = &plan.instances[bass].events;
+    let passing = events_by_key(&plan, bass);
     assert_eq!(passing.len(), 1);
     assert_eq!(pitches(&passing[0]), [39]);
     assert_eq!((passing[0].start, passing[0].end), (q(90), Some(q(91))));
-    assert_eq!(plan.instances[brass].events.len(), hits.len());
+    assert_eq!(events_by_key(&plan, brass).len(), hits.len());
 
     // Extending only the brass through 25:3 includes the entire final Eb5.
     let extended = source.replace(
@@ -314,8 +332,8 @@ fn muted_passing_note_and_exclusive_brass_end_are_independent() {
     );
     let project = authored::parse(&extended).unwrap();
     let plan = project.schedule().unwrap();
-    assert!(!plan.instances.contains_key(bass));
-    let longer = &plan.instances[brass].events;
+    assert!(events_by_key(&plan, bass).is_empty());
+    let longer = events_by_key(&plan, brass);
     assert_eq!(longer.len(), hits.len() + 1);
     let last = longer.last().unwrap();
     assert_eq!(pitches(last), [75]);

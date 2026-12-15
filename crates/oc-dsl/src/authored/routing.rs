@@ -1,0 +1,810 @@
+//! One resolution of instrument output endpoints, route receivers and
+//! automation receivers.
+//!
+//! The document may spell the same port as `main`, `outN` or a display name.
+//! Validation, preview selection, lowering and automation must agree on the
+//! endpoint that spelling denotes. They call this module instead of rebuilding
+//! a port table, an effect chain or a receiver scope themselves.
+//!
+//! A missing native inventory is not a document error. An endpoint that cannot
+//! be bound or rendered stays valid and carries [`PortSupport::NeedsFacts`] or
+//! [`PortSupport::Unsupported`] for the playback consumer.
+
+use super::validation::Capabilities;
+use super::*;
+use crate::address::{
+    Address, CanonicalOutput, EffectSelector, OutputSelector, OutputSelectorError,
+    ParameterIdentity, PortIndex, RouteScope, SidechainOwner, output_canonical,
+};
+use crate::error::PlaybackGap;
+use std::collections::BTreeMap;
+
+pub(crate) fn resolve_effect<'a>(
+    chain: &'a [Effect],
+    selector: &EffectSelector,
+) -> Option<(usize, &'a Effect)> {
+    let i = match selector {
+        EffectSelector::Position(n) => n.checked_sub(1)?,
+        EffectSelector::Label(s) => chain.iter().position(|e| e.label.as_ref() == Some(s))?,
+    };
+    Some((i, chain.get(i)?))
+}
+
+/// Stable identity of one stereo output endpoint.
+///
+/// `Number` is the 1-based flat stereo pair used by the score's send source.
+/// `Alias` exists only while no local inventory can bind a display name. A
+/// later resolution with facts maps the same selector to `Number`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PortId {
+    Number(u32),
+    Alias(String),
+}
+
+/// Native identity of an endpoint inside one hosted output bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativePortRef {
+    /// Zero-based declared output bus.
+    pub bus: u32,
+    /// Zero-based stereo pair inside that bus.
+    pub pair: u32,
+    /// Channel count of the bus.
+    pub channels: u32,
+    /// Stereo pairs the bus spans.
+    pub pairs: u32,
+}
+
+/// Whether a playback consumer can render this endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortSupport {
+    Ready,
+    /// The document names a form the current renderer cannot deliver yet.
+    Unsupported(PlaybackGap),
+    /// The spelling needs native facts that this process does not have.
+    NeedsFacts,
+}
+
+/// One declared output endpoint plus optional native facts.
+///
+/// Ports supplied by a host inventory should fill `native` and `support`.
+/// The legacy `number`/`name` fields keep the existing capability tests and
+/// devices working while callers migrate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeOutputPort {
+    /// 1-based flat stereo endpoint. This is the score send's `output`.
+    pub number: u32,
+    pub name: Option<String>,
+    pub native: Option<NativePortRef>,
+    pub support: Option<PortSupport>,
+}
+
+impl NativeOutputPort {
+    pub fn declared(number: u32, name: Option<String>) -> Self {
+        Self {
+            number,
+            name,
+            native: None,
+            support: None,
+        }
+    }
+
+    pub fn hosted(
+        number: u32,
+        name: Option<String>,
+        native: NativePortRef,
+        support: PortSupport,
+    ) -> Self {
+        Self {
+            number,
+            name,
+            native: Some(native),
+            support: Some(support),
+        }
+    }
+}
+
+/// A selector after resolution, with the facts a consumer needs for
+/// diagnostics and playback admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPort {
+    pub id: PortId,
+    /// Bound flat endpoint when the selector has one.
+    pub number: Option<u32>,
+    /// The authored spelling that produced this endpoint.
+    pub selector: OutputSelector,
+    pub native: Option<NativePortRef>,
+    pub support: PortSupport,
+}
+
+impl ResolvedPort {
+    pub(crate) fn canonical(&self) -> CanonicalOutput {
+        match &self.id {
+            PortId::Number(number) => CanonicalOutput::Port(*number),
+            PortId::Alias(name) => CanonicalOutput::Named(name.clone()),
+        }
+    }
+}
+
+/// One selected output of an instrument after alias and default selection.
+#[derive(Debug)]
+pub struct ResolvedOutput<'a> {
+    pub instrument: InstrumentId,
+    pub configuration: Option<OutputConfigurationId>,
+    pub selector: OutputSelector,
+    pub port: ResolvedPort,
+    pub mix: Option<&'a OutputMix>,
+    pub main: bool,
+}
+
+impl ResolvedOutput<'_> {
+    pub fn defaults_to_master(&self) -> bool {
+        matches!(
+            self.mix.map(|m| &m.routes),
+            None | Some(AuthoredRoutes::Omitted)
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OutputSelectionError {
+    MissingInstrument(InstrumentId),
+    Selector {
+        selector: OutputSelector,
+        cause: OutputSelectorError,
+    },
+    MainEntry(OutputSelector),
+    Duplicate {
+        port: u32,
+        first: OutputSelector,
+        second: OutputSelector,
+    },
+}
+
+struct PresetPorts {
+    /// The listed ports are the complete native inventory. A selector that is
+    /// absent from it is a document error.
+    complete: bool,
+    index: PortIndex,
+    ports: BTreeMap<u32, NativeOutputPort>,
+    aux_support: PortSupport,
+}
+
+/// Port tables for every preset in one document.
+pub struct PortCatalog {
+    presets: BTreeMap<PresetId, PresetPorts>,
+}
+
+impl PortCatalog {
+    pub fn new(project: &Project, caps: &Capabilities) -> Self {
+        let mut presets = BTreeMap::new();
+        for preset in &project.presets {
+            let (complete, ports) = if let Some(ports) = caps.native_outputs.get(&preset.id) {
+                (true, ports.to_vec())
+            } else if let Some(ports) = caps.outputs.get(&preset.id) {
+                (
+                    true,
+                    ports
+                        .iter()
+                        .map(|port| NativeOutputPort::declared(port.number, port.name.clone()))
+                        .collect(),
+                )
+            } else {
+                default_ports(preset)
+            };
+            let aux_support = default_aux_support(&preset.source);
+            let mut index = PortIndex::default();
+            let ports = ports
+                .into_iter()
+                .map(|mut port| {
+                    if port.support.is_none() {
+                        port.support = Some(if port.number == 1 {
+                            PortSupport::Ready
+                        } else {
+                            aux_support
+                        });
+                    }
+                    index.add(port.number, port.name.as_deref());
+                    (port.number, port)
+                })
+                .collect();
+            presets.insert(
+                preset.id,
+                PresetPorts {
+                    complete,
+                    index,
+                    ports,
+                    aux_support,
+                },
+            );
+        }
+        Self { presets }
+    }
+
+    /// Resolve one authored selector against the same table every consumer
+    /// uses. An incomplete inventory leaves names symbolic instead of guessing.
+    pub fn resolve(
+        &self,
+        preset: PresetId,
+        selector: &OutputSelector,
+    ) -> Result<ResolvedPort, OutputSelectorError> {
+        let entry = self.presets.get(&preset);
+        if let Some(entry) = entry
+            && entry.complete
+        {
+            let number = entry
+                .index
+                .lookup(selector)
+                .ok_or_else(|| entry.index.error(selector))?;
+            let port = entry.ports.get(&number);
+            let support = port
+                .and_then(|port| port.support)
+                .unwrap_or(if number == 1 {
+                    PortSupport::Ready
+                } else {
+                    entry.aux_support
+                });
+            return Ok(ResolvedPort {
+                id: PortId::Number(number),
+                number: Some(number),
+                selector: selector.clone(),
+                native: port.and_then(|port| port.native),
+                support,
+            });
+        }
+        match selector {
+            OutputSelector::Main => Ok(ResolvedPort {
+                id: PortId::Number(1),
+                number: Some(1),
+                selector: selector.clone(),
+                native: None,
+                support: PortSupport::Ready,
+            }),
+            OutputSelector::Output(number) if *number == 0 => {
+                Err(OutputSelectorError::UnknownPort {
+                    number: 0,
+                    available: Vec::new(),
+                })
+            }
+            OutputSelector::Output(number) => Ok(ResolvedPort {
+                id: PortId::Number(*number),
+                number: Some(*number),
+                selector: selector.clone(),
+                native: None,
+                support: if *number == 1 {
+                    PortSupport::Ready
+                } else {
+                    entry.map_or(PortSupport::NeedsFacts, |entry| entry.aux_support)
+                },
+            }),
+            OutputSelector::Port(name) => Ok(ResolvedPort {
+                id: PortId::Alias(name.clone()),
+                number: None,
+                selector: selector.clone(),
+                native: None,
+                support: PortSupport::NeedsFacts,
+            }),
+        }
+    }
+
+    pub(crate) fn canonical(
+        &self,
+        preset: PresetId,
+        selector: &OutputSelector,
+    ) -> Result<CanonicalOutput, &PortIndex> {
+        match self.presets.get(&preset).filter(|entry| entry.complete) {
+            Some(entry) => entry
+                .index
+                .lookup(selector)
+                .map(CanonicalOutput::Port)
+                .ok_or(&entry.index),
+            None => Ok(output_canonical(selector)),
+        }
+    }
+
+    /// The insert chain addressed by this resolved endpoint.
+    pub fn chain<'a>(
+        &self,
+        preset: &'a PresetDefinition,
+        output: &ResolvedPort,
+    ) -> Option<&'a [Effect]> {
+        self.chain_for(preset, &output.canonical())
+    }
+
+    pub(crate) fn chain_for<'a>(
+        &self,
+        preset: &'a PresetDefinition,
+        output: &CanonicalOutput,
+    ) -> Option<&'a [Effect]> {
+        preset
+            .effects
+            .iter()
+            .find(|group| self.canonical(preset.id, &group.selector).as_ref().ok() == Some(output))
+            .map(|group| group.chain.as_slice())
+    }
+
+    /// Resolve which ports an instrument actually selects, including the
+    /// implicit main. Duplicate detection follows the resolved endpoint, not
+    /// the spelling, so `out2` and `out("Snare")` collide when the inventory
+    /// identifies both as port 2.
+    pub fn selected_outputs<'a>(
+        &self,
+        clip: &'a InstrumentClip,
+        instrument: InstrumentId,
+        preset: PresetId,
+    ) -> Result<Vec<ResolvedOutput<'a>>, OutputSelectionError> {
+        let declaration = clip
+            .instruments
+            .iter()
+            .find(|entry| entry.id == instrument)
+            .ok_or(OutputSelectionError::MissingInstrument(instrument))?;
+        let mut selected = Vec::new();
+        let mut seen = BTreeMap::new();
+        for output in clip.outputs.iter().filter(|o| o.instrument == instrument) {
+            let port = self.resolve(preset, &output.selector).map_err(|cause| {
+                OutputSelectionError::Selector {
+                    selector: output.selector.clone(),
+                    cause,
+                }
+            })?;
+            if port.number == Some(1) {
+                return Err(OutputSelectionError::MainEntry(output.selector.clone()));
+            }
+            if let Some(number) = port.number
+                && let Some(first) = seen.insert(number, output.selector.clone())
+            {
+                return Err(OutputSelectionError::Duplicate {
+                    port: number,
+                    first,
+                    second: output.selector.clone(),
+                });
+            }
+            selected.push(ResolvedOutput {
+                instrument,
+                configuration: Some(output.id),
+                selector: output.selector.clone(),
+                port,
+                mix: Some(&output.mix),
+                main: false,
+            });
+        }
+        if selected.is_empty() || declaration.main_mix.is_some() {
+            let port = self
+                .resolve(preset, &OutputSelector::Main)
+                .map_err(|cause| OutputSelectionError::Selector {
+                    selector: OutputSelector::Main,
+                    cause,
+                })?;
+            selected.insert(
+                0,
+                ResolvedOutput {
+                    instrument,
+                    configuration: None,
+                    selector: OutputSelector::Main,
+                    port,
+                    mix: declaration.main_mix.as_ref(),
+                    main: true,
+                },
+            );
+        }
+        Ok(selected)
+    }
+}
+
+fn main_port() -> NativeOutputPort {
+    NativeOutputPort {
+        number: 1,
+        name: None,
+        native: None,
+        support: Some(PortSupport::Ready),
+    }
+}
+
+/// Facts implied by a source that declares its own ports. Hosted plugins are
+/// incomplete here: their port list comes from a loaded instance.
+fn default_ports(preset: &PresetDefinition) -> (bool, Vec<NativeOutputPort>) {
+    match &preset.source {
+        PresetSource::Device { kind, .. } => match kind {
+            DeviceKind::Builtin | DeviceKind::Sample | DeviceKind::Soundfont => {
+                (true, vec![main_port()])
+            }
+            _ => (false, Vec::new()),
+        },
+        PresetSource::Kit { pads, .. } => {
+            let mut ports = vec![main_port()];
+            for pad in pads {
+                let number = ports.len() as u32 + 1;
+                ports.push(NativeOutputPort::declared(number, Some(pad.name.clone())));
+            }
+            (true, ports)
+        }
+    }
+}
+
+fn default_aux_support(source: &PresetSource) -> PortSupport {
+    match source {
+        PresetSource::Device { kind, .. } => match kind {
+            DeviceKind::Clap | DeviceKind::Vst3 | DeviceKind::Vst2 | DeviceKind::Au => {
+                PortSupport::Ready
+            }
+            _ => PortSupport::Unsupported(PlaybackGap::OutputSelector),
+        },
+        PresetSource::Kit { .. } => PortSupport::Unsupported(PlaybackGap::OutputSelector),
+    }
+}
+
+/// Identity of one use of an instrument. A definition use supports structural
+/// validation of unplaced clips; a placement use is the runtime performance
+/// boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UseId {
+    Definition {
+        clip: ClipId,
+        instrument: InstrumentId,
+    },
+    Placement {
+        placement: PlacementId,
+        instrument: InstrumentId,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverExpansion {
+    /// One definition-level receiver for an unscoped address; a scoped address
+    /// names its placement.
+    Structural,
+    /// Every matching placement use, with its own mute state.
+    Uses,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DetectorRequest<'a> {
+    pub owner: &'a SidechainOwner,
+    pub effect: &'a EffectSelector,
+    pub input: u32,
+    pub scope: Option<&'a RouteScope>,
+    pub layout: Option<&'a str>,
+    pub expansion: ReceiverExpansion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteIssue {
+    UnknownRoute,
+    UnknownPlacement(String),
+    SidechainInput { available: u32 },
+    UnsupportedTarget,
+}
+
+/// One resolved detector input. The receiver is an effect selectable by its
+/// resolved insert chain and endpoint, not by a second pass over the document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetectorReceiver {
+    Bus {
+        bus: BusId,
+        effect: EffectId,
+        slot: usize,
+        input: u32,
+        support: PortSupport,
+    },
+    Clip {
+        use_id: UseId,
+        clip: ClipId,
+        instrument: InstrumentId,
+        port: ResolvedPort,
+        effect: EffectId,
+        slot: usize,
+        input: u32,
+        active: bool,
+        support: PortSupport,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutomationReceiver {
+    ClipOutputEffect {
+        use_id: UseId,
+        clip: ClipId,
+        instrument: InstrumentId,
+        port: ResolvedPort,
+        effect: EffectId,
+        slot: usize,
+        parameter: ParameterIdentity,
+        active: bool,
+    },
+    /// Instrument parameter on one resolved output. The port is main in the
+    /// current instrument model and is kept explicit so a future per-output
+    /// instrument parameter cannot silently land on main.
+    ClipParameter {
+        use_id: UseId,
+        clip: ClipId,
+        instrument: InstrumentId,
+        port: ResolvedPort,
+        parameter: ParameterIdentity,
+        active: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UseEntry {
+    id: UseId,
+    active: bool,
+}
+
+/// Resolve receivers against one document and one port catalog.
+pub struct OutputLookup<'a> {
+    clips: BTreeMap<&'a str, &'a ClipDefinition>,
+    presets: BTreeMap<&'a str, &'a PresetDefinition>,
+    buses: BTreeMap<&'a str, &'a Bus>,
+    names: BTreeMap<&'a str, (bool, &'a Placement)>,
+    placements: BTreeMap<ClipId, Vec<(bool, &'a Placement)>>,
+    catalog: &'a PortCatalog,
+    caps: &'a Capabilities,
+}
+
+impl<'a> OutputLookup<'a> {
+    pub fn new(project: &'a Project, catalog: &'a PortCatalog, caps: &'a Capabilities) -> Self {
+        let clips: BTreeMap<_, _> = project
+            .definitions()
+            .map(|clip| (clip.name.as_str(), clip))
+            .collect();
+        let mut names = BTreeMap::new();
+        let mut placements = BTreeMap::<_, Vec<_>>::new();
+        for row in &project.tracks {
+            for placement in &row.placements {
+                let entry = (!row.muted && !placement.muted, placement);
+                if let Some(name) = placement.name.as_deref() {
+                    names.insert(name, entry);
+                }
+                let clip = match &placement.content {
+                    PlacedContent::Inline(clip) => Some(clip.id),
+                    PlacedContent::Shared(reference) => reference.id,
+                };
+                if let Some(clip) = clip {
+                    placements.entry(clip).or_default().push(entry);
+                }
+            }
+        }
+        Self {
+            clips,
+            presets: project
+                .presets
+                .iter()
+                .map(|p| (p.name.as_str(), p))
+                .collect(),
+            buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
+            names,
+            placements,
+            catalog,
+            caps,
+        }
+    }
+
+    fn clip(&self, name: &str) -> Option<&'a ClipDefinition> {
+        self.clips.get(name).copied()
+    }
+
+    fn preset(&self, name: &str) -> Option<&'a PresetDefinition> {
+        self.presets.get(name).copied()
+    }
+
+    fn uses_for(
+        &self,
+        definition: &'a ClipDefinition,
+        instrument: InstrumentId,
+        scope: Option<&RouteScope>,
+        expansion: ReceiverExpansion,
+    ) -> Result<Vec<UseEntry>, RouteIssue> {
+        if let Some(RouteScope::Placement(name)) = scope {
+            let &(active, placement) = self
+                .names
+                .get(name.as_str())
+                .ok_or_else(|| RouteIssue::UnknownPlacement(name.clone()))?;
+            let owner = match &placement.content {
+                PlacedContent::Inline(clip) => Some(clip.id),
+                PlacedContent::Shared(reference) => reference.id,
+            };
+            if owner != Some(definition.id) {
+                return Err(RouteIssue::UnknownRoute);
+            }
+            return Ok(vec![UseEntry {
+                id: UseId::Placement {
+                    placement: placement.id,
+                    instrument,
+                },
+                active,
+            }]);
+        }
+        let definition_use = UseEntry {
+            id: UseId::Definition {
+                clip: definition.id,
+                instrument,
+            },
+            active: true,
+        };
+        let uses = match expansion {
+            ReceiverExpansion::Structural => vec![definition_use],
+            ReceiverExpansion::Uses => self
+                .placements
+                .get(&definition.id)
+                .into_iter()
+                .flatten()
+                .map(|&(active, placement)| UseEntry {
+                    id: UseId::Placement {
+                        placement: placement.id,
+                        instrument,
+                    },
+                    active,
+                })
+                .collect(),
+        };
+        Ok(uses)
+    }
+
+    fn detector_support(
+        &self,
+        effect: &Effect,
+        input: u32,
+        base: PortSupport,
+    ) -> Result<PortSupport, RouteIssue> {
+        let available = crate::validator::sidechain_inputs(&effect.device)
+            .map(|count| count as u32)
+            .or_else(|| self.caps.sidechain_inputs.get(&effect.id).copied());
+        if let Some(count) = available
+            && (input == 0 || input > count)
+        {
+            return Err(RouteIssue::SidechainInput { available: count });
+        }
+        if input != 1 || effect.device.device_id().is_none() {
+            return Ok(PortSupport::Unsupported(PlaybackGap::SidechainSend));
+        }
+        Ok(base)
+    }
+
+    /// Resolve every receiver a detector route names. A placement scope
+    /// narrows a clip receiver to that placement's output insert. A bus
+    /// receiver ignores placement scope and is left explicit as unsupported so
+    /// it cannot silently widen to all placements.
+    pub fn detectors(
+        &self,
+        request: DetectorRequest<'_>,
+    ) -> Result<Vec<DetectorReceiver>, RouteIssue> {
+        match request.owner {
+            SidechainOwner::Bus(name) => {
+                let bus = self
+                    .buses
+                    .get(name.as_str())
+                    .ok_or(RouteIssue::UnknownRoute)?;
+                let (slot, effect) =
+                    resolve_effect(&bus.effects, request.effect).ok_or(RouteIssue::UnknownRoute)?;
+                let mut support =
+                    self.detector_support(effect, request.input, PortSupport::Ready)?;
+                if request.layout.is_some() {
+                    support = PortSupport::Unsupported(PlaybackGap::SendRouteLayout);
+                } else if matches!(request.scope, Some(RouteScope::Placement(_))) {
+                    support = PortSupport::Unsupported(PlaybackGap::BusRouteScope);
+                }
+                Ok(vec![DetectorReceiver::Bus {
+                    bus: bus.id,
+                    effect: effect.id,
+                    slot,
+                    input: request.input,
+                    support,
+                }])
+            }
+            SidechainOwner::Clip {
+                clip,
+                instrument,
+                output,
+            } => {
+                let definition = self.clip(clip).ok_or(RouteIssue::UnknownRoute)?;
+                let ClipContent::Instrument(content) = &definition.content else {
+                    return Err(RouteIssue::UnknownRoute);
+                };
+                let part = content
+                    .instruments
+                    .iter()
+                    .find(|part| &part.name == instrument)
+                    .ok_or(RouteIssue::UnknownRoute)?;
+                let preset = self.preset(&part.preset).ok_or(RouteIssue::UnknownRoute)?;
+                let resolved = self
+                    .catalog
+                    .resolve(preset.id, output)
+                    .map_err(|_| RouteIssue::UnknownRoute)?;
+                let selected = self
+                    .catalog
+                    .selected_outputs(content, part.id, preset.id)
+                    .map_err(|_| RouteIssue::UnknownRoute)?;
+                let selected = selected
+                    .iter()
+                    .find(|output| output.port.id == resolved.id)
+                    .ok_or(RouteIssue::UnknownRoute)?;
+                let chain = self
+                    .catalog
+                    .chain(preset, &selected.port)
+                    .ok_or(RouteIssue::UnknownRoute)?;
+                let (slot, effect) =
+                    resolve_effect(chain, request.effect).ok_or(RouteIssue::UnknownRoute)?;
+                let mut support =
+                    self.detector_support(effect, request.input, selected.port.support)?;
+                if request.layout.is_some() {
+                    support = PortSupport::Unsupported(PlaybackGap::SendRouteLayout);
+                }
+                let uses = self.uses_for(definition, part.id, request.scope, request.expansion)?;
+                Ok(uses
+                    .into_iter()
+                    .map(|entry| DetectorReceiver::Clip {
+                        use_id: entry.id,
+                        clip: definition.id,
+                        instrument: part.id,
+                        port: selected.port.clone(),
+                        effect: effect.id,
+                        slot,
+                        input: request.input,
+                        active: entry.active,
+                        support,
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Resolve automation on one clip output insert. Port aliases and numbers
+    /// use the same catalog as route receivers, so both forms name the same
+    /// effect slot.
+    pub fn clip_output_effect_receivers(
+        &self,
+        target: &Address,
+        expansion: ReceiverExpansion,
+    ) -> Result<Vec<AutomationReceiver>, RouteIssue> {
+        let Address::ClipOutputEffect {
+            clip,
+            instrument,
+            output,
+            effect,
+            parameter,
+        } = target
+        else {
+            return Err(RouteIssue::UnsupportedTarget);
+        };
+        let definition = self.clip(clip).ok_or(RouteIssue::UnknownRoute)?;
+        let ClipContent::Instrument(content) = &definition.content else {
+            return Err(RouteIssue::UnknownRoute);
+        };
+        let part = content
+            .instruments
+            .iter()
+            .find(|part| &part.name == instrument)
+            .ok_or(RouteIssue::UnknownRoute)?;
+        let preset = self.preset(&part.preset).ok_or(RouteIssue::UnknownRoute)?;
+        let resolved = self
+            .catalog
+            .resolve(preset.id, output)
+            .map_err(|_| RouteIssue::UnknownRoute)?;
+        let selected = self
+            .catalog
+            .selected_outputs(content, part.id, preset.id)
+            .map_err(|_| RouteIssue::UnknownRoute)?;
+        let selected = selected
+            .iter()
+            .find(|output| output.port.id == resolved.id)
+            .ok_or(RouteIssue::UnknownRoute)?;
+        let chain = self
+            .catalog
+            .chain(preset, &selected.port)
+            .ok_or(RouteIssue::UnknownRoute)?;
+        let (slot, effect) = resolve_effect(chain, effect).ok_or(RouteIssue::UnknownRoute)?;
+        let uses = self.uses_for(definition, part.id, None, expansion)?;
+        Ok(uses
+            .into_iter()
+            .map(|entry| AutomationReceiver::ClipOutputEffect {
+                use_id: entry.id,
+                clip: definition.id,
+                instrument: part.id,
+                port: selected.port.clone(),
+                effect: effect.id,
+                slot,
+                parameter: parameter.clone(),
+                active: entry.active,
+            })
+            .collect())
+    }
+}

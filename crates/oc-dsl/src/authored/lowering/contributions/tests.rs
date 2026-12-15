@@ -108,7 +108,10 @@ fn shared_voice_keeps_each_note_and_sample_pass_without_splitting_lifetimes() {
         }
     );
     assert_eq!(map.sources().len(), 3);
-    let Performance::Instrument { id, preset, notes } = &map.sources()[0].performance else {
+    let Performance::Instrument {
+        id, preset, notes, ..
+    } = &map.sources()[0].performance
+    else {
         panic!()
     };
     assert_eq!(*id, parts.instruments[0].id);

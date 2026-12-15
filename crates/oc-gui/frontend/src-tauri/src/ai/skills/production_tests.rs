@@ -174,8 +174,13 @@ fn the_routing_example_keeps_the_kick_out_of_the_bass_sum() {
     let score = &exercise.score;
     let bus = |name: &str| score.buses.iter().find(|b| b.name == name).unwrap();
     let mix = |name: &str| {
-        let key = instance_key("groove", name);
-        &score.tracks.iter().find(|t| t.name == key).unwrap().mix
+        let prefix = format!("{}@", instance_key("groove", name));
+        &score
+            .tracks
+            .iter()
+            .find(|t| t.name.starts_with(&prefix))
+            .unwrap()
+            .mix
     };
     let duck = &bus("bass").effects[0];
     assert_eq!(duck.label.as_deref(), Some("duck"));

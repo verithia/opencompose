@@ -5074,10 +5074,6 @@ impl RouteTargetIssue {
     }
 }
 
-pub(crate) fn accepts_sidechain_input(effect: &Effect, input: u32) -> bool {
-    validate_sidechain_input(effect, input).is_ok()
-}
-
 pub(crate) fn sidechain_inputs(effect: &EffectType) -> Option<usize> {
     let device = effect.device_id().and_then(oc_device_schema::find_device)?;
     Some(

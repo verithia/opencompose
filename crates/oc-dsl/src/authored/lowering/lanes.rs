@@ -21,8 +21,13 @@ struct Binding {
 }
 
 struct Targets<'a> {
-    tracks: BTreeMap<(&'a str, &'a str), usize>,
+    tracks: BTreeMap<&'a str, BTreeMap<&'a str, Vec<usize>>>,
     nodes: &'a mixer::Nodes,
+    ids: Vec<PerformanceId>,
+    lookup: &'a routing::OutputLookup<'a>,
+    catalog: &'a routing::PortCatalog,
+    presets: BTreeMap<&'a str, PresetId>,
+    preset_ids: Vec<PresetId>,
     inherited: BTreeMap<&'a str, Vec<usize>>,
 }
 impl Targets<'_> {
@@ -40,9 +45,10 @@ impl Targets<'_> {
                 clip,
                 instrument: Some(instrument),
                 ..
-            } => !self
+            } => self
                 .tracks
-                .contains_key(&(clip.as_str(), instrument.as_str())),
+                .get(clip.as_str())
+                .is_none_or(|entries| !entries.contains_key(instrument.as_str())),
             Address::PresetParameter { preset, .. }
             | Address::PresetOutputEffect { preset, .. } => self
                 .inherited
@@ -55,9 +61,6 @@ impl Targets<'_> {
     fn resolve(&self, clip: &AutomationClip, output: &score::Project) -> Result<Vec<Binding>> {
         let a = &clip.target;
         let bad = || gap(a.canonical_text(), PlaybackGap::TypedAutomationLane);
-        if a.selects_non_main_output() {
-            return Err(gap(a.canonical_text(), PlaybackGap::OutputSelector));
-        }
         let mapped = clip.mapped_bounds().map_err(|_| bad())?;
         let parameter = || match a.parameter_identity() {
             Some(ParameterIdentity::SchemaPath(path)) => Ok(path.joined()),
@@ -102,31 +105,77 @@ impl Targets<'_> {
                 parameter: format!("fx{}.{}", slot + 1, parameter),
             })
         };
+        let resolved_effect = |index: usize, slot: usize| {
+            let parameter = parameter()?;
+            if let Some(bounds) = mapped {
+                let device = &output.buses[index].effects[slot].effect_type;
+                mapping::check_receiver(device, &parameter, bounds).map_err(|_| bad())?;
+            }
+            Ok(Binding {
+                owner: Owner::Bus(index),
+                parameter: format!("fx{}.{}", slot + 1, parameter),
+            })
+        };
         let gain = |owner| Binding {
             owner,
             parameter: String::new(),
         };
-        let track =
-            |clip: &str, name: &str| self.tracks.get(&(clip, name)).copied().ok_or_else(bad);
+        // A definition-level address reaches every performance of the
+        // definition. Each performance owns its own fader, inserts and tail.
+        let tracks = |clip: &str, name: &str| {
+            self.tracks
+                .get(clip)
+                .and_then(|entries| entries.get(name))
+                .ok_or_else(bad)
+        };
         Ok(match a {
             Address::BusEffect {
                 bus, effect: fx, ..
             } => vec![effect(Some(NodeOwner::Bus(bus.clone())), fx)?],
             Address::MasterEffect { effect: fx, .. } => vec![effect(None, fx)?],
-            Address::ClipOutputEffect {
-                clip,
-                instrument,
-                effect: fx,
-                ..
-            } => vec![effect(
-                Some(NodeOwner::Instrument(instance_key(clip, instrument))),
-                fx,
-            )?],
+            Address::ClipOutputEffect { .. } => self
+                .lookup
+                .clip_output_effect_receivers(a, routing::ReceiverExpansion::Uses)
+                .map_err(|_| bad())?
+                .into_iter()
+                .filter_map(|receiver| match receiver {
+                    routing::AutomationReceiver::ClipOutputEffect {
+                        use_id:
+                            routing::UseId::Placement {
+                                placement,
+                                instrument,
+                            },
+                        port,
+                        slot,
+                        active: true,
+                        ..
+                    } => Some((
+                        PerformanceId {
+                            placement,
+                            instrument,
+                        },
+                        port.id,
+                        slot,
+                    )),
+                    _ => None,
+                })
+                .map(|(performance, port, slot)| {
+                    let index = *self
+                        .nodes
+                        .inserts
+                        .get(&NodeOwner::Output(performance, port))
+                        .ok_or_else(bad)?;
+                    resolved_effect(index, slot)
+                })
+                .collect::<Result<_>>()?,
             Address::ClipParameter {
                 clip,
                 instrument: name,
                 ..
-            } => vec![instrument(track(clip, name)?)?],
+            } => tracks(clip, name)?
+                .iter()
+                .map(|&i| instrument(i))
+                .collect::<Result<_>>()?,
             Address::PresetParameter { preset, .. } => self
                 .inherited
                 .get(preset.as_str())
@@ -135,19 +184,25 @@ impl Targets<'_> {
                 .map(|&i| instrument(i))
                 .collect::<Result<_>>()?,
             Address::PresetOutputEffect {
-                preset, effect: fx, ..
-            } => self
-                .inherited
-                .get(preset.as_str())
-                .ok_or_else(bad)?
-                .iter()
-                .map(|&i| {
-                    effect(
-                        Some(NodeOwner::Instrument(output.tracks[i].name.clone())),
-                        fx,
-                    )
-                })
-                .collect::<Result<_>>()?,
+                preset,
+                output: selector,
+                effect: fx,
+                ..
+            } => {
+                let id = *self.presets.get(preset.as_str()).ok_or_else(bad)?;
+                let port = self
+                    .catalog
+                    .resolve(id, selector)
+                    .map_err(|_| gap(selector.canonical_text(), PlaybackGap::OutputSelector))?;
+                self.inherited
+                    .get(preset.as_str())
+                    .ok_or_else(bad)?
+                    .iter()
+                    .map(|&i| NodeOwner::Output(self.ids[i], port.id.clone()))
+                    .filter(|key| self.nodes.inserts.contains_key(key))
+                    .map(|key| effect(Some(key), fx))
+                    .collect::<Result<_>>()?
+            }
             Address::BusMix {
                 bus,
                 control: MixControl::Vol,
@@ -165,20 +220,32 @@ impl Targets<'_> {
                 clip,
                 instrument: Some(name),
                 control: MixControl::Vol,
-                ..
+                output: selector,
             } => {
-                let i = track(clip, name)?;
-                let key = NodeOwner::Instrument(output.tracks[i].name.clone());
-                if self.nodes.silent.contains(&key) {
-                    return Err(gap(a.canonical_text(), PlaybackGap::ClipMix));
+                let selector = selector.as_ref().unwrap_or(&OutputSelector::Main);
+                let mut bindings = Vec::new();
+                for &i in tracks(clip, name)? {
+                    let port = self
+                        .catalog
+                        .resolve(self.preset_ids[i], selector)
+                        .map_err(|_| gap(selector.canonical_text(), PlaybackGap::OutputSelector))?;
+                    let aux = port.number != Some(1);
+                    let key = NodeOwner::Output(self.ids[i], port.id);
+                    if aux && !self.nodes.faders.contains_key(&key) {
+                        return Err(bad());
+                    }
+                    if self.nodes.silent.contains(&key) {
+                        return Err(gap(a.canonical_text(), PlaybackGap::ClipMix));
+                    }
+                    bindings.push(gain(
+                        self.nodes
+                            .faders
+                            .get(&key)
+                            .copied()
+                            .map_or(Owner::Track(i), Owner::Bus),
+                    ));
                 }
-                vec![gain(
-                    self.nodes
-                        .faders
-                        .get(&key)
-                        .copied()
-                        .map_or(Owner::Track(i), Owner::Bus),
-                )]
+                bindings
             }
             _ => return Err(bad()),
         })
@@ -309,6 +376,9 @@ pub(super) fn project(
     plan: &mut Schedule,
     output: &mut score::Project,
     nodes: &mixer::Nodes,
+    catalog: &routing::PortCatalog,
+    lookup: &routing::OutputLookup,
+    capabilities: &validation::Capabilities,
 ) -> Result<()> {
     let local = input
         .definitions()
@@ -325,6 +395,19 @@ pub(super) fn project(
     let mut targets = Targets {
         tracks: BTreeMap::new(),
         nodes,
+        catalog,
+        lookup,
+        presets: input
+            .presets
+            .iter()
+            .map(|preset| (preset.name.as_str(), preset.id))
+            .collect(),
+        preset_ids: plan
+            .instances
+            .values()
+            .map(|instance| instance.preset.id)
+            .collect(),
+        ids: plan.instances.keys().copied().collect(),
         inherited: BTreeMap::new(),
     };
     for (i, instance) in plan.instances.values().enumerate() {
@@ -332,7 +415,13 @@ pub(super) fn project(
             instance.clip.name.as_str(),
             instance.instrument.name.as_str(),
         );
-        targets.tracks.insert(key, i);
+        targets
+            .tracks
+            .entry(key.0)
+            .or_default()
+            .entry(key.1)
+            .or_default()
+            .push(i);
         let ids = targets.inherited.entry(&instance.preset.name).or_default();
         if !local.contains(&key) {
             ids.push(i)
@@ -345,7 +434,7 @@ pub(super) fn project(
     // an absent receiver as dormant. Do this at most once per lowering.
     let valid = std::cell::LazyCell::new(|| {
         input
-            .validate()
+            .validate_with(capabilities)
             .iter()
             .all(|finding| finding.severity() != validation::Severity::Error)
     });

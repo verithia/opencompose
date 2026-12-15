@@ -35,7 +35,7 @@ master limiter → 32-bit float mix
 
 ## 2. Interpret the arrangement
 
-`Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. The score identifies engine channels by instrument or sample. A single placement row can therefore feed several channels. In the remaining stages, a track means one of those channels.
+`Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. Each placement owns an independent performance for each instrument it uses. Passes of that placement share the same notes, controller state, and inserts. Reusing the clip creates separate performances while keeping the same authored preset. A single playlist row can feed several score tracks. In the remaining stages, a track means one of those channels.
 
 `oc_engine::interpret` turns the score into a flat timeline. The tempo and meter maps convert musical positions to sample times. The output is a per-track event list at sample-accurate positions. Interpretation schedules events without producing audio. Its cost still depends on the event count and the placement windows.
 

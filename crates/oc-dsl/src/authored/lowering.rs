@@ -58,6 +58,25 @@ pub fn instance_key(clip: &str, entry: &str) -> String {
     format!("clip.{}.{}", part(clip), part(entry))
 }
 
+/// One logical performance: the instrument use of one placement. Repeats of
+/// the placement are passes of this performance. Another placement, including
+/// another use of the same clip and preset, always owns a different identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
+pub struct PerformanceId {
+    pub placement: PlacementId,
+    pub instrument: InstrumentId,
+}
+
+/// Score-facing name of a performance. The placement suffix makes the name
+/// independent of every other use of the definition. The suffix is appended
+/// after the injective `instance_key`, so the final `@` always separates the
+/// decimal placement identity. Callers address performance identity through
+/// [`PerformanceId`]; this text is an interface for the score's string-keyed
+/// tracks and presets, not an authored address.
+pub fn performance_key(clip: &str, entry: &str, placement: PlacementId) -> String {
+    format!("{}@{}", instance_key(clip, entry), placement.0)
+}
+
 #[derive(Debug)]
 pub struct ScheduledEvent<'a> {
     pub placement: PlacementId,
@@ -72,10 +91,23 @@ pub struct ScheduledEvent<'a> {
 
 #[derive(Debug)]
 pub struct Instance<'a> {
+    /// Typed identity of this performance. The score name is derived from it
+    /// and must never be used to recover or compare performance identity.
+    pub id: PerformanceId,
+    /// Score-facing track and preset name derived from `id`.
+    pub name: String,
     pub clip: &'a ClipDefinition,
     pub instrument: &'a InstrumentDefinition,
     pub preset: &'a PresetDefinition,
     pub events: Vec<ScheduledEvent<'a>>,
+}
+
+impl Instance<'_> {
+    /// Authored-level owner used in diagnostics. Generated performance names
+    /// are an execution detail and do not belong in user-facing gaps.
+    pub fn label(&self) -> String {
+        instance_key(&self.clip.name, &self.instrument.name)
+    }
 }
 
 #[derive(Debug)]
@@ -88,9 +120,43 @@ struct Occurrence<'a> {
 
 #[derive(Debug)]
 pub struct Schedule<'a> {
-    pub instances: BTreeMap<String, Instance<'a>>,
+    /// One performance per placement and instrument use. The map is ordered by
+    /// typed identity, so document order is independent of clip names.
+    pub instances: BTreeMap<PerformanceId, Instance<'a>>,
+    /// Score-facing names, which are also the track and preset names of the
+    /// projection. The name never replaces `PerformanceId` for identity.
+    names: BTreeMap<String, PerformanceId>,
     occurrences: Vec<Occurrence<'a>>,
     budget: Budget,
+}
+
+impl<'a> Schedule<'a> {
+    /// Score-facing name lookup for consumers that hold a track name.
+    pub fn instance_by_name(&self, name: &str) -> Option<&Instance<'a>> {
+        self.instances.get(self.names.get(name)?)
+    }
+
+    pub fn instance_by_name_mut(&mut self, name: &str) -> Option<&mut Instance<'a>> {
+        let id = *self.names.get(name)?;
+        self.instances.get_mut(&id)
+    }
+
+    /// Identity behind a score track name.
+    pub fn performance_id(&self, name: &str) -> Option<PerformanceId> {
+        self.names.get(name).copied()
+    }
+
+    /// The one performance of a definition when it has exactly one active
+    /// placement. Used by operations that still address the authored
+    /// definition rather than a placement.
+    pub fn unique_performance(&self, clip: &str, instrument: &str) -> Option<&Instance<'a>> {
+        let mut found = self
+            .instances
+            .values()
+            .filter(|i| i.clip.name == clip && i.instrument.name == instrument);
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
 }
 
 #[derive(Debug)]
@@ -135,13 +201,13 @@ impl Project {
         let limits = crate::source_map::SourceLimits::default();
         let mut plan = Schedule {
             instances: BTreeMap::new(),
+            names: BTreeMap::new(),
             occurrences: Vec::new(),
             budget: Budget {
                 work: limits.max_index_entries,
                 payload: limits.document.max_decoded_bytes,
             },
         };
-        let mut entries = BTreeMap::new();
         let mut clips = BTreeMap::new();
         let presets = self
             .presets
@@ -225,22 +291,31 @@ impl Project {
                     if let ClipContent::Instrument(content) = &clip.content {
                         for entry in &content.instruments {
                             plan.budget.charge(1)?;
-                            let key = entries
-                                .entry(entry.id)
-                                .or_insert_with(|| instance_key(&clip.name, &entry.name));
-                            plan.budget.payload(key.len())?;
-                            let preset = *presets
-                                .get(entry.preset.as_str())
-                                .ok_or(LowerError::MissingPreset(entry.id))?;
-                            let instance =
-                                plan.instances
-                                    .entry(key.clone())
-                                    .or_insert_with(|| Instance {
+                            let id = PerformanceId {
+                                placement: p.id,
+                                instrument: entry.id,
+                            };
+                            let instance = match plan.instances.entry(id) {
+                                std::collections::btree_map::Entry::Occupied(entry) => {
+                                    entry.into_mut()
+                                }
+                                std::collections::btree_map::Entry::Vacant(slot) => {
+                                    let name = performance_key(&clip.name, &entry.name, p.id);
+                                    plan.budget.payload(2 * name.len())?;
+                                    let preset = *presets
+                                        .get(entry.preset.as_str())
+                                        .ok_or(LowerError::MissingPreset(entry.id))?;
+                                    plan.names.insert(name.clone(), id);
+                                    slot.insert(Instance {
+                                        id,
+                                        name,
                                         clip,
                                         instrument: entry,
                                         preset,
                                         events: Vec::new(),
-                                    });
+                                    })
+                                }
+                            };
                             instance.append(&clock, content.step, &occurrence, &mut plan.budget)?;
                         }
                     }

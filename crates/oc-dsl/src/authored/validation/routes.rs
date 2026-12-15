@@ -1,6 +1,7 @@
 use super::*;
-use crate::address::{CanonicalOwner, CanonicalPoint, SidechainOwner};
+use crate::address::{CanonicalOwner, CanonicalPoint};
 use FindingKind as F;
+use routing::{DetectorReceiver, DetectorRequest, OutputLookup, ReceiverExpansion, RouteIssue};
 
 /// Keep outputs separate: a dependency on one auxiliary output does not
 /// create feedback through an unrelated port.
@@ -88,6 +89,7 @@ impl<'a> Graph<'a> {
 
 impl<'a> Context<'a> {
     pub(super) fn routes(&self, r: &mut Report) -> Check {
+        let lookup = OutputLookup::new(self.project, &self.ports, self.caps);
         let mut graph = Graph::default();
         graph.node(Node::Master, || "master".into());
         for bus in &self.project.buses {
@@ -180,7 +182,7 @@ impl<'a> Context<'a> {
             let mut unnamed = HashSet::new();
             for route in routes {
                 let at = site.at(tokens.next().and_then(|t| r.token(t)));
-                let (to, aux) = match self.destination(route, &graph) {
+                let (to, aux) = match self.destination(route, &graph, &lookup) {
                     Ok(dest) => dest,
                     Err(issue) => {
                         r.issue(at, *issue)?;
@@ -222,68 +224,63 @@ impl<'a> Context<'a> {
         let port = self.output(p.id, selector).ok()?;
         graph.ids.get(&Node::Output(d.id, port)).copied()
     }
-    fn destination(&self, route: &Route, graph: &Graph) -> Result<Endpoint, Box<F>> {
+    fn destination(
+        &self,
+        route: &Route,
+        graph: &Graph,
+        lookup: &OutputLookup,
+    ) -> Result<Endpoint, Box<F>> {
         let bad = || {
             Box::new(F::UnknownRoute {
                 destination: route.destination.clone(),
             })
         };
-        let scoped = if let Some(RouteScope::Placement(n)) = &route.scope {
-            Some(*self.placements.get(n.as_str()).ok_or_else(bad)?)
-        } else {
-            None
-        };
+        let scoped = matches!(route.scope, Some(RouteScope::Placement(_)));
         match &route.destination {
-            RouteDestination::Master if scoped.is_none() => Ok((graph.ids[&Node::Master], None)),
-            RouteDestination::Bus(name) if scoped.is_none() => {
-                let b = self.buses.get(name.as_str()).ok_or_else(bad)?;
-                Ok((graph.ids[&Node::Bus(b.id)], None))
+            RouteDestination::Master if !scoped => Ok((graph.ids[&Node::Master], None)),
+            RouteDestination::Bus(name) if !scoped => {
+                let bus = self.buses.get(name.as_str()).ok_or_else(bad)?;
+                Ok((graph.ids[&Node::Bus(bus.id)], None))
             }
             RouteDestination::Sidechain {
                 owner,
                 effect,
                 input,
             } => {
-                let (node, chain) = match owner {
-                    SidechainOwner::Bus(b) => {
-                        let b = self.buses.get(b.as_str()).ok_or_else(bad)?;
-                        (graph.ids[&Node::Bus(b.id)], b.effects.as_slice())
-                    }
-                    SidechainOwner::Clip {
-                        clip,
-                        instrument,
-                        output,
-                    } => {
-                        if let Some(p) = scoped {
-                            let name = match &p.content {
-                                PlacedContent::Inline(c) => &c.name,
-                                PlacedContent::Shared(s) => &s.name,
-                            };
-                            if name != clip {
-                                return Err(bad());
-                            }
-                        }
-                        let node = self
-                            .output_node(graph, clip, instrument, output)
-                            .ok_or_else(bad)?;
-                        let p = self.instrument_preset(clip, instrument).ok_or_else(bad)?;
-                        let port = self.output(p.id, output).map_err(|_| bad())?;
-                        (node, self.chain(p, &port).ok_or_else(bad)?)
-                    }
-                };
-                let (_, fx) = targets::effect(chain, effect).ok_or_else(bad)?;
-                let available = crate::validator::sidechain_inputs(&fx.device)
-                    .map(|n| n as u32)
-                    .or_else(|| self.caps.sidechain_inputs.get(&fx.id).copied());
-                if let Some(count) = available
-                    && (*input == 0 || *input > count)
+                if let Some(RouteScope::Placement(name)) = route.scope.as_ref()
+                    && !self.placements.contains_key(name.as_str())
                 {
-                    return Err(Box::new(F::SidechainInput {
-                        destination: route.destination.clone(),
-                        available: count,
-                    }));
+                    return Err(bad());
                 }
-                Ok((node, Some((fx.id, *input))))
+                let receivers = lookup
+                    .detectors(DetectorRequest {
+                        owner,
+                        effect,
+                        input: *input,
+                        scope: route.scope.as_ref(),
+                        layout: route.layout.as_deref(),
+                        expansion: ReceiverExpansion::Structural,
+                    })
+                    .map_err(|issue| match issue {
+                        RouteIssue::SidechainInput { available } => Box::new(F::SidechainInput {
+                            destination: route.destination.clone(),
+                            available,
+                        }),
+                        _ => bad(),
+                    })?;
+                let (node, effect) = match receivers.first().ok_or_else(bad)? {
+                    DetectorReceiver::Bus { bus, effect, .. } => (Node::Bus(*bus), *effect),
+                    DetectorReceiver::Clip {
+                        instrument,
+                        port,
+                        effect,
+                        ..
+                    } => (Node::Output(*instrument, port.canonical()), *effect),
+                };
+                Ok((
+                    *graph.ids.get(&node).ok_or_else(bad)?,
+                    Some((effect, *input)),
+                ))
             }
             _ => Err(bad()),
         }

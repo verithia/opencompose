@@ -19,7 +19,7 @@ fn windows_intersect_crossing_notes_and_shorten_only_the_final_pass() {
         "[2 - 6], offset: 4q, loop: 9q",
     );
     let plan = doc.schedule().unwrap();
-    let events = &plan.instances["clip.a.x"].events;
+    let events = &plan.instances.values().next().unwrap().events;
     assert_eq!(
         events
             .iter()
@@ -31,7 +31,7 @@ fn windows_intersect_crossing_notes_and_shorten_only_the_final_pass() {
     for (total, n) in [(1, 1), (4, 1), (8, 2)] {
         let doc = fixture("C4 w", &format!("[0 - 4], loop: {total}q"));
         let plan = doc.schedule().unwrap();
-        let events = &plan.instances["clip.a.x"].events;
+        let events = &plan.instances.values().next().unwrap().events;
         assert_eq!(events.len(), n);
         assert_eq!(events.last().unwrap().end, Some(q(total)));
     }
@@ -80,7 +80,7 @@ fn equal_time_order_channels_and_bend_domains_survive_preparation() {
         "[0 - 4]",
     );
     let plan = doc.schedule().unwrap();
-    let e = &plan.instances["clip.a.x"].events;
+    let e = &plan.instances.values().next().unwrap().events;
     assert_eq!(
         e.iter().map(|s| s.channel).collect::<Vec<_>>(),
         [1, 1, 16, 1, 1, 1, 8]
@@ -128,7 +128,7 @@ fn expansion_bounds_reject_short_huge_repeats() {
 fn a_virtual_origin_can_precede_the_project() {
     let doc = fixture("@1 D4 h", "[0 - 2], offset: 1s");
     let plan = doc.schedule().unwrap();
-    let e = &plan.instances["clip.a.x"].events[0];
+    let e = &plan.instances.values().next().unwrap().events[0];
     assert_eq!((e.start, e.end), (q(0), Some(q(1))));
 }
 #[test]
@@ -139,7 +139,14 @@ fn omitted_pedal_history_cannot_turn_into_a_plain_note() {
             "[0 - 2], offset: 2q",
         );
         assert_eq!(
-            doc.schedule().unwrap().instances["clip.a.x"].events.len(),
+            doc.schedule()
+                .unwrap()
+                .instances
+                .values()
+                .next()
+                .unwrap()
+                .events
+                .len(),
             1
         );
         if pedal == 64 {
@@ -176,6 +183,27 @@ fn sustain_edges(doc: &Project) -> Vec<(f64, u8, u8)> {
                 e.resolved_channel(track.channel),
                 e.kind.binary_sustain().unwrap(),
             )
+        })
+        .collect()
+}
+
+fn sustain_streams(doc: &Project) -> Vec<Vec<(f64, u8, u8)>> {
+    let score = doc.lower().unwrap();
+    score
+        .tracks
+        .iter()
+        .map(|track| {
+            track.phrases[0]
+                .controllers
+                .iter()
+                .map(|e| {
+                    (
+                        e.start_beat,
+                        e.resolved_channel(track.channel),
+                        e.kind.binary_sustain().unwrap(),
+                    )
+                })
+                .collect()
         })
         .collect()
 }
@@ -260,36 +288,61 @@ fn linked_sampler_chases_each_placement_without_reusing_a_public_channel_overrid
     };
     let doc = song("[8 - 10], offset: 1q");
     let source = serialize_checked(&doc).unwrap();
-    let expected = [
-        (0.0, 1, 127),
-        (3.0, 16, 127),
-        (4.0, 1, 127),
-        (4.0, 16, 0),
-        (6.0, 1, 0),
-        (8.0, 1, 127),
-        (10.0, 1, 0),
-    ];
-    assert_eq!(sustain_edges(&doc), expected);
-    assert_eq!(sustain_edges(&parse(&source).unwrap()), expected);
+    let later = doc.tracks[0].placements[0].id;
+    let earlier = doc.tracks[1].placements[0].id;
     let score = doc.lower().unwrap();
-    assert_eq!(score.tracks[0].channel, Some(16));
+    let track = |placement| {
+        let name = performance_key("a", "x", placement);
+        score
+            .tracks
+            .iter()
+            .find(|track| track.name == name)
+            .unwrap()
+    };
+    let edges = |placement| -> Vec<(f64, u8, u8)> {
+        let track = track(placement);
+        track.phrases[0]
+            .controllers
+            .iter()
+            .map(|e| {
+                (
+                    e.start_beat,
+                    e.resolved_channel(track.channel),
+                    e.kind.binary_sustain().unwrap(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(edges(later), [(8.0, 1, 127), (10.0, 1, 0)]);
     assert_eq!(
-        score.tracks[0].phrases[0]
+        edges(earlier),
+        [
+            (0.0, 1, 127),
+            (3.0, 16, 127),
+            (4.0, 1, 127),
+            (4.0, 16, 0),
+            (6.0, 1, 0),
+        ]
+    );
+    assert_eq!(
+        sustain_streams(&doc),
+        sustain_streams(&parse(&source).unwrap())
+    );
+    assert_eq!(track(later).channel, Some(16));
+    let channels = |placement| {
+        track(placement).phrases[0]
             .events
             .iter()
             .map(|e| e.channel)
-            .collect::<Vec<_>>(),
-        [Some(1), None, Some(1), None, Some(1), None]
-    );
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(channels(later), [Some(1), None]);
+    assert_eq!(channels(earlier), [Some(1), None, Some(1), None]);
     assert_eq!(serialize_checked(&doc).unwrap(), source);
+    // An overlapping later placement is a separate performance. It no longer
+    // claims the earlier placement's sampler receiver or pedal history.
     for placement in ["[5 - 8]", "[6 - 8]"] {
-        assert!(matches!(
-            song(placement).lower(),
-            Err(LowerError::NotYetPlayable {
-                form: PlaybackGap::ControllerEvent,
-                ..
-            })
-        ));
+        assert!(song(placement).lower().is_ok(), "{placement}");
     }
 }
 
@@ -300,7 +353,6 @@ fn authored_sustain_refuses_unowned_or_unrepresentable_controls() {
         ("@0 cc64 127\n    @3 cc66 127\n    @0 C4 q", "[0 - 2]"),
         ("@0 cc64 127\n    @0 cc64 0\n    @0 C4 q", "[0 - 2]"),
         ("@1 C4 q\n    @1 cc64 127", "[0 - 2]"),
-        ("@0 cc64 127\n    @0 C4 q", "[0 - 2]\n  clip: a [3 - 5]"),
     ] {
         assert!(
             matches!(
@@ -339,7 +391,10 @@ fn hosted_extra_outputs_keep_their_source_and_exclude_implicit_main() {
             .iter()
             .map(|s| (s.owner.as_str(), s.output))
             .collect::<Vec<_>>(),
-        [("clip.a.x", 2), ("clip.a.x", 3)]
+        [
+            (score.tracks[0].name.as_str(), 2),
+            (score.tracks[0].name.as_str(), 3)
+        ]
     );
     assert!(
         score
@@ -579,23 +634,68 @@ fn unresolved_symbols_cannot_become_bound_by_renaming_or_copying() {
 }
 
 #[test]
-fn one_instance_requires_distinct_release_destinations_for_overlapping_keys() {
+fn separate_placements_own_independent_instrument_instances() {
     let doc = fixture("A4 h", "[0 - 2]\n  clip: a [1 - 3]");
-    assert_eq!(doc.schedule().unwrap().instances.len(), 1);
-    assert!(matches!(
-        doc.lower(),
-        Err(LowerError::NotYetPlayable {
-            form: PlaybackGap::OverlappingKey,
-            ..
-        })
-    ));
+    let plan = doc.schedule().unwrap();
+    assert_eq!(plan.instances.len(), 2);
+    let ids: std::collections::BTreeSet<_> = plan.instances.values().map(|i| i.id).collect();
+    assert_eq!(ids.len(), 2);
+    let score = doc.lower().unwrap();
+    assert_eq!(score.tracks.len(), 2);
+    for track in &score.tracks {
+        assert_eq!(track.phrases[0].events.len(), 1);
+        assert!(track.phrases[0].events[0].pitch.checked_to_midi() == Some(69));
+    }
+    // A channel and key pair inside one performance still owns one release
+    // destination; the split above is across performances, not channels.
     let channels = fixture("@0 A4 h ch=1\n    @1 A4 h ch=3", "[0 - 3]");
     assert_eq!(channels.lower().unwrap().tracks.len(), 1);
     let mpe = oc_dsl::ast::MpeConfig {
         lower: Some(oc_dsl::ast::MpeMemberRange { first: 2, last: 3 }),
         ..Default::default()
     };
-    assert_eq!(doc.lower_with_mpe(Some(mpe)).unwrap().tracks.len(), 1);
+    assert_eq!(doc.lower_with_mpe(Some(mpe)).unwrap().tracks.len(), 2);
+}
+
+#[test]
+fn repeated_passes_stay_on_one_performance() {
+    let doc = fixture("C4 q", "[0 - 2], loop: 4q");
+    let plan = doc.schedule().unwrap();
+    assert_eq!(plan.instances.len(), 1);
+    let instance = plan.instances.values().next().unwrap();
+    assert_eq!(instance.events.len(), 2);
+    assert_eq!(
+        instance
+            .events
+            .iter()
+            .map(|event| event.pass)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    let score = doc.lower().unwrap();
+    assert_eq!(score.tracks.len(), 1);
+    assert_eq!(score.presets.len(), 1);
+    assert_eq!(score.tracks[0].phrases[0].events.len(), 2);
+}
+
+#[test]
+fn separate_controlled_placements_keep_independent_sustain_streams() {
+    let doc = fixture("@0 cc64 127\n    @0 C4 q", "[0 - 2]\n  clip: a [3 - 5]");
+    let score = doc.lower().unwrap();
+    assert_eq!(score.tracks.len(), 2);
+    for track in &score.tracks {
+        assert_eq!(track.phrases[0].controllers.len(), 2);
+    }
+    // The refusal remains for a receiver whose controller behavior is not
+    // representable, not because another placement uses the same clip.
+    let hosted = parse("@preset p | source: clap, plugin: \"instrument\"\n@clip a\n  - x | preset: p\n    @0 cc64 127\n    @0 C4 q\n@track t\n  clip: a [0 - 1]\n  clip: a [3 - 4]").unwrap();
+    assert!(matches!(
+        hosted.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::ControllerEvent,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -617,7 +717,10 @@ fn disconnected_voice_keeps_its_schedule_and_automation_but_emits_no_notes() {
     let before = serialize(&doc);
     let score = doc.lower().unwrap();
     let silent = &score.tracks[0];
-    assert_eq!(silent.name, "clip.a.x");
+    assert_eq!(
+        silent.name,
+        performance_key("a", "x", doc.tracks[0].placements[0].id)
+    );
     assert!(silent.phrases[0].events.is_empty());
     assert_eq!(silent.gain_automation.len(), 1);
     assert!(silent.mix.sends.is_empty());
@@ -629,7 +732,14 @@ fn disconnected_voice_keeps_its_schedule_and_automation_but_emits_no_notes() {
     );
     assert_eq!(score.tracks[1].phrases[0].events.len(), 1);
     assert_eq!(
-        doc.schedule().unwrap().instances["clip.a.x"].events.len(),
+        doc.schedule()
+            .unwrap()
+            .instances
+            .values()
+            .next()
+            .unwrap()
+            .events
+            .len(),
         2
     );
     assert_eq!(serialize(&doc), before);
@@ -831,7 +941,7 @@ fn dormant_receivers_still_require_a_valid_slot_and_scope() {
         ("clip(a).x.out(main).fx1.sidechain2", ""),
         (
             "clip(a).x.out(main).fx1.sidechain1",
-            ": {scope: placement(one)}",
+            ": {scope: placement(missing)}",
         ),
     ] {
         let doc=parse(&format!("@preset p | source: builtin, plugin: \"builtin.open_synth\"\n  effects:\n    - compression: ratio=4:1\n@clip a\n  - x | preset: p\n    C4 q\n@bus b | routes: [{target}{scope}]\n@track t\n  clip: a [0 - 1], name: one, mute")).unwrap();
