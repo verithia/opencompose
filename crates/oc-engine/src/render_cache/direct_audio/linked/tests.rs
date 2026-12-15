@@ -174,6 +174,47 @@ fn direct_integer_wav_defers_stale_metadata_lengths_to_the_decoder() {
 }
 
 #[test]
+fn direct_integer_wav_defers_an_inconsistent_byte_rate_to_the_decoder() {
+    let project = project();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tape.wav");
+    integer_wave(&path, RATE, 2, 16, 8000);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[28..32].copy_from_slice(&0_u32.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let media = MediaCache::new(None, 8 << 20, 0);
+    let derived = DerivedCache::new(None, 8 << 20, 0);
+    let clip = project.audio_clip(0).unwrap();
+    let mut full = vec![0.0; 4500 * 2];
+    audio_clip::mix_into_track_with_caches(
+        &MediaCache::new(None, 8 << 20, 0),
+        &derived,
+        &mut full,
+        &project,
+        clip,
+        RATE,
+        Some(root.path()),
+    )
+    .unwrap();
+    let reader = Reader {
+        windows: Default::default(),
+        shared: &Shared::new(1, 0),
+        media: &media,
+        derived: &derived,
+        project: &project,
+        rate: RATE,
+        root: Some(root.path()),
+        cancel: Default::default(),
+    };
+    let start = 4100;
+    let mut output = [0.0; 32];
+    reader.mix(&mut output, start as u64, clip).unwrap();
+    assert!(output.iter().any(|sample| *sample != 0.0));
+    assert_eq!(output, full[start * 2..start * 2 + output.len()]);
+    assert_eq!(media.stats().decoded_frames, 8000);
+}
+
+#[test]
 fn direct_integer_wav_rejects_a_truncation_outside_the_requested_window() {
     let project = project();
     let root = tempfile::tempdir().unwrap();

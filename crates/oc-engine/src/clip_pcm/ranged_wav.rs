@@ -85,11 +85,15 @@ impl RangedWav {
         let stride = u64::from(alignment);
         if alignment != channels * (bits / 8)
             || rate == 0
-            || rate.checked_mul(u32::from(alignment)) != Some(word(&header[28..32]))
             || data_bytes == 0
             || !data_bytes.is_multiple_of(stride)
         {
             return Err("Invalid packed WAV format or frame extent".into());
+        }
+        // The packet decoder accepts an inconsistent average byte rate.
+        // Hound requires the redundant field to match the packed frame rate.
+        if rate.checked_mul(u32::from(alignment)) != Some(word(&header[28..32])) {
+            return Ok(None);
         }
         let frames = data_bytes / stride;
         let limit = crate::audio_clip::MAX_CLIP_SECONDS;

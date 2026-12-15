@@ -80,6 +80,10 @@ earlier media even for a late seek. Cache entries include the opened file’s
 identity and change time so replacing a file with the same length and
 modification time cannot reuse stale samples.
 
+For a cold packed 16-bit or 24-bit PCM WAV, the pass can seek directly to the
+native frames it needs after verifying the full data extent. The ordinary
+decoder handles other layouts and WAV files with a stale average byte rate.
+
 Pan law depends on the width of the summed track. A silent window cannot
 establish mono. When an audible dual-mono window needs evidence from outside
 its bounds, the worker checks the remaining occupied spans in bounded,
