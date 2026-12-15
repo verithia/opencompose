@@ -131,11 +131,13 @@ it("keeps a draft or a same-ID replacement safe from a pending move", async () =
       pointer(placement(4), "down", 0);
       pointer(window, "move", 50);
       expect(root.container.querySelector(".clip-drop")).toBeVisible();
+      expect(store.acceptsTerminalEdit(1)).toBe(false);
       if (replace) await store.initProject();
       else store.editDraft("pending");
       pointer(window, "up", 50);
       store.editDraft(store.dslSource());
       expect(edits()).toEqual([]);
+      expect(store.acceptsTerminalEdit(1)).toBe(true);
     }
   } finally {
     Reflect.deleteProperty(document, "elementFromPoint");
@@ -184,6 +186,23 @@ it("resolves both row and snapped time from release without a final pointermove"
   } finally {
     Reflect.deleteProperty(document, "elementFromPoint");
   }
+});
+
+it.each(["dsl.move", "arrangement.unique"] as const)("protects the %s prompt until canceled or replaced", async name => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  for (const replace of [false, true]) {
+    fireEvent.keyDown(placement(6), { key: "F10", shiftKey: true });
+    fireEvent.click(await screen.findByText(i18n.t(name)));
+    const field = screen.getByRole("textbox");
+    expect(store.acceptsTerminalEdit(1)).toBe(false);
+    fireEvent.input(field, { target: { value: " " } });
+    expect(store.acceptsTerminalEdit(1)).toBe(false);
+    if (replace) await store.initProject();
+    else fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(store.acceptsTerminalEdit(1)).toBe(true);
+  }
+  expect(edits()).toEqual([]);
 });
 
 it("makes only the selected shared placement unique through the domain operation", async () => {
@@ -239,19 +258,38 @@ it("reveals and refocuses a keyboard move beyond the mounted range after commit"
   expect(placement(4)).toHaveFocus();
 });
 
+it("keeps the new document's move protected when the old move returns with the same IDs", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const move = vi.spyOn(store, "movePlacement");
+  const old = await submitMove();
+  snapshot = fixture();
+  await store.initProject();
+  expect(store.acceptsTerminalEdit(1)).toBe(true);
+  invokeMock.mockClear();
+  const current = await submitMove();
+  old.finish();
+  expect(await move.mock.results[0].value).toBe(false);
+  expect(store.acceptsTerminalEdit(1)).toBe(false);
+  current.finish();
+  await waitFor(() => expect(store.acceptsTerminalEdit(2)).toBe(true));
+});
+
 it.each(["toolbar", "other placement", "new document"])("leaves focus with %s during a delayed move", async target => {
   const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
   const move = vi.spyOn(store, "movePlacement");
   const { finish, original } = await submitMove();
+  expect(store.acceptsTerminalEdit(1)).toBe(false);
   const toolbar = root.getByLabelText("Zoom in");
   if (target === "new document") {
     snapshot = fixture();
     await store.initProject();
+    expect(store.acceptsTerminalEdit(1)).toBe(true);
   } else if (target === "toolbar") toolbar.focus();
   else placement(6).focus();
   finish();
   await move.mock.results[0].value;
   expect(store.documentRevision()).toBe(target === "new document" ? 1 : 2);
+  expect(store.acceptsTerminalEdit(store.documentRevision())).toBe(true);
   expect(original.isConnected).toBe(false);
   expect(placement(4)).not.toHaveFocus();
   if (target === "toolbar") expect(toolbar).toHaveFocus();
