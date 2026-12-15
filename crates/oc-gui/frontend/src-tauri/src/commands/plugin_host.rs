@@ -538,11 +538,7 @@ fn instantiate_plugin(plan: &PluginLoadPlan) -> Result<LoadedPlugin, String> {
         plan.sample_rate,
         512,
     )?;
-    let context = oc_host::PluginStateContext::new(
-        oc_host::PluginFormat::Vst3,
-        Some(plugin_info.id.as_str()),
-        &plan.preset_name,
-    );
+    let context = oc_host::PluginStateContext::for_plugin(&plugin_info, &plan.preset_name);
     oc_engine::render_cache::apply_vst3_preset_state_at(
         &mut instance,
         &plan.preset.params,
@@ -1648,6 +1644,10 @@ fn capture_plugin_state_bytes(
                     .plugin
                     .as_deref()
                     .ok_or_else(|| format!("VST3 preset '{preset_name}' has no plugin id"))?;
+                #[cfg(test)]
+                if oc_host::vst3_instance::test_support::fake_plugin_bus_count(selector).is_some() {
+                    return Ok((CapturedPluginStateFormat::Vst3, selector.into(), bytes));
+                }
                 let info = oc_host::resolve_plugin_selector(selector, oc_host::PluginFormat::Vst3)
                     .map_err(|error| error.to_string())?;
                 let loaded_class = oc_host::vst3_class_id_selector(instance.class_info().cid);
@@ -1676,11 +1676,7 @@ fn capture_plugin_state_bytes(
                 sample_rate,
                 512,
             )?;
-            let context = oc_host::PluginStateContext::new(
-                oc_host::PluginFormat::Vst3,
-                Some(info.id.as_str()),
-                preset_name,
-            );
+            let context = oc_host::PluginStateContext::for_plugin(&info, preset_name);
             oc_engine::render_cache::apply_vst3_preset_state_at(
                 &mut instance,
                 &preset.params,
@@ -2024,9 +2020,31 @@ pub(crate) fn apply_plugin_state_value(
             PLUGIN_STATE_INLINE_CEILING
         ));
     }
-    let identity = oc_host::plugin_state_identity(&plan.plugin_id, plan.format);
-    let context =
-        oc_host::PluginStateContext::new(plan.format, Some(identity.as_str()), preset_name);
+    let resolved = if plan.format == oc_host::PluginFormat::Vst3 {
+        #[cfg(test)]
+        let fixture =
+            oc_host::vst3_instance::test_support::fake_plugin_bus_count(&plan.plugin_id).is_some();
+        #[cfg(not(test))]
+        let fixture = false;
+        if fixture {
+            None
+        } else {
+            Some(
+                oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
+    } else {
+        None
+    };
+    let identity = resolved.as_ref().map_or_else(
+        || oc_host::plugin_state_identity(&plan.plugin_id, plan.format),
+        oc_host::persisted_plugin_selector,
+    );
+    let context = resolved.as_ref().map_or_else(
+        || oc_host::PluginStateContext::new(plan.format, Some(&identity), preset_name),
+        |info| oc_host::PluginStateContext::for_plugin(info, preset_name),
+    );
     let payload = oc_host::decode_plugin_state(&encoded, &context)?;
     // Re-wrap so a bare legacy chunk carries this preset's identity.
     let canonical = oc_host::encode_plugin_state(plan.format, &identity, &payload);
@@ -3081,11 +3099,7 @@ fn temporary_vst3_instance(
         plan.sample_rate,
         512,
     )?;
-    let context = oc_host::PluginStateContext::new(
-        oc_host::PluginFormat::Vst3,
-        Some(info.id.as_str()),
-        &plan.preset_name,
-    );
+    let context = oc_host::PluginStateContext::for_plugin(&info, &plan.preset_name);
     oc_engine::render_cache::apply_vst3_preset_state_at(
         &mut instance,
         &plan.preset.params,

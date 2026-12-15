@@ -191,8 +191,7 @@ fn build_request(
         .plugin
         .as_deref()
         .ok_or_else(|| format!("VST3 preset '{}' has no plugin id", preset.name))?;
-    let (path, identity, class_name) =
-        resolve_plugin(plugin_id, &preset.name, state_files.as_deref_mut())?;
+    let info = resolve_plugin(plugin_id, &preset.name, state_files.as_deref_mut())?;
     let assembled = assemble_hosted_parameters(HostedPresetInput {
         definitions,
         preset_name: &preset.name,
@@ -250,8 +249,10 @@ fn build_request(
                 )
             })
             .collect::<Vec<_>>();
-        let context =
-            PluginStateContext::new(PluginFormat::Vst3, Some(identity.as_str()), &preset.name);
+        let context = info.as_ref().map_or_else(
+            || PluginStateContext::new(PluginFormat::Vst3, Some(plugin_id), &preset.name),
+            |info| PluginStateContext::for_plugin(info, &preset.name),
+        );
         materialize_vst3_state(&state_parameters, &context, resource_root, state_files)?
             .map(|bytes| bytes.as_ref().clone())
     };
@@ -269,8 +270,10 @@ fn build_request(
         .collect();
     Ok(Vst3InstrumentRequest {
         plan: Vst3OwnedAuthoredPlan {
-            path,
-            class_name,
+            path: PathBuf::from(info.as_ref().map_or(plugin_id, |info| &info.path)),
+            class_name: info
+                .as_ref()
+                .map(|info| oc_host::vst3_load_selector(info).to_owned()),
             sample_rate,
             max_frames: 512,
             component_state,
@@ -288,19 +291,15 @@ fn resolve_plugin(
     plugin_id: &str,
     preset_name: &str,
     state_files: Option<&mut VstStateFiles>,
-) -> Result<(PathBuf, String, Option<String>), String> {
+) -> Result<Option<oc_host::PluginInfo>, String> {
     #[cfg(any(test, feature = "test-support"))]
     if oc_host::vst3_instance::test_support::fake_plugin_bus_count(plugin_id).is_some() {
-        return Ok((PathBuf::from(plugin_id), plugin_id.to_owned(), None));
+        return Ok(None);
     }
     let info = oc_host::resolve_plugin_selector(plugin_id, PluginFormat::Vst3)
         .map_err(|error| format!("VST3 preset '{preset_name}': {error}"))?;
     if let Some(files) = state_files {
         files.record_device(plugin_id, &info)?;
     }
-    Ok((
-        PathBuf::from(&info.path),
-        oc_host::persisted_plugin_selector(&info),
-        Some(oc_host::vst3_load_selector(&info).to_owned()),
-    ))
+    Ok(Some(info))
 }

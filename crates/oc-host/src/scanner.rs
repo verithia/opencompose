@@ -658,6 +658,23 @@ pub(super) fn resolve_plugin_isolated(
         .or_else(|| resolve_scanned_class(&load_receipts(), query, format))
 }
 
+/// A matching receipt attests the full audio class list for one selected
+/// installation, including siblings that may share its legacy name.
+pub(super) fn verified_vst3_bundle_classes(info: &PluginInfo) -> Vec<PluginInfo> {
+    let receipts = load_receipts();
+    let Some(receipt) = reusable_receipt(&receipts, &info.path, PluginFormat::Vst3) else {
+        return Vec::new();
+    };
+    if !receipt
+        .plugins
+        .iter()
+        .any(|class| crate::plugin_state::same_vst3_class(class, info))
+    {
+        return Vec::new();
+    }
+    receipt.plugins.clone()
+}
+
 fn resolve_scanned_class(
     receipts: &[PluginScanReceipt],
     query: &PluginQuery,
@@ -1253,7 +1270,8 @@ fn receipts_path() -> Option<PathBuf> {
 }
 
 fn read_receipts(path: &Path) -> Vec<PluginScanReceipt> {
-    fs::read(path)
+    const MAX_RECEIPT_FILE_BYTES: usize = 64 * 1024 * 1024;
+    crate::plugin_state_io::read_regular_state_file(path, MAX_RECEIPT_FILE_BYTES)
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_default()

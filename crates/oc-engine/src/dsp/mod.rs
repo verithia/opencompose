@@ -2564,9 +2564,8 @@ fn create_plugin_effect(
             resources,
         );
     }
-    let inputs =
-        plugin_state::prepare(info.format, &info.id, place, authored_params, resource_root)
-            .map_err(PluginEffectError::Refused)?;
+    let inputs = plugin_state::prepare_for_plugin(&info, place, authored_params, resource_root)
+        .map_err(PluginEffectError::Refused)?;
     let state = inputs.state;
     let params = &inputs.controls;
     let sidechain = inputs.sidechain;
