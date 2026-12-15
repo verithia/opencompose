@@ -2741,11 +2741,35 @@ impl ReadoutTable {
         let row_mix = row - row_index as f64;
         let first_row = &self.rows[row_index * TAPS..][..TAPS];
         let second_row = &self.rows[(row_index + 1) * TAPS..][..TAPS];
+        let start = first_sample as isize - self.center as isize;
+        if let Some(second) = second
+            && start >= 0
+            && start as usize + TAPS <= level_len
+        {
+            let start = start as usize;
+            let first = &first[start..start + TAPS];
+            let second = &second[start..start + TAPS];
+            let mut current = [0.0; 4];
+            let mut next = [0.0; 4];
+            // Keep each frame's four accumulation chains while interpolating
+            // the coefficient and loading the tap window in the same loop.
+            for start in (0..TAPS).step_by(4) {
+                for lane in 0..4 {
+                    let index = start + lane;
+                    let coefficient =
+                        first_row[index] + (second_row[index] - first_row[index]) * row_mix;
+                    current[lane] += coefficient * first[index];
+                    next[lane] += coefficient * second[index];
+                }
+            }
+            let current = (current[0] + current[1]) + (current[2] + current[3]);
+            let next = (next[0] + next[1]) + (next[2] + next[3]);
+            return current + (next - current) * frame_mix;
+        }
         let mut coefficients = [0.0; TAPS];
         for (index, coefficient) in coefficients.iter_mut().enumerate() {
             *coefficient = first_row[index] + (second_row[index] - first_row[index]) * row_mix;
         }
-        let start = first_sample as isize - self.center as isize;
         let current = dot_window(&coefficients, start, level_len, first);
         match second {
             Some(second) => {
