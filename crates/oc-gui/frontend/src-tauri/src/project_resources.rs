@@ -412,18 +412,38 @@ impl Collection {
         Ok(true)
     }
 
-    /// True when a declaration's file is on disk where the engine would look.
     fn add_sample_credit(&mut self, audio: &Path, owner: &str) -> Result<(), String> {
-        use crate::samples::local::{PROJECT_DIR, credit_path};
-        if !self.in_place && audio.starts_with(PROJECT_DIR) {
-            let path = credit_path(audio);
-            if self.present(&path) {
-                self.add(&path, owner)?;
+        use crate::samples::{credit, local::PROJECT_DIR};
+        if self.in_place || !audio.starts_with(PROJECT_DIR) {
+            return Ok(());
+        }
+        let path = credit::companion_path(audio);
+        let (Some(bytes), Some(parent), Some(name)) =
+            (self.files.get(audio), path.parent(), path.file_name())
+        else {
+            return Ok(());
+        };
+        if self.files.contains_key(&path) {
+            return Ok(());
+        }
+        let Ok(parent) = self.root.join(parent).canonicalize() else {
+            return Ok(());
+        };
+        if !parent.starts_with(&self.root) {
+            return Ok(());
+        }
+        let _reading = ResourceLocks::read_sample_directory(&parent)
+            .map_err(|_| format!("{owner}: cannot reserve the sample folder for reading"))?;
+        if let Some(credit) = credit::read_for_audio(&parent.join(name), bytes) {
+            if self.files.len() >= MAX_FILES || self.bytes() + credit.len() > MAX_TOTAL_BYTES {
+                return Err("Save As collection exceeds 64MiB/file or 256MiB/project bound".into());
             }
+            self.files.insert(path, credit);
         }
         Ok(())
     }
 
+    /// True when a declaration's file is on disk where the engine would look.
     fn present(&self, path: &Path) -> bool {
         if path.is_absolute() {
             path.is_file()

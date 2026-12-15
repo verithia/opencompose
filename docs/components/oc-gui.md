@@ -133,7 +133,8 @@ so the journal marker and backup still describe the relocated file.
 
 Save As fingerprints the resource targets while preparing the write and checks
 their file identity and change stamps under the publication gate. It checks
-both new and reused files. Rollback preserves reused resources and files
+both new and reused files. Sample credit files must use the managed schema
+and match the digest of the copied audio. Rollback preserves reused resources and files
 updated by another writer.
 
 The Samples panel captures the document base, media directory, track and

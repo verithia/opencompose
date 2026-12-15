@@ -676,6 +676,7 @@ async function addSample(
 ) {
   const capture = beginCleanAuthority();
   const current = captureDecisionBase();
+  const generation = documentIdentity().generation;
   let pending: Promise<api.SampleAddTicket>;
   try {
     pending = prepare(replacementBase(documentRevision()));
@@ -692,8 +693,10 @@ async function addSample(
     try {
       submitted = true;
       const result = await api.finishSampleAdd(ticket, true);
-      if (result.status !== "ok" || !current()) return;
-      if (applyWithUndo(result.snapshot) && panelCurrent()) return result;
+      // A workspace selection can arrive first even when the Add already
+      // committed. Let the snapshot's revision and save epoch order that reply.
+      if (result.status !== "ok" || generation !== documentIdentity().generation) return;
+      if (applyWithUndo(result.snapshot, "placementEdit") && panelCurrent()) return result;
     } finally {
       releaseWrite();
       publish.release();

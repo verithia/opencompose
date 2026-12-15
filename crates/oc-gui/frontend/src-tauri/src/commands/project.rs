@@ -1128,6 +1128,8 @@ pub(crate) struct SaveRequest {
     /// How the project's stores follow the file when the save gives it a new
     /// path. Save As copies; Move Project moves.
     relocation: crate::project_data::Relocation,
+    /// Cross-folder moves keep the full admission base through staging.
+    move_base: Option<super::shared::DocumentBase>,
     /// The relocation captured here, to run after the document lock drops.
     pending: Option<crate::project_data::PendingRelocation>,
     /// SHA-256 of the bytes the save wrote, recorded in the history marker.
@@ -1277,6 +1279,7 @@ fn capture_save(
         revision: inner.revision,
         relocated: false,
         relocation: crate::project_data::Relocation::Copy,
+        move_base: None,
         pending: None,
         file_sha: None,
         target_lock,
@@ -1378,6 +1381,7 @@ pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Optio
 
 fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
     inner.history_move.is_none()
+        && request.move_base.is_none_or(|base| base.matches(inner))
         && inner.revision == request.revision
         && inner.file_path == request.old_path
         && inner.save_epoch == request.save_epoch
@@ -1745,7 +1749,10 @@ pub(crate) fn move_project_at(
     let mut request = {
         let mut inner = state.lock_inner();
         check_move(&inner)?;
-        capture_save(&mut inner, to.clone())?
+        let base = super::shared::DocumentBase::capture(&inner);
+        let mut request = capture_save(&mut inner, to.clone())?;
+        request.move_base = Some(base);
+        request
     };
     request.relocation = crate::project_data::Relocation::Move;
     request.expected_target = Some(crate::project_ownership::FileExpectation::Absent);

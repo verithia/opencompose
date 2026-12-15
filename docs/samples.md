@@ -484,10 +484,11 @@ in a clip or score project. With no track selected, it adds a row named
 or before the playhead on the notated grid and covers the sample's duration.
 A successful Add makes one undo entry and keeps the audio and its
 `.credits.json` companion under `<project>/media/local-samples/`. Save As
-carries both files. The market index belongs to the separate Pull operation.
+carries the credit alongside the audio when their checksums match. The market
+index belongs to the separate Pull operation.
 If you edit, save or switch projects during a download, retry the Add against
-the current project. Finish or cancel any unapplied field before you add;
-an unapplied field entered during the download also cancels placement.
+the current project. Finish or cancel any unapplied field before you add.
+An unapplied field entered during the download also cancels placement.
 A result with no downloadable file shows **Preview only** instead. A licence
 that needs a notice opens the notice first.
 

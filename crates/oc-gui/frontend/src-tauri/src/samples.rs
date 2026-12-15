@@ -32,6 +32,7 @@ use crate::ai::credential_store::{self, KeyringSecrets};
 use crate::state::AppState;
 
 mod breaker;
+pub(crate) mod credit;
 mod cursor;
 pub(crate) mod local;
 mod merge;

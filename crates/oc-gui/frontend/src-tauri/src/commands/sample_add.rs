@@ -20,6 +20,7 @@ use super::sample_market::{
     unique_name,
 };
 use super::shared::{DocumentBase, ProjectSnapshot, project_root, resync_with_undo, snapshot};
+use crate::samples::credit;
 use crate::samples::local::{self, LocalSampleError, LocalSampleRefusal, ProjectCopy};
 use crate::state::{
     AppState, AppStateInner, UndoEdit, UndoScope,
@@ -316,22 +317,12 @@ impl Input {
         match self {
             Self::Local(path) => Ok(local::copy_into_project(path, root)?),
             Self::Market { receipt, .. } => {
-                let credit = serde_json::to_vec_pretty(&json!({
-                    "schema": "opencompose.clip-sample.v1",
-                    "id": receipt.id,
-                    "provider": receipt.provider,
-                    "name": receipt.name,
-                    "license": receipt.license,
-                    "attribution": receipt.attribution,
-                    "source_url": receipt.source_url,
-                    "quality": receipt.quality,
-                    "licence_accepted": receipt.licence_accepted,
-                    "sha256": receipt.sha256,
-                }))
-                .map_err(|error| error.to_string())?;
-                let copy = local::copy_with_credit(Path::new(&receipt.path), root, Some(&credit))?;
+                let credit_bytes = credit::encode(receipt)?;
+                let copy =
+                    local::copy_with_credit(Path::new(&receipt.path), root, Some(&credit_bytes))?;
                 let fingerprint = copy.fingerprint();
-                if fingerprint.length != receipt.bytes || fingerprint.hex_digest() != receipt.sha256
+                if fingerprint.length != receipt.bytes
+                    || !credit::matches_audio(&credit_bytes, fingerprint)
                 {
                     return Err("The downloaded sample changed before it could be placed."
                         .to_owned()

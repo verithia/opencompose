@@ -15,6 +15,7 @@ import {
 } from "solid-js";
 import { AudioClipPlaybackTab } from "./AudioClipPlaybackTab";
 import { Portal } from "solid-js/web";
+import { holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
 import { gainEnvelopeWindow, type GainEnvelopeTab } from "../stores/gainEnvelopeWindow";
 import { openContextMenu } from "./ContextMenu";
 import { store } from "../stores/project";
@@ -92,22 +93,44 @@ function ParamSlider(props: {
 }
 
 function BasicTab(props: { clip: AudioClip; seconds: number }) {
-  const [start, setStart] = createSignal("0");
-  const [nudge, setNudge] = createSignal("1");
+  const [startDraft, setStartDraft] = createSignal<string>();
+  const [nudgeDraft, setNudgeDraft] = createSignal<string>();
+  const [nudgeStep, setNudgeStep] = createSignal("1");
   const [placing, setPlacing] = createSignal(false);
-  createEffect(() => setStart(String(Number(audioClipBounds(
+  useDocumentDraft(startDraft);
+  useDocumentDraft(nudgeDraft);
+  const savedStart = () => String(Number(audioClipBounds(
     projectClock(store.project.properties), props.clip,
-  ).startSeconds.toFixed(6)))));
+  ).startSeconds.toFixed(6)));
+  const start = () => startDraft() ?? savedStart();
+  const nudge = () => nudgeDraft() ?? nudgeStep();
+  const blocked = () => placing() || store.documentDecisionActive() || store.documentLoadPending;
   const validStart = () => start().trim() !== "" && Number.isFinite(Number(start())) && Number(start()) >= 0;
   const validNudge = () => nudge().trim() !== "" && Number.isFinite(Number(nudge())) && Number(nudge()) > 0;
   const place = async (placement: { start_seconds?: number; nudge_ms?: number }) => {
     const index = gainEnvelopeWindow.state()?.clipIndex;
-    if (index === undefined || placing()) return;
+    if (index === undefined || blocked()) return;
+    const generation = store.documentIdentity().generation;
+    const current = () => generation === store.documentIdentity().generation;
+    const revision = store.projectRevision;
+    const release = holdDocumentWrite(current);
     setPlacing(true);
     try {
-      await withUndoGesture("project", () => store.setAudioClipPlacement(index, placement));
+      const applied = await withUndoGesture("project", () =>
+        current() && gainEnvelopeWindow.state()?.clipIndex === index
+          ? store.setAudioClipPlacement(index, placement, revision)
+          : Promise.resolve(false),
+      );
+      if (applied && current()) {
+        if (placement.start_seconds !== undefined) setStartDraft(undefined);
+        else {
+          setNudgeStep(nudge());
+          setNudgeDraft(undefined);
+        }
+      }
     } finally {
       setPlacing(false);
+      release();
     }
   };
   const apply = (values: {
@@ -127,21 +150,21 @@ function BasicTab(props: { clip: AudioClip; seconds: number }) {
         <label>
           {i18n.t("clipPlacement.startSeconds")}
           <input type="number" min="0" step="0.001" value={start()}
-            onInput={(event) => setStart(event.currentTarget.value)} disabled={placing()} />
+            onInput={(event) => setStartDraft(event.currentTarget.value === savedStart() ? undefined : event.currentTarget.value)} disabled={blocked()} />
         </label>
-        <button type="button" class="gain-env-add" disabled={placing() || !validStart()} onClick={() => void place({ start_seconds: Number(start()) })}>
+        <button type="button" class="gain-env-add" disabled={blocked() || !validStart()} onClick={() => void place({ start_seconds: Number(start()) })}>
           {i18n.t("clipPlacement.applyStart")}
         </button>
         <label>
           {i18n.t("clipPlacement.nudgeMs")}
           <input type="number" min="0.001" step="0.1" value={nudge()}
-            onInput={(event) => setNudge(event.currentTarget.value)} disabled={placing()} />
+            onInput={(event) => setNudgeDraft(event.currentTarget.value === nudgeStep() ? undefined : event.currentTarget.value)} disabled={blocked()} />
         </label>
         <div class="gain-env-placement-actions">
-          <button type="button" class="gain-env-add" disabled={placing() || !validNudge()} onClick={() => void place({ nudge_ms: -Number(nudge()) })}>
+          <button type="button" class="gain-env-add" disabled={blocked() || !validNudge()} onClick={() => void place({ nudge_ms: -Number(nudge()) })}>
             {i18n.t("clipPlacement.earlier")}
           </button>
-          <button type="button" class="gain-env-add" disabled={placing() || !validNudge()} onClick={() => void place({ nudge_ms: Number(nudge()) })}>
+          <button type="button" class="gain-env-add" disabled={blocked() || !validNudge()} onClick={() => void place({ nudge_ms: Number(nudge()) })}>
             {i18n.t("clipPlacement.later")}
           </button>
         </div>

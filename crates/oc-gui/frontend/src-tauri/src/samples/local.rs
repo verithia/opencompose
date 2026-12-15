@@ -526,12 +526,6 @@ impl ProjectCredit {
     }
 }
 
-pub(crate) fn credit_path(audio: &Path) -> PathBuf {
-    let mut path = audio.as_os_str().to_owned();
-    path.push(".credits.json");
-    path.into()
-}
-
 pub(crate) struct AcceptedMedia<'a>(&'a ProjectCopy);
 
 impl AcceptedMedia<'_> {
@@ -688,17 +682,7 @@ pub(crate) fn copy_with_credit(
     project_root: &Path,
     credit: Option<&[u8]>,
 ) -> Result<ProjectCopy, LocalSampleError> {
-    const MAX_CREDIT_BYTES: usize = 64 * 1024;
-    let credit_evidence = credit
-        .map(|bytes| {
-            if bytes.len() > MAX_CREDIT_BYTES {
-                return Err(LocalSampleError::failed(
-                    "The sample credit exceeds the size limit.",
-                ));
-            }
-            Ok(FileFingerprint::of_bytes(None, bytes))
-        })
-        .transpose()?;
+    let credit_evidence = credit.map(|bytes| FileFingerprint::of_bytes(None, bytes));
     let source_error = LocalSampleError::source;
     let target_error = LocalSampleError::destination;
     let mut input = open_regular_no_follow(source).map_err(source_error)?;
@@ -770,7 +754,7 @@ pub(crate) fn copy_with_credit(
             format!("{stem}-{index}.{extension}")
         };
         let target = canonical_directory.join(&name);
-        let companion = credit_path(&target);
+        let companion = super::credit::companion_path(&target);
         match target.symlink_metadata() {
             Ok(metadata) if metadata.is_file() && metadata.len() == bytes => {
                 comparison_budget = comparison_budget.checked_sub(bytes).ok_or_else(|| {

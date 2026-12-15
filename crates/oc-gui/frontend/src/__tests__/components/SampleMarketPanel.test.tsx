@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, waitFor, within } from "@solidjs/testing-library";
 import { invokeMock, makeSnapshot, makeTrack, TRANSPORT_PLAYING, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
+import { workspaceStore } from "../../stores/workspace";
 import { preferencesUi } from "../../stores/preferencesUi";
 import { SampleMarketPanel } from "../../components/SampleMarketPanel";
 import { ContextMenuLayer } from "../../components/ContextMenu";
@@ -649,6 +650,62 @@ describe("SampleMarketPanel", () => {
     );
     await waitFor(() => expect(store.project.tracks.length).toBe(1));
     expect(getByText("Added to Samples")).toBeInTheDocument();
+  });
+
+  it("applies a committed Add after the workspace reply and adds again to the selected authored track", async () => {
+    const backend = invokeMock.getMockImplementation()!;
+    const fixture = (count: number, workspace_epoch: number) => {
+      const placements = Array.from({ length: count }, (_, i) => ({
+        id: 10 + i,
+        pass: { start: { bar: 1 + i, beat: 1, subdivision: 0 }, end: { bar: 2 + i, beat: 1, subdivision: 0 } },
+        content: { Inline: { id: 50 + i, name: "Snare", content: { Sample: { sample: "snare.wav" } } } },
+      }));
+      return { ...makeSnapshot(), file_path: "/songs/song.ocp", document_start: 1,
+        save_epoch: 0, workspace_epoch, revision: count, content_epoch: count, dsl_source: "source " + count,
+        authored: { project: { tracks: [{ id: 9, name: "Percussion", placements }], buses: [] }, playback_gap: null } };
+    };
+    let reply!: () => void;
+    let published = 0;
+    invokeMock.mockImplementation((command, args) => {
+      if (command === "get_project") return Promise.resolve(fixture(1, 1));
+      if (command === "workspace_open") return Promise.resolve({ path: "/new-workspace", detached: false, selection_epoch: 2 });
+      if (command === "workspaces_list") return Promise.resolve([]);
+      if (command === "sample_add_finish") {
+        if (++published === 1) {
+          return new Promise(resolve => {
+            reply = () => resolve({ status: "ok", track: "Percussion", snapshot: fixture(2, 1) });
+          });
+        }
+        return Promise.resolve({ status: "ok", track: "Percussion", snapshot: fixture(3, 2) });
+      }
+      return backend(command, args);
+    });
+    workspaceStore.reset();
+    try {
+      await store.initProject();
+      const { container, getByText } = render(() => <SampleMarketPanel />);
+      await ready(container);
+      await search(container);
+      const add = within(getByText("Snare hit 01").closest(".sample-market-row")!).getByRole("button", { name: "Add to project" });
+      expect(store.selectedPlacementId()).toBe(10);
+      fireEvent.click(add);
+      await waitFor(() => expect(reply).toBeDefined());
+      expect(await workspaceStore.open("/new-workspace")).toBe(true);
+      reply();
+      await waitFor(() => expect(store.documentRevision()).toBe(2));
+      expect(store.selectedPlacementId()).toBe(10);
+      fireEvent.click(add);
+      await waitFor(() => expect(store.documentRevision()).toBe(3));
+
+      const requests = invokeMock.mock.calls.filter(([command]) => command === "sample_market_add");
+      expect(requests.map(([, args]) => args)).toMatchObject([
+        { track: "Percussion", base: { workspace_epoch: 1 } },
+        { track: "Percussion", base: { workspace_epoch: 2 } },
+      ]);
+      expect(store.authored()!.project.tracks.map(track => track.name)).toEqual(["Percussion"]);
+    } finally {
+      workspaceStore.reset();
+    }
   });
 
   it("refuses Add before preparing a source when a draft is live", async () => {

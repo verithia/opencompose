@@ -126,7 +126,7 @@ fn market_add_checks_licence_then_keeps_one_credit_pair_without_an_index() {
     let added = prepare(&state, None, None, || download(true)).unwrap();
     let result = complete(&state, &added).unwrap();
     let file = PathBuf::from(result["receipt"]["path"].as_str().unwrap());
-    let credit = local::credit_path(&file);
+    let credit = credit::companion_path(&file);
     let document: Value = serde_json::from_slice(&std::fs::read(&credit).unwrap()).unwrap();
     assert_eq!(document["attribution"], "Snare credit");
     assert_eq!(document["licence_accepted"], true);
@@ -149,6 +149,65 @@ fn market_add_checks_licence_then_keeps_one_credit_pair_without_an_index() {
         .unwrap(),
         std::fs::read(credit).unwrap()
     );
+}
+
+#[test]
+fn save_as_ignores_stale_and_unrelated_sample_credit() {
+    let original = tempfile::tempdir().unwrap();
+    let state = authored_state(
+        &original.path().join("song.ocp"),
+        "@project\n  tempo: 120\n",
+    );
+    let item = market_item("commons");
+    let fetch = Audio(wave());
+    let staged = prepare(&state, None, None, || {
+        crate::commands::sample_market::stage_download(&item, &fetch, true, None)
+    })
+    .unwrap();
+    let result = complete(&state, &staged).unwrap();
+    let file = PathBuf::from(result["receipt"]["path"].as_str().unwrap());
+    let credit_path = credit::companion_path(&file);
+    let valid: Value = serde_json::from_slice(&std::fs::read(&credit_path).unwrap()).unwrap();
+    let source = state.lock_inner().dsl_source.clone();
+    let project = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    let original_audio = std::fs::read(&file).unwrap();
+    for foreign_schema in [false, true] {
+        let destination = tempfile::tempdir().unwrap();
+        let mut sidecar = valid.clone();
+        let mut audio = original_audio.clone();
+        if foreign_schema {
+            sidecar["schema"] = json!("foreign metadata");
+        } else {
+            *audio.last_mut().unwrap() ^= 1;
+        }
+        let bytes = serde_json::to_vec(&sidecar).unwrap();
+        std::fs::write(&file, &audio).unwrap();
+        std::fs::write(&credit_path, &bytes).unwrap();
+        crate::project_resources::save_clips(
+            &project,
+            &source,
+            Some(&original.path().join("song.ocp")),
+            &destination.path().join("saved.ocp"),
+        )
+        .unwrap();
+        let copied_audio = destination
+            .path()
+            .join(file.strip_prefix(original.path()).unwrap());
+        assert_eq!(std::fs::read(copied_audio).unwrap(), audio);
+        assert!(
+            !destination
+                .path()
+                .join(credit_path.strip_prefix(original.path()).unwrap())
+                .exists()
+        );
+        assert_eq!(std::fs::read(&credit_path).unwrap(), bytes);
+    }
 }
 
 #[test]
