@@ -83,6 +83,14 @@ An AudioUnit construction attempt can register global destructors even when
 it fails. The hosting process registers an exit guard after the attempt so
 the guard runs before those destructors on framework exit.
 
+## VST2 prepared processing
+
+Block preparation initializes the input and output planes to the supported
+frame capacity. The process call borrows transport and auxiliary audio,
+clears disconnected inputs and the active output span, then publishes PCM
+when the callback completes with the same admitted topology. A disconnected
+sidechain receives silence even when it supplied audio to the preceding block.
+
 ## Key types
 
 | Type | Role |
