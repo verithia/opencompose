@@ -502,10 +502,7 @@ pub struct PluginScan {
 
 /// Scan metadata and isolated helpers from a single root observation.
 pub fn scan_observed_plugins(mut roots: Vec<RootObservation>, force: bool) -> PluginScan {
-    use std::{
-        collections::HashMap,
-        path::{Path, PathBuf},
-    };
+    use std::collections::HashMap;
     let mut plugins = builtin::builtin_plugin_list();
     let mut report = scanner::ScanReport::default();
     if discover_external_plugins() {
@@ -516,7 +513,7 @@ pub fn scan_observed_plugins(mut roots: Vec<RootObservation>, force: bool) -> Pl
         let files = roots
             .iter()
             .flat_map(|root| &root.bundles)
-            .map(|bundle| (PathBuf::from(&bundle.path), bundle.format))
+            .map(|bundle| (bundle.path().to_owned(), bundle.format))
             .collect();
         let (external, isolated_report, native_outcomes) =
             scanner::scan_observed_files(files, force);
@@ -528,7 +525,7 @@ pub fn scan_observed_plugins(mut roots: Vec<RootObservation>, force: bool) -> Pl
                 bundle.outcome = *outcome;
                 continue;
             }
-            let path = Path::new(&bundle.path);
+            let path = bundle.path();
             bundle.outcome = *metadata_outcomes
                 .entry((bundle.path.clone(), bundle.format))
                 .or_insert_with(|| {
@@ -604,17 +601,18 @@ pub fn discover_plugin_files() -> Vec<(std::path::PathBuf, PluginFormat)> {
 }
 
 pub fn discover_plugin_files_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, PluginFormat)> {
-    discovery_files(&[PluginFolder {
-        path: display_path(dir),
-        origin: FolderOrigin::User,
-    }])
+    scan_roots::walk_plugin_root(dir, FolderOrigin::User, &mut DirectDirectoryAccess)
+        .bundles
+        .into_iter()
+        .map(|bundle| (bundle.path().to_owned(), bundle.format))
+        .collect()
 }
 
 fn discovery_files(roots: &[PluginFolder]) -> Vec<(std::path::PathBuf, PluginFormat)> {
     walk_plugin_roots(roots, &mut DirectDirectoryAccess)
         .into_iter()
         .flat_map(|root| root.bundles)
-        .map(|bundle| (std::path::PathBuf::from(bundle.path), bundle.format))
+        .map(|bundle| (bundle.path().to_owned(), bundle.format))
         .collect()
 }
 

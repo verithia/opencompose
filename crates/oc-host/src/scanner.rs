@@ -309,8 +309,13 @@ fn select_plugin(
         .plugins
         .iter()
         .filter(|info| info.format == format && info.path == path);
-    // An exact class ID or name takes precedence over a normalized sibling.
-    if let Some(info) = resolution::resolve_candidates(candidates.clone(), query) {
+    // Exact class aliases remain ambiguous even if they also name the bundle.
+    let matched = if format == PluginFormat::Vst3 {
+        resolution::resolve_vst3(candidates.clone(), query).ok()?
+    } else {
+        resolution::resolve_candidates(candidates.clone(), query)
+    };
+    if let Some(info) = matched {
         return Some(info.clone());
     }
     // A path or bundle id identifies the bundle; pick its default class.

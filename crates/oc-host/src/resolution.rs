@@ -397,6 +397,30 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_names_and_installations_require_an_explicit_class_choice() {
+        let desc = |path: &str, cid| {
+            let mut entry = crate::builtin::builtin_plugin_list().remove(0);
+            entry.format = PluginFormat::Vst3;
+            entry.id = crate::vst3_class_id_selector([cid; 16]);
+            entry.name = "Shared Name".into();
+            entry.path = path.into();
+            entry
+        };
+        let first = desc("/one/Keys.vst3", 1);
+        let second = desc("/two/Keys.vst3", 2);
+        let duplicate = desc("/three/Keys.vst3", 1);
+        let mut entries = [first.clone(), second.clone(), duplicate];
+        crate::plugin_identity::qualify_vst3_installations(&mut entries);
+        let resolve =
+            |selector| resolve_vst3(entries.iter(), &PluginQuery::parse(selector).unwrap());
+        for selector in ["Shared Name", "vst3:shared_name", first.id.as_str()] {
+            assert!(resolve(selector).is_err(), "{selector}");
+        }
+        assert_eq!(resolve(&second.id).unwrap().unwrap().path, second.path);
+        assert_eq!(resolve(&entries[0].id).unwrap().unwrap().path, first.path);
+    }
+
+    #[test]
     fn resolves_id_name_path_and_basename_forms() {
         let plugins = vec![
             halcyon("/plugins/Halcyon2.vst3"),

@@ -704,7 +704,9 @@ After closing the picker with Escape, press **Tab** again to leave the block.
 - **Create from…** adds an Instrument Preset and its first instrument together.
   Choose OpenSynth, a seven-pad synthesized drum kit, a program in the current
   SoundFont or an installed instrument plugin's initial sound. The plugin list
-  uses the published inventory. Actual playback still requires the plugin to load.
+  uses the published inventory. If some folders could not be read, the picker
+  shows the available plugins and keeps built-in sources selectable. If the list
+  changes while you choose, it refreshes without clearing your search.
 - **Reuse…** adds an instrument that shares a preset and its effects with other
   users of that preset in this project. The picker shows the project name.
 

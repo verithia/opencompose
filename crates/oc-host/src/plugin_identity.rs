@@ -92,7 +92,7 @@ pub fn bundle_key(path: &Path) -> String {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(b"opencompose.plugin.bundle.v1\0");
-    hasher.update(canonical.to_string_lossy().as_bytes());
+    hasher.update(canonical.as_os_str().as_encoded_bytes());
     hex(hasher.finalize().as_slice()).to_lowercase()
 }
 
@@ -146,6 +146,8 @@ pub struct PluginBinaryIdentity {
     pub bytes: u64,
     pub modified_nanos: Option<u64>,
     pub digest: [u8; 32],
+    #[cfg(unix)]
+    file_identity: (u64, u64, i64, i64),
 }
 
 const MAX_HASH_BYTES: u64 = 1024 * 1024 * 1024;
@@ -181,8 +183,7 @@ pub fn plugin_binary_identity_path(bundle: &Path) -> Option<PluginBinaryIdentity
         bytes += read as u64;
         hasher.update(&buffer[..read]);
     }
-    if bytes != metadata.len() || file.metadata().ok()?.modified().ok() != metadata.modified().ok()
-    {
+    if bytes != metadata.len() {
         return None;
     }
     let stamp = PluginBinaryIdentity {
@@ -190,8 +191,11 @@ pub fn plugin_binary_identity_path(bundle: &Path) -> Option<PluginBinaryIdentity
         bytes,
         modified_nanos: modified_nanos(&metadata),
         digest: hasher.finalize().into(),
+        #[cfg(unix)]
+        file_identity: unix_file_identity(&metadata),
     };
-    stamp.metadata_matches(&binary).then_some(stamp)
+    (stamp.matches_metadata(&file.metadata().ok()?) && stamp.metadata_matches(&binary))
+        .then_some(stamp)
 }
 
 fn modified_nanos(metadata: &std::fs::Metadata) -> Option<u64> {
@@ -202,14 +206,31 @@ fn modified_nanos(metadata: &std::fs::Metadata) -> Option<u64> {
         .map(|duration| duration.as_nanos() as u64)
 }
 
+#[cfg(unix)]
+fn unix_file_identity(metadata: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
+
 impl PluginBinaryIdentity {
+    fn matches_metadata(&self, metadata: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        if unix_file_identity(metadata) != self.file_identity {
+            return false;
+        }
+        metadata.is_file()
+            && metadata.len() == self.bytes
+            && modified_nanos(metadata) == self.modified_nanos
+    }
+
     pub fn metadata_matches(&self, binary: &Path) -> bool {
         binary.as_os_str() == self.path.as_str()
-            && std::fs::metadata(binary).is_ok_and(|metadata| {
-                metadata.is_file()
-                    && metadata.len() == self.bytes
-                    && modified_nanos(&metadata) == self.modified_nanos
-            })
+            && std::fs::metadata(binary).is_ok_and(|metadata| self.matches_metadata(&metadata))
     }
 }
 

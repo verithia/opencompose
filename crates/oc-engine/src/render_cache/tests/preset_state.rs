@@ -651,3 +651,34 @@ fn vst_instrument_state_rejects_changed_bytes_between_probe_and_source() {
         b"other"
     );
 }
+
+#[test]
+fn replaced_vst3_executable_invalidates_retained_device_state() {
+    let root = oc_test_support::temp_dir("render_cache", "vst3_executable");
+    let path = root.join("Fixture.vst3");
+    std::fs::write(&path, b"first build").unwrap();
+    let mut info = oc_host::builtin::builtin_plugin_list().remove(0);
+    info.format = PluginFormat::Vst3;
+    info.id = oc_host::vst3_class_id_selector([7; 16]);
+    info.path = path.display().to_string();
+    let mut stamps = VstStateFiles::default();
+    stamps.record_device(&info.id, &info).unwrap();
+    assert!(stamps.current(None));
+    #[cfg(unix)]
+    {
+        let original_time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let replacement = root.join("Replacement.vst3");
+        std::fs::write(&replacement, b"other build").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original_time))
+            .unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&path, b"replacement build").unwrap();
+    assert!(!stamps.current(None));
+    assert!(stamps.record_device(&info.id, &info).is_err());
+}

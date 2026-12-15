@@ -399,18 +399,19 @@ pub(crate) fn plugin_load_plan(
         "au" => oc_host::PluginFormat::Au,
         _ => oc_host::PluginFormat::Vst3,
     };
-    let plugin_info = (source == "clap")
-        .then(|| inner.presets.find_clap_plugin(&plugin_id))
-        .flatten()
-        .or_else(|| {
-            inner
-                .scanned_plugins
-                .iter()
-                .find(|plugin| {
-                    plugin.format == format && (plugin.id == plugin_id || plugin.name == plugin_id)
-                })
-                .cloned()
-        });
+    // VST3 resolution can probe a newly installed bundle and must run after
+    // the document guard is released.
+    let plugin_info = if format == oc_host::PluginFormat::Vst3 {
+        None
+    } else {
+        (source == "clap")
+            .then(|| inner.presets.find_clap_plugin(&plugin_id))
+            .flatten()
+            .or_else(|| {
+                oc_host::resolve_inventory_selector(&inner.scanned_plugins, format, &plugin_id)
+                    .cloned()
+            })
+    };
     Ok(PluginLoadPlan {
         preset_name: preset_name.to_owned(),
         preset,
@@ -455,13 +456,8 @@ fn instantiate_plugin(plan: &PluginLoadPlan) -> Result<LoadedPlugin, String> {
     }
     let plugin_info = match &plan.plugin_info {
         Some(info) => info.clone(),
-        None => oc_host::find_plugin_info(&plan.plugin_id, plan.format).ok_or_else(|| {
-            format!(
-                "{} plugin '{}' not found on system",
-                plan.preset.source.as_deref().unwrap_or(""),
-                plan.plugin_id
-            )
-        })?,
+        None => oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format)
+            .map_err(|error| error.to_string())?,
     };
     let path = std::path::Path::new(&plugin_info.path);
     log::debug!(
@@ -1642,11 +1638,22 @@ fn capture_plugin_state_bytes(
                         preset_name, err
                     )
                 })?;
-                let identity = preset
+                let selector = preset
                     .plugin
                     .as_deref()
-                    .map(|id| oc_host::plugin_state_identity(id, oc_host::PluginFormat::Vst3))
-                    .unwrap_or_default();
+                    .ok_or_else(|| format!("VST3 preset '{preset_name}' has no plugin id"))?;
+                let info = oc_host::resolve_plugin_selector(selector, oc_host::PluginFormat::Vst3)
+                    .map_err(|error| error.to_string())?;
+                let loaded_class = oc_host::vst3_class_id_selector(instance.class_info().cid);
+                if oc_host::parse_vst3_class_selector(&info.id).is_some()
+                    && oc_host::parse_vst3_class_selector(&info.id).map(|class| class.cid)
+                        != oc_host::parse_vst3_class_selector(&loaded_class).map(|class| class.cid)
+                {
+                    return Err(format!(
+                        "The installed VST3 class for '{preset_name}' changed during state capture"
+                    ));
+                }
+                let identity = oc_host::persisted_plugin_selector(&info);
                 return Ok((CapturedPluginStateFormat::Vst3, identity, bytes));
             }
             let plugin_id = preset
@@ -3057,11 +3064,11 @@ fn temporary_vst3_instance(
             return Ok(instance);
         }
     }
-    let info = plan
-        .plugin_info
-        .clone()
-        .or_else(|| oc_host::find_plugin_info(&plan.plugin_id, oc_host::PluginFormat::Vst3))
-        .ok_or_else(|| format!("VST3 plugin '{}' not found on system", plan.plugin_id))?;
+    let info = match &plan.plugin_info {
+        Some(info) => info.clone(),
+        None => oc_host::resolve_plugin_selector(&plan.plugin_id, oc_host::PluginFormat::Vst3)
+            .map_err(|error| error.to_string())?,
+    };
     let mut instance = oc_host::vst3_instance::Vst3Instance::load_class_on_main_thread(
         std::path::Path::new(&info.path),
         oc_host::vst3_load_selector(&info),

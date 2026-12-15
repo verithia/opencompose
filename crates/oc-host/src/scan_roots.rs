@@ -13,6 +13,9 @@ use crate::{
 };
 
 pub(crate) const MAX_BUNDLE_DEPTH: usize = 3;
+const MAX_ENTRIES_PER_DIRECTORY: usize = 20_000;
+const MAX_ENTRIES_PER_ROOT: usize = 100_000;
+const MAX_DIRECTORIES_PER_ROOT: usize = 4_096;
 
 /// How one directory list ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +26,7 @@ pub enum DirectoryOutcome {
     TimedOut,
     Prompting,
     Failed,
+    Limit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +70,11 @@ impl DirectoryAccess for DirectDirectoryAccess {
         };
         let mut listed = Vec::new();
         let mut outcome = DirectoryOutcome::Read;
-        for entry in entries {
+        for (index, entry) in entries.enumerate() {
+            if index == MAX_ENTRIES_PER_DIRECTORY {
+                outcome = DirectoryOutcome::Limit;
+                break;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -79,7 +87,9 @@ impl DirectoryAccess for DirectDirectoryAccess {
                 Ok(kind) if kind.is_symlink() => match std::fs::metadata(&path) {
                     Ok(target) => target.is_dir(),
                     Err(error) => {
-                        outcome = error_outcome(&error);
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            outcome = error_outcome(&error);
+                        }
                         false
                     }
                 },
@@ -126,6 +136,7 @@ fn failure_kind(outcome: DirectoryOutcome) -> RootFailureKind {
         DirectoryOutcome::Prompting => RootFailureKind::Prompting,
         DirectoryOutcome::Missing => RootFailureKind::Missing,
         DirectoryOutcome::Read | DirectoryOutcome::Failed => RootFailureKind::Unreadable,
+        DirectoryOutcome::Limit => RootFailureKind::Limit,
     }
 }
 
@@ -137,7 +148,7 @@ fn plugin_format(path: &Path) -> Option<PluginFormat> {
     match extension.to_ascii_lowercase().as_str() {
         "vst3" => Some(PluginFormat::Vst3),
         "clap" => Some(PluginFormat::Clap),
-        "component" => Some(PluginFormat::Au),
+        "component" if cfg!(target_os = "macos") => Some(PluginFormat::Au),
         "lv2" => Some(PluginFormat::Lv2),
         _ if crate::vst2::scan::is_plugin_path(path) => Some(PluginFormat::Vst2),
         _ => None,
@@ -152,57 +163,95 @@ pub fn walk_plugin_roots(
     roots: &[PluginFolder],
     access: &mut dyn DirectoryAccess,
 ) -> Vec<RootObservation> {
-    let mut observations = Vec::with_capacity(roots.len());
-    for root in roots {
-        let root_path = PathBuf::from(&root.path);
-        let mut pending = vec![(root_path.clone(), 0usize)];
-        let mut failures = Vec::new();
-        let mut bundles = Vec::new();
-        let mut access_state = RootAccess::Complete;
+    roots
+        .iter()
+        .map(|root| walk_plugin_root(Path::new(&root.path), root.origin, access))
+        .collect()
+}
 
-        while let Some((directory, depth)) = pending.pop() {
-            let listing = access.list(&directory);
-            match listing.outcome {
-                DirectoryOutcome::Read => {}
-                DirectoryOutcome::Missing if depth == 0 => {
-                    access_state = RootAccess::Removed;
-                    continue;
-                }
-                DirectoryOutcome::Prompting => {
-                    if access_state == RootAccess::Complete {
-                        access_state = RootAccess::Prompting;
-                    }
-                    failures.push(failure(&directory, RootFailureKind::Prompting));
-                    continue;
-                }
-                other => {
-                    access_state = RootAccess::Incomplete;
-                    failures.push(failure(&directory, failure_kind(other)));
-                }
+pub(crate) fn walk_plugin_root(
+    root_path: &Path,
+    origin: crate::FolderOrigin,
+    access: &mut dyn DirectoryAccess,
+) -> RootObservation {
+    let mut pending = vec![(root_path.to_path_buf(), 0usize)];
+    let mut failures = Vec::new();
+    let mut bundles = Vec::new();
+    let mut access_state = RootAccess::Complete;
+
+    let mut remaining_entries = MAX_ENTRIES_PER_ROOT;
+    let mut remaining_directories = MAX_DIRECTORIES_PER_ROOT;
+    while let Some((directory, depth)) = pending.pop() {
+        if remaining_directories == 0 || remaining_entries == 0 {
+            access_state = RootAccess::Incomplete;
+            failures.push(failure(&directory, RootFailureKind::Limit));
+            break;
+        }
+        remaining_directories -= 1;
+        let listing = access.list(&directory);
+        match listing.outcome {
+            DirectoryOutcome::Read => {}
+            DirectoryOutcome::Missing if depth == 0 => {
+                access_state = RootAccess::Removed;
+                continue;
             }
-
-            for entry in listing.entries {
-                if let Some(format) = plugin_format(&entry.path) {
-                    bundles.push(ScannedBundle {
-                        path: entry.path.to_string_lossy().into_owned(),
-                        format,
-                        outcome: BundleOutcome::NotInspected,
-                    });
-                } else if entry.is_dir && depth < MAX_BUNDLE_DEPTH {
-                    pending.push((entry.path, depth + 1));
+            DirectoryOutcome::Prompting => {
+                if access_state == RootAccess::Complete {
+                    access_state = RootAccess::Prompting;
                 }
+                failures.push(failure(&directory, RootFailureKind::Prompting));
+                continue;
+            }
+            other => {
+                access_state = RootAccess::Incomplete;
+                failures.push(failure(&directory, failure_kind(other)));
             }
         }
 
-        observations.push(RootObservation {
-            path: root.path.clone(),
-            origin: root.origin,
-            access: access_state,
-            failures,
-            bundles,
+        let admitted = listing.entries.len().min(remaining_entries);
+        if admitted < listing.entries.len() {
+            access_state = RootAccess::Incomplete;
+            failures.push(failure(&directory, RootFailureKind::Limit));
+        }
+        remaining_entries -= admitted;
+        let has_manifest = listing.entries.iter().take(admitted).any(|entry| {
+            entry
+                .path
+                .file_name()
+                .is_some_and(|file| file == "manifest.ttl")
         });
+        // LV2 also permits the search root itself to be an unpacked bundle.
+        if has_manifest {
+            bundles.push(ScannedBundle {
+                path: crate::display_path(&directory),
+                format: PluginFormat::Lv2,
+                outcome: BundleOutcome::NotInspected,
+                native_path: Some(directory),
+            });
+            continue;
+        }
+        for entry in listing.entries.into_iter().take(admitted) {
+            if let Some(format) = plugin_format(&entry.path) {
+                bundles.push(ScannedBundle {
+                    path: crate::display_path(&entry.path),
+                    format,
+                    outcome: BundleOutcome::NotInspected,
+                    native_path: Some(entry.path),
+                });
+            } else if entry.is_dir && depth < MAX_BUNDLE_DEPTH {
+                pending.push((entry.path, depth + 1));
+            }
+        }
     }
-    observations
+
+    bundles.sort_by(|left, right| left.path.cmp(&right.path));
+    RootObservation {
+        path: crate::display_path(root_path),
+        origin,
+        access: access_state,
+        failures,
+        bundles,
+    }
 }
 
 #[cfg(test)]

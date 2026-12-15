@@ -22,6 +22,20 @@ analysis tools the GUI and the agent surface call.
 | Voice work | `vocal_analysis`, `vocal_tune`, `vocal_snap` |
 | MIDI | `midi`, `midi_io` |
 
+## Hosted VST3 instrument preparation
+
+Streaming and offline preparation use the original preset layers and the
+hosting track. They resolve the class, materialize the selected state, and
+apply authored controls in order using the same native and external-claim
+rules. Native streaming prepares the processor on its hosting worker. Native
+offline preparation retains its application-thread lifecycle and translated
+VST3 preparation sends the same request to the Intel worker.
+
+Retained VST3 instrument PCM carries the resolved class, bundle and executable
+fingerprint alongside the state content identity. Warm output and stem reads
+check the executable metadata and recheck its digest when a new inventory
+generation changes the evidence used by the cache.
+
 ## Key types
 
 | Type | Role |

@@ -176,26 +176,39 @@ pub fn decode_plugin_state(
 }
 
 fn state_identity_matches(format: PluginFormat, stored: &str, expected: &str) -> bool {
+    state_identity_in_inventory(
+        format,
+        stored,
+        expected,
+        crate::published_plugins().unwrap_or_default(),
+    )
+}
+
+fn state_identity_in_inventory(
+    format: PluginFormat,
+    stored: &str,
+    expected: &str,
+    plugins: &[crate::PluginInfo],
+) -> bool {
     if stored == expected {
         return true;
     }
-    let expected_class = (format == PluginFormat::Vst3)
-        .then(|| crate::parse_vst3_class_selector(expected))
-        .flatten();
-    let Some(expected_class) = expected_class else {
+    if format != PluginFormat::Vst3 {
         return identifier_key(stored) == identifier_key(expected);
-    };
-    let Some(plugins) = crate::published_plugins() else {
-        return crate::parse_vst3_class_selector(stored)
-            .is_some_and(|class| class == expected_class);
-    };
-    // Alias compatibility requires an unambiguous lookup in the published
-    // metadata. Decoding state itself cannot scan or load another device.
-    let resolve = |selector| crate::resolve_inventory_selector(plugins, format, selector);
-    match (resolve(stored), resolve(expected)) {
-        (Some(stored), Some(expected)) => stored.id == expected.id && stored.path == expected.path,
-        _ => crate::parse_vst3_class_selector(stored).is_some_and(|class| class == expected_class),
     }
+    let stored_class = crate::parse_vst3_class_selector(stored);
+    let expected_class = crate::parse_vst3_class_selector(expected);
+    if stored_class.is_none() && expected_class.is_none() {
+        return identifier_key(stored) == identifier_key(expected);
+    }
+    if stored_class.is_some() && stored_class == expected_class {
+        return true;
+    }
+    // Alias compatibility requires an unambiguous lookup in the published
+    // metadata. Decoding state cannot scan or instantiate another device.
+    let resolve = |selector| crate::resolve_inventory_selector(plugins, format, selector);
+    matches!((resolve(stored), resolve(expected)),
+        (Some(stored), Some(expected)) if stored.id == expected.id && stored.path == expected.path)
 }
 
 fn malformed(context: &PluginStateContext<'_>, reason: &str) -> String {
@@ -496,6 +509,30 @@ mod tests {
 
     fn envelope(version: u32, payload: &[u8]) -> Vec<u8> {
         encode_plugin_state_versioned(PluginFormat::Vst3, "vst3:halcyon_2", version, payload)
+    }
+
+    #[test]
+    fn legacy_vst3_state_accepts_only_an_unambiguous_class_alias() {
+        let mut first = crate::builtin::builtin_plugin_list().remove(0);
+        first.format = PluginFormat::Vst3;
+        first.name = "Shared Keys".into();
+        first.path = "/test/keys.vst3".into();
+        first.id = crate::vst3_class_id_selector([1; 16]);
+        let mut second = first.clone();
+        second.id = crate::vst3_class_id_selector([2; 16]);
+        let selector = first.id.clone();
+        assert!(state_identity_in_inventory(
+            PluginFormat::Vst3,
+            "vst3:shared_keys",
+            &selector,
+            std::slice::from_ref(&first)
+        ));
+        assert!(!state_identity_in_inventory(
+            PluginFormat::Vst3,
+            "vst3:shared_keys",
+            &selector,
+            &[first, second]
+        ));
     }
 
     #[test]

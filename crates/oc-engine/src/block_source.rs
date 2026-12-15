@@ -199,6 +199,34 @@ pub fn hosts_plugin(preset: Option<&PresetDef>) -> bool {
     })
 }
 
+fn validate_performance_preparation(
+    commands: &[oc_synth::performance::ScheduledCommand],
+    sample_rate: u32,
+    tempo: f64,
+) -> Result<(), String> {
+    if sample_rate == 0 || !tempo.is_finite() || tempo <= 0.0 {
+        return Err("performance requires a valid sample rate and tempo".into());
+    }
+    if commands
+        .windows(2)
+        .any(|pair| pair[0].sample > pair[1].sample)
+    {
+        return Err("performance commands must be ordered".into());
+    }
+    oc_dsl::performance::PerformanceTimeline {
+        events: commands
+            .iter()
+            .map(|command| oc_dsl::performance::PerformanceEvent {
+                quarter: 0.0,
+                channel: command.channel,
+                message: command.message.clone(),
+            })
+            .collect(),
+    }
+    .validate()?;
+    Ok(())
+}
+
 /// Immutable control-plane preparation for one streaming score lane.
 #[derive(Clone, Copy)]
 pub struct StreamingSourcePreparation<'a> {
@@ -245,26 +273,7 @@ impl BlockSource {
         commands: &[oc_synth::performance::ScheduledCommand],
         root: Option<&Path>,
     ) -> Result<Self, String> {
-        if sample_rate == 0 || !tempo.is_finite() || tempo <= 0.0 {
-            return Err("performance requires a valid sample rate and tempo".into());
-        }
-        if commands
-            .windows(2)
-            .any(|pair| pair[0].sample > pair[1].sample)
-        {
-            return Err("performance commands must be ordered".into());
-        }
-        oc_dsl::performance::PerformanceTimeline {
-            events: commands
-                .iter()
-                .map(|command| oc_dsl::performance::PerformanceEvent {
-                    quarter: 0.0,
-                    channel: command.channel,
-                    message: command.message.clone(),
-                })
-                .collect(),
-        }
-        .validate()?;
+        validate_performance_preparation(commands, sample_rate, tempo)?;
         let preset = preset.ok_or("performance requires an explicit preset")?;
         if preset.source.as_deref() == Some("builtin")
             && preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
@@ -350,6 +359,20 @@ impl BlockSource {
             }
             _ => Err("source does not support explicit performance commands".into()),
         }
+    }
+
+    /// Prepare a VST3 performance from its authored preset layers.
+    pub fn new_streaming_vst3_performance(
+        definitions: &[PresetDef],
+        preset: &PresetDef,
+        track: &oc_dsl::ast::Track,
+        sample_rate: u32,
+        tempo: f64,
+        commands: &[oc_synth::performance::ScheduledCommand],
+        root: Option<&Path>,
+    ) -> Result<Self, String> {
+        validate_performance_preparation(commands, sample_rate, tempo)?;
+        Self::new_streaming_vst3(definitions, preset, Some(track), sample_rate, root)
     }
 
     /// Prepare one VST3 lane from the original preset hierarchy and track.

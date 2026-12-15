@@ -70,6 +70,20 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
     } else {
         instantiations.fetch_add(1, Ordering::Relaxed);
         match performance {
+            Some(commands)
+                if let Some(preset) = preset
+                    && preset.source.as_deref() == Some("vst3") =>
+            {
+                BlockSource::new_streaming_vst3_performance(
+                    preset_definitions,
+                    preset,
+                    track,
+                    sample_rate,
+                    project.properties.tempo,
+                    commands,
+                    root,
+                )
+            }
             Some(commands) => BlockSource::new_performance(
                 preset,
                 &params,

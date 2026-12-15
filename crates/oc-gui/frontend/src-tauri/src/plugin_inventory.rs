@@ -364,9 +364,18 @@ pub fn discover(force: bool) -> Vec<oc_host::PluginInfo> {
         && observations
             .iter()
             .all(|root| matches!(root.access, RootAccess::Complete | RootAccess::Removed))
-        && lock(served())
-            .as_ref()
-            .is_some_and(|cache| cache.snapshot.is_complete() && cache.key == key)
+        && lock(served()).as_ref().is_some_and(|cache| {
+            cache.snapshot.is_complete()
+                && cache.key == key
+                && observations
+                    .iter()
+                    .map(|root| (&root.path, root.access))
+                    .eq(cache
+                        .snapshot
+                        .roots
+                        .iter()
+                        .map(|root| (&root.path, root.access)))
+        })
     {
         return plugins();
     }
@@ -652,6 +661,49 @@ mod tests {
                     .all(|p| p.format == oc_host::PluginFormat::Internal)
             );
         }
+    }
+
+    #[test]
+    fn legacy_cache_preserves_classes_when_their_first_new_scan_is_refused() {
+        let fixture = Fixture::new("legacy-denied");
+        let mut cache = fixture.cache(&fixture.key());
+        cache.key.schema = LEGACY_SCHEMA.into();
+        cache.snapshot = None;
+        let mut old = plugin("Loud");
+        old.path = fixture.vst3.join("Vendor/Loud.vst3").display().to_string();
+        cache.plugins = vec![old.clone()];
+        write(&fixture.cache_file(), &cache).unwrap();
+        let (_, restored) = browse(&fixture.cache_file());
+        let root = fixture.vst3.display().to_string();
+        let observations = [RootObservation {
+            path: root.clone(),
+            origin: oc_host::FolderOrigin::Standard,
+            access: RootAccess::Incomplete,
+            failures: vec![oc_host::RootFailure {
+                path: root,
+                kind: oc_host::RootFailureKind::PermissionDenied,
+            }],
+            bundles: vec![],
+        }];
+        let restored = restored.unwrap();
+        assert_ne!(restored.key.schema, SCHEMA);
+        let merged = oc_host::merge_inventory(Some(&restored.snapshot), &observations, &[], 1);
+        assert_eq!(merged.plugins, vec![old]);
+        assert!(merged.roots[0].stale);
+        assert!(!merged.is_complete());
+    }
+
+    #[test]
+    fn a_new_bundle_below_a_vendor_changes_the_observed_key() {
+        let fixture = Fixture::new("nested");
+        let vendor = fixture.vst3.join("Vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        let old = fixture.key();
+        let bundle = vendor.join("Keys.vst3");
+        std::fs::create_dir(&bundle).unwrap();
+        let new = fixture.key();
+        assert_eq!(new.directories, old.directories);
+        assert_ne!(new.bundles, old.bundles);
     }
 
     /// Measures cold scan versus warm cache read latency with installed plug-ins.

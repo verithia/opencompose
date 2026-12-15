@@ -27,6 +27,7 @@ pub enum RootFailureKind {
     Missing,
     Prompting,
     Unreadable,
+    Limit,
 }
 
 /// Whether a root was observed completely, or why it was not.
@@ -70,6 +71,16 @@ pub struct ScannedBundle {
     pub path: String,
     pub format: PluginFormat,
     pub outcome: BundleOutcome,
+    #[serde(skip)]
+    pub(crate) native_path: Option<std::path::PathBuf>,
+}
+
+impl ScannedBundle {
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.native_path
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(&self.path))
+    }
 }
 
 /// What one walk observed for one root.
@@ -165,6 +176,7 @@ impl InventorySnapshot {
                     path: plugin.path.clone(),
                     format: plugin.format,
                     outcome: BundleOutcome::Passed,
+                    native_path: None,
                 });
             }
         }
@@ -334,6 +346,7 @@ mod tests {
             path: path.into(),
             format: PluginFormat::Vst3,
             outcome,
+            native_path: None,
         }
     }
 

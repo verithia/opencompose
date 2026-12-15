@@ -55,34 +55,32 @@ retry). The app therefore keeps two caches:
 - **The inventory** in `~/.opencompose/plugin-inventory.json`, so a warm start
   is a cache read.
 
-The file holds the host inventory, the Store's installed list, and the key both
-were taken from:
+Startup and passive browsing serve the saved classes, installed list and root
+coverage without opening plugin folders. A requested scan uses the same
+directory walk for coverage and cache validation, including bundles below
+vendor folders. A normal request can reuse a complete inventory when the
+bundle executable stamps, scan receipts, runtime directory and app version
+match.
 
-- one stamp per plugin directory (the platform directories, the folders the
-  user added and `OCP_VST2_PATH`) and one for `~/.opencompose/runtimes`, each a
-  path and an mtime;
-- the scan-receipt file (`~/.opencompose/plugin-scan-receipts.json`), by mtime
-  and length, because a rewrite changes both;
-- the app version and the built-in plugin count, so a new build never serves the
-  previous build's built-ins;
-- a schema tag, so an older file is ignored rather than misread.
+Complete roots replace their entries, including when they are empty. A
+missing root removes its entries. If a root refuses access or times out,
+the last successful entries stay visible with an incomplete status. The
+same preservation applies to a bundle whose helper or metadata check fails.
+Incomplete results are checked again on the next scan. You can inspect the
+root and bundle outcomes in the local-content summary or with `ocp scan`.
 
-Validating the key costs one `stat` per directory and no directory walk (about
-70 µs). When the key matches, startup publishes the stored list before the first
-panel asks. When it does not, startup still serves the stored list and rescans
-in a background thread; the new scan is published, written back, and announced
-with `plugin_inventory_updated` (payload: entry count), which the plugin browser
-uses to repaint its list and compatibility report. The window, the project-open
-path and the first transport press never wait for a scan.
+The **Rescan** button and `plugins_scan` with `rescan: true` retry quarantined
+bundles. The inventory event `plugin_inventory_updated` carries the entry
+count. The desktop reads coverage separately. The inventory cache carries its schema tag and accepts legacy v2 metadata as a starting
+snapshot. `OCP_PLUGIN_INVENTORY` overrides the cache path for harnesses.
 
-The explicit **Rescan** button and `plugins_scan` with `rescan: true` always walk
-the bundles, publish the result, and rewrite the cache. A launch with no cache
-starts the scan in the background and writes the file, so the next launch is
-warm; an inventory read that arrives first waits for that scan. A corrupt or
-oversized cache file is ignored and rebuilt. The
-file is written 0600 inside a 0700 directory by the same private-file writer as
-the rest of the app state; `OCP_PLUGIN_INVENTORY` overrides its path for
-harnesses.
+### VST3 class selectors
+
+A VST3 instrument or effect can declare its factory class with
+`vst3:cid:<32 hexadecimal digits>`. If the same class is installed in
+multiple bundles, select the installation in the device picker to save a
+bundle-qualified selector. A display name or an older name-based ID
+continues to resolve when it identifies one class unambiguously.
 
 ### Scan quarantine
 
