@@ -286,7 +286,7 @@ impl BlockSource {
         if crate::soundfont::is_explicit_source(preset) {
             let messages: Vec<_> = commands
                 .iter()
-                .map(crate::soundfont::performance_message)
+                .map(oc_synth::performance::ScheduledCommand::midi_message)
                 .collect();
             let events: Vec<_> = messages.iter().collect();
             return Self::new_streaming(
@@ -358,9 +358,7 @@ impl BlockSource {
         }
         match self {
             Self::Performance(p) if offset == 0 => p.send(command),
-            Self::SoundFont(p) if offset == 0 => {
-                p.send(&crate::soundfont::performance_message(command))
-            }
+            Self::SoundFont(p) if offset == 0 => p.send(&command.midi_message()),
             Self::Performance(_) | Self::SoundFont(_) => {
                 Err("native performance must dispatch at an event boundary".into())
             }

@@ -870,7 +870,7 @@ impl RenderCache {
                             .map(|command| MidiEvent {
                                 time_samples: command.sample,
                                 track_index: i,
-                                event: crate::soundfont::performance_message(command),
+                                event: command.midi_message(),
                             })
                             .collect(),
                         None => events_by_track[i]

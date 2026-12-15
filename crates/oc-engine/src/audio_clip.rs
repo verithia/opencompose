@@ -1213,6 +1213,18 @@ pub(crate) struct WindowTiming {
     pub(crate) placement: PcmPlacement,
 }
 
+impl WindowTiming {
+    /// A gain envelope can keep its source times when the window is printed
+    /// from frame zero at the current sample rate.
+    pub(crate) fn source_time_matches_baked_file(&self) -> bool {
+        self.placement.offset == 0
+            && !self.placement.reverse
+            && self.clock.ratio == 1.0
+            && self.clock.pitch_factor == 1.0
+            && self.clock.warp.is_empty()
+    }
+}
+
 /// One conversion from a destination clip frame to original-file seconds.
 pub(crate) fn original_file_seconds(
     destination_frame: usize,

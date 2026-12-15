@@ -108,3 +108,5 @@ changes and note commands at the same time run in the stream's original
 order. MIDI channel 10 (`ch9` in the score) selects percussion bank 128.
 CC123 releases the channel's voices. The SoundFont zone's envelope controls
 release after a note-off regardless of the command's release velocity.
+An offline SoundFont render refuses a source lane that needs more than ten
+minutes, including its release budget.

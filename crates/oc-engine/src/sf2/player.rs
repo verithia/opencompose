@@ -848,15 +848,38 @@ impl Sf2Renderer {
         events: &[MidiEvent],
         duration_seconds: f64,
     ) -> Result<Vec<f32>, String> {
-        let total_samples = (duration_seconds.max(0.0) * f64::from(self.sample_rate)) as usize;
-        // Sanity cap: ten minutes, matching the wrapper's guard.
-        let total_samples = total_samples.min(self.sample_rate as usize * 600);
-        let chunk_frames = 64;
-        let mut output = Vec::with_capacity(total_samples * 2);
+        self.try_render_events_with_cancel(events, duration_seconds, None)
+    }
+
+    pub(crate) fn try_render_events_with_cancel(
+        &mut self,
+        events: &[MidiEvent],
+        duration_seconds: f64,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+    ) -> Result<Vec<f32>, String> {
+        const MAX_SECONDS: f64 = 600.0;
+        const BLOCK_FRAMES: usize = 64;
+        if !(0.0..=MAX_SECONDS).contains(&duration_seconds) {
+            return Err(format!(
+                "SoundFont offline render duration must be between 0 and {MAX_SECONDS} seconds, including release"
+            ));
+        }
+        let total_frames = (duration_seconds * f64::from(self.sample_rate)) as u64;
+        let stereo_samples = usize::try_from(total_frames)
+            .ok()
+            .and_then(|frames| frames.checked_mul(2))
+            .ok_or("SoundFont offline render length exceeds platform size")?;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(stereo_samples)
+            .map_err(|_| "Cannot allocate SoundFont offline render PCM")?;
         let mut event_index = 0;
         let mut sample_position = 0u64;
-        let mut block = Vec::with_capacity(chunk_frames * 2);
-        while sample_position < total_samples as u64 {
+        let mut block = [0.0; BLOCK_FRAMES * 2];
+        while sample_position < total_frames {
+            if crate::render_cancel::stopped(cancel) {
+                return Err(crate::render_cancel::cancelled());
+            }
             while event_index < events.len() && events[event_index].time_samples <= sample_position
             {
                 self.send(&events[event_index].event)?;
@@ -865,19 +888,15 @@ impl Sf2Renderer {
             let next_event = events
                 .get(event_index)
                 .map(|event| event.time_samples)
-                .unwrap_or(total_samples as u64);
-            let remaining = total_samples as u64 - sample_position;
-            let frames = (chunk_frames as u64)
+                .unwrap_or(total_frames);
+            let remaining = total_frames - sample_position;
+            let frames = (BLOCK_FRAMES as u64)
                 .min(remaining)
                 .min(next_event.saturating_sub(sample_position).max(1))
                 as usize;
-            if frames == 0 {
-                break;
-            }
-            block.clear();
-            block.resize(frames * 2, 0.0);
-            self.render_into(&mut block);
-            output.extend_from_slice(&block);
+            let block = &mut block[..frames * 2];
+            self.render_into(block);
+            output.extend_from_slice(block);
             sample_position += frames as u64;
         }
         Ok(output)

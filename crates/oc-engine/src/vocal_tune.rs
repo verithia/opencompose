@@ -1997,6 +1997,7 @@ fn baked_project(
     clip_name: &str,
     tune_name: &str,
     file: &str,
+    printed_gain: bool,
 ) -> Result<Project, String> {
     let mut out = project.clone();
     out.properties
@@ -2007,7 +2008,7 @@ fn baked_project(
         .find(|clip| clip.name == clip_name)
         .ok_or_else(|| format!("audio clip '{clip_name}' disappeared"))?;
     clip.file = file.to_string();
-    // The printed samples include the source selection, transforms and gain points.
+    // The printed samples include the source selection and transforms.
     // Keep placement gain, fades and loop playback on the destination.
     clip.source_slice = None;
     clip.reverse = false;
@@ -2021,14 +2022,13 @@ fn baked_project(
     clip.stretch = 1.0;
     clip.stretch_mode = StretchMode::Off;
     clip.tempo_follow = false;
-    clip.gain_envelope.clear();
+    if printed_gain {
+        clip.gain_envelope.clear();
+    }
     Ok(out)
 }
 
 fn printed_file_name(bake: &BakeKey, clip: &AudioClip) -> String {
-    if clip.gain_envelope.is_empty() {
-        return bake.file_name(&clip.name);
-    }
     use std::fmt::Write as _;
     let mut stamp = bake.stamp();
     let interpolation = if clip.gain_envelope_interpolation.is_decibels() {
@@ -2143,6 +2143,27 @@ pub fn apply(
     }
     let bake_key =
         BakeKey::for_resolved(&resolved, tune, reference_analysis.as_ref().map(|r| &r.key))?;
+    let has_gain = !clip.gain_envelope.is_empty();
+    let keeps_harmony = crate::vocal_harmony::harmony_for_clip(project, clip).is_some();
+    if has_gain && keeps_harmony {
+        // The envelope belongs after both voices. A varying envelope can
+        // retain its original times only when they match the printed file.
+        let constant_gain = clip
+            .gain_envelope
+            .windows(2)
+            .all(|points| points[0].gain_db == points[1].gain_db);
+        if !constant_gain
+            && !key
+                .window_timing(sample_rate)
+                .source_time_matches_baked_file()
+        {
+            return Err(format!(
+                "Cannot bake vocal tuning for '{}' with both harmony and a varying gain envelope on transformed media",
+                clip.name
+            ));
+        }
+    }
+    let print_gain = has_gain && !keeps_harmony;
     let stem = output_path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -2151,21 +2172,25 @@ pub fn apply(
         .join(format!("{stem}.vocal"))
         .join(bake_key.dir_name());
     fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
-    let has_points = !clip.gain_envelope.is_empty();
-    let path = directory.join(printed_file_name(&bake_key, clip));
+    let file_name = if print_gain {
+        printed_file_name(&bake_key, clip)
+    } else {
+        bake_key.file_name(&clip.name)
+    };
+    let path = directory.join(file_name);
     let frames = window.len() / 2;
-    let printed_cached = has_points && read_baked(&path, frames, sample_rate).is_some();
-    let shared_path = has_points
+    let printed_cached = print_gain && read_baked(&path, frames, sample_rate).is_some();
+    let shared_path = print_gain
         .then(|| shared_bake_path(&bake_key, &clip.name))
         .flatten();
-    let cached = if has_points {
+    let cached = if print_gain {
         shared_path
             .as_deref()
             .and_then(|path| read_baked(path, frames, sample_rate))
     } else {
         read_baked(&path, frames, sample_rate)
     };
-    let from_cache = if has_points {
+    let from_cache = if print_gain {
         printed_cached
     } else {
         cached.is_some()
@@ -2180,7 +2205,7 @@ pub fn apply(
                 &resolved,
                 &analysis.analysis.notes,
             )?;
-            if has_points {
+            if print_gain {
                 if let Some(path) = &shared_path {
                     store_shared_bake(path, &outcome.samples, sample_rate);
                 }
@@ -2191,7 +2216,7 @@ pub fn apply(
         }
     };
     measure_timing(&window, &samples, sample_rate, &mut resolved);
-    if has_points && !printed_cached {
+    if print_gain && !printed_cached {
         apply_printed_gain(&mut samples, clip, &key, sample_rate);
         write_baked_wav(&path, &samples, sample_rate)?;
     }
@@ -2203,7 +2228,7 @@ pub fn apply(
         )
     })?;
     let file = file.to_string_lossy().replace('\\', "/");
-    let baked = baked_project(project, &clip.name, &tune.name, &file)?;
+    let baked = baked_project(project, &clip.name, &tune.name, &file, print_gain)?;
     oc_dsl::validate(&baked)
         .map_err(|errors| format!("baked project failed validation: {errors:?}"))?;
     write_project(output_path, &baked)?;
@@ -2331,7 +2356,7 @@ mod tests {
         });
         clip.pitch = 2.0;
         clip.formant = 1.0;
-        let printed = baked_project(&project, "lead", "adjust", "processed.wav").unwrap();
+        let printed = baked_project(&project, "lead", "adjust", "processed.wav", false).unwrap();
         let clip = printed.audio_clip(0).unwrap();
         assert_eq!(clip.file, "processed.wav");
         assert!(clip.source_slice.is_none());
@@ -2430,6 +2455,96 @@ mod tests {
             assert!(repeated.from_cache);
             assert_eq!(repeated.path, media.path);
         }
+    }
+
+    #[test]
+    fn vocal_bake_keeps_gain_after_harmony_and_refuses_incompatible_source_times() {
+        const RATE: u32 = 48_000;
+        let dir = tempfile::tempdir().unwrap();
+        let media: Vec<_> = (0..RATE)
+            .flat_map(|frame| {
+                let phase = std::f32::consts::TAU * 220.0 * frame as f32 / RATE as f32;
+                [phase.sin() * 0.25; 2]
+            })
+            .collect();
+        write_baked_wav(&dir.path().join("take.wav"), &media, RATE).unwrap();
+        let mut project = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@audio_clip lead [1:1 - 2:1] | track: vocal
+  file: "take.wav"
+  gain_envelope:
+    @0s -18dB
+    @0.5s 0dB
+@vocal_tune lead_tune | clip: lead
+  amount: 0%
+@vocal_harmony third | clip: lead
+  interval: 2
+@track vocal | instrument: audio/clip
+"#,
+        )
+        .unwrap();
+        let input_path = dir.path().join("source.ocp");
+        let output_path = dir.path().join("printed.ocp");
+        let render = |project: &Project| {
+            let mut samples = vec![0.0; media.len()];
+            crate::audio_clip::mix_into_track(
+                &mut samples,
+                project,
+                project.audio_clip(0).unwrap(),
+                RATE,
+                Some(dir.path()),
+            )
+            .unwrap();
+            samples
+        };
+        let before = render(&project);
+        let mut lead_only = project.clone();
+        lead_only.properties.vocal_harmonies.clear();
+        assert!(
+            before
+                .iter()
+                .zip(render(&lead_only))
+                .any(|(a, b)| (a - b).abs() > 1e-5),
+            "the render must include a harmony voice"
+        );
+        let baked = apply(&project, &input_path, "lead", RATE, Some(&output_path))
+            .unwrap()
+            .baked
+            .unwrap();
+        assert_eq!(
+            read_baked(&baked.path, media.len() / 2, RATE).unwrap(),
+            media
+        );
+        let printed = oc_dsl::parse(&fs::read_to_string(&output_path).unwrap()).unwrap();
+        assert_eq!(
+            printed.audio_clip(0).unwrap().gain_envelope,
+            project.audio_clip(0).unwrap().gain_envelope
+        );
+        for (original, baked) in before.iter().zip(render(&printed)) {
+            assert!((original - baked).abs() < 1e-7, "{original} != {baked}");
+        }
+
+        let refused_path = dir.path().join("reversed.ocp");
+        project.audio_clips_mut().next().unwrap().reverse = true;
+        let error = apply(&project, &input_path, "lead", RATE, Some(&refused_path))
+            .err()
+            .expect("a varying envelope needs a compatible source clock");
+        assert!(
+            error.contains("harmony and a varying gain envelope"),
+            "{error}"
+        );
+        assert!(!refused_path.exists());
+        assert!(!dir.path().join("reversed.vocal").exists());
+
+        let points = &mut project.audio_clips_mut().next().unwrap().gain_envelope;
+        points[1].gain_db = points[0].gain_db;
+        apply(&project, &input_path, "lead", RATE, Some(&refused_path)).unwrap();
+        let printed = oc_dsl::parse(&fs::read_to_string(&refused_path).unwrap()).unwrap();
+        assert_eq!(
+            printed.audio_clip(0).unwrap().gain_envelope,
+            project.audio_clip(0).unwrap().gain_envelope
+        );
     }
 
     #[test]

@@ -74,9 +74,7 @@ impl RenderState {
             controls.score.push(i, &self.events[index].event);
         }
         for (index, command) in self.performance_events[lane].iter().enumerate() {
-            controls
-                .performance
-                .push(index, &performance_message(command));
+            controls.performance.push(index, &command.midi_message());
         }
         controls
     }

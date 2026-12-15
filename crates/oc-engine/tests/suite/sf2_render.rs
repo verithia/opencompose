@@ -802,6 +802,28 @@ fn ordered_soundfont_performance_keeps_program_channel_and_release() {
     );
 }
 
+#[test]
+fn ordered_soundfont_performance_past_the_offline_limit_is_refused() {
+    let font = fixture();
+    let project = oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset tone
+  source: soundfont
+  program: 0
+@track performance | preset: tone, instrument: piano/acoustic_grand
+  performance: { @1202 ch0 note_on 60 100; @1203 ch0 note_off 60 0; }
+"#,
+    )
+    .unwrap();
+    let mut cache = oc_engine::render_cache::RenderCache::new();
+    let error = cache
+        .render_full(&project, &font, 8000, &mut Default::default())
+        .unwrap_err();
+    assert!(error.contains("600 seconds"), "{error}");
+    assert!(cache.master_buffer().is_none());
+}
+
 /// The fundamental of a short note rendered after `prefix` MIDI messages.
 fn selected_tone(prefix: &[MidiMessage]) -> f64 {
     let mut font = Font::new("Bank select");

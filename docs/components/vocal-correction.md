@@ -662,9 +662,13 @@ In the score bake pipeline the applied project reads the rendered media and no l
 
 Analysis reads the audible part of one loop pass. If the placement ends
 inside a reversed loop, playback still starts at the loop's source end.
-The printed WAV includes any source-time gain points before replacing the
-original source. Overall clip gain, fades and loop playback stay on the
-placement. The shared tuning and harmony caches retain their unweighted PCM.
+For a lead without harmony, the printed WAV includes its source-time gain
+envelope. With harmony, the envelope stays on the clip so it applies after
+both voices render. An envelope with constant gain can keep its points
+through a source transform. A varying envelope requires the same source
+times in the original and printed file for the bake to proceed. Overall
+clip gain, fades and loop playback stay on the placement. The shared tuning
+and harmony caches retain their unweighted PCM.
 
 - `--json` prints the per-note resolution, the automatic proposals, cache
   results and warnings. `snap_policy` is the policy that ran (`auto` is
@@ -706,7 +710,7 @@ file name  = <clip>-<FNV-1a(bake stamp)>.wav
 directory  = <output stem>.vocal/v<BAKE_VERSION>.<ALGO_VERSION>
 ```
 
-For printed files with gain points, the filename hash also includes their
+When the WAV includes the gain envelope, the filename hash also includes its
 positions, values and interpolation. A gain change can reuse the same
 correction and writes a distinct printed WAV.
 

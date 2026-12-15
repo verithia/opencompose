@@ -20,41 +20,6 @@ pub fn is_explicit_source(preset: &PresetDef) -> bool {
     preset.source.as_deref() == Some("soundfont") && preset.plugin.is_none()
 }
 
-/// Preserve channel and command order. The player uses the zone envelope on
-/// release, independently of NoteOff velocity.
-pub(crate) fn performance_message(
-    command: &oc_synth::performance::ScheduledCommand,
-) -> MidiMessage {
-    use oc_dsl::performance::ChannelCommand;
-
-    let channel = command.channel;
-    match command.message {
-        ChannelCommand::NoteOn { note, velocity } => MidiMessage::NoteOn {
-            channel,
-            note,
-            velocity,
-        },
-        ChannelCommand::NoteOff { note, .. } => MidiMessage::NoteOff { channel, note },
-        ChannelCommand::ControlChange { controller, value } => MidiMessage::ControlChange {
-            channel,
-            controller,
-            value,
-        },
-        ChannelCommand::ProgramChange { program } => {
-            MidiMessage::ProgramChange { channel, program }
-        }
-        ChannelCommand::PitchBend { value } => MidiMessage::PitchBend { channel, value },
-        ChannelCommand::ChannelPressure { pressure } => {
-            MidiMessage::ChannelPressure { channel, pressure }
-        }
-        ChannelCommand::PolyPressure { note, pressure } => MidiMessage::PolyPressure {
-            channel,
-            note,
-            pressure,
-        },
-    }
-}
-
 /// One track's hairpin ramps in output frames, shifted by `offset` for a
 /// window render. A track with no mark returns an empty list.
 pub(crate) fn dynamic_layer_ramps(
@@ -273,50 +238,14 @@ impl SoundFontRenderer {
             .expect("SoundFont render requires compatible events")
     }
 
-    /// Interleave event dispatch with rendering, in blocks small enough that
-    /// every event lands on its sample like the streaming path so does.
+    /// Render the admitted duration, checking cancellation between blocks.
     pub fn try_render_events(
         &mut self,
         events: &[MidiEvent],
         duration_seconds: f64,
     ) -> Result<Vec<f32>, String> {
-        let total_samples = (duration_seconds.max(0.0) * f64::from(self.sample_rate)) as usize;
-        // Sanity cap: ten minutes, so a degenerate duration cannot exhaust RAM.
-        let total_samples = total_samples.min(self.sample_rate as usize * 600);
-        let chunk_frames = 64;
-        let mut output = Vec::with_capacity(total_samples * 2);
-        let mut block = vec![0.0f32; chunk_frames * 2];
-        let mut event_index = 0;
-        let mut sample_position = 0u64;
-        while sample_position < total_samples as u64 {
-            // A block is 64 frames, so a cancelled render stops in a few
-            // milliseconds at any rate.
-            if crate::render_cancel::stopped(self.cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
-            }
-            while event_index < events.len() && events[event_index].time_samples <= sample_position
-            {
-                self.send(&events[event_index].event)?;
-                event_index += 1;
-            }
-            let next_event = events
-                .get(event_index)
-                .map(|event| event.time_samples)
-                .unwrap_or(total_samples as u64);
-            let remaining = total_samples as u64 - sample_position;
-            let frames = (chunk_frames as u64)
-                .min(remaining)
-                .min(next_event.saturating_sub(sample_position).max(1))
-                as usize;
-            if frames == 0 {
-                break;
-            }
-            let block = &mut block[..frames * 2];
-            self.render_into(block);
-            output.extend_from_slice(block);
-            sample_position += frames as u64;
-        }
-        Ok(output)
+        self.player
+            .try_render_events_with_cancel(events, duration_seconds, self.cancel.as_ref())
     }
 }
 
