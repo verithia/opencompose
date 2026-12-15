@@ -39,8 +39,34 @@ session tools | jq '.tools[] | select(.available) | .name'
 session schema clip_operation | jq .tool.inputSchema
 echo '{}' | session call list_skills --id skills
 echo '{"id":"dsl-subtree-paths"}' | session call read_skill --id paths
-echo '{}' | session call project_get --id inspect
+summary=$(echo '{"view":"summary"}' | session call project_get --id inspect)
+jq '.result | {view:"targets",expected_revision:.revision,expected_content_epoch:.content_epoch}' \
+    <<<"$summary" | session call project_get --id first-page
 ```
+
+For clip projects, repeat the page request with the returned `next_offset`
+as `offset` and a new request ID until `next_offset` is null. Keep the original
+revision and epoch throughout. On a stale read, restart with a new summary.
+Use fresh request IDs for that summary and the first page too. Reusing an ID
+replays its receipt. For large projects, search or narrow by owner first.
+Each page uses one of the conversation's 4,096 request IDs.
+Use `placements`, `instruments`, `outputs`, `routes`, `events`, `automation` and
+`points` for detail. For example, give `events` the instrument's `owner_id`.
+Match extra instrument outputs to their routes by `output_id`. Labels can be
+abbreviated. Extract `clip:<clip_id>` for the exact output declaration, since
+the instrument's own subtree excludes its sibling declarations.
+Each page returns at most 50 items and fits in 8,000 encoded bytes. Labels
+may be abbreviated. Use `project_extract` on the owner for an `oversized`
+item. An empty `project_get` request still returns a full snapshot. Send an
+object with documented fields only. Unknown fields are refused to prevent a
+misspelled page request from unexpectedly returning the entire project.
+For a clip project, `project_search` matches full names but can abbreviate labels.
+If `truncated` is true, narrow the query or page through `targets`.
+Search and target pages use `null` for the placement count of buses and their effects,
+including master effects. Inspect the routes to see which placements feed each bus.
+For an effect on a preset output, these views count each placement selecting
+that output once. A named port that needs a device lookup can make the count
+unknown. Full snapshots retain the preset owner's count.
 
 Supply an existing project inside the workspace. By default, `session start`
 opens a clip project. Existing scripts can still specify `--clips`. For a

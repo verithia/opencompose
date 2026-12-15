@@ -273,7 +273,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "In a clip workspace, move, mute or unmute one placement or make its clip unique. Use expected_revision and placement_id from project_get. Move takes track_id and start, make_unique takes name, mute and unmute take no other action fields. Refresh target IDs after editing.",
         ),
         arguments::tool::<crate::agent_tools::project_query::GetArgs>(
-            "Inspect revision, owners and track count. Clip projects expose authored.project, typed targets and authored.playback_gap. Read exact source with project_dsl.",
+            "Start with view summary for counts, revision and content_epoch. Clip pages require expected_revision and expected_content_epoch from summary. Repeat with next_offset until null. Omit view for the full snapshot, which can be very large.",
         ),
         arguments::tool::<crate::agent_tools::misc::AudioClipsListArgs>(
             "List audio clips with their zero-based indices, media paths, timeline ranges, playback settings, and project revision.",
@@ -358,7 +358,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Line diff between two DSL strings.",
         ),
         arguments::tool::<crate::agent_tools::search::SearchArgs>(
-            "Search the open project by name before guessing one: tracks, presets, patterns, buses, sections, markers, effects and phrases. Case-insensitive tokens match names and meaningful labels such as an instrument, effect type or section label. Read-only. Returns bounded hits with one addressable `path` per hit, section and marker included.",
+            "Find addressable owners in the open project. Clips support clip, placement, instrument, track, preset, bus and effect. Scores support track, preset, bus, effect, pattern, section, marker and phrase.",
         ),
         // tracks
         arguments::tool::<crate::agent_tools::misc::TracksListArgs>(

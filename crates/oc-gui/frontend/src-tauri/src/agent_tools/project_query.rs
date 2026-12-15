@@ -8,8 +8,103 @@ use crate::tool_registry::arguments::{
 };
 use serde_json::{Value, json};
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    Full,
+    Summary,
+    Targets,
+    Placements,
+    Instruments,
+    Outputs,
+    Routes,
+    Events,
+    Automation,
+    Points,
+}
+
+fn view_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    <View as schemars::JsonSchema>::json_schema(generator)
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "view_schema")]
+    pub view: Option<View>,
+    /// Revision returned by summary. Required on every page.
+    pub expected_revision: Option<u64>,
+    /// Content epoch returned by summary. Required on every page, including inside a batch.
+    pub expected_content_epoch: Option<u64>,
+    /// Optional owner ID. Track for placements, clip for instruments or points, instrument for events, instrument or sample clip or bus for outputs and routes.
+    pub owner_id: Option<u64>,
+    /// Zero-based offset in the filtered result. Continue with next_offset.
+    pub offset: Option<u32>,
+    /// Maximum rows on a page. Defaults to 20. The byte budget may return fewer.
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<u32>,
+}
+
+impl ToolArguments for GetArgs {
+    const ID: ToolId = ToolId::ProjectGet;
+
+    fn decode(value: &Value) -> Result<Self, ArgumentError> {
+        // The original no-argument HTTP tool accepts non-object payloads.
+        if !value.is_object() {
+            return Ok(Self::default());
+        }
+        <Self as serde::Deserialize>::deserialize(value)
+            .map_err(|error| ArgumentError::decode::<Self>(value, error))
+    }
+}
+
+impl GetArgs {
+    pub(super) fn check(&self, revision: u64, epoch: u64) -> Result<View, &'static str> {
+        let view = self.view.unwrap_or(View::Full);
+        let page = !matches!(view, View::Full | View::Summary);
+        if page && (self.expected_revision.is_none() || self.expected_content_epoch.is_none()) {
+            return Err("clip.revision_required");
+        }
+        if self.expected_revision.is_some_and(|v| v != revision)
+            || self.expected_content_epoch.is_some_and(|v| v != epoch)
+        {
+            return Err("clip.stale");
+        }
+        if (!page && (self.limit.is_some() || self.offset.is_some()))
+            || self.limit.is_some_and(|n| !(1..=50).contains(&n))
+            || (self.owner_id.is_some()
+                && (!page || matches!(view, View::Targets | View::Automation)))
+        {
+            return Err("clip.arguments");
+        }
+        Ok(view)
+    }
+}
+
+/// Keep the general catalog complete and narrow bound clients to their reader.
+pub(crate) fn scope_schema(tool: &mut Value, clips: bool) {
+    match tool["name"].as_str() {
+        Some("project_get") if !clips => {
+            tool["description"] = json!(
+                "Use view summary for revision and track count. Omit view for the full score snapshot."
+            );
+            let properties = &mut tool["inputSchema"]["properties"];
+            properties["view"]["enum"] = json!([View::Full, View::Summary]);
+            if let Some(fields) = properties.as_object_mut() {
+                for key in ["owner_id", "offset", "limit"] {
+                    fields.remove(key);
+                }
+            }
+        }
+        Some("project_search") => super::search::scope_schema(tool, clips),
+        _ => {}
+    }
+}
+
 empty_arguments! {
-    GetArgs => ProjectGet,
     DslArgs => ProjectDsl,
 }
 typed_arguments! {
@@ -78,9 +173,19 @@ impl Request {
 /// Execute a decoded project query.
 pub fn execute(state: &AppState, request: Request) -> Result<Value, String> {
     match request {
-        Request::Get(_) => {
-            let snapshot = { commands::snapshot(&state.lock_inner()) };
-            serde_json::to_value(snapshot).map_err(|error| error.to_string())
+        Request::Get(args) => {
+            let inner = state.lock_inner();
+            match args.check(inner.revision, inner.content_epoch)? {
+                View::Full => {
+                    let snapshot = commands::snapshot(&inner);
+                    drop(inner);
+                    serde_json::to_value(snapshot).map_err(|error| error.to_string())
+                }
+                View::Summary => Ok(json!({"workspace":"score", "view":"summary",
+                    "revision":inner.revision, "content_epoch":inner.content_epoch,
+                    "dirty":inner.dirty, "track_count":inner.project.tracks.len()})),
+                _ => Err("Paging is only available for clip projects.".into()),
+            }
         }
         Request::Dsl(_) => {
             let dsl = { state.lock_inner().dsl_source.clone() };
@@ -169,6 +274,11 @@ mod tests {
         let undo = state.lock_inner().undo.undo_entries().len();
         let redo = state.lock_inner().undo.redo_entries().len();
         assert_eq!(query(&state, ToolId::ProjectGet, Value::Null), before);
+        let summary = query(&state, ToolId::ProjectGet, json!({"view":"summary"}));
+        assert_eq!(summary["workspace"], "score");
+        assert_eq!(summary["revision"], before["revision"]);
+        assert_eq!(summary["content_epoch"], epoch);
+        assert!(summary.get("project").is_none());
         assert_eq!(
             query(&state, ToolId::ProjectDsl, json!({"ignored":true}))["dsl"],
             before["dsl_source"]
