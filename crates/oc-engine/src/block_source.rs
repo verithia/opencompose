@@ -1176,6 +1176,14 @@ impl SmartSource {
         self.supports_score_offsets() || matches!(self.source, BlockSource::Clap(_))
     }
 
+    /// Whether All Sound Off clears this source's sustain pedal.
+    pub fn all_sound_off_clears_sustain(&self) -> bool {
+        matches!(
+            self.source,
+            BlockSource::Synth(_) | BlockSource::Performance(_)
+        )
+    }
+
     /// Number of chase messages a hosted source may queue before processing.
     /// Each score message can expand to two MIDI packets. Limiting the batch
     /// to 256 packets leaves room even in the LV2 atom buffer. Native sources

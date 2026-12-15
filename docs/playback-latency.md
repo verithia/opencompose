@@ -1138,8 +1138,12 @@ the next chunk. A longer prefix or an expired attempt restarts the lanes with
 the channel state and notes already active at the seam, including notes held
 by the sustain pedal after key-up.
 
-The worker scans past events once to prepare that state, then reuses it for
-subsequent wraps of the same region and event schedule. Restored voices start
+The worker uses spare lookahead to prepare a late loop. It checks for commands
+between slices of at most 512 historical events and between delivery batches
+(one lane, at most 128 messages for a hosted instrument). A seek discards a
+partial delivery and resets the affected sources before playing from the new
+position. Later passes reuse the prepared event state for that region and
+schedule. All Sound Off respects the source's own sustain reset behavior. Restored voices start
 with fresh envelopes, and effects restart with fresh history. The worker
 restores held keys without reconstructing earlier voice stealing. Hosted
 instruments receive restoration events in bounded batches in discarded source

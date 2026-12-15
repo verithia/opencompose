@@ -1737,6 +1737,7 @@ fn an_expired_loop_preroll_restarts_held_notes_and_skips_history_on_later_passes
     state.preroll_deadline = Some(std::time::Instant::now());
     assert!(state.preroll_expired());
     state.finish_expired_preroll().unwrap();
+    state.drain_loop_chase();
     assert_eq!(state.dsp_cursor, region.start);
     assert_eq!(
         state.loop_chase.as_ref().map(|chase| chase.frame),
@@ -1793,6 +1794,7 @@ fn late_short_loops_restore_pedalled_notes_in_authored_and_performance_lanes() {
         state.start_playing();
         for _ in 0..3 {
             state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+            state.drain_loop_chase();
             assert!(state.seek_target.is_none(), "late loops skip prefix DSP");
             assert_eq!(state.dsp_cursor, region.start);
             assert!(
@@ -5598,12 +5600,15 @@ fn a_loop_pass_ends_at_silence() {
 /// phase question: it may dip through the fades, but it may not go silent.
 #[test]
 fn a_loop_that_ends_inside_a_note_wraps_without_a_silent_callback() {
-    expect_fed(loop_seam_run);
+    // The long region uses DSP preroll, the short region uses event replay.
+    for length in [4096, 2048] {
+        expect_fed(|| loop_seam_run(length));
+    }
 }
 
 /// One attempt at the seam check, with the run abandoned at the stage a starve
 /// interrupted.
-fn loop_seam_run() -> Option<String> {
+fn loop_seam_run(length: u64) -> Option<String> {
     use super::*;
     let sample_rate = 8_000u32;
     let block = 32usize;
@@ -5633,9 +5638,9 @@ fn loop_seam_run() -> Option<String> {
     // Make an accidental interactive seek expire on its first chunk.
     // The loop still has to recover the note that starts at frame zero.
     handle.send(RenderCommand::TestPrerollBudget(std::time::Duration::ZERO));
-    // 2.000 s to 2.512 s at 8 kHz: the region ends inside the held note, and
+    // Start at 2.000 s at 8 kHz: the region ends inside the held note, and
     // its distance from zero prices the preroll the wrap rebuilds.
-    let (region_start, region_end) = (16_000u64, 20_096u64);
+    let (region_start, region_end) = (16_000u64, 16_000 + length);
     handle.playback.set_loop_region(Some(LoopRegion {
         start: region_start,
         end: region_end,

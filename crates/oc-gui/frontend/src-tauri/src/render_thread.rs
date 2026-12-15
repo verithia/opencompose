@@ -417,6 +417,11 @@ pub struct LoopRegion {
 }
 
 impl LoopRegion {
+    fn needs_event_history(&self) -> bool {
+        let length = self.end.saturating_sub(self.start);
+        self.start > MAX_LOOP_HISTORY_FRAMES.min(length.saturating_mul(4))
+    }
+
     /// The frame playback jumps back to once `cursor` reaches the region end.
     ///
     /// `playback_end` bounds the region: audio past the project end does not
@@ -1351,6 +1356,8 @@ struct RenderState {
     preroll_budget: std::time::Duration,
     /// Event state for a loop whose full audio history does not fit its budget.
     loop_chase: Option<loop_chase::LoopChase>,
+    loop_replay: Option<loop_chase::ReplayCursor>,
+    joining_lane: Option<loop_chase::JoiningLane>,
     /// Warm-up staging: pre-render into `rendered_ahead` while playback is idle.
     warm_fill: bool,
     /// Independent pattern/track instrument instances; the SoundFont player is one adapter.
@@ -1509,6 +1516,8 @@ impl RenderState {
             preroll_deadline: None,
             preroll_budget: SEEK_PREROLL_BUDGET,
             loop_chase: None,
+            loop_replay: None,
+            joining_lane: None,
             warm_fill: false,
             renderers: Vec::new(),
             source_specs: Vec::new(),
@@ -2619,7 +2628,8 @@ impl RenderState {
         if lanes.is_empty() {
             return Ok(());
         }
-        self.loop_chase = None;
+        // New lanes append to the existing event schedule. A loop scan
+        // continues at the first lane it has not prepared yet.
         for lane in lanes {
             self.pending_sources.retain(|target| *target != lane.target);
             let lane_index = self.renderers.len();
@@ -3170,7 +3180,10 @@ impl RenderState {
         // DSP only moves forward: a forward seek (including the warm staging)
         // can keep its history, while a backward seek rewinds the lanes to the
         // origin and replays the gap. The instruments stay instantiated.
-        if target < self.render_cursor && self.dsp_cursor != 0 {
+        // An interrupted batch may already have sent note-ons at frame zero.
+        if self.loop_replay.take().is_some()
+            || (target < self.render_cursor && self.dsp_cursor != 0)
+        {
             self.rewind_for_seek()?;
         }
         self.playing = playing;
@@ -3181,8 +3194,6 @@ impl RenderState {
             SeekTarget::LoopStart(_) => crate::audio::RESUME_FADE_FRAMES,
         };
         if let SeekTarget::LoopStart(region) = destination {
-            let frames = region.end.saturating_sub(region.start);
-            let history_limit = MAX_LOOP_HISTORY_FRAMES.min(frames.saturating_mul(4));
             if self
                 .loop_chase
                 .as_ref()
@@ -3190,7 +3201,7 @@ impl RenderState {
             {
                 self.loop_chase = None;
             }
-            if self.loop_chase.is_some() || target > history_limit {
+            if self.loop_chase.is_some() || region.needs_event_history() {
                 return self.restore_loop_chase(target);
             }
         }
@@ -3233,6 +3244,7 @@ impl RenderState {
     /// A source that cannot restore its own DSP state is rebuilt alone; the
     /// other lanes keep their instances and plugin state.
     fn rewind_for_seek(&mut self) -> Result<(), String> {
+        self.joining_lane = None;
         let transport = self
             .transport
             .as_ref()
@@ -3912,6 +3924,7 @@ fn render_loop(
         // Check for commands (non-blocking when playing, blocking when idle)
         let cmd = if state.playing
             || state.seek_target.is_some()
+            || state.joining_lane.is_some()
             || state.warm_fill
             || state.processing_fault
         {
@@ -4090,7 +4103,8 @@ fn render_loop(
                             0
                         }
                     };
-                    if state.seek_target.unwrap_or(state.render_cursor) != start_frame
+                    if (state.loop_replay.is_some()
+                        || state.seek_target.unwrap_or(state.render_cursor) != start_frame)
                         && let Err(error) = state.seek_to(start_frame)
                     {
                         discard_failed_graph(&mut state, &playback, error, Some(run));
@@ -4456,6 +4470,14 @@ fn render_loop(
             std::thread::sleep(std::time::Duration::from_millis(1));
             continue;
         }
+        // Only one lane load is outstanding. Finish its event state before
+        // requesting the next lane or producing audio with this one.
+        if state.joining_lane.is_some() {
+            if let Err(error) = state.resume_joining_lane() {
+                fail_playback(&mut state, &playback, error);
+            }
+            continue;
+        }
         state.request_deferred_lane(
             &build_tx,
             playback
@@ -4558,7 +4580,13 @@ fn render_loop(
             continue;
         }
 
-        if state.seek_target.is_some() {
+        if let Some(target) = state.seek_target {
+            if state.loop_replay.is_some() {
+                if let Err(error) = state.resume_loop_chase(target) {
+                    fail_playback(&mut state, &playback, error);
+                }
+                continue;
+            }
             if state.preroll_expired() {
                 if let Err(error) = state.finish_expired_preroll() {
                     fail_playback(&mut state, &playback, error);
@@ -4692,6 +4720,19 @@ fn render_loop(
                     playback.ready.store(true, Ordering::Release);
                 }
             } else {
+                // Spend idle lookahead on a late loop, yielding after each
+                // slice to recheck the ring and transport commands.
+                if state.play_end_frame.is_none()
+                    && let Some(mut region) = playback.armed_loop_region()
+                {
+                    region.end = region.end.min(state.timeline_end());
+                    if region.start < region.end
+                        && region.needs_event_history()
+                        && state.prepare_loop_slice(region.start)
+                    {
+                        continue;
+                    }
+                }
                 // Lookahead is full — sleep briefly to avoid busy-waiting
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }

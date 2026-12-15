@@ -44,9 +44,17 @@ struct ChaseState {
     voices: HashMap<VoiceKey, Voice>,
     native_tokens: VecDeque<u64>,
     pedal: [bool; SOUNDING_CHANNELS],
+    all_sound_off_clears_sustain: bool,
 }
 
 impl ChaseState {
+    fn new(all_sound_off_clears_sustain: bool) -> Self {
+        Self {
+            all_sound_off_clears_sustain,
+            ..Self::default()
+        }
+    }
+
     fn push(&mut self, index: usize, event: &MidiMessage) {
         use MidiMessage::*;
         let control = match event {
@@ -115,6 +123,12 @@ impl ChaseState {
                     64 => self.set_pedal(*channel, *value >= 64),
                     120 => {
                         self.retain_voices(|voice| voice.channel != *channel);
+                        if self.all_sound_off_clears_sustain
+                            && let Some(pedal) = self.pedal.get_mut(usize::from(*channel))
+                        {
+                            *pedal = false;
+                            self.controls.remove(&Control::Cc(*channel, 64));
+                        }
                         return;
                     }
                     121 => {
@@ -217,48 +231,88 @@ impl ChaseState {
     }
 }
 
-fn score_chase<'a>(events: impl Iterator<Item = (usize, &'a MidiMessage)>) -> Vec<usize> {
-    let mut state = ChaseState::default();
-    for (index, event) in events {
-        state.push(index, event);
+fn performance_message(command: &ScheduledCommand) -> MidiMessage {
+    let channel = command.channel;
+    // Select with the same MIDI rules as a score lane. Dispatch the
+    // original command so performance note-offs retain their velocity.
+    match command.message {
+        ChannelCommand::NoteOn { note, velocity } => MidiMessage::NoteOn {
+            channel,
+            note,
+            velocity,
+        },
+        ChannelCommand::NoteOff { note, .. } => MidiMessage::NoteOff { channel, note },
+        ChannelCommand::ControlChange { controller, value } => MidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        },
+        ChannelCommand::ProgramChange { program } => {
+            MidiMessage::ProgramChange { channel, program }
+        }
+        ChannelCommand::PitchBend { value } => MidiMessage::PitchBend { channel, value },
+        ChannelCommand::ChannelPressure { pressure } => {
+            MidiMessage::ChannelPressure { channel, pressure }
+        }
+        ChannelCommand::PolyPressure { note, pressure } => MidiMessage::PolyPressure {
+            channel,
+            note,
+            pressure,
+        },
     }
-    state.events()
 }
 
-fn performance_chase(events: &[ScheduledCommand]) -> Vec<usize> {
-    let mut state = ChaseState::default();
-    for (index, command) in events.iter().enumerate() {
-        let channel = command.channel;
-        // Select with the same MIDI rules as a score lane. Dispatch the
-        // original command so performance note-offs retain their velocity.
-        let event = match command.message {
-            ChannelCommand::NoteOn { note, velocity } => MidiMessage::NoteOn {
-                channel,
-                note,
-                velocity,
-            },
-            ChannelCommand::NoteOff { note, .. } => MidiMessage::NoteOff { channel, note },
-            ChannelCommand::ControlChange { controller, value } => MidiMessage::ControlChange {
-                channel,
-                controller,
-                value,
-            },
-            ChannelCommand::ProgramChange { program } => {
-                MidiMessage::ProgramChange { channel, program }
-            }
-            ChannelCommand::PitchBend { value } => MidiMessage::PitchBend { channel, value },
-            ChannelCommand::ChannelPressure { pressure } => {
-                MidiMessage::ChannelPressure { channel, pressure }
-            }
-            ChannelCommand::PolyPressure { note, pressure } => MidiMessage::PolyPressure {
-                channel,
-                note,
-                pressure,
-            },
-        };
-        state.push(index, &event);
+const EVENTS_PER_TURN: usize = 512;
+
+struct LaneScan {
+    score: ChaseState,
+    performance: ChaseState,
+    score_pos: usize,
+    performance_pos: usize,
+    score_end: usize,
+    performance_end: usize,
+}
+
+impl LaneScan {
+    fn new(source: &SmartSource, score_end: usize, performance_end: usize) -> Self {
+        let clears_pedal = source.all_sound_off_clears_sustain();
+        Self {
+            score: ChaseState::new(clears_pedal),
+            performance: ChaseState::new(clears_pedal),
+            score_pos: 0,
+            performance_pos: 0,
+            score_end,
+            performance_end,
+        }
     }
-    state.events()
+
+    fn advance(&mut self, state: &RenderState, lane: usize, budget: usize) -> bool {
+        let end = self.score_pos.saturating_add(budget).min(self.score_end);
+        for &index in &state.events_by_track[lane][self.score_pos..end] {
+            self.score.push(index, &state.events[index].event);
+        }
+        let remaining = budget - (end - self.score_pos);
+        self.score_pos = end;
+        let end = self
+            .performance_pos
+            .saturating_add(remaining)
+            .min(self.performance_end);
+        for index in self.performance_pos..end {
+            let command = &state.performance_events[lane][index];
+            self.performance.push(index, &performance_message(command));
+        }
+        self.performance_pos = end;
+        self.score_pos == self.score_end && end == self.performance_end
+    }
+
+    fn finish(self) -> LaneChase {
+        LaneChase {
+            score_end: self.score_end,
+            performance_end: self.performance_end,
+            score: self.score.events(),
+            performance: self.performance.events(),
+        }
+    }
 }
 
 struct LaneChase {
@@ -271,67 +325,146 @@ struct LaneChase {
 pub(super) struct LoopChase {
     pub(super) frame: u64,
     lanes: Vec<LaneChase>,
+    scan: Option<LaneScan>,
+}
+
+#[derive(Default)]
+pub(super) struct ReplayCursor {
+    lane: usize,
+    offset: usize,
+}
+
+pub(super) struct JoiningLane {
+    lane: usize,
+    frame: u64,
+    stage: JoinStage,
+}
+
+enum JoinStage {
+    Scan(Box<LaneScan>),
+    Deliver(LaneChase, usize),
 }
 
 impl RenderState {
-    /// Catch a newly admitted lane up to the current DSP cursor.
+    /// A deferred lane may join after its slot in an unfinished rewind.
     pub(super) fn replay_channel_state(&mut self, lane: usize) -> Result<(), String> {
-        let score_end = self.track_event_cursors[lane];
-        let performance_end = self.performance_cursors[lane];
-        let score = self.events_by_track[lane][..score_end]
-            .iter()
-            .map(|&index| (index, &self.events[index].event));
-        let chase = LaneChase {
-            score_end,
-            performance_end,
-            score: score_chase(score),
-            performance: performance_chase(&self.performance_events[lane][..performance_end]),
+        let frame = match &self.loop_replay {
+            Some(cursor) if lane < cursor.lane => self.seek_target.unwrap_or(self.dsp_cursor),
+            _ => self.dsp_cursor,
         };
-        self.dispatch_lane_chase(lane, self.dsp_cursor, &chase)
+        let scan = LaneScan::new(
+            &self.renderers[lane],
+            self.track_event_cursors[lane],
+            self.performance_cursors[lane],
+        );
+        self.joining_lane = Some(JoiningLane {
+            lane,
+            frame,
+            stage: JoinStage::Scan(Box::new(scan)),
+        });
+        self.resume_joining_lane()
+    }
+
+    pub(super) fn resume_joining_lane(&mut self) -> Result<(), String> {
+        let mut job = self.joining_lane.take().expect("admitted lane");
+        let (events, offset) = match job.stage {
+            JoinStage::Scan(mut scan) => {
+                if !scan.advance(self, job.lane, EVENTS_PER_TURN) {
+                    job.stage = JoinStage::Scan(scan);
+                    self.joining_lane = Some(job);
+                    return Ok(());
+                }
+                (scan.finish(), 0)
+            }
+            JoinStage::Deliver(events, offset) => (events, offset),
+        };
+        if let Some(next) = self.dispatch_lane_chase(job.lane, job.frame, &events, offset)? {
+            job.stage = JoinStage::Deliver(events, next);
+            self.joining_lane = Some(job);
+        }
+        Ok(())
+    }
+
+    /// Prepare one lane in slices. Use spare lookahead before the first seam.
+    pub(super) fn prepare_loop_slice(&mut self, frame: u64) -> bool {
+        if self
+            .loop_chase
+            .as_ref()
+            .is_some_and(|chase| chase.frame != frame)
+        {
+            self.loop_chase = None;
+        }
+        let mut chase = self.loop_chase.take().unwrap_or_else(|| LoopChase {
+            frame,
+            lanes: Vec::new(),
+            scan: None,
+        });
+        let lane = chase.lanes.len();
+        if lane < self.renderers.len() {
+            let scan = chase.scan.get_or_insert_with(|| {
+                let score_end = self.events_by_track[lane]
+                    .partition_point(|&index| self.events[index].time_samples < frame);
+                let performance_end =
+                    self.performance_events[lane].partition_point(|event| event.sample < frame);
+                LaneScan::new(&self.renderers[lane], score_end, performance_end)
+            });
+            if scan.advance(self, lane, EVENTS_PER_TURN) {
+                chase
+                    .lanes
+                    .push(chase.scan.take().expect("active lane scan").finish());
+            }
+        }
+        self.loop_chase = Some(chase);
+        lane < self.renderers.len()
     }
 
     pub(super) fn restore_loop_chase(&mut self, frame: u64) -> Result<(), String> {
-        let chase = self.loop_chase.take().unwrap_or_else(|| {
-            let lanes = self
-                .events_by_track
-                .iter()
-                .zip(&self.performance_events)
-                .map(|(score, performance)| {
-                    let score_end =
-                        score.partition_point(|&event| self.events[event].time_samples < frame);
-                    let performance_end = performance.partition_point(|event| event.sample < frame);
-                    LaneChase {
-                        score_end,
-                        performance_end,
-                        score: score_chase(
-                            score[..score_end]
-                                .iter()
-                                .map(|&event| (event, &self.events[event].event)),
-                        ),
-                        performance: performance_chase(&performance[..performance_end]),
-                    }
-                })
-                .collect();
-            LoopChase { frame, lanes }
-        });
-        debug_assert_eq!(chase.frame, frame);
-        for (lane, events) in chase.lanes.iter().enumerate() {
-            self.track_event_cursors[lane] = events.score_end;
-            self.performance_cursors[lane] = events.performance_end;
-            if self
-                .deferred
-                .as_ref()
-                .is_some_and(|deferred| deferred.is_pending(lane))
-            {
-                continue;
+        self.seek_target = Some(frame);
+        self.preroll_deadline = None;
+        self.loop_replay = Some(ReplayCursor::default());
+        self.resume_loop_chase(frame)
+    }
+
+    #[cfg(test)]
+    pub(super) fn drain_loop_chase(&mut self) {
+        for _ in 0..1000 {
+            if self.loop_replay.is_none() {
+                return;
             }
-            self.dispatch_lane_chase(lane, frame, events)?;
+            self.resume_loop_chase(self.seek_target.unwrap()).unwrap();
+        }
+        panic!("loop chase did not finish");
+    }
+
+    /// Yield to the command pump after one scan slice or one delivery batch.
+    pub(super) fn resume_loop_chase(&mut self, frame: u64) -> Result<(), String> {
+        if self.prepare_loop_slice(frame) {
+            return Ok(());
+        }
+        let chase = self.loop_chase.take().expect("prepared loop");
+        let mut cursor = self.loop_replay.take().expect("loop replay in progress");
+        if let Some(events) = chase.lanes.get(cursor.lane) {
+            let lane = cursor.lane;
+            let pending = self.deferred.as_ref().is_some_and(|d| d.is_pending(lane));
+            if !pending
+                && let Some(next) = self.dispatch_lane_chase(lane, frame, events, cursor.offset)?
+            {
+                cursor.offset = next;
+            } else {
+                self.track_event_cursors[lane] = events.score_end;
+                self.performance_cursors[lane] = events.performance_end;
+                cursor.lane += 1;
+                cursor.offset = 0;
+            }
+        }
+        if cursor.lane == chase.lanes.len() {
+            self.render_cursor = frame;
+            self.dsp_cursor = frame;
+            self.seek_target = None;
+        } else {
+            self.loop_replay = Some(cursor);
         }
         self.loop_chase = Some(chase);
-        self.render_cursor = frame;
-        self.dsp_cursor = frame;
-        self.seek_target = None;
-        self.preroll_deadline = None;
         Ok(())
     }
 
@@ -340,27 +473,27 @@ impl RenderState {
         lane: usize,
         frame: u64,
         chase: &LaneChase,
-    ) -> Result<(), String> {
+        offset: usize,
+    ) -> Result<Option<usize>, String> {
         enum Event<'a> {
             Score(&'a MidiMessage),
             Performance(&'a ScheduledCommand),
         }
         let source = &mut self.renderers[lane];
-        source.set_project_frame(frame);
+        if offset == 0 {
+            source.set_project_frame(frame);
+        }
         let sounding = lane_sounding(&mut self.sounding, lane);
-        let events = chase
-            .score
-            .iter()
-            .map(|&index| Event::Score(&self.events[index].event))
-            .chain(
-                chase
-                    .performance
-                    .iter()
-                    .map(|&index| Event::Performance(&self.performance_events[lane][index])),
-            );
         let count = chase.score.len() + chase.performance.len();
         let batch = source.chase_batch_messages();
-        for (index, event) in events.enumerate() {
+        let end = (offset + batch.unwrap_or(EVENTS_PER_TURN)).min(count);
+        for index in offset..end {
+            let event = if let Some(&score) = chase.score.get(index) {
+                Event::Score(&self.events[score].event)
+            } else {
+                let command = chase.performance[index - chase.score.len()];
+                Event::Performance(&self.performance_events[lane][command])
+            };
             match event {
                 Event::Score(message) => {
                     source.send(message)?;
@@ -394,13 +527,103 @@ impl RenderState {
                 }
             }
         }
-        Ok(())
+        Ok((end < count).then_some(end))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_sound_off_clears_chased_sustain_only_for_sources_that_reset_it() {
+        let cc = |channel, controller, value| MidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        };
+        let on = |channel| MidiMessage::NoteOn {
+            channel,
+            note: 60,
+            velocity: 100,
+        };
+        let off = |channel| MidiMessage::NoteOff { channel, note: 60 };
+        let events = [
+            cc(0, 64, 127),
+            cc(1, 64, 127),
+            on(0),
+            off(0),
+            cc(0, 120, 0),
+            on(0),
+            off(0),
+            on(1),
+            off(1),
+        ];
+
+        let mut clears_pedal = ChaseState::new(true);
+        let mut keeps_pedal = ChaseState::new(false);
+        for (index, event) in events.iter().enumerate() {
+            clears_pedal.push(index, event);
+            keeps_pedal.push(index, event);
+        }
+        assert_eq!(clears_pedal.events(), [1, 7, 8]);
+        assert_eq!(keeps_pedal.events(), [0, 1, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn open_synth_loop_chase_does_not_revive_notes_released_after_all_sound_off() {
+        let score = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {amp.release: 0.02s, amp.sustain: 0.9, control_brightness_cc: 120}
+@track keys | preset: p, instrument: synth/lead
+  automation: sustain {1:1=100%}
+  automation: brightness {1:2=0%}
+  @phrase lead [1:3 - 1:4]
+    C4 q mf
+"#,
+        )
+        .unwrap();
+        let performance = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {amp.release: 0.02s, amp.sustain: 0.9}
+@track keys | preset: p, instrument: synth/lead
+  performance: { @0 ch0 cc 64 127; @1 ch0 cc 120 0; @2 ch0 note_on 60 90; @3 ch0 note_off 60 0; }
+"#,
+        )
+        .unwrap();
+        let region = LoopRegion {
+            start: 20_000,
+            end: 20_256,
+        };
+
+        for project in [score, performance] {
+            let mut state = RenderState::new(8_000);
+            state.load_project(&project, PathBuf::new()).unwrap();
+            state.start_playing();
+            let mut heard_note = false;
+            while state.render_cursor < region.start {
+                let frames = (region.start - state.render_cursor).min(CHUNK_FRAMES as u64);
+                let prefix = state.render_chunk(frames as usize);
+                assert_eq!(prefix.len(), frames as usize * 2);
+                heard_note |= prefix.iter().any(|sample| sample.abs() > 0.001);
+            }
+            assert!(heard_note);
+            let frames = (region.end - region.start) as usize;
+            let reference = state.render_chunk(frames);
+            assert_eq!(reference.len(), frames * 2);
+            assert!(reference.iter().all(|sample| sample.abs() < 0.001));
+
+            state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+            state.drain_loop_chase();
+            let head = state.render_chunk(frames);
+            assert_eq!(head.len(), reference.len());
+            assert!(head.iter().all(|sample| sample.abs() < 0.001));
+        }
+    }
 
     #[test]
     fn a_large_hosted_chase_leaves_the_first_audible_blocks_midi_queue_free() {
@@ -464,8 +687,29 @@ mod tests {
             end: 20_256,
         };
         state.start_playing();
+        state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+        let scan = state.loop_chase.as_ref().unwrap().scan.as_ref().unwrap();
+        assert_eq!(scan.performance_pos, EVENTS_PER_TURN);
+        assert_eq!(state.dsp_cursor, 0);
+        state.seek_to(0).unwrap();
+        assert!(state.loop_replay.is_none());
+        while state.prepare_loop_slice(region.start) {}
+        state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+        assert_eq!(state.loop_replay.as_ref().unwrap().offset, 128);
+        // Discard the partially delivered batch before a fresh pass.
+        state.seek_to(0).unwrap();
+        assert!(state.loop_replay.is_none());
+        state.performance_cursors[0] = 1281;
+        state.replay_channel_state(0).unwrap();
+        assert!(state.joining_lane.is_some());
+        while state.joining_lane.is_some() {
+            state.resume_joining_lane().unwrap();
+        }
+        state.rewind_for_seek().unwrap();
         for _ in 0..2 {
             state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+            assert!(state.loop_replay.is_some(), "hosted batches must yield");
+            state.drain_loop_chase();
             assert_eq!(state.dsp_cursor, region.start);
             assert!(!state.processing_failed());
             let head = state.render_chunk(128);
@@ -493,7 +737,7 @@ mod tests {
         };
 
         for release in [None, Some(64), Some(120), Some(121), Some(123)] {
-            let mut state = ChaseState::default();
+            let mut state = ChaseState::new(true);
             state.push(0, &native_on(1, 0, 36));
             for token in 2..=201 {
                 if matches!(release, Some(64 | 121)) {
