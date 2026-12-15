@@ -70,7 +70,7 @@ its latest snapshot.
 
 ## File publication and media reservations
 
-`project_ownership` owns the project lease and the no-overwrite operation
+`project_ownership.rs` owns the project lease and the no-overwrite operation
 shared by new files and same-folder moves. The relocation guard stays active
 through history relocation and cross-folder cleanup. Save and import use
 `project_resources::reservations` for media. A save checks up to 32 distinct
@@ -82,5 +82,5 @@ a candidate. These reservations coordinate participating processes only.
 `file_rename` publishes both rendered files and project files. Only an
 explicit replacement may overwrite a destination. A move must preserve the
 original Windows attributes even on refusal. During history relocation,
-`project_persist` refuses agent publication before capturing a new write,
+`project_persist.rs` refuses agent publication before capturing a new write,
 so the journal marker and backup still describe the relocated file.
