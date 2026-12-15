@@ -297,11 +297,12 @@ fn add(
             let snapshot = snapshot.ok_or_else(stale_inventory)?;
             let info = oc_host::resolve_inventory_selector(&snapshot.plugins, format, &plugin_id)
                 .filter(|info| {
-                    snapshot.bundle_available(info)
-                        && info.category == PluginCategory::Instrument
-                        && Path::new(&info.path).exists()
+                    snapshot.bundle_available(info) && info.category == PluginCategory::Instrument
                 })
                 .ok_or_else(stale_inventory)?;
+            if !Path::new(&info.path).exists() {
+                return Err(unavailable());
+            }
             let kind = match format {
                 PluginFormat::Internal => return Err(unavailable()),
                 PluginFormat::Vst2 => DeviceKind::Vst2,

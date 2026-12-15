@@ -166,7 +166,19 @@ pub fn plugin_binary_identity(info: &PluginInfo) -> Option<PluginBinaryIdentity>
 /// Fingerprint a bundle or bare executable path.
 pub fn plugin_binary_identity_path(bundle: &Path) -> Option<PluginBinaryIdentity> {
     let binary = crate::bundle::binary_path(bundle).unwrap_or_else(|| bundle.to_path_buf());
-    let mut file = std::fs::File::open(&binary).ok()?;
+    let listed = std::fs::metadata(&binary).ok()?;
+    if !listed.is_file() || listed.len() > MAX_HASH_BYTES {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A replacement with a FIFO between stat and open cannot block preparation.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(&binary).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_HASH_BYTES {
         return None;
