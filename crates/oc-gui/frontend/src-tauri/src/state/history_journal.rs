@@ -798,6 +798,9 @@ impl AppStateInner {
             return Ok(());
         }
         if let Some(doc) = &self.authored {
+            // A newly attached window can be clean before its first clip
+            // head is durable. Keep failures due until sync_journal succeeds.
+            self.undo.dirty = true;
             let head =
                 super::clip_document::encode_head(doc, &self.dsl_source).map_err(restore_text)?;
             self.undo.sync_journal(&head)?;
