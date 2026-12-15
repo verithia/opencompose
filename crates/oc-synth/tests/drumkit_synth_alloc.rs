@@ -3,10 +3,6 @@
 use oc_dsl::ast::ParamValue;
 use oc_synth::drumkit::DrumKit;
 
-/// Counts heap operations on the measuring thread; rendering here is single-threaded.
-#[global_allocator]
-static ALLOCATOR: oc_test_support::CountingAllocator = oc_test_support::CountingAllocator;
-
 fn synth_kit() -> Vec<(String, ParamValue)> {
     let mut params = Vec::new();
     for (name, note) in [

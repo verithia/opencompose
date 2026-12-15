@@ -41,13 +41,9 @@ describe("BusGraph", () => {
     return { ...result, selected, setSelected };
   }
 
-  it("renders without crashing", () => {
-    const { container } = renderGraph();
-    expect(container.querySelector(".bus-graph")).toBeTruthy();
-  });
-
   it("renders an SVG element", () => {
     const { container } = renderGraph();
+    expect(container.querySelector(".bus-graph")).toBeTruthy();
     expect(container.querySelector("svg")).toBeTruthy();
   });
 

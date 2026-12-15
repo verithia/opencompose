@@ -36,8 +36,10 @@ saying why, and an entry in `scripts/check-test-binaries.py`.
 
 ## Commands
 
-While iterating, run only the owner's tests. Run the broader set once, at
-delivery.
+While iterating, run only the owner's tests. Batch compatible filters in one
+invocation. Reuse the exact test artifact for isolated runs, and check that
+the requested cases ran. Keep required profile and feature variants distinct.
+Run the broader set once, at delivery.
 
 ```sh
 # Rust
@@ -47,7 +49,7 @@ cargo test -p oc-engine --test all -- <filter>
 cargo test --workspace
 
 # Performance and CPU-budget harnesses (opt-in)
-cargo test --workspace --features perf-tests --profile perf
+cargo test --locked -p oc-dsl -p oc-dsp -p oc-engine -p oc-synth-core --features perf-tests --profile perf
 
 # Frontend (from crates/oc-gui/frontend/)
 npx tsc -b --noEmit

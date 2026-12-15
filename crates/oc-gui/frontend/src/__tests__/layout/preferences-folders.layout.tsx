@@ -7,13 +7,13 @@
  * rather than widening it, and the details strip wraps a long path inside the
  * block.
  *
- * Run with `npm run layout-check`. Screenshots land in
- * `tmp/layout-check/shots/preferences-folders-<locale>-<theme>.png`.
+ * Run with `npm run layout-check`. Set `OCP_LAYOUT_ARTIFACT_DIR` to keep
+ * screenshots of passing fixtures.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { capture } from "./capture";
+import { capture, withLayoutDiagnostics, writePassingLayoutArtifact } from "./capture";
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { chromium, webkit, type Browser } from "@playwright/test";
 import { PreferencesModal } from "../../components/PreferencesModal";
@@ -24,7 +24,6 @@ import type { LocalContentSummary, SearchedFolder } from "../../stores/pluginApi
 import { invokeMock, listenMock } from "../setup";
 
 const STYLE_ROOT = path.resolve(process.cwd(), "src/styles");
-const SHOT_DIR = path.resolve(process.cwd(), "tmp/layout-check/shots");
 const manifest = readFileSync(path.join(STYLE_ROOT, "daw.css"), "utf8");
 const stylesheet = [...manifest.matchAll(/@import\s+"([^"]+)";/g)]
   .map((match) => readFileSync(path.resolve(STYLE_ROOT, match[1]), "utf8")).join("\n")
@@ -66,7 +65,6 @@ let safari: Browser;
 beforeAll(async () => {
   browser = await chromium.launch({ headless: true });
   safari = await webkit.launch({ headless: true });
-  mkdirSync(SHOT_DIR, { recursive: true });
 });
 afterAll(async () => {
   await browser?.close();
@@ -187,7 +185,8 @@ describe("Folders preferences page layout", () => {
         fireEvent.click(screen.getByTitle(LONG));
 
         const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
-        try {
+        const artifact = `preferences-folders-${locale}-${theme}`;
+        await withLayoutDiagnostics(page, () => artifact, async () => {
           await page.setContent(`<!doctype html><html data-theme="${theme}"><head>
             <meta charset="utf-8"><style>${stylesheet} html,body{margin:0}
             *,*::before,*::after{animation:none!important;transition:none!important}</style></head>
@@ -224,7 +223,7 @@ describe("Folders preferences page layout", () => {
             return problems;
           });
           expect(found).toEqual([]);
-          await capture(page, path.join(SHOT_DIR, `preferences-folders-${locale}-${theme}.png`));
+          await writePassingLayoutArtifact(`${artifact}.png`, file => capture(page, file));
           // Scrolled to the end, the last row clears the strip instead of hiding under it.
           const hidden = await page.evaluate(() => {
             const scroller = document.querySelector(".preferences-page")!;
@@ -235,10 +234,8 @@ describe("Folders preferences page layout", () => {
             return last.bottom > strip.top + 1 ? `last row under the details by ${last.bottom - strip.top}px` : null;
           });
           expect(hidden).toBeNull();
-          await capture(page, path.join(SHOT_DIR, `preferences-folders-${locale}-${theme}-end.png`));
-        } finally {
-          await page.close();
-        }
+          await writePassingLayoutArtifact(`${artifact}-end.png`, file => capture(page, file));
+        });
       });
     }
   }
