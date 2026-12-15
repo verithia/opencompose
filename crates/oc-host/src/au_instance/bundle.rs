@@ -160,22 +160,6 @@ pub(crate) fn inspect_bundle_inventory(path: &Path) -> Result<Vec<PluginInfo>, A
     )])
 }
 
-#[cfg(test)]
-pub(crate) fn collect_au_bundles(dir: &Path, all: &mut Vec<PluginInfo>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("component") {
-            continue;
-        }
-        if let Ok(entries) = inspect_bundle_inventory(&path) {
-            all.extend(entries);
-        }
-    }
-}
-
 /// Resolve a registered AudioUnit without scanning or loading other formats.
 pub fn resolve_plugin_metadata(selector: &str) -> Result<PluginInfo, AuError> {
     let description = resolve_component(selector)?;
@@ -233,8 +217,7 @@ mod tests {
               </array>
             </dict></plist>
         "#).unwrap();
-        let mut plugins = Vec::new();
-        collect_au_bundles(root.path(), &mut plugins);
+        let plugins = inspect_bundle_inventory(&bundle).unwrap();
         let [effect, instrument] = plugins.as_slice() else {
             panic!("expected two hostable classes")
         };

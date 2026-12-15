@@ -32,8 +32,6 @@ pub use au_guard::{AuForeignError, AuForeignFault, AuForeignFaultKind};
 mod authored_parameters;
 mod bundle;
 pub use authored_parameters::{AuAuthoredParameterKey, AuAuthoredParameterOwner};
-#[cfg(test)]
-pub(crate) use bundle::collect_au_bundles;
 pub(crate) use bundle::inspect_bundle_inventory;
 pub use bundle::resolve_plugin_metadata;
 

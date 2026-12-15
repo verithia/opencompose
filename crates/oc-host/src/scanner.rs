@@ -1666,8 +1666,7 @@ mod tests {
     fn native_failure_does_not_quarantine_the_translated_vst2_runtime() {
         let fixture = QuarantineFixture::new("translated-vst2");
         fixture.write_binary(&[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
-        let mut receipt = fixture.failed_receipt();
-        receipt.format = PluginFormat::Vst2;
+        let mut receipt = new_receipt(&fixture.bundle, PluginFormat::Vst2);
         assert!(!quarantines(&receipt, now_unix()));
         receipt.runtime = ScanRuntime::IntelVst2Playback;
         assert!(quarantines(&receipt, now_unix()));
@@ -2398,19 +2397,6 @@ mod tests {
         assert!(receipt.error.is_some());
     }
 
-    /// A temporary directory holding one bundle directory.
-    #[cfg(target_os = "macos")]
-    fn bundle_root(tag: &str, bundle: &str) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!(
-            "ocp-scan-{tag}-{}-{}",
-            std::process::id(),
-            now_unix()
-        ));
-        let path = base.join(bundle);
-        fs::create_dir_all(&path).expect("create the bundle");
-        (base, path)
-    }
-
     /// A bundle path whose bytes are not valid UTF-8.
     ///
     /// APFS refuses to create such a name, so the path is built in memory; a
@@ -2471,10 +2457,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_au_pass_lists_a_component_with_a_path() {
-        let (base, bundle) = bundle_root("au", "Legacy.component");
-        let mut listed = Vec::new();
-        crate::au_instance::collect_au_bundles(&base, &mut listed);
-        let _ = fs::remove_dir_all(&base);
+        let base = tempfile::tempdir().unwrap();
+        let bundle = base.path().join("Legacy.component");
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        let files = crate::discover_plugin_files_in(base.path());
+        assert_eq!(files, [(bundle.clone(), PluginFormat::Au)]);
+        assert!(crate::au_instance::inspect_bundle_inventory(&bundle).is_err());
+        // A valid legacy package has a plist but no AudioComponents table.
+        fs::write(
+            bundle.join("Contents/Info.plist"),
+            br#"<plist version="1.0"><dict/></plist>"#,
+        )
+        .unwrap();
+        let listed = crate::au_instance::inspect_bundle_inventory(&bundle).unwrap();
 
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].id.is_empty(), "an AU id is never empty");
@@ -2503,8 +2498,7 @@ mod tests {
         let bundle = root.join("Legacy.vst3");
         fs::create_dir_all(&bundle).expect("create the non-UTF-8 directory");
 
-        let mut found = Vec::new();
-        super::super::collect_plugin_files(&root, super::super::MAX_BUNDLE_DEPTH, &mut found);
+        let found = crate::discover_plugin_files_in(&root);
         let _ = fs::remove_dir_all(&base);
 
         assert_eq!(found.len(), 1, "found {found:?}");

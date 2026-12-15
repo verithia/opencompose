@@ -555,8 +555,9 @@ pub fn scan_observed_plugins(mut roots: Vec<RootObservation>, force: bool) -> Pl
                 .entry((bundle.path.clone(), bundle.format))
                 .or_insert_with(|| {
                     let entries = match bundle.format {
-                        PluginFormat::Lv2 => lv2::metadata::scan_bundle(path)
-                            .map(|entries| entries.iter().map(lv2::plugin_info).collect()),
+                        PluginFormat::Lv2 => lv2::metadata::scan_bundle(path).map(|entries| {
+                            entries.iter().map(lv2::plugin_info).collect::<Vec<_>>()
+                        }),
                         #[cfg(target_os = "macos")]
                         PluginFormat::Au => au_instance::inspect_bundle_inventory(path)
                             .map_err(|error| error.to_string()),
