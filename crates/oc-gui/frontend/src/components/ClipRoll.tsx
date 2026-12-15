@@ -1,7 +1,7 @@
 import { createRollZoom } from "./ClipRollZoom";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
-import { type DraftReader, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
+import { type DraftReader, hasClipDraft, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
@@ -110,6 +110,7 @@ export function ClipRoll(props: Props) {
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
   const blocked = () => terminalEditing() || store.clipMenuPending() || !!store.dslDraft() || store.documentLoadPending;
+  const mutationBlocked = () => blocked() || hasClipDraft();
   const context = createMemo(() => ({
     // A published Save As can change only the path. Retire the old fields
     // and pointer gesture before scopedEdit reads the new publication epoch.
@@ -213,7 +214,7 @@ export function ClipRoll(props: Props) {
     return pad?.note ? pitchToMidi(pad.note) : undefined;
   }
   function beginInsert(lane?: Lane, start?: number) {
-    if (blocked()) return;
+    if (mutationBlocked()) return;
     const note = selected();
     const key = lane ?? note?.lane ?? defaultLane();
     // Kits can be authored with pitched notes or pad names. Do not mix
@@ -269,7 +270,7 @@ export function ClipRoll(props: Props) {
     if (lane != null) return { lane, q: (x - rect.left) / rect.width * roll().end };
   }
   function gesture(e: PointerEvent & { currentTarget: HTMLButtonElement }, note: Note) {
-    if (e.button !== 0 || isSecondaryClick(e) || blocked() || store.documentDecisionActive()) return;
+    if (e.button !== 0 || isSecondaryClick(e) || mutationBlocked() || store.documentDecisionActive()) return;
     select(note);
     insert(undefined);
     e.currentTarget.focus({ preventScroll: true });
@@ -317,7 +318,7 @@ export function ClipRoll(props: Props) {
   return <section class="ce-performance" role="group" aria-label={title()}>
     <header><strong>{title()}</strong><span>{props.part.name}</span>
       <zoom.Controls />
-      <label>{t("clipEditor.channel")} <select aria-label={t("clipEditor.channel")} disabled={blocked()} value={props.part.midi_channel ?? ""}
+      <label>{t("clipEditor.channel")} <select aria-label={t("clipEditor.channel")} disabled={mutationBlocked()} value={props.part.midi_channel ?? ""}
         onChange={e => {
           const channel = Number(e.currentTarget.value) || null;
           e.currentTarget.value = String(props.part.midi_channel ?? "");
@@ -330,9 +331,9 @@ export function ClipRoll(props: Props) {
         <span>{t("clip.info.transpose")} {fmt(shift().semitones + (shift().cents ?? 0) / 100)}</span>}
       </Show>
       <Show when={!insertion()}>
-        <button ref={add} type="button" disabled={blocked()} onClick={() => beginInsert()}>{t("clipEditor.insert")}</button>
+        <button ref={add} type="button" disabled={mutationBlocked()} onClick={() => beginInsert()}>{t("clipEditor.insert")}</button>
         <Show when={selected()}>{note =>
-          <button type="button" disabled={blocked()} onClick={() => void commit({ action: "delete", event_id: note().event })}>
+          <button type="button" disabled={mutationBlocked()} onClick={() => void commit({ action: "delete", event_id: note().event })}>
             {t("clipEditor.deleteEvent")}</button>}
         </Show>
       </Show>

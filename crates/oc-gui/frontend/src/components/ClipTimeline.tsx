@@ -2,7 +2,7 @@ import { For, Show, batch, createEffect, createMemo, createRenderEffect, createS
 import { peaksMissing } from "../stores/audioPeaks";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
-import { hasNoteDraft, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
+import { hasClipDraft, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
 import { panelStore } from "../stores/panels";
 import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
@@ -242,9 +242,9 @@ export function ClipTimeline() {
   createEffect(() => { if (terminalEditing() && dragging()) cancel?.(); });
   function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
     if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
-    if (p && terminalEditing()) return;
-    if (p) store.setSelectedPlacementId(p.id);
+    // Selecting a different placement can drop the active editor fields.
     if (p && blocked()) return;
+    if (p) store.setSelectedPlacementId(p.id);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const start = at(e.clientX);
@@ -302,7 +302,7 @@ export function ClipTimeline() {
     const opener = e.currentTarget as HTMLElement;
     opener.focus({ preventScroll: true });
     // Opening another menu must not unmount the form before checking its draft.
-    if (p && (!hasNoteDraft() || store.clipMenuPending())) store.setSelectedPlacementId(p.id);
+    if (p && (!hasClipDraft() || store.clipMenuPending())) store.setSelectedPlacementId(p.id);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const current = () => generation === store.documentIdentity().generation &&

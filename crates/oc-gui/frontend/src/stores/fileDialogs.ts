@@ -74,7 +74,7 @@ function projectPath(picked: string): string {
  */
 export async function newProjectDialog(kind: ProjectReader = "clip") {
   if (workspaceStore.busy() || store.loading()) return;
-  const owner = store.beginDocumentDecision();
+  const owner = store.beginDocumentDecision({ reportBusy: true });
   if (!owner) return;
   try {
     if (!await store.confirmDiscardChanges(owner)) return;

@@ -869,6 +869,9 @@ describe("terminal admission", () => {
     await Promise.resolve();
     expect(terminalEditing()).toBe(true);
     store.editDraft("unfinished");
+    await expect(store.applyDraft()).rejects.toThrow(/current edit/i);
+    expect(await store.saveFile()).toBe(false);
+    expect(calls("save_file")).toHaveLength(0);
     emit({ snapshot: next, replaces_document: false });
     expect(store.dslDraft()?.source).toBe("unfinished");
     expect(store.staleDraft()).toBe(true);
@@ -951,6 +954,44 @@ describe("terminal admission", () => {
     expect(store.dslSource()).toBe(next.dsl_source);
     expect(calls("get_project")).toHaveLength(3);
     expect(answers()).toEqual([{ reply: token("a"), accept: true }]);
+  });
+
+  it("offers recovery for a stalled approval and read without releasing the writer", async () => {
+    const check = await desktop();
+    vi.useFakeTimers();
+    try {
+      const stale = delayAnswer();
+      check("c");
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(terminalRefreshNeeded()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(terminalRefreshNeeded()).toBe(true);
+      expect(terminalEditing()).toBe(true);
+      const fence = delayAnswer();
+      retryTerminalRefresh();
+      retryTerminalRefresh();
+      stale(next);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answers()).toEqual([true, false].map(accept => ({ reply: token("c"), accept })));
+      expect(calls("get_project")).toHaveLength(0);
+      expect(terminalRefreshNeeded()).toBe(false);
+      const read = delayAnswer();
+      fence(next);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(terminalRefreshNeeded()).toBe(true);
+      expect(terminalEditing()).toBe(true);
+      invokeMock.mockResolvedValueOnce(next);
+      retryTerminalRefresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(terminalEditing()).toBe(false);
+      read(doc);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(terminalRefreshNeeded()).toBe(false);
+      expect(store.dslSource()).toBe(next.dsl_source);
+      expect(answers()).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("joins a lost reply with a refusal before reading the committed result", async () => {

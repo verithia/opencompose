@@ -519,6 +519,29 @@ it("retains the typed placement label when Open moves focus and is cancelled", a
   await waitFor(() => expect(labels()).toEqual([{ base, edit: { action: "placement_name", id: 6, name: "Bridge" } }]));
 });
 
+it("keeps an inline rename while other clip edits wait, then admits Enter", async () => {
+  render(() => <><Toolbar /><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  const captured = store.captureLabelEdit();
+  fireEvent.contextMenu(placement(6));
+  fireEvent.click(await screen.findByRole("menuitem", { name: i18n.t("arrangement.placementLabel") }));
+  const field = screen.getByRole("textbox", { name: i18n.t("arrangement.placementLabel") });
+  fireEvent.input(field, { target: { value: "Bridge" } });
+  expect(screen.getByLabelText("Velocity")).toBeDisabled();
+  expect(screen.getByRole("button", { name: i18n.t("clipEditor.insert") })).toBeDisabled();
+  expect(screen.getByLabelText(i18n.t("toolbar.tempo"))).toHaveAttribute("readonly");
+  expect(await captured({ action: "track_mute", id: 5, muted: true })).toBe(false);
+  expect(await store.movePlacement(6, 7, "1:1", 1)).toBe(false);
+  await store.undo();
+  expect(invokeMock.mock.calls.some(([command]) => command === "history_undo")).toBe(false);
+  expect([...labels(), ...edits()]).toEqual([]);
+  expect(field).toHaveValue("Bridge");
+
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(labels()).toEqual([{ base, edit: { action: "placement_name", id: 6, name: "Bridge" } }]);
+  expect(screen.getByLabelText("Velocity")).toBeEnabled();
+});
+
 it("identifies the shared clip before a keyboard colour change without forking the placement", async () => {
   render(() => <><ClipTimeline /><ContextMenuLayer /></>);
   fireEvent.keyDown(placement(4), { key: "ContextMenu" });
@@ -806,6 +829,18 @@ it("protects the edited note from placement commands until the field is clean", 
   expect(screen.getByLabelText("Velocity")).toHaveValue(86);
   expect(screen.getByRole("menuitem", { name: i18n.t("arrangement.muteUse") })).toHaveAttribute("aria-disabled", "true");
   closeContextMenu();
+  const band = document.querySelector('[data-clip-row="7"] .clip-band');
+  Object.defineProperty(document, "elementFromPoint", { value: () => band, configurable: true });
+  try {
+    pointer(placement(6), "down", 10);
+    pointer(window, "move", 10, 49);
+    pointer(window, "up", 10, 49);
+    expect(store.selectedPlacementId()).toBe(4);
+    expect(screen.getByLabelText("Velocity")).toHaveValue(86);
+    expect(edits()).toEqual([]);
+  } finally {
+    Reflect.deleteProperty(document, "elementFromPoint");
+  }
   fireEvent.input(field, { target: { value: "80" } });
   fireEvent.contextMenu(placement(4));
   fireEvent.click(screen.getByText(i18n.t("arrangement.muteUse")));

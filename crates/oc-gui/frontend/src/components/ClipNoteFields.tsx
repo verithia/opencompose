@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, onMount, Show } from "solid-js";
-import { type DraftReader, useDocumentDraft } from "../stores/documentAdmission";
+import { type DraftReader, hasClipDraft, useDocumentDraft } from "../stores/documentAdmission";
 import { i18n } from "../stores/i18n";
 import type { ClipNoteChange, ClipNoteUpdate } from "../stores/projectApi";
 import { midiNoteName } from "../utils/keyswitches";
@@ -34,12 +34,13 @@ export function ClipNoteFields(props: {
   const draft = () => !props.selected || key() !== (initial.pad ?? String(initial.pitch)) || start() !== initial.startText ||
     gate() !== initial.gate || velocity() !== (initial.velocity?.toString() ?? "");
   const owner = useDocumentDraft(createMemo(() => draft() ? [key(), start(), gate(), velocity()] : undefined), "note");
+  const disabled = () => props.disabled || hasClipDraft(owner);
   let form!: HTMLFormElement;
   onMount(() => { if (!props.selected) form.querySelector<HTMLElement>("input, select")?.focus(); });
   const quarters = (s: string) => /^\d+(?:[./]\d+)?$/.test(s.trim()) ? s.trim() + "q" : s.trim();
   function submit() {
     const target = key();
-    if (props.disabled || !draft() || target === null || velocity() === null || !form.checkValidity()) return;
+    if (disabled() || !draft() || target === null || velocity() === null || !form.checkValidity()) return;
     const note = props.selected;
     const lane = initial.pad != null ? { pad: target } : { pitch: Number(target) };
     const onset = quarters(start());
@@ -64,32 +65,32 @@ export function ClipNoteFields(props: {
     }}>
     <Show when={initial.pad != null} fallback={
       <label>{t("clipEditor.pitch")}
-        <input required type="number" min={0} max={127} value={initial.pitch} disabled={props.disabled}
+        <input required type="number" min={0} max={127} value={initial.pitch} disabled={disabled()}
           aria-label={t("clipEditor.pitch")} onInput={e => setKey(numberText(e.currentTarget))} />
         <span>{pitchName()}</span>
       </label>
     }>
       <label>{t("clipEditor.pad")}
-        <select required aria-label={t("clipEditor.pad")} value={key() ?? ""} disabled={props.disabled}
+        <select required aria-label={t("clipEditor.pad")} value={key() ?? ""} disabled={disabled()}
           onChange={e => setKey(e.currentTarget.value)}>
           <For each={props.pads}>{name => <option value={name}>{name}</option>}</For>
         </select>
       </label>
     </Show>
     <label>{t("clipEditor.localStart")}
-      <input required aria-label={t("clipEditor.localStart")} value={start()} disabled={props.disabled}
+      <input required aria-label={t("clipEditor.localStart")} value={start()} disabled={disabled()}
         onInput={e => setStart(e.currentTarget.value)} />
     </label>
     <label>{t("clipEditor.gate")}
-      <input required aria-label={t("clipEditor.gate")} value={gate()} disabled={props.disabled}
+      <input required aria-label={t("clipEditor.gate")} value={gate()} disabled={disabled()}
         onInput={e => setGate(e.currentTarget.value)} />
     </label>
     <label>{t("menu.note.velocity")}
       <input type="number" min={1} max={127} required={initial.velocity != null} value={initial.velocity ?? ""}
-        aria-label={t("menu.note.velocity")} placeholder="—" disabled={props.disabled}
+        aria-label={t("menu.note.velocity")} placeholder="—" disabled={disabled()}
         onInput={e => setVelocity(numberText(e.currentTarget))} />
     </label>
-    <button type="submit" disabled={props.disabled || !draft() || key() === null || velocity() === null}>
+    <button type="submit" disabled={disabled() || !draft() || key() === null || velocity() === null}>
       {t(props.selected ? "toolbar.apply" : "clipEditor.insert")}</button>
     <Show when={draft()}>
       <button type="button" onClick={props.cancel}>{t("dialog.cancel")}</button>

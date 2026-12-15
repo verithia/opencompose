@@ -183,7 +183,7 @@ async function openProject(
   path: string | null, reader: ProjectReader = "clip", source: "workspace" | "toolbar" = "workspace",
 ): Promise<boolean> {
   if (busy() || store.loading()) return false;
-  const owner = store.beginDocumentDecision();
+  const owner = store.beginDocumentDecision({ reportBusy: true });
   if (!owner) return false;
   setBusy(true);
   setError(null);
@@ -259,7 +259,7 @@ async function newProjectHere(template: "starter" | ProjectReader = "clip"): Pro
   const current = view();
   const dir = current?.path;
   if (busy() || store.loading() || store.filePath()) return false;
-  const owner = store.beginDocumentDecision();
+  const owner = store.beginDocumentDecision({ reportBusy: true });
   if (!owner) return false;
   setBusy(true);
   setError(null);

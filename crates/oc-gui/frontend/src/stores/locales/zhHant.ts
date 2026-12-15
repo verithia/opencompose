@@ -2504,6 +2504,8 @@ export const zhHant = {
   "ai.sessions.inUse": "另一個 OpenCompose 程序已開啟此對話。",
   "project.inUse": "另一個 OpenCompose 程序已開啟此專案。目前專案保持不變。",
   "project.saveChanged": "專案在儲存前已變更，請重新儲存。",
+  "project.finishDraft": "請先套用或取消目前的編輯。",
+  "project.waitForEdit": "請等待目前的編輯完成。",
   "project.saveCopyOnly": "檔案已寫入，但目前的專案未能標記為已儲存。請重新儲存。",
   "ai.sessions.empty": "此工作目錄尚無儲存的工作階段。",
   "ai.sessions.rename": "重新命名",

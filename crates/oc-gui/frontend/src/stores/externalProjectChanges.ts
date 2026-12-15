@@ -1,4 +1,4 @@
-import { createComputed, createRoot, createSignal } from "solid-js";
+import { createComputed, createRoot, createSignal, onCleanup } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
 import { dialogOpen } from "./dialog";
@@ -52,8 +52,14 @@ function current() {
 }
 export const terminalEditing = () => !!current();
 // The protocol owns the writer until its acknowledgement and publication settle.
-holdDocumentWrite(terminalEditing);
-export const terminalRefreshNeeded = () => !!current()?.retry;
+holdDocumentWrite(terminalEditing, "clip");
+// A bridge call can remain unsettled. Offer the same recovery as a rejected
+// call without invalidating a slow but otherwise valid acknowledgement.
+const [delayed, setDelayed] = createSignal<Grant>();
+export function terminalRefreshNeeded() {
+  const owner = current();
+  return !!owner && (owner.retry === true || delayed() === owner);
+}
 
 async function refresh(owner: Grant): Promise<"applied" | "retry" | "superseded"> {
   const generation = store.documentIdentity().generation;
@@ -111,7 +117,7 @@ async function vote(owner: Grant, accept: boolean): Promise<void> {
 
 export function retryTerminalRefresh() {
   const owner = current();
-  if (!owner?.retry) return;
+  if (!owner || !terminalRefreshNeeded()) return;
   const checking = { ...owner, retry: false };
   setGrant(checking);
   if (checking.released === undefined) void vote(checking, false);
@@ -164,6 +170,17 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
     // project revisions need no per-row admission checks.
     createComputed(() => {
       if (grant() && !current()) setGrant(undefined);
+    });
+    createComputed(() => {
+      const owner = grant();
+      if (!owner || owner.retry) return;
+      const timer = setTimeout(() => {
+        if (current() === owner) setDelayed(owner);
+      }, 5000);
+      onCleanup(() => {
+        clearTimeout(timer);
+        setDelayed(stale => stale === owner ? undefined : stale);
+      });
     });
     let previous = store.filePath();
     createComputed(() => {

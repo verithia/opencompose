@@ -308,7 +308,7 @@ export default function App() {
 
   async function askToQuit() {
     if (quitDecision) return;
-    const owner = store.beginDocumentDecision();
+    const owner = store.beginDocumentDecision({ reportBusy: true });
     if (!owner) return;
     quitDecision = owner;
     try {

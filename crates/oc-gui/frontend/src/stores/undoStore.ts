@@ -26,6 +26,7 @@ export function createUndoStore(
   setError: (message: string) => void,
   context: () => string | number = () => 0,
   currentRevision: () => number | null = () => 0,
+  reserveStep?: () => (() => void) | null | undefined,
 ) {
   const [undoState, setUndoState] = createSignal<{ canUndo: boolean; canRedo: boolean }>({
     canUndo: false,
@@ -145,6 +146,8 @@ export function createUndoStore(
       if (!current()) return;
       const revision = currentRevision();
       if (revision === null) return;
+      const release = reserveStep?.();
+      if (release === null) return;
       try {
         const answer = await run(revision);
         if (!current()) return;
@@ -167,7 +170,7 @@ export function createUndoStore(
         if (!current()) return;
         sequence = undefined;
         setError(String(e));
-      }
+      } finally { release?.(); }
     }
 
     const turn = group.tail ? group.tail.then(dispatch) : dispatch();

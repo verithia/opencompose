@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { invokeMock, listenMock, makeSavedFile, makeSnapshot, saveDialogMock, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
+import { i18n } from "../../stores/i18n";
 import App from "../../App";
 import { DslEditor } from "../../components/DslEditor";
 import { RoutingToolbar } from "../../components/RoutingToolbar";
@@ -56,6 +57,32 @@ async function requestQuit() {
 }
 
 describe("Save and Quit", () => {
+  it("explains a refused close during a write and waits for a new close request", async () => {
+    const clean = { ...makeSnapshot(), file_path: "/old/song.ocp", dirty: false };
+    let finish!: (result: ReturnType<typeof makeSavedFile>) => void;
+    mockCommands({ take_startup_project: () => null, get_project: () => clean,
+      save_file: () => new Promise(resolve => { finish = resolve; }) });
+    const { container } = render(() => <App />);
+    await waitFor(() => expect(windowMock.onCloseRequested).toHaveBeenCalled());
+    await waitFor(() => expect(store.filePath()).toBe(clean.file_path));
+    const saving = store.saveFile();
+    const preventDefault = vi.fn();
+    const close = () => windowMock.onCloseRequested.mock.calls.at(-1)![0]({ preventDefault });
+    try {
+      await close();
+      expect(preventDefault).toHaveBeenCalledOnce();
+      expect(container.querySelector(".status-error")).toHaveTextContent(i18n.t("project.waitForEdit"));
+      expect(order).toEqual(["save_file"]);
+      expect(container.querySelector(".quit-overlay")).toBeNull();
+    } finally {
+      finish(makeSavedFile(clean.file_path));
+      await saving;
+    }
+    expect(order).toEqual(["save_file"]);
+    await close();
+    expect(order).toEqual(["save_file", "prepare_quit", "quit_now"]);
+  });
+
   it("prevents native destruction and exits the app when closing a clean document", async () => {
     mockCommands({
       take_startup_project: () => null,

@@ -2480,6 +2480,8 @@ export const en = {
     "ai.sessions.inUse": "Another OpenCompose process has this conversation open.",
     "project.inUse": "Another OpenCompose process has this project open. The current project stays open.",
     "project.saveChanged": "The project changed before it could be saved. Try saving again.",
+    "project.finishDraft": "Apply or cancel the current edit first.",
+    "project.waitForEdit": "Wait for the current edit to finish.",
     "project.saveCopyOnly": "OpenCompose wrote the file but could not mark the open project as saved. Try saving again.",
     "ai.sessions.empty": "No saved conversations in this workspace yet.",
     "ai.sessions.rename": "Rename",

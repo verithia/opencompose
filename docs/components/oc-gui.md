@@ -32,6 +32,7 @@ plugin work, the load gate orders competing opens. Under the document lock,
 the command compares the admitted base again before installing either type
 of project. A mismatch leaves the current document installed. Retry from
 its latest snapshot.
+
 ## Editing a document
 
 The editor owns the draft value. The admission store keeps a reader for that
@@ -45,6 +46,15 @@ a field removes it from the decision. Changing or adding a field requires a
 new decision. A save of an existing file can succeed while unapplied input
 still needs a choice. The backend separately checks the document start,
 revision, content epoch and save epoch under the installation lock.
+When a write already owns the document, an in-app Open, New or Quit asks the
+operator to try again once it finishes. The OS-open queue waits for the owner
+and resumes the same request.
+
+Placement Start, inline names and note fields claim their live input. Only
+the submitting field can consume its own claim. Clock changes, history,
+source Apply and relocation must leave competing fields intact. A save that
+applies source first takes its relocation claim after the source write
+settles and rechecks the other fields at that point.
 
 ## Attached terminal writes
 
@@ -56,6 +66,9 @@ snapshot cannot overwrite a newer document or clear another request.
 If an approval reply is lost, the frontend sends a refusal with the same
 request ID. This joins or retires the original decision before recovery reads
 the project. A failed recovery keeps the editor reserved for **Retry sync**.
+A pending acknowledgement or snapshot read also offers recovery after five
+seconds. This timer only exposes the action. It never releases the writer.
+Retry joins the original vote or repeats a read after a confirmed release.
 A publication can supersede a recovery read. In that case the old request
 must leave the new status and editor alone. See [terminal sessions](../terminal-sessions.md).
 

@@ -15,7 +15,7 @@ import { clipRows } from "../utils/clipRows";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
-import { captureDocumentDrafts, documentWritePending, type DraftReader, hasDocumentDraft, hasNoteDraft, hasTerminalDraft, holdDocumentWrite } from "./documentAdmission";
+import { captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite } from "./documentAdmission";
 import { i18n } from "./i18n";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
 import { createMixerActions } from "./mixerActions";
@@ -114,7 +114,8 @@ const {
   clearUndoHistory,
 } = createUndoStore(applySnapshot, setError,
   () => `${projectLoadEpoch}:${loadingDocument() ? documentLoadPending : "ready"}:${documentIdentity().generation}:${documentRevision()}`,
-  () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null);
+  () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null,
+  reserveHistoryStep);
 
 const {
   loop,
@@ -630,8 +631,11 @@ function holdProjectWrite(scope?: "clip") {
   return holdDocumentWrite(() => generation === documentIdentity().generation, scope);
 }
 
-function beginDocumentDecision(): DocumentDecision | null {
-  if (documentDecisionPending()) return null;
+function beginDocumentDecision({ reportBusy = false } = {}): DocumentDecision | null {
+  if (documentDecisionPending()) {
+    if (reportBusy && documentWritePending()) setError(i18n.t("project.waitForEdit"));
+    return null;
+  }
   const generation = documentIdentity().generation;
   let matchesBase = captureDecisionBase();
   const matchesFields = captureDocumentDrafts();
@@ -775,7 +779,8 @@ function moveBase() {
 }
 
 async function moveProject(to: string, base = moveBase()): Promise<boolean> {
-  if (!base) return false;
+  if (!base || !canChangeProjectPath()) return false;
+  const release = holdProjectWrite(authored() ? "clip" : undefined);
   const epoch = projectLoadEpoch;
   try {
     const snap = await api.moveProject(to, base);
@@ -786,7 +791,7 @@ async function moveProject(to: string, base = moveBase()): Promise<boolean> {
   } catch (e) {
     if (epoch === projectLoadEpoch) setError(projectError(e));
     return false;
-  }
+  } finally { release(); }
 }
 
 export type ProjectReader = "clip" | "score";
@@ -887,9 +892,15 @@ let savePicker = 0;
 let saveSequence = 0;
 let publishedSave = 0;
 
+function canChangeProjectPath() {
+  const reason = clipEditRefusal(hasDocumentDraft);
+  if (reason) setError(reason);
+  return !reason;
+}
+
 /** Save As, first save and both unsaved prompts share one native picker guard. */
 async function saveAsFile(stillOpen: () => boolean = () => true, owner?: DocumentDecision): Promise<boolean> {
-  if (documentLoadPending !== null || (owner ? !owner.current() : documentDecisionActive())) return false;
+  if (documentLoadPending !== null || (owner ? !owner.current() : documentDecisionActive()) || !canChangeProjectPath()) return false;
   const release = holdProjectWrite();
   const picker = ++savePicker;
   const ownsDocument = documentRequestOwner();
@@ -915,7 +926,14 @@ async function saveAsFile(stillOpen: () => boolean = () => true, owner?: Documen
 
 async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolean> {
   if (documentLoadPending !== null || (owner ? !owner.current() : documentDecisionActive())) return false;
+  // The save dialog can return a bare filename; always persist a reopenable .ocp.
+  const target = path && !/\.ocp$/i.test(path) ? `${path}.ocp` : path;
+  const changesPath = filePath() === null || (target !== undefined && target !== filePath());
+  if (changesPath && !canChangeProjectPath()) return false;
+  // A same-path save changes only the publication stamp. Relocation can
+  // repoint resources and replace the note fields while the write is in flight.
   const release = holdProjectWrite();
+  let releasePath: (() => void) | undefined;
   ++savePicker;
   const sequence = ++saveSequence;
   const current = documentRequestOwner();
@@ -926,8 +944,12 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
       if (dslDraft() || !current() || sequence !== saveSequence) return false;
       owner?.refreshAfterWrite();
     }
-    // The save dialog can return a bare filename; always persist a reopenable .ocp.
-    const target = path && !/\.ocp$/i.test(path) ? `${path}.ocp` : path;
+    // Applying source acquires its own clip claim. Check for a competing
+    // field again after it settles, before reserving the relocation.
+    if (changesPath && authored()) {
+      if (!canChangeProjectPath()) return false;
+      releasePath = holdProjectWrite("clip");
+    }
     const previousPath = filePath();
     const epochAtStart = snapshotEpoch;
     const revision = appliedRevision;
@@ -968,7 +990,7 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
   } catch (e) {
     if (current() && sequence === saveSequence) setError(projectError(e));
     return false;
-  } finally { release(); }
+  } finally { releasePath?.(); release(); }
 }
 
 /**
@@ -1051,18 +1073,34 @@ async function restoreRecoveryUnderDecision(path: string, owner: DocumentDecisio
   }
 }
 
-function movePlacement(placement: number, track: number, start: string, expected: number) {
-  return placementEdit(expected, () => api.movePlacement(placement, track, start, expected));
+function movePlacement(placement: number, track: number, start: string, expected: number, owner?: DraftReader) {
+  return placementEdit(expected, () => api.movePlacement(placement, track, start, expected), owner);
 }
 
 function makePlacementUnique(placement: number, name: string, expected: number) {
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
 }
 
-// A published clip edit can rebuild the entire note form. Its write claim
+// A published clip edit can rebuild clip forms. Its write claim
 // survives navigation and belongs to the document that submitted it.
 const clipMenuPending = () => documentWritePending("clip");
-const clipEditBlocked = (owner?: DraftReader) => clipMenuPending() || hasNoteDraft(owner);
+const clipEditBlocked = (owner?: DraftReader) => clipMenuPending() || hasClipDraft(owner);
+
+function clipEditRefusal(hasDraft = hasClipDraft): string | null {
+  if (clipMenuPending()) return i18n.t("project.waitForEdit");
+  return hasDraft() ? i18n.t("project.finishDraft") : null;
+}
+
+function reserveHistoryStep() {
+  if (documentDecisionActive()) return null;
+  if (!authored()) return;
+  const reason = clipEditRefusal();
+  if (reason) {
+    setError(reason);
+    return null;
+  }
+  return holdProjectWrite("clip");
+}
 
 // Only an isolated output edit guarantees an identical performance with
 // fresh event IDs. A revision number alone can belong to another project.
@@ -1123,7 +1161,9 @@ async function applyDraft() {
   if (!draft) return;
   if (staleDraft() || documentLoadPending !== null) throw new Error(i18n.t("dsl.stale"));
   if (applyingDraft) return applyingDraft;
-  const release = holdProjectWrite();
+  const refusal = clipEditRefusal();
+  if (refusal) throw new Error(refusal);
+  const release = holdProjectWrite(authored() ? "clip" : undefined);
   try {
     applyingDraft = updateDsl(draft.source, draft.revision);
     await applyingDraft;
@@ -1306,6 +1346,8 @@ type ClockTarget = ReturnType<typeof clockTarget>;
 function clockReadOnly(kind: api.ClockEdit["kind"]): string | null {
   if (!authored()) return null;
   if (dslDraft()) return i18n.t("toolbar.clockDraft");
+  const refusal = clipEditRefusal();
+  if (refusal) return refusal;
   if (documentStart === undefined || appliedContentEpoch() === undefined || projectLoading()) {
     return i18n.t("toolbar.clockStale");
   }
@@ -1329,7 +1371,7 @@ async function changeClock(edit: api.ClockEdit, target: ClockTarget) {
   }
   const reason = clockReadOnly(edit.kind);
   if (reason) { setError(reason); return; }
-  const release = holdProjectWrite();
+  const release = holdProjectWrite(target.clips ? "clip" : undefined);
   try {
     let snap: ProjectSnapshot;
     if (target.clips) {

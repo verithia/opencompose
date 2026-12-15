@@ -3,7 +3,7 @@ import { createSignal, onCleanup } from "solid-js";
 // Claims describe live input and submitted writes without storing project content.
 // A draft's reader returns a stable value while the input is unchanged.
 export type DraftReader = () => unknown;
-type DraftScope = "document" | "terminal" | "note";
+type DraftScope = "document" | "terminal" | "clip" | "note";
 type WriteScope = "document" | "clip";
 const drafts = new Set<{ read: DraftReader; scope: DraftScope }>();
 const [changed, setChanged] = createSignal(0);
@@ -20,13 +20,22 @@ export function useDocumentDraft(read: DraftReader, scope: DraftScope = "documen
   return read;
 }
 
-// Only the form submitting its own value may replace an unsaved note.
-export function hasNoteDraft(owner?: DraftReader) {
+function hasScopedDraft(scopes: DraftScope[], owner?: DraftReader) {
   changed();
   for (const { read, scope } of drafts) {
-    if (scope === "note" && read !== owner && read() !== undefined) return true;
+    if (scopes.includes(scope) && read !== owner && read() !== undefined) return true;
   }
   return false;
+}
+
+export function hasNoteDraft() {
+  return hasScopedDraft(["note"]);
+}
+
+// A clip write can rebuild any clip form. The form submitting its own draft
+// may proceed unless another form also has something to preserve.
+export function hasClipDraft(owner?: DraftReader) {
+  return hasScopedDraft(["clip", "note"], owner);
 }
 
 function currentDrafts(includeTerminal = false): Map<() => unknown, unknown> {

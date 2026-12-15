@@ -1327,6 +1327,8 @@ export const ja = {
   "ai.sessions.inUse": "別の OpenCompose プロセスがこの会話を開いています。",
   "project.inUse": "別の OpenCompose プロセスがこのプロジェクトを開いています。現在のプロジェクトは開いたままです。",
   "project.saveChanged": "保存前にプロジェクトが変更されました。もう一度保存してください。",
+  "project.finishDraft": "現在の編集を適用するか、キャンセルしてください。",
+  "project.waitForEdit": "編集中の処理が完了するまでお待ちください。",
   "project.saveCopyOnly": "ファイルを書き込みましたが、開いているプロジェクトを保存済みにできませんでした。もう一度保存してください。",
   "ai.sessions.empty": "この作業ディレクトリには保存された会話がありません。",
   "ai.sessions.rename": "名前を変更",

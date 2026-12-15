@@ -22,7 +22,8 @@ export function InlineTimelineName(props: { target: RenameTarget; close: () => v
   let input!: HTMLInputElement;
   const [draft, setDraft] = createSignal(props.target.initial);
   const changed = () => draft() !== props.target.initial;
-  useDocumentDraft(() => changed() ? draft() : undefined);
+  const owner = useDocumentDraft(() => changed() ? draft() : undefined, "clip");
+  const readOnly = () => store.documentLoadPending || store.clipEditBlocked(owner) || !!store.dslDraft();
   function cancel(restore: boolean) {
     const anchor = props.target.anchor;
     props.close();
@@ -56,7 +57,7 @@ export function InlineTimelineName(props: { target: RenameTarget; close: () => v
   });
   return <Portal>
     <input ref={input} class="timeline-label-input" aria-label={props.target.title}
-      required value={props.target.initial} readOnly={store.documentLoadPending} onInput={() => {
+      required value={props.target.initial} readOnly={readOnly()} onInput={() => {
         setDraft(input.value);
         input.removeAttribute("aria-invalid");
         input.setCustomValidity("");
@@ -71,6 +72,7 @@ export function InlineTimelineName(props: { target: RenameTarget; close: () => v
           cancel(true);
         } else if (e.key === "Enter") {
           e.preventDefault();
+          if (readOnly()) return;
           const name = input.value.trim();
           if (!name) {
             input.setAttribute("aria-invalid", "true");

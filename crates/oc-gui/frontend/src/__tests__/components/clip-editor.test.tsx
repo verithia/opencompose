@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
+import { Toolbar } from "../../components/Toolbar";
 import { TooltipLayer } from "../../components/Tooltip";
 import { i18n, LOCALES } from "../../stores/i18n";
 import { panelStore } from "../../stores/panels";
 import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
-import { invokeMock, listenMock, makeSnapshot } from "../setup";
+import { invokeMock, listenMock, makeSnapshot, saveDialogMock } from "../setup";
 
 const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
 const pitch = (note: string) => ({ note, accidental: "Natural", octave: 4 });
@@ -692,21 +693,115 @@ it("prevents fresh pad drags until a cancelled terminal edit releases", async ()
   await waitFor(() => expect(store.documentRevision()).toBe(2));
 });
 
-it("discards unsent note fields only when Save As publishes the new path", async () => {
+it.each([null, "/original.ocp"])("protects unsent notes before saving under a new path (%s)", async original => {
+  invokeMock.mockResolvedValueOnce({ ...fixture(), file_path: original });
+  await store.initProject();
   render(() => <ClipEditor />);
-  const generation = store.documentIdentity().generation;
+  saveDialogMock.mockClear();
   enter("Velocity", "99");
-  const saved = { path: "/copy.ocp", revision: 1, save_epoch: 6, snapshot: null };
-  invokeMock.mockResolvedValueOnce({ ...saved, published: false });
-  expect(await store.saveFile(saved.path)).toBe(false);
+  expect(await store.saveAsFile()).toBe(false);
+  expect(saveDialogMock).not.toHaveBeenCalled();
+  expect(await store.saveFile("/copy.ocp")).toBe(false);
+  expect(invokeMock.mock.calls.filter(([command]) => command === "save_file")).toHaveLength(0);
+  expect(store.error()).toBe(i18n.t("project.finishDraft"));
   expect(screen.getByLabelText("Velocity")).toHaveValue(99);
-  invokeMock.mockResolvedValueOnce({ ...saved, published: true });
-  expect(await store.saveFile(saved.path)).toBe(true);
-  expect(store.documentIdentity().generation).toBe(generation);
-  expect(store.documentRevision()).toBe(1);
-  expect(screen.getByLabelText("Velocity")).toHaveValue(75);
-  expect(button(/^Apply$/)).toBeDisabled();
+
+  if (original) {
+    invokeMock.mockResolvedValueOnce({ published: true, path: original, revision: 1, save_epoch: 6, snapshot: null });
+    expect(await store.saveFile()).toBe(true);
+    expect(screen.getByLabelText("Velocity")).toHaveValue(99);
+    expect(button(/^Apply$/)).toBeEnabled();
+  }
+  fireEvent.click(button(/^Cancel$/));
+  invokeMock.mockResolvedValueOnce({ published: true, path: "/copy.ocp", revision: 1, save_epoch: 7, snapshot: null });
+  expect(await store.saveFile("/copy.ocp")).toBe(true);
+  expect(store.filePath()).toBe("/copy.ocp");
   expect(edits()).toEqual([]);
+});
+
+it("rechecks note admission after the Save As picker returns", async () => {
+  render(() => <ClipEditor />);
+  let selectPath!: (path: string) => void;
+  saveDialogMock.mockImplementationOnce(() => new Promise(resolve => { selectPath = resolve; }));
+  const saving = store.saveAsFile();
+  await waitFor(() => expect(selectPath).toBeDefined());
+  enter("Velocity", "99");
+  selectPath("/copy.ocp");
+  expect(await saving).toBe(false);
+  expect(invokeMock.mock.calls.some(([command]) => command === "save_file")).toBe(false);
+  expect(screen.getByLabelText("Velocity")).toHaveValue(99);
+});
+
+it.each(["save_file", "move_project"])("reserves note editing throughout %s and releases it on failure", async command => {
+  invokeMock.mockResolvedValueOnce({ ...fixture(), file_path: "/original.ocp" });
+  await store.initProject();
+  render(() => <ClipEditor />);
+  let refuse!: (error: Error) => void;
+  invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = reject; }));
+  const saving = command === "save_file" ? store.saveFile("/copy.ocp") : store.moveProject("/copy.ocp");
+  expect(invokeMock).toHaveBeenCalledWith(command, expect.anything());
+  expect(screen.getByLabelText("Velocity")).toBeDisabled();
+  expect(button(/^Insert note$/)).toBeDisabled();
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  expect(edits()).toEqual([]);
+  refuse(new Error("disk full"));
+  expect(await saving).toBe(false);
+  expect(screen.getByLabelText("Velocity")).toBeEnabled();
+});
+
+it("shares admission between note fields, tempo and meter", async () => {
+  render(() => <><Toolbar /><ClipEditor /></>);
+  const tempo = screen.getByLabelText(i18n.t("toolbar.tempo")) as HTMLInputElement;
+  const meter = screen.getByRole("button", { name: "4/4" });
+  enter("Velocity", "99");
+  expect(tempo).toHaveAttribute("readonly");
+  expect(meter).toHaveAttribute("aria-disabled", "true");
+  await store.setTimeSignature(3, 4);
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_clock")).toBe(false);
+  expect(screen.getByLabelText("Velocity")).toHaveValue(99);
+
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  let finish!: (snap: ReturnType<typeof fixture>) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  fireEvent.change(tempo, { target: { value: "134" } });
+  expect(invokeMock).toHaveBeenCalledWith("clip_clock", expect.objectContaining({ request: expect.objectContaining({
+    edit: { kind: "tempo", tempo: 134 },
+  }) }));
+  expect(screen.getByLabelText("Velocity")).toBeDisabled();
+  expect(await store.saveFile("/copy.ocp")).toBe(false);
+  const snapshot = fixture(3);
+  snapshot.project.properties.tempo = 134;
+  finish(snapshot);
+  await waitFor(() => expect(tempo).toHaveValue(134));
+  expect(screen.getByLabelText("Velocity")).toBeEnabled();
+});
+
+it("keeps Undo and Redo out of a note draft or submitted note, and locks the fields during a history step", async () => {
+  render(() => <ClipEditor />);
+  enter("Velocity", "99");
+  await store.undo();
+  await store.redo();
+  expect(invokeMock.mock.calls.some(([command]) => command.startsWith("history_"))).toBe(false);
+  expect(screen.getByLabelText("Velocity")).toHaveValue(99);
+
+  let finishNote!: (snap: ReturnType<typeof fixture>) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finishNote = resolve; }));
+  fireEvent.click(button(/^Apply$/));
+  await store.undo();
+  expect(await store.saveFile("/copy.ocp")).toBe(false);
+  expect(invokeMock.mock.calls.some(([command]) => command === "history_undo" || command === "save_file")).toBe(false);
+  finishNote(fixture(2));
+  await waitFor(() => expect(screen.getByLabelText("Velocity")).toBeEnabled());
+
+  let finishUndo!: (result: unknown) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { finishUndo = resolve; }));
+  const undoing = store.undo();
+  expect(screen.getByLabelText("Velocity")).toBeDisabled();
+  finishUndo({ status: "applied", snapshot: fixture(3) });
+  await undoing;
+  expect(screen.getByLabelText("Velocity")).toBeEnabled();
+  expect(store.documentRevision()).toBe(3);
 });
 
 it("submits the fresh numeric edit stamp after an inverse leaves the revision unchanged", async () => {
@@ -720,21 +815,22 @@ it("submits the fresh numeric edit stamp after an inverse leaves the revision un
   await waitFor(() => expect(store.documentRevision()).toBe(2));
 });
 
-it("cancels a held pad drag when Save As changes only the path", async () => {
+it("blocks a path-changing save during a pad drag and cancels the drag if an external save publishes", async () => {
   render(() => <ClipEditor />);
   const { key, grid } = drumsBoard();
   const release = { pointerId: 7, clientX: 210, clientY: 30 };
   fireEvent.pointerDown(key, { button: 0, pointerId: 7, clientX: 10, clientY: 10 });
   fireEvent.pointerMove(window, release);
   expect(grid.querySelector(".ce-ghost")).toBeTruthy();
-  invokeMock.mockResolvedValueOnce({ published: true, path: "/copy.ocp", revision: 1, save_epoch: 6, snapshot: null });
-  expect(await store.saveFile("/copy.ocp")).toBe(true);
+  expect(await store.saveFile("/copy.ocp")).toBe(false);
+  expect(grid.querySelector(".ce-ghost")).toBeTruthy();
+  expect(store.applyExternalSnapshot({ ...fixture(), file_path: "/copy.ocp", save_epoch: 6 })).toBe(true);
   fireEvent.pointerUp(window, release);
   expect(edits()).toEqual([]);
   expect(grid.querySelector(".ce-ghost")).toBeNull();
   const next = { ...fixture(2), file_path: "/copy.ocp", save_epoch: 6 };
   invokeMock.mockResolvedValueOnce(next);
-  fireEvent.keyDown(key, { key: "ArrowDown" });
+  fireEvent.keyDown(button(/^Rim ·/), { key: "ArrowDown" });
   expect(edits()[0].base.save_epoch).toBe(6);
   await waitFor(() => expect(store.documentRevision()).toBe(2));
 });
