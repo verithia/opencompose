@@ -156,7 +156,7 @@ Review latency compensation warnings on stderr even when export succeeds.
 `--stems` performs a single export pass. You cannot combine it with
 `--reruns`, `--require-identical`, `--per-track-mix` or `--output-gain-db`.
 
-`--report` measures the file after it is written. With `--stems` it reports the
+`--report` decodes the written WAV, FLAC or MP3. The mix reading shows the level before quantisation, so lossy encoding or clipping can change the measured file level. With `--stems` it reports the
 mix; with `--reruns` it reports the run that was kept.
 
 To write a few diagnostic stems without track stems or metering:

@@ -1374,7 +1374,6 @@ fn run() -> Result<()> {
                     mp3_vbr,
                     dither,
                     no_dither,
-                    report,
                 },
             )
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1625,7 +1624,7 @@ fn run() -> Result<()> {
                 }
             }
             if report {
-                print_level_report(&output, exported)?;
+                print_level_report(&output, &spec, exported)?;
             }
             if collect_stages {
                 log_stage_table(&oc_engine::stage_log::take());
@@ -2834,24 +2833,15 @@ fn builtin_effect_project(project: &oc_dsl::ast::Project) -> Result<oc_dsl::ast:
 /// the encoder's pre-clamp report names the level the mix actually reached.
 fn print_level_report(
     path: &std::path::Path,
+    spec: &oc_engine::encode::EncodeSpec,
     report: Option<oc_engine::encode::EncodeReport>,
 ) -> anyhow::Result<()> {
-    let buffer = oc_engine::analysis::read_wav(path).map_err(|e| anyhow::anyhow!("{}", e))?;
-    let channels = buffer.channel_count().max(1);
-    let frames = buffer.frames();
-    if frames == 0 || channels == 0 {
+    let Some((metrics, true_peak)) = oc_engine::analysis::measure_export(path, spec)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?
+    else {
         println!("  Level: empty file");
         return Ok(());
-    }
-    let mut interleaved = Vec::with_capacity(frames * 2);
-    for frame in 0..frames {
-        let left = buffer.channels[0][frame] as f32;
-        let right = buffer.channels.get(1).map_or(left, |c| c[frame] as f32);
-        interleaved.push(left);
-        interleaved.push(right);
-    }
-    let metrics = oc_engine::analysis::measure_stereo_interleaved(&interleaved, buffer.sample_rate);
-    let true_peak = oc_engine::analysis::true_peak_dbfs(&interleaved);
+    };
     let loudness = metrics
         .integrated_lufs
         .map_or("—".to_string(), |lufs| format!("{lufs:.1} LUFS"));
@@ -2951,8 +2941,6 @@ struct EncodeFlags {
     mp3_vbr: Option<u8>,
     dither: bool,
     no_dither: bool,
-    /// `--report` re-reads the written file as WAV.
-    report: bool,
 }
 
 /// Effective export options: flags win, then the project header, then the
@@ -3011,12 +2999,6 @@ fn resolve_encode_spec(
             _ => "dither is a WAV option: FLAC is lossless, so dither would be stored, not removed"
                 .into(),
         });
-    }
-    if flags.report && container == oc_dsl::ast::ExportContainer::Mp3 {
-        return Err(
-            "--report re-reads the written file as WAV; an MP3 export is lossy, so drop --report"
-                .into(),
-        );
     }
     if flags.dither {
         spec.wav.dither = true;
@@ -4033,13 +4015,6 @@ mod tests {
                     ..Default::default()
                 },
                 "no dither step",
-            ),
-            (
-                super::EncodeFlags {
-                    report: true,
-                    ..Default::default()
-                },
-                "--report",
             ),
         ];
         for (flags, expected) in cases {

@@ -53,7 +53,14 @@ still match.
 | [`RenderPool`](../api/oc_engine/render_parallel/struct.RenderPool.html) | Parallel offline track rendering. See the [prepared graph](../architecture.md#execution-order) for scheduling across sources, tracks and buses. |
 | `PresetRegistry`, `Sf2Renderer`, `VocalAnalysis` | Preset resolution, the in-crate SoundFont player and the cached vocal analysis. |
 
-## WAV analysis
+## Export and WAV analysis
+
+The export report decodes the published stereo file in packets. It keeps the
+true-peak detector, the interpolation window and K-weighting filters alive
+across packet boundaries. File analysis and the report share the same
+48 kHz weighting and loudness gates. Both retain one cumulative energy value
+per 100 ms. The encoder supplies the separate pre-quantisation peak.
+
 
 The WAV reader visits normalized interleaved samples from the selected frame
 range on the same open file. Note analysis folds these samples directly to a

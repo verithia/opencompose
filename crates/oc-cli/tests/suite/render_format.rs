@@ -428,6 +428,56 @@ fn a_hot_float_render_reports_peaks_above_full_scale_not_clipping() {
 }
 
 #[test]
+fn flac_render_reports_the_written_level_and_pre_clamp_peak() {
+    let dir = temp_dir("report-flac");
+    let output = render_as(
+        &dir,
+        &project_text_tracks("", 2),
+        "report",
+        "report.flac",
+        &["--format", "flac", "--report"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Level: peak 0.00 dBFS"), "{stdout}");
+    assert!(
+        stdout.contains("Mix before quantisation: peak +3.0"),
+        "{stdout}"
+    );
+    let (samples, _, sample_rate) = flac_pcm(&dir.join("report.flac"));
+    assert!(!samples.is_empty());
+    assert_eq!(sample_rate, 48_000);
+}
+
+#[cfg(feature = "mp3")]
+#[test]
+fn mp3_render_reports_the_written_level() {
+    let dir = temp_dir("report-mp3");
+    let output = render_as(
+        &dir,
+        &project_text(""),
+        "report",
+        "report.mp3",
+        &["--format", "mp3", "--report"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Level: peak") && stdout.contains("LUFS"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Mix before quantisation"), "{stdout}");
+}
+
+#[test]
 fn a_mix_far_above_full_scale_is_refused_and_leaves_no_file() {
     let dir = temp_dir("over");
     let output = render(&dir, &project_text_tracks("", 4), "over", &[]);

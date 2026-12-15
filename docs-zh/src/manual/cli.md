@@ -123,7 +123,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 
 `--stems` 只做一次导出，不能与 `--reruns`、`--require-identical`、`--per-track-mix` 或 `--output-gain-db` 同时使用。
 
-`--report` 在文件写完之后测量。配合 `--stems` 时报告的是混音；配合 `--reruns` 时报告的是保留下来的那一次。
+`--report` 解码写出的 WAV、FLAC 或 MP3 并测量电平。混音读数取自量化前，有损编码或削波可能改变文件的实测电平。配合 `--stems` 时报告的是混音；配合 `--reruns` 时报告的是保留下来的那一次。
 
 只写出几条诊断用分轨、不要轨道分轨和测量：
 
