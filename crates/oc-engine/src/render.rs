@@ -906,11 +906,11 @@ fn mix_offline_blocks(
     for start in (0..samples).step_by(block) {
         let (end, clock) = read(&mut tracks, sources, start);
         let mixed = graph.mix_processed_in_pool(&mut tracks, clock, None, &aux, 1, None);
-        crate::processing_failure::graph(graph, None).map_err(|error| error.to_string())?;
         if mixed.len() != end - start {
             return Err("The offline graph did not render a complete block".into());
         }
-        output.extend_from_slice(&mixed);
+        output.extend_from_slice(mixed);
+        crate::processing_failure::graph(graph, None).map_err(|error| error.to_string())?;
     }
     Ok(output)
 }

@@ -2103,6 +2103,22 @@ fn direct_clip_windows_keep_early_stereo_proof_and_mix_only_the_suffix() {
 }
 
 #[test]
+fn direct_clip_windows_move_the_source_into_the_mix_within_budget() {
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 32000, 0.25, 18000);
+    let project = direct_clip_project(true);
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    // A 1,000-frame range plus guard fits one stereo track and the master.
+    // Retaining a second copy of the track would force a whole-song spill.
+    cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(9000 * 8 * 2);
+    let output = sample_window(&mut cache, &project, 50123, 51123).unwrap();
+    assert!(output.audio.iter().any(|sample| sample.abs() > 0.01));
+    assert_eq!(cache.render_counters().direct_clip_mix_frames, 9000);
+    assert_eq!(cache.render_counters().full_render_calls, 0);
+}
+
+#[test]
 fn direct_clip_terminal_windows_keep_width_gain_and_full_horizon() {
     for mono_frames in [18_000, usize::MAX] {
         let root = tempfile::tempdir().unwrap();
@@ -2299,6 +2315,58 @@ fn sample_window(
         &mut HashMap::new(),
         window_request(start, end, None),
     )
+}
+
+#[test]
+fn sampler_windows_budget_independent_placements_by_block_and_keep_seek_history() {
+    use std::fmt::Write;
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 8000, 0.2, 0);
+    let mut source = String::from(
+        r#"@project
+  tempo: 120
+@preset sampler | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sample_file: "voice.wav"}
+@bus room
+  effects:
+    - reverb: decay=0.6s, mix=35%
+@clip hit
+  - drum | preset: sampler, routes: [room]
+    C4 1/8q
+@track row
+"#,
+    );
+    for index in 0..72 {
+        writeln!(source, "  clip: hit [{index}/4q - {}/4q]", index + 1).unwrap();
+    }
+    let mut project = oc_dsl::authored::parse(&source).unwrap().lower().unwrap();
+    assert_eq!(project.tracks.len(), 72);
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let mut reference = RenderCache::new();
+    reference.set_resource_root(Some(root.path().into()));
+    let full = reference
+        .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+        .unwrap();
+    for (start, end, hit) in [(0, 3701, false), (32000, 54000, false), (560, 4167, true)] {
+        let result = sample_window(&mut cache, &project, start, end).unwrap();
+        assert_eq!(result.cache_hit, hit);
+        assert!(matches!(
+            cache.bounded_range,
+            Some(window::bounded::BoundedRange::Sampler(_))
+        ));
+        assert_eq!(cache.counters.full_render_calls, 0);
+        assert!(result.audio.iter().any(|x| x.abs() > 0.0001));
+        assert!(
+            result
+                .audio
+                .iter()
+                .zip(&full[start as usize * 2..end as usize * 2])
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+    project.tracks.resize(257, project.tracks[0].clone());
+    assert!(!window::sampler::eligible(&project, 8000));
 }
 
 #[test]

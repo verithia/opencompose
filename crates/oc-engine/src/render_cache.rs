@@ -224,6 +224,8 @@ enum RenderScope<'a> {
     SourceBatch { tracks: &'a [usize], frames: u64 },
     /// A time window of the timeline from silence; previews only.
     Window(&'a RangeRenderRequest),
+    /// Complete origin mix with a conservative window and exact requested end.
+    Prefix(&'a RangeRenderRequest, u64),
     /// A cold full-mix prefix eligible for a sampler continuation. The request
     /// includes fallback guard frames, the extra end is the exact user bound.
     SamplerWindow(Option<&'a RangeRenderRequest>, u64),
@@ -240,14 +242,18 @@ impl<'a> RenderScope<'a> {
             Self::Tracks(tracks) | Self::TrackWidths(tracks) | Self::SourceBatch { tracks, .. } => {
                 Some(tracks)
             }
-            Self::Window(request) | Self::DirectClips(request, _) => request.tracks.as_deref(),
+            Self::Window(request) | Self::Prefix(request, _) | Self::DirectClips(request, _) => {
+                request.tracks.as_deref()
+            }
             Self::SamplerWindow(fallback, _) => fallback.and_then(|r| r.tracks.as_deref()),
         }
     }
 
     fn window(&self) -> Option<&'a RangeRenderRequest> {
         match self {
-            Self::Window(request) | Self::DirectClips(request, _) => Some(request),
+            Self::Window(request) | Self::Prefix(request, _) | Self::DirectClips(request, _) => {
+                Some(request)
+            }
             Self::SamplerWindow(fallback, _) => *fallback,
             _ => None,
         }
@@ -285,6 +291,7 @@ struct RenderPass<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GraphMixPurpose {
     FullAudio,
+    SparsePrefix,
     Audio,
     TrackWidths,
 }
@@ -316,6 +323,7 @@ struct RangeRenderPass<'a> {
 #[derive(Clone, Copy)]
 enum ScratchPurpose<'a> {
     Audio,
+    Prefix { end: u64 },
     Sampler { end: u64 },
     DirectClips { start: u64 },
     TrackWidths { reference: &'a RenderCache },

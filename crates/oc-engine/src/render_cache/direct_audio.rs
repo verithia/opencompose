@@ -49,6 +49,14 @@ fn capacity(workers: usize, tracks: usize) -> usize {
     workers.min(tracks).clamp(1, 8)
 }
 
+pub(super) fn admit_width_probes(
+    memory: &mut crate::render_memory::PcmBudget,
+    workers: usize,
+    tracks: usize,
+) -> Result<(), String> {
+    memory.stereo(WIDTH_BLOCK, capacity(workers, tracks))
+}
+
 impl Pass<'_> {
     fn track(
         &self,
@@ -154,6 +162,9 @@ impl Pass<'_> {
                         probe_frames = probe_frames.saturating_add(frames);
                     }
                     cursor = next + frames as u64;
+                    if prefix.capacity() < frames * 2 {
+                        prefix.reserve_exact(frames * 2 - prefix.len());
+                    }
                     prefix.resize(frames * 2, 0.0);
                     prefix.fill(0.0);
                     for &(from, end, clip) in &bounds {
@@ -397,6 +408,8 @@ mod tests {
         assert_eq!(capacity(1, 10), 1);
         assert_eq!(capacity(12, 3), 3);
         assert_eq!(capacity(12, 10), 8);
-        assert!(capacity(usize::MAX, 1000) * WIDTH_BLOCK * 8 <= 64 * 1024 * 1024);
+        let mut memory = crate::render_memory::PcmBudget::with_limit(64 * 1024 * 1024);
+        admit_width_probes(&mut memory, usize::MAX, 1000).unwrap();
+        assert!(memory.stereo(1, 1).is_err());
     }
 }

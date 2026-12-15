@@ -532,13 +532,19 @@ struct EffectInputs<'a> {
     control: Option<&'a [f32]>,
 }
 
+enum BusWorkers<'a> {
+    Reusable(&'a mut crate::block_workers::BlockWorkers),
+    /// One disposable pass from frame zero with static, zero-preserving inserts.
+    #[cfg(any(feature = "plugin-host", test))]
+    SparsePrefix(&'a mut crate::block_workers::BlockWorkers),
+}
+
 struct PreparedMixOptions<'a> {
     transport: Option<&'a PluginTransport>,
     stems: Option<&'a mut StemCapture>,
     aux_buffers: &'a HashMap<(usize, usize), Vec<f32>>,
     bus_workers: usize,
-    /// Persistent workers for streaming blocks; offline passes use `bus_workers`.
-    block_workers: Option<&'a mut crate::block_workers::BlockWorkers>,
+    block_workers: Option<BusWorkers<'a>>,
     samples: usize,
 }
 
@@ -2999,6 +3005,7 @@ impl AudioGraph {
             bus_workers,
             None,
         )
+        .to_vec()
     }
 
     /// Reuse an offline request's source workers for independent bus chains.
@@ -3011,20 +3018,18 @@ impl AudioGraph {
         aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
         bus_workers: usize,
         block_workers: Option<&mut crate::block_workers::BlockWorkers>,
-    ) -> Vec<f32> {
+    ) -> &[f32] {
         let Some(prepared) = self.mix_to_scratch(
             track_buffers,
             transport,
             stems,
             aux_buffers,
             bus_workers,
-            block_workers,
+            block_workers.map(BusWorkers::Reusable),
         ) else {
-            return Vec::new();
+            return &[];
         };
-        let output = prepared.master.clone();
-        self.prepared = Some(prepared);
-        output
+        &self.prepared.insert(prepared).master
     }
 
     /// Final mix on a disposable offline graph. Move its completed master
@@ -3038,6 +3043,7 @@ impl AudioGraph {
         stems: Option<&mut StemCapture>,
         aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
         bus_workers: usize,
+        sparse_workers: Option<&mut crate::block_workers::BlockWorkers>,
     ) -> Vec<f32> {
         self.mix_to_scratch(
             track_buffers,
@@ -3045,7 +3051,7 @@ impl AudioGraph {
             stems,
             aux_buffers,
             bus_workers,
-            None,
+            sparse_workers.map(BusWorkers::SparsePrefix),
         )
         .map(|prepared| prepared.master)
         .unwrap_or_default()
@@ -3058,7 +3064,7 @@ impl AudioGraph {
         stems: Option<&mut StemCapture>,
         aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
         bus_workers: usize,
-        block_workers: Option<&mut crate::block_workers::BlockWorkers>,
+        block_workers: Option<BusWorkers<'_>>,
     ) -> Option<PreparedGraph> {
         let samples = track_buffers.iter().map(Vec::len).max().unwrap_or(0);
         if samples == 0 {

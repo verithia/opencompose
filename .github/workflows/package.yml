@@ -82,24 +82,7 @@ jobs:
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            libwebkit2gtk-4.1-dev \
-            libjavascriptcoregtk-4.1-dev \
-            libsoup-3.0-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libasound2-dev \
-            libdbus-1-dev \
-            libxdo-dev \
-            libssl-dev \
-            libfuse2 \
-            patchelf \
-            file \
-            pkg-config
+        run: ./scripts/install-ubuntu-deps.sh bundle
 
       - name: Verify the tag matches the package version
         if: env.RELEASE_TAG != ''

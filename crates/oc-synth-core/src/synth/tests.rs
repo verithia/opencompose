@@ -1740,6 +1740,35 @@ fn readout_window_reads_the_taps_the_modulo_form_reads() {
     }
 }
 
+#[test]
+fn two_frame_readout_matches_separate_reads_bit_for_bit() {
+    for tier in readout_tables() {
+        for table in tier {
+            for level_len in [8, 64, 256] {
+                let first: Vec<f64> = (0..level_len)
+                    .map(|index| (index as f64 * 0.618).sin())
+                    .collect();
+                let second: Vec<f64> = (0..level_len)
+                    .map(|index| (index as f64 * 0.271).cos())
+                    .collect();
+                for sample in 0..level_len {
+                    for fraction in [0.0, 0.031_24, 0.031_26, 0.514, 0.999] {
+                        let phase = (sample as f64 + fraction) / level_len as f64;
+                        let current = table.read(&first, level_len, phase);
+                        let next = table.read(&second, level_len, phase);
+                        for mix in [0.001, 0.37, 0.999] {
+                            let expected = current + (next - current) * mix;
+                            let actual =
+                                table.read_frames(&first, Some(&second), level_len, phase, mix);
+                            assert_eq!(actual.to_bits(), expected.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Harmonics past the audio Nyquist must be removed, not folded back in. C4 is
 /// printed for the record: its level reads 16 taps, the shortest tier, so it
 /// only recovers what the level wrap cost (docs/synth-character.md §1).

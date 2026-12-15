@@ -52,6 +52,31 @@ grouping. Range renders with a bounded execution path use their actual window
 or prefix. One-shot stem export moves source PCM into the mixer and retains
 only the mix and requested taps.
 
+For a static clip-only window the decoder writes directly into the track
+buffer. The graph takes that buffer after width classification. The request
+reserves up to eight width probes of 8 MiB each against the source budget.
+Block callers borrow the completed master until the next graph operation.
+
+For an eligible cold mix from frame zero, the renderer builds the graph once
+and adds only the master latency to the requested source span, within the
+window guard. It updates input alignment when the sources report their delays.
+Empty lanes can retain their routing slots without materializing silence.
+The bus scheduler can skip a static chain that maps silence to silence only
+on this disposable pass, after it gathers all sends. A later block with
+silent input can still have a tail.
+
+A SoundFont lane can establish channel equality from its complete output
+before the prefix is cropped. The extra render must fit one more prefix,
+the remaining source budget and the player's duration limit. Otherwise the
+usual whole-program width check still applies. Gain envelopes multiply both
+channels equally and preserve that proof.
+
+A sampler-only audition can retain an exact prefix across forward and backward
+requests. The admission check charges a 32,768-frame stereo block for each
+placement source and the graph scratch against 64 MiB. The retained master
+history and decoded assets have separate 64 MiB and 256 MiB limits. Each
+performance keeps its own voice state, including through overlapping releases.
+
 The fallback SoundFont renderer keeps its source buffers. If the sources and
 returned mix fit but whole-song graph scratch would exceed the limit, it runs
 the same prepared graph in blocks of up to 8,192 frames. The absolute project
@@ -67,8 +92,13 @@ source pass renders batches to temporary PCM. When source preparation fits
 and the whole-span mixer exceeds its budget, the renderer moves the prepared
 sources to temporary PCM. Both paths replay through the same graph in blocks
 and release the source PCM from the render cache. This path supports static
-Gain, Stereo Matrix and Limiter inserts and gain envelopes on buses and the
-master. The source pass measures each track's width over its full signal, and
+gain, stereo matrix, EQ, dynamic EQ, compression, chorus, phaser, saturator,
+reverb and limiter inserts. Track gain envelopes run before the spool measures
+width. Bus and master envelopes run during replay. Delay qualifies at fixed
+tempo. A connected detector requires the ordinary path. A cold full-mix
+audition that exceeds its scratch PCM budget can use the same spill pass and
+slice the requested interval. Cancellation and other errors stop the request.
+The source pass measures each track's width over its full signal, and
 the replay preserves routing delays. CLI stem exports can spool the grouped
 taps from the same block pass.
 The publisher reads one stem at a time and stages the complete set before

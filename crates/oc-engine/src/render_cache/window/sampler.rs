@@ -8,7 +8,7 @@ mod media;
 use super::*;
 use crate::block_workers::{BlockWorkers, DisjointSlice};
 use crate::graph::BlockSources;
-use oc_dsl::ast::EffectType;
+use crate::render_memory::PcmBudget;
 use oc_synth::sampler::{SamplePool, Sampler, patch_from_params_in};
 use std::fmt::Write;
 
@@ -17,16 +17,22 @@ use std::fmt::Write;
 pub(super) const MAX_FRAMES: usize = 8 * 1024 * 1024;
 const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
 const BLOCK: usize = 32_768;
+// Simultaneous lane buffers plus routing scratch, independent of the retained
+// history and decoded media. Reject excessive fanout before building the graph.
+const BLOCK_PCM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SFZ_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) fn eligible(project: &Project, rate: u32) -> bool {
+pub(in crate::render_cache) fn eligible(project: &Project, rate: u32) -> bool {
     let effects = project
         .buses
         .iter()
         .flat_map(|bus| &bus.effects)
         .chain(project.master.iter().flat_map(|master| &master.effects));
     (1..=96_000).contains(&rate)
-        && (1..=64).contains(&project.tracks.len())
+        && !project.tracks.is_empty()
+        && PcmBudget::with_limit(BLOCK_PCM_BYTES)
+            .stereo(BLOCK, project.tracks.len())
+            .is_ok()
         && project.buses.len() <= 32
         && project.sections.is_empty()
         && project.patterns.is_empty()
@@ -65,18 +71,7 @@ pub(super) fn eligible(project: &Project, rate: u32) -> bool {
             .iter()
             .all(|master| master.automation.is_empty() && master.input_routes.is_empty())
         && effects.enumerate().all(|(index, effect)| {
-            index < 64
-                && effect.sidechain_source.is_none()
-                && matches!(
-                    effect.effect_type,
-                    EffectType::Gain
-                        | EffectType::Eq
-                        | EffectType::DynamicEq
-                        | EffectType::Compression
-                        | EffectType::Reverb
-                        | EffectType::Delay
-                        | EffectType::Limiter
-                )
+            index < 64 && crate::render_cache::spill::partition_invariant(effect, true)
         })
         && write!(&mut bounded::MetadataBudget(16 * 1024 * 1024), "{project:?}").is_ok()
 }
@@ -177,6 +172,13 @@ struct Span {
 
 type MasterBlock<'a> = (&'a mut [f32], PluginTransport);
 
+fn fits_sampler_block(graph: &AudioGraph, lanes: usize) -> bool {
+    let mut scratch = PcmBudget::with_limit(BLOCK_PCM_BYTES);
+    scratch.stereo(BLOCK, lanes).is_ok()
+        && graph.admit_offline_pcm(&mut scratch, BLOCK, None).is_ok()
+        && crate::render_cache::cache::permits_offline_flow(graph, scratch, BLOCK)
+}
+
 impl SamplerPrefix {
     pub(in crate::render_cache) fn prepare(
         cache: &RenderCache,
@@ -215,7 +217,10 @@ impl SamplerPrefix {
         for event in events {
             lanes[event.track_index].events.push(event.clone());
         }
-        let graph = cache.graph_for(expanded, cache.sample_rate, None)?;
+        let mut graph = cache.graph_for(expanded, cache.sample_rate, None)?;
+        if !fits_sampler_block(&graph, lanes.len()) {
+            return Ok(None);
+        }
         let latency = u64::from(graph.master_chain.latency_samples());
         if latency > u64::from(cache.sample_rate)
             || graph.has_track_inputs()
@@ -226,6 +231,9 @@ impl SamplerPrefix {
         {
             return Ok(None);
         }
+        // Later extensions can grow to a whole block. Reserve once so an
+        // odd-sized first request cannot double the routing buffers.
+        graph.prepare(BLOCK).map_err(|error| error.to_string())?;
         Ok(Some(Self {
             project: requested.clone(),
             root: cache.resource_root.clone(),
@@ -608,7 +616,7 @@ impl SamplerPrefix {
                 if buffers.iter().all(Vec::is_empty) {
                     buffers[0].resize(samples, 0.0);
                 }
-                output.copy_from_slice(&graph.mix_processed_in_pool(
+                output.copy_from_slice(graph.mix_processed_in_pool(
                     &mut buffers,
                     Some(transport.clone()),
                     None,
@@ -653,4 +661,27 @@ impl SamplerPrefix {
             window: None,
         }
     }
+}
+
+#[test]
+fn sampler_windows_account_for_parallel_bus_scratch() {
+    use std::fmt::Write;
+    let mut score = String::from("@project\n");
+    for index in 0..32 {
+        writeln!(score, "@bus b{index}").unwrap();
+    }
+    for index in 0..220 {
+        writeln!(
+            score,
+            "@track t{index} | instrument: audio/clip\n  mix: | send(b{}: 50%)",
+            index % 32
+        )
+        .unwrap();
+    }
+    let project = oc_dsl::parse(&score).unwrap();
+    let graph = AudioGraph::try_from_project_with_source_latencies(&project, 8000, &[]).unwrap();
+    let mut scratch = PcmBudget::with_limit(BLOCK_PCM_BYTES);
+    scratch.stereo(BLOCK, project.tracks.len()).unwrap();
+    graph.admit_offline_pcm(&mut scratch, BLOCK, None).unwrap();
+    assert!(!fits_sampler_block(&graph, project.tracks.len()));
 }

@@ -730,7 +730,9 @@ impl AudioGraph {
                 stems: None,
                 aux_buffers: aux,
                 bus_workers: 1,
-                block_workers: workers.filter(|workers| workers.parallelism() > 1),
+                block_workers: workers
+                    .filter(|workers| workers.parallelism() > 1)
+                    .map(super::BusWorkers::Reusable),
                 samples: output.len(),
             },
             &mut prepared,

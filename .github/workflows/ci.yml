@@ -90,16 +90,7 @@ jobs:
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libdbus-1-dev \
-            libasound2-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libjavascriptcoregtk-4.1-dev \
-            libsoup-3.0-dev \
-            pkg-config
+        run: ./scripts/install-ubuntu-deps.sh desktop
 
       - name: Cargo clippy
         # Clippy type-checks every target, so it also stands in for
@@ -187,16 +178,7 @@ jobs:
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libdbus-1-dev \
-            libasound2-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libjavascriptcoregtk-4.1-dev \
-            libsoup-3.0-dev \
-            pkg-config
+        run: ./scripts/install-ubuntu-deps.sh desktop
 
       - name: Cargo test
         # Every failing test binary is reported, not only the first.
@@ -334,8 +316,7 @@ jobs:
         # WebKit is the macOS app's web view; the Folders page checks keyboard
         # focus in it as well as in Chromium.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y fonts-noto-cjk
+          ../../../scripts/install-ubuntu-deps.sh fonts
           npx playwright install --with-deps chromium webkit
 
       - name: Layout checks
@@ -376,9 +357,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config
+        run: ./scripts/install-ubuntu-deps.sh lsp
 
       - name: Build LSP binary
         run: cargo build --package oc-lsp
@@ -411,16 +390,7 @@ jobs:
       - name: Install system dependencies
         # The site documents every crate, so `cargo doc --workspace` builds the
         # same dependency graph as `cargo check --workspace`.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libdbus-1-dev \
-            libasound2-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libjavascriptcoregtk-4.1-dev \
-            libsoup-3.0-dev \
-            pkg-config
+        run: ./scripts/install-ubuntu-deps.sh desktop
 
       - name: Install mdBook
         run: |

@@ -30,6 +30,11 @@ wild name them, so they stay stable.
 code), `oc-synth-fx` (the rack after the voice sum) and `oc-device-schema`
 (parameter contracts).
 
+For continuous wavetable reads between two frames, the oscillator computes
+each interpolation coefficient once for both frames. It keeps independent
+sums in the same order as the scalar read. Wrapped windows use the general
+read path.
+
 ## Rules
 
 - Realtime: no allocation, no locks and no threads after construction. The

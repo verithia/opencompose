@@ -30,6 +30,19 @@ impl BlockSources for PreparedTrackSources {
     }
 }
 
+pub(super) fn permits_offline_flow(graph: &AudioGraph, budget: PcmBudget, frames: usize) -> bool {
+    fits_offline_flow(
+        budget,
+        frames,
+        graph
+            .routing
+            .iter()
+            .filter(|route| route.sends.iter().any(|send| send.pre_fader))
+            .count(),
+        graph.bus_chains.len(),
+    )
+}
+
 /// A full-span schedule retains an additional tap per pre-fader source
 /// and at most one routing scratch buffer per bus. Decline it before
 /// preparing the graph when that storage exceeds 128 MiB or the remaining
@@ -48,6 +61,36 @@ fn fits_offline_flow(
         .stereo(frames, buffers)
         .is_ok()
         && budget.stereo(frames, buffers).is_ok()
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ScopedRenderError {
+    #[error("{}", crate::render_cancel::CANCELLED_MESSAGE)]
+    Cancelled,
+    #[error("No events to render")]
+    Empty,
+    #[error("{0}")]
+    PcmBudget(String),
+    #[error("{0}")]
+    Message(String),
+}
+
+impl From<String> for ScopedRenderError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for ScopedRenderError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+impl From<ScopedRenderError> for String {
+    fn from(error: ScopedRenderError) -> Self {
+        error.to_string()
+    }
 }
 
 impl RenderCache {
@@ -74,6 +117,7 @@ impl RenderCache {
                 workers: self.worker_options.unwrap_or_default(),
             },
         )
+        .map_err(Into::into)
     }
 
     /// Re-hash every track's clips, including each clip's media stamp, and mark
@@ -112,13 +156,13 @@ impl RenderCache {
         sample_rate: u32,
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: RenderPass<'_>,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<Vec<f32>, ScopedRenderError> {
         // Retained live CLAP owners may have failed since the last successful
         // render. A clean master is not permission to bypass their authority.
         for instance in plugin_instances.values() {
             if let Err(error) = crate::processing_failure::effect(instance, self.cancel.as_ref()) {
                 self.discard_cached_pcm();
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
         }
         let mut state_files = VstStateFiles::default();
@@ -164,7 +208,7 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: RenderPass<'_>,
         state_files: &mut VstStateFiles,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<Vec<f32>, ScopedRenderError> {
         project
             .properties
             .checked_automation_normalization()
@@ -183,7 +227,7 @@ impl RenderCache {
         // borrowing the cache field it is also mutating.
         let cancel = self.cancel.clone();
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
         // A pattern's preset overrides the preset of every track that hosts it,
         // for that pattern's clips only. Each placement becomes an independent
@@ -361,11 +405,12 @@ impl RenderCache {
                 return Err(format!(
                     "CLAP preset '{}' has no loaded instance; refusing SoundFont fallback",
                     preset.name
-                ));
+                )
+                .into());
             }
         }
         if let Some(error) = oc_host::plugin_preset_render_error(lane_project) {
-            return Err(error);
+            return Err(error.into());
         }
         validate_aux_sends(lane_project)?;
 
@@ -459,6 +504,26 @@ impl RenderCache {
             )));
             return Ok(Vec::new());
         }
+        // Static origin mixes need only the future source frames consumed by
+        // master latency compensation. Keep the same graph for the mix, then
+        // finish its input delays when the instruments report their latency.
+        let mut prefix_graph = None;
+        let prefix_request;
+        let scope = if let RenderScope::Prefix(request, end) = scope
+            && request.start_sample == 0
+            && spill::eligible(project)
+        {
+            let graph = self.graph_for(project, sample_rate, None)?;
+            let latency = u64::from(graph.master_chain.latency_samples());
+            prefix_request = RangeRenderRequest {
+                end_sample: end.saturating_add(latency).min(request.end_sample),
+                ..request.clone()
+            };
+            prefix_graph = Some(graph);
+            RenderScope::Window(&prefix_request)
+        } else {
+            scope
+        };
         // Certify the whole authored source program before a window truncates
         // its events. The actual prepared instrument owns the proof.
         let mut source_programs = if scope.window().is_some() {
@@ -493,9 +558,13 @@ impl RenderCache {
                     command.sample -= start;
                 }
             }
-            all_events.retain(|event| event.time_samples >= start && event.time_samples < end);
-            for event in &mut all_events {
-                event.time_samples -= start;
+            // Origin windows retain the future events until source selection.
+            // A short SoundFont lane can certify its complete output in one job.
+            if prefix_graph.is_none() {
+                all_events.retain(|event| event.time_samples >= start && event.time_samples < end);
+                for event in &mut all_events {
+                    event.time_samples -= start;
+                }
             }
         }
         // A window shifts its events to frame 0, so anything that reads the
@@ -532,7 +601,7 @@ impl RenderCache {
             && scope.is_full()
         {
             self.render_horizon_samples = 0;
-            return Err("No events to render".into());
+            return Err(ScopedRenderError::Empty);
         }
         let total_frames = if let RenderScope::SourceBatch { frames, .. } = scope {
             frames
@@ -606,7 +675,9 @@ impl RenderCache {
             let extra = u64::from(chain.latency_samples())
                 .checked_add(bounded_tail_samples(chain.tail_samples(), sample_rate))
                 .ok_or("Source insert render length overflow")?;
-            if included(track) {
+            // Direct clips decode straight into the already charged track
+            // buffer. They have no separate instrument or insert lane PCM.
+            if included(track) && !matches!(scope, RenderScope::DirectClips(..)) {
                 let frames = total_frames
                     .checked_add(extra)
                     .and_then(|frames| usize::try_from(frames).ok())
@@ -618,6 +689,14 @@ impl RenderCache {
             extra_frames.push(extra);
         }
         let mut source_memory = PcmBudget::default();
+        if matches!(scope, RenderScope::DirectClips(..)) {
+            direct_audio::admit_width_probes(
+                &mut source_memory,
+                worker_options.workers(),
+                num_tracks,
+            )
+            .map_err(ScopedRenderError::PcmBudget)?;
+        }
         if let Err(error) = track_frames
             .iter()
             .try_for_each(|&frames| source_memory.stereo(frames, 1))
@@ -626,18 +705,20 @@ impl RenderCache {
                 && (self.stem_capture.is_none() || self.stem_block_sink.is_some())
                 && spill::eligible(project)
             {
-                return self.render_spilled_mix(
-                    requested_project,
-                    project,
-                    soundfont_path,
-                    spill::Plan {
-                        frames: total_frames,
-                        track_frames: &track_frames,
-                        workers: worker_options,
-                    },
-                );
+                return self
+                    .render_spilled_mix(
+                        requested_project,
+                        project,
+                        soundfont_path,
+                        spill::Plan {
+                            frames: total_frames,
+                            track_frames: &track_frames,
+                            workers: worker_options,
+                        },
+                    )
+                    .map_err(Into::into);
             }
-            return Err(error);
+            return Err(ScopedRenderError::PcmBudget(error));
         }
         if scope.is_full() && self.pattern_previews {
             let preview_start = std::time::Instant::now();
@@ -653,9 +734,22 @@ impl RenderCache {
         // Split events by source lane. Interpretation runs over the lane
         // project, so its track index is already a lane index.
         let mut events_by_track: Vec<Vec<&MidiEvent>> = vec![Vec::new(); num_lanes];
+        let prefix_end = prefix_graph
+            .as_ref()
+            .and(scope.window())
+            .map(|window| window.end_sample);
+        let mut future = if prefix_end.is_some() {
+            vec![Vec::new(); num_lanes]
+        } else {
+            Vec::new()
+        };
         for event in &all_events {
             if event.track_index < num_lanes {
-                events_by_track[event.track_index].push(event);
+                if prefix_end.is_some_and(|end| event.time_samples >= end) {
+                    future[event.track_index].push(event);
+                } else {
+                    events_by_track[event.track_index].push(event);
+                }
             }
         }
         if let Some(tracks) = scope.tracks() {
@@ -825,7 +919,8 @@ impl RenderCache {
                 return Err(format!(
                     "CLAP preset '{}' has no loaded instance; refusing SoundFont fallback",
                     preset_name.unwrap_or("")
-                ));
+                )
+                .into());
             } else if is_vst3 {
                 vst3_tracks.push(i);
             } else if is_vst2 {
@@ -867,7 +962,7 @@ impl RenderCache {
                 return Err(format!(
                     "Track '{}' needs a SoundFont: declare preset.file in the project or supply a legacy --soundfont fallback",
                     track.name
-                ));
+                ).into());
             }
             // A declared file that is not there is a project defect, not an I/O
             // accident: name the track, the preset and the path it wanted.
@@ -893,16 +988,16 @@ impl RenderCache {
                         track.name,
                         path.display()
                     ),
-                });
+                }.into());
             }
             font_groups.entry(path).or_default().push(i);
         }
         for (font_path, soundfont_tracks) in font_groups {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             let pool = RenderPool::with_options(font_path, sample_rate, worker_options);
-            let tail_seconds = 2.0; // reverb/release tail
+            let mut complete = Vec::with_capacity(soundfont_tracks.len());
             let jobs: Vec<_> = soundfont_tracks
                 .iter()
                 .map(|&i| {
@@ -930,7 +1025,7 @@ impl RenderCache {
                     let is_drum = oc_dsl::instruments::is_drum_instrument(&track.instrument);
                     let (output_gain_db, output_pan) = crate::soundfont::preset_output(preset);
                     // Scheduled command order also breaks equal-sample MIDI ties.
-                    let events: Vec<_> = match &performance[i] {
+                    let mut events: Vec<_> = match &performance[i] {
                         Some(commands) => commands
                             .iter()
                             .map(|command| MidiEvent {
@@ -944,14 +1039,17 @@ impl RenderCache {
                             .map(|event| (*event).clone())
                             .collect(),
                     };
-                    // The release budget starts at this lane's last event.
-                    let track_last_event = events
-                        .iter()
-                        .map(|event| event.time_samples)
-                        .max()
-                        .unwrap_or(0);
-                    let track_duration =
-                        track_last_event as f64 / sample_rate as f64 + tail_seconds;
+                    let suffix = prefix_end
+                        .filter(|_| performance[i].is_none())
+                        .map(|_| future[i].as_slice());
+                    let (track_duration, proof) = super::window::mono_proof::soundfont_span(
+                        &mut events,
+                        suffix,
+                        total_samples,
+                        sample_rate,
+                        &mut source_memory,
+                    );
+                    complete.push(proof);
                     Ok(crate::render_parallel::TrackRenderJob {
                         track_index: i,
                         events,
@@ -974,8 +1072,14 @@ impl RenderCache {
                 render_start.elapsed().as_secs_f64()
             );
 
-            for (&lane, mut buf) in soundfont_tracks.iter().zip(rendered) {
-                // Pad to full project length for mixing (AudioGraph needs equal-length buffers)
+            for ((&lane, mut buf), complete) in soundfont_tracks.iter().zip(rendered).zip(complete)
+            {
+                if complete && SourceWidth::of_buffer(&buf) == SourceWidth::Mono {
+                    lane_symmetry[lane] = oc_audio::ChannelSymmetry::DualMono;
+                }
+                // Growing geometrically can exceed the admitted lane span.
+                buf.try_reserve_exact((total_samples * 2).saturating_sub(buf.len()))
+                    .map_err(|_| "Cannot allocate SoundFont lane padding")?;
                 buf.resize(total_samples * 2, 0.0);
                 lane_buffers[lane] = Some(buf);
                 lane_latencies[lane] = 0;
@@ -997,7 +1101,7 @@ impl RenderCache {
         }
         for group in group_tracks_by_preset(lane_project, &clap_tracks) {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             progress_done = (progress_done + group.len()).min(progress_total);
             self.report_progress(
@@ -1063,7 +1167,7 @@ impl RenderCache {
         // bundle, then fan its real output pairs into track buffers.
         for group in group_tracks_by_preset(lane_project, &vst3_tracks) {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             progress_done = (progress_done + group.len()).min(progress_total);
             self.report_progress(
@@ -1223,7 +1327,7 @@ impl RenderCache {
                     Ok(group) => prepared.push(group),
                     Err(error) => {
                         super::vst2_batch::discard(prepared)?;
-                        return Err(error);
+                        return Err(error.into());
                     }
                 }
             }
@@ -1244,7 +1348,7 @@ impl RenderCache {
         #[cfg(target_os = "macos")]
         for group in group_tracks_by_preset(lane_project, &au_tracks) {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             progress_done = (progress_done + group.len()).min(progress_total);
             self.report_progress(
@@ -1280,14 +1384,14 @@ impl RenderCache {
                     "AudioUnit preset '{}' exposes only the main stereo pair; output pair {} was requested",
                     preset.name,
                     pair + 1
-                ));
+                ).into());
             }
             let mut instance = match AuInstance::load(plugin_id, sample_rate, 512) {
                 Ok(instance) => instance,
                 Err(error) if performance[first].is_some() => {
-                    return Err(format!(
-                        "AudioUnit performance preset '{preset_name}': {error}"
-                    ));
+                    return Err(
+                        format!("AudioUnit performance preset '{preset_name}': {error}").into(),
+                    );
                 }
                 Err(error) => {
                     crate::render_warnings::push(format!(
@@ -1305,9 +1409,9 @@ impl RenderCache {
                 self.resource_root.as_deref(),
             ) {
                 if performance[first].is_some() {
-                    return Err(format!(
-                        "AudioUnit performance preset '{preset_name}': {error}"
-                    ));
+                    return Err(
+                        format!("AudioUnit performance preset '{preset_name}': {error}").into(),
+                    );
                 }
                 crate::render_warnings::push(format!(
                     "AU preset '{}' keeps the unit's default state: {error}",
@@ -1350,7 +1454,7 @@ impl RenderCache {
         // LV2 instruments are instantiated per track and are stereo only.
         for &lane in &lv2_tracks {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             progress_done = (progress_done + 1).min(progress_total);
             self.report_progress(
@@ -1386,7 +1490,7 @@ impl RenderCache {
                     "LV2 preset '{}' exposes only the main stereo pair; output pair {} was requested",
                     preset.name,
                     pair + 1
-                ));
+                ).into());
             }
             let info = find_plugin_info(plugin_id, PluginFormat::Lv2).ok_or_else(|| {
                 format!(
@@ -1445,7 +1549,7 @@ impl RenderCache {
         let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
         if !builtin_tracks.is_empty() {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             let jobs: Vec<BuiltinTrackJob> = builtin_tracks
                 .iter()
@@ -1621,6 +1725,10 @@ impl RenderCache {
             }
         }
 
+        // Empty sources can stay sparse for a single prefix with no
+        // input-generating track inserts or taps. Keep a span owner for
+        // all-silent windows so the graph still advances its clock.
+        let sparse = prefix_graph.is_some() && self.aux_buffers.is_empty();
         // Mark empty dirty tracks
         let clips_start = std::time::Instant::now();
         let empty = HashMap::new();
@@ -1662,13 +1770,17 @@ impl RenderCache {
                     continue;
                 }
                 if crate::render_cancel::stopped(cancel.as_ref()) {
-                    return Err(crate::render_cancel::cancelled());
+                    return Err(ScopedRenderError::Cancelled);
                 }
                 let clips: &[&oc_dsl::ast::AudioClip] = audio
                     .get(project.tracks[i].name.as_str())
                     .map_or(&[], Vec::as_slice);
                 if self.track_buffers[i].is_none() {
-                    self.track_buffers[i] = Some(vec![0.0; total_samples * 2]);
+                    self.track_buffers[i] = Some(if sparse && i != 0 && clips.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![0.0; total_samples * 2]
+                    });
                     self.track_source_latencies[i] = 0;
                 }
                 let mut clip_buffer = None;
@@ -1716,11 +1828,11 @@ impl RenderCache {
         // Mix all track buffers through the audio graph
         if self.mix_dirty || dirty_count > 0 {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             self.report_progress(crate::render_cancel::RenderStage::Mixing, 0, progress_total);
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             if scope.widths_only() {
                 let reference = self
@@ -1743,6 +1855,8 @@ impl RenderCache {
                 GraphMixOptions {
                     purpose: if scope.widths_only() {
                         GraphMixPurpose::TrackWidths
+                    } else if sparse {
+                        GraphMixPurpose::SparsePrefix
                     } else if scope.is_full() {
                         GraphMixPurpose::FullAudio
                     } else {
@@ -1760,6 +1874,7 @@ impl RenderCache {
                     workers: worker_options,
                 },
                 &mut capture,
+                prefix_graph,
             );
             self.stem_capture = capture;
             let GraphMixOutput {
@@ -1768,7 +1883,7 @@ impl RenderCache {
                 spilled,
             } = mixed?;
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             if scope.widths_only() {
                 // A width witness is not an audio timeline and cannot satisfy a
@@ -1841,17 +1956,23 @@ impl RenderCache {
         project: &Project,
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
-    ) -> Result<GraphMixOutput, String> {
-        let graph = self.graph_for(
-            project,
-            options.sample_rate,
-            if options.purpose == GraphMixPurpose::TrackWidths {
-                None
-            } else {
-                options.selection
-            },
-        )?;
-        self.mix_graph(project, options, stems, graph)
+        prefix: Option<AudioGraph>,
+    ) -> Result<GraphMixOutput, ScopedRenderError> {
+        let graph = if let Some(mut graph) = prefix {
+            graph.finish_source_latencies(&self.track_source_latencies);
+            graph
+        } else {
+            self.graph_for(
+                project,
+                options.sample_rate,
+                if options.purpose == GraphMixPurpose::TrackWidths {
+                    None
+                } else {
+                    options.selection
+                },
+            )?
+        };
+        self.mix_graph_checked(project, options, stems, graph)
     }
 
     /// Route cached sources using the same immutable options as the source pass.
@@ -1863,6 +1984,17 @@ impl RenderCache {
         stems: &mut Option<crate::graph::StemCapture>,
         graph: AudioGraph,
     ) -> Result<GraphMixOutput, String> {
+        self.mix_graph_checked(project, options, stems, graph)
+            .map_err(Into::into)
+    }
+
+    fn mix_graph_checked(
+        &mut self,
+        project: &Project,
+        options: GraphMixOptions<'_>,
+        stems: &mut Option<crate::graph::StemCapture>,
+        graph: AudioGraph,
+    ) -> Result<GraphMixOutput, ScopedRenderError> {
         let result = self.mix_graph_inner(project, options, stems, graph);
         if result.is_err() {
             self.discard_cached_pcm();
@@ -1879,7 +2011,7 @@ impl RenderCache {
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
         mut graph: AudioGraph,
-    ) -> Result<GraphMixOutput, String> {
+    ) -> Result<GraphMixOutput, ScopedRenderError> {
         let GraphMixOptions {
             purpose,
             sample_rate,
@@ -1938,11 +2070,17 @@ impl RenderCache {
         let selection = expanded.as_deref();
         let cancel = self.cancel.clone();
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
+        let sparse = |samples: &Option<Vec<f32>>| {
+            purpose == GraphMixPurpose::SparsePrefix && samples.as_ref().is_some_and(Vec::is_empty)
+        };
         let admit = || -> Result<PcmBudget, String> {
             let mut mix_memory = self.mix_pcm_budget;
-            let selected_tracks = selection.map_or(self.track_buffers.len(), <[usize]>::len);
+            let selected_tracks = selection.map_or_else(
+                || self.track_buffers.iter().filter(|s| !sparse(s)).count(),
+                <[usize]>::len,
+            );
             mix_memory.stereo(layout.render_total, selected_tracks)?;
             if !self.consume_source_buffers {
                 for samples in self.track_buffers.iter().flatten() {
@@ -1974,14 +2112,14 @@ impl RenderCache {
                     spilled: true,
                 });
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(ScopedRenderError::PcmBudget(error)),
         };
         let mut track_bufs: Vec<Vec<f32>> = Vec::with_capacity(self.track_buffers.len());
         for (index, buffer) in self.track_buffers.iter_mut().enumerate() {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
-            let audible = selection.is_none_or(|tracks| tracks.contains(&index));
+            let audible = selection.is_none_or(|tracks| tracks.contains(&index)) && !sparse(buffer);
             let mut samples = if !audible {
                 // Leave the index empty: the routing pass skips it instead of
                 // materializing and mixing a full-length zero buffer.
@@ -2014,16 +2152,7 @@ impl RenderCache {
             && self.aux_buffers.is_empty()
             && !hosted
             && workers > 1
-            && fits_offline_flow(
-                mix_memory,
-                layout.render_total,
-                graph
-                    .routing
-                    .iter()
-                    .filter(|route| route.sends.iter().any(|send| send.pre_fader))
-                    .count(),
-                graph.bus_chains.len(),
-            )
+            && permits_offline_flow(&graph, mix_memory, layout.render_total)
             && let Ok(mut pool) = BlockWorkers::offline(workers, "offline-cache")
         {
             let transport = project_transport(project, timeline_start, graph.sample_rate);
@@ -2127,7 +2256,7 @@ impl RenderCache {
             .map_err(|error| error.to_string())?;
         crate::stage_log::push("track fx chains", fx_start);
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
 
         for (symmetry, chain) in self
@@ -2187,11 +2316,16 @@ impl RenderCache {
 
         // Shared routing/PDC path used by offline and streaming renders.
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
         let mut master_buf = if let Some(master) = scheduled {
             master
         } else {
+            let mut pool = (purpose == GraphMixPurpose::SparsePrefix
+                && workers > 1
+                && graph.bus_chains.len() > 1)
+                .then(|| BlockWorkers::offline(workers, "offline-buses").ok())
+                .flatten();
             graph.mix_processed_once(
                 &mut track_bufs,
                 Some(project_transport(
@@ -2202,6 +2336,7 @@ impl RenderCache {
                 stems.as_mut(),
                 aux_buffers,
                 worker_options.workers(),
+                pool.as_mut(),
             )
         };
         for bus in graph.bus_chains.values_mut() {
@@ -2211,7 +2346,7 @@ impl RenderCache {
         crate::processing_failure::graph(&graph, cancel.as_ref())
             .map_err(|error| error.to_string())?;
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
 
         // A full pass is the only one that classifies the pan law; a window
@@ -2366,8 +2501,8 @@ impl RenderCache {
         ) {
             Ok(master) => master,
             // An empty project is a valid silent range, not a render error.
-            Err(error) if error == "No events to render" => Vec::new(),
-            Err(error) => return Err(error),
+            Err(ScopedRenderError::Empty) => Vec::new(),
+            Err(error) => return Err(error.into()),
         };
         let mut stems = Vec::new();
         if request.stems

@@ -258,7 +258,7 @@ fn dormant_detector_stems_preserve_distinct_output_ports() {
 }
 
 #[test]
-fn offline_pcm_budget_rejects_large_placement_fanout_and_keeps_short_auditions() {
+fn offline_pcm_budget_rejects_non_spillable_fanout_and_keeps_short_auditions() {
     use std::fmt::Write;
 
     let mut document = String::from(
@@ -267,7 +267,7 @@ fn offline_pcm_budget_rejects_large_placement_fanout_and_keeps_short_auditions()
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 200, amplitude: 0.25}
   effects:
-    - delay: time=2ms, mix=0%
+    - distortion: drive=25%, mix=0%
 @clip c
   - i | preset: tone
     C4 q

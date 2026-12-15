@@ -797,8 +797,13 @@ impl AudioGraph {
         master: &mut [f32],
         transport: Option<&PluginTransport>,
         ramp_frames: u32,
-        workers: &mut BlockWorkers,
+        workers: super::BusWorkers<'_>,
     ) -> bool {
+        let (workers, sparse) = match workers {
+            super::BusWorkers::Reusable(pool) => (pool, false),
+            #[cfg(any(feature = "plugin-host", test))]
+            super::BusWorkers::SparsePrefix(pool) => (pool, true),
+        };
         if self.spectrum.is_some() {
             return false;
         }
@@ -825,6 +830,7 @@ impl AudioGraph {
             let jobs = BusJobs {
                 plan,
                 scratch: &scratch,
+                sparse,
                 flow: None,
                 taps: &prepared.taps,
                 controls: &prepared.controls,
@@ -1197,6 +1203,7 @@ impl AudioGraph {
             let jobs = BusJobs {
                 plan,
                 scratch: &scratch,
+                sparse: false,
                 flow: Some(&flow),
                 taps: &prepared.taps,
                 controls: &prepared.controls,
@@ -1321,6 +1328,7 @@ impl BusPlan {
 
 /// What every job of one block shares.
 struct BusJobs<'a> {
+    sparse: bool,
     plan: &'a BusPlan,
     scratch: &'a DisjointSlice<'a, Vec<f32>>,
     flow: Option<&'a FlowBlock<'a>>,
@@ -1459,13 +1467,17 @@ impl BusJobs<'_> {
                 sum_buffer(&mut bus.buffer, routed, 1.0);
             }
         }
-        bus.chain.process_with_lookup(
-            &mut bus.buffer,
-            self.taps,
-            self.controls,
-            self.sample_rate,
-            self.transport,
-        );
+        // Only a complete, fresh prefix can prove that no previous block
+        // left a tail. Input is tested after all sends and incoming delays.
+        if !self.sparse || bus.buffer.iter().any(|&sample| sample != 0.0) {
+            bus.chain.process_with_lookup(
+                &mut bus.buffer,
+                self.taps,
+                self.controls,
+                self.sample_rate,
+                self.transport,
+            );
+        }
         let tap = plan.taps[target];
         if !tap.is_none() {
             // A key is the bus before its fader, as the serial block

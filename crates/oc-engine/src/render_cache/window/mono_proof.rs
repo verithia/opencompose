@@ -6,6 +6,45 @@
 use super::*;
 use oc_audio::{ChannelSymmetry, ChannelSymmetryContext, MidiInputMessage};
 
+/// The full and partial jobs use the same release horizon. An origin window
+/// can also classify the exact output of a short complete lane before cropping.
+/// Limit the speculative work to one extra prefix. The offline player loads
+/// the complete bank, but it cannot consume native performance events.
+pub(in crate::render_cache) fn soundfont_span(
+    events: &mut Vec<MidiEvent>,
+    suffix: Option<&[&MidiEvent]>,
+    frames: usize,
+    rate: u32,
+    memory: &mut crate::render_memory::PcmBudget,
+) -> (f64, bool) {
+    let duration = |last: u64| last as f64 / f64::from(rate) + 2.0;
+    let prefix = events
+        .iter()
+        .map(|event| event.time_samples)
+        .max()
+        .unwrap_or(0);
+    if let Some(future) = suffix {
+        let last = future.iter().fold(prefix, |end, e| end.max(e.time_samples));
+        let seconds = duration(last);
+        if let Ok(total) = crate::sf2::Sf2Renderer::offline_frames(seconds, rate)
+            && let Ok(total) = usize::try_from(total)
+            && total.saturating_sub(frames) <= frames
+            && !future
+                .iter()
+                .any(|event| matches!(event.event, MidiMessage::NativeVoice(_)))
+            && memory.stereo(total.saturating_sub(frames), 1).is_ok()
+        {
+            events.extend(future.iter().copied().cloned());
+            return (seconds, true);
+        }
+    }
+    // Jobs retain their entire output until the pool returns. An unproved
+    // prefix must never allocate its post-window release tail. Round towards
+    // the interior of the last frame interval before the player floors it.
+    let limit = (frames as f64 / f64::from(rate)).next_up();
+    (duration(prefix).min(limit), false)
+}
+
 #[derive(Clone, Default)]
 pub(in crate::render_cache) struct SourceProgram {
     parameters: Vec<String>,
@@ -254,6 +293,59 @@ impl SourceProofPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soundfont_suffix_respects_window_memory_and_player_limits() {
+        let event = |time_samples| MidiEvent {
+            time_samples,
+            track_index: 0,
+            event: MidiMessage::NoteOff {
+                channel: 0,
+                note: 60,
+            },
+        };
+        for (end, prefix, bytes, complete) in [
+            (16_000, 16_000, 128_000, true),
+            (16_000, 16_000, 127_999, false),
+            (16_001, 16_000, usize::MAX, false),
+            (4_800_000, 3_200_000, usize::MAX, false),
+        ] {
+            let mut events = vec![event(0)];
+            let mut budget = crate::render_memory::PcmBudget::with_limit(bytes);
+            let (duration, proof) =
+                soundfont_span(&mut events, Some(&[&event(end)]), prefix, 8000, &mut budget);
+            assert_eq!(proof, complete);
+            assert_eq!(events.len(), 1 + usize::from(complete));
+            assert_eq!(duration, if complete { 4.0 } else { 2.0 });
+        }
+    }
+
+    #[test]
+    fn short_soundfont_jobs_never_allocate_an_unadmitted_release_tail() {
+        let event = MidiEvent {
+            time_samples: 0,
+            track_index: 0,
+            event: MidiMessage::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 90,
+            },
+        };
+        let mut budget = crate::render_memory::PcmBudget::with_limit(0);
+        for rate in [8_000, 44_100, 48_000] {
+            for frames in [1, 101, 1000, 8191] {
+                for future in [None, Some(&[][..])] {
+                    let (seconds, proof) =
+                        soundfont_span(&mut vec![event.clone()], future, frames, rate, &mut budget);
+                    assert!(!proof);
+                    assert_eq!(
+                        crate::sf2::Sf2Renderer::offline_frames(seconds, rate).unwrap(),
+                        frames as u64
+                    );
+                }
+            }
+        }
+    }
 
     fn source_project() -> Project {
         let mut text = String::from(

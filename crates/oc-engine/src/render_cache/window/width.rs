@@ -23,7 +23,7 @@ impl RenderCache {
         prefix: &RenderCache,
         ambiguous: &[usize],
         workers: crate::render_parallel::RenderWorkerOptions,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, ScopedRenderError> {
         // Input-silent source inserts can have a different admission path when
         // future events arrive. Keep their existing full fallback.
         if ambiguous.iter().any(|&index| {
@@ -497,7 +497,7 @@ mod tests {
                 workers: Default::default(),
             },
         );
-        assert!(matches!(result, Err(error) if error == crate::render_cancel::CANCELLED_MESSAGE));
+        assert!(matches!(result, Err(ScopedRenderError::Cancelled)));
         assert!(cache.master_buffer().is_none());
         assert!(cache.progress.is_some());
     }
