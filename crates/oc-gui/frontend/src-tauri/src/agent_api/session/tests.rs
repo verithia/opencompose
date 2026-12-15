@@ -276,10 +276,7 @@ fn sixteen_placement_moves_skip_target_walks_and_publish_once() {
     assert_eq!(reply["revision"], revision + 1);
     assert_eq!(rig.events.load(Ordering::SeqCst), 1);
     assert_eq!(rig.state().lock_inner().undo.undo_entries().len(), 1);
-    assert_eq!(
-        rig.call("targets", "project_get", json!({}))["result"]["targets"].is_array(),
-        true
-    );
+    assert!(rig.call("targets", "project_get", json!({}))["result"]["targets"].is_array());
     assert_eq!(WALKS.get(), 1);
 }
 
