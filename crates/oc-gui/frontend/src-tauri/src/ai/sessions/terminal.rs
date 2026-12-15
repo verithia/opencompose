@@ -29,17 +29,8 @@ impl Store {
     ) -> Result<TerminalArchive, String> {
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(session)?;
-        let (mut view, _) = read_view(&dir)?;
         if recovery {
-            let previous = |row: &Value| row["terminal_operation"] == operation;
-            let row = match view.iter().find(|row| previous(row)) {
-                Some(row) => Some(row.clone()),
-                None => super::journal::read_original(&dir)?
-                    .0
-                    .into_iter()
-                    .find(previous),
-            };
-            if let Some(row) = row {
+            if let Some(row) = super::journal::find_terminal_operation(&dir, operation)? {
                 if let Some(result) = &mut audition {
                     if row["media"][0].is_null() {
                         return Ok(TerminalArchive::AudioExpired);
@@ -55,6 +46,7 @@ impl Store {
                 return Ok(TerminalArchive::AudioExpired);
             }
         }
+        let (mut view, _) = read_view(&dir)?;
         // Resolve a panel round interrupted before the terminal took its
         // claim. Only dispatched calls can have an unknown outcome.
         let mut rows = super::close_unanswered_round(&dir, &mut view, &[]);

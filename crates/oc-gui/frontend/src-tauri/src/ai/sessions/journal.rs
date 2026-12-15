@@ -11,7 +11,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::Path;
 
 /// The record format this build writes.
@@ -95,6 +95,103 @@ pub fn read_original(dir: &Path) -> Result<(Vec<Value>, u64, u64), String> {
     message_protocol::migrate(&mut messages);
     artifacts::repair(&mut messages);
     Ok((messages, compactions, skipped))
+}
+
+/// A terminal turn is compact. Refuse an oversized record without parsing
+/// it or concluding that no prior activity exists.
+const MAX_TERMINAL_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) fn find_terminal_operation(
+    dir: &Path,
+    operation: &str,
+) -> Result<Option<Value>, String> {
+    let path = dir.join(MESSAGES_FILE);
+    let file = match oc_audio::bounded_file::open_regular_no_follow(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("sessions: {error}")),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("sessions: {error}"))?;
+    if metadata.len() > super::MAX_SESSION_BYTES {
+        return Err("Session transcript exceeds its byte limit".into());
+    }
+    let mut reader = std::io::BufReader::new((&file).take(metadata.len()));
+    let found = find_terminal_record(&mut reader, operation, MAX_TERMINAL_RECORD_BYTES)?;
+    let after = file
+        .metadata()
+        .map_err(|error| format!("sessions: {error}"))?;
+    if after.len() != metadata.len() || after.modified().ok() != metadata.modified().ok() {
+        return Err("Session transcript changed while checking terminal activity".into());
+    }
+    if found.is_none() && reader.get_ref().limit() != 0 {
+        return Err("Session transcript ended before its recorded length".into());
+    }
+    Ok(found)
+}
+
+fn find_terminal_record(
+    reader: &mut impl BufRead,
+    operation: &str,
+    limit: usize,
+) -> Result<Option<Value>, String> {
+    if !crate::project_data::is_sha256(operation) {
+        return Err("Invalid terminal operation".into());
+    }
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .take((limit + 1) as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(|error| format!("sessions: {error}"))?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if line.len() > limit {
+            return Err("Session transcript record exceeds the terminal lookup limit".into());
+        }
+        if !line
+            .windows(operation.len())
+            .any(|bytes| bytes == operation.as_bytes())
+        {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Record>(&line) else {
+            continue;
+        };
+        if let Some(row) = record.messages.into_iter().find(|row| {
+            row["terminal_operation"] == operation
+                && matches!(
+                    message_protocol::kind(row),
+                    Some(MessageKind::HostNotice | MessageKind::Audition)
+                )
+        }) {
+            let mut rows = [row];
+            canonicalize_media(&mut rows);
+            return Ok(Some(rows.into_iter().next().expect("one matched row")));
+        }
+    }
+}
+
+#[cfg(test)]
+mod terminal_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_lookup_stops_on_oversized_records_and_repairs_only_the_matching_row() {
+        let operation = "a".repeat(64);
+        let mut row = json!({"role":"user","content":"activity","terminal_operation":operation});
+        message_protocol::tag(&mut row, MessageMeta::new(MessageKind::HostNotice));
+        let record =
+            serde_json::to_string(&super::super::turn_record("stamp", vec![row.clone()])).unwrap();
+        let log = format!("unrelated\n{record}\n{}", "z".repeat(4096));
+        let found = find_terminal_record(&mut log.as_bytes(), &operation, 1024).unwrap();
+        assert_eq!(found, Some(row));
+        let log = format!("{}\n{record}", "z".repeat(4096));
+        assert!(find_terminal_record(&mut log.as_bytes(), &operation, 1024).is_err());
+    }
 }
 
 /// The metadata of one session directory, for callers that only need its name
