@@ -85,6 +85,31 @@ Run native UI verification only when the user authorizes it. Use one test
 instance, keep before/after screenshots and the build identity in
 `./private/`, then quit the instance and confirm it exited.
 
+## Merge evidence
+
+Record the clean commit ID before and after testing. A new head needs new
+evidence. Review the integration diff again if the base changes.
+
+1. **Full local suite.** Run Rust formatting, locked workspace Clippy on all
+   targets with the CI lints, all default workspace tests, frontend type
+   checking and the full Vitest suite, documentation checks and repository
+   checks. Include the Python regressions under `scripts/tests`. Count a
+   matching run once. The complete set of local debug shards can cover
+   workspace tests. Check ignored cases separately when the change affects
+   their contract.
+2. **Private regressions.** Map changed behavior to the maintained private
+   cases, including native interactions, compatibility or performance where
+   relevant. The maintainer runs these against the reviewed build. Record
+   the build identity, cases, results and exclusions outside Git. Explain
+   when no case applies. A missing fixture or permission leaves an applicable
+   case open. Rebuilding a report from old results only checks the report.
+3. **macOS substitution.** To accept a pending hosted job, reproduce its
+   checks from the reviewed workflow on a local Mac. Match the toolchain,
+   targets, features, profiles, filters and isolated probes. Record which
+   job each log covers. A debug suite alone leaves release and cross-target
+   checks outstanding. Keep hosted jobs enabled. Wait for any uncovered job
+   and resolve failures before merging. Recheck status at merge time.
+
 ## CI contract
 
 CI (`.github/workflows/ci.yml`) must run, and fail on error:
