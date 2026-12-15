@@ -9,6 +9,7 @@ use oc_dsl::ast::ExportContainer;
 pub fn measure_export(
     path: &Path,
     spec: &EncodeSpec,
+    report: &crate::encode::EncodeReport,
 ) -> Result<Option<(LevelMetrics, f64)>, String> {
     crate::encode::validate_sample_rate(spec.sample_rate)?;
     let mut meter = MixMeter::new(spec.sample_rate);
@@ -20,6 +21,9 @@ pub fn measure_export(
                 return Err("Expected the exported stereo mix at its declared sample rate".into());
             }
             let frames = reader.duration() as usize;
+            if frames != report.frames {
+                return Err("Written WAV length differs from the mix".into());
+            }
             let mut left = 0.;
             visit_wav_samples(path, &mut reader, 0..frames, |channel, sample| {
                 if channel == 0 {
@@ -30,14 +34,24 @@ pub fn measure_export(
             })?;
         }
         ExportContainer::Flac | ExportContainer::Mp3 => {
-            let rate = crate::audio_clip::decode_packets(path, |block| {
-                for frame in block.chunks_exact(2) {
-                    meter.push([f64::from(frame[0]), f64::from(frame[1])]);
-                }
-                Ok(())
-            })?;
-            if rate != spec.sample_rate {
-                return Err("Unexpected encoded sample rate".into());
+            // Layer III can leave up to one frame of padding after gapless trim.
+            let margin = if spec.container == ExportContainer::Mp3 {
+                1152
+            } else {
+                0
+            };
+            let frames = crate::audio_clip::visit_export_packets(
+                path,
+                spec.sample_rate,
+                report.frames.saturating_add(margin),
+                |block| {
+                    for frame in block.chunks_exact(2) {
+                        meter.push([f64::from(frame[0]), f64::from(frame[1])]);
+                    }
+                },
+            )?;
+            if report.frames.abs_diff(frames) > margin {
+                return Err("Written audio length differs from the mix".into());
             }
         }
     }

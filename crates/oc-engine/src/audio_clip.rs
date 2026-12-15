@@ -239,7 +239,7 @@ pub fn file_duration(path: &Path, file: std::fs::File) -> Result<f64, String> {
     if let Some(seconds) = declared_seconds(&*format) {
         return Ok(seconds);
     }
-    let result = decode_format(format, |_, _, _| Ok(true))?;
+    let result = decode_format(format, DecodeLimit::Clip, |_, _, _| Ok(true))?;
     Ok(result.decoded_frames as f64 / f64::from(result.sample_rate))
 }
 
@@ -271,7 +271,7 @@ fn decode_until(
             format!("cannot open {}: {error}", path.display())
         }
     })?;
-    decode_format(probe_file(path, file, true)?, emit)
+    decode_format(probe_file(path, file, true)?, DecodeLimit::Clip, emit)
 }
 
 fn probe_file(
@@ -302,8 +302,50 @@ fn probe_file(
     Ok(probed.format)
 }
 
+enum DecodeLimit {
+    Clip,
+    Export { rate: u32, max_frames: usize },
+}
+
+impl DecodeLimit {
+    fn check(&self, frames: u64, sample_rate: u32) -> Result<(), ClipPreparationError> {
+        match *self {
+            Self::Clip if frames > u64::from(sample_rate) * MAX_CLIP_SECONDS => {
+                Err(format!("clip exceeds the {MAX_CLIP_SECONDS}s decode bound").into())
+            }
+            Self::Export { rate, max_frames }
+                if rate != sample_rate || frames > max_frames as u64 =>
+            {
+                Err("Decoded mix exceeds the export frame count or changed sample rate".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A published mix can span many source clips. Its writer supplies the
+/// admission bound, including any format-specific padding.
+pub(crate) fn visit_export_packets(
+    path: &Path,
+    rate: u32,
+    max_frames: usize,
+    mut emit: impl FnMut(&[f32]),
+) -> Result<usize, String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let result = decode_format(
+        probe_file(path, file, true)?,
+        DecodeLimit::Export { rate, max_frames },
+        |block, _, _| {
+            emit(block);
+            Ok(true)
+        },
+    )?;
+    Ok(result.decoded_frames)
+}
+
 fn decode_format(
     mut format: Box<Format>,
+    limit: DecodeLimit,
     mut emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
 ) -> Result<PacketDecode, ClipPreparationError> {
     let track = format
@@ -349,10 +391,7 @@ fn decode_format(
         downmix(&mut stereo, buffer.samples(), spec.channels)?;
         let offset = frames;
         frames += (stereo.len() / 2) as u64;
-        let limit = u64::from(sample_rate) * MAX_CLIP_SECONDS;
-        if frames > limit {
-            return Err(format!("clip exceeds the {MAX_CLIP_SECONDS}s decode bound").into());
-        }
+        limit.check(frames, sample_rate)?;
         if !emit(&stereo, sample_rate, offset as usize)? {
             break false;
         }
@@ -1379,6 +1418,20 @@ fn downmix_weights(channel: Channels) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exported_mix_uses_writer_bounds_even_beyond_one_clip() {
+        use super::{DecodeLimit, MAX_CLIP_SECONDS};
+        let frames = 48_000 * MAX_CLIP_SECONDS + 1;
+        let bound = DecodeLimit::Export {
+            rate: 48_000,
+            max_frames: frames as usize,
+        };
+        assert!(DecodeLimit::Clip.check(frames, 48_000).is_err());
+        bound.check(frames, 48_000).unwrap();
+        assert!(bound.check(frames + 1, 48_000).is_err());
+        assert!(bound.check(1, 44_100).is_err());
+    }
+
     #[test]
     fn shaped_fades_round_trip_and_use_amplitude_easing() {
         use super::{ClipFades, clip_gain};

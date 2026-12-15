@@ -1620,7 +1620,11 @@ fn run() -> Result<()> {
                 }
             }
             if report {
-                print_level_report(&output, &spec, exported)?;
+                print_level_report(
+                    &output,
+                    &spec,
+                    exported.ok_or_else(|| anyhow::anyhow!("Missing mix report"))?,
+                )?;
             }
             if collect_stages {
                 log_stage_table(&oc_engine::stage_log::take());
@@ -2810,9 +2814,9 @@ fn print_legacy_effect_warnings(project: &oc_dsl::ast::Project) {
 fn print_level_report(
     path: &std::path::Path,
     spec: &oc_engine::encode::EncodeSpec,
-    report: Option<oc_engine::encode::EncodeReport>,
+    report: oc_engine::encode::EncodeReport,
 ) -> anyhow::Result<()> {
-    let Some((metrics, true_peak)) = oc_engine::analysis::measure_export(path, spec)
+    let Some((metrics, true_peak)) = oc_engine::analysis::measure_export(path, spec, &report)
         .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?
     else {
         println!("  Level: empty file");
@@ -2825,20 +2829,18 @@ fn print_level_report(
         "  Level: peak {:.2} dBFS, true peak {:.2} dBTP, RMS {:.2} dBFS, crest {:.1} dB, {loudness}",
         metrics.peak_dbfs, true_peak, metrics.rms_dbfs, metrics.crest_db
     );
-    if let Some(report) = report {
-        println!(
-            "  Mix before quantisation: peak {:+.2} dBFS, true peak {:+.2} dBTP{}",
-            report.pre_clamp_peak_dbfs,
-            report.pre_clamp_true_peak_dbfs,
-            if report.clipped {
-                " (clipped at full scale in the written file)"
-            } else if report.above_full_scale {
-                " (peaks above full scale; the float file keeps them)"
-            } else {
-                ""
-            }
-        );
-    }
+    println!(
+        "  Mix before quantisation: peak {:+.2} dBFS, true peak {:+.2} dBTP{}",
+        report.pre_clamp_peak_dbfs,
+        report.pre_clamp_true_peak_dbfs,
+        if report.clipped {
+            " (clipped at full scale in the written file)"
+        } else if report.above_full_scale {
+            " (peaks above full scale; the float file keeps them)"
+        } else {
+            ""
+        }
+    );
     Ok(())
 }
 

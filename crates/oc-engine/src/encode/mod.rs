@@ -161,6 +161,8 @@ impl EncodeSpec {
 /// What one export did to the mix before quantisation.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EncodeReport {
+    /// Number of stereo frames supplied to the writer before codec padding.
+    pub frames: usize,
     /// Sample peak of the mix before the writer quantises it.
     pub pre_clamp_peak_dbfs: f64,
     /// True peak of the mix before the writer quantises it.
@@ -186,6 +188,7 @@ pub fn measure(samples: &[f32], depth: SampleFormat) -> EncodeReport {
         .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
     let above_full_scale = peak > 1.0;
     EncodeReport {
+        frames: samples.len() / 2,
         pre_clamp_peak_dbfs: linear_to_dbfs(f64::from(peak)),
         pre_clamp_true_peak_dbfs: analysis::true_peak_dbfs(samples),
         above_full_scale,
