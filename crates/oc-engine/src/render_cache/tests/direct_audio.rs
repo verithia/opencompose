@@ -394,3 +394,31 @@ fn direct_width_is_reused_only_for_the_same_source_and_balance() {
     let balanced = sample_window(&mut cache, &project, 1_000, 3_000).unwrap();
     assert_eq!(first.audio, balanced.audio);
 }
+
+#[test]
+fn source_change_between_lookup_and_direct_read_refuses_stale_width() {
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 32_000, 0.25, 32_000);
+    let project = direct_clip_project(true);
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    sample_window(&mut cache, &project, 1_000, 3_000).unwrap();
+    assert!(cache.direct_widths[0].is_some());
+    let clips = clips_by_track(&project);
+    let fingerprint = track_clip_fingerprint(&project, &project.tracks[0], 8000, Some(root.path()));
+    let pass = direct_audio::Pass {
+        prior: &cache.direct_widths,
+        fingerprints: &[fingerprint],
+        project: &project,
+        clips: &clips,
+        start: 1_000,
+        frames: 2_000,
+        skip: 0,
+        sample_rate: 8000,
+        root: Some(root.path()),
+        cancel: None,
+    };
+    // The local samples are unchanged. Only the later region becomes stereo.
+    window_sample(root.path(), 32_000, 0.25, 18_000);
+    assert!(pass.render(1).err().unwrap().contains("source changed"));
+}

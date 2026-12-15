@@ -29,6 +29,17 @@ impl BlockSources for PreparedTrackSources {
     }
 }
 
+/// A full-span schedule retains an additional tap per pre-fader source
+/// and at most one routing scratch buffer per bus. Decline it before
+/// preparing the graph when that incremental storage exceeds 128 MiB.
+fn fits_offline_flow(samples: usize, pre_fader_tracks: usize, buses: usize) -> bool {
+    const MAX_EXTRA_SAMPLES: usize = (128 * 1024 * 1024) / size_of::<f32>();
+    pre_fader_tracks
+        .saturating_add(buses)
+        .saturating_mul(samples)
+        <= MAX_EXTRA_SAMPLES
+}
+
 impl RenderCache {
     /// Incrementally render only dirty tracks, then remix.
     /// `plugin_instances`: live CLAP plugin instances keyed by preset name.
@@ -1884,27 +1895,37 @@ impl RenderCache {
             && self.aux_buffers.is_empty()
             && !hosted
             && workers > 1
+            && fits_offline_flow(
+                layout.render_stereo(),
+                graph
+                    .routing
+                    .iter()
+                    .filter(|route| route.sends.iter().any(|send| send.pre_fader))
+                    .count(),
+                graph.bus_chains.len(),
+            )
             && let Ok(mut pool) = BlockWorkers::offline(workers, "offline-cache")
         {
-            let mut master = vec![0.0; layout.render_stereo()];
             let transport = project_transport(project, timeline_start, graph.sample_rate);
-            if graph
-                .process_offline_with_sources(
+            // A failed job may have mutated its chain. Never retry that graph.
+            scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                graph.take_offline_mix(
                     &mut track_bufs,
-                    Some(&transport),
-                    &mut master,
+                    &transport,
+                    layout.render_stereo(),
                     &mut pool,
                     &PreparedTrackSources,
                 )
-                .map_err(|error| error.to_string())?
-            {
+            }))
+            .map_err(|_| "Render refused: an offline graph worker panicked")?
+            .map_err(|error| error.to_string())?;
+            if scheduled.is_none() {
+                graph.set_block_sources(None);
+            } else {
                 #[cfg(test)]
                 {
                     self.counters.offline_graph_dag += 1;
                 }
-                scheduled = Some(master);
-            } else {
-                graph.set_block_sources(None);
             }
         }
         let fx_start = std::time::Instant::now();
@@ -2368,4 +2389,15 @@ fn clear_failed_capture(capture: &mut crate::graph::StemCapture) {
     capture.buses.clear();
     capture.master_inputs.clear();
     capture.pre_master.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn offline_admission_limits_extra_full_span_buffers_before_preparation() {
+    let ten_minutes = 600 * 48_000 * 2;
+    assert!(fits_offline_flow(ten_minutes, 0, 0));
+    assert!(!fits_offline_flow(ten_minutes, 64, 1));
+    assert!(!fits_offline_flow(ten_minutes, 0, 1));
+    assert!(fits_offline_flow(48_000 * 2, 64, 16));
+    assert!(!fits_offline_flow(usize::MAX, 1, 1));
 }

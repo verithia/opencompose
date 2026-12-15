@@ -682,6 +682,13 @@ fn buses_capacity(graph: &AudioGraph) -> usize {
         .unwrap_or(0)
 }
 
+/// Streaming reuses prepared storage. A one-shot mix can hand its master
+/// directly to the renderer and discard the consumed preparation.
+enum BlockOutput<'a> {
+    Copy(&'a mut [f32]),
+    Take(usize, &'a mut Vec<f32>),
+}
+
 impl AudioGraph {
     /// Track chains with the free chains spread over `workers`.
     pub(super) fn process_track_effects_parallel(
@@ -747,7 +754,7 @@ impl AudioGraph {
             } else {
                 position
             };
-            if seek_suspended.get(index) == Some(&true) {
+            if prepared.seek_suspended.get(index) == Some(&true) {
                 continue;
             }
             let tapped = self.key_plan.is_tapped(index);
@@ -961,7 +968,13 @@ impl AudioGraph {
         workers: &mut BlockWorkers,
         sources: &dyn BlockSources,
     ) -> Result<bool, PreparationError> {
-        self.process_scheduled_block::<true>(tracks, transport, output, workers, sources)
+        self.process_scheduled_block::<true>(
+            tracks,
+            transport,
+            BlockOutput::Copy(output),
+            workers,
+            sources,
+        )
     }
 
     /// Offline blocks can have empty tracks when a lane is idle and has no
@@ -978,26 +991,58 @@ impl AudioGraph {
             self.set_block_sources(Some(sources.source_tracks()));
         }
         self.ensure_prepared(tracks, &HashMap::new(), output.len());
-        self.process_scheduled_block::<false>(tracks, transport, output, workers, sources)
+        self.process_scheduled_block::<false>(
+            tracks,
+            transport,
+            BlockOutput::Copy(output),
+            workers,
+            sources,
+        )
+    }
+
+    /// Schedule a final offline mix. No further block will reuse its master.
+    pub(crate) fn take_offline_mix(
+        &mut self,
+        tracks: &mut [Vec<f32>],
+        transport: &PluginTransport,
+        samples: usize,
+        workers: &mut BlockWorkers,
+        sources: &dyn BlockSources,
+    ) -> Result<Option<Vec<f32>>, PreparationError> {
+        self.set_block_sources(Some(sources.source_tracks()));
+        self.ensure_prepared(tracks, &HashMap::new(), samples);
+        let mut master = Vec::new();
+        let ran = self.process_scheduled_block::<false>(
+            tracks,
+            Some(transport),
+            BlockOutput::Take(samples, &mut master),
+            workers,
+            sources,
+        )?;
+        Ok(ran.then_some(master))
     }
 
     fn process_scheduled_block<const STREAMING: bool>(
         &mut self,
         tracks: &mut [Vec<f32>],
         transport: Option<&PluginTransport>,
-        output: &mut [f32],
+        output: BlockOutput<'_>,
         workers: &mut BlockWorkers,
         sources: &dyn BlockSources,
     ) -> Result<bool, PreparationError> {
+        let samples = match &output {
+            BlockOutput::Copy(buffer) => buffer.len(),
+            BlockOutput::Take(samples, _) => *samples,
+        };
         let prepared = self
             .prepared
             .as_ref()
             .ok_or(PreparationError::NotPrepared)?;
         let no_aux = HashMap::new();
-        prepared.preflight(self, tracks, &no_aux, output.len())?;
+        prepared.preflight(self, tracks, &no_aux, samples)?;
         if let Some(transport) = transport {
             transport
-                .checked_block_end(output.len() / 2)
+                .checked_block_end(samples / 2)
                 .map_err(PreparationError::TransportRange)?;
         }
         if let Some(error) = self
@@ -1009,11 +1054,11 @@ impl AudioGraph {
         {
             return Err(PreparationError::ChainProcessing(error));
         }
-        if output.is_empty()
+        if samples == 0
             || workers.parallelism() <= 1
             || tracks
                 .iter()
-                .any(|track| track.len() != output.len() && (STREAMING || !track.is_empty()))
+                .any(|track| track.len() != samples && (STREAMING || !track.is_empty()))
             || !self.schedules_sources(tracks.len(), sources.source_tracks())
         {
             return Ok(false);
@@ -1037,7 +1082,7 @@ impl AudioGraph {
             plan,
             FlowInput {
                 tracks,
-                samples: output.len(),
+                samples,
                 transport,
                 sources,
             },
@@ -1049,9 +1094,14 @@ impl AudioGraph {
         let mut master = std::mem::take(&mut prepared.master);
         let ramp_frames = gain_ramp::ramp_frames(self.sample_rate);
         self.finish_master(&mut master, &prepared, transport, ramp_frames, None);
-        output.copy_from_slice(&master);
-        prepared.master = master;
-        self.prepared = Some(prepared);
+        match output {
+            BlockOutput::Copy(buffer) => {
+                buffer.copy_from_slice(&master);
+                prepared.master = master;
+                self.prepared = Some(prepared);
+            }
+            BlockOutput::Take(_, owned) => *owned = master,
+        }
         Ok(true)
     }
 

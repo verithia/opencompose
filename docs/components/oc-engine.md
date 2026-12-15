@@ -58,7 +58,10 @@ its working track buffers to the same graph scheduler used for playback.
 Those buffers already contain the audio, so the scheduler adds no source
 jobs and makes no second copy of the tracks. The track chains, sends, buses
 and master follow the graph's dependency order. Both paths share failure
-checks, width publication and latency trimming.
+checks, width publication and latency trimming. A one-shot schedule transfers
+the master buffer directly. Before preparation the renderer budgets one extra
+stereo buffer per pre-fader source and per bus. Above 128 MiB of extra
+storage it uses the separate passes with shared routing scratch.
 
 A selection, width proof, stem capture or auxiliary-output pass can require
 pre-routing buffers. Hosted inserts can require thread-owned teardown and

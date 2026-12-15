@@ -171,6 +171,19 @@ impl Pass<'_> {
                 }
             }
         }
+        // The source reader opens paths independently of the cache lookup.
+        // Refuse the entire pass if that lookup no longer describes its PCM.
+        if let Some(expected) = fingerprint
+            && fingerprint_with_clips(
+                self.project,
+                &self.project.tracks[index],
+                self.sample_rate,
+                self.root,
+                clips,
+            ) != expected
+        {
+            return Err("Audio source changed during direct rendering".into());
+        }
         let evidence = fingerprint
             .filter(|_| audible || known.is_some())
             .map(|fingerprint| Evidence {
