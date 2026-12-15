@@ -1,6 +1,6 @@
 //! A streaming worker exclusively processes the instance. Native setup and
 //! final release stay on the application executor that owns platform timers.
-use super::{AudioEffect, PluginTransport, Vst3Instance};
+use super::{AudioEffect, PluginTransport, Vst3Instance, Vst3OwnedAuthoredPlan};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
@@ -31,6 +31,51 @@ impl PreparedVst3Instance {
             prepare(&mut instance)?;
             Ok(instance)
         })
+    }
+
+    /// Materialized state and ordered authored values are admitted before the
+    /// streaming worker receives ownership of the instance.
+    pub fn load_authored(plan: Vst3OwnedAuthoredPlan, preset_name: String) -> Result<Self, String> {
+        let Vst3OwnedAuthoredPlan {
+            path,
+            class_name,
+            sample_rate,
+            max_frames,
+            component_state,
+            parameters,
+            budget,
+        } = plan;
+        #[cfg(any(test, feature = "test-support"))]
+        let fixture = if parameters.is_empty() {
+            super::test_support::fake_instance_for_id(&path.to_string_lossy(), max_frames)
+        } else {
+            super::test_support::fake_parameter_instance_for_id(&path.to_string_lossy(), max_frames)
+        };
+        let initialize = move |instance: &mut Vst3Instance| {
+            if let Some(state) = component_state {
+                instance.set_state_bytes(&state)?;
+            }
+            super::owned_lifecycle::apply_streaming_authored_initialization(
+                instance, parameters, budget,
+            )
+            .map_err(|error| error.to_string())?;
+            instance.bind_preset_edits(&preset_name);
+            Ok(())
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(mut instance) = fixture {
+            initialize(&mut instance)?;
+            return Ok(Self::local(instance));
+        }
+        Self::load(
+            &path,
+            class_name
+                .as_deref()
+                .ok_or("VST3 request has no resolved class")?,
+            sample_rate,
+            max_frames,
+            initialize,
+        )
     }
 
     fn load_for_worker(
@@ -204,6 +249,30 @@ mod tests {
     use crate::vst3_instance::native_fixture::NativeFixture;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn streaming_applies_authored_values_on_its_constructor_thread() {
+        use crate::preset_parameters::ParameterWriteDomain;
+        use crate::vst3_instance::{
+            Vst3AuthoredInput, Vst3ProcessingBudget, test_support::FAKE_ONE_BUS_ID,
+        };
+        let plan = Vst3OwnedAuthoredPlan {
+            path: FAKE_ONE_BUS_ID.into(),
+            class_name: None,
+            sample_rate: 48_000,
+            max_frames: 512,
+            component_state: None,
+            parameters: vec![Vst3AuthoredInput {
+                name: "Gain".into(),
+                native_value: Some(0.25),
+                domain: ParameterWriteDomain::Normalized,
+                external_claim: false,
+            }],
+            budget: Vst3ProcessingBudget::default(),
+        };
+        let prepared = PreparedVst3Instance::load_authored(plan, "Keys".into()).unwrap();
+        assert_eq!(prepared.get_param("Gain"), Some(0.25));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

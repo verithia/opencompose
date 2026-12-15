@@ -1,8 +1,14 @@
 #include "../../src/au_guard_abi.h"
 #import <Foundation/Foundation.h>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace {
+// Armed by a child test so AudioComponentInstanceNew registers one native
+// destructor after it returns. The fixture does not otherwise touch process
+// lifetime.
+static bool fixture_sentinel_armed = false;
 thread_local uint32_t mode = 0;
 thread_local uint32_t calls[25] = {};
 constexpr OSStatus fixture_return_status = 71;
@@ -49,9 +55,17 @@ extern "C" decltype(&::AudioComponentGetDescription) oc_au_fixture_description()
 
 static OSStatus fixture_instance_new(AudioComponent component, AudioComponentInstance * instance) {
   (void)component; (void)instance;
-  enter(3); return fixture_return_status;
+  enter(3);
+  if (fixture_sentinel_armed) {
+    std::atexit([] { std::fputs("au-guard-sentinel\n", stderr); });
+  }
+  return fixture_return_status;
 }
 extern "C" decltype(&::AudioComponentInstanceNew) oc_au_fixture_instance_new() noexcept { return &fixture_instance_new; }
+
+extern "C" void oc_au_fixture_arm_sentinel(bool armed) noexcept {
+  fixture_sentinel_armed = armed;
+}
 
 static OSStatus fixture_dispose(AudioUnit unit) {
   (void)unit;
@@ -211,6 +225,9 @@ static OSStatus unit_instance_new(AudioComponent component, AudioComponentInstan
   (void)component; (void)instance;
   if (instance != nullptr) *instance = reinterpret_cast<AudioComponentInstance>(uintptr_t(2));
   enter(3);
+  if (fixture_sentinel_armed) {
+    std::atexit([] { std::fputs("au-guard-sentinel\n", stderr); });
+  }
   return unit_result(3);
 }
 extern "C" decltype(&::AudioComponentInstanceNew) oc_au_unit_instance_new() noexcept { return &unit_instance_new; }

@@ -40,6 +40,74 @@ pub fn dynamic_eq_supports_width(code: usize) -> bool {
     matches!(code, 0 | 5 | 6)
 }
 
+/// Which control determines a band's width at a given width value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicEqWidthMode {
+    /// Q is the control; width is zero or the shape does not support it.
+    Q,
+    /// Octave width overrides Q for this shape.
+    Octaves,
+}
+
+/// The one mode rule shared by validation, automation, DSP and the editor.
+pub fn dynamic_eq_width_mode(kind: usize, width_octaves: f64) -> DynamicEqWidthMode {
+    if width_octaves > 0.0 && dynamic_eq_supports_width(kind) {
+        DynamicEqWidthMode::Octaves
+    } else {
+        DynamicEqWidthMode::Q
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicEqWidthError {
+    UnsupportedShape,
+    ExplicitQ,
+}
+
+/// Validate the static controls authored for one band.
+pub fn validate_dynamic_eq_width(
+    kind: usize,
+    width_octaves: f64,
+    has_explicit_q: bool,
+) -> Result<(), DynamicEqWidthError> {
+    if width_octaves <= 0.0 {
+        return Ok(());
+    }
+    if !dynamic_eq_supports_width(kind) {
+        return Err(DynamicEqWidthError::UnsupportedShape);
+    }
+    if has_explicit_q {
+        return Err(DynamicEqWidthError::ExplicitQ);
+    }
+    Ok(())
+}
+
+/// Whether Q can affect the band for some width in the supplied interval.
+pub fn dynamic_eq_q_audible(kind: usize, width_min: f64, _width_max: f64) -> bool {
+    width_min <= 0.0 || !dynamic_eq_supports_width(kind)
+}
+
+/// Whether width can affect the band for some width in the supplied interval.
+pub fn dynamic_eq_width_audible(kind: usize, width_max: f64) -> bool {
+    dynamic_eq_supports_width(kind) && width_max > 0.0
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn width_mode_and_audibility_are_one_rule() {
+        assert_eq!(dynamic_eq_width_mode(0, 1.0), DynamicEqWidthMode::Octaves);
+        assert_eq!(dynamic_eq_width_mode(0, 0.0), DynamicEqWidthMode::Q);
+        assert_eq!(dynamic_eq_width_mode(1, 1.0), DynamicEqWidthMode::Q);
+        assert!(dynamic_eq_q_audible(0, 0.0, 2.0));
+        assert!(!dynamic_eq_q_audible(0, 0.5, 2.0));
+        assert!(dynamic_eq_width_audible(0, 2.0));
+        assert!(!dynamic_eq_width_audible(1, 2.0));
+    }
+}
+
 /// Resolve a cut slope label from the catalog or its DSL spelling.
 pub fn dynamic_eq_cut_slope_code(label: &str) -> Option<usize> {
     fn normalize(text: &str) -> impl Iterator<Item = u8> + '_ {

@@ -14,13 +14,25 @@
 //!
 //! Global plugin inventory — published once, replaced when a scan finishes.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 
 /// The published inventory. Readers keep a `'static` slice, so a replacement
 /// publishes a new snapshot and leaves the previous one allocated: the
 /// inventory is replaced only on a warm load, a background refresh, or an
 /// explicit scan.
-static PLUGIN_INVENTORY: OnceLock<Mutex<Option<&'static [PluginInfo]>>> = OnceLock::new();
+#[derive(Default)]
+struct PublishedInventory {
+    plugins: Option<&'static [PluginInfo]>,
+    snapshot: Option<Arc<InventorySnapshot>>,
+    generation: u64,
+}
+
+static PLUGIN_INVENTORY: Mutex<PublishedInventory> = Mutex::new(PublishedInventory {
+    plugins: None,
+    snapshot: None,
+    generation: 0,
+});
+static INVENTORY_PUBLICATION: RwLock<()> = RwLock::new(());
 /// Serialises the first scan: readers that arrive while it runs wait for it.
 static INVENTORY_SCAN: Mutex<()> = Mutex::new(());
 static RESOLVED_PLUGIN_CACHE: OnceLock<resolution_cache::ResolutionCache> = OnceLock::new();
@@ -32,49 +44,104 @@ pub fn clear_resolved_plugin_cache() {
     }
 }
 
-fn inventory_slot() -> &'static Mutex<Option<&'static [PluginInfo]>> {
-    PLUGIN_INVENTORY.get_or_init(|| Mutex::new(None))
+fn inventory() -> std::sync::MutexGuard<'static, PublishedInventory> {
+    PLUGIN_INVENTORY
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
-/// Publish `plugins` as this process's inventory and return the stable slice
-/// readers hold. Memoized lookups are dropped, so a lookup resolves against the
-/// new list.
+/// Publish metadata supplied by an embedder or fixture.
 pub fn install_plugin_inventory(plugins: Vec<PluginInfo>) -> &'static [PluginInfo] {
-    let snapshot: &'static [PluginInfo] = Box::leak(plugins.into_boxed_slice());
-    *inventory_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(snapshot);
+    let _publication = INVENTORY_PUBLICATION
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut published = inventory();
+    publish_inventory(&mut published, None, plugins)
+}
+
+fn publish_inventory(
+    published: &mut PublishedInventory,
+    mut snapshot: Option<InventorySnapshot>,
+    plugins: Vec<PluginInfo>,
+) -> &'static [PluginInfo] {
+    // A cache restored from disk cannot allocate a process generation.
+    published.generation = published.generation.saturating_add(1);
+    if let Some(scan) = &mut snapshot {
+        scan.generation = published.generation;
+    }
+    published.snapshot = snapshot.map(Arc::new);
+    let plugins = published
+        .plugins
+        .filter(|previous| *previous == plugins.as_slice())
+        .unwrap_or_else(|| Box::leak(plugins.into_boxed_slice()));
+    published.plugins = Some(plugins);
     clear_resolved_plugin_cache();
-    snapshot
+    plugins
+}
+
+pub fn install_plugin_inventory_snapshot(
+    snapshot: InventorySnapshot,
+    expected_generation: u64,
+) -> Option<&'static [PluginInfo]> {
+    let _publication = INVENTORY_PUBLICATION
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut published = inventory();
+    if published.generation != expected_generation {
+        return None;
+    }
+    let plugins = snapshot.plugins.clone();
+    Some(publish_inventory(&mut published, Some(snapshot), plugins))
+}
+
+/// Keeps the checked inventory generation current through a short commit.
+pub struct PluginInventoryPermit {
+    _publication: RwLockReadGuard<'static, ()>,
+}
+
+/// Take this after staging. The caller must not scan or publish inventory
+/// while holding the permit.
+pub fn pin_plugin_inventory_generation(expected: u64) -> Option<PluginInventoryPermit> {
+    let publication = INVENTORY_PUBLICATION
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    published_scan_snapshot().filter(|snapshot| snapshot.generation == expected)?;
+    Some(PluginInventoryPermit {
+        _publication: publication,
+    })
+}
+
+/// The current scan and its coverage, without accessing the filesystem.
+pub fn published_scan_snapshot() -> Option<Arc<InventorySnapshot>> {
+    inventory().snapshot.clone()
+}
+
+pub fn published_scan_generation() -> u64 {
+    inventory().generation
 }
 
 /// The published inventory, without waiting for a first scan.
 pub fn published_plugins() -> Option<&'static [PluginInfo]> {
-    *inventory_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    inventory().plugins
 }
 
-/// Get all plugins: the published inventory, or the first scan when nothing has
-/// been published yet.
+/// Get all plugins: the published inventory or the first scan when needed.
 pub fn cached_plugins() -> &'static [PluginInfo] {
-    if let Some(snapshot) = *inventory_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-    {
+    if let Some(snapshot) = published_plugins() {
         return snapshot;
     }
-    // Only one thread scans; readers that arrive during it wait for its result.
     let _scan = INVENTORY_SCAN
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if let Some(snapshot) = *inventory_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-    {
+    if let Some(snapshot) = published_plugins() {
         return snapshot;
     }
-    install_plugin_inventory(scan_all_plugins())
+    let generation = published_scan_generation();
+    let scan = scan_all_plugins_observed(false);
+    let snapshot = merge_inventory(None, &scan.roots, &scan.plugins, generation);
+    install_plugin_inventory_snapshot(snapshot, generation)
+        .or_else(published_plugins)
+        .expect("scan or a concurrent publication provides the inventory")
 }
 
 /// Run the one-time inventory scan now; callers use this off the UI thread so a
@@ -110,9 +177,25 @@ pub mod native_fault;
 pub mod param_edit;
 pub mod params;
 pub mod plugin_folders;
+mod plugin_identity;
 pub mod plugin_preset;
 pub mod plugin_state;
+pub use plugin_identity::{
+    PluginBinaryIdentity, bundle_key, legacy_vst3_selector, parse_vst3_class_selector,
+    persisted_plugin_selector, plugin_binary_identity, plugin_binary_identity_path,
+    vst3_class_id_selector, vst3_load_selector,
+};
 pub mod plugin_state_io;
+mod scan_roots;
+mod scan_status;
+pub use scan_roots::{
+    DirectDirectoryAccess, DirectoryAccess, DirectoryEntry, DirectoryListing, DirectoryOutcome,
+    walk_plugin_roots,
+};
+pub use scan_status::{
+    BundleOutcome, InventorySnapshot, RootAccess, RootFailure, RootFailureKind, RootInventory,
+    RootObservation, ScannedBundle, merge_inventory,
+};
 pub mod ports;
 pub mod preset_parameters;
 pub mod programs;
@@ -266,7 +349,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Channel layout is deliberately absent: only a loaded instance knows its
 /// declared buses, and discovery does not query them.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginInfo {
     pub id: String,
     pub name: String,
@@ -420,58 +503,103 @@ pub fn standard_plugin_search_paths() -> Vec<String> {
     paths
 }
 
-/// Scan all plugin directories for all formats.
-///
-/// Returns a combined list of discovered plugins. Quarantine receipts are
-/// honoured, so opening a project never pays for a known-bad bundle.
+/// The unified search roots, including LV2 embedder and architecture roots.
+pub fn plugin_scan_roots() -> Vec<PluginFolder> {
+    let mut roots = plugin_search_folders();
+    for path in lv2::search_paths() {
+        let path = display_path(&path);
+        if !roots.iter().any(|root| root.path == path) {
+            roots.push(PluginFolder {
+                path,
+                origin: FolderOrigin::Convention,
+            });
+        }
+    }
+    roots
+}
+
+/// Result of a scan before it is merged with the published inventory.
+pub struct PluginScan {
+    pub roots: Vec<RootObservation>,
+    pub plugins: Vec<PluginInfo>,
+    pub report: scanner::ScanReport,
+}
+
+/// Scan metadata and isolated helpers from a single root observation.
+pub fn scan_observed_plugins(mut roots: Vec<RootObservation>, force: bool) -> PluginScan {
+    use std::collections::HashMap;
+    let mut plugins = builtin::builtin_plugin_list();
+    let mut report = scanner::ScanReport::default();
+    if discover_external_plugins() {
+        #[cfg(target_os = "macos")]
+        if force {
+            vst2_bridge::allow_setup_retry();
+        }
+        let files = roots
+            .iter()
+            .flat_map(|root| &root.bundles)
+            .map(|bundle| (bundle.path().to_owned(), bundle.format))
+            .collect();
+        let (external, isolated_report, native_outcomes) =
+            scanner::scan_observed_files(files, force);
+        report = isolated_report;
+        plugins.extend(external);
+        let mut metadata_outcomes = HashMap::new();
+        for bundle in roots.iter_mut().flat_map(|root| &mut root.bundles) {
+            if let Some(outcome) = native_outcomes.get(&bundle.path) {
+                bundle.outcome = *outcome;
+                continue;
+            }
+            let path = bundle.path();
+            bundle.outcome = *metadata_outcomes
+                .entry((bundle.path.clone(), bundle.format))
+                .or_insert_with(|| {
+                    let entries = match bundle.format {
+                        PluginFormat::Lv2 => lv2::metadata::scan_bundle(path).map(|entries| {
+                            entries.iter().map(lv2::plugin_info).collect::<Vec<_>>()
+                        }),
+                        #[cfg(target_os = "macos")]
+                        PluginFormat::Au => au_instance::inspect_bundle_inventory(path)
+                            .map_err(|error| error.to_string()),
+                        _ => return BundleOutcome::NotInspected,
+                    };
+                    match entries {
+                        Ok(entries) => {
+                            plugins.extend(entries);
+                            BundleOutcome::Passed
+                        }
+                        Err(error) => {
+                            log::warn!("{error}");
+                            BundleOutcome::Unreadable
+                        }
+                    }
+                });
+        }
+    }
+    PluginScan {
+        roots,
+        plugins,
+        report,
+    }
+}
+
+/// Walk and inspect the configured inventory with the host directory reader.
+pub fn scan_all_plugins_observed(force: bool) -> PluginScan {
+    let roots = if discover_external_plugins() {
+        walk_plugin_roots(&plugin_scan_roots(), &mut DirectDirectoryAccess)
+    } else {
+        Vec::new()
+    };
+    scan_observed_plugins(roots, force)
+}
+
 pub fn scan_all_plugins() -> Vec<PluginInfo> {
-    scan_all_plugins_with(false).0
+    scan_all_plugins_observed(false).plugins
 }
 
-/// Scan every bundle again, including the ones a receipt quarantined.
-///
-/// This is the explicit rescan action: a bundle that failed before a missing
-/// dependency was installed gets one more chance, and one that still fails is
-/// quarantined again after the same bounded helper run.
 pub fn rescan_all_plugins() -> (Vec<PluginInfo>, scanner::ScanReport) {
-    #[cfg(target_os = "macos")]
-    vst2_bridge::allow_setup_retry();
-    scan_all_plugins_with(true)
-}
-
-fn scan_all_plugins_with(force: bool) -> (Vec<PluginInfo>, scanner::ScanReport) {
-    let mut all = Vec::new();
-
-    // Built-in plugins (always available)
-    all.extend(builtin::builtin_plugin_list());
-    log::info!("Registered {} built-in plugins", all.len());
-    if !discover_external_plugins() {
-        return (all, scanner::ScanReport::default());
-    }
-
-    // Every third-party bundle is inspected in a disposable helper process.
-    // A plugin crash, hang, or Objective-C collision cannot poison this host.
-    let (isolated, report) = scanner::scan_discovered_plugins_isolated(force);
-    log::info!("Found {} isolated third-party plugins", isolated.len());
-    all.extend(isolated);
-
-    // LV2 metadata lives in manifest.ttl, so the inventory scan is filesystem
-    // only; the bundle binary is loaded when a project actually uses a plugin.
-    let (lv2_plugins, lv2_errors) = lv2::scan_installed();
-    for error in lv2_errors {
-        log::warn!("{error}");
-    }
-    log::info!("Found {} LV2 plugins", lv2_plugins.len());
-    all.extend(lv2_plugins.iter().map(lv2::plugin_info));
-
-    // AudioUnit discovery only reads the bundle declarations. Loading arbitrary
-    // components during a scan could execute plugin UI/runtime code.
-    #[cfg(target_os = "macos")]
-    for dir in plugin_search_paths() {
-        au_instance::collect_au_bundles(std::path::Path::new(&dir), &mut all);
-    }
-
-    (all, report)
+    let scan = scan_all_plugins_observed(true);
+    (scan.plugins, scan.report)
 }
 
 /// A bundle path as the string a receipt or an inventory entry stores.
@@ -495,54 +623,23 @@ pub(crate) fn display_path(path: &std::path::Path) -> String {
 /// receipt is serialized, so a bundle under a non-UTF-8 directory is still
 /// listed.
 pub fn discover_plugin_files() -> Vec<(std::path::PathBuf, PluginFormat)> {
-    let mut results = Vec::new();
-    for dir in plugin_search_paths() {
-        collect_plugin_files(std::path::Path::new(&dir), MAX_BUNDLE_DEPTH, &mut results);
-    }
-    results
+    discovery_files(&plugin_scan_roots())
 }
 
-/// [`discover_plugin_files`] for one folder, with the same depth bound.
 pub fn discover_plugin_files_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, PluginFormat)> {
-    let mut results = Vec::new();
-    collect_plugin_files(dir, MAX_BUNDLE_DEPTH, &mut results);
-    results
+    scan_roots::walk_plugin_root(dir, FolderOrigin::User, &mut DirectDirectoryAccess)
+        .bundles
+        .into_iter()
+        .map(|bundle| (bundle.path().to_owned(), bundle.format))
+        .collect()
 }
 
-/// How many directory levels below a search directory may hold a bundle.
-///
-/// A vendor folder above the bundle is the normal layout on Windows
-/// (`<VST3>\<vendor>\<plugin>.vst3`), so the scan cannot stop at the first
-/// level. A recognized bundle is never descended into, so this bound only
-/// limits how deep an unrecognized folder tree is searched.
-const MAX_BUNDLE_DEPTH: usize = 3;
-
-fn collect_plugin_files(
-    dir: &std::path::Path,
-    depth: usize,
-    results: &mut Vec<(std::path::PathBuf, PluginFormat)>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let format = match ext {
-            "vst3" => Some(PluginFormat::Vst3),
-            "clap" => Some(PluginFormat::Clap),
-            "component" => Some(PluginFormat::Au),
-            "lv2" => Some(PluginFormat::Lv2),
-            _ => vst2::scan::is_plugin_path(&path).then_some(PluginFormat::Vst2),
-        };
-        if let Some(format) = format {
-            results.push((path, format));
-            continue;
-        }
-        if depth > 0 && path.is_dir() {
-            collect_plugin_files(&path, depth - 1, results);
-        }
-    }
+fn discovery_files(roots: &[PluginFolder]) -> Vec<(std::path::PathBuf, PluginFormat)> {
+    walk_plugin_roots(roots, &mut DirectDirectoryAccess)
+        .into_iter()
+        .flat_map(|root| root.bundles)
+        .map(|bundle| (bundle.path().to_owned(), bundle.format))
+        .collect()
 }
 
 /// Canonical plugin identity persisted in a state envelope.
@@ -553,7 +650,7 @@ fn collect_plugin_files(
 pub fn plugin_state_identity(identifier: &str, format: PluginFormat) -> String {
     let raw = identifier.trim();
     find_plugin_info(raw, format)
-        .map(|info| info.id)
+        .map(|info| persisted_plugin_selector(&info))
         .unwrap_or_else(|| raw.to_string())
 }
 
@@ -572,10 +669,13 @@ pub fn effect_plugin_selector(reference: &str) -> (Option<PluginFormat>, &str) {
     {
         return (Some(PluginFormat::Au), reference);
     }
+    if parse_vst3_class_selector(reference).is_some() {
+        return (Some(PluginFormat::Vst3), reference);
+    }
     let Some((prefix, selector)) = reference.split_once('.') else {
         return (None, reference);
     };
-    let format = match prefix {
+    let format = match prefix.to_ascii_lowercase().as_str() {
         "clap" => PluginFormat::Clap,
         "vst2" => PluginFormat::Vst2,
         "vst3" => PluginFormat::Vst3,
@@ -590,15 +690,166 @@ pub fn find_effect_plugin(format: Option<PluginFormat>, selector: &str) -> Optio
     if let Some(format) = format {
         return find_plugin_info(selector, format);
     }
-    cached_plugins()
-        .iter()
-        .find(|plugin| {
-            matches!(
-                plugin.format,
-                PluginFormat::Clap | PluginFormat::Vst2 | PluginFormat::Vst3 | PluginFormat::Lv2
-            ) && (plugin.id == selector || plugin.name == selector || plugin.path == selector)
+    let plugins = cached_plugins();
+    let mut matching = [
+        PluginFormat::Clap,
+        PluginFormat::Vst2,
+        PluginFormat::Vst3,
+        PluginFormat::Lv2,
+    ]
+    .into_iter()
+    .filter_map(|format| resolve_inventory_selector(plugins, format, selector));
+    let found = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    check_plugin_load(selector, found.clone()).ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginResolveError {
+    NotFound {
+        selector: String,
+        format: PluginFormat,
+        inaccessible_roots: Vec<String>,
+    },
+    Unavailable {
+        selector: String,
+        format: PluginFormat,
+        path: String,
+        outcome: BundleOutcome,
+    },
+    Ambiguous {
+        selector: String,
+        format: PluginFormat,
+        candidates: Vec<PluginInfo>,
+    },
+}
+
+impl std::fmt::Display for PluginResolveError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound {
+                selector,
+                format,
+                inaccessible_roots,
+            } => {
+                write!(out, "{format:?} plugin '{selector}' was not found")?;
+                if !inaccessible_roots.is_empty() {
+                    write!(
+                        out,
+                        "; these search roots could not be read: {}",
+                        inaccessible_roots.join(", ")
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Unavailable {
+                selector,
+                format,
+                path,
+                outcome,
+            } => {
+                write!(
+                    out,
+                    "{format:?} plugin '{selector}' is unavailable at {path} ({outcome:?}); rescan plugins to update coverage"
+                )
+            }
+            Self::Ambiguous {
+                selector,
+                format,
+                candidates,
+            } => {
+                write!(out, "{format:?} selector '{selector}' is ambiguous")?;
+                for plugin in candidates {
+                    write!(out, "; {} ({})", plugin.id, plugin.path)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+impl std::error::Error for PluginResolveError {}
+
+fn check_plugin_load(selector: &str, plugin: PluginInfo) -> Result<PluginInfo, PluginResolveError> {
+    if let Some(snapshot) = published_scan_snapshot()
+        && let Some(outcome) = snapshot.retained_bundle_outcome(&plugin)
+    {
+        return Err(PluginResolveError::Unavailable {
+            selector: selector.into(),
+            format: plugin.format,
+            path: plugin.path,
+            outcome,
+        });
+    }
+    Ok(plugin)
+}
+
+/// Resolve a selector without choosing between matching native classes.
+pub fn resolve_plugin_selector(
+    selector: &str,
+    format: PluginFormat,
+) -> Result<PluginInfo, PluginResolveError> {
+    let unavailable = || PluginResolveError::NotFound {
+        selector: selector.into(),
+        format,
+        inaccessible_roots: published_scan_snapshot()
+            .into_iter()
+            .flat_map(|snapshot| {
+                snapshot
+                    .roots
+                    .iter()
+                    .filter(|root| root.stale)
+                    .map(|root| root.path.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+    };
+    if format != PluginFormat::Vst3 {
+        return find_plugin_info(selector, format).ok_or_else(unavailable);
+    }
+    let query = resolution::PluginQuery::parse(selector).ok_or_else(&unavailable)?;
+    let resolve = |plugins: &[PluginInfo]| {
+        resolution::resolve_vst3(
+            plugins.iter().filter(|plugin| plugin.format == format),
+            &query,
+        )
+        .map(|plugin| plugin.cloned())
+        .map_err(|candidates| PluginResolveError::Ambiguous {
+            selector: selector.into(),
+            format,
+            candidates: candidates.into_iter().cloned().collect(),
         })
-        .cloned()
+    };
+    if let Some(plugins) = published_plugins()
+        && let Some(plugin) = resolve(plugins)?
+    {
+        return check_plugin_load(selector, plugin);
+    }
+    if discover_external_plugins() {
+        if query.is_explicit_path() {
+            return scanner::resolve_plugin_isolated(&query, format).ok_or_else(unavailable);
+        }
+        // Full coverage is required before ruling out a collision for an
+        // alias or an unqualified class. When no inventory is published the
+        // first lookup builds it; explicit paths still inspect only one bundle.
+        if let Some(plugin) = resolve(cached_plugins())? {
+            return check_plugin_load(selector, plugin);
+        }
+        if let Some(plugin) = scanner::resolve_plugin_isolated(&query, format) {
+            return check_plugin_load(selector, plugin);
+        }
+    }
+    Err(unavailable())
+}
+
+/// Resolve one reference against an existing inventory without a scan.
+pub fn resolve_inventory_selector<'a>(
+    plugins: &'a [PluginInfo],
+    format: PluginFormat,
+    selector: &str,
+) -> Option<&'a PluginInfo> {
+    resolution::resolve_plugin(plugins, &resolution::PluginQuery::parse(selector)?, format)
 }
 
 /// Resolve a plugin id, display name, path, basename, or bundle identifier.
@@ -610,9 +861,16 @@ pub fn find_plugin_info(plugin_id: &str, format: PluginFormat) -> Option<PluginI
     if let Some(fixture) = test_fixture_plugin_info(plugin_id, format) {
         return Some(fixture);
     }
-    RESOLVED_PLUGIN_CACHE
+    let plugin = RESOLVED_PLUGIN_CACHE
         .get_or_init(Default::default)
-        .resolve(plugin_id, format, || resolve_plugin_info(plugin_id, format))
+        .resolve(plugin_id, format, || {
+            if format == PluginFormat::Vst3 {
+                resolve_plugin_selector(plugin_id, format).ok()
+            } else {
+                resolve_plugin_info(plugin_id, format)
+            }
+        })?;
+    check_plugin_load(plugin_id, plugin).ok()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -673,9 +931,7 @@ fn resolve_plugin_info(plugin_id: &str, format: PluginFormat) -> Option<PluginIn
     let query = resolution::PluginQuery::parse(plugin_id)?;
     // The browser inventory is a cache, not a hard boundary: a plugin installed
     // after the last scan must still resolve through the isolated scanner.
-    if let Some(plugins) = *inventory_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    if let Some(plugins) = published_plugins()
         && let Some(found) = resolution::resolve_plugin(plugins, &query, format)
     {
         return Some(found.clone());
@@ -1252,8 +1508,7 @@ mod tests {
         let flat = root.join("Flat.vst3");
         std::fs::create_dir_all(&flat).expect("create flat bundle");
 
-        let mut found = Vec::new();
-        super::collect_plugin_files(&root, super::MAX_BUNDLE_DEPTH, &mut found);
+        let found = super::discover_plugin_files_in(&root);
         std::fs::remove_dir_all(&root).ok();
 
         let mut names: Vec<String> = found

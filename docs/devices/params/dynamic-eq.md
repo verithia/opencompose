@@ -11,6 +11,12 @@ The twelve bands share the same controls. Replace `<N>` with a band number
 from 1 to 12. The default frequencies, in order, are 100, 250, 500, 1000,
 2000, 8000, 12000, 60, 160, 750, 3500, and 5500 Hz.
 
+For a bell, notch or band-pass filter, you can set `band<N>_width` to a
+positive octave width such as `1.25oct`. At zero width the band uses Q.
+Choose one static control for the band. Q automation can affect the sound
+when a width curve reaches zero. A width curve on a fixed shelf shape has
+no effect and validation reports it.
+
 Cut slopes apply to low-cut and high-cut shapes. Write a slope as
 `band7_slope="48 dB/oct"` or use its zero-based selector index, `band7_slope=3`.
 Each step adds a second-order Butterworth section. The Q setting controls the
@@ -33,6 +39,7 @@ off by default.
 | `band<N>_slope` | Cut Slope | — | 12 / 24 / 36 / 48 dB/oct | 12 dB/oct | linear |
 | `band<N>_freq` | Frequency | Hz | 20 … 20000 | see above | log |
 | `band<N>_q` | Q | — | 0.1 … 20 | 1 | log |
+| `band<N>_width` | Width | oct | 0 … 8 | 0 | linear |
 | `band<N>_gain` | Gain | dB | -24 … 24 | 0 | linear |
 | `band<N>_dynamic` | Dynamic | — | off / on | off | linear |
 | `band<N>_sidechain` | Sidechain | — | off / on | off | linear |

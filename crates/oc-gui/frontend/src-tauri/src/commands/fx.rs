@@ -279,39 +279,12 @@ pub(crate) fn set_effect_param_inner(
     param_name: &str,
     param_value: &str,
 ) -> Result<(), String> {
-    inner.refuse_in_preview()?;
-    let mut candidate = inner.project.clone();
-
-    let effect = effect_chain_mut(&mut candidate, target)?
-        .get_mut(effect_index)
-        .ok_or_else(|| format!("Effect index {effect_index} out of range"))?;
-
-    // `bypass` has one meaning: the effect field, never a device parameter.
-    if param_name == "bypass" {
-        return Err(
-            "'bypass' is an effect field, not a device parameter; toggle it with set_effect_bypass"
-                .into(),
-        );
-    }
-
-    let val = parse_param_value(param_value)?;
-    validate_builtin_effect_param(effect, param_name, &val)?;
-
-    // Find existing param or add new
-    if let Some(idx) = effect.params.iter().position(|(k, _)| k == param_name) {
-        effect.params[idx] = (param_name.to_string(), val);
-    } else {
-        effect.params.push((param_name.to_string(), val));
-    }
-
-    let old_project = std::mem::replace(&mut inner.project, candidate);
-    resync_effect_edit(
+    set_effect_params_inner(
         inner,
-        old_project,
-        UndoEdit::new("effect parameter", UndoScope::Preset),
         target,
-    )?;
-    Ok(())
+        effect_index,
+        &[(param_name.into(), param_value.into())],
+    )
 }
 
 /// Set one effect parameter.
@@ -362,9 +335,12 @@ pub(crate) fn set_effect_params_inner(
     }
     for (name, value) in updates {
         if let Some(index) = effect.params.iter().position(|(key, _)| key == &name) {
-            effect.params[index] = (name, value);
+            effect.params[index] = (name.clone(), value);
         } else {
-            effect.params.push((name, value));
+            effect.params.push((name.clone(), value));
+        }
+        if effect.effect_type == ast::EffectType::DynamicEq {
+            normalize_dynamic_eq_mode(effect, &name);
         }
     }
 
@@ -372,10 +348,68 @@ pub(crate) fn set_effect_params_inner(
     resync_effect_edit(
         inner,
         old_project,
-        UndoEdit::new("effect parameters", UndoScope::Preset),
+        UndoEdit::new(
+            if params.len() == 1 {
+                "effect parameter"
+            } else {
+                "effect parameters"
+            },
+            UndoScope::Preset,
+        ),
         target,
     )?;
     Ok(())
+}
+
+/// A mode gesture must publish companion fields in the same undo entry.
+fn normalize_dynamic_eq_mode(effect: &mut ast::Effect, name: &str) {
+    let Some((band, field)) = name.rsplit_once('_') else {
+        return;
+    };
+    if !band.starts_with("band") || !matches!(field, "type" | "q" | "width") {
+        return;
+    }
+    let width_name = format!("{band}_width");
+    let Some((_, width)) = effect.params.iter().find(|(name, _)| name == &width_name) else {
+        return;
+    };
+    let width = match width {
+        ast::ParamValue::Number(number) => *number,
+        ast::ParamValue::String(text) => oc_device_schema::ParamUnit::Octaves
+            .parse_suffixed_number(text)
+            .unwrap_or_default(),
+        _ => return,
+    };
+    if width <= 0.0 {
+        return;
+    }
+    let kind_name = format!("{band}_type");
+    let kind = effect
+        .params
+        .iter()
+        .find_map(|(name, value)| {
+            if name != &kind_name {
+                return None;
+            }
+            match value {
+                ast::ParamValue::String(label) => oc_device_schema::dynamic_eq_band_code(label),
+                _ => None,
+            }
+        })
+        .unwrap_or_default();
+    if field == "q" || !oc_device_schema::dynamic_eq_supports_width(kind) {
+        if let Some((_, width)) = effect
+            .params
+            .iter_mut()
+            .find(|(name, _)| name == &width_name)
+        {
+            *width = ast::ParamValue::Number(0.0);
+        }
+    } else if field == "width" {
+        effect
+            .params
+            .retain(|(name, _)| name != &format!("{band}_q"));
+    }
 }
 
 /// Set several effect parameters in one edit.

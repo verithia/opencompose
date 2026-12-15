@@ -273,8 +273,8 @@ impl DynamicBand {
         // automation supplies a different cutoff at every sample.
         let gain_db = (self.gain_db + self.offset_db).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
         self.effective_q = self.q;
-        if self.width_octaves > 0.0
-            && oc_device_schema::dynamic_eq_supports_width(self.kind.code() as usize)
+        if oc_device_schema::dynamic_eq_width_mode(self.kind.code() as usize, self.width_octaves)
+            == oc_device_schema::DynamicEqWidthMode::Octaves
         {
             // Account for the bilinear transform's frequency warping at the DSP rate.
             // https://www.w3.org/TR/audio-eq-cookbook/#biquad-filter-formulae

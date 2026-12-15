@@ -19,6 +19,7 @@ use super::{LaneSpec, clip_only_lane};
 pub(crate) struct LaneInput<'a> {
     /// The resolved project the lane belongs to.
     pub project: &'a Project,
+    pub preset_definitions: &'a [PresetDef],
     /// The lane's own track, with its mix neutralised for source rendering.
     pub track: &'a Track,
     pub preset: Option<&'a PresetDef>,
@@ -46,6 +47,7 @@ pub(crate) struct Lane {
 pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
     let LaneInput {
         project,
+        preset_definitions,
         track,
         preset,
         soundfont_path,
@@ -68,6 +70,20 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
     } else {
         instantiations.fetch_add(1, Ordering::Relaxed);
         match performance {
+            Some(commands)
+                if let Some(preset) = preset
+                    && preset.source.as_deref() == Some("vst3") =>
+            {
+                BlockSource::new_streaming_vst3_performance(
+                    preset_definitions,
+                    preset,
+                    track,
+                    sample_rate,
+                    project.properties.tempo,
+                    commands,
+                    root,
+                )
+            }
             Some(commands) => BlockSource::new_performance(
                 preset,
                 &params,
@@ -77,6 +93,19 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
                 commands,
                 root,
             ),
+            None if let Some(preset) = preset
+                && (preset.source.as_deref() == Some("vst3")
+                    || (preset.source.as_deref() == Some("sample")
+                        && preset.plugin.as_deref() == Some("sfizz"))) =>
+            {
+                BlockSource::new_streaming_vst3(
+                    preset_definitions,
+                    preset,
+                    Some(track),
+                    sample_rate,
+                    root,
+                )
+            }
             None => BlockSource::new_streaming(
                 preset,
                 &params,

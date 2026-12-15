@@ -22,6 +22,24 @@ analysis tools the GUI and the agent surface call.
 | Voice work | `vocal_analysis`, `vocal_tune`, `vocal_snap` |
 | MIDI | `midi`, `midi_io` |
 
+## Hosted VST3 instrument preparation
+
+Streaming and offline preparation use the original preset layers and the
+hosting track. They resolve the class, materialize the selected state, and
+apply authored controls in order using the same native and external-claim
+rules. Native streaming admits controls on the constructor's thread before
+handing processing to the worker. The macOS desktop keeps native setup and
+retirement on its application executor. Native offline preparation retains
+its application-thread lifecycle and translated preparation sends the same
+request to the Intel worker.
+
+Retained VST3 instrument PCM carries the resolved class, bundle and executable
+fingerprint alongside the state content identity. Warm output and stem reads
+check the executable's file identity and change stamps. A new inventory
+generation also rechecks load eligibility and the executable digest. A lost
+or refused bundle invalidates retained PCM even when its executable bytes
+still match.
+
 ## Key types
 
 | Type | Role |

@@ -529,27 +529,25 @@ pub(crate) fn find_plugin_requirement<'a>(
     required: &str,
     plugins: &'a [oc_host::PluginInfo],
 ) -> Option<&'a oc_host::PluginInfo> {
-    plugins.iter().find(|plugin| names_plugin(plugin, required))
+    use oc_host::PluginFormat;
+    let (format, selector) = oc_host::effect_plugin_selector(required);
+    if let Some(format) = format {
+        return oc_host::resolve_inventory_selector(plugins, format, selector);
+    }
+    let mut matching = [
+        PluginFormat::Vst3,
+        PluginFormat::Vst2,
+        PluginFormat::Clap,
+        PluginFormat::Lv2,
+        PluginFormat::Au,
+        PluginFormat::Internal,
+    ]
+    .into_iter()
+    .filter_map(|format| oc_host::resolve_inventory_selector(plugins, format, selector));
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
 }
 
-/// Split the format prefix the DSL keeps in an effect reference
-/// (`vst3.`, `clap.`, `vst2.`, `au.`, `lv2.`) from the bare identifier.
-fn split_format_prefix(required: &str) -> Option<(oc_host::PluginFormat, &str)> {
-    let (prefix, bare) = required.split_once('.')?;
-    let format = match prefix.to_ascii_lowercase().as_str() {
-        "clap" => oc_host::PluginFormat::Clap,
-        "vst3" => oc_host::PluginFormat::Vst3,
-        "vst2" => oc_host::PluginFormat::Vst2,
-        "au" => oc_host::PluginFormat::Au,
-        "lv2" => oc_host::PluginFormat::Lv2,
-        _ => return None,
-    };
-    (!bare.is_empty()).then_some((format, bare))
-}
-
-/// Resolve one plugin reference the way the render path does: an unprefixed
-/// identifier names an inventory entry, and a prefixed one is stripped and
-/// looked up in that format.
 pub(crate) fn resolve_plugin_requirement(
     required: &str,
     plugins: &[oc_host::PluginInfo],
@@ -557,21 +555,8 @@ pub(crate) fn resolve_plugin_requirement(
     if let Some(found) = find_plugin_requirement(required, plugins) {
         return Some(found.clone());
     }
-    let (format, bare) = split_format_prefix(required)?;
-    if let Some(found) = plugins
-        .iter()
-        .find(|plugin| plugin.format == format && names_plugin(plugin, bare))
-    {
-        return Some(found.clone());
-    }
-    // The scanner also reaches a bundle installed after the last scan.
-    oc_host::find_plugin_info(bare, format)
-}
-
-fn names_plugin(plugin: &oc_host::PluginInfo, name: &str) -> bool {
-    plugin.id.eq_ignore_ascii_case(name)
-        || plugin.name.eq_ignore_ascii_case(name)
-        || plugin.path.eq_ignore_ascii_case(name)
+    let (format, selector) = oc_host::effect_plugin_selector(required);
+    oc_host::find_plugin_info(selector, format?)
 }
 
 fn record_plugin_qualification(

@@ -622,6 +622,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::install_cancel,
             commands::plugin_manual_page,
             commands::plugin_installed_check,
+            plugin_inventory::plugin_scan_status,
             commands::plugin_index_status,
             commands::plugin_index_refresh,
             commands::soundfonts_list,

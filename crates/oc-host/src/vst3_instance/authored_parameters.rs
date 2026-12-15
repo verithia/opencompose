@@ -116,7 +116,7 @@ fn unicode_parameter_name(name: &str) -> String {
         .collect()
 }
 
-/// One synchronous UI-thread preparation. Keys carry a private live authority
+/// One synchronous, thread-affine preparation. Keys carry a private live authority
 /// identity; snapshots never refresh halfway through a preflight/write batch.
 pub struct Vst3AuthoredParameterOwner<'a> {
     instance: &'a mut Vst3Instance,
@@ -128,7 +128,36 @@ pub struct Vst3AuthoredParameterOwner<'a> {
     refusal: Option<Vst3ParameterRefusal>,
     snapshot: owned_lifecycle::Vst3OwnedSnapshot,
     needs_recheck: bool,
+    authority: PreparationAuthority,
 }
+
+#[derive(Clone, Copy)]
+pub(super) enum PreparationAuthority {
+    Ui,
+    /// Only the constructor closure can access its unpublished instance.
+    Creation(std::thread::ThreadId),
+}
+
+impl PreparationAuthority {
+    fn check(self) -> Result<(), owned_lifecycle::Vst3OwnedError> {
+        match self {
+            Self::Ui => Ok(crate::application_main::ui_authority().map(|_| ())?),
+            Self::Creation(owner) if owner == std::thread::current().id() => Ok(()),
+            Self::Creation(_) => Err(owned_lifecycle::Vst3OwnedError::InvalidRequest(
+                "VST3 authored preparation crossed its construction thread",
+            )),
+        }
+    }
+
+    fn check_parameter(self) -> Result<(), ParameterErrorKind> {
+        // Preserve the documented UI authority error for runtime callers.
+        if matches!(self, Self::Ui) {
+            return ui_authority();
+        }
+        self.check().map_err(metadata_error)
+    }
+}
+
 fn native_error(error: Vst3ProcessError) -> ParameterErrorKind {
     ParameterErrorKind::Native {
         operation: error.operation.label(),
@@ -171,15 +200,18 @@ impl Vst3Instance {
     pub fn authored_parameter_owner(
         &mut self,
     ) -> Result<Vst3AuthoredParameterOwner<'_>, ParameterErrorKind> {
-        Vst3AuthoredParameterOwner::new(self)
+        Vst3AuthoredParameterOwner::new(self, PreparationAuthority::Ui)
     }
 }
 impl<'a> Vst3AuthoredParameterOwner<'a> {
-    fn new(instance: &'a mut Vst3Instance) -> Result<Self, ParameterErrorKind> {
-        ui_authority()?;
+    pub(super) fn new(
+        instance: &'a mut Vst3Instance,
+        authority: PreparationAuthority,
+    ) -> Result<Self, ParameterErrorKind> {
+        authority.check_parameter()?;
         instance.healthy().map_err(native_error)?;
-        let snapshot =
-            owned_lifecycle::capture_authored_metadata(instance).map_err(metadata_error)?;
+        let snapshot = owned_lifecycle::capture_authored_metadata(instance, || authority.check())
+            .map_err(metadata_error)?;
         let mut inventory = ParameterInventory::default();
         for info in &snapshot.parameters {
             inventory.add_values(info.id, &info.name, info.flags);
@@ -194,6 +226,7 @@ impl<'a> Vst3AuthoredParameterOwner<'a> {
             refusal: None,
             snapshot,
             needs_recheck: false,
+            authority,
         })
     }
     /// Runtime automation uses normalized values and must not call native
@@ -246,17 +279,17 @@ impl<'a> Vst3AuthoredParameterOwner<'a> {
             return Ok(*range);
         }
         let controller = self.controller()?;
-        // SAFETY: the adapter owns the UI-authorized controller borrow; these
+        // SAFETY: the adapter owns the thread-authorized controller borrow; these
         // numeric conversions read endpoints without setting parameter values.
         self.needs_recheck = true;
-        // SAFETY: The checked UI controller borrow and bound ID remain live during this guarded scalar endpoint conversion.
+        // SAFETY: The checked controller borrow and bound ID remain live during this guarded scalar endpoint conversion.
         let first = self.native(Operation::NormalizedToPlain, unsafe {
             vst3_guard::normalized_to_plain(controller, id, 0.0)
         })?;
         self.check_parameter_authority()?;
         // SAFETY: same live controller and stable bound ID after authority check.
         self.needs_recheck = true;
-        // SAFETY: Authority was rechecked; the same retained UI controller and bound ID are valid for this guarded endpoint conversion.
+        // SAFETY: Authority was rechecked; the same retained controller and bound ID are valid for this guarded endpoint conversion.
         let last = self.native(Operation::NormalizedToPlain, unsafe {
             vst3_guard::normalized_to_plain(controller, id, 1.0)
         })?;
@@ -279,7 +312,7 @@ impl AuthoredParameterOwner for Vst3AuthoredParameterOwner<'_> {
         crate::PluginFormat::Vst3
     }
     fn check_parameter_authority(&mut self) -> Result<(), ParameterErrorKind> {
-        ui_authority()?;
+        self.authority.check_parameter()?;
         self.instance.healthy().map_err(native_error)?;
         if let Some(refusal) = self.refusal {
             return Err(refusal_error(refusal));
@@ -290,8 +323,10 @@ impl AuthoredParameterOwner for Vst3AuthoredParameterOwner<'_> {
             return Err(ParameterErrorKind::InventoryChanged);
         }
         if self.needs_recheck {
-            let current = owned_lifecycle::capture_authored_metadata(self.instance)
-                .map_err(metadata_error)?;
+            let current = owned_lifecycle::capture_authored_metadata(self.instance, || {
+                self.authority.check()
+            })
+            .map_err(metadata_error)?;
             if !owned_lifecycle::same_authored_inventory(&self.snapshot, &current) {
                 return Err(ParameterErrorKind::InventoryChanged);
             }
@@ -354,10 +389,10 @@ impl AuthoredParameterOwner for Vst3AuthoredParameterOwner<'_> {
             ParameterWriteDomain::Normalized => value,
             ParameterWriteDomain::NativePlain => {
                 let controller = self.controller()?;
-                // SAFETY: UI ownership and private key authority were checked;
+                // SAFETY: thread authority and private key authority were checked;
                 // the native numeric conversion does not write a parameter.
                 self.needs_recheck = true;
-                // SAFETY: The UI controller borrow and private key authority were checked; this guarded conversion lends no external buffers.
+                // SAFETY: The controller borrow and private key authority were checked; this guarded conversion lends no external buffers.
                 self.native(Operation::PlainToNormalized, unsafe {
                     vst3_guard::plain_to_normalized(controller, id, value)
                 })?
@@ -400,10 +435,10 @@ impl AuthoredParameterOwner for Vst3AuthoredParameterOwner<'_> {
             });
         }
         let controller = self.controller()?;
-        // SAFETY: this adapter retains the UI-owned controller and the private
+        // SAFETY: this adapter retains the admitted controller and the private
         // binding still belongs to this preparation's stable inventory.
         self.needs_recheck = true;
-        // SAFETY: The retained UI controller and private binding still belong to this checked inventory during the guarded scalar setter.
+        // SAFETY: The retained controller and private binding still belong to this checked inventory during the guarded scalar setter.
         let code = self.native(Operation::SetNormalized, unsafe {
             vst3_guard::set_normalized(controller, id, value)
         })?;

@@ -292,6 +292,109 @@ pub(crate) fn validate_effect_parameter(
     ))
 }
 
+pub(crate) fn dynamic_eq_octaves(value: &ParamValue) -> Option<f64> {
+    match value {
+        ParamValue::Number(number) => Some(*number),
+        ParamValue::String(text) => {
+            oc_device_schema::ParamUnit::Octaves.parse_suffixed_number(text)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn dynamic_eq_kind(value: &ParamValue) -> Option<usize> {
+    match value {
+        ParamValue::String(label) => oc_device_schema::dynamic_eq_band_code(label),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum DynamicEqLaneError {
+    QHiddenByWidth,
+    WidthInactive,
+}
+
+impl std::fmt::Display for DynamicEqLaneError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::QHiddenByWidth => "positive octave width keeps this band's Q inactive",
+            Self::WidthInactive => "octave width never affects this band over the lane's range",
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DynamicEqLaneControl {
+    Q,
+    Width,
+    Shape,
+}
+
+pub(crate) fn dynamic_eq_lane_control(parameter: &str) -> Option<(&str, DynamicEqLaneControl)> {
+    let (band, field) = parameter.rsplit_once('_')?;
+    let index: usize = band.strip_prefix("band")?.parse().ok()?;
+    if !(1..=oc_device_schema::DYNAMIC_EQ_CENTER_FREQUENCIES.len()).contains(&index) {
+        return None;
+    }
+    let field = match field {
+        "q" => DynamicEqLaneControl::Q,
+        "width" => DynamicEqLaneControl::Width,
+        "type" => DynamicEqLaneControl::Shape,
+        _ => return None,
+    };
+    Some((band, field))
+}
+
+#[derive(Default)]
+pub(crate) struct DynamicEqLaneMode {
+    width_min: Option<f64>,
+    changes_shape: bool,
+}
+
+impl DynamicEqLaneMode {
+    pub(crate) fn observe(&mut self, control: DynamicEqLaneControl, bounds: Option<(f64, f64)>) {
+        match control {
+            DynamicEqLaneControl::Q => {}
+            DynamicEqLaneControl::Shape => self.changes_shape = true,
+            DynamicEqLaneControl::Width => {
+                let min = bounds.map_or(0.0, |(min, _)| min);
+                self.width_min = Some(self.width_min.map_or(min, |old| old.min(min)));
+            }
+        }
+    }
+
+    pub(crate) fn inactive(
+        &self,
+        control: DynamicEqLaneControl,
+        kind: usize,
+        static_width: f64,
+        bounds: Option<(f64, f64)>,
+    ) -> Option<DynamicEqLaneError> {
+        if self.changes_shape {
+            return None;
+        }
+        match control {
+            DynamicEqLaneControl::Q => {
+                let min = self
+                    .width_min
+                    .map_or(static_width, |min| min.min(static_width));
+                (!oc_device_schema::dynamic_eq_q_audible(kind, min, static_width))
+                    .then_some(DynamicEqLaneError::QHiddenByWidth)
+            }
+            DynamicEqLaneControl::Width => {
+                let max = bounds.map_or(
+                    oc_device_schema::DYNAMIC_EQ_MAX_WIDTH_OCTAVES,
+                    |(_, max)| max,
+                );
+                (!oc_device_schema::dynamic_eq_width_audible(kind, max))
+                    .then_some(DynamicEqLaneError::WidthInactive)
+            }
+            DynamicEqLaneControl::Shape => None,
+        }
+    }
+}
+
 /// Invalid value or shape for one insert-slot automation control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotLaneError {

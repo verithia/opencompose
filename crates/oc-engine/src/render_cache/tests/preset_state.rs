@@ -651,3 +651,74 @@ fn vst_instrument_state_rejects_changed_bytes_between_probe_and_source() {
         b"other"
     );
 }
+
+#[test]
+fn replaced_vst3_executable_invalidates_retained_device_state() {
+    let root = oc_test_support::temp_dir("render_cache", "vst3_executable");
+    let path = root.join("Fixture.vst3");
+    std::fs::write(&path, b"first build").unwrap();
+    let mut info = oc_host::builtin::builtin_plugin_list().remove(0);
+    info.format = PluginFormat::Vst3;
+    info.id = oc_host::vst3_class_id_selector([7; 16]);
+    info.path = path.display().to_string();
+    let mut stamps = VstStateFiles::default();
+    stamps.record_device(&info.id, &info).unwrap();
+    assert!(stamps.current(None));
+    #[cfg(any(unix, windows))]
+    {
+        let original_time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let replacement = root.join("Replacement.vst3");
+        std::fs::write(&replacement, b"other build").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original_time))
+            .unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+    }
+    #[cfg(not(any(unix, windows)))]
+    std::fs::write(&path, b"replacement build").unwrap();
+    assert!(!stamps.current(None));
+    assert!(stamps.record_device(&info.id, &info).is_err());
+}
+
+#[test]
+fn refused_bundle_cannot_supply_warm_vst3_state_even_when_the_binary_is_identical() {
+    let root = oc_test_support::temp_dir("render_cache", "vst3_refused");
+    let path = root.join("Fixture.vst3");
+    std::fs::write(&path, b"same executable").unwrap();
+    let mut info = oc_host::builtin::builtin_plugin_list().remove(0);
+    info.format = PluginFormat::Vst3;
+    info.id = oc_host::vst3_class_id_selector([11; 16]);
+    info.path = path.display().to_string();
+    let folder = oc_host::PluginFolder {
+        path: root.display().to_string(),
+        origin: oc_host::FolderOrigin::User,
+    };
+    let mut observations =
+        oc_host::walk_plugin_roots(&[folder], &mut oc_host::DirectDirectoryAccess);
+    observations[0].bundles[0].outcome = oc_host::BundleOutcome::Passed;
+    let mut stamps = VstStateFiles::default();
+    stamps.record_device(&info.id, &info).unwrap();
+    let generation = oc_host::published_scan_generation();
+    let successful = oc_host::merge_inventory(
+        None,
+        &observations,
+        std::slice::from_ref(&info),
+        generation + 1,
+    );
+    assert!(
+        stamps.current_at(None, successful.generation, || Some(std::sync::Arc::new(
+            successful.clone()
+        )))
+    );
+    observations[0].bundles[0].outcome = oc_host::BundleOutcome::Quarantined;
+    let refused = oc_host::merge_inventory(Some(&successful), &observations, &[], generation + 2);
+    assert_eq!(refused.plugins, successful.plugins);
+    assert!(
+        !stamps.current_at(None, refused.generation, || Some(std::sync::Arc::new(
+            refused.clone()
+        )))
+    );
+}

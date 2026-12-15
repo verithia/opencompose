@@ -15,8 +15,21 @@ exposing their parameters and programs to everything above.
 | Built-ins | `builtin` | The internal instruments and utilities the host itself provides: gain, pan, tremolo, bitcrusher, test tone. |
 | Editor bridge | `editor_host`, `editor_monitor`, `host_app`, `host_message` | The host objects a plugin's editor needs, and the lock-free monitor that carries an editor's own audio output. |
 
-The plugin inventory is scanned once and cached for the life of the process
-(`cached_plugins`, `clear_resolved_plugin_cache`, `warm_plugin_inventory`).
+The inventory publishes one generation at a time. The same bounded directory
+walk supplies discovery and coverage for every format. A complete root
+replaces its entries. A missing root removes its entries. An inaccessible
+root or a failed bundle retains its last successful entries alongside the
+failure. Passive inventory reads use the published snapshot.
+
+A VST3 descriptor carries the factory class ID as `vst3:cid:<hex>`. Duplicate
+installations get a bundle qualifier. Display names and legacy IDs resolve
+only when they identify one class. Preparation, parameter inspection and
+editor helpers consume that resolved class. State envelopes can accept a
+legacy alias when the published inventory identifies the same class uniquely.
+For an explicitly opened bundle outside that inventory, an isolated scan
+receipt supplies its class list while the executable retains its recorded file
+identity and change stamp. Another class sharing the alias makes the state
+ambiguous.
 
 ## CLAP ownership and execution
 
@@ -58,6 +71,12 @@ or quarantine a loaded owner. Ordinary optional arrangement refusals retain the
 plugin’s default layout. Editor, controller metadata, factory and reference-count
 calls still have unguarded paths. Native memory faults and hangs require process
 isolation.
+
+## AudioUnit process teardown
+
+An AudioUnit construction attempt can register global destructors even when
+it fails. The hosting process registers an exit guard after the attempt so
+the guard runs before those destructors on framework exit.
 
 ## Key types
 

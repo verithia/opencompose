@@ -1,6 +1,9 @@
 //! Plugin preset state, params and sfizz glue.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use super::*;
 
@@ -25,9 +28,66 @@ enum StateSource {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct VstStateFiles(HashMap<PathBuf, VstStateStamp>);
+pub(super) struct VstStateFiles {
+    files: HashMap<PathBuf, VstStateStamp>,
+    devices: HashMap<String, VstDeviceStamp>,
+}
+
+#[derive(Clone)]
+struct VstDeviceStamp {
+    id: String,
+    bundle: PathBuf,
+    binary: oc_host::PluginBinaryIdentity,
+    generation: Arc<AtomicU64>,
+}
+
+impl PartialEq for VstDeviceStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.bundle == other.bundle && self.binary == other.binary
+    }
+}
+impl Eq for VstDeviceStamp {}
 
 impl VstStateFiles {
+    pub(super) fn record_device(
+        &mut self,
+        selector: &str,
+        plugin: &oc_host::PluginInfo,
+    ) -> Result<(), String> {
+        let generation = oc_host::published_scan_generation();
+        if oc_host::published_scan_snapshot().is_some_and(|snapshot| !snapshot.admits_load(plugin))
+        {
+            return Err(format!(
+                "VST3 executable for '{}' is no longer available",
+                plugin.name
+            ));
+        }
+        let binary = oc_host::plugin_binary_identity(plugin).ok_or_else(|| {
+            format!(
+                "Could not fingerprint the VST3 executable for '{}'",
+                plugin.name
+            )
+        })?;
+        if generation != oc_host::published_scan_generation() {
+            return Err("Plugin inventory changed during executable preparation".into());
+        }
+        let stamp = VstDeviceStamp {
+            id: plugin.id.clone(),
+            bundle: PathBuf::from(&plugin.path),
+            binary,
+            generation: Arc::new(AtomicU64::new(generation)),
+        };
+        if self
+            .devices
+            .get(selector)
+            .is_some_and(|previous| previous != &stamp)
+        {
+            return Err("VST3 executable changed during preparation".into());
+        }
+        self.devices.insert(selector.to_owned(), stamp);
+        Ok(())
+    }
+
     fn record(
         &mut self,
         path: PathBuf,
@@ -35,7 +95,7 @@ impl VstStateFiles {
         source: StateSource,
         loaded: [u8; 32],
     ) -> Result<(), String> {
-        let entry = self.0.entry(path).or_insert(VstStateStamp {
+        let entry = self.files.entry(path).or_insert(VstStateStamp {
             stored,
             direct: None,
             imported: None,
@@ -53,7 +113,42 @@ impl VstStateFiles {
     /// Retained stem and subset reads bypass instrument preparation. Check
     /// only files actually admitted by the successful render, once per path.
     pub(super) fn current(&self, cancel: Option<&crate::render_cancel::CancelToken>) -> bool {
-        self.0.iter().all(|(path, stamp)| {
+        let generation = oc_host::published_scan_generation();
+        self.current_at(cancel, generation, oc_host::published_scan_snapshot)
+            && (self.devices.is_empty() || generation == oc_host::published_scan_generation())
+    }
+
+    pub(super) fn current_at(
+        &self,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+        generation: u64,
+        snapshot: impl Fn() -> Option<Arc<oc_host::InventorySnapshot>>,
+    ) -> bool {
+        self.devices.iter().all(|(selector, device)| {
+            if crate::render_cancel::stopped(cancel) {
+                return false;
+            }
+            let binary = oc_host::bundle::binary_path(&device.bundle)
+                .unwrap_or_else(|| device.bundle.clone());
+            if !device.binary.metadata_matches(&binary) {
+                return false;
+            }
+            if device.generation.load(Ordering::Relaxed) != generation {
+                let descriptor = snapshot().filter(|snapshot| snapshot.generation == generation);
+                let descriptor = descriptor
+                    .as_deref()
+                    .and_then(|snapshot| snapshot.resolve_for_load(PluginFormat::Vst3, selector));
+                if !descriptor.is_some_and(|info| {
+                    info.id == device.id && Path::new(&info.path) == device.bundle
+                }) || oc_host::plugin_binary_identity_path(&binary).as_ref()
+                    != Some(&device.binary)
+                {
+                    return false;
+                }
+                device.generation.store(generation, Ordering::Relaxed);
+            }
+            true
+        }) && self.files.iter().all(|(path, stamp)| {
             !crate::render_cancel::stopped(cancel)
                 && oc_host::plugin_state_io::read_regular_state_file(path, MAX_STATE_BYTES)
                     .is_ok_and(|bytes| {

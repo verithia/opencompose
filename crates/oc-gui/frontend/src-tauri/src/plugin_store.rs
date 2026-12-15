@@ -418,6 +418,7 @@ fn open_external(target: &str) -> Result<(), String> {
 // ============================================================================
 
 /// Directories scanned for installed bundles on each platform.
+#[cfg(test)]
 pub fn plugin_scan_dirs(os: HostOs, dirs: &HostDirs) -> Vec<PathBuf> {
     let mut result = Vec::new();
     match os {
@@ -472,6 +473,7 @@ pub fn plugin_scan_dirs(os: HostOs, dirs: &HostDirs) -> Vec<PathBuf> {
 
 /// Scan explicit directories for VST3/VST2/CLAP/LV2/AU bundles; missing
 /// directories are ignored so detection degrades gracefully.
+#[cfg(test)]
 pub fn scan_plugin_bundles(directories: &[PathBuf]) -> Vec<InstalledPlugin> {
     let mut found = Vec::new();
     for directory in directories {
@@ -507,12 +509,14 @@ pub fn scan_plugin_bundles(directories: &[PathBuf]) -> Vec<InstalledPlugin> {
     found
 }
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 struct ScanReceipt {
     #[serde(default)]
     plugins: Vec<ReceiptPlugin>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 struct ReceiptPlugin {
     #[serde(default)]
@@ -531,6 +535,7 @@ pub(crate) fn receipts_path() -> Option<PathBuf> {
     Some(crate::private_fs::config_dir().join("plugin-scan-receipts.json"))
 }
 
+#[cfg(test)]
 fn scan_receipts(path: &Path) -> Vec<InstalledPlugin> {
     let Ok(data) = fs::read(path) else {
         return Vec::new();
@@ -554,15 +559,43 @@ fn scan_receipts(path: &Path) -> Vec<InstalledPlugin> {
     found
 }
 
-/// Walk the plugin folders, the scan receipts and the managed runtimes.
-pub(crate) fn installed_plugins() -> Vec<InstalledPlugin> {
-    let dirs = HostDirs::from_env();
-    let mut directories = plugin_scan_dirs(host_os(), &dirs);
-    directories.extend(oc_host::plugin_folders::folders());
-    let mut found = scan_plugin_bundles(&directories);
-    if let Some(path) = receipts_path() {
-        found.extend(scan_receipts(&path));
-    }
+/// The catalog uses the same bundles and class inventory as discovery.
+pub(crate) fn installed_from_snapshot(
+    snapshot: &oc_host::InventorySnapshot,
+) -> Vec<InstalledPlugin> {
+    let format_name = |format| match format {
+        oc_host::PluginFormat::Internal => None,
+        oc_host::PluginFormat::Vst2 => Some("vst2"),
+        oc_host::PluginFormat::Vst3 => Some("vst3"),
+        oc_host::PluginFormat::Clap => Some("clap"),
+        oc_host::PluginFormat::Lv2 => Some("lv2"),
+        oc_host::PluginFormat::Au => Some("au"),
+    };
+    let mut found: Vec<_> = snapshot
+        .plugins
+        .iter()
+        .filter_map(|plugin| {
+            Some(InstalledPlugin {
+                name: plugin.name.clone(),
+                format: format_name(plugin.format)?.into(),
+                path: plugin.path.clone(),
+            })
+        })
+        .collect();
+    found.extend(
+        snapshot
+            .roots
+            .iter()
+            .flat_map(|root| &root.bundles)
+            .filter_map(|bundle| {
+                let name = Path::new(&bundle.path).file_stem()?.to_str()?.to_owned();
+                Some(InstalledPlugin {
+                    name,
+                    format: format_name(bundle.format)?.into(),
+                    path: bundle.path.clone(),
+                })
+            }),
+    );
     found.extend(separator_runtime::installed());
     let mut seen = HashSet::new();
     found.retain(|plugin| seen.insert((plugin.name.clone(), plugin.path.clone())));
@@ -675,6 +708,7 @@ pub struct InstalledCheck {
     pub matched: Option<String>,
     /// Bundles the walk saw, so an empty scan is visible instead of silent.
     pub scanned: usize,
+    pub inventory_roots: Option<Vec<oc_host::RootInventory>>,
 }
 
 /// Re-scan the plugin folders and report whether `id` is installed now.
@@ -682,7 +716,10 @@ pub struct InstalledCheck {
 /// The walk reads the plugin directories and the scan receipts; it downloads
 /// nothing and writes nothing.
 pub fn installed_check(entries: &[CatalogEntry], id: &str) -> Result<InstalledCheck, String> {
-    installed_check_in(entries, id, &installed_plugins())
+    crate::plugin_inventory::discover(false);
+    let mut result = installed_check_in(entries, id, &crate::plugin_inventory::installed())?;
+    result.inventory_roots = crate::plugin_inventory::plugin_scan_status();
+    Ok(result)
 }
 
 /// [`installed_check`] against an inventory the caller supplies.
@@ -702,6 +739,7 @@ fn installed_check_in(
         installed: matched.is_some(),
         matched: matched.map(|plugin| plugin.name.clone()),
         scanned: installed.len(),
+        inventory_roots: None,
     })
 }
 

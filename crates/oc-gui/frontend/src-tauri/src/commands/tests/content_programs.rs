@@ -415,6 +415,34 @@ fn a_state_value_round_trips_into_a_fresh_project() {
 }
 
 #[test]
+fn a_state_assignment_refuses_a_preset_changed_during_plugin_resolution() {
+    use crate::commands::plugin_host::{apply_plugin_state_plan, plugin_load_plan};
+
+    let state = state_with_project(PROJECT);
+    let plan = plugin_load_plan(&state, "fake").unwrap();
+    let encoded = oc_host::encode_plugin_state(
+        oc_host::PluginFormat::Vst3,
+        "test.fake.one_bus_unity",
+        b"plugin state",
+    );
+    let error = apply_plugin_state_plan(&state, plan, &hex(&encoded), |_| {
+        let mut inner = state.lock_inner();
+        inner.project.presets[0].plugin = Some("test.fake.replacement".into());
+        inner.bump_revision();
+        Ok(None)
+    })
+    .unwrap_err();
+    assert!(error.contains("document changed"), "{error}");
+    assert!(preset_param(&state, "fake", "vst3_state_hex").is_none());
+    let inner = state.lock_inner();
+    assert_eq!(
+        inner.project.presets[0].plugin.as_deref(),
+        Some("test.fake.replacement")
+    );
+    assert!(inner.undo.undo_entries().is_empty());
+}
+
+#[test]
 fn a_state_over_the_inline_cap_is_truncated_without_a_fragment() {
     let state = state_with_fake_plugin();
     let read = read_plugin_state_value(&state, "fake", Some(1)).unwrap();

@@ -48,18 +48,26 @@ pub(crate) struct ModuleIdentity {
     pub(crate) init_path: PathBuf,
     fingerprint: Fingerprint,
 }
+pub(crate) fn resolve_executable(path: &Path) -> Result<PathBuf, String> {
+    executable_in(&path.canonicalize().map_err(|error| error.to_string())?)
+}
+
+fn executable_in(init_path: &Path) -> Result<PathBuf, String> {
+    crate::bundle::binary_path(init_path)
+        .or_else(|| {
+            let stem = init_path.file_stem()?.to_str()?;
+            let candidate = init_path.join("Contents/MacOS").join(format!("lib{stem}"));
+            candidate.is_file().then_some(candidate)
+        })
+        .ok_or_else(|| "The CLAP bundle has no loadable binary for this platform".to_owned())?
+        .canonicalize()
+        .map_err(|error| error.to_string())
+}
+
 impl ModuleIdentity {
     pub(crate) fn resolve(path: &Path) -> Result<Self, String> {
         let init_path = path.canonicalize().map_err(|error| error.to_string())?;
-        let binary = crate::bundle::binary_path(&init_path)
-            .or_else(|| {
-                let stem = init_path.file_stem()?.to_str()?;
-                let candidate = init_path.join("Contents/MacOS").join(format!("lib{stem}"));
-                candidate.is_file().then_some(candidate)
-            })
-            .ok_or_else(|| "The CLAP bundle has no loadable binary for this platform".to_owned())?
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
+        let binary = executable_in(&init_path)?;
         let metadata = binary.metadata().map_err(|error| error.to_string())?;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;

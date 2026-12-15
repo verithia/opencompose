@@ -15,7 +15,7 @@ use crate::state::AppState;
 use crate::state::{UndoEdit, UndoScope, lock_vst3_preview};
 
 use super::plugin_catalog::find_plugin_requirement;
-use super::shared::{ProjectSnapshot, resync_with_undo, snapshot};
+use super::shared::{ProjectSnapshot, resync_with_undo, run_blocking, snapshot};
 use super::synth::apply_preset_params;
 
 // ============================================================================
@@ -324,6 +324,21 @@ pub(crate) struct PluginLoadPlan {
     load_epoch: u64,
 }
 
+impl PluginLoadPlan {
+    fn is_current(&self, inner: &crate::state::AppStateInner, load_epoch: u64) -> bool {
+        !inner.exit_ready
+            && load_epoch == self.load_epoch
+            && inner.revision == self.revision
+            && inner.content_epoch == self.content_epoch
+            && inner.file_path == self.file_path
+            && inner
+                .project
+                .presets
+                .iter()
+                .any(|preset| preset == &self.preset)
+    }
+}
+
 // Keep format-specific prepared buffers out of the load result's inline storage.
 pub(crate) enum LoadedPluginInstance {
     Clap(Box<oc_host::clap_instance::ClapInstance>),
@@ -399,18 +414,25 @@ pub(crate) fn plugin_load_plan(
         "au" => oc_host::PluginFormat::Au,
         _ => oc_host::PluginFormat::Vst3,
     };
-    let plugin_info = (source == "clap")
-        .then(|| inner.presets.find_clap_plugin(&plugin_id))
-        .flatten()
-        .or_else(|| {
-            inner
-                .scanned_plugins
-                .iter()
-                .find(|plugin| {
-                    plugin.format == format && (plugin.id == plugin_id || plugin.name == plugin_id)
-                })
-                .cloned()
-        });
+    // VST3 resolution can probe a newly installed bundle and must run after
+    // the document guard is released.
+    let plugin_info = if format == oc_host::PluginFormat::Vst3 {
+        None
+    } else {
+        (source == "clap")
+            .then(|| inner.presets.find_clap_plugin(&plugin_id))
+            .flatten()
+            .or_else(|| {
+                inner
+                    .scanned_plugins
+                    .iter()
+                    .find(|plugin| {
+                        plugin.format == format
+                            && (plugin.id == plugin_id || plugin.name == plugin_id)
+                    })
+                    .cloned()
+            })
+    };
     Ok(PluginLoadPlan {
         preset_name: preset_name.to_owned(),
         preset,
@@ -455,13 +477,8 @@ fn instantiate_plugin(plan: &PluginLoadPlan) -> Result<LoadedPlugin, String> {
     }
     let plugin_info = match &plan.plugin_info {
         Some(info) => info.clone(),
-        None => oc_host::find_plugin_info(&plan.plugin_id, plan.format).ok_or_else(|| {
-            format!(
-                "{} plugin '{}' not found on system",
-                plan.preset.source.as_deref().unwrap_or(""),
-                plan.plugin_id
-            )
-        })?,
+        None => oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format)
+            .map_err(|error| error.to_string())?,
     };
     let path = std::path::Path::new(&plugin_info.path);
     log::debug!(
@@ -530,13 +547,13 @@ fn instantiate_plugin(plan: &PluginLoadPlan) -> Result<LoadedPlugin, String> {
     }
     // The host owns the main-thread contract: this dispatches and waits when the
     // caller is on a worker, and runs inline when it is already on the UI thread.
-    let mut instance =
-        oc_host::vst3_instance::Vst3Instance::load_on_main_thread(path, plan.sample_rate, 512)?;
-    let context = oc_host::PluginStateContext::new(
-        oc_host::PluginFormat::Vst3,
-        Some(plugin_info.id.as_str()),
-        &plan.preset_name,
-    );
+    let mut instance = oc_host::vst3_instance::Vst3Instance::load_class_on_main_thread(
+        path,
+        oc_host::vst3_load_selector(&plugin_info),
+        plan.sample_rate,
+        512,
+    )?;
+    let context = oc_host::PluginStateContext::for_plugin(&plugin_info, &plan.preset_name);
     oc_engine::render_cache::apply_vst3_preset_state_at(
         &mut instance,
         &plan.preset.params,
@@ -606,17 +623,7 @@ where
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut inner = state.lock_inner();
-    if inner.exit_ready
-        || *load_epoch != plan.load_epoch
-        || inner.revision != plan.revision
-        || inner.content_epoch != plan.content_epoch
-        || inner.file_path != plan.file_path
-        || !inner
-            .project
-            .presets
-            .iter()
-            .any(|preset| preset == &plan.preset)
-    {
+    if !plan.is_current(&inner, *load_epoch) {
         return Err(format!(
             "Preset '{}' or its document changed while its plugin loaded",
             preset_name
@@ -962,11 +969,7 @@ async fn translated_preset_output_ports(
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let inner = state.lock_inner();
-        if inner.exit_ready
-            || *epoch != plan.load_epoch
-            || inner.revision != plan.revision
-            || inner.content_epoch != plan.content_epoch
-        {
+        if !plan.is_current(&inner, *epoch) {
             return Err(format!(
                 "Preset '{}' or its document changed while its plugin loaded",
                 plan.preset_name,
@@ -1509,12 +1512,21 @@ pub(crate) fn save_plugin_state_embedded_inner(
 
 /// Apply an inline plugin state value to a preset.
 #[tauri::command]
-pub fn apply_plugin_state(
+pub async fn apply_plugin_state(
     preset_name: String,
     state_hex: String,
-    state: State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<PluginStateApplied, String> {
-    apply_plugin_state_value(&state, &preset_name, &state_hex)
+    let plan = plugin_load_plan(&app.state::<AppState>(), &preset_name)?;
+    run_blocking(move || {
+        apply_plugin_state_plan(
+            &app.state::<AppState>(),
+            plan,
+            &state_hex,
+            resolve_state_target,
+        )
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1638,31 +1650,43 @@ fn capture_plugin_state_bytes(
                         preset_name, err
                     )
                 })?;
-                let identity = preset
+                let selector = preset
                     .plugin
                     .as_deref()
-                    .map(|id| oc_host::plugin_state_identity(id, oc_host::PluginFormat::Vst3))
-                    .unwrap_or_default();
+                    .ok_or_else(|| format!("VST3 preset '{preset_name}' has no plugin id"))?;
+                #[cfg(test)]
+                if oc_host::vst3_instance::test_support::fake_plugin_bus_count(selector).is_some() {
+                    return Ok((CapturedPluginStateFormat::Vst3, selector.into(), bytes));
+                }
+                let info = oc_host::resolve_plugin_selector(selector, oc_host::PluginFormat::Vst3)
+                    .map_err(|error| error.to_string())?;
+                let loaded_class = oc_host::vst3_class_id_selector(instance.class_info().cid);
+                if oc_host::parse_vst3_class_selector(&info.id).is_some()
+                    && oc_host::parse_vst3_class_selector(&info.id).map(|class| class.cid)
+                        != oc_host::parse_vst3_class_selector(&loaded_class).map(|class| class.cid)
+                {
+                    return Err(format!(
+                        "The installed VST3 class for '{preset_name}' changed during state capture"
+                    ));
+                }
+                let identity = oc_host::persisted_plugin_selector(&info);
                 return Ok((CapturedPluginStateFormat::Vst3, identity, bytes));
             }
             let plugin_id = preset
                 .plugin
                 .as_deref()
                 .ok_or_else(|| format!("VST3 preset '{}' has no plugin id", preset_name))?;
-            let info = oc_host::find_plugin_info(plugin_id, oc_host::PluginFormat::Vst3)
-                .ok_or_else(|| format!("VST3 plugin '{}' not found on system", plugin_id))?;
+            let info = oc_host::resolve_plugin_selector(plugin_id, oc_host::PluginFormat::Vst3)
+                .map_err(|error| error.to_string())?;
             // Instantiation hops to the main thread; the app lock must not be
             // held across it, or the two can wait on each other.
-            let mut instance = oc_host::vst3_instance::Vst3Instance::load_on_main_thread(
+            let mut instance = oc_host::vst3_instance::Vst3Instance::load_class_on_main_thread(
                 std::path::Path::new(&info.path),
+                oc_host::vst3_load_selector(&info),
                 sample_rate,
                 512,
             )?;
-            let context = oc_host::PluginStateContext::new(
-                oc_host::PluginFormat::Vst3,
-                Some(info.id.as_str()),
-                preset_name,
-            );
+            let context = oc_host::PluginStateContext::for_plugin(&info, preset_name);
             oc_engine::render_cache::apply_vst3_preset_state_at(
                 &mut instance,
                 &preset.params,
@@ -1995,6 +2019,34 @@ pub(crate) fn apply_plugin_state_value(
     state_hex: &str,
 ) -> Result<PluginStateApplied, String> {
     let plan = plugin_load_plan(state, preset_name)?;
+    apply_plugin_state_plan(state, plan, state_hex, resolve_state_target)
+}
+
+fn resolve_state_target(plan: &PluginLoadPlan) -> Result<Option<oc_host::PluginInfo>, String> {
+    if plan.format != oc_host::PluginFormat::Vst3 {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    if oc_host::vst3_instance::test_support::fake_plugin_bus_count(&plan.plugin_id).is_some() {
+        return Ok(None);
+    }
+    match oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format) {
+        Ok(info) => Ok(Some(info)),
+        Err(
+            oc_host::PluginResolveError::NotFound { .. }
+            | oc_host::PluginResolveError::Unavailable { .. },
+        ) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(super) fn apply_plugin_state_plan(
+    state: &AppState,
+    plan: PluginLoadPlan,
+    state_hex: &str,
+    resolve: impl FnOnce(&PluginLoadPlan) -> Result<Option<oc_host::PluginInfo>, String>,
+) -> Result<PluginStateApplied, String> {
+    let preset_name = &plan.preset_name;
     let encoded = decode_hex(state_hex)?;
     if encoded.is_empty() {
         return Err("state_hex is empty".to_string());
@@ -2006,15 +2058,37 @@ pub(crate) fn apply_plugin_state_value(
             PLUGIN_STATE_INLINE_CEILING
         ));
     }
-    let identity = oc_host::plugin_state_identity(&plan.plugin_id, plan.format);
-    let context =
-        oc_host::PluginStateContext::new(plan.format, Some(identity.as_str()), preset_name);
+    let resolved = resolve(&plan)?;
+    let identity = resolved.as_ref().map_or_else(
+        || {
+            if plan.format == oc_host::PluginFormat::Vst3 {
+                plan.plugin_id.trim().to_owned()
+            } else {
+                oc_host::plugin_state_identity(&plan.plugin_id, plan.format)
+            }
+        },
+        oc_host::persisted_plugin_selector,
+    );
+    let context = resolved.as_ref().map_or_else(
+        || oc_host::PluginStateContext::new(plan.format, Some(&identity), preset_name),
+        |info| oc_host::PluginStateContext::for_plugin(info, preset_name),
+    );
     let payload = oc_host::decode_plugin_state(&encoded, &context)?;
     // Re-wrap so a bare legacy chunk carries this preset's identity.
     let canonical = oc_host::encode_plugin_state(plan.format, &identity, &payload);
     let digest = format!("{:x}", Sha256::digest(&canonical));
     let (file_key, hex_key) = plugin_state_keys(plan.format);
+    let load_epoch = state
+        .project_load_epoch
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let mut inner = state.lock_inner();
+    if !plan.is_current(&inner, *load_epoch) {
+        return Err(format!(
+            "Preset '{}' or its document changed while preparing plugin state",
+            preset_name,
+        ));
+    }
     let old_project = inner.project.clone();
     apply_preset_params(
         &mut inner.project,
@@ -2030,7 +2104,7 @@ pub(crate) fn apply_plugin_state_value(
         UndoEdit::new("plugin state", UndoScope::PluginState),
     )?;
     Ok(PluginStateApplied {
-        preset: preset_name.to_string(),
+        preset: preset_name.clone(),
         format: oc_host::programs::format_label(plan.format).to_string(),
         param: hex_key.to_string(),
         bytes: canonical.len(),
@@ -2189,14 +2263,11 @@ pub async fn open_plugin_gui(
     };
     if out_of_process {
         let plan = plugin_load_plan(&state, &preset_name)?;
-        let path = plan
-            .plugin_info
-            .as_ref()
-            .map(|info| info.path.clone())
-            .or_else(|| {
-                oc_host::find_plugin_info(&plan.plugin_id, plan.format).map(|info| info.path)
-            })
-            .ok_or_else(|| format!("Plugin '{preset_name}' is not installed"))?;
+        let info = match plan.plugin_info {
+            Some(info) => info,
+            None => oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format)
+                .map_err(|error| error.to_string())?,
+        };
         {
             let mut inner = state.lock_inner();
             if let Some(previous) = inner.editor_helpers.remove(&preset_name)
@@ -2208,7 +2279,8 @@ pub async fn open_plugin_gui(
         }
         let state_bytes = capture_vst3_state(&app, &preset_name).await?;
         let (helper, size) = crate::editor_helper::spawn(
-            std::path::Path::new(&path),
+            std::path::Path::new(&info.path),
+            oc_host::vst3_load_selector(&info),
             &preset_name,
             Some(&state_bytes),
         )?;
@@ -3054,21 +3126,18 @@ fn temporary_vst3_instance(
             return Ok(instance);
         }
     }
-    let info = plan
-        .plugin_info
-        .clone()
-        .or_else(|| oc_host::find_plugin_info(&plan.plugin_id, oc_host::PluginFormat::Vst3))
-        .ok_or_else(|| format!("VST3 plugin '{}' not found on system", plan.plugin_id))?;
-    let mut instance = oc_host::vst3_instance::Vst3Instance::load_on_main_thread(
+    let info = match &plan.plugin_info {
+        Some(info) => info.clone(),
+        None => oc_host::resolve_plugin_selector(&plan.plugin_id, oc_host::PluginFormat::Vst3)
+            .map_err(|error| error.to_string())?,
+    };
+    let mut instance = oc_host::vst3_instance::Vst3Instance::load_class_on_main_thread(
         std::path::Path::new(&info.path),
+        oc_host::vst3_load_selector(&info),
         plan.sample_rate,
         512,
     )?;
-    let context = oc_host::PluginStateContext::new(
-        oc_host::PluginFormat::Vst3,
-        Some(info.id.as_str()),
-        &plan.preset_name,
-    );
+    let context = oc_host::PluginStateContext::for_plugin(&info, &plan.preset_name);
     oc_engine::render_cache::apply_vst3_preset_state_at(
         &mut instance,
         &plan.preset.params,

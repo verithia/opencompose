@@ -32,7 +32,7 @@ pub use au_guard::{AuForeignError, AuForeignFault, AuForeignFaultKind};
 mod authored_parameters;
 mod bundle;
 pub use authored_parameters::{AuAuthoredParameterKey, AuAuthoredParameterOwner};
-pub(crate) use bundle::collect_au_bundles;
+pub(crate) use bundle::inspect_bundle_inventory;
 pub use bundle::resolve_plugin_metadata;
 
 // Scopes and the one stream format this host negotiates.
@@ -1313,8 +1313,11 @@ impl AuInstance {
                 component,
                 instance: &mut unit,
             })
-        }
-        .map_err(|error| foreign.control_error(error))?;
+        };
+        // Exit handlers run in reverse registration order. The constructor
+        // can register destructors even if it refuses or faults.
+        crate::guard_plugin_teardown();
+        let status = status.map_err(|error| foreign.control_error(error))?;
         if status != 0 || unit.is_null() {
             let error = AuError::os(AuErrorKind::InitFailed, "AudioComponentInstanceNew", status)
                 .for_unit(&name);

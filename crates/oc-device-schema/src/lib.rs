@@ -14,8 +14,10 @@ use serde::Serialize;
 
 pub use dynamic_eq::{
     DYNAMIC_EQ_CENTER_FREQUENCIES, DYNAMIC_EQ_CUT_SLOPES, DYNAMIC_EQ_MAX_WIDTH_OCTAVES,
-    DYNAMIC_EQ_OUTPUT_GAIN_DB_RANGE, DYNAMIC_EQ_Q_RANGE, dynamic_eq_band_code,
-    dynamic_eq_cut_slope_code, dynamic_eq_supports_width,
+    DYNAMIC_EQ_OUTPUT_GAIN_DB_RANGE, DYNAMIC_EQ_Q_RANGE, DynamicEqWidthError, DynamicEqWidthMode,
+    dynamic_eq_band_code, dynamic_eq_cut_slope_code, dynamic_eq_q_audible,
+    dynamic_eq_supports_width, dynamic_eq_width_audible, dynamic_eq_width_mode,
+    validate_dynamic_eq_width,
 };
 
 pub mod allpass;
