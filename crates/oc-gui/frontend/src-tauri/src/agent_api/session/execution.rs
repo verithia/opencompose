@@ -459,11 +459,9 @@ impl Client<'_> {
             .flatten();
         // A clip batch can return to its original text and IDs with a new
         // epoch. The desktop still needs the committed base for its next edit.
-        let refresh_base = edit
-            && !self.host.standalone()
-            && inner.authored.is_some()
-            && current.epoch != version.epoch;
-        let notification = (changed || refresh_base)
+        let refresh_base = edit && inner.authored.is_some() && current.epoch != version.epoch;
+        // Standalone edits never need to materialize a desktop snapshot.
+        let notification = (!self.host.standalone() && (changed || refresh_base))
             .then(|| {
                 super::super::external_project_notification(&inner, first.name(), &owner, &result)
             })

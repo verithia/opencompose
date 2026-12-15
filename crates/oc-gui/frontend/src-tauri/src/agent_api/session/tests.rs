@@ -279,7 +279,7 @@ fn expanded_clip_projection_releases_the_document_and_discards_a_stale_reply() {
 }
 
 #[test]
-fn sixteen_placement_moves_skip_target_walks_and_publish_once() {
+fn standalone_placement_batch_skips_target_walks_and_desktop_snapshots() {
     use crate::agent_tools::clips::WALKS;
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);
@@ -292,7 +292,7 @@ fn sixteen_placement_moves_skip_target_walks_and_publish_once() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(WALKS.get(), 0);
     assert_eq!(reply["revision"], revision + 1);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
     assert_eq!(rig.state().lock_inner().undo.undo_entries().len(), 1);
     assert!(rig.call("targets", "project_get", json!({}))["result"]["targets"].is_array());
     assert_eq!(WALKS.get(), 1);
@@ -351,7 +351,7 @@ fn history_and_archive_failures_are_separate_from_file_publication() {
     assert_eq!(settled["outcome"]["archived"]["state"], "done");
     assert_eq!(rig.send(body), settled);
     assert_eq!(rig.revision(), revision + 1);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
     assert_eq!(rig.host.store.view(&rig.binding.session).unwrap().len(), 1);
 }
 
@@ -561,7 +561,7 @@ fn standalone_owns_history_and_persisted_audio_across_restarts() {
         true
     );
     assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), next);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 3);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
     receipt::FAIL_ACK.set(true);
     let audition = || rig.call("listen", "audition_range", json!({"start":0.0,"end":0.5}));
     let first = audition();
@@ -754,7 +754,7 @@ fn placement_batch_carries_real_epochs_across_a_noop_and_replays_once() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["revision"], rev + 1);
     assert_eq!(rig.send(request), reply);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
     {
         let inner = rig.state().lock_inner();
         assert_eq!(reply["content_epoch"], inner.content_epoch);
@@ -782,7 +782,7 @@ fn placement_batch_carries_real_epochs_across_a_noop_and_replays_once() {
     assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), CLIPS);
     assert_eq!(rig.revision(), rev + 2);
     assert!(rig.state().lock_inner().undo.can_redo());
-    assert_eq!(rig.events.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -844,7 +844,7 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
         assert_eq!(inner.dsl_source, base);
         assert_eq!(inner.undo.undo_entries().len(), 1);
         assert!(inner.transaction.is_none());
-        assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.events.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), base);
     };
     assert_restored();
@@ -875,7 +875,7 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
     assert_eq!(accepted["changed"], false);
     assert_eq!(accepted["revision"], seed["revision"]);
     assert_ne!(accepted["content_epoch"], seed["content_epoch"]);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -953,7 +953,8 @@ fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
 #[test]
 fn batch_rolls_back_failed_edits_and_redo_and_notifies_once_on_success() {
     let dir = tempfile::tempdir().unwrap();
-    let rig = Rig::new(dir.path(), false, None);
+    let mut rig = Rig::new(dir.path(), false, None);
+    rig.as_desktop();
     let source = rig.source();
     let rev = rig.revision();
     let name = |text: &str, revision| json!({"tool":"project_set_name","args":{"name":text,"expected_revision":revision}});
@@ -1132,7 +1133,7 @@ fn lost_loopback_response_has_a_durable_result_and_does_not_replay() {
     let receipt = rig.send(json!({"action":"progress","id":"once"}));
     assert_eq!(rig.send(body), receipt);
     assert_eq!(rig.revision(), rev + 1);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
     assert!(!receipt.to_string().contains(&token));
 }
 
