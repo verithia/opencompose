@@ -17,7 +17,7 @@ use crate::address::{
     ParameterIdentity, PortIndex, RouteScope, SidechainOwner, output_canonical,
 };
 use crate::error::PlaybackGap;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) fn resolve_effect<'a>(
     chain: &'a [Effect],
@@ -423,9 +423,7 @@ fn default_ports(preset: &PresetDefinition) -> (bool, Vec<NativeOutputPort>) {
 fn default_aux_support(source: &PresetSource) -> PortSupport {
     match source {
         PresetSource::Device { kind, .. } => match kind {
-            DeviceKind::Clap | DeviceKind::Vst3 | DeviceKind::Vst2 | DeviceKind::Au => {
-                PortSupport::Ready
-            }
+            DeviceKind::Clap | DeviceKind::Vst3 | DeviceKind::Vst2 => PortSupport::Ready,
             _ => PortSupport::Unsupported(PlaybackGap::OutputSelector),
         },
         PresetSource::Kit { .. } => PortSupport::Unsupported(PlaybackGap::OutputSelector),
@@ -489,7 +487,7 @@ pub enum DetectorReceiver {
         use_id: UseId,
         clip: ClipId,
         instrument: InstrumentId,
-        port: ResolvedPort,
+        port: Arc<ResolvedPort>,
         effect: EffectId,
         slot: usize,
         input: u32,
@@ -499,28 +497,15 @@ pub enum DetectorReceiver {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AutomationReceiver {
-    ClipOutputEffect {
-        use_id: UseId,
-        clip: ClipId,
-        instrument: InstrumentId,
-        port: ResolvedPort,
-        effect: EffectId,
-        slot: usize,
-        parameter: ParameterIdentity,
-        active: bool,
-    },
-    /// Instrument parameter on one resolved output. The port is main in the
-    /// current instrument model and is kept explicit so a future per-output
-    /// instrument parameter cannot silently land on main.
-    ClipParameter {
-        use_id: UseId,
-        clip: ClipId,
-        instrument: InstrumentId,
-        port: ResolvedPort,
-        parameter: ParameterIdentity,
-        active: bool,
-    },
+pub struct AutomationReceiver {
+    pub use_id: UseId,
+    pub clip: ClipId,
+    pub instrument: InstrumentId,
+    pub port: Arc<ResolvedPort>,
+    pub effect: EffectId,
+    pub slot: usize,
+    pub parameter: ParameterIdentity,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -576,6 +561,10 @@ impl<'a> OutputLookup<'a> {
             catalog,
             caps,
         }
+    }
+
+    pub(super) fn catalog(&self) -> &PortCatalog {
+        self.catalog
     }
 
     fn clip(&self, name: &str) -> Option<&'a ClipDefinition> {
@@ -729,13 +718,15 @@ impl<'a> OutputLookup<'a> {
                     support = PortSupport::Unsupported(PlaybackGap::SendRouteLayout);
                 }
                 let uses = self.uses_for(definition, part.id, request.scope, request.expansion)?;
+                // Placement fan-out shares selector text and native facts.
+                let port = Arc::new(selected.port.clone());
                 Ok(uses
                     .into_iter()
                     .map(|entry| DetectorReceiver::Clip {
                         use_id: entry.id,
                         clip: definition.id,
                         instrument: part.id,
-                        port: selected.port.clone(),
+                        port: Arc::clone(&port),
                         effect: effect.id,
                         slot,
                         input: request.input,
@@ -793,13 +784,14 @@ impl<'a> OutputLookup<'a> {
             .ok_or(RouteIssue::UnknownRoute)?;
         let (slot, effect) = resolve_effect(chain, effect).ok_or(RouteIssue::UnknownRoute)?;
         let uses = self.uses_for(definition, part.id, None, expansion)?;
+        let port = Arc::new(selected.port.clone());
         Ok(uses
             .into_iter()
-            .map(|entry| AutomationReceiver::ClipOutputEffect {
+            .map(|entry| AutomationReceiver {
                 use_id: entry.id,
                 clip: definition.id,
                 instrument: part.id,
-                port: selected.port.clone(),
+                port: Arc::clone(&port),
                 effect: effect.id,
                 slot,
                 parameter: parameter.clone(),

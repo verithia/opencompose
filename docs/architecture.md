@@ -49,6 +49,15 @@ instrument can feed several output channels. Keep its source job separate
 from the work on each output so that advancing the instrument once produces
 all the outputs for that block.
 
+Numbered hosted outputs map to the source's flat stereo pairs. Offline render
+checks the requested pairs against the loaded instrument. Streaming playback
+warns when a requested pair is outside the loaded source's capacity. Named
+ports require a native inventory with display names at score preparation. The
+desktop and CLI currently obtain channel and pair counts from instantiated
+sources. These inventories do not expose display names to authored lowering.
+Hosted parameter lanes require receiver identity and value-domain facts, including
+the value to restore when a lane ends.
+
 ## 4. Mix through the graph
 
 ### Signal order

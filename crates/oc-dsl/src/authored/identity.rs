@@ -187,11 +187,11 @@ impl IdMap {
             self.placement(old, new)?;
         }
         let old_named: HashMap<_, _> = old_placements
-            .filter(|p| !self.anchor.is_some_and(|(old, _)| p.id.0 == old))
+            .filter(|p| self.anchor.is_none_or(|(old, _)| p.id.0 != old))
             .filter_map(|p| p.name.as_deref().map(|name| (name, p)))
             .collect();
         for new in new.tracks.iter().flat_map(|row| &row.placements) {
-            if !self.anchor.is_some_and(|(_, parsed)| new.id.0 == parsed)
+            if self.anchor.is_none_or(|(_, parsed)| new.id.0 != parsed)
                 && let Some(old) = new.name.as_deref().and_then(|name| old_named.get(name))
             {
                 self.placement(old, new)?;
@@ -208,12 +208,12 @@ impl IdMap {
             let first: Vec<_> = old
                 .placements
                 .iter()
-                .filter(|p| p.name.is_none() && !self.anchor.is_some_and(|(old, _)| p.id.0 == old))
+                .filter(|p| p.name.is_none() && self.anchor.is_none_or(|(old, _)| p.id.0 != old))
                 .collect();
             let second: Vec<_> = new
                 .placements
                 .iter()
-                .filter(|p| p.name.is_none() && !self.anchor.is_some_and(|(_, new)| p.id.0 == new))
+                .filter(|p| p.name.is_none() && self.anchor.is_none_or(|(_, new)| p.id.0 != new))
                 .collect();
             let mut matched = Matches::new(&first, &second);
             matched.handles(|p| match &p.content {
@@ -406,12 +406,12 @@ fn named_pairs<'a, T>(
     });
     let old: HashMap<_, _> = old
         .iter()
-        .filter(|item| !anchored.is_some_and(|(old, _)| id(item) == id(old)))
+        .filter(|item| anchored.is_none_or(|(old, _)| id(item) != id(old)))
         .map(|item| (name(item), item))
         .collect();
     anchored.into_iter().chain(
         new.iter()
-            .filter(move |item| !anchored.is_some_and(|(_, new)| id(item) == id(new)))
+            .filter(move |item| anchored.is_none_or(|(_, new)| id(item) != id(new)))
             .filter_map(move |item| old.get(name(item)).map(|&old| (old, item))),
     )
 }

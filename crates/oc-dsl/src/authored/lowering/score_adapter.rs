@@ -71,11 +71,13 @@ impl Project {
         if !plan.instances.is_empty() && self.clock.swing.is_some_and(|s| s != 50.0) {
             return Err(gap("swing", PlaybackGap::PlacementProcessing));
         }
-        if let Some(s) = self.controls.sources.first() {
-            return Err(gap(&s.name, PlaybackGap::ClipControlTap));
-        }
-        if let Some(l) = self.controls.links.first() {
-            return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
+        if purpose != ScorePurpose::Midi {
+            if let Some(s) = self.controls.sources.first() {
+                return Err(gap(&s.name, PlaybackGap::ClipControlTap));
+            }
+            if let Some(l) = self.controls.links.first() {
+                return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
+            }
         }
         // A pass may end in rests or contain no notes after a slip. Its
         // authored end still counts towards the arrangement's written length.
@@ -94,11 +96,12 @@ impl Project {
             }
             let p = occurrence.placement;
             let f = &p.fades;
-            if f.fade_in.is_some()
-                || f.fade_out.is_some()
-                || f.crossfade.is_some()
-                || p.trim.is_some()
-                || p.stereo_offset.is_some()
+            if purpose != ScorePurpose::Midi
+                && (f.fade_in.is_some()
+                    || f.fade_out.is_some()
+                    || f.crossfade.is_some()
+                    || p.trim.is_some()
+                    || p.stereo_offset.is_some())
             {
                 return Err(gap(&occurrence.clip.name, PlaybackGap::PlacementProcessing));
             }
@@ -108,7 +111,7 @@ impl Project {
             let key = instance.name.as_str();
             output
                 .presets
-                .push(preset(key, instance.preset, &mut plan.budget)?);
+                .push(preset(key, instance.preset, purpose, &mut plan.budget)?);
             let windows = passes
                 .get(&(instance.clip.id, instance.id.placement))
                 .ok_or(LowerError::InvalidProject)?;
@@ -140,27 +143,32 @@ impl Project {
             }
             output.tracks.push(source);
         }
-        let samples = media::samples(&plan, &mut output, contributions.as_deref_mut())?;
         let catalog = routing::PortCatalog::new(self, capabilities);
         let lookup = routing::OutputLookup::new(self, &catalog, capabilities);
-        let nodes = mixer::project(
-            self,
-            &mut plan,
-            &catalog,
-            &lookup,
-            &mut output,
-            &samples,
-            purpose,
-            contributions,
-        )?;
+        let nodes = if purpose == ScorePurpose::Midi {
+            mixer::Nodes::default()
+        } else {
+            let samples = media::samples(&plan, &mut output, contributions.as_deref_mut())?;
+            mixer::project(
+                self,
+                &mut plan,
+                &lookup,
+                &mut output,
+                &samples,
+                purpose,
+                contributions,
+            )?
+        };
         lanes::project(
             self,
             &mut plan,
             &mut output,
-            &nodes,
-            &catalog,
-            &lookup,
-            capabilities,
+            lanes::Projection {
+                nodes: &nodes,
+                lookup: &lookup,
+                capabilities,
+                purpose,
+            },
         )?;
         for (i, instance) in plan.instances.values().enumerate() {
             let track = &output.tracks[i];
@@ -171,7 +179,7 @@ impl Project {
                     .iter()
                     .any(|e| matches!(e.kind, EventKind::Controller(_)))
             {
-                return Err(gap(&instance.label(), PlaybackGap::ControllerEvent));
+                return Err(gap(instance.label(), PlaybackGap::ControllerEvent));
             }
             ownership::check(track, &output.presets[i], instance, mpe)?;
         }
@@ -239,9 +247,43 @@ fn device_params(
         .collect()
 }
 
-fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score::PresetDef> {
+fn preset(
+    key: &str,
+    p: &PresetDefinition,
+    purpose: ScorePurpose,
+    budget: &mut Budget,
+) -> Result<score::PresetDef> {
     // Preset, track, reference and phrase each retain the instance key.
     budget.payload(key.len() * 4)?;
+    if purpose == ScorePurpose::Midi {
+        let (source, plugin, program) = match &p.source {
+            PresetSource::Device {
+                kind,
+                plugin,
+                program,
+                ..
+            } => {
+                budget.payload(plugin.as_ref().map_or(0, String::len))?;
+                (Some(kind.token().into()), plugin.clone(), *program)
+            }
+            PresetSource::Kit { .. } => (None, None, None),
+        };
+        return Ok(score::PresetDef {
+            name: key.into(),
+            source,
+            plugin,
+            program,
+            bend_range: p.bend_range,
+            patch: None,
+            file: None,
+            root_note: None,
+            params: vec![],
+            effects: vec![],
+            extends: None,
+            create_from: None,
+            state: None,
+        });
+    }
     if let Some(state) = &p.state {
         budget.payload(state.len())?;
     }
@@ -328,7 +370,7 @@ fn track(
                 (std::borrow::Cow::Owned(notes), performance)
             }
             EventKind::Controller(_) => continue,
-            _ => return Err(gap(&instance.label(), PlaybackGap::ClipSource)),
+            _ => return Err(gap(instance.label(), PlaybackGap::ClipSource)),
         };
         budget.charge(pitches.len())?;
         let off = scheduled.end.ok_or(LowerError::InvalidProject)?;
@@ -338,7 +380,7 @@ fn track(
         let exact_start =
             controlled && scheduled.start.to_f64() + duration.to_f64() != off.to_f64();
         let available = scheduled.window_end.checked_sub(scheduled.start)?.to_f64();
-        let unsupported = || gap(&instance.label(), PlaybackGap::ClipExpression);
+        let unsupported = || gap(instance.label(), PlaybackGap::ClipExpression);
         if !performance.expression.is_empty() {
             return Err(unsupported());
         }

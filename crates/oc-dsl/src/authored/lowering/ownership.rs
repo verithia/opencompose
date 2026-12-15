@@ -45,7 +45,7 @@ pub(super) fn check(
     instance: &Instance,
     mpe: Option<score::MpeConfig>,
 ) -> Result<()> {
-    let fail = |form| gap(&instance.label(), form);
+    let fail = |form| gap(instance.label(), form);
     let lane = track
         .automation()
         .find(|lane| is_pitch_bend_lane(&lane.param));

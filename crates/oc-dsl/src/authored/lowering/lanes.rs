@@ -139,7 +139,7 @@ impl Targets<'_> {
                 .map_err(|_| bad())?
                 .into_iter()
                 .filter_map(|receiver| match receiver {
-                    routing::AutomationReceiver::ClipOutputEffect {
+                    routing::AutomationReceiver {
                         use_id:
                             routing::UseId::Placement {
                                 placement,
@@ -154,7 +154,7 @@ impl Targets<'_> {
                             placement,
                             instrument,
                         },
-                        port.id,
+                        port.id.clone(),
                         slot,
                     )),
                     _ => None,
@@ -371,15 +371,25 @@ fn prepare(
     })
 }
 
+pub(super) struct Projection<'a> {
+    pub nodes: &'a mixer::Nodes,
+    pub lookup: &'a routing::OutputLookup<'a>,
+    pub capabilities: &'a validation::Capabilities,
+    pub purpose: ScorePurpose,
+}
+
 pub(super) fn project(
     input: &Project,
     plan: &mut Schedule,
     output: &mut score::Project,
-    nodes: &mixer::Nodes,
-    catalog: &routing::PortCatalog,
-    lookup: &routing::OutputLookup,
-    capabilities: &validation::Capabilities,
+    options: Projection<'_>,
 ) -> Result<()> {
+    let Projection {
+        nodes,
+        lookup,
+        capabilities,
+        purpose,
+    } = options;
     let local = input
         .definitions()
         .filter_map(|c| match &c.content {
@@ -395,7 +405,7 @@ pub(super) fn project(
     let mut targets = Targets {
         tracks: BTreeMap::new(),
         nodes,
-        catalog,
+        catalog: lookup.catalog(),
         lookup,
         presets: input
             .presets
@@ -444,6 +454,12 @@ pub(super) fn project(
         let ClipContent::Automation(c) = &pass.clip.content else {
             continue;
         };
+        if purpose == ScorePurpose::Midi && !c.target.parameter_identity().is_some_and(|parameter| {
+            matches!(parameter, ParameterIdentity::SchemaPath(path) if is_pitch_bend_lane(&path.joined()))
+                && matches!(c.target, Address::ClipParameter { .. } | Address::PresetParameter { .. })
+        }) {
+            continue;
+        }
         if c.lfo.is_some() && pass.index != 0 {
             continue;
         }

@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 pub enum ScorePurpose {
     Playback,
     FullPerformance,
+    /// Schedule MIDI receivers without preparing audio routes or resources.
+    Midi,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -136,26 +138,9 @@ impl<'a> Schedule<'a> {
         self.instances.get(self.names.get(name)?)
     }
 
-    pub fn instance_by_name_mut(&mut self, name: &str) -> Option<&mut Instance<'a>> {
-        let id = *self.names.get(name)?;
-        self.instances.get_mut(&id)
-    }
-
     /// Identity behind a score track name.
     pub fn performance_id(&self, name: &str) -> Option<PerformanceId> {
         self.names.get(name).copied()
-    }
-
-    /// The one performance of a definition when it has exactly one active
-    /// placement. Used by operations that still address the authored
-    /// definition rather than a placement.
-    pub fn unique_performance(&self, clip: &str, instrument: &str) -> Option<&Instance<'a>> {
-        let mut found = self
-            .instances
-            .values()
-            .filter(|i| i.clip.name == clip && i.instrument.name == instrument);
-        let first = found.next()?;
-        found.next().is_none().then_some(first)
     }
 }
 

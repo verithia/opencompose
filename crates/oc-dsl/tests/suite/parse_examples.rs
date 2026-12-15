@@ -321,7 +321,7 @@ fn muted_passing_note_and_exclusive_brass_end_are_independent() {
     let plan = project.schedule().unwrap();
     let passing = events_by_key(&plan, bass);
     assert_eq!(passing.len(), 1);
-    assert_eq!(pitches(&passing[0]), [39]);
+    assert_eq!(pitches(passing[0]), [39]);
     assert_eq!((passing[0].start, passing[0].end), (q(90), Some(q(91))));
     assert_eq!(events_by_key(&plan, brass).len(), hits.len());
 

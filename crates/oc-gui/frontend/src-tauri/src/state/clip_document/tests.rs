@@ -29,6 +29,42 @@ fn edit() -> UndoEdit {
 }
 
 #[test]
+fn raw_clip_source_refuses_a_rebound_automation_target_before_publication() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let source = SONG
+        .replace("@clip line", "  effects:\n    - gain: factor=0.5\n    - gain: factor=0.8\n@clip line")
+        .replace("@track row", "@clip ride | automation: clip(line).voice.out(main).fx1.factor, hold\n  @0 0.5\n  @1 0.5\n@track row")
+        + "  clip: ride [0 - 1]\n";
+    let baseline =
+        Candidate::parse_edit(source.clone(), &inner.authored.as_ref().unwrap().project).unwrap();
+    let revision = inner.revision;
+    inner.commit_clip(baseline, edit(), revision, None).unwrap();
+    let document = inner.authored.as_ref().unwrap().project.clone();
+    let stamp = (
+        inner.revision,
+        inner.content_epoch,
+        inner.undo.applied_level(),
+    );
+    let rebound = source.replace(
+        "factor=0.5\n    - gain: factor=0.8",
+        "factor=0.8\n    - gain: factor=0.5",
+    );
+    let err = Candidate::parse_edit(rebound, &document).err().unwrap();
+    assert_eq!(err.code, "authored.identity");
+    assert_eq!(
+        (
+            inner.revision,
+            inner.content_epoch,
+            inner.undo.applied_level()
+        ),
+        stamp
+    );
+    assert_eq!(inner.dsl_source, source);
+    assert_eq!(inner.authored.as_ref().unwrap().project, document);
+}
+
+#[test]
 fn authored_snapshot_duration_tracks_timed_loops_and_empty_arrangements() {
     let (_dir, state) = opened();
     let mut inner = state.lock_inner();

@@ -98,6 +98,15 @@ impl<'a> Context<'a> {
                 None => Ok(crate::address::output_canonical(selector)),
             })
             .map_err(|_| bad())?;
+        if let Address::ClipOutputEffect {
+            clip, instrument, ..
+        } = a
+        {
+            let entry = self.entries.get(&(clip, instrument)).ok_or_else(bad)?;
+            if !self.mixes.contains_key(&(entry.id, target.output.clone())) {
+                return Err(bad());
+            }
+        }
         let mut rule = ValueRule::target(a);
         let mut device = preset.map(|p| Device::Preset(p.id));
         if let Some(selector) = a.effect_selector() {

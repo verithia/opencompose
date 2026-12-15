@@ -36,7 +36,7 @@ pub(super) fn project(
     budget: &mut Budget,
     mpe: Option<score::MpeConfig>,
 ) -> Result<Vec<score::ControllerEvent>> {
-    let unsupported = || gap(&instance.label(), PlaybackGap::ControllerEvent);
+    let unsupported = || gap(instance.label(), PlaybackGap::ControllerEvent);
     instance.sustain_receiver().ok_or_else(unsupported)?;
     if mpe.is_some_and(|m| m.enabled()) {
         return Err(unsupported());

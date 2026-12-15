@@ -144,6 +144,33 @@ fn overlapping_placements_match_separate_instrument_instances() {
 
 #[cfg(feature = "plugin-host")]
 #[test]
+fn overlapping_pedals_keep_the_other_placement_audible_after_release() {
+    let clip = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    @0 cc64 127\n    @0 A4 q";
+    let render_rows = |rows| {
+        let document = authored::parse(&format!("{clip}\n@track row\n{rows}")).unwrap();
+        render(&document.lower().unwrap())
+    };
+    let together = render_rows("  clip: a [0 - 2]\n  clip: a [1 - 3]");
+    let second = render_rows("  clip: a [1 - 3]");
+    // The note has already ended in both performances. The second pedal
+    // retains its note after the first placement releases and its tail clears.
+    let surviving = 126_000..138_000;
+    assert!(
+        together[surviving.clone()]
+            .iter()
+            .any(|value| value.abs() > 0.001)
+    );
+    assert_eq!(together[surviving.clone()], second[surviving]);
+    // Following the last pedal release, the surviving placement has its own tail.
+    assert!(
+        together[144_000..144_128]
+            .iter()
+            .any(|value| value.abs() > 0.001)
+    );
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
 fn slipped_partial_loop_matches_score_audio_bit_for_bit() {
     let score = lower(
         "@clip a\n  - x | preset: p\n    @2 A4 w\n@track row\n  clip: a [0 - 4], offset: 4q, loop: 5q",

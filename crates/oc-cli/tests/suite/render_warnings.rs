@@ -218,30 +218,46 @@ fn stem_export_escapes_encoder_paths_and_preserves_the_three_mix_contributors() 
     let mix = samples(&root.join(OUTPUT));
     assert_eq!(mix, samples(&stems.join("trio-mix.wav")));
     let mut sum = vec![0.0; mix.len()];
+    let score = oc_dsl::authored::parse(TRIO).unwrap().lower().unwrap();
+    let bass = &score.tracks[0].name;
+    let pad = &score.tracks[1].name;
+    let pluck = &score.tracks[2].name;
     for (name, role, output, contributes, file) in [
         (
-            "clip.a.bass",
+            bass.as_str(),
             "track",
             "\x1fstage.0",
             false,
-            "trio-clip-a-bass.wav",
+            format!("trio-{}.wav", bass.replace(['.', '@'], "-")),
         ),
         (
-            "clip.b.pad",
+            pad.as_str(),
             "track",
             "\x1fstage.1",
             false,
-            "trio-clip-b-pad.wav",
+            format!("trio-{}.wav", pad.replace(['.', '@'], "-")),
         ),
         (
-            "clip.c.pluck",
+            pluck.as_str(),
             "track",
             "master",
             true,
-            "trio-clip-c-pluck.wav",
+            format!("trio-{}.wav", pluck.replace(['.', '@'], "-")),
         ),
-        ("\x1fstage.0", "bus", "master", true, "trio-bus-stage-0.wav"),
-        ("\x1fstage.1", "bus", "master", true, "trio-bus-stage-1.wav"),
+        (
+            "\x1fstage.0",
+            "bus",
+            "master",
+            true,
+            "trio-bus-stage-0.wav".into(),
+        ),
+        (
+            "\x1fstage.1",
+            "bus",
+            "master",
+            true,
+            "trio-bus-stage-1.wav".into(),
+        ),
     ] {
         let entry = entries.iter().find(|s| s["name"] == name).unwrap();
         assert_eq!(entry["role"], role);

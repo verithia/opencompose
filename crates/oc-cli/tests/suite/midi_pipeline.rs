@@ -840,3 +840,42 @@ fn per_note_export_checks_only_selected_sounding_placements() {
     .unwrap();
     assert!(export(&[]).status.success());
 }
+
+#[test]
+fn midi_export_does_not_consult_named_audio_output_eligibility() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("named-output.ocp");
+    let out = temp.path().join("score.mid");
+    std::fs::write(
+        &source,
+        r#"@preset p | source: vst3, plugin: "uninstalled"
+@clip c
+  - i | preset: p
+    C4 q
+  - i.Snare
+@track t
+  clip: c [0 - 1]"#,
+    )
+    .unwrap();
+    let result = run(&["midi", "export", path(&source), "--out", path(&out)]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = std::fs::read(out).unwrap();
+    let parsed = Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        parsed
+            .tracks
+            .iter()
+            .flatten()
+            .filter(|event| matches!(
+                event.kind,
+                TrackEventKind::Midi { message: MidiMessage::NoteOn { key, vel }, .. }
+                if key.as_int() == 60 && vel.as_int() > 0
+            ))
+            .count(),
+        1
+    );
+}

@@ -222,7 +222,7 @@ fn scoped_detector_targets_one_placement_and_its_resolved_port() {
         ..
     } = &receivers[0]
     else {
-        panic!()
+        panic!("expected a clip detector");
     };
     assert_eq!(
         *use_id,
@@ -250,10 +250,10 @@ fn scoped_detector_targets_one_placement_and_its_resolved_port() {
     let placements = receivers
         .iter()
         .filter_map(|receiver| match receiver {
-            DetectorReceiver::Clip { use_id, .. } => match use_id {
-                UseId::Placement { placement, .. } => Some(*placement),
-                _ => None,
-            },
+            DetectorReceiver::Clip {
+                use_id: UseId::Placement { placement, .. },
+                ..
+            } => Some(*placement),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -316,15 +316,12 @@ fn automation_on_a_named_auxiliary_output_binds_to_that_ports_chain() {
         .clip_output_effect_receivers(target, ReceiverExpansion::Structural)
         .unwrap();
     assert_eq!(receivers.len(), 1);
-    let AutomationReceiver::ClipOutputEffect {
+    let AutomationReceiver {
         use_id,
         port: named_port,
         effect: named_effect,
         ..
-    } = &receivers[0]
-    else {
-        panic!()
-    };
+    } = &receivers[0];
     assert_eq!(*use_id, UseId::Definition { clip, instrument });
     assert_eq!(named_port.id, PortId::Number(2));
     assert_eq!(*named_effect, expected_effect);
@@ -337,14 +334,11 @@ fn automation_on_a_named_auxiliary_output_binds_to_that_ports_chain() {
         .clip_output_effect_receivers(&numeric_target, ReceiverExpansion::Structural)
         .unwrap();
     assert_eq!(numeric.len(), 1);
-    let AutomationReceiver::ClipOutputEffect {
+    let AutomationReceiver {
         port: numeric_port,
         effect: numeric_effect,
         ..
-    } = &numeric[0]
-    else {
-        panic!()
-    };
+    } = &numeric[0];
     // Both spellings select port 2 and the same insert effect.
     assert_eq!(numeric_port.id, named_port.id);
     assert_eq!(*numeric_effect, *named_effect);

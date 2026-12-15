@@ -5,8 +5,7 @@ use super::*;
 use crate::{address::RouteEntry, ast::ParamValue};
 use contributions::{Edge, EdgeId, Link, MixOwner, Receiver, Routing, Stage, Target};
 use routing::{
-    DetectorReceiver, DetectorRequest, OutputLookup, PortCatalog, PortId, PortSupport,
-    ReceiverExpansion, UseId,
+    DetectorReceiver, DetectorRequest, OutputLookup, PortId, PortSupport, ReceiverExpansion, UseId,
 };
 use score_adapter::params;
 
@@ -295,7 +294,7 @@ impl Mixer<'_, '_, '_> {
                                             placement,
                                             instrument,
                                         },
-                                        port.id,
+                                        port.id.clone(),
                                     );
                                     let index =
                                         *self.nodes.inserts.get(&owner).ok_or_else(|| {
@@ -427,13 +426,13 @@ fn has_destination(mix: &OutputMix) -> bool {
 pub(super) fn project(
     input: &Project,
     plan: &mut Schedule,
-    catalog: &PortCatalog,
     lookup: &OutputLookup,
     output: &mut score::Project,
     samples: &BTreeMap<String, &OutputMix>,
     purpose: ScorePurpose,
     contributions: Option<&mut ContributionMap>,
 ) -> Result<Nodes> {
+    let catalog = lookup.catalog();
     let mut mixer = Mixer {
         contributions,
         lookup,

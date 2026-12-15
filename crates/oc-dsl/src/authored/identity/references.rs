@@ -1,8 +1,8 @@
 //! Check unchanged selectors against the remapped identities of their receivers.
 use super::*;
 use routing::{
-    DetectorReceiver, DetectorRequest, OutputLookup, PortCatalog, ReceiverExpansion, UseId,
-    resolve_effect,
+    AutomationReceiver, DetectorReceiver, DetectorRequest, OutputLookup, PortCatalog,
+    ReceiverExpansion, UseId, resolve_effect,
 };
 use std::collections::HashSet;
 
@@ -79,12 +79,14 @@ impl<'a> Index<'a> {
             Address::PresetOutputEffect { preset, output, .. } => {
                 self.chain(self.presets.get(preset.as_str())?, output)?
             }
-            Address::ClipOutputEffect {
-                clip,
-                instrument,
-                output,
-                ..
-            } => self.chain(self.instrument(clip, instrument)?.2, output)?,
+            Address::ClipOutputEffect { .. } => {
+                let receivers = self
+                    .lookup
+                    .clip_output_effect_receivers(address, ReceiverExpansion::Structural)
+                    .ok()?;
+                let AutomationReceiver { effect, .. } = receivers.first()?;
+                return Some(Target::Effect(*effect));
+            }
             Address::BusEffect { bus, .. } => &self.buses.get(bus.as_str())?.effects,
             Address::MasterEffect { .. } => &self.project.master.as_ref()?.effects,
             Address::ClipMix {

@@ -226,38 +226,35 @@ impl<'a> Context<'a> {
         {
             r.charge(count, site)?;
         }
-        match &p.source {
-            PresetSource::Kit { pads, layers, .. } => {
-                let mut notes = HashMap::new();
-                let lines = r.line(p.id.0).map_or(&[][..], |l| l.children.as_slice());
-                let mut rows = lines.iter().filter(|l| l.text.starts_with("pad "));
-                for pad in pads {
-                    let at = site.at(rows.next().map(|l| l.span));
-                    match notes.entry(pad.name.as_str()) {
-                        std::collections::hash_map::Entry::Vacant(slot) => {
-                            slot.insert(&pad.note);
-                        }
-                        std::collections::hash_map::Entry::Occupied(_) => {
-                            r.issue(
-                                at,
-                                F::DuplicateName {
-                                    namespace: "pad",
-                                    name: pad.name.clone(),
-                                },
-                            )?;
-                        }
+        if let PresetSource::Kit { pads, layers, .. } = &p.source {
+            let mut notes = HashMap::new();
+            let lines = r.line(p.id.0).map_or(&[][..], |l| l.children.as_slice());
+            let mut rows = lines.iter().filter(|l| l.text.starts_with("pad "));
+            for pad in pads {
+                let at = site.at(rows.next().map(|l| l.span));
+                match notes.entry(pad.name.as_str()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(&pad.note);
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        r.issue(
+                            at,
+                            F::DuplicateName {
+                                namespace: "pad",
+                                name: pad.name.clone(),
+                            },
+                        )?;
                     }
                 }
-                let mut rows = lines.iter().filter(|l| l.text.starts_with("layer "));
-                for layer in layers {
-                    let span = rows.next().map(|l| l.span);
-                    if !notes.contains_key(layer.pad.as_str()) {
-                        unknown_pad(p, pads, &layer.pad, site.at(span), r)?;
-                    }
-                }
-                self.pad_notes.insert(p.id, notes);
             }
-            _ => {}
+            let mut rows = lines.iter().filter(|l| l.text.starts_with("layer "));
+            for layer in layers {
+                let span = rows.next().map(|l| l.span);
+                if !notes.contains_key(layer.pad.as_str()) {
+                    unknown_pad(p, pads, &layer.pad, site.at(span), r)?;
+                }
+            }
+            self.pad_notes.insert(p.id, notes);
         }
         self.assignments(
             Device::Preset(p.id),
