@@ -1,7 +1,7 @@
 //! Bound the Intel worker's initialization and state restore before audio IPC.
 
 use super::*;
-use crate::scanner::{BundleIdentity, bundle_identity};
+use crate::scanner::BundleIdentity;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -108,14 +108,14 @@ pub(super) struct SetupKey {
 }
 
 impl SetupKey {
-    pub(super) fn new(plugin: &Path, helper: &Path, header: &[u8], state: &[u8]) -> Self {
+    pub(super) fn new(plugin: BundleIdentity, helper: &Path, header: &[u8], state: &[u8]) -> Self {
         let mut digest = Sha256::new();
         digest.update(header.len().to_le_bytes());
         digest.update(header);
         digest.update(state);
         Self {
-            plugin: bundle_identity(plugin),
-            helper: bundle_identity(helper),
+            plugin,
+            helper: BundleIdentity::from_executable(helper),
             payload: digest.finalize().into(),
         }
     }
@@ -214,12 +214,13 @@ pub(super) fn allow_retry() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{PluginFormat, scanner::bundle_identity};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn key(state: &[u8]) -> SetupKey {
         SetupKey::new(
-            Path::new("fixture.vst"),
+            bundle_identity(Path::new("fixture.vst"), PluginFormat::Vst2),
             Path::new("helper"),
             b"init",
             state,
@@ -317,7 +318,12 @@ mod tests {
                 vst3: None,
             })
             .unwrap();
-            let key = SetupKey::new(&binary, &helper, &header, state);
+            let key = SetupKey::new(
+                bundle_identity(&binary, PluginFormat::Vst2),
+                &helper,
+                &header,
+                state,
+            );
             admission.run(key, || {
                 let mut command = Command::new("/usr/bin/arch");
                 command
@@ -434,7 +440,14 @@ mod tests {
         let helper = root.join("helper");
         std::fs::write(&plugin, b"original").unwrap();
         std::fs::write(&helper, b"original").unwrap();
-        let key = || SetupKey::new(&plugin, &helper, b"init", b"same-state");
+        let key = || {
+            SetupKey::new(
+                bundle_identity(&plugin, PluginFormat::Vst2),
+                &helper,
+                b"init",
+                b"same-state",
+            )
+        };
         let admission = SetupAdmission::new(RETRY_DELAY);
         let _ = admission.run(key(), || Err::<(), _>(timeout()));
         std::fs::write(&plugin, b"new plugin build").unwrap();

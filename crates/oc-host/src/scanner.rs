@@ -246,20 +246,31 @@ fn quarantines(receipt: &PluginScanReceipt, now_unix: u64) -> bool {
     };
     status_quarantines
         && receipt.runtime == ScanRuntime::for_bundle(Path::new(&receipt.path), receipt.format)
-        && receipt.binary.as_ref() == Some(&bundle_identity(Path::new(&receipt.path)))
+        && receipt.binary.as_ref()
+            == Some(&bundle_identity(Path::new(&receipt.path), receipt.format))
 }
 
-pub(super) fn bundle_identity(bundle: &Path) -> BundleIdentity {
-    let binary = super::bundle::binary_path(bundle).unwrap_or_else(|| bundle.to_path_buf());
-    let stamp = crate::plugin_identity::open_executable(&binary)
-        .and_then(|file| FileStamp::read(&file).ok());
-    BundleIdentity {
-        path: binary.to_string_lossy().into_owned(),
-        modified_nanos: stamp
-            .and_then(|stamp| stamp.modified.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos() as u64),
-        bytes: stamp.map_or(0, |stamp| stamp.length),
-        stamp,
+pub(super) fn bundle_identity(bundle: &Path, format: PluginFormat) -> BundleIdentity {
+    let binary = match format {
+        PluginFormat::Vst2 => crate::vst2::resolve_executable(bundle).ok(),
+        PluginFormat::Clap => crate::clap_module::resolve_executable(bundle).ok(),
+        _ => crate::bundle::binary_path(bundle),
+    };
+    BundleIdentity::from_executable(binary.as_deref().unwrap_or(bundle))
+}
+
+impl BundleIdentity {
+    pub(crate) fn from_executable(path: &Path) -> Self {
+        let stamp = crate::plugin_identity::open_executable(path)
+            .and_then(|file| FileStamp::read(&file).ok());
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            modified_nanos: stamp
+                .and_then(|stamp| stamp.modified.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos() as u64),
+            bytes: stamp.map_or(0, |stamp| stamp.length),
+            stamp,
+        }
     }
 }
 
@@ -483,7 +494,9 @@ fn reusable_receipt<'a>(
         && receipt.schema == RECEIPT_SCHEMA
         && receipt.host_version.as_deref() == Some(receipt_version(format))
         && receipt.runtime == ScanRuntime::for_bundle(Path::new(path), format)
-        && receipt.binary.as_ref() == Some(&bundle_identity(Path::new(path))))
+        && receipt.binary.as_ref().is_some_and(|binary| {
+            binary.stamp.is_some() && *binary == bundle_identity(Path::new(path), format)
+        }))
     .then_some(receipt)
 }
 
@@ -672,14 +685,7 @@ pub(super) fn resolve_plugin_isolated(
 /// installation, including siblings that may share its legacy name.
 pub(super) fn verified_vst3_bundle_classes(info: &PluginInfo) -> Vec<PluginInfo> {
     let receipts = load_receipts();
-    let Some(receipt) =
-        reusable_receipt(&receipts, &info.path, PluginFormat::Vst3).filter(|receipt| {
-            receipt
-                .binary
-                .as_ref()
-                .is_some_and(|binary| binary.stamp.is_some())
-        })
-    else {
+    let Some(receipt) = reusable_receipt(&receipts, &info.path, PluginFormat::Vst3) else {
         return Vec::new();
     };
     if !receipt
@@ -811,7 +817,7 @@ fn new_receipt(path: &Path, format: PluginFormat) -> PluginScanReceipt {
         duration_ms: 0,
         exit_code: None,
         error: None,
-        binary: Some(bundle_identity(path)),
+        binary: Some(bundle_identity(path, format)),
         host_version: Some(receipt_version(format).to_string()),
         runtime: ScanRuntime::Native,
         plugins: Vec::new(),
@@ -1399,7 +1405,8 @@ fn merge_receipts_with_limit(
                 old.path == receipt.path
                     && old.format == receipt.format
                     && old.binary != receipt.binary
-            }) || receipt.binary.as_ref() == Some(&bundle_identity(Path::new(&receipt.path)))
+            }) || receipt.binary.as_ref()
+                == Some(&bundle_identity(Path::new(&receipt.path), receipt.format))
         })
         .collect();
     receipts.retain(|old| {
@@ -1783,11 +1790,38 @@ mod tests {
             .set_modified(metadata.modified().unwrap())
             .unwrap();
         temporary.persist(&binary).unwrap();
-        let current = bundle_identity(&fixture.bundle);
+        let current = bundle_identity(&fixture.bundle, PluginFormat::Vst3);
         let previous = receipt.binary.as_ref().unwrap();
         assert_eq!(current.modified_nanos, previous.modified_nanos);
         assert_eq!(current.bytes, previous.bytes);
         assert!(reusable_receipt(&[receipt], &bundle, PluginFormat::Vst3).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn receipt_tracks_the_actual_executable_of_a_renamed_vst2_bundle() {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("Renamed.vst");
+        let binary = bundle.join("Contents/MacOS/Original");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"first").unwrap();
+        let path = bundle.to_str().unwrap();
+        let format = PluginFormat::Vst2;
+        let receipt = passed_receipt(path, format, Vec::new());
+        assert_eq!(
+            receipt.binary.as_ref().unwrap().path,
+            binary.to_str().unwrap()
+        );
+        assert!(reusable_receipt(std::slice::from_ref(&receipt), path, format).is_some());
+        let modified = fs::metadata(&binary).unwrap().modified().unwrap();
+        fs::rename(&bundle, directory.path().join("previous.vst")).unwrap();
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"other").unwrap();
+        fs::File::open(&binary)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(reusable_receipt(&[receipt], path, format).is_none());
     }
 
     #[test]
