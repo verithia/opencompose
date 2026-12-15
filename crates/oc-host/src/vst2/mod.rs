@@ -293,14 +293,14 @@ impl HostContext {
             ..abi::VstTimeInfo::default()
         };
         if let Some(transport) = transport {
-            let (numerator, denominator, bar_start_quarter, _) = transport.musical_position();
+            let position = transport.musical_snapshot();
             info.sample_pos = transport.sample_pos as f64;
             info.sample_rate = f64::from(transport.sample_rate);
-            info.ppq_pos = transport.quarter_notes();
-            info.tempo = transport.current_tempo();
-            info.bar_start_pos = bar_start_quarter;
-            info.time_sig_numerator = i32::from(numerator);
-            info.time_sig_denominator = i32::from(denominator);
+            info.ppq_pos = position.quarter_notes;
+            info.tempo = position.tempo;
+            info.bar_start_pos = position.bar_start_quarter;
+            info.time_sig_numerator = i32::from(position.time_sig_numerator);
+            info.time_sig_denominator = i32::from(position.time_sig_denominator);
             info.flags = abi::TIME_PPQ_POS_VALID
                 | abi::TIME_TEMPO_VALID
                 | abi::TIME_BARS_VALID

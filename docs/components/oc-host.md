@@ -31,6 +31,11 @@ receipt supplies its class list while the executable retains its recorded file
 identity and change stamp. Another class sharing the alias makes the state
 ambiguous.
 
+For each processing block, the native CLAP, VST3, VST2 and AudioUnit adapters
+read tempo, quarter-note position, bar and meter from one musical clock
+snapshot. Translated VST2 and VST3 workers carry those coordinates through
+the existing timing message.
+
 ## CLAP ownership and execution
 
 The GUI and CLI register a `clap_main` executor on their actual main thread
