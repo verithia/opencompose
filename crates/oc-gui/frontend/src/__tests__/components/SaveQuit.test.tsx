@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { invokeMock, listenMock, makeSavedFile, makeSnapshot, saveDialogMock, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
+import { i18n } from "../../stores/i18n";
 import App from "../../App";
 import { DslEditor } from "../../components/DslEditor";
+import { RoutingToolbar } from "../../components/RoutingToolbar";
 
 const windowMock = vi.hoisted(() => ({
   destroy: vi.fn(),
@@ -55,6 +57,32 @@ async function requestQuit() {
 }
 
 describe("Save and Quit", () => {
+  it("explains a refused close during a write and waits for a new close request", async () => {
+    const clean = { ...makeSnapshot(), file_path: "/old/song.ocp", dirty: false };
+    let finish!: (result: ReturnType<typeof makeSavedFile>) => void;
+    mockCommands({ take_startup_project: () => null, get_project: () => clean,
+      save_file: () => new Promise(resolve => { finish = resolve; }) });
+    const { container } = render(() => <App />);
+    await waitFor(() => expect(windowMock.onCloseRequested).toHaveBeenCalled());
+    await waitFor(() => expect(store.filePath()).toBe(clean.file_path));
+    const saving = store.saveFile();
+    const preventDefault = vi.fn();
+    const close = () => windowMock.onCloseRequested.mock.calls.at(-1)![0]({ preventDefault });
+    try {
+      await close();
+      expect(preventDefault).toHaveBeenCalledOnce();
+      expect(container.querySelector(".status-error")).toHaveTextContent(i18n.t("project.waitForEdit"));
+      expect(order).toEqual(["save_file"]);
+      expect(container.querySelector(".quit-overlay")).toBeNull();
+    } finally {
+      finish(makeSavedFile(clean.file_path));
+      await saving;
+    }
+    expect(order).toEqual(["save_file"]);
+    await close();
+    expect(order).toEqual(["save_file", "prepare_quit", "quit_now"]);
+  });
+
   it("prevents native destruction and exits the app when closing a clean document", async () => {
     mockCommands({
       take_startup_project: () => null,
@@ -68,6 +96,28 @@ describe("Save and Quit", () => {
     expect(preventDefault).toHaveBeenCalledOnce();
     expect(order).toContain("quit_now");
     expect(windowMock.destroy).not.toHaveBeenCalled();
+  });
+
+  it("keeps a clean bus field on Quit Cancel and exits only after explicit discard", async () => {
+    const clean = { ...makeSnapshot(), file_path: "/old/song.ocp", dirty: false };
+    mockCommands({ take_startup_project: () => null, get_project: () => clean, discard_unsaved: () => clean });
+    const view = render(() => <><App /><RoutingToolbar onSelectNode={() => {}} /></>);
+    await waitFor(() => expect(windowMock.onCloseRequested).toHaveBeenCalled());
+    await waitFor(() => expect(store.filePath()).toBe(clean.file_path));
+    const bus = view.getByLabelText("New bus name") as HTMLInputElement;
+    bus.focus();
+    fireEvent.input(bus, { target: { value: "draft_bus" } });
+    const close = () => windowMock.onCloseRequested.mock.calls.at(-1)![0]({ preventDefault: vi.fn() });
+    await close();
+    expect(view.container.querySelector(".quit-btn-save")).toBeDisabled();
+    fireEvent.click(view.container.querySelector(".quit-btn-cancel")!);
+    expect(bus).toHaveFocus();
+    expect(bus).toHaveValue("draft_bus");
+    expect(order).toEqual(["prepare_quit"]);
+
+    await close();
+    fireEvent.click(view.container.querySelector(".quit-btn-discard")!);
+    await waitFor(() => expect(order).toEqual(["prepare_quit", "prepare_quit", "discard_unsaved", "quit_now"]));
   });
 
   it("protects an invalid hidden clip draft on a clean document until explicit discard", async () => {

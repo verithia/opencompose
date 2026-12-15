@@ -7,6 +7,8 @@
  */
 import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js";
 import { Portal } from "solid-js/web";
+import { terminalEditing } from "../stores/externalProjectChanges";
+import { useDocumentDraft } from "../stores/documentAdmission";
 import { store } from "../stores/project";
 import { panelStore } from "../stores/panels";
 import { recoveryStore } from "../stores/recovery";
@@ -121,7 +123,7 @@ export function Toolbar() {
   createEffect(() => {
     if (!timeSigOpen()) return;
     const dismiss = (event: MouseEvent) => {
-      if (timeSigMenuRef && !timeSigMenuRef.contains(event.target as Node)) setTimeSigOpen(false);
+      if (!store.documentDecisionActive() && timeSigMenuRef && !timeSigMenuRef.contains(event.target as Node)) setTimeSigOpen(false);
     };
     document.addEventListener("mousedown", dismiss);
     onCleanup(() => document.removeEventListener("mousedown", dismiss));
@@ -157,30 +159,47 @@ export function Toolbar() {
   let tempoInput!: HTMLInputElement;
   let meterButton!: HTMLButtonElement;
   let tempoTarget: ClockTarget | undefined;
+  const [tempoDraft, setTempoDraft] = createSignal<string>();
+  const [tempoFocused, setTempoFocused] = createSignal(false);
   let meterTarget: ClockTarget | undefined;
   const [pendingClock, setPendingClock] = createSignal<ClockTarget>();
   const clockBusy = () => pendingClock()?.generation === store.documentIdentity().generation;
-  const readOnly = (kind: "tempo" | "meter") => clockBusy()
-    ? i18n.t("toolbar.clockApplying") : store.clockReadOnly(kind);
+  const readOnly = (kind: "tempo" | "meter") => {
+    if (store.authored() && terminalEditing()) return i18n.t("status.terminalWriting");
+    return clockBusy() ? i18n.t("toolbar.clockApplying") : store.clockReadOnly(kind);
+  };
+  const ownsTempo = () => tempoTarget?.generation === store.documentIdentity().generation &&
+    tempoTarget.revision === store.documentRevision();
+  useDocumentDraft(() => store.authored() && (timeSigOpen() ||
+    (tempoFocused() && ownsTempo() && !readOnly("tempo"))) ? true : undefined, "terminal");
   const tempo = () => store.authored() ? projectClock(store.project.properties).tempoAt(0)
     : store.project.properties.tempo;
   const meter = () => store.authored() ? projectClock(store.project.properties).meterAtBar(1)
     : store.project.properties.time_signature;
+  useDocumentDraft(tempoDraft);
+  useDocumentDraft(() => timeSigOpen() &&
+    (numeratorDraft() !== meter().numerator || denominatorDraft() !== meter().denominator)
+    ? `${numeratorDraft()}/${denominatorDraft()}` : undefined);
 
   // The new document can have the very same BPM as the previous one, so
   // the input's value binding alone cannot discard a half-typed edit.
   createEffect(on([store.documentIdentity, store.documentRevision, store.dslDraft], () => {
     setTimeSigOpen(false);
     tempoInput.value = String(tempo());
+    setTempoDraft(undefined);
     meterTarget = undefined;
   }, { defer: true }));
 
   const submitClock = async (target: ClockTarget, save: () => Promise<void>) => {
     setPendingClock(target);
     try { await save(); }
-    finally { if (pendingClock() === target) setPendingClock(undefined); }
+    finally {
+      if (pendingClock() === target) setPendingClock(undefined);
+    }
   };
   const applyTempo = () => {
+    if (store.documentDecisionActive() || store.documentLoadPending) return;
+    setTempoDraft(undefined);
     const value = tempoInput.valueAsNumber;
     const target = tempoTarget ?? store.clockTarget();
     tempoTarget = undefined;
@@ -195,7 +214,7 @@ export function Toolbar() {
   };
 
   const toggleTimeSignature = () => {
-    if (readOnly("meter")) return;
+    if (store.documentDecisionActive() || readOnly("meter")) return;
     if (!timeSigOpen()) {
       meterTarget = store.clockTarget();
       setNumeratorDraft(meter().numerator);
@@ -211,7 +230,7 @@ export function Toolbar() {
   const applyTimeSignature = (event: Event) => {
     event.preventDefault();
     const target = meterTarget;
-    if (!target || readOnly("meter") || !meterDraftValid()) return;
+    if (store.documentDecisionActive() || !target || readOnly("meter") || !meterDraftValid()) return;
     setTimeSigOpen(false);
     meterButton.focus();
     void submitClock(target, () => store.setTimeSignature(numeratorDraft(), denominatorDraft(), target));
@@ -239,6 +258,7 @@ export function Toolbar() {
   };
 
   return (
+    <>
     <div class="daw-toolbar" data-tauri-drag-region="deep">
       <div class="toolbar-scroll">
       {/* ── File operations ── */}
@@ -611,11 +631,27 @@ export function Toolbar() {
           min={store.authored() ? 1 : 20}
           max={store.authored() ? 400 : 999}
           step="1"
-          readOnly={!!readOnly("tempo")}
+          readOnly={!!readOnly("tempo") || store.documentLoadPending}
           aria-description={readOnly("tempo") ?? undefined}
           title={readOnly("tempo") ?? undefined}
-          onFocus={() => { tempoTarget = store.clockTarget(); }}
-          onInput={() => { tempoTarget ??= store.clockTarget(); }}
+          onFocus={() => {
+            setTempoFocused(true);
+            if (!readOnly("tempo")) tempoTarget = store.clockTarget();
+          }}
+          onInput={() => {
+            if (readOnly("tempo")) {
+              tempoInput.value = String(tempo());
+              return;
+            }
+            // Focus can survive publication. Only fresh input may retarget
+            // the field. A delayed change or blur still belongs to the old edit.
+            if (!ownsTempo()) tempoTarget = store.clockTarget();
+            setTempoDraft(tempoInput.value !== String(tempo()) || tempoInput.validity.badInput ? tempoInput.value : undefined);
+          }}
+          onBlur={() => {
+            setTempoFocused(false);
+            if (tempoTarget?.clips) applyTempo();
+          }}
           onChange={applyTempo}
           onKeyDown={(e) => {
             if (e.key !== "Escape" && e.key !== "Enter") return;
@@ -624,6 +660,7 @@ export function Toolbar() {
             if (e.key === "Enter") applyTempo();
             else {
               tempoTarget = undefined;
+              setTempoDraft(undefined);
               tempoInput.value = String(tempo());
             }
             tempoInput.blur();
@@ -670,6 +707,7 @@ export function Toolbar() {
                     max="32"
                     step="1"
                     value={numeratorDraft()}
+                    readOnly={store.documentLoadPending}
                     onInput={(e) => setNumeratorDraft(e.currentTarget.valueAsNumber)}
                   />
                 </label>
@@ -678,6 +716,7 @@ export function Toolbar() {
                   <span>{i18n.t("toolbar.denominator")}</span>
                   <select
                     value={denominatorDraft()}
+                    disabled={store.documentLoadPending}
                     onChange={(e) => setDenominatorDraft(parseInt(e.currentTarget.value, 10))}
                   >
                     <For each={METER_DENOMINATORS}>
@@ -828,17 +867,20 @@ export function Toolbar() {
     <ResourceBrowser open={browseOpen()} onClose={closeBrowse} />
 
     <WindowControls />
+    </div>
 
     {/* The Open/New guard: one modal for both, with the quit prompt's answers. */}
     <Show when={store.unsavedPrompt()}>
       <QuitDialog
         body={i18n.t("dialog.unsavedOpenBody", { project: store.project.name || i18n.t("status.untitled") })}
+        busy={store.unsavedBusy()}
+        canSave={store.dirty() && store.canSaveAlongsideDrafts()}
         onSave={() => void store.saveForUnsavedPrompt()}
         onDiscard={() => store.answerUnsavedPrompt("discard")}
         onCancel={() => store.answerUnsavedPrompt("cancel")}
       />
     </Show>
-  </div>
+    </>
   );
 }
 

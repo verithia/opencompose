@@ -143,7 +143,29 @@ reports the other app folders and the clip PCM cache. See
 
 ## Timeline
 
-A track header has a colour bar, the name (double-click to rename), the
+In a clip project, each row is one track. Click its header to rename, recolour
+or mute the track. Each block places a clip on the timeline. A clip can contain
+several instruments. Double-click a block to open the clip editor.
+
+Right-click a block or press **Shift+F10** on a focused block or track header.
+When blocks overlap, choose one in the menu, then press **Shift+F10** to edit it.
+
+- **Rename this placement** sets a label for the selected block. **Mute this
+  placement** silences just that block. Track mute leaves these settings intact.
+- **Rename clip** and the colour swatches affect every use of the clip. The
+  menu shows its name and use count. Existing placement labels stay in place.
+  To change the clip for only one placement, choose **Make unique** first.
+
+Use **↑** and **↓** to move through the menu and **←** and **→** to choose
+a swatch. Press **Enter** to apply or **Escape** to cancel. The same keys
+confirm or cancel a name. A changed name stays open if you click away.
+Apply or cancel an unfinished note edit before using a timeline command
+such as **Mute this placement**. Wait for a submitted edit to finish.
+Undo reverses one edit at a time.
+
+### Score tracks
+
+In a score project, a track header has a colour bar, the name (double-click to rename), the
 instrument or preset label, **▸ Preview**, **M** (mute) and **S** (solo).
 
 Clips are blocks on the track's lane. Click a block to select the clip;
@@ -636,6 +658,17 @@ open request. Opening the current clip file again only brings its window forward
 keeps your edits. Requests that arrive while the app is starting or another
 dialog is open wait until the document can answer them safely.
 
+An unfinished note, name, or tempo or meter field can open the same prompt
+even when the project file is current. **Save** writes the project. Apply the
+field in its editor to include it. If only an unfinished field remains,
+choose **Cancel** to keep editing or **Don’t Save** to continue without it.
+If the project still needs a filename, finish the field before the first save.
+If **Open**, **New** or **Quit** reports that an edit is still in progress, wait
+for it to finish and then repeat the command. An operating-system open request
+waits for the edit automatically. If a connected terminal session asks to edit
+while the desktop holds draft input, apply or cancel that input before retrying
+from the terminal.
+
 Closing the last document window quits the app after the same unsaved-work
 choice. Hiding or minimizing the window keeps the project and the playback
 session in the running app; on macOS, clicking the Dock icon brings the window
@@ -643,8 +676,11 @@ back. **Quit OpenCompose** uses the app-wide unsaved-work prompt.
 
 ## Inspecting a clip
 
-Right-click a clip to read its properties without changing the selection or
-moving playback. The menu shows the placement and duration, the track, the
+In a clip project, right-click a block to select it and read its properties.
+Choose **Open clip editor** to keep working on it. The playhead stays in place.
+
+In a score project, right-click a clip to read its properties without changing
+the selection or moving playback. The menu shows the placement and duration, the track, the
 effective preset, plugin, patch or source sample file, and any relevant offsets,
 looping and processing settings. Source paths are selectable text: select a
 path and use Copy to copy the text, which leaves the clip clipboard alone.

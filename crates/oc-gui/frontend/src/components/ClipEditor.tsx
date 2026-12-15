@@ -3,6 +3,7 @@ import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
 import type { ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
+import { terminalEditing } from "../stores/externalProjectChanges";
 import { clipInfo, level, port, positionLabel, routes } from "../utils/clipInfo";
 import { outputs, outputEffects, portKey, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
 import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
@@ -84,7 +85,6 @@ export function ClipEditor() {
       (pick?.placement === item()?.id && pick?.name === voice.part.name);
     return (same && voice.ports.find(p => portKey(p.selector) === pick?.output)) || voice.ports[0];
   });
-  const [noteEditing, setNoteEditing] = createSignal(false);
   const routeTarget = createMemo(() => {
     const placement = item(), voice = selected(), out = output();
     return placement && voice && out && { placement, part: voice.part, preset: voice.preset, output: out };
@@ -136,7 +136,8 @@ export function ClipEditor() {
     }
   });
 
-  return <div ref={editor} class="clip-editor" data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}
+  return <div ref={editor} class="clip-editor" inert={terminalEditing()} aria-busy={terminalEditing()}
+    data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}
     onFocus={event => { if (event.target === editor && item()) setColumn("roll"); }}>
     <picker.View />
     <div class="ce-heading">
@@ -229,7 +230,7 @@ export function ClipEditor() {
             </div>
           </Show>
           <Show when={routeTarget()} keyed>{target =>
-            <ClipRoutes {...target} scope={scope()} uses={uses().length} noteEditing={noteEditing()} />
+            <ClipRoutes {...target} scope={scope()} uses={uses().length} />
           }</Show>
         </section>
         <Show when={!selected()}>
@@ -239,7 +240,7 @@ export function ClipEditor() {
             </button>
           </div>
         </Show>
-        <Show when={selected()}>{voice => <ClipRoll onEditing={setNoteEditing} placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
+        <Show when={selected()}>{voice => <ClipRoll placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
       </Show>
     </div>

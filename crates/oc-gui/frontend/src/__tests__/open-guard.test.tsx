@@ -13,7 +13,9 @@ import { store } from "../stores/project";
 import { recoveryStore } from "../stores/recovery";
 import { workspaceStore } from "../stores/workspace";
 import { i18n } from "../stores/i18n";
+import { dispatchKeydown } from "../stores/keymap";
 import { Toolbar } from "../components/Toolbar";
+import { RoutingToolbar } from "../components/RoutingToolbar";
 
 const OLD_PATH = "/songs/old.ocp";
 const NEW_PATH = "/songs/new.ocp";
@@ -33,6 +35,7 @@ function mockBackend(options: {
   project?: () => unknown;
   recoveries?: () => unknown;
   save?: () => unknown;
+  clock?: () => unknown;
 } = {}) {
   invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
     calls.push(cmd);
@@ -48,6 +51,7 @@ function mockBackend(options: {
     }
     if (cmd === "new_project_at") return { ...makeSnapshot({ name: "Fresh" }), file_path: (args as { path: string }).path };
     if (cmd === "save_file") return options.save ? options.save() : makeSavedFile(OLD_PATH);
+    if (cmd === "clip_clock" && options.clock) return options.clock();
     if (cmd === "list_recoveries") return options.recoveries ? options.recoveries() : [];
     if (cmd === "set_loop_region") return { enabled: false, start_beats: null, end_beats: null };
     if (cmd === "workspace_open") {
@@ -114,6 +118,136 @@ describe("the Open guard", () => {
       }));
     },
   );
+
+  it("keeps a clean tempo draft and restores field focus after Cancel", async () => {
+    mockBackend();
+    await store.initProject();
+    const view = render(() => <Toolbar />);
+    const tempo = view.getByLabelText(i18n.t("toolbar.tempo")) as HTMLInputElement;
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "90" } });
+    fireEvent.click(view.getByLabelText(i18n.t("toolbar.openFile")));
+
+    const cancel = view.container.querySelector<HTMLButtonElement>(".quit-btn-cancel")!;
+    expect(view.container.querySelector(".quit-btn-save")).toBeDisabled();
+    expect(overlay(view.container)?.parentElement).toBe(view.container);
+    expect(cancel).toHaveFocus();
+    fireEvent.change(tempo);
+    fireEvent.click(cancel);
+    await waitFor(() => expect(store.documentDecisionActive()).toBe(false));
+    expect(tempo).toHaveFocus();
+    expect(tempo).toHaveValue(90);
+    expect(calls).not.toContain("set_tempo");
+    expect(openDialogMock).not.toHaveBeenCalled();
+  });
+
+  it("explains that pointer Open must wait when leaving the tempo field submits an edit", async () => {
+    const initial = { ...cleanSnapshot(), document_start: 1, revision: 1, content_epoch: 1, save_epoch: 0,
+      authored: { project: { tracks: [], buses: [] }, playback_gap: null } };
+    let finish!: (snapshot: typeof initial) => void;
+    mockBackend({ project: () => initial, clock: () => new Promise(resolve => { finish = resolve; }) });
+    await store.initProject();
+    const view = render(() => <Toolbar />);
+    const tempo = view.getByLabelText(i18n.t("toolbar.tempo"));
+    const open = view.getByLabelText(i18n.t("toolbar.openFile"));
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "90" } });
+
+    fireEvent.pointerDown(open);
+    open.focus();
+    expect(calls).toContain("clip_clock");
+    fireEvent.pointerUp(open);
+    fireEvent.click(open);
+    expect(store.error()).toBe(i18n.t("project.waitForEdit"));
+    expect(overlay(view.container)).toBeNull();
+    expect(openDialogMock).not.toHaveBeenCalled();
+
+    finish({ ...initial, revision: 2, content_epoch: 2 });
+    await waitFor(() => expect(store.documentDecisionPending()).toBe(false));
+    expect(openDialogMock).not.toHaveBeenCalled();
+    fireEvent.click(open);
+    await waitFor(() => expect(openDialogMock).toHaveBeenCalledOnce());
+    await waitFor(() => expect(store.filePath()).toBe(NEW_PATH));
+  });
+
+  it.each([["o", openDialogMock], ["n", saveDialogMock]] as const)("explains that Mod+%s must wait for a write", async (key, picker) => {
+    let finish!: (saved: ReturnType<typeof makeSavedFile>) => void;
+    mockBackend({ save: () => new Promise(resolve => { finish = resolve; }) });
+    await store.initProject();
+    const saving = store.saveFile();
+    const shortcut = () => dispatchKeydown(new KeyboardEvent("keydown", { key, metaKey: true, cancelable: true }));
+    try {
+      expect(shortcut()).toBe(true);
+      expect(store.error()).toBe(i18n.t("project.waitForEdit"));
+      expect(picker).not.toHaveBeenCalled();
+      expect(store.unsavedPrompt()).toBeNull();
+    } finally {
+      finish(makeSavedFile(OLD_PATH));
+      await saving;
+    }
+    expect(picker).not.toHaveBeenCalled();
+    expect(shortcut()).toBe(true);
+    await waitFor(() => expect(picker).toHaveBeenCalledOnce());
+    await waitFor(() => expect(store.documentDecisionPending()).toBe(false));
+  });
+
+  it("saves a dirty project without applying or silently discarding a pending bus name", async () => {
+    mockBackend({ project: dirtySnapshot });
+    await store.initProject();
+    const view = render(() => <><Toolbar /><RoutingToolbar onSelectNode={() => {}} /></>);
+    const bus = view.getByLabelText(i18n.t("routing.newBusName")) as HTMLInputElement;
+    fireEvent.input(bus, { target: { value: "draft_bus" } });
+
+    fireEvent.click(view.getByLabelText(i18n.t("toolbar.openFile")));
+    fireEvent.click(view.container.querySelector(".quit-btn-save")!);
+    await waitFor(() => expect(store.dirty()).toBe(false));
+    expect(view.container.querySelector(".quit-btn-save")).toBeDisabled();
+    expect(bus).toHaveValue("draft_bus");
+    expect(calls).not.toContain("add_bus");
+    expect(openDialogMock).not.toHaveBeenCalled();
+
+    fireEvent.click(view.container.querySelector(".quit-btn-discard")!);
+    await waitFor(() => expect(store.filePath()).toBe(NEW_PATH));
+    expect(bus).toHaveValue("");
+    expect(calls.indexOf("save_file")).toBeLessThan(calls.indexOf("clip_project"));
+  });
+
+  it("keeps a live field when the first save would rebind the untitled project", async () => {
+    mockBackend({ project: () => ({ ...dirtySnapshot(), file_path: null }) });
+    await store.initProject();
+    const view = render(() => <><Toolbar /><RoutingToolbar onSelectNode={() => {}} /></>);
+    const bus = view.getByLabelText(i18n.t("routing.newBusName"));
+    fireEvent.input(bus, { target: { value: "draft_bus" } });
+    fireEvent.click(view.getByLabelText(i18n.t("toolbar.openFile")));
+    expect(view.container.querySelector(".quit-btn-save")).toBeDisabled();
+    await store.saveForUnsavedPrompt();
+    expect(saveDialogMock).not.toHaveBeenCalled();
+    expect(calls).not.toContain("save_file");
+    fireEvent.click(view.container.querySelector(".quit-btn-cancel")!);
+    await waitFor(() => expect(store.documentDecisionActive()).toBe(false));
+    expect(bus).toHaveValue("draft_bus");
+  });
+
+  it("refuses a native picker result when the live field has changed after discard was answered", async () => {
+    mockBackend();
+    await store.initProject();
+    let finish!: (path: string) => void;
+    openDialogMock.mockImplementationOnce(() => new Promise<string>(resolve => { finish = resolve; }));
+    const view = render(() => <><Toolbar /><RoutingToolbar onSelectNode={() => {}} /></>);
+    const bus = view.getByLabelText(i18n.t("routing.newBusName")) as HTMLInputElement;
+    fireEvent.input(bus, { target: { value: "first_bus" } });
+    fireEvent.click(view.getByLabelText(i18n.t("toolbar.openFile")));
+    fireEvent.click(view.container.querySelector(".quit-btn-discard")!);
+    await waitFor(() => expect(openDialogMock).toHaveBeenCalledOnce());
+
+    fireEvent.input(bus, { target: { value: "later_bus" } });
+    finish(NEW_PATH);
+    await waitFor(() => expect(store.documentDecisionActive()).toBe(false));
+    expect(store.filePath()).toBe(OLD_PATH);
+    expect(calls).not.toContain("clip_project");
+    expect(bus).toHaveValue("later_bus");
+    expect(bus).toBeEnabled();
+  });
 
   it("opens the picked file after Don't Save", async () => {
     mockBackend({ project: dirtySnapshot });

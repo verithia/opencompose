@@ -257,6 +257,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
         })
         .invoke_handler(state::clip_document::guard_desktop(tauri::generate_handler![
             ab_audition::get_ab_audition_state,
+            agent_api::session::terminal_edit_answer,
             startup::take_startup_project,
             open_events::peek_project_open_request,
             open_events::acknowledge_project_open_request,
@@ -355,6 +356,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             // Project / DSL
             commands::clip_operation,
             commands::clip_clock,
+            commands::clip_label,
             commands::clip_notes,
             commands::clip_edit_output,
             commands::clip_instrument_sources,

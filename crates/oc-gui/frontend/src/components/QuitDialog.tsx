@@ -1,10 +1,10 @@
 /**
  * The unsaved-changes prompt. It is a modal: Escape and the overlay close it
  * without an answer, which is the same as Cancel — nothing is written and
- * nothing closes. Focus starts on Save, stays inside while the prompt is open,
- * and returns to where it came from when it closes.
+ * nothing closes. Focus stays inside the prompt and returns to the prior
+ * control when it closes.
  */
-import { Show, onCleanup, onMount } from "solid-js";
+import { Show, createEffect, onCleanup, onMount } from "solid-js";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
 import { useTopmostEscape } from "./modalEscape";
@@ -17,12 +17,14 @@ export function QuitDialog(props: {
   /** Overrides the quit wording; the open guard shares this modal. */
   body?: string;
   busy?: boolean;
+  canSave?: boolean;
   onSave: () => void;
   onDiscard: () => void;
   onCancel: () => void;
 }) {
   let dialog: HTMLDivElement | undefined;
   let saveButton: HTMLButtonElement | undefined;
+  let cancelButton: HTMLButtonElement | undefined;
   let restoreFocus: HTMLElement | null = null;
 
   /** Tab and Shift+Tab wrap inside the prompt; nothing behind it takes focus. */
@@ -41,12 +43,17 @@ export function QuitDialog(props: {
     }
   };
 
-  useTopmostEscape(() => props.onCancel());
+  useTopmostEscape(() => props.onCancel(), () => !props.busy);
 
   onMount(() => {
     restoreFocus = document.activeElement as HTMLElement | null;
-    saveButton?.focus();
+    (props.canSave === false ? cancelButton : saveButton)?.focus();
     document.addEventListener("keydown", trapTab, true);
+  });
+
+  createEffect(() => {
+    if (!props.busy && props.canSave === false &&
+        (document.activeElement === saveButton || document.activeElement === document.body)) cancelButton?.focus();
   });
 
   onCleanup(() => {
@@ -58,7 +65,7 @@ export function QuitDialog(props: {
 
   return (
     <div class="quit-overlay"
-      data-tauri-drag-region="false" onClick={() => props.onCancel()}>
+      data-tauri-drag-region="false" onClick={() => { if (!props.busy) props.onCancel(); }}>
       <div
         class="quit-dialog"
         role="dialog"
@@ -77,12 +84,12 @@ export function QuitDialog(props: {
         <div class="quit-dialog-actions">
           <button
             class="quit-btn quit-btn-save"
-            disabled={props.busy}
+            disabled={props.busy || props.canSave === false}
             ref={(element) => { saveButton = element; }}
-            onClick={() => props.onSave()}
+            onClick={() => { if (props.canSave !== false) props.onSave(); }}
           >{i18n.t("dialog.save")}</button>
           <button class="quit-btn quit-btn-discard" disabled={props.busy} onClick={() => props.onDiscard()}>{i18n.t("dialog.dontSave")}</button>
-          <button class="quit-btn quit-btn-cancel" disabled={props.busy} onClick={() => props.onCancel()}>{i18n.t("dialog.cancel")}</button>
+          <button class="quit-btn quit-btn-cancel" ref={cancelButton} disabled={props.busy} onClick={() => props.onCancel()}>{i18n.t("dialog.cancel")}</button>
         </div>
       </div>
     </div>

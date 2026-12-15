@@ -1,9 +1,10 @@
-import { mountExternalProjectChanges, terminalAttached } from "./stores/externalProjectChanges";
+import { mountExternalProjectChanges, retryTerminalRefresh, terminalAttached, terminalEditing, terminalRefreshNeeded } from "./stores/externalProjectChanges";
 import { hasQueuedProject, mountOsProjectOpen } from "./stores/osProjectOpen";
 import { mountNativeMenu } from "./stores/nativeMenu";
 import { ClipDetailView } from "./components/ClipDetailView";
 import { onMount, onCleanup, Show, Switch, Match, For, createEffect, createSignal, createMemo, on, ErrorBoundary, type JSX } from "solid-js";
-import { store } from "./stores/project";
+import { store, type DocumentDecision } from "./stores/project";
+import { captureDocumentDrafts } from "./stores/documentAdmission";
 import { prepareWebAudioHandoff } from "./stores/webAudioFocus";
 import { adoptRecord, recordStore } from "./stores/record";
 import { bounceStore } from "./stores/bounce";
@@ -79,6 +80,14 @@ import type { MidiImportResult } from "./stores/midi";
 const setupCommands = new Set(["view.uiScaleUp", "view.uiScaleDown", "view.uiScaleReset"]);
 
 export default function App() {
+  // Only the label is delayed. Even very short writes protect their inputs.
+  const writing = createMemo(terminalEditing);
+  const [showWriter, setShowWriter] = createSignal(false);
+  createEffect(() => {
+    if (!writing()) { setShowWriter(false); return; }
+    const timer = window.setTimeout(() => setShowWriter(true), 150);
+    onCleanup(() => window.clearTimeout(timer));
+  });
   // Asked once per machine; the stored choice is what later launches read.
   const [languageChosen, setLanguageChosen] = createSignal(i18n.hasStoredLocale());
   const [startupChecked, setStartupChecked] = createSignal(false);
@@ -278,68 +287,93 @@ export default function App() {
   });
 
   // ── Quit handlers ──
-  // A quit decision about a take must never save or discard its replacement.
-  createEffect(on(store.documentIdentity, () => {
+  let quitDecision: DocumentDecision | null = null;
+  let sameQuitInput = () => true;
+  const [quitBackendDirty, setQuitBackendDirty] = createSignal(false);
+  const quitCanSave = () => store.canSaveAlongsideDrafts() &&
+    (quitRecording() || quitBackendDirty() || store.dirty());
+
+  function releaseQuitDecision() {
     setQuitPrompt(false);
     setQuitRecording(false);
-  }, { defer: true }));
+    setQuitBackendDirty(false);
+    quitDecision?.release();
+    quitDecision = null;
+  }
 
-  let preparingQuit = false;
+  createEffect(on(store.documentIdentity, (identity, previous) => {
+    if (identity.generation !== previous?.generation) releaseQuitDecision();
+  }, { defer: true }));
+  onCleanup(releaseQuitDecision);
+
   async function askToQuit() {
-    if (preparingQuit || quitPrompt()) return;
-    preparingQuit = true;
-    const generation = store.documentIdentity().generation;
+    if (quitDecision) return;
+    const owner = store.beginDocumentDecision({ reportBusy: true });
+    if (!owner) return;
+    quitDecision = owner;
     try {
       const result = await prepareQuit();
-      if (generation !== store.documentIdentity().generation) return;
+      if (!owner.current()) return;
       setQuitRecording(result.recording);
-      if (result.recording || result.dirty || store.dirty()) setQuitPrompt(true);
-      else await leave();
+      setQuitBackendDirty(result.dirty);
+      if (quitCanSave() || store.hasPendingInput()) {
+        const sameFields = captureDocumentDrafts();
+        const source = store.dslDraft();
+        sameQuitInput = () => sameFields() && (store.dslDraft() === null || store.dslDraft() === source);
+        setQuitPrompt(true);
+      } else await leave();
     } catch (error) {
-      if (generation === store.documentIdentity().generation) store.setError(String(error));
+      if (owner.current()) store.setError(String(error));
     } finally {
-      preparingQuit = false;
+      if (quitDecision === owner && !quitPrompt()) releaseQuitDecision();
     }
   }
 
-  async function finishQuitTake(): Promise<boolean> {
+  async function finishQuitTake(owner: DocumentDecision): Promise<boolean> {
     if (!quitRecording()) return true;
-    const generation = store.documentIdentity().generation;
     try {
       const result = await stopRecording();
-      if (generation !== store.documentIdentity().generation) return false;
+      if (!owner.current()) return false;
       if (result.project) store.applyTakeSnapshot(result.project);
       adoptRecord(result.record);
       store.adoptTransport(result);
+      owner.refreshAfterWrite();
       setQuitRecording(false);
       return true;
     } catch (error) {
-      if (generation === store.documentIdentity().generation) store.setError(String(error));
+      if (owner.current()) store.setError(String(error));
       return false;
     }
   }
 
   async function confirmQuit(saveChanges: boolean) {
-    if (quitBusy()) return;
+    const owner = quitDecision;
+    if (quitBusy() || !owner?.current() || (saveChanges ? !quitCanSave() : !sameQuitInput())) return;
     setQuitBusy(true);
     try {
-      if (!await finishQuitTake()) return;
+      if (!await finishQuitTake(owner) || !owner.current()) return;
       if (saveChanges) {
-        const saved = store.filePath() ? await store.saveFile() : await store.saveAsFile();
-        if (!saved || store.dirty()) return;
-      } else if (!await store.discardUnsaved()) return;
-      await leave();
+        const saved = store.filePath() ? await store.saveFile(undefined, owner)
+          : await store.saveAsFile(() => quitPrompt(), owner);
+        if (!saved) return;
+        setQuitBackendDirty(false);
+        if (store.dirty() || store.hasPendingInput() || !owner.current()) return;
+      } else {
+        if (!sameQuitInput() || !await store.discardUnsaved()) return;
+        if (!sameQuitInput()) return;
+        owner.refreshAfterWrite();
+      }
+      if (owner.current()) await leave();
     } catch (error) {
-      store.setError(String(error));
+      if (owner.current()) store.setError(String(error));
     } finally {
       setQuitBusy(false);
+      if (quitDecision === owner && !quitPrompt()) releaseQuitDecision();
     }
   }
 
   const handleQuitCancel = () => {
-    // The close event was prevented when the prompt opened and the document is
-    // still dirty, so hiding the prompt is the whole answer.
-    if (!quitBusy()) setQuitPrompt(false);
+    if (!quitBusy()) releaseQuitDecision();
   };
 
   /** There is one document window. After its decision, exit the process so
@@ -635,7 +669,13 @@ export default function App() {
               title={store.authored() ? undefined : i18n.t("status.renameProjectHint")}
               onDblClick={() => { if (!store.authored()) setRenameProject(store.project.name ?? ""); }}
             >
-              <Show when={terminalAttached()}>
+              <Show when={terminalRefreshNeeded()}>
+                <button class="status-chip" onClick={retryTerminalRefresh}>{i18n.t("status.terminalRetry")}</button>
+              </Show>
+              <Show when={showWriter() && !terminalRefreshNeeded()}>
+                <span role="status">{i18n.t("status.terminalWriting")} </span>
+              </Show>
+              <Show when={terminalAttached() && !showWriter() && !terminalRefreshNeeded()}>
                 <span title={i18n.t("history.author.client", { owner: "ocp" })}>[ocp] </span>
               </Show>
               {store.project.name ?? i18n.t("status.untitled")}
@@ -818,6 +858,7 @@ export default function App() {
         <QuitDialog
           body={quitRecording() ? i18n.t("dialog.recordingQuitBody") : undefined}
           busy={quitBusy()}
+          canSave={quitCanSave()}
           onSave={() => void confirmQuit(true)}
           onDiscard={() => void confirmQuit(false)}
           onCancel={handleQuitCancel}

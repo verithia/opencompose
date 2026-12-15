@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, untrack, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { i18n } from "../stores/i18n";
 import { useTooltip } from "./Tooltip";
@@ -11,6 +11,8 @@ export interface ContextMenuOptions {
   y: number;
   items: ContextMenuItem[];
   className?: string;
+  /** Keep keyboard navigation in long, expanding menus visible. */
+  keepActiveVisible?: boolean;
   ariaLabel?: string;
 }
 
@@ -76,8 +78,10 @@ function isActionItem(item: ContextMenuItem): item is ActionItem {
   return "onSelect" in item;
 }
 
+const swatchId = (row: string, chip: number) => `oc-context-row-${row}-colour-${chip}`;
+
 /** The colour row: chips that set a colour at once, plus a picker button. */
-function ContextMenuPalette(props: { item: Extract<ContextMenuItem, { type: "palette" }> }) {
+function ContextMenuPalette(props: { row: string; active: number; item: Extract<ContextMenuItem, { type: "palette" }> }) {
   let picker: HTMLInputElement | undefined;
   return (
     <div class="context-menu-palette" role="group" aria-label={props.item.label}>
@@ -85,14 +89,17 @@ function ContextMenuPalette(props: { item: Extract<ContextMenuItem, { type: "pal
         <span class="context-menu-palette-label">{props.item.label}</span>
         <div class="context-menu-palette-chips">
           <For each={props.item.colours}>
-            {(colour) => (
+            {(colour, index) => (
               <button
                 type="button"
                 class="context-menu-chip"
-                classList={{ current: props.item.value === colour.hex }}
+                role="menuitemradio"
+                tabIndex={-1}
+                id={swatchId(props.row, index())}
+                classList={{ current: props.item.value === colour.hex, "keyboard-active": props.active === index() }}
                 style={{ background: colour.hex }}
                 aria-label={colour.label}
-                aria-pressed={props.item.value === colour.hex}
+                aria-checked={props.item.value === colour.hex}
                 {...useTooltip(() => colour.label)}
                 onClick={() => props.item.onPick(colour.hex)}
               />
@@ -185,6 +192,7 @@ export function ContextMenuLayer(): JSX.Element {
   const [activeKey, setActiveKey] = createSignal<string | null>(null);
 
   const items = () => openMenu()?.items ?? [];
+  const [chip, setChip] = createSignal(0);
 
   /** Expanded groups, by top-level index; a group starts closed. */
   const [expanded, setExpanded] = createSignal<Set<number>>(new Set());
@@ -215,7 +223,20 @@ export function ContextMenuLayer(): JSX.Element {
   });
 
   const rowSelectable = (row: Row) =>
-    row.item.type === "group" ? !row.item.disabled : isSelectable(row.item);
+    row.item.type === "palette" ? row.item.colours.length > 0 :
+      row.item.type === "group" ? !row.item.disabled : isSelectable(row.item);
+
+  createEffect(on([activeKey, () => openMenu()?.id], () => {
+    const item = rows().find(row => row.key === activeKey())?.item;
+    if (item?.type === "palette") setChip(Math.max(0, item.colours.findIndex(c => c.hex === item.value)));
+  }));
+
+  const activeId = createMemo(() => {
+    const key = activeKey();
+    if (!key) return undefined;
+    const item = rows().find(row => row.key === key)?.item;
+    return item?.type === "palette" ? swatchId(key, chip()) : `oc-context-row-${key}`;
+  });
 
   const selectableKeys = () => rows().filter(rowSelectable).map((row) => row.key);
 
@@ -247,6 +268,11 @@ export function ContextMenuLayer(): JSX.Element {
       toggleGroup(row.top);
       return;
     }
+    if (row.item.type === "palette") {
+      const colour = row.item.colours[chip()];
+      if (colour) row.item.onPick(colour.hex);
+      return;
+    }
     if (!isSelectable(row.item)) return;
     closeContextMenu();
     void row.item.onSelect();
@@ -254,11 +280,18 @@ export function ContextMenuLayer(): JSX.Element {
 
   // A new menu starts with every group closed. This runs before the effect
   // below reads the row list, so the two never write and read each other.
-  createEffect(on(() => openMenu()?.id, () => setExpanded(new Set<number>())));
+  createEffect(on(() => openMenu()?.id, () => {
+    setExpanded(new Set<number>());
+    setActiveKey(null);
+  }));
 
   createEffect(() => {
     const state = openMenu();
-    setActiveKey(state ? firstSelectable() : null);
+    // Expansion changes the measured menu size. Keep the group active so
+    // ArrowDown reaches its first child without traversing the menu again.
+    const first = state ? firstSelectable() : null;
+    const active = untrack(activeKey);
+    if (!state?.keepActiveVisible || !active || !selectableKeys().includes(active)) setActiveKey(first);
     if (!state) {
       setPosition(null);
       return;
@@ -312,7 +345,10 @@ export function ContextMenuLayer(): JSX.Element {
         event.preventDefault();
         event.stopPropagation();
         const row = rows().find((entry) => entry.key === activeKey());
-        if (row?.item.type === "group") {
+        if (row?.item.type === "palette") {
+          const n = row.item.colours.length;
+          setChip(index => (index + (event.key === "ArrowRight" ? 1 : -1) + n) % n);
+        } else if (row?.item.type === "group") {
           setExpanded((open) => {
             const next = new Set(open);
             if (event.key === "ArrowRight") next.add(row.top);
@@ -331,7 +367,13 @@ export function ContextMenuLayer(): JSX.Element {
         // document shortcuts behind it, where Delete would act on whatever was
         // selected before the right-click.
         event.stopPropagation();
+        return;
       }
+      if (state.keepActiveVisible) queueMicrotask(() => {
+        if (openMenu()?.id !== state.id) return;
+        const id = activeId();
+        if (id) element?.querySelector(`#${id}`)?.scrollIntoView?.({ block: "nearest" });
+      });
     };
     const close = () => closeContextMenu(false);
 
@@ -358,7 +400,7 @@ export function ContextMenuLayer(): JSX.Element {
               class={`pianoroll-context-menu context-menu ${state().className ?? ""}`}
               role="menu"
               aria-label={state().ariaLabel ?? i18n.t("menu.contextDefault")}
-              aria-activedescendant={activeKey() ? `oc-context-row-${activeKey()}` : undefined}
+              aria-activedescendant={activeId()}
               tabIndex={-1}
               data-menu={state().id}
               style={{
@@ -384,7 +426,7 @@ export function ContextMenuLayer(): JSX.Element {
                   ) : item.type === "slider" ? (
                     <ContextMenuSlider item={item} />
                   ) : item.type === "palette" ? (
-                    <ContextMenuPalette item={item} />
+                    <ContextMenuPalette item={item} row={rowKey} active={activeKey() === rowKey ? chip() : -1} />
                   ) : item.type === "group" ? (
                     <>
                       <button

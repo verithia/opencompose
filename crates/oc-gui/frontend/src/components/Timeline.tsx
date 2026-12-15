@@ -3,6 +3,7 @@ import { For, Show, createSignal, createMemo, createEffect, on, onMount, onClean
 import { clipInfoUi, timelineInfoKey } from "../stores/clipInfo";
 import { RENAME_SELECTION_EVENT } from "../stores/appEvents";
 import { store, type TimelineBlockRef } from "../stores/project";
+import { useDocumentDraft } from "../stores/documentAdmission";
 import { recordStore } from "../stores/record";
 import { panelStore } from "../stores/panels";
 import * as api from "../stores/api";
@@ -739,6 +740,11 @@ export function Timeline() {
   const viewport = createTimelineViewport(() => lanesRef);
   const [editingTrackIndex, setEditingTrackIndex] = createSignal<number | null>(null);
   const [renameValue, setRenameValue] = createSignal("");
+  useDocumentDraft(() => {
+    const index = editingTrackIndex();
+    return index !== null && renameValue() !== store.project.tracks[index]?.name ? renameValue() : undefined;
+  });
+  createEffect(on(() => store.documentIdentity().generation, () => setEditingTrackIndex(null), { defer: true }));
   /** The in-app rename prompt; the webview has no `window.prompt`. */
   const [renamePrompt, setRenamePrompt] = createSignal<{
     initial: string;
@@ -1271,7 +1277,7 @@ export function Timeline() {
     setTimeout(() => renameInputRef?.focus(), 0);
   };
   const finishRename = (idx: number) => {
-    if (editingTrackIndex() === null) return;
+    if (store.documentDecisionActive() || editingTrackIndex() === null) return;
     const newName = renameValue().trim();
     if (newName && newName !== store.project.tracks[idx]?.name) {
       store.renameTrack(idx, newName);
@@ -3049,7 +3055,7 @@ export function Timeline() {
                       <input
                         class="track-name-input"
                         ref={(el) => { renameInputRef = el; }}
-                        value={renameValue()}
+                        value={renameValue()} readOnly={store.documentLoadPending}
                         onInput={(e) => setRenameValue(e.currentTarget.value)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") finishRename(i());

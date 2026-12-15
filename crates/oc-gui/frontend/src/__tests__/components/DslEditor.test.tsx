@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, fireEvent } from "@solidjs/testing-library";
 import { askDialogMock, invokeMock, makeSnapshot, makeSavedFile, expectInvoked } from "../setup";
+import { i18n } from "../../stores/i18n";
 import { store } from "../../stores/project";
 import { DslEditor } from "../../components/DslEditor";
 
@@ -51,6 +52,8 @@ describe("DslEditor", () => {
 
     expect(fireEvent.keyDown(textarea, { key: "Tab", shiftKey: true })).toBe(true);
     expect(textarea.value).toBe("line1\nline2");
+    expect(fireEvent.keyDown(textarea, { key: "Tab", isComposing: true })).toBe(true);
+    expect(textarea.value).toBe("line1\nline2");
     expect(fireEvent.keyDown(textarea, { key: "Tab" })).toBe(false);
     expect(textarea.value).toBe("line1\n  line2");
   });
@@ -59,8 +62,9 @@ describe("DslEditor", () => {
     const { container } = render(() => <DslEditor />);
     const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
 
-    // Set some DSL content
     fireEvent.input(textarea, { target: { value: '@project "Modified"\n  tempo: 140\n  time_signature: 4/4\n' } });
+    expect(fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, isComposing: true })).toBe(true);
+    expect(invokeMock.mock.calls.some(([command]) => command === "update_dsl")).toBe(false);
 
     invokeMock.mockResolvedValueOnce(makeSnapshot({ name: "Modified" }));
     fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
@@ -181,6 +185,46 @@ function prepareSecondMove() {
 
 const moves = () => invokeMock.mock.calls.filter(([command]) => command === "clip_operation");
 
+it("protects a clean project's placement Start across Cancel and admits the field's own move", async () => {
+  const { form, position, revision } = prepareSecondMove();
+  expect(store.dirty()).toBe(false);
+  expect(store.acceptsTerminalEdit(revision)).toBe(false);
+  const opening = store.confirmDiscardChanges();
+  expect(store.unsavedPrompt()).toBeTypeOf("function");
+  store.answerUnsavedPrompt("cancel");
+  expect(await opening).toBe(false);
+  expect(position).toHaveValue("4:1");
+
+  expect(await store.movePlacement(21, 7, "2:1", revision)).toBe(false);
+  expect(moves()).toEqual([]);
+  fireEvent.keyDown(position, { key: "Escape" });
+  expect(position).toHaveValue("");
+  expect(store.hasPendingInput()).toBe(false);
+  expect(store.acceptsTerminalEdit(revision)).toBe(true);
+  expect(await store.confirmDiscardChanges()).toBe(true);
+
+  fireEvent.input(position, { target: { value: "5:1" } });
+  invokeMock.mockResolvedValueOnce(twoUses(revision + 1));
+  fireEvent.submit(form);
+  await vi.waitFor(() => expect(position).toHaveValue(""));
+  expect(moves()).toEqual([[
+    "clip_operation", { request: { action: "move", placement_id: 33, track_id: 7, start: "5:1", expected_revision: revision } },
+  ]]);
+});
+
+it("keeps a placement Start when raw source Apply would replace its form", async () => {
+  const { view, position } = prepareSecondMove();
+  const source = view.container.querySelector("textarea")!;
+  fireEvent.input(source, { target: { value: store.dslSource() + "\n// separately edited" } });
+  await expect(store.applyDraft()).rejects.toThrow(i18n.t("project.finishDraft"));
+  expect(position).toHaveValue("4:1");
+  expect(invokeMock.mock.calls.some(([command]) => command === "update_clip_source")).toBe(false);
+  fireEvent.click(view.getByRole("button", { name: i18n.t("dialog.cancel") }));
+  expect(position).toHaveValue("");
+  expect(source).toHaveFocus();
+  expect(store.hasPendingInput()).toBe(false);
+});
+
 it("keeps the same placement and keyboard focus across consecutive moves", async () => {
   const { form, select, position, move, revision } = prepareSecondMove();
   invokeMock.mockResolvedValueOnce({ ...twoUses(revision + 1), dsl_source: "moved" });
@@ -223,6 +267,7 @@ it("requires a new choice when a source edit reuses a deleted placement's ID", a
   edited.authored.project.tracks[0].placements[1].name = "Third";
   edited.dsl_source = "First and Third";
   fireEvent.input(source, { target: { value: edited.dsl_source } });
+  fireEvent.click(view.getByRole("button", { name: i18n.t("dialog.cancel") }));
   invokeMock.mockResolvedValueOnce(edited);
   fireEvent.click(view.container.querySelector(".dsl-apply")!);
   await vi.waitFor(() => expect(select).toBeEnabled());

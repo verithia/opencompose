@@ -109,6 +109,9 @@ export const quitNow = () => invoke<void>("quit_now");
 export const setTimeSignature = (numerator: number, denominator: number) =>
   invoke<ProjectSnapshot>("set_time_signature", { numerator, denominator });
 export const getProject = () => invoke<ProjectSnapshot>("get_project");
+export type TerminalEditStamp = Pick<ClipBase, "document_start" | "revision" | "content_epoch">;
+export const terminalEditAnswer = (reply: string, accept: boolean) =>
+  invoke<TerminalEditStamp | null>("terminal_edit_answer", { reply, accept });
 export const takeStartupProject = () => invoke<string | null>("take_startup_project");
 export const listRecoveries = () => invoke<RecoveryEntry[]>("list_recoveries");
 export const restoreRecovery = (path: string) =>
@@ -146,6 +149,14 @@ export type ClipNoteChange =
   | { action: "delete"; event_id: number }
   | ({ action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey)
   | ({ action: "update"; event_id: number; member: number } & ClipNoteUpdate);
+
+export type LabelEdit =
+  | { action: "track_name" | "placement_name" | "clip_name"; id: number; name: string }
+  | { action: "track_color" | "clip_color"; id: number; color: string }
+  | { action: "track_mute" | "placement_mute"; id: number; muted: boolean };
+
+export const clipLabel = (base: ClipBase, edit: LabelEdit) =>
+  invoke<ProjectSnapshot>("clip_label", { base, edit });
 
 export const editClipNote = (base: ClipBase, request: {
   placement_id: number; instrument_id: number; scope: ClipScope; change: ClipNoteChange;

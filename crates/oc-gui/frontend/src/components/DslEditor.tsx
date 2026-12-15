@@ -4,6 +4,7 @@ import { highlightOcp } from "../editor/highlight";
 import { dialogOpen } from "./modalEscape";
 import { useTooltip } from "./Tooltip";
 import { i18n } from "../stores/i18n";
+import { useDocumentDraft } from "../stores/documentAdmission";
 
 /**
  * DSL code editor with syntax highlighting.
@@ -29,6 +30,8 @@ export function DslEditor() {
   const selected = store.selectedPlacementId;
   const selectedItem = () => placements().find(entry => entry.id === selected());
   const [motion, setMotion] = createSignal<{ start: string; id: number; track: number; revision: number; generation: number }>();
+  const positionDraft = useDocumentDraft(() => motion()?.start || undefined, "clip");
+  const positionBlocked = () => store.clipEditBlocked(positionDraft);
   // A position typed for one use must never migrate to another placement,
   // even when the newly opened document happens to reuse the same IDs.
   createEffect(on([generation, store.documentRevision, placements, selected], () => setMotion(undefined)));
@@ -36,16 +39,20 @@ export function DslEditor() {
     const item = selectedItem();
     setMotion(item && { start, id: item.id, track: item.track, revision: store.documentRevision(), generation: generation() });
   };
+  const cancelMove = () => {
+    setMotion(undefined);
+    (positionRef?.disabled ? textareaRef : positionRef)?.focus({ preventScroll: true });
+  };
   const move = async (form: HTMLFormElement) => {
     const item = motion();
-    if (dirty() || !item?.start.trim() || applying() || item.generation !== generation()
+    if (dirty() || store.documentLoadPending || positionBlocked() || !item?.start.trim() || applying() || item.generation !== generation()
         || item.revision !== store.documentRevision() || item.id !== selectedItem()?.id) return;
     // Keep focus on this form while its controls are disabled. A user who
     // tabs or clicks away during the request owns the next focus target.
     if (form.contains(document.activeElement)) form.focus({ preventScroll: true });
     setApplying(true);
     try {
-      if (!await store.movePlacement(item.id, item.track, item.start.trim(), item.revision)) return;
+      if (!await store.movePlacement(item.id, item.track, item.start.trim(), item.revision, positionDraft)) return;
       setMotion(undefined);
       setParseError(null);
     } catch (err) {
@@ -90,6 +97,7 @@ export function DslEditor() {
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
+    if (e.isComposing) return;
     if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
       e.preventDefault();
       const textarea = textareaRef!;
@@ -146,18 +154,31 @@ export function DslEditor() {
         {gap => <div class="dsl-clip-tools" role="status">{i18n.t("dsl.unavailable")} {gap().message}</div>}
       </Show>
       <Show when={placements().length > 0}>
-        <form class="dsl-clip-tools" tabIndex={-1} onSubmit={event => { event.preventDefault(); void move(event.currentTarget); }}>
+        <form class="dsl-clip-tools" tabIndex={-1} onSubmit={event => { event.preventDefault(); void move(event.currentTarget); }}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || event.isComposing || applying() || !positionDraft()) return;
+            event.preventDefault();
+            event.stopPropagation();
+            cancelMove();
+          }}>
           <select aria-label={i18n.t("dsl.placement")} disabled={dirty() || applying()}
             onChange={event => store.setSelectedPlacementId(Number(event.currentTarget.value))}>
             <option value="" disabled hidden selected={selected() === null}>{i18n.t("dsl.placement")}</option>
             <For each={placements()}>{item => <option value={item.id} selected={selected() === item.id}>{item.label}</option>}</For>
           </select>
           <input ref={positionRef} aria-label={i18n.t("dsl.start")} placeholder="3:1" value={motion()?.start ?? ""}
-            disabled={dirty() || applying() || selected() === null}
+            disabled={dirty() || applying() || positionBlocked() || selected() === null}
+            readOnly={store.documentLoadPending}
             onInput={event => prepareMove(event.currentTarget.value)} />
-          <button type="submit" class="toolbar-btn text-btn" disabled={dirty() || applying() || !motion()?.start.trim()}>
+          <button type="submit" class="toolbar-btn text-btn"
+            disabled={dirty() || applying() || store.documentLoadPending || positionBlocked() || !motion()?.start.trim()}>
             {i18n.t("dsl.move")}
           </button>
+          <Show when={positionDraft()}>
+            <button type="button" class="toolbar-btn text-btn" disabled={applying()} onClick={cancelMove}>
+              {i18n.t("dialog.cancel")}
+            </button>
+          </Show>
         </form>
       </Show>
       <div class="dsl-editor-container">

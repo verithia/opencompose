@@ -34,6 +34,11 @@ impl Line<'_> {
         self.span.start() + relative.start()..self.span.start() + relative.end()
     }
 
+    /// Declaration before any unquoted property separator.
+    pub fn header_range(&self) -> Option<std::ops::Range<usize>> {
+        Some(self.token_range(header(self.text).ok()?.0))
+    }
+
     /// Byte range of a named declaration property, whether written in the
     /// header or on an indented line. Quoted names may contain separators.
     pub fn property_range(&self, key: &str) -> Option<std::ops::Range<usize>> {

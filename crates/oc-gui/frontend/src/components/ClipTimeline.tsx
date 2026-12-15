@@ -1,6 +1,8 @@
 import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
 import { peaksMissing } from "../stores/audioPeaks";
 import { store } from "../stores/project";
+import { terminalEditing } from "../stores/externalProjectChanges";
+import { type DraftReader, hasClipDraft, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
 import { panelStore } from "../stores/panels";
 import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
@@ -14,6 +16,7 @@ import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
 import { TextPromptDialog } from "./TextPromptDialog";
 import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipThumbnail } from "./ClipThumbnail";
+import { InlineTimelineName, labelActions, type RenameTarget } from "./TimelineLabels";
 import { isContextMenuOpen, openContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useTooltip } from "./Tooltip";
 import "./ClipTimeline.css";
@@ -84,15 +87,16 @@ export function ClipTimeline() {
   const [dragging, setDragging] = createSignal<ClipRowPlacement>();
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
   const [follow, setFollow] = createSignal(true);
-  const [pending, setPending] = createSignal(false);
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
+  const [rename, setRename] = createSignal<RenameTarget>();
   const [menuOpener, setMenuOpener] = createSignal<ClipRowPlacement>();
-  // Both surfaces move focus away from the button. On close they clear their
+  useDocumentDraft(() => prompt() ?? rename(), "terminal");
+  // Menus and their inputs move focus away from the button. On close they clear their
   // state before restoring focus, so keep the opener through that handoff.
   createEffect(() => {
-    if (!menuOpener() || isContextMenuOpen() || prompt()) return;
+    if (!menuOpener() || isContextMenuOpen() || prompt() || rename()) return;
     queueMicrotask(() => {
-      if (!isContextMenuOpen() && !prompt()) setMenuOpener(undefined);
+      if (!isContextMenuOpen() && !prompt() && !rename()) setMenuOpener(undefined);
     });
   });
   const [ghost, setGhost] = createSignal<{ row: number; start: number; duration: number }>();
@@ -105,7 +109,10 @@ export function ClipTimeline() {
   });
   const button = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]');
   const focus = (id: number) => button(id)?.focus({ preventScroll: true });
+  const canSelectPlacement = (id: number) => !terminalEditing() && !store.documentDecisionActive() &&
+    !store.documentLoadPending && (store.selectedPlacementId() === id || store.clipMenuPending() || !hasClipDraft());
   function reveal(row: ClipRow, p: ClipRowPlacement, takeFocus = true) {
+    if (!canSelectPlacement(p.id)) return;
     store.setSelectedPlacementId(p.id);
     const x = p.start * scale();
     if (x < viewport.scrollLeft || x >= viewport.scrollLeft + available())
@@ -187,6 +194,7 @@ export function ClipTimeline() {
   const barLeft = (bar: number) => px(clock().barStartQuarter(bar) * scale());
   createEffect(on(() => store.documentIdentity().generation, () => {
     cancel?.();
+    setRename(undefined);
     setPrompt(undefined);
     if (viewport) { viewport.scrollTop = 0; fit(); }
   }, { defer: true }));
@@ -195,43 +203,56 @@ export function ClipTimeline() {
     const x = cursor() * scale() - viewport.scrollLeft;
     if (x < 0 || x > available()) viewport.scrollLeft += x - available() / 6;
   });
-  const blocked = () => store.documentLoadPending || !!store.dslDraft() || pending();
-  async function edit(id: number, run: () => Promise<boolean>) {
-    if (blocked()) return;
+  const blocked = (owner?: DraftReader) => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending ||
+    !!store.dslDraft() || store.clipEditBlocked(owner);
+  async function edit(id: number | { track: number }, run: () => Promise<boolean>, owner?: DraftReader) {
+    if (blocked(owner)) return false;
     const generation = store.documentIdentity().generation;
-    const opener = button(id);
+    const header = (track: number) => viewport.querySelector<HTMLElement>('[data-clip-row="' + track + '"] .clip-row-button');
+    const opener = typeof id === "number" ? button(id) : header(id.track);
     let restore = opener === document.activeElement;
     // A different focused placement can also disappear in the same snapshot.
     const moved = (event: FocusEvent) => { if (event.relatedTarget) restore = false; };
     opener?.addEventListener("focusout", moved);
-    setPending(true);
     try {
-      if (!await run() || !restore || opener?.isConnected || !viewport.isConnected ||
+      if (!await run()) return false;
+      if (!restore || opener?.isConnected || !viewport.isConnected ||
         document.activeElement !== document.body || generation !== store.documentIdentity().generation ||
-        store.documentLoadPending || store.selectedPlacementId() !== id) return;
+        store.documentLoadPending) return true;
+      if (typeof id !== "number") {
+        header(id.track)?.focus({ preventScroll: true });
+        return true;
+      }
+      if (store.selectedPlacementId() !== id) return true;
       // A move can land outside the mounted range. Reveal the replacement
       // using its committed position, never the stale prompt coordinates.
       for (const row of rows()) {
         const placement = row.placements.find(p => p.id === id);
         if (placement) { reveal(row, placement); break; }
       }
+      return true;
     }
-    catch (err) { if (generation === store.documentIdentity().generation) store.setError(String(err)); }
+    catch (err) {
+      if (generation === store.documentIdentity().generation) store.setError(String(err));
+      return false;
+    }
     finally {
       opener?.removeEventListener("focusout", moved);
-      setPending(false);
     }
   }
   const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());
   let cancel: (() => void) | undefined;
   createEffect(on(rows, () => {
     cancel?.();
+    setRename(undefined);
     setPrompt(undefined);
   }, { defer: true }));
+  createEffect(() => { if (terminalEditing() && dragging()) cancel?.(); });
   function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
     if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
-    if (p) store.setSelectedPlacementId(p.id);
+    // Selecting a different placement can drop the active editor fields.
     if (p && blocked()) return;
+    if (p) store.setSelectedPlacementId(p.id);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const start = at(e.clientX);
@@ -251,6 +272,7 @@ export function ClipTimeline() {
     cancel?.();
     if (!p) setSeeking(start);
     else setDragging(p);
+    const releaseDrag = p ? holdDocumentWrite(() => generation === store.documentIdentity().generation) : undefined;
     cancel = beginPointerDrag({
       element: e.currentTarget, pointerId: e.pointerId,
       onMove(x, y) {
@@ -261,42 +283,58 @@ export function ClipTimeline() {
         setGhost(dropTarget(x, y));
       },
       onEnd(committed, release) {
+        cancel = undefined;
         if (owner !== undefined) endBlockGesture(owner);
         setDragging(undefined);
         setGhost(undefined);
         setSeeking(undefined);
-        if (!committed || !release || !current()) return;
-        if (!p) { void store.seek(at(release.clientX)); return; }
-        if (owner === undefined) return;
-        // Pointer capture can deliver a release after scrolling or crossing
-        // a row boundary without another move. The ghost is only a preview.
-        const end = dropTarget(release.clientX, release.clientY);
-        if (!end || (row?.id === end.row && p.start === end.start)) return;
-        // Vertical motion must preserve the source expression, including exact time.
-        const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
-        if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));
+        try {
+          if (!committed || !release || !current()) return;
+          if (!p) { void store.seek(at(release.clientX)); return; }
+          if (owner === undefined) return;
+          // Pointer capture can deliver a release after scrolling or crossing
+          // a row boundary without another move. The ghost is only a preview.
+          const end = dropTarget(release.clientX, release.clientY);
+          if (!end || (row?.id === end.row && p.start === end.start)) return;
+          // Vertical motion must preserve the source expression, including exact time.
+          const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
+          if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));
+        } finally { releaseDrag?.(); }
       },
     });
   }
 
-  function context(e: MouseEvent | KeyboardEvent, row: ClipRow, p: ClipRowPlacement) {
+  function context(e: MouseEvent | KeyboardEvent, row: ClipRow, p?: ClipRowPlacement) {
     e.preventDefault();
+    if (terminalEditing()) return;
     const opener = e.currentTarget as HTMLElement;
     opener.focus({ preventScroll: true });
-    store.setSelectedPlacementId(p.id);
+    // Opening another menu must not unmount the form before checking its draft.
+    if (p && canSelectPlacement(p.id)) store.setSelectedPlacementId(p.id);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const current = () => generation === store.documentIdentity().generation &&
-      store.documentRevision() === revision && rows().includes(row);
+      store.documentRevision() === revision && rows().includes(row) && !terminalEditing();
     const keyboard = !("clientX" in e) || (!e.clientX && !e.clientY);
     const rect = opener.getBoundingClientRect();
     const x = keyboard ? rect.left : e.clientX;
     const y = keyboard ? rect.bottom : e.clientY;
+    const labels = labelActions({
+      row, placement: p, uses: p ? uses().get(p.clipId) ?? 1 : 0, anchor: opener,
+      current: owner => current() && !blocked(owner), disabled: blocked(), rename: setRename,
+      edit: (submit, owner) => edit(p?.id ?? { track: row.id }, submit, owner),
+    });
+    const menu = { x, y, className: "timeline-label-menu", keepActiveVisible: true };
+    if (!p) {
+      openContextMenu({ ...menu, items: [{ type: "heading", label: row.name }, ...labels] });
+      return;
+    }
     const sameTime = row.placements.filter(v => keyboard ? v.start < p.end && v.end > p.start
       : v.start <= at(x) && v.end > at(x));
     const items: ContextMenuItem[] = [
-      { type: "heading", label: p.label },
-      { label: t("clipEditor.open"), onSelect: () => { if (current()) showClipEditor(p.id); } },
+      { type: "heading", label: p.label }, ...labels, { type: "separator" },
+      { label: t("clipEditor.open"), disabled: !canSelectPlacement(p.id),
+        onSelect: () => { if (current() && canSelectPlacement(p.id)) showClipEditor(p.id); } },
       { label: t("arrangement.seek"), onSelect: () => { if (current()) void store.seek(p.start); } },
       { label: t("dsl.move"), disabled: blocked(), onSelect: () => {
         if (current()) setPrompt({ placement: p, track: row.id, unique: false });
@@ -318,12 +356,18 @@ export function ClipTimeline() {
       if (current()) setPrompt({ placement: p, track: row.id, unique: true });
     } });
     items.push({ label: t("arrangement.editSource"), onSelect: () => { if (current()) showClipSource(); } });
-    if (sameTime.length > 1) items.push({ type: "separator" }, ...sameTime.map(v => ({
-      label: v.label + " · " + positionLabel(clock(), v.start) + " · #" + v.id,
-      checked: v === p, onSelect: () => { if (current()) reveal(row, v); },
-    })));
+    if (sameTime.length > 1) {
+      const overlaps = sameTime.map((v, i) => ({
+        label: v.label + " · " + positionLabel(clock(), v.start) + " · " + (i + 1) + "/" + sameTime.length,
+        checked: v === p, disabled: !canSelectPlacement(v.id), onSelect: () => { if (current()) reveal(row, v); },
+      }));
+      items.push({ type: "separator" });
+      if (overlaps.length > 3) {
+        items.push({ type: "group", label: t("arrangement.overlaps", { n: overlaps.length }), items: overlaps });
+      } else items.push(...overlaps);
+    }
     items.push({ type: "separator" }, { type: "info", rows: details(row, p) });
-    openContextMenu({ x, y, items });
+    openContextMenu({ ...menu, items });
     setMenuOpener(p);
   }
 
@@ -363,7 +407,7 @@ export function ClipTimeline() {
       commands.forEach(dispose => dispose());
     });
   });
-  return <div class="timeline-panel clip-arrangement" onPointerDown={() => panelStore.setActiveRegion("timeline")}>
+  return <div class="timeline-panel clip-arrangement" aria-busy={terminalEditing()} onPointerDown={() => panelStore.setActiveRegion("timeline")}>
     <picker.View />
     <Show when={store.authored()?.playback_gap}>{gap =>
       <div class="clip-warning" role="status">
@@ -419,12 +463,16 @@ export function ClipTimeline() {
           }, [], { equals: (a, b) => a.length === b.length && a.every((p, i) => p === b[i]) });
           return <div class="clip-row" data-clip-row={row.id} ref={el => visibility.observe(el, setNearby)}
             style={{ "--row-ink": row.color || "var(--track-color-" + (index() % 8) + ")" }}>
-            <div class="clip-gutter">
+            <button type="button" class="clip-gutter clip-row-button" aria-haspopup="menu"
+              onContextMenu={e => context(e, row)} onClick={e => context(e, row)}
+              onKeyDown={e => {
+                if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row);
+              }}>
               <small>{String(index() + 1).padStart(2, "0")}</small>
               <span title={row.name}>{row.name}</span>
               <Show when={row.muted}><small>{t("tooltip.muted")}</small></Show>
-            </div>
-            <div class="clip-band" onFocusOut={() => setFocused(undefined)} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
+            </button>
+            <div class="clip-band" inert={terminalEditing()} onFocusOut={() => setFocused(undefined)} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
               <PlacementButtons placements={visible()}>{p => {
                 const w = () => (p.end - p.start) * scale();
                 const count = instrumentCount(p);
@@ -438,14 +486,16 @@ export function ClipTimeline() {
                   onFocus={() => setFocused(p)}
                   onPointerDown={e => gesture(e, row, p)}
                   onClick={e => {
+                    if (!canSelectPlacement(p.id)) return;
                     tabOpener = undefined;
                     store.setSelectedPlacementId(p.id);
                     // WebKit leaves pointer-clicked buttons unfocused, so
                     // Tab would otherwise skip the selected placement.
                     e.currentTarget.focus({ preventScroll: true });
                   }}
-                  onDblClick={() => showClipEditor(p.id)}
+                  onDblClick={() => { if (canSelectPlacement(p.id)) showClipEditor(p.id); }}
                   onKeyDown={e => {
+                    if (terminalEditing()) return;
                     // After Escape restores focus, the next Tab leaves the block.
                     if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey
                       && !e.defaultPrevented && !e.isComposing && !e.repeat && !blocked() && p.kind === "notes") {
@@ -456,10 +506,10 @@ export function ClipTimeline() {
                         e.stopPropagation();
                       }
                     }
-                    if (e.key === "Enter") {
+                    if (e.key === "Enter" && !e.isComposing) {
                       e.preventDefault();
                       e.stopPropagation();
-                      showClipEditor(p.id);
+                      if (canSelectPlacement(p.id)) showClipEditor(p.id);
                     }
                     if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row, p);
                   }}
@@ -504,6 +554,8 @@ export function ClipTimeline() {
         </select>
       </label></div>
     </div>
+    <Show when={rename()} keyed>{target => <InlineTimelineName target={target}
+      close={() => { if (rename() === target) setRename(undefined); }} />}</Show>
     <Show when={prompt()} keyed>{item => {
       const p = item.placement;
       const revision = store.documentRevision();

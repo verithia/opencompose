@@ -182,6 +182,12 @@ the project filename, `conversation` and `host` to the selected values.
 Run `session attach` to use that open document, including unsaved changes.
 The status bar shows `[ocp]` while attached. Apply or discard pending source
 text in the editor before an edit. The desktop keeps its own save decision.
+Finish an open picker or a tempo or meter edit before requesting a change.
+During a terminal write the clip editor waits for the result. You can still
+stop playback. If a reply takes more than five seconds, use **Retry sync**, then
+check the project and request status before repeating an edit. Synchronizing
+reads the project again without submitting another edit.
+
 Run `session detach` to release the attachment. The desktop stays open.
 Returning to the same conversation after viewing the DSL keeps the
 attachment. Switching workspaces revokes it, even if you return to the

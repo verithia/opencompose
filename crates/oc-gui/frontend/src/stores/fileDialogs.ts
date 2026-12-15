@@ -73,9 +73,12 @@ function projectPath(picked: string): string {
  * kept beside it.
  */
 export async function newProjectDialog(kind: ProjectReader = "clip") {
-  if (workspaceStore.busy() || store.loading() || !await store.confirmDiscardChanges()) return;
-  const current = projectPickerTarget();
+  if (workspaceStore.busy() || store.loading()) return;
+  const owner = store.beginDocumentDecision({ reportBusy: true });
+  if (!owner) return;
   try {
+    if (!await store.confirmDiscardChanges(owner)) return;
+    const current = projectPickerTarget();
     const { save } = await import("@tauri-apps/plugin-dialog");
     const picked = await save({
       title: i18n.t(kind === "score" ? "workspace.newScoreProject" : "workspace.newProject"),
@@ -83,21 +86,24 @@ export async function newProjectDialog(kind: ProjectReader = "clip") {
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
     });
     if (!picked) return;
-    if (!current()) {
+    if (!owner.current() || !current()) {
       store.setError(i18n.t("workspace.projectChanged"));
       return;
     }
-    await store.newProjectAt(projectPath(picked), kind);
+    await store.newProjectAt(projectPath(picked), kind, owner);
   } catch (error) {
     store.setError(String(error));
-  }
+  } finally { owner.release(); }
 }
 
 /** File > Move Project: another file for the project, history included. */
 export async function moveProjectDialog() {
   const current = store.filePath();
   const base = store.moveBase();
-  if (!current || !base) return;
+  if (!current || !base || store.hasPendingInput() || store.dslDraft()) return;
+  const owner = store.beginDocumentDecision();
+  if (!owner) return;
+  const stillCurrent = projectPickerTarget();
   try {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const picked = await save({
@@ -105,10 +111,10 @@ export async function moveProjectDialog() {
       defaultPath: current,
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
     });
-    if (picked) await store.moveProject(projectPath(picked), base);
+    if (picked && owner.current() && stillCurrent()) await store.moveProject(projectPath(picked), base);
   } catch (error) {
     store.setError(String(error));
-  }
+  } finally { owner.release(); }
 }
 
 export async function saveFileDialog() {

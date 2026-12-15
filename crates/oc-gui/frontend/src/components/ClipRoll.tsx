@@ -1,9 +1,11 @@
 import { createRollZoom } from "./ClipRollZoom";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
+import { type DraftReader, hasClipDraft, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
+import { terminalEditing } from "../stores/externalProjectChanges";
 import { editClipNote, type ClipNoteChange, type ClipNoteUpdate, type ClipScope } from "../stores/projectApi";
 import { pitchToMidi, pitchToString } from "../types/project";
 import { timedSounds, type Part, type Preset, type Step } from "../utils/clipMusic";
@@ -22,7 +24,6 @@ type Note = NoteFields & {
   start: number; duration: number; channel?: number;
 };
 interface Props {
-  onEditing(value: boolean): void;
   placement: number;
   scope: ClipScope;
   part: Part;
@@ -102,19 +103,14 @@ export function ClipRoll(props: Props) {
     return roll().notes.find(note => note.event === current.event && note.member === current.member) ?? roll().notes[0];
   });
   const title = () => t(props.preset?.source.Kit ? "clipEditor.drums" : "clipEditor.roll");
-  const [pending, setPending] = createSignal<number>();
   const [insertion, insert] = createSignal<NoteFields>();
   const [ghost, preview] = createSignal<Ghost>();
   const [reset, setReset] = createSignal(0);
-  const [dirty, setDirty] = createSignal(false);
-  const submitting = () => pending() === store.documentIdentity().generation;
-  // Routing can replace the whole clip, including the current note form.
-  // Port inspection remains available in both directions.
-  createEffect(() => props.onEditing(dirty() || !!insertion() || !!ghost() || submitting()));
-  onCleanup(() => props.onEditing(false));
+  useDocumentDraft(ghost, "note");
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
-  const blocked = () => submitting() || store.routePending() || !!store.dslDraft() || store.documentLoadPending;
+  const blocked = () => terminalEditing() || store.clipMenuPending() || !!store.dslDraft() || store.documentLoadPending;
+  const mutationBlocked = () => blocked() || hasClipDraft();
   const context = createMemo(() => ({
     // A published Save As can change only the path. Retire the old fields
     // and pointer gesture before scopedEdit reads the new publication epoch.
@@ -132,6 +128,7 @@ export function ClipRoll(props: Props) {
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[aria-pressed=true]");
   const focusNote = () => (active() ?? add)?.focus({ preventScroll: true });
   createEffect(on(context, () => { cancel?.(); insert(undefined); }));
+  createEffect(() => { if (terminalEditing()) cancel?.(); });
   onCleanup(() => cancel?.());
   createEffect(() => {
     const note = selected();
@@ -165,14 +162,13 @@ export function ClipRoll(props: Props) {
     observer.observe(viewport);
     onCleanup(stop);
   });
-  async function commit(change: ClipNoteChange) {
-    if (blocked()) return;
+  async function commit(change: ClipNoteChange, owner?: DraftReader) {
+    if (blocked() || store.documentDecisionActive()) return;
     const before = context();
     let latest = before;
     const opener = document.activeElement;
     const panel = viewport.closest(".ce-performance");
     let restore = false;
-    setPending(before.generation);
     try {
       const ok = await store.scopedEdit(before.revision, async base => {
         const next = await editClipNote(base, {
@@ -185,7 +181,7 @@ export function ClipRoll(props: Props) {
         restore = !!panel?.contains(focused) || (focused === document.body &&
           !!opener?.matches(":disabled") && !!panel?.contains(opener));
         return next;
-      });
+      }, owner);
       if (!ok || !viewport.isConnected || store.documentIdentity().generation !== before.generation ||
         latest.revision !== before.revision || props.placement !== latest.placement ||
         props.part.name !== latest.part.name) return;
@@ -208,7 +204,7 @@ export function ClipRoll(props: Props) {
       if (restore && (document.activeElement === opener || document.activeElement === document.body)) focusNote();
     } catch (error) {
       if (context() === before) store.setError((error as { message?: string })?.message ?? String(error));
-    } finally { setPending(active => active === before.generation ? undefined : active); }
+    }
   }
   function update(note: Note, patch: ClipNoteUpdate) {
     if (Object.keys(patch).length) void commit({ action: "update", event_id: note.event, member: note.member, ...patch });
@@ -218,7 +214,7 @@ export function ClipRoll(props: Props) {
     return pad?.note ? pitchToMidi(pad.note) : undefined;
   }
   function beginInsert(lane?: Lane, start?: number) {
-    if (blocked()) return;
+    if (mutationBlocked()) return;
     const note = selected();
     const key = lane ?? note?.lane ?? defaultLane();
     // Kits can be authored with pitched notes or pad names. Do not mix
@@ -235,7 +231,7 @@ export function ClipRoll(props: Props) {
     return pitch != null ? { pitch } : undefined;
   }
   function navigate(event: KeyboardEvent, index: number) {
-    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (terminalEditing() || event.altKey || event.metaKey || event.ctrlKey) return;
     const notes = roll().notes;
     const note = notes[index];
     const key = event.key;
@@ -274,7 +270,7 @@ export function ClipRoll(props: Props) {
     if (lane != null) return { lane, q: (x - rect.left) / rect.width * roll().end };
   }
   function gesture(e: PointerEvent & { currentTarget: HTMLButtonElement }, note: Note) {
-    if (e.button !== 0 || isSecondaryClick(e) || blocked()) return;
+    if (e.button !== 0 || isSecondaryClick(e) || mutationBlocked() || store.documentDecisionActive()) return;
     select(note);
     insert(undefined);
     e.currentTarget.focus({ preventScroll: true });
@@ -299,12 +295,17 @@ export function ClipRoll(props: Props) {
       if (start !== note.start) patch.start = snapped(start);
       if (Object.keys(patch).length) return { lane: to.lane, start, duration: note.duration, patch };
     };
+    cancel?.();
+    const releaseDrag = holdDocumentWrite(() => before.generation === store.documentIdentity().generation);
     cancel = beginPointerDrag({ element: e.currentTarget, pointerId: e.pointerId, cursor: resize ? "ew-resize" : "move",
       onMove: (x, y) => preview(proposal(x, y)),
       onEnd(committed, release) {
+        cancel = undefined;
         preview(undefined);
-        const final = committed && release && proposal(release.clientX, release.clientY);
-        if (final) update(note, final.patch);
+        try {
+          const final = committed && release && proposal(release.clientX, release.clientY);
+          if (final) update(note, final.patch);
+        } finally { releaseDrag(); }
       },
     });
   }
@@ -317,7 +318,7 @@ export function ClipRoll(props: Props) {
   return <section class="ce-performance" role="group" aria-label={title()}>
     <header><strong>{title()}</strong><span>{props.part.name}</span>
       <zoom.Controls />
-      <label>{t("clipEditor.channel")} <select aria-label={t("clipEditor.channel")} disabled={blocked()} value={props.part.midi_channel ?? ""}
+      <label>{t("clipEditor.channel")} <select aria-label={t("clipEditor.channel")} disabled={mutationBlocked()} value={props.part.midi_channel ?? ""}
         onChange={e => {
           const channel = Number(e.currentTarget.value) || null;
           e.currentTarget.value = String(props.part.midi_channel ?? "");
@@ -330,9 +331,9 @@ export function ClipRoll(props: Props) {
         <span>{t("clip.info.transpose")} {fmt(shift().semitones + (shift().cents ?? 0) / 100)}</span>}
       </Show>
       <Show when={!insertion()}>
-        <button ref={add} type="button" disabled={blocked()} onClick={() => beginInsert()}>{t("clipEditor.insert")}</button>
+        <button ref={add} type="button" disabled={mutationBlocked()} onClick={() => beginInsert()}>{t("clipEditor.insert")}</button>
         <Show when={selected()}>{note =>
-          <button type="button" disabled={blocked()} onClick={() => void commit({ action: "delete", event_id: note().event })}>
+          <button type="button" disabled={mutationBlocked()} onClick={() => void commit({ action: "delete", event_id: note().event })}>
             {t("clipEditor.deleteEvent")}</button>}
         </Show>
       </Show>
@@ -367,8 +368,8 @@ export function ClipRoll(props: Props) {
     <footer>
       <Show when={fields()} keyed>{field =>
         <Show when={field.data} fallback={t("clipEditor.noNotes")}>{data =>
-          <ClipNoteFields onDirty={setDirty} initial={data()} selected={field.insert ? undefined : field.owner.note} pads={roll().pads} disabled={blocked()}
-            submit={change => { if (fields() === field) void commit(change); }}
+          <ClipNoteFields initial={data()} selected={field.insert ? undefined : field.owner.note} pads={roll().pads} disabled={blocked()}
+            submit={(change, owner) => { if (fields() === field) void commit(change, owner); }}
             cancel={() => { insert(undefined); setReset(v => v + 1); focusNote(); }} />}
         </Show>}
       </Show>

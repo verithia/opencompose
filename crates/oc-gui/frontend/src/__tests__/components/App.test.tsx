@@ -3,7 +3,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, fireEvent, waitFor } from "@solidjs/testing-library";
-import { invokeMock, makeSnapshot } from "../setup";
+import { invokeMock, listenMock, makeSnapshot } from "../setup";
 import App from "../../App";
 import { panelStore } from "../../stores/panels";
 import { i18n } from "../../stores/i18n";
@@ -49,6 +49,44 @@ describe("App", () => {
   it("shows status bar with track count", async () => {
     const { findByText } = render(() => <App />);
     expect(await findByText("0 tracks")).toBeInTheDocument();
+  });
+
+  it("delays the terminal activity label and lets the user retry a missed synchronization", async () => {
+    const stamp = { revision: 3, document_start: 1, content_epoch: 4 };
+    let finish!: (value: typeof stamp) => void;
+    let project = { ...makeSnapshot(), ...stamp, file_path: "/music/song.ocp" };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "terminal_edit_answer") return new Promise(resolve => { finish = resolve; });
+      if (cmd === "get_project") return project;
+      if (cmd === "take_startup_project") return null;
+      if (cmd === "scan_plugins") return [];
+      return makeSnapshot();
+    });
+    const { container } = render(() => <App />);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === "workspaces_list")).toBe(true));
+    const check = listenMock.mock.calls.find(([event]) => event === "terminal_edit_check")![1];
+    const status = container.querySelector(".status-project")!;
+    vi.useFakeTimers();
+    try {
+      check({ payload: { ...stamp, reply: "terminal-ready-" + "a".repeat(64) } });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(status).not.toHaveTextContent(i18n.t("status.terminalWriting"));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(status).toHaveTextContent(i18n.t("status.terminalWriting"));
+      expect(container.querySelector(".transport-btn.stop")?.closest("[inert]")).toBeNull();
+      const end = { ...stamp, revision: 4, content_epoch: 5 };
+      finish(end);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveTextContent(i18n.t("status.terminalRetry"));
+      project = { ...project, ...end, project: { ...project.project, name: "Edited" } };
+      fireEvent.click(status.querySelector("button")!);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveTextContent("Edited");
+      expect(status).not.toHaveTextContent(i18n.t("status.terminalRetry"));
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "terminal_edit_answer")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps status information but no longer renders the project path", async () => {

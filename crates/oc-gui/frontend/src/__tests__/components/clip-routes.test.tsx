@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { i18n, LOCALES } from "../../stores/i18n";
 import { store } from "../../stores/project";
-import { invokeMock, makeSnapshot } from "../setup";
+import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
+import { invokeMock, listenMock, makeSnapshot } from "../setup";
 
 const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
 const keyReturn = { Sidechain: { owner: { Clip: { clip: "Song", instrument: "Keys", output: "Main" } },
@@ -52,6 +53,7 @@ beforeEach(async () => {
     if (command === "get_project") return fixture();
     if (command === "get_undo_state") return { can_undo: true, can_redo: false };
     if (command === "clip_edit_output") return edit();
+    if (command === "terminal_edit_answer") return null;
     throw new Error("Unexpected command " + command);
   });
   await store.initProject();
@@ -75,6 +77,30 @@ it("shows the existing graph, skips duplicate, feedback and unsupported inputs, 
   key("Escape");
   expect(opener).toHaveFocus();
   expect(requests()).toEqual([]);
+});
+
+it("keeps a route search usable when an admitted replacement fails", async () => {
+  fireEvent.click(add());
+  await waitFor(() => expect(input()).toHaveFocus());
+  search("Return");
+  const owner = store.beginDocumentDecision()!;
+  const identity = store.documentIdentity();
+  const opening = store.confirmDiscardChanges(owner);
+  store.answerUnsavedPrompt("discard");
+  expect(await opening).toBe(true);
+  const previous = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_project") throw new Error("Open failed");
+    return previous(command, args);
+  });
+  try {
+    expect(await store.openFile("/next.ocp", "clip", owner)).toBe(false);
+  } finally { owner.release(); }
+  expect(store.documentIdentity()).toBe(identity);
+  expect(input()).toHaveValue("Return");
+  expect(input()).toHaveFocus();
+  key("Enter");
+  await waitFor(() => expect(requests()).toHaveLength(1));
 });
 
 it("reconnects a disconnected auxiliary output after switching shared placement", async () => {
@@ -485,4 +511,103 @@ it.each([true, false])("distinguishes literal Bus Master and Master in either de
   key("Enter");
   await waitFor(() => expect(store.documentRevision()).toBe(12));
   expect(requests()).toMatchObject([{ output_id: 33, action: { kind: "add", to: { kind: "bus", bus_id: 43 } } }]);
+});
+
+async function attach(ready = Promise.resolve()) {
+  listenMock.mockClear();
+  onTestFinished(mountExternalProjectChanges(ready));
+  await Promise.resolve();
+  const listener = (name: string) => listenMock.mock.calls.find(([event]) => event === name)![1];
+  return {
+    check(digit: string, accept: boolean) {
+      const reply = "terminal-ready-" + digit.repeat(64);
+      listener("terminal_edit_check")({ payload: { reply, revision: 10, content_epoch: 11, document_start: 3 } });
+      expect(invokeMock).toHaveBeenCalledWith("terminal_edit_answer", { reply, accept });
+    },
+    publish(snapshot: ReturnType<typeof fixture>) {
+      listener("agent_project_changed")({ payload: { snapshot, replaces_document: false } });
+    },
+  };
+}
+
+it("protects bus search and naming, and admits a terminal edit after both Escape steps", async () => {
+  const terminal = await attach();
+  fireEvent.click(add());
+  search("Hall");
+  terminal.check("a", false);
+  expect(input()).toHaveValue("Hall");
+  const field = newBus();
+  fireEvent.input(field, { target: { value: "Long Hall" } });
+  terminal.check("b", false);
+  expect(field).toHaveValue("Long Hall");
+  fireEvent.keyDown(field, { key: "Escape" });
+  expect(input()).toHaveValue("Hall");
+  terminal.check("c", false);
+  key("Escape");
+  invokeMock.mockResolvedValueOnce(fixture());
+  terminal.check("d", true);
+  await waitFor(() => expect(terminalEditing()).toBe(false));
+  expect(requests()).toEqual([]);
+});
+
+it("refuses a terminal edit while a removed send is awaiting publication", async () => {
+  const terminal = await attach();
+  let finish!: () => void;
+  edit = () => new Promise(resolve => { finish = () => resolve(fixture(11)); });
+  fireEvent.click(button(/^Remove send to Master/));
+  terminal.check("a", false);
+  expect(terminalEditing()).toBe(false);
+  finish();
+  await waitFor(() => expect(store.documentRevision()).toBe(11));
+  expect(requests()).toHaveLength(1);
+  expect(add()).toBeEnabled();
+});
+
+it("reserves every route entry point through a stale snapshot until the terminal edit arrives", async () => {
+  const terminal = await attach();
+  let release!: () => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(fixture(12)); }));
+  terminal.check("a", true);
+  const blocked = () => {
+    for (const control of [add(), button(/^Connection target/), button(/^Remove send to Master/)]) {
+      expect(control).toBeDisabled();
+      fireEvent.click(control);
+    }
+    fireEvent.keyDown(button(/^Main/), { key: "B", shiftKey: true });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(requests()).toEqual([]);
+  };
+  try {
+    blocked();
+    release();
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "get_project")).toHaveLength(2));
+    terminal.publish(fixture(11));
+    blocked();
+  } finally {
+    release();
+    terminal.publish(fixture(12));
+  }
+  await waitFor(() => expect(add()).toBeEnabled());
+  fireEvent.keyDown(button(/^Main/), { key: "B", shiftKey: true });
+  search("room");
+  edit = async () => fixture(13);
+  key("Enter");
+  await waitFor(() => expect(store.documentRevision()).toBe(13));
+  expect(requests()[0].base).toMatchObject({ revision: 12, content_epoch: 13 });
+});
+
+it("submits a route with the newest inverse epoch buffered at startup", async () => {
+  let ready!: () => void;
+  const terminal = await attach(new Promise<void>(resolve => { ready = resolve; }));
+  terminal.publish(fixture());
+  terminal.publish({ ...fixture(), content_epoch: 13 });
+  terminal.publish(fixture());
+  terminal.publish({ ...fixture(), content_epoch: 14, transaction_id: 1 });
+  terminal.publish({ ...fixture(10, 7), content_epoch: 15 });
+  ready();
+  await Promise.resolve();
+  edit = async () => ({ ...fixture(11), content_epoch: 14 });
+  fireEvent.click(button(/^Remove send to Master/));
+  await waitFor(() => expect(store.documentRevision()).toBe(11));
+  expect(requests()[0].base).toMatchObject({ revision: 10, content_epoch: 13 });
 });

@@ -15,6 +15,7 @@ import { clipRows } from "../utils/clipRows";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
+import { captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite } from "./documentAdmission";
 import { i18n } from "./i18n";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
 import { createMixerActions } from "./mixerActions";
@@ -113,7 +114,8 @@ const {
   clearUndoHistory,
 } = createUndoStore(applySnapshot, setError,
   () => `${projectLoadEpoch}:${loadingDocument() ? documentLoadPending : "ready"}:${documentIdentity().generation}:${documentRevision()}`,
-  () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null);
+  () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null,
+  reserveHistoryStep);
 
 const {
   loop,
@@ -596,56 +598,123 @@ async function updateWindowTitle(name: string | null, path: string | null, isDir
 /** The answer to the unsaved-changes prompt that precedes a destructive load. */
 export type UnsavedAnswer = "save" | "discard" | "cancel";
 
-const [unsavedPrompt, setUnsavedPrompt] = createSignal<
-  ((answer: UnsavedAnswer) => void) | null
->(null);
+export interface DocumentDecision {
+  current(): boolean;
+  refreshAfterWrite(): void;
+  coversDrafts(): boolean;
+  release(): void;
+}
 
-/**
- * Ask Save / Don't Save / Cancel before a load replaces a dirty document.
- *
- * True means the caller may replace the document: Don't Save, or a Save that
- * the document accepted. Cancel answers false and writes nothing, so the file
- * and the document stay as they were.
- */
-async function confirmDiscardChanges(): Promise<boolean> {
-  if (!dirty()) return true;
-  const draft = dslDraft();
+type UnsavedPrompt = { answer: (answer: UnsavedAnswer) => void; owner: DocumentDecision };
+const [unsavedPrompt, setUnsavedPrompt] = createSignal<UnsavedPrompt | null>(null);
+const [savingPrompt, setSavingPrompt] = createSignal<UnsavedPrompt | null>(null);
+const [decision, setDecision] = createSignal<DocumentDecision | null>(null);
+const unsavedBusy = () => !!unsavedPrompt() && savingPrompt() === unsavedPrompt();
+// The first save can rebind editor targets to collected resources or a new path.
+const canSaveAlongsideDrafts = () => filePath() !== null || !hasDocumentDraft();
+const documentDecisionActive = () => decision() !== null;
+const documentDecisionPending = () => documentDecisionActive() || loadingDocument() || documentWritePending();
+
+function captureDecisionBase() {
+  const target = clockTarget();
+  const path = filePath();
+  return () => {
+    const live = clockTarget();
+    return target.generation === live.generation && target.document_start === live.document_start
+      && target.revision === live.revision && target.content_epoch === live.content_epoch
+      && target.save_epoch === live.save_epoch && path === filePath();
+  };
+}
+
+function holdProjectWrite(scope?: "clip") {
   const generation = documentIdentity().generation;
-  const answer = await new Promise<UnsavedAnswer>((resolve) => {
-    // A second request while the prompt is open answers itself Cancel.
-    if (unsavedPrompt()) {
-      resolve("cancel");
-      return;
-    }
-    setUnsavedPrompt(() => resolve);
-  });
-  if (generation !== documentIdentity().generation) return false;
-  if (answer === "discard") {
-    if (dslDraft() && draft !== dslDraft()) return false;
-    discardOnLoad = dslDraft();
-    return true;
+  return holdDocumentWrite(() => generation === documentIdentity().generation, scope);
+}
+
+function beginDocumentDecision({ reportBusy = false } = {}): DocumentDecision | null {
+  if (documentDecisionPending()) {
+    if (reportBusy && documentWritePending()) setError(i18n.t("project.waitForEdit"));
+    return null;
   }
-  return answer === "save" && !dirty();
+  const generation = documentIdentity().generation;
+  let matchesBase = captureDecisionBase();
+  const matchesFields = captureDocumentDrafts();
+  const owner: DocumentDecision = {
+    current: () => decision() === owner && matchesBase(),
+    refreshAfterWrite: () => {
+      if (decision() === owner && documentIdentity().generation === generation) matchesBase = captureDecisionBase();
+    },
+    coversDrafts: matchesFields,
+    release: () => {
+      if (decision() === owner) {
+        discardOnLoad = null;
+        if (unsavedPrompt()?.owner === owner) resolveUnsaved("cancel");
+        setDecision(null);
+      }
+    },
+  };
+  setDecision(owner);
+  return owner;
 }
 
-/** One of the prompt's answers; the dialog calls this. */
-function answerUnsavedPrompt(answer: UnsavedAnswer) {
-  const resolve = unsavedPrompt();
-  if (!resolve) return;
-  setUnsavedPrompt(null);
-  resolve(answer);
+/** Hold the decision through the prompt, picker and replacement. */
+async function confirmDiscardChanges(held?: DocumentDecision): Promise<boolean> {
+  const owner = held ?? beginDocumentDecision();
+  if (!owner?.current()) return false;
+  let authorized = false;
+  try {
+    if (!dirty() && !hasDocumentDraft()) {
+      authorized = true;
+      return true;
+    }
+    if (unsavedPrompt()) return false;
+    const draft = dslDraft();
+    const stillSameInput = captureDocumentDrafts();
+    const answer = await new Promise<UnsavedAnswer>(resolve => setUnsavedPrompt({ answer: resolve, owner }));
+    if (!owner.current()) return false;
+    if (answer === "discard") {
+      if ((dslDraft() && draft !== dslDraft()) || !stillSameInput()) return false;
+      discardOnLoad = dslDraft();
+      authorized = true;
+      return true;
+    }
+    authorized = answer === "save" && !dirty() && !hasDocumentDraft();
+    return authorized;
+  } finally {
+    if (!held) {
+      // Direct store callers may confirm, then issue the replacement themselves.
+      const approvedSource = authorized ? discardOnLoad : null;
+      owner.release();
+      discardOnLoad = approvedSource;
+    }
+  }
 }
 
-/**
- * The prompt's Save answer: write first, then let the load continue. A failed
- * or cancelled save keeps the prompt open, so the load does not happen without
- * the write the operator asked for.
- */
-async function saveForUnsavedPrompt(): Promise<void> {
+function resolveUnsaved(answer: UnsavedAnswer) {
   const prompt = unsavedPrompt();
   if (!prompt) return;
-  const saved = filePath() ? await saveFile() : await saveAsFile(() => prompt === unsavedPrompt());
-  if (saved && !dirty() && prompt === unsavedPrompt()) answerUnsavedPrompt("save");
+  setUnsavedPrompt(null);
+  prompt.answer(answer);
+}
+
+function answerUnsavedPrompt(answer: UnsavedAnswer) {
+  if (!unsavedBusy()) resolveUnsaved(answer);
+}
+
+/** Save writes the document. A live field still needs its own explicit answer. */
+async function saveForUnsavedPrompt(): Promise<void> {
+  const prompt = unsavedPrompt();
+  if (!prompt || unsavedBusy() || !dirty() || !canSaveAlongsideDrafts() || !prompt.owner.current()) return;
+  setSavingPrompt(prompt);
+  try {
+    const saved = filePath() ? await saveFile(undefined, prompt.owner)
+      : await saveAsFile(() => prompt === unsavedPrompt(), prompt.owner);
+    if (saved && prompt.owner.current() && !dirty() && !hasDocumentDraft() && prompt === unsavedPrompt()) {
+      resolveUnsaved("save");
+    }
+  } finally {
+    if (savingPrompt() === prompt) setSavingPrompt(null);
+  }
 }
 
 async function initStartupProject(): Promise<boolean> {
@@ -663,12 +732,19 @@ async function initStartupProject(): Promise<boolean> {
 let projectLoadEpoch = 0;
 
 /** End the previous audible owner before a destructive project replacement. */
-async function prepareProjectReplacement(): Promise<number> {
+async function prepareProjectReplacement(owner?: DocumentDecision): Promise<number | null> {
+  if (owner && !allowsReplacement(owner)) return null;
   const loadEpoch = ++projectLoadEpoch;
   beginDocumentLoad(loadEpoch, discardOnLoad);
   const stopped = endPlaybackForProjectReplacement();
   if (stopped) await stopped;
-  if (loadEpoch === projectLoadEpoch) resetPosition();
+  if (loadEpoch !== projectLoadEpoch) return null;
+  if (owner && !allowsReplacement(owner)) {
+    await cancelDocumentLoad(loadEpoch, false);
+    setError(i18n.t("workspace.projectChanged"));
+    return null;
+  }
+  resetPosition();
   return loadEpoch;
 }
 
@@ -703,7 +779,8 @@ function moveBase() {
 }
 
 async function moveProject(to: string, base = moveBase()): Promise<boolean> {
-  if (!base) return false;
+  if (!base || !canChangeProjectPath()) return false;
+  const release = holdProjectWrite(authored() ? "clip" : undefined);
   const epoch = projectLoadEpoch;
   try {
     const snap = await api.moveProject(to, base);
@@ -714,7 +791,7 @@ async function moveProject(to: string, base = moveBase()): Promise<boolean> {
   } catch (e) {
     if (epoch === projectLoadEpoch) setError(projectError(e));
     return false;
-  }
+  } finally { release(); }
 }
 
 export type ProjectReader = "clip" | "score";
@@ -725,20 +802,24 @@ export type ProjectReader = "clip" | "score";
  * The name and the directory are part of the document before it is written, so
  * the workspace's New has no rename and no second save to sequence.
  */
-async function newProjectAt(path: string, template: ProjectReader | "starter" = "clip"): Promise<boolean> {
-  if (template === "clip") return clipProject(path, true);
-  return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined));
+async function newProjectAt(path: string, template: ProjectReader | "starter" = "clip", owner?: DocumentDecision): Promise<boolean> {
+  if (template === "clip") return clipProject(path, true, owner);
+  return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined), owner);
 }
 
-function clipProject(path: string, create: boolean) {
+function clipProject(path: string, create: boolean, owner?: DocumentDecision) {
   const expected = Math.max(0, appliedRevision);
   const base = create ? undefined : documentBase(expected);
-  return installNewProject(() => api.clipProject(path, create, expected, base));
+  return installNewProject(() => api.clipProject(path, create, expected, base), owner);
 }
 
-async function installNewProject(create: () => Promise<ProjectSnapshot>): Promise<boolean> {
-  const loadEpoch = await prepareProjectReplacement();
-  if (loadEpoch !== projectLoadEpoch) return false;
+function allowsReplacement(owner: DocumentDecision) {
+  return owner.current() && owner.coversDrafts() && (dslDraft() === null || discardOnLoad === dslDraft());
+}
+
+async function installNewProject(create: () => Promise<ProjectSnapshot>, owner?: DocumentDecision): Promise<boolean> {
+  const loadEpoch = await prepareProjectReplacement(owner);
+  if (loadEpoch === null || loadEpoch !== projectLoadEpoch) return false;
   setLoading(true);
   invalidatePluginPanelCache();
   try {
@@ -770,12 +851,12 @@ async function setProjectName(name: string): Promise<boolean> {
   } catch (e) { setError(String(e)); return false; }
 }
 
-async function openFile(path: string, reader: ProjectReader = "clip"): Promise<boolean> {
-  if (reader === "clip") return clipProject(path, false);
+async function openFile(path: string, reader: ProjectReader = "clip", owner?: DocumentDecision): Promise<boolean> {
+  if (reader === "clip") return clipProject(path, false, owner);
   const expected = Math.max(0, appliedRevision);
   const base = documentBase(expected);
-  const loadEpoch = await prepareProjectReplacement();
-  if (loadEpoch !== projectLoadEpoch) return false;
+  const loadEpoch = await prepareProjectReplacement(owner);
+  if (loadEpoch === null || loadEpoch !== projectLoadEpoch) return false;
   setLoading(true);
   invalidatePluginPanelCache();
   try {
@@ -811,16 +892,24 @@ let savePicker = 0;
 let saveSequence = 0;
 let publishedSave = 0;
 
+function canChangeProjectPath() {
+  const reason = clipEditRefusal(hasDocumentDraft);
+  if (reason) setError(reason);
+  return !reason;
+}
+
 /** Save As, first save and both unsaved prompts share one native picker guard. */
-async function saveAsFile(stillOpen: () => boolean = () => true): Promise<boolean> {
-  if (documentLoadPending !== null) return false;
+async function saveAsFile(stillOpen: () => boolean = () => true, owner?: DocumentDecision): Promise<boolean> {
+  if (documentLoadPending !== null || (owner ? !owner.current() : documentDecisionActive()) || !canChangeProjectPath()) return false;
+  const release = holdProjectWrite();
   const picker = ++savePicker;
   const ownsDocument = documentRequestOwner();
   const revision = appliedRevision;
   const draft = dslDraft();
   const original = filePath();
   const current = () => picker === savePicker && stillOpen() && ownsDocument()
-    && revision === appliedRevision && draft === dslDraft() && original === filePath();
+    && revision === appliedRevision && draft === dslDraft() && original === filePath()
+    && (owner ? owner.current() && canSaveAlongsideDrafts() : !documentDecisionActive());
   try {
     const { save } = await import("@tauri-apps/plugin-dialog");
     if (!current()) return false;
@@ -828,15 +917,23 @@ async function saveAsFile(stillOpen: () => boolean = () => true): Promise<boolea
       defaultPath: original ?? undefined,
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
     });
-    return path && current() ? saveFile(path) : false;
+    return path && current() ? await saveFile(path, owner) : false;
   } catch (error) {
     if (current()) setError(projectError(error));
     return false;
-  }
+  } finally { release(); }
 }
 
-async function saveFile(path?: string): Promise<boolean> {
-  if (documentLoadPending !== null) return false;
+async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolean> {
+  if (documentLoadPending !== null || (owner ? !owner.current() : documentDecisionActive())) return false;
+  // The save dialog can return a bare filename; always persist a reopenable .ocp.
+  const target = path && !/\.ocp$/i.test(path) ? `${path}.ocp` : path;
+  const changesPath = filePath() === null || (target !== undefined && target !== filePath());
+  if (changesPath && !canChangeProjectPath()) return false;
+  // A same-path save changes only the publication stamp. Relocation can
+  // repoint resources and replace the note fields while the write is in flight.
+  const release = holdProjectWrite();
+  let releasePath: (() => void) | undefined;
   ++savePicker;
   const sequence = ++saveSequence;
   const current = documentRequestOwner();
@@ -845,9 +942,14 @@ async function saveFile(path?: string): Promise<boolean> {
     if (dslDraft()) {
       await applyDraft();
       if (dslDraft() || !current() || sequence !== saveSequence) return false;
+      owner?.refreshAfterWrite();
     }
-    // The save dialog can return a bare filename; always persist a reopenable .ocp.
-    const target = path && !/\.ocp$/i.test(path) ? `${path}.ocp` : path;
+    // Applying source acquires its own clip claim. Check for a competing
+    // field again after it settles, before reserving the relocation.
+    if (changesPath && authored()) {
+      if (!canChangeProjectPath()) return false;
+      releasePath = holdProjectWrite("clip");
+    }
     const previousPath = filePath();
     const epochAtStart = snapshotEpoch;
     const revision = appliedRevision;
@@ -866,6 +968,7 @@ async function saveFile(path?: string): Promise<boolean> {
     if (saved.revision < revision || saved.save_epoch <= expectedSaveEpoch || saved.save_epoch < appliedSaveEpoch) return false;
     const currentPath = filePath();
     if (snapshotEpoch !== epochAtStart && currentPath !== previousPath && currentPath !== saved.path) return false;
+    const advanceDecision = owner?.current();
     publishedSave = sequence;
     appliedSaveEpoch = saved.save_epoch;
     const retainedError = current() && sequence === saveSequence ? null : error();
@@ -879,6 +982,7 @@ async function saveFile(path?: string): Promise<boolean> {
     noteDocumentPath(saved.path);
     rekeyStoredLoop(from, saved.path);
     setError(retainedError);
+    if (advanceDecision) owner?.refreshAfterWrite();
     log.info("project", `Saved ${saved.path}`);
     updateWindowTitle(project.name, saved.path, dirty());
     void recoveryStore.refresh();
@@ -886,7 +990,7 @@ async function saveFile(path?: string): Promise<boolean> {
   } catch (e) {
     if (current() && sequence === saveSequence) setError(projectError(e));
     return false;
-  }
+  } finally { releasePath?.(); release(); }
 }
 
 /**
@@ -914,22 +1018,31 @@ async function discardUnsaved(): Promise<boolean> {
  * stays on disk; the restored project is dirty until the user saves.
  */
 async function restoreFromRecovery(path: string): Promise<boolean> {
+  const owner = beginDocumentDecision();
+  if (!owner) return false;
+  try { return await restoreRecoveryUnderDecision(path, owner); }
+  finally { owner.release(); }
+}
+
+async function restoreRecoveryUnderDecision(path: string, owner: DocumentDecision): Promise<boolean> {
   const draft = dslDraft();
-  if (draft) {
+  const sameFields = captureDocumentDrafts();
+  if (draft || hasDocumentDraft()) {
     // The recovery modal already owns focus. Keep its confirmation above it.
-    const generation = documentIdentity().generation;
     try {
       const { ask } = await import("@tauri-apps/plugin-dialog");
-      if (!await ask(i18n.t("dsl.reload"), { title: i18n.t("dialog.unsavedTitle"), kind: "warning" })
-          || draft !== dslDraft() || generation !== documentIdentity().generation) return false;
+      const message = draft ? i18n.t("dsl.reload") :
+        i18n.t("dialog.unsavedOpenBody", { project: project.name || i18n.t("status.untitled") });
+      if (!await ask(message, { title: i18n.t("dialog.unsavedTitle"), kind: "warning" })
+          || draft !== dslDraft() || !sameFields() || !owner.current()) return false;
     } catch (e) {
       recoveryStore.setError(projectError(e));
       return false;
     }
   }
   discardOnLoad = draft;
-  const loadEpoch = await prepareProjectReplacement();
-  if (loadEpoch !== projectLoadEpoch) return false;
+  const loadEpoch = await prepareProjectReplacement(owner);
+  if (loadEpoch === null || loadEpoch !== projectLoadEpoch) return false;
   recoveryStore.beginRestore();
   setLoading(true);
   invalidatePluginPanelCache();
@@ -960,21 +1073,33 @@ async function restoreFromRecovery(path: string): Promise<boolean> {
   }
 }
 
-function movePlacement(placement: number, track: number, start: string, expected: number) {
-  return placementEdit(expected, () => api.movePlacement(placement, track, start, expected));
+function movePlacement(placement: number, track: number, start: string, expected: number, owner?: DraftReader) {
+  return placementEdit(expected, () => api.movePlacement(placement, track, start, expected), owner);
 }
 
 function makePlacementUnique(placement: number, name: string, expected: number) {
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
 }
 
-// The source port can unmount while a routing command is in flight.
-// Keep the reservation on its document, independent of dock navigation.
-const [routing, setRouting] = createSignal<{ generation: number; revision: number; path: string | null }>();
-function routePending() {
-  const owner = routing();
-  return !!owner && owner.generation === documentIdentity().generation && owner.revision === documentRevision()
-    && owner.path === filePath();
+// A published clip edit can rebuild clip forms. Its write claim
+// survives navigation and belongs to the document that submitted it.
+const clipMenuPending = () => documentWritePending("clip");
+const clipEditBlocked = (owner?: DraftReader) => clipMenuPending() || hasClipDraft(owner);
+
+function clipEditRefusal(hasDraft = hasClipDraft): string | null {
+  if (clipMenuPending()) return i18n.t("project.waitForEdit");
+  return hasDraft() ? i18n.t("project.finishDraft") : null;
+}
+
+function reserveHistoryStep() {
+  if (documentDecisionActive()) return null;
+  if (!authored()) return;
+  const reason = clipEditRefusal();
+  if (reason) {
+    setError(reason);
+    return null;
+  }
+  return holdProjectWrite("clip");
 }
 
 // Only an isolated output edit guarantees an identical performance with
@@ -984,20 +1109,27 @@ function outputOccurrence(source: ProjectSnapshot["authored"]) {
   return source && outputOccurrences.get(source);
 }
 
-async function editOutput(expected: number, request: api.OutputEdit) {
-  if (routePending()) return false;
-  const owner = { generation: documentIdentity().generation, revision: expected, path: filePath() };
-  setRouting(owner);
-  try {
-    return await scopedEdit(expected, async base => {
-      const snapshot = await api.editOutput(base, request);
-      if (request.scope === "occurrence" && snapshot.authored)
-        outputOccurrences.set(snapshot.authored, request.placement_id);
-      return snapshot;
-    });
-  } finally {
-    if (routing() === owner) setRouting(undefined);
-  }
+function editOutput(expected: number, request: api.OutputEdit) {
+  return scopedEdit(expected, async base => {
+    const snapshot = await api.editOutput(base, request);
+    if (request.scope === "occurrence" && snapshot.authored)
+      outputOccurrences.set(snapshot.authored, request.placement_id);
+    return snapshot;
+  });
+}
+
+/** Keep menu actions on the captured publication and inline names on the captured content. */
+function captureLabelEdit() {
+  const current = documentRequestOwner();
+  const revision = documentRevision();
+  const content = appliedContentEpoch();
+  const saved = appliedSaveEpoch;
+  const path = filePath();
+  return async (edit: api.LabelEdit, owner?: DraftReader) => {
+    if (!current() || content !== appliedContentEpoch() || path !== filePath() ||
+        (!owner && saved !== appliedSaveEpoch)) return false;
+    return scopedEdit(revision, base => api.clipLabel(base, edit), owner);
+  };
 }
 
 function documentBase(expected: number): api.ClipBase | undefined {
@@ -1007,23 +1139,23 @@ function documentBase(expected: number): api.ClipBase | undefined {
     content_epoch: contentEpoch, save_epoch: appliedSaveEpoch };
 }
 
-async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>) {
+async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>, owner?: DraftReader) {
   const base = documentBase(expected);
-  return base ? placementEdit(expected, () => submit(base)) : false;
+  return base ? placementEdit(expected, () => submit(base), owner) : false;
 }
 
-async function placementEdit(expected: number, submit: () => Promise<ProjectSnapshot>) {
-  if (dslDraft()) return false;
-  if (documentLoadPending !== null || expected !== documentRevision()) return false;
+async function placementEdit(expected: number, submit: () => Promise<ProjectSnapshot>, owner?: DraftReader) {
+  if (dslDraft() || clipEditBlocked(owner)) return false;
+  if (documentLoadPending !== null || documentDecisionActive() || expected !== documentRevision()) return false;
+  const release = holdProjectWrite("clip");
   const generation = documentIdentity().generation;
-  let snapshot: ProjectSnapshot;
   try {
-    snapshot = await submit();
+    const snapshot = await submit();
+    return generation === documentIdentity().generation && applyWithUndo(snapshot, "placementEdit");
   } catch (error) {
     if (documentLoadPending !== null || generation !== documentIdentity().generation) return false;
     throw error;
-  }
-  return generation === documentIdentity().generation && applyWithUndo(snapshot, "placementEdit");
+  } finally { release(); }
 }
 
 async function applyDraft() {
@@ -1031,14 +1163,18 @@ async function applyDraft() {
   if (!draft) return;
   if (staleDraft() || documentLoadPending !== null) throw new Error(i18n.t("dsl.stale"));
   if (applyingDraft) return applyingDraft;
-  applyingDraft = updateDsl(draft.source, draft.revision);
+  const refusal = clipEditRefusal();
+  if (refusal) throw new Error(refusal);
+  const release = holdProjectWrite(authored() ? "clip" : undefined);
   try {
+    applyingDraft = updateDsl(draft.source, draft.revision);
     await applyingDraft;
     // A successful parse can normalize the text. Never clear a newer edit.
     if (dslDraft() === draft) setDslDraft(null);
   } finally {
     applyingDraft = null;
     if (!staleDraft() && dslDraft()?.source === dslSource()) setDslDraft(null);
+    release();
   }
 }
 
@@ -1181,10 +1317,15 @@ async function removeTrack(trackIndex: number) {
 }
 
 async function renameTrack(trackIndex: number, newName: string) {
+  if (documentDecisionActive()) return;
+  const generation = documentIdentity().generation;
+  const release = holdProjectWrite();
   try {
     const snap = await api.renameTrack(trackIndex, newName);
-    applyWithUndo(snap);
-  } catch (e) { setError(String(e)); }
+    if (generation === documentIdentity().generation) applyWithUndo(snap);
+  } catch (e) {
+    if (generation === documentIdentity().generation) setError(String(e));
+  } finally { release(); }
 }
 
 async function extendPhraseRange(trackIndex: number, phraseIndex: number, endBar: number, endBeat: number, endSub: number) {
@@ -1207,6 +1348,8 @@ type ClockTarget = ReturnType<typeof clockTarget>;
 function clockReadOnly(kind: api.ClockEdit["kind"]): string | null {
   if (!authored()) return null;
   if (dslDraft()) return i18n.t("toolbar.clockDraft");
+  const refusal = clipEditRefusal();
+  if (refusal) return refusal;
   if (documentStart === undefined || appliedContentEpoch() === undefined || projectLoading()) {
     return i18n.t("toolbar.clockStale");
   }
@@ -1223,13 +1366,14 @@ async function changeClock(edit: api.ClockEdit, target: ClockTarget) {
   const unchanged = () => target.revision === documentRevision() && target.clips === !!authored()
     && target.content_epoch === appliedContentEpoch() && target.save_epoch === appliedSaveEpoch
     && target.document_start === documentStart;
-  if (!current()) return;
+  if (!current() || documentDecisionActive()) return;
   if (!unchanged()) {
     setError(i18n.t("toolbar.clockStale"));
     return;
   }
   const reason = clockReadOnly(edit.kind);
   if (reason) { setError(reason); return; }
+  const release = holdProjectWrite(target.clips ? "clip" : undefined);
   try {
     let snap: ProjectSnapshot;
     if (target.clips) {
@@ -1248,7 +1392,7 @@ async function changeClock(edit: api.ClockEdit, target: ClockTarget) {
     setError(issue?.code === "mapped" ? i18n.t("toolbar.clockMapped")
       : issue?.code === "stale" ? i18n.t("toolbar.clockStale")
       : i18n.t("toolbar.clockRefused") + " " + (issue?.message ?? String(error)));
-  }
+  } finally { release(); }
 }
 
 function setTempo(tempo: number, target = clockTarget()) {
@@ -2226,16 +2370,24 @@ export const store = {
   movePlacement,
   makePlacementUnique,
   scopedEdit,
-  routePending,
+  clipMenuPending,
+  clipEditBlocked,
   outputOccurrence,
   editOutput,
+  captureLabelEdit,
   moveProject,
   moveBase,
   setProjectName,
   openFile,
   saveFile,
   saveAsFile,
-  unsavedPrompt,
+  unsavedPrompt: () => unsavedPrompt()?.answer ?? null,
+  unsavedBusy,
+  canSaveAlongsideDrafts,
+  hasPendingInput: hasDocumentDraft,
+  documentDecisionActive,
+  documentDecisionPending,
+  beginDocumentDecision,
   confirmDiscardChanges,
   answerUnsavedPrompt,
   saveForUnsavedPrompt,
@@ -2251,7 +2403,8 @@ export const store = {
   applyPreviewSnapshot: applySnapshot,
   applyExternalSnapshot,
   acceptsTerminalEdit: (revision: number) => documentLoadPending === null
-    && appliedRevision === revision && !dslDraft() && !applyingDraft && !routePending(),
+    && appliedRevision === revision && !documentDecisionPending()
+    && !dslDraft() && !hasTerminalDraft(),
   /** Repaint the history after the preview's accept wrote its one entry. */
   refreshPreviewHistory: refreshUndoState,
   /** A sample add commits its own undo entry; the panel only publishes it. */
