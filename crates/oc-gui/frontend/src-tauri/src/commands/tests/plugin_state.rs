@@ -67,7 +67,7 @@ impl FixtureBundle {
         std::fs::create_dir_all(&root).unwrap();
         let library = super::support::lv2_fixture_library();
         let binary = library.file_name().unwrap().to_string_lossy().into_owned();
-        std::fs::copy(&library, root.join(&binary)).unwrap();
+        std::fs::copy(library, root.join(&binary)).unwrap();
         let manifest = format!(
             r#"
 @prefix lv2: <http://lv2plug.in/ns/lv2core#> .

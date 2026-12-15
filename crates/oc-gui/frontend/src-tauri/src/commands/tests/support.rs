@@ -98,31 +98,7 @@ impl Drop for TempDir {
     }
 }
 
-/// Build the LV2 fixture cdylib once per process and return its path.
-pub(crate) fn lv2_fixture_library() -> std::path::PathBuf {
-    static FIXTURE: std::sync::OnceLock<(std::path::PathBuf, std::path::PathBuf)> =
-        std::sync::OnceLock::new();
-    FIXTURE
-        .get_or_init(|| {
-            let directory = oc_test_support::build_dir("lv2-fixture");
-            let extension = if cfg!(target_os = "macos") {
-                "dylib"
-            } else if cfg!(windows) {
-                "dll"
-            } else {
-                "so"
-            };
-            let output = directory.join(format!("lv2_fixture.{extension}"));
-            let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../oc-host/tests/fixtures/build_lv2_fixture.sh");
-            let status = std::process::Command::new("sh")
-                .arg(&script)
-                .arg(&output)
-                .status()
-                .expect("run the LV2 fixture build script");
-            assert!(status.success(), "fixture build failed: {status}");
-            (directory, output)
-        })
-        .1
-        .clone()
+pub(crate) fn lv2_fixture_library() -> &'static std::path::Path {
+    oc_host::test_support::lv2_module_fixture()
+        .expect("native LV2 fixture built for this host target")
 }

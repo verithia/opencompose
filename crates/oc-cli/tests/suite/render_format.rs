@@ -105,8 +105,12 @@ fn sample_format_selects_the_file_precision() {
     }
 
     let default = render(&dir, &text, "default", &[]);
-    assert!(default.status.success());
-    assert_eq!(spec(&dir.join("default.wav")).bits_per_sample, 16);
+    assert!(default.status.success(), "{default:?}");
+    let path = dir.join("default.wav");
+    assert_eq!(spec(&path).bits_per_sample, 16);
+    let stdout = String::from_utf8_lossy(&default.stdout);
+    assert_eq!(stdout.matches("  Wrote ").count(), 1, "{stdout}");
+    assert!(stdout.contains(&path.display().to_string()), "{stdout}");
 }
 
 #[test]
@@ -135,19 +139,6 @@ fn a_project_export_block_sets_the_default_and_flags_override_it() {
     let spec = spec(&dir.join("override.wav"));
     assert_eq!(spec.bits_per_sample, 32);
     assert_eq!(spec.sample_format, hound::SampleFormat::Float);
-}
-
-#[test]
-fn a_render_reports_the_written_path_once() {
-    let dir = temp_dir("wrote-path");
-    let output = render(&dir, &project_text(""), "wrote-path", &[]);
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.matches("  Wrote ").count(), 1, "{stdout}");
-    assert!(
-        stdout.contains(&dir.join("wrote-path.wav").display().to_string()),
-        "{stdout}"
-    );
 }
 
 #[test]

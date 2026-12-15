@@ -7,21 +7,20 @@
  * no horizontal overflow, no clipped routing button labels, an edge hit target
  * at least 8px tall in screen space, and a connection inspector that fits.
  *
- * Run with `npm run layout-check`. Screenshots land in
- * `tmp/layout-check/shots/routeui-{320,900,1440}.png`.
+ * Run with `npm run layout-check`. Set `OCP_LAYOUT_ARTIFACT_DIR` to keep
+ * the passing fixture HTML and screenshots.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { fireEvent, render } from "@solidjs/testing-library";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
 import { TRANSPORT_STOPPED, invokeMock, makePattern, makeSnapshot, makeTrack } from "../setup";
 import { store } from "../../stores/project";
 import { Mixer } from "../../components/Mixer";
+import { withLayoutDiagnostics, writePassingLayoutArtifact } from "./capture";
 
 const STYLE_ROOT = path.resolve(process.cwd(), "src/styles");
-const TMP_DIR = path.resolve(process.cwd(), "tmp/layout-check");
-const SHOT_DIR = path.resolve(process.cwd(), "tmp/layout-check/shots");
 const WIDTHS = [320, 900, 1440] as const;
 const VIEWPORT_HEIGHT = 900;
 
@@ -184,8 +183,6 @@ describe("mixer routing layout", () => {
   let browser: Browser;
 
   beforeAll(async () => {
-    mkdirSync(TMP_DIR, { recursive: true });
-    mkdirSync(SHOT_DIR, { recursive: true });
     browser = await chromium.launch({ channel: "chrome", headless: true });
   });
 
@@ -234,15 +231,16 @@ describe("mixer routing layout", () => {
 
   it("keeps the routing editor unclipped at 320, 900 and 1440px", async () => {
     const html = fixtureHtml();
-    const fixturePath = path.join(TMP_DIR, "routing-layout.html");
-    writeFileSync(fixturePath, html);
+    await writePassingLayoutArtifact("routing-layout.html", file => writeFileSync(file, html));
 
     const page = await browser.newPage({ viewport: { width: 1440, height: VIEWPORT_HEIGHT } });
     const consoleErrors: string[] = [];
     page.on("pageerror", (error) => consoleErrors.push(error.message));
 
-    try {
+    let currentWidth: number = WIDTHS[0];
+    await withLayoutDiagnostics(page, () => `routeui-${currentWidth}`, async () => {
       for (const width of WIDTHS) {
+        currentWidth = width;
         await page.setViewportSize({ width, height: VIEWPORT_HEIGHT });
         await page.setContent(html, { waitUntil: "load" });
         await page.waitForSelector(".mixer-panel");
@@ -279,16 +277,12 @@ describe("mixer routing layout", () => {
         expect(layout.connection.right, `${width}px connection off-screen`)
           .toBeLessThanOrEqual(layout.connection.viewportWidth + 1);
 
-        await page.locator(".connection-detail").scrollIntoViewIfNeeded();
-        await page.screenshot({
-          path: path.join(SHOT_DIR, `routeui-${width}.png`),
-          animations: "disabled",
+        await writePassingLayoutArtifact(`routeui-${width}.png`, async file => {
+          await page.locator(".connection-detail").scrollIntoViewIfNeeded();
+          await page.screenshot({ path: file, animations: "disabled" });
         });
+        expect(consoleErrors, `${width}px page errors`).toEqual([]);
       }
-
-      expect(consoleErrors, "page errors").toEqual([]);
-    } finally {
-      await page.close();
-    }
+    });
   });
 });

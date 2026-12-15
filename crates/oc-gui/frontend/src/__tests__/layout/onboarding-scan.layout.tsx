@@ -7,13 +7,13 @@
  * the card, long paths are clipped instead of widening a list, and a long list
  * scrolls inside its fold.
  *
- * Run with `npm run layout-check`. Screenshots land in
- * `tmp/layout-check/shots/onboarding-<page>-<platform>-<locale>-<theme>.png`.
+ * Run with `npm run layout-check`. Set `OCP_LAYOUT_ARTIFACT_DIR` to keep
+ * screenshots of passing fixtures.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { capture } from "./capture";
+import { capture, withLayoutDiagnostics, writePassingLayoutArtifact } from "./capture";
 import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
 import { guidePages, onboardingStore, type GuidePage } from "../../stores/onboarding";
@@ -39,7 +39,6 @@ import type {
 import { invokeMock, listenMock } from "../setup";
 
 const STYLE_ROOT = path.resolve(process.cwd(), "src/styles");
-const SHOT_DIR = path.resolve(process.cwd(), "tmp/layout-check/shots");
 const manifest = readFileSync(path.join(STYLE_ROOT, "daw.css"), "utf8");
 const stylesheet = [...manifest.matchAll(/@import\s+"([^"]+)";/g)]
   .map((match) => readFileSync(path.resolve(STYLE_ROOT, match[1]), "utf8")).join("\n")
@@ -222,7 +221,6 @@ function summaryFor(platform: string, sparse: boolean): LocalContentSummary {
 let browser: Browser;
 beforeAll(async () => {
   browser = await chromium.launch({ headless: true });
-  mkdirSync(SHOT_DIR, { recursive: true });
 });
 afterAll(async () => { await browser?.close(); });
 afterEach(() => {
@@ -304,17 +302,30 @@ async function renderCapture(page: import("@playwright/test").Page, container: H
 
 async function shoot(container: HTMLElement, theme: string, name: string, checks: (page: import("@playwright/test").Page) => Promise<string[]>) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 1600 } });
-  try {
+  const artifact = `onboarding-${name}`;
+  await withLayoutDiagnostics(page, () => artifact, async () => {
     await page.setContent(`<!doctype html><html data-theme="${theme}"><head>
       <meta charset="utf-8"><style>${stylesheet} html,body{margin:0}
       *,*::before,*::after{animation:none!important;transition:none!important}</style></head>
       <body></body></html>`);
     await renderCapture(page, container, container.querySelector(".onboarding-scan") ? "scan" : "picks");
     expect(await checks(page)).toEqual([]);
-    await capture(page, path.join(SHOT_DIR, `onboarding-${name}.png`), true);
-  } finally {
-    await page.close();
+    await writePassingLayoutArtifact(`${artifact}.png`, file => capture(page, file, true));
+  });
+}
+
+async function withPendingRequest(check: () => Promise<void>, settle: () => Promise<void>) {
+  try {
+    await check();
+  } catch (error) {
+    try {
+      await settle();
+    } catch (cleanupError) {
+      console.warn("Could not settle the onboarding request.", cleanupError);
+    }
+    throw error;
   }
+  await settle();
 }
 
 /** Everything that must stay inside the card, plus any page-specific checks. */
@@ -618,17 +629,17 @@ describe("first-run scan page layout", () => {
       });
       const fixture = scanPage();
       await screen.findByText(i18n.t("onboarding.scan.titleDone"));
-      loadSuggestions();
-      try {
+      await withPendingRequest(async () => {
+        loadSuggestions();
         await screen.findByText(i18n.t("onboarding.plugins.loading"));
         await waitFor(() => expect(pluginStore.refreshing()).toBe(true));
         await shoot(fixture.container, "graphite", `picks-loading-${locale}`, (page) =>
           fitsCard(page, ".onboarding-tools-loading"));
-      } finally {
+      }, async () => {
         // Requests survive the guide closing, so settle the fixture before the next case.
         finish();
         await waitFor(() => expect(guideInstall.indexBusy()).toBe(false));
-      }
+      });
       await screen.findByText(i18n.t("onboarding.picks.offline"));
     });
   }
@@ -646,27 +657,27 @@ describe("first-run scan page layout", () => {
       answer("macos-aarch64", summaryFor("macos-aarch64", true));
       const original = invokeMock.getMockImplementation()!;
       let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
       invokeMock.mockImplementation((command: string, ...args: unknown[]) =>
-        command === "sound_pack_install" ? new Promise<void>(resolve => { finish = resolve; }) : original(command, ...args));
+        command === "sound_pack_install" ? pending : original(command, ...args));
       const fixture = scanPage();
       await screen.findByText(i18n.t("onboarding.scan.titleDone"));
       loadSuggestions();
 
       const card = (await screen.findByText("GeneralUser GS")).closest("article")!;
-      fireEvent.click(card.querySelector(".onboarding-tool-action button")!);
-      await waitFor(() => expect(emit).toBeDefined());
-      emit({ id: "christian-collins.generaluser-gs", phase: "extract", done: 58, total: 100 });
-      await waitFor(() => expect(card.querySelector('[role="progressbar"]')).toHaveAttribute("aria-valuenow", "58"));
-      await screen.findByText(i18n.t("onboarding.starters.phase.extract"));
-
-      try {
+      await withPendingRequest(async () => {
+        fireEvent.click(card.querySelector(".onboarding-tool-action button")!);
+        await waitFor(() => expect(emit).toBeDefined());
+        emit({ id: "christian-collins.generaluser-gs", phase: "extract", done: 58, total: 100 });
+        await waitFor(() => expect(card.querySelector('[role="progressbar"]')).toHaveAttribute("aria-valuenow", "58"));
+        await screen.findByText(i18n.t("onboarding.starters.phase.extract"));
         await shoot(fixture.container, "graphite", `install-${locale}`, (page) =>
           fitsCard(page, ".onboarding-tool, .onboarding-progress, .onboarding-tool-attribution, .onboarding-tool-action"));
-      } finally {
+      }, async () => {
         finish();
         await waitFor(() => expect(soundPacks.active()).toBeNull());
         await waitFor(() => expect(guideInstall.active()).toBeNull());
-      }
+      });
     });
   }
 });

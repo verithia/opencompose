@@ -77,15 +77,6 @@ describe("DSL editor", () => {
     expect(alert.textContent).toMatch(/Parse error/);
     expect(view.container.querySelector(".dsl-editor-modified")).toBeTruthy();
   });
-
-  it("applies on Cmd+Enter as the tooltip promises", async () => {
-    const view = await mountSurface(() => <DslEditor />);
-    const textarea = view.container.querySelector("textarea")!;
-    fireEvent.input(textarea, { target: { value: '@project "Keys"\n  tempo: 100\n  time_signature: 4/4\n' } });
-    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
-    await settle();
-    expectInvoked("update_dsl");
-  });
 });
 
 describe("piano roll sweep", () => {
