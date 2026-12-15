@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
 import { render } from "@solidjs/testing-library";
@@ -7,6 +7,7 @@ import { AiMarkdown } from "../../components/AiMarkdown";
 import { AiToolContent } from "../../components/AiToolContent";
 import { THEME_CATALOG } from "../../stores/theme";
 import { i18n } from "../../stores/i18n";
+import { withLayoutDiagnostics, writePassingLayoutArtifact } from "./capture";
 
 // Stress fixtures mirror the panel's DOM; real CSS and browser geometry are used.
 const root = path.resolve(process.cwd(), "src/styles");
@@ -243,8 +244,10 @@ describe("AI conversation geometry", () => {
   for (const family of THEME_CATALOG) for (const theme of family.variants) {
     it(`keeps code contrast and localized controls readable in ${theme.css}`, async () => {
       const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
-      try {
+      let artifact = `ai-panel-fixture-${theme.css}`;
+      await withLayoutDiagnostics(page, () => artifact, async () => {
         for (const locale of ["en", "zh-Hans", "zh-Hant", "ja", "es"] as const) {
+          artifact = `ai-panel-fixture-${theme.css}-${locale}`;
           i18n.setLocale(locale);
           const rendered = render(() => <AiToolContent content={JSON.stringify({
             enabled: true, tempo: 76, file: "long-file-path/".repeat(900),
@@ -303,13 +306,11 @@ describe("AI conversation geometry", () => {
           expect(metrics.codeSize).toBeGreaterThanOrEqual(11);
           expect(metrics.minimumContrast, `${theme.css}/${locale} syntax`).toBeGreaterThanOrEqual(4.5);
           expect(metrics.radius).toBe("0px");
-          const artifactDir = process.env.OCP_LAYOUT_ARTIFACT_DIR;
-          if (artifactDir && ((theme.css === "ivory" && locale === "en") || (theme.css === "graphite" && locale === "zh-Hans"))) {
-            mkdirSync(artifactDir, { recursive: true });
-            await page.locator(".ai-panel").screenshot({ path: path.join(artifactDir, `ai-panel-fixture-${theme.css}-${locale}.png`) });
+          if ((theme.css === "ivory" && locale === "en") || (theme.css === "graphite" && locale === "zh-Hans")) {
+            await writePassingLayoutArtifact(`${artifact}.png`, file => page.locator(".ai-panel").screenshot({ path: file }));
           }
         }
-      } finally { i18n.setLocale("en"); await page.close(); }
+      }).finally(() => i18n.setLocale("en"));
     });
   }
 

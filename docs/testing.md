@@ -38,6 +38,16 @@ npx tsc -b --noEmit
 npx vitest run src/__tests__/i18n.test.ts
 ```
 
+Use `npm run layout-check` for browser-based geometry checks. Install Playwright
+Chromium and WebKit and have Chrome available for the routing check. Passing
+checks write no layout artifacts by default. Set `OCP_LAYOUT_ARTIFACT_DIR` to a
+directory to keep their screenshots and the routing fixture HTML.
+
+Cases with screenshot diagnostics save the failed page in
+`private/layout-check/failures` before closing it. Set
+`OCP_LAYOUT_FAILURE_ARTIFACT_DIR` to choose another directory. CI uploads
+those screenshots when the layout step fails.
+
 ## Documentation and repository checks
 
 ```sh
