@@ -6,6 +6,7 @@
 //! the selected tracks' post-FX buffers as snapshots, and the graph pass stops
 //! at the window end plus the master chain's latency.
 
+use super::cache::ScopedRenderError;
 use super::*;
 
 pub(in crate::render_cache) mod bounded;
@@ -447,7 +448,7 @@ impl RenderCache {
         if direct && window_end - start > (isize::MAX as usize / size_of::<[f32; 2]>()) as u64 {
             return Err("clip range length exceeds platform size".into());
         }
-        let (mut scratch, master) = self.render_selection_scratch(
+        let (mut scratch, master) = match self.render_selection_scratch(
             project,
             soundfont_path,
             sample_rate,
@@ -468,7 +469,18 @@ impl RenderCache {
                 control_only: &[],
                 workers: pass.workers,
             },
-        )?;
+        ) {
+            Ok(rendered) => rendered,
+            // The ordinary full pass can spill eligible sources and graph blocks.
+            // A scratch prefix never publishes its partial timeline as a full cache.
+            Err(ScopedRenderError::PcmBudget(_)) if plugin_free && spill::eligible(project) => {
+                if crate::render_cancel::stopped(self.cancel.as_ref()) {
+                    return Err(crate::render_cancel::cancelled());
+                }
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         if let Some(BoundedRange::Sampler(prefix)) = scratch.bounded_range.take() {
             let output = prefix.output(pass, false);
             self.bounded_range = Some(BoundedRange::Sampler(prefix));
@@ -546,7 +558,7 @@ impl RenderCache {
         sample_rate: u32,
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: ScratchRenderPass<'_>,
-    ) -> Result<(RenderCache, Vec<f32>), String> {
+    ) -> Result<(RenderCache, Vec<f32>), ScopedRenderError> {
         let ScratchRenderPass {
             purpose,
             selected,
@@ -574,6 +586,7 @@ impl RenderCache {
         }
         scratch.set_pattern_previews(false);
         scratch.set_post_fx_snapshot_budget(0);
+        scratch.mix_pcm_budget = self.mix_pcm_budget;
         if stems {
             // A pre-fader request keeps its tap point on the scratch pass.
             if self.pre_fader_capture() {
@@ -630,7 +643,7 @@ impl RenderCache {
         let master = match rendered {
             Ok(master) => master,
             // An empty project is a valid silent range, not a render error.
-            Err(error) if error == "No events to render" => Vec::new(),
+            Err(ScopedRenderError::Empty) => Vec::new(),
             Err(error) => {
                 #[cfg(any(test, feature = "test-support"))]
                 {
@@ -766,6 +779,98 @@ mod worker_snapshot_tests {
                 workers: requested,
             },
         );
-        assert!(matches!(result, Err(error) if error == crate::render_cancel::CANCELLED_MESSAGE));
+        assert!(matches!(result, Err(ScopedRenderError::Cancelled)));
+    }
+
+    fn four_tone_tracks(phrase: &str) -> Project {
+        let mut score = String::from(
+            "@project\n  tempo: 120\n@preset tone | source: builtin, plugin: \"builtin.test_tone\"\n",
+        );
+        for track in 0..4 {
+            score.push_str(&format!(
+                "@track tone{track} | preset: tone, instrument: synth/lead\n{phrase}"
+            ));
+        }
+        oc_dsl::parse(&score).unwrap()
+    }
+
+    #[test]
+    fn a_cold_full_range_can_slice_the_mix_spill() {
+        let project = four_tone_tracks(
+            "  @phrase part [1:1 - 5:1]\n    C4 w\n    D4 w\n    E4 w\n    F4 w\n",
+        );
+        let soundfont = Path::new("");
+        let rate = 8_000;
+        let mut plugins = HashMap::new();
+        let workers = crate::render_parallel::RenderWorkerOptions::from_pin(Some("1"), || 1);
+        let mut reference = RenderCache::new();
+        reference.set_worker_options(workers);
+        let full = reference
+            .render_full(&project, soundfont, rate, &mut plugins)
+            .unwrap();
+
+        let mut cache = RenderCache::new();
+        cache.set_worker_options(workers);
+        cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(1200 * 1024);
+        let request = RangeRenderRequest {
+            start_sample: 500,
+            end_sample: 16_000,
+            tracks: None,
+            stems: false,
+        };
+        let output = cache
+            .render_range(&project, soundfont, rate, &mut plugins, request)
+            .unwrap();
+        assert_eq!(output.audio, full[1_000..32_000]);
+        assert!(output.audio.iter().any(|sample| *sample != 0.0));
+        assert!(cache.is_dirty());
+        assert!(cache.master_buffer().is_none());
+    }
+
+    #[test]
+    fn a_cold_full_range_releases_oversized_source_preparation_to_the_full_pass() {
+        let project = four_tone_tracks(
+            "  @phrase early [1:1 - 2:1]\n    C4 w\n  @phrase late [271:1 - 272:1]\n    E4 w\n",
+        );
+        let sample_rate = 48_000;
+        let frames = 500 * sample_rate;
+        let request = RangeRenderRequest {
+            start_sample: 0,
+            end_sample: u64::from(frames),
+            tracks: None,
+            stems: false,
+        };
+        let mut cache = RenderCache::new();
+        let workers = crate::render_parallel::RenderWorkerOptions::default();
+        let selected: Vec<_> = (0..project.tracks.len()).collect();
+        let scratch = cache.render_selection_scratch(
+            &project,
+            Path::new(""),
+            sample_rate,
+            &mut HashMap::new(),
+            ScratchRenderPass {
+                purpose: ScratchPurpose::Audio,
+                selected: &selected,
+                stems: false,
+                window_end: Some(u64::from(frames + sample_rate)),
+                control_only: &[],
+                workers,
+            },
+        );
+        assert!(matches!(scratch, Err(ScopedRenderError::PcmBudget(_))));
+
+        let prefix = cache.try_cold_full_window(
+            &project,
+            Path::new(""),
+            sample_rate,
+            &mut HashMap::new(),
+            RangeRenderPass {
+                request: &request,
+                frames: frames as usize,
+                workers,
+            },
+        );
+        assert!(matches!(prefix, Ok(None)));
+        assert!(cache.master_buffer().is_none());
     }
 }

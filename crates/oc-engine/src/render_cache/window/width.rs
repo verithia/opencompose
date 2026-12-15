@@ -497,7 +497,7 @@ mod tests {
                 workers: Default::default(),
             },
         );
-        assert!(matches!(result, Err(error) if error == crate::render_cancel::CANCELLED_MESSAGE));
+        assert!(matches!(result, Err(ScopedRenderError::Cancelled)));
         assert!(cache.master_buffer().is_none());
         assert!(cache.progress.is_some());
     }

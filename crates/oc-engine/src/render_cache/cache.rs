@@ -50,6 +50,36 @@ fn fits_offline_flow(
         && budget.stereo(frames, buffers).is_ok()
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ScopedRenderError {
+    #[error("{}", crate::render_cancel::CANCELLED_MESSAGE)]
+    Cancelled,
+    #[error("No events to render")]
+    Empty,
+    #[error("{0}")]
+    PcmBudget(String),
+    #[error("{0}")]
+    Message(String),
+}
+
+impl From<String> for ScopedRenderError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for ScopedRenderError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+impl From<ScopedRenderError> for String {
+    fn from(error: ScopedRenderError) -> Self {
+        error.to_string()
+    }
+}
+
 impl RenderCache {
     /// Incrementally render only dirty tracks, then remix.
     /// `plugin_instances`: live CLAP plugin instances keyed by preset name.
@@ -74,6 +104,7 @@ impl RenderCache {
                 workers: self.worker_options.unwrap_or_default(),
             },
         )
+        .map_err(Into::into)
     }
 
     /// Re-hash every track's clips, including each clip's media stamp, and mark
@@ -112,13 +143,13 @@ impl RenderCache {
         sample_rate: u32,
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: RenderPass<'_>,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<Vec<f32>, ScopedRenderError> {
         // Retained live CLAP owners may have failed since the last successful
         // render. A clean master is not permission to bypass their authority.
         for instance in plugin_instances.values() {
             if let Err(error) = crate::processing_failure::effect(instance, self.cancel.as_ref()) {
                 self.discard_cached_pcm();
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
         }
         let mut state_files = VstStateFiles::default();
@@ -164,7 +195,7 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: RenderPass<'_>,
         state_files: &mut VstStateFiles,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<Vec<f32>, ScopedRenderError> {
         project
             .properties
             .checked_automation_normalization()
@@ -183,7 +214,7 @@ impl RenderCache {
         // borrowing the cache field it is also mutating.
         let cancel = self.cancel.clone();
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
         // A pattern's preset overrides the preset of every track that hosts it,
         // for that pattern's clips only. Each placement becomes an independent
@@ -361,11 +392,12 @@ impl RenderCache {
                 return Err(format!(
                     "CLAP preset '{}' has no loaded instance; refusing SoundFont fallback",
                     preset.name
-                ));
+                )
+                .into());
             }
         }
         if let Some(error) = oc_host::plugin_preset_render_error(lane_project) {
-            return Err(error);
+            return Err(error.into());
         }
         validate_aux_sends(lane_project)?;
 
@@ -532,7 +564,7 @@ impl RenderCache {
             && scope.is_full()
         {
             self.render_horizon_samples = 0;
-            return Err("No events to render".into());
+            return Err(ScopedRenderError::Empty);
         }
         let total_frames = if let RenderScope::SourceBatch { frames, .. } = scope {
             frames
@@ -626,18 +658,20 @@ impl RenderCache {
                 && (self.stem_capture.is_none() || self.stem_block_sink.is_some())
                 && spill::eligible(project)
             {
-                return self.render_spilled_mix(
-                    requested_project,
-                    project,
-                    soundfont_path,
-                    spill::Plan {
-                        frames: total_frames,
-                        track_frames: &track_frames,
-                        workers: worker_options,
-                    },
-                );
+                return self
+                    .render_spilled_mix(
+                        requested_project,
+                        project,
+                        soundfont_path,
+                        spill::Plan {
+                            frames: total_frames,
+                            track_frames: &track_frames,
+                            workers: worker_options,
+                        },
+                    )
+                    .map_err(Into::into);
             }
-            return Err(error);
+            return Err(ScopedRenderError::PcmBudget(error));
         }
         if scope.is_full() && self.pattern_previews {
             let preview_start = std::time::Instant::now();
@@ -825,7 +859,8 @@ impl RenderCache {
                 return Err(format!(
                     "CLAP preset '{}' has no loaded instance; refusing SoundFont fallback",
                     preset_name.unwrap_or("")
-                ));
+                )
+                .into());
             } else if is_vst3 {
                 vst3_tracks.push(i);
             } else if is_vst2 {
@@ -867,7 +902,7 @@ impl RenderCache {
                 return Err(format!(
                     "Track '{}' needs a SoundFont: declare preset.file in the project or supply a legacy --soundfont fallback",
                     track.name
-                ));
+                ).into());
             }
             // A declared file that is not there is a project defect, not an I/O
             // accident: name the track, the preset and the path it wanted.
@@ -893,13 +928,13 @@ impl RenderCache {
                         track.name,
                         path.display()
                     ),
-                });
+                }.into());
             }
             font_groups.entry(path).or_default().push(i);
         }
         for (font_path, soundfont_tracks) in font_groups {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             let pool = RenderPool::with_options(font_path, sample_rate, worker_options);
             let tail_seconds = 2.0; // reverb/release tail
@@ -997,7 +1032,7 @@ impl RenderCache {
         }
         for group in group_tracks_by_preset(lane_project, &clap_tracks) {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             progress_done = (progress_done + group.len()).min(progress_total);
             self.report_progress(
@@ -1063,7 +1098,7 @@ impl RenderCache {
         // bundle, then fan its real output pairs into track buffers.
         for group in group_tracks_by_preset(lane_project, &vst3_tracks) {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             progress_done = (progress_done + group.len()).min(progress_total);
             self.report_progress(
@@ -1223,7 +1258,7 @@ impl RenderCache {
                     Ok(group) => prepared.push(group),
                     Err(error) => {
                         super::vst2_batch::discard(prepared)?;
-                        return Err(error);
+                        return Err(error.into());
                     }
                 }
             }
@@ -1244,7 +1279,7 @@ impl RenderCache {
         #[cfg(target_os = "macos")]
         for group in group_tracks_by_preset(lane_project, &au_tracks) {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             progress_done = (progress_done + group.len()).min(progress_total);
             self.report_progress(
@@ -1280,14 +1315,14 @@ impl RenderCache {
                     "AudioUnit preset '{}' exposes only the main stereo pair; output pair {} was requested",
                     preset.name,
                     pair + 1
-                ));
+                ).into());
             }
             let mut instance = match AuInstance::load(plugin_id, sample_rate, 512) {
                 Ok(instance) => instance,
                 Err(error) if performance[first].is_some() => {
-                    return Err(format!(
-                        "AudioUnit performance preset '{preset_name}': {error}"
-                    ));
+                    return Err(
+                        format!("AudioUnit performance preset '{preset_name}': {error}").into(),
+                    );
                 }
                 Err(error) => {
                     crate::render_warnings::push(format!(
@@ -1305,9 +1340,9 @@ impl RenderCache {
                 self.resource_root.as_deref(),
             ) {
                 if performance[first].is_some() {
-                    return Err(format!(
-                        "AudioUnit performance preset '{preset_name}': {error}"
-                    ));
+                    return Err(
+                        format!("AudioUnit performance preset '{preset_name}': {error}").into(),
+                    );
                 }
                 crate::render_warnings::push(format!(
                     "AU preset '{}' keeps the unit's default state: {error}",
@@ -1350,7 +1385,7 @@ impl RenderCache {
         // LV2 instruments are instantiated per track and are stereo only.
         for &lane in &lv2_tracks {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             progress_done = (progress_done + 1).min(progress_total);
             self.report_progress(
@@ -1386,7 +1421,7 @@ impl RenderCache {
                     "LV2 preset '{}' exposes only the main stereo pair; output pair {} was requested",
                     preset.name,
                     pair + 1
-                ));
+                ).into());
             }
             let info = find_plugin_info(plugin_id, PluginFormat::Lv2).ok_or_else(|| {
                 format!(
@@ -1445,7 +1480,7 @@ impl RenderCache {
         let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
         if !builtin_tracks.is_empty() {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             let jobs: Vec<BuiltinTrackJob> = builtin_tracks
                 .iter()
@@ -1662,7 +1697,7 @@ impl RenderCache {
                     continue;
                 }
                 if crate::render_cancel::stopped(cancel.as_ref()) {
-                    return Err(crate::render_cancel::cancelled());
+                    return Err(ScopedRenderError::Cancelled);
                 }
                 let clips: &[&oc_dsl::ast::AudioClip] = audio
                     .get(project.tracks[i].name.as_str())
@@ -1716,11 +1751,11 @@ impl RenderCache {
         // Mix all track buffers through the audio graph
         if self.mix_dirty || dirty_count > 0 {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             self.report_progress(crate::render_cancel::RenderStage::Mixing, 0, progress_total);
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             if scope.widths_only() {
                 let reference = self
@@ -1768,7 +1803,7 @@ impl RenderCache {
                 spilled,
             } = mixed?;
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             if scope.widths_only() {
                 // A width witness is not an audio timeline and cannot satisfy a
@@ -1841,7 +1876,7 @@ impl RenderCache {
         project: &Project,
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
-    ) -> Result<GraphMixOutput, String> {
+    ) -> Result<GraphMixOutput, ScopedRenderError> {
         let graph = self.graph_for(
             project,
             options.sample_rate,
@@ -1851,7 +1886,7 @@ impl RenderCache {
                 options.selection
             },
         )?;
-        self.mix_graph(project, options, stems, graph)
+        self.mix_graph_checked(project, options, stems, graph)
     }
 
     /// Route cached sources using the same immutable options as the source pass.
@@ -1863,6 +1898,17 @@ impl RenderCache {
         stems: &mut Option<crate::graph::StemCapture>,
         graph: AudioGraph,
     ) -> Result<GraphMixOutput, String> {
+        self.mix_graph_checked(project, options, stems, graph)
+            .map_err(Into::into)
+    }
+
+    fn mix_graph_checked(
+        &mut self,
+        project: &Project,
+        options: GraphMixOptions<'_>,
+        stems: &mut Option<crate::graph::StemCapture>,
+        graph: AudioGraph,
+    ) -> Result<GraphMixOutput, ScopedRenderError> {
         let result = self.mix_graph_inner(project, options, stems, graph);
         if result.is_err() {
             self.discard_cached_pcm();
@@ -1879,7 +1925,7 @@ impl RenderCache {
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
         mut graph: AudioGraph,
-    ) -> Result<GraphMixOutput, String> {
+    ) -> Result<GraphMixOutput, ScopedRenderError> {
         let GraphMixOptions {
             purpose,
             sample_rate,
@@ -1938,7 +1984,7 @@ impl RenderCache {
         let selection = expanded.as_deref();
         let cancel = self.cancel.clone();
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
         let admit = || -> Result<PcmBudget, String> {
             let mut mix_memory = self.mix_pcm_budget;
@@ -1974,12 +2020,12 @@ impl RenderCache {
                     spilled: true,
                 });
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(ScopedRenderError::PcmBudget(error)),
         };
         let mut track_bufs: Vec<Vec<f32>> = Vec::with_capacity(self.track_buffers.len());
         for (index, buffer) in self.track_buffers.iter_mut().enumerate() {
             if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
+                return Err(ScopedRenderError::Cancelled);
             }
             let audible = selection.is_none_or(|tracks| tracks.contains(&index));
             let mut samples = if !audible {
@@ -2127,7 +2173,7 @@ impl RenderCache {
             .map_err(|error| error.to_string())?;
         crate::stage_log::push("track fx chains", fx_start);
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
 
         for (symmetry, chain) in self
@@ -2187,7 +2233,7 @@ impl RenderCache {
 
         // Shared routing/PDC path used by offline and streaming renders.
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
         let mut master_buf = if let Some(master) = scheduled {
             master
@@ -2211,7 +2257,7 @@ impl RenderCache {
         crate::processing_failure::graph(&graph, cancel.as_ref())
             .map_err(|error| error.to_string())?;
         if crate::render_cancel::stopped(cancel.as_ref()) {
-            return Err(crate::render_cancel::cancelled());
+            return Err(ScopedRenderError::Cancelled);
         }
 
         // A full pass is the only one that classifies the pan law; a window
@@ -2366,8 +2412,8 @@ impl RenderCache {
         ) {
             Ok(master) => master,
             // An empty project is a valid silent range, not a render error.
-            Err(error) if error == "No events to render" => Vec::new(),
-            Err(error) => return Err(error),
+            Err(ScopedRenderError::Empty) => Vec::new(),
+            Err(error) => return Err(error.into()),
         };
         let mut stems = Vec::new();
         if request.stems

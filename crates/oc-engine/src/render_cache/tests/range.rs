@@ -2302,6 +2302,58 @@ fn sample_window(
 }
 
 #[test]
+fn sampler_windows_budget_independent_placements_by_block_and_keep_seek_history() {
+    use std::fmt::Write;
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 8000, 0.2, 0);
+    let mut source = String::from(
+        r#"@project
+  tempo: 120
+@preset sampler | source: builtin, plugin: "builtin.sampler"
+  params: {sampler.sample_file: "voice.wav"}
+@bus room
+  effects:
+    - reverb: decay=0.6s, mix=35%
+@clip hit
+  - drum | preset: sampler, routes: [room]
+    C4 1/8q
+@track row
+"#,
+    );
+    for index in 0..72 {
+        writeln!(source, "  clip: hit [{index}/4q - {}/4q]", index + 1).unwrap();
+    }
+    let mut project = oc_dsl::authored::parse(&source).unwrap().lower().unwrap();
+    assert_eq!(project.tracks.len(), 72);
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let mut reference = RenderCache::new();
+    reference.set_resource_root(Some(root.path().into()));
+    let full = reference
+        .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+        .unwrap();
+    for (start, end, hit) in [(0, 3701, false), (32000, 54000, false), (560, 4167, true)] {
+        let result = sample_window(&mut cache, &project, start, end).unwrap();
+        assert_eq!(result.cache_hit, hit);
+        assert!(matches!(
+            cache.bounded_range,
+            Some(window::bounded::BoundedRange::Sampler(_))
+        ));
+        assert_eq!(cache.counters.full_render_calls, 0);
+        assert!(result.audio.iter().any(|x| x.abs() > 0.0001));
+        assert!(
+            result
+                .audio
+                .iter()
+                .zip(&full[start as usize * 2..end as usize * 2])
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+    project.tracks.resize(257, project.tracks[0].clone());
+    assert!(!window::sampler::eligible(&project, 8000));
+}
+
+#[test]
 fn sampler_windows_pipeline_master_keeps_the_same_bits_before_and_after_handoff() {
     let root = tempfile::tempdir().unwrap();
     let mut project = window_sampler_project(root.path());

@@ -52,6 +52,12 @@ grouping. Range renders with a bounded execution path use their actual window
 or prefix. One-shot stem export moves source PCM into the mixer and retains
 only the mix and requested taps.
 
+A sampler-only audition can retain an exact prefix across forward and backward
+requests. The admission check charges a 32,768-frame stereo block for each
+placement source and the graph scratch against 64 MiB. The retained master
+history and decoded assets have separate 64 MiB and 256 MiB limits. Each
+performance keeps its own voice state, including through overlapping releases.
+
 The fallback SoundFont renderer keeps its source buffers. If the sources and
 returned mix fit but whole-song graph scratch would exceed the limit, it runs
 the same prepared graph in blocks of up to 8,192 frames. The absolute project
@@ -67,8 +73,12 @@ source pass renders batches to temporary PCM. When source preparation fits
 and the whole-span mixer exceeds its budget, the renderer moves the prepared
 sources to temporary PCM. Both paths replay through the same graph in blocks
 and release the source PCM from the render cache. This path supports static
-Gain, Stereo Matrix and Limiter inserts and gain envelopes on buses and the
-master. The source pass measures each track's width over its full signal, and
+gain, stereo matrix, EQ, dynamic EQ, compression, reverb and limiter inserts
+and gain envelopes on buses and the master. Delay also qualifies at fixed
+tempo. A connected detector requires the ordinary path. A cold full-mix
+audition that exceeds its scratch PCM budget can use the same spill pass and
+slice the requested interval. Cancellation and other errors stop the request.
+The source pass measures each track's width over its full signal, and
 the replay preserves routing delays. CLI stem exports can spool the grouped
 taps from the same block pass.
 The publisher reads one stem at a time and stages the complete set before

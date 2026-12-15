@@ -26,6 +26,11 @@ pub(super) struct Plan<'a> {
 /// Admit independent mixer inserts with partition-invariant processing. Track
 /// inserts need to finish before the source pass measures channel width.
 pub(super) fn eligible(project: &Project) -> bool {
+    let fixed_tempo = project.properties.tempo_map.is_empty();
+    let spill_effect = |effect: &Effect| {
+        partition_invariant(effect, fixed_tempo)
+            || (effect.effect_type == EffectType::StereoMatrix && effect.sidechain_source.is_none())
+    };
     project.properties.control_sources.is_empty()
         && project.properties.control_links.is_empty()
         && project.presets.iter().all(|preset| {
@@ -56,12 +61,19 @@ pub(super) fn eligible(project: &Project) -> bool {
         })
 }
 
-fn spill_effect(effect: &Effect) -> bool {
+pub(super) fn partition_invariant(effect: &Effect, fixed_tempo: bool) -> bool {
     effect.sidechain_source.is_none()
-        && matches!(
-            effect.effect_type,
-            EffectType::Gain | EffectType::StereoMatrix | EffectType::Limiter
-        )
+        && match effect.effect_type {
+            EffectType::Gain
+            | EffectType::Eq
+            | EffectType::DynamicEq
+            | EffectType::Compression
+            | EffectType::Reverb
+            | EffectType::Limiter => true,
+            // A tempo-synced delay chooses its tap lengths per call.
+            EffectType::Delay => fixed_tempo,
+            _ => false,
+        }
 }
 
 fn admit_blocks(
@@ -537,6 +549,11 @@ mod tests {
 @bus keys
   effects:
     - gain: factor=8
+    - eq: mid_freq=650Hz, mid_gain=3dB, q=1.2
+    - dynamic_eq: band1_enabled=true, band1_type=bell, band1_freq=330Hz, band1_q=1, band1_gain=2dB
+    - compression: threshold=-18dB, ratio=4:1, attack=5ms, release=110ms, lookahead=4ms
+    - delay: tempo_sync=true, quarters_l=2, quarters_r=1, feedback=25%, mix=32%
+    - reverb: decay=0.9s, predelay=17ms, modulation=25%, mix=18%
     - stereo_matrix: left_from_left=80%, right_from_right=60%
     - limiter: lookahead=5ms
   gain_automation: linear [1:1 - 3:1] {1:1=0.8, 1:3=0.4, 2:3=0.6}
@@ -560,6 +577,21 @@ mod tests {
             track.mix.latency_offset = 0;
         }
         assert!(eligible(&score));
+        let mut changing_tempo = score.clone();
+        changing_tempo
+            .properties
+            .tempo_map
+            .push(oc_dsl::ast::TempoPoint {
+                position: oc_dsl::ast::BarBeat::new(1, 2, 0),
+                offset_quarters: 0.0,
+                bpm: 60.0,
+            });
+        assert!(!eligible(&changing_tempo));
+        for bus in &mut changing_tempo.buses {
+            bus.effects
+                .retain(|effect| effect.effect_type != EffectType::Delay);
+        }
+        assert!(eligible(&changing_tempo));
         let mut automated = score.clone();
         let lane = oc_dsl::parse("@project\n@master\n  effects:\n    - limiter\n  automation: fx1.lookahead {1:1=5ms, 1:2=20ms}\n")
             .unwrap().master.unwrap().automation.remove(0);
