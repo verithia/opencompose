@@ -180,7 +180,7 @@ it("shows the selected shared occurrence on first open and separates identical o
   expect(new Set(labels).size).toBe(2);
 });
 
-it("keeps a single port label read-only while allowing routing and drops recycled picks after a source reparse", () => {
+it("keeps routing accessible and preserves only surviving picks after a source edit", () => {
   const snap = fixture(2);
   snap.authored.project.clips[0].content.Instrument.outputs.splice(0, 1);
   store.applyPreviewSnapshot(snap);
@@ -190,7 +190,16 @@ it("keeps a single port label read-only while allowing routing and drops recycle
   expect(within(output).queryByRole("button", { name: /^Main/ })).toBeNull();
   expect(within(output).getByRole("button", { name: /^Add send target/ })).toBeEnabled();
   fireEvent.click(button(/^Groove/));
-  store.applyPreviewSnapshot({ ...fixture(3), dsl_source: "changed" });
+  fireEvent.click(button(/^Hats/));
+  const reordered = { ...fixture(3), dsl_source: "reordered" };
+  reordered.authored.project.tracks[0].placements.reverse();
+  store.applyPreviewSnapshot(reordered);
+  expect(store.selectedPlacementId()).toBe(3);
+  expect(button(/^Hats/)).toHaveAttribute("aria-pressed", "true");
+
+  const removed = { ...fixture(4), dsl_source: "removed" };
+  removed.authored.project.tracks[0].placements.shift();
+  store.applyPreviewSnapshot(removed);
   expect(screen.queryByRole("group")).toBeNull();
   fireEvent.click(button(/^Theme$/));
   expect(button(/^Upper/)).toHaveAttribute("aria-pressed", "true");

@@ -133,6 +133,7 @@ impl Fixture {
             audio_ports: AudioPortLayout {
                 inputs: Vec::new(),
                 outputs: vec![AudioPortInfo {
+                    name: None,
                     channels: 2,
                     flags: 0,
                 }],
