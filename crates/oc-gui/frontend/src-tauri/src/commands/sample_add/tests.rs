@@ -214,6 +214,35 @@ fn save_as_ignores_stale_and_unrelated_sample_credit() {
         );
         assert_eq!(std::fs::read(&credit_path).unwrap(), bytes);
     }
+    // A read failure is not evidence that this audio has no attribution.
+    std::fs::remove_file(&credit_path).unwrap();
+    std::fs::create_dir(&credit_path).unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let target = destination.path().join("refused.ocp");
+    assert!(
+        crate::project_resources::save_clips(
+            &project,
+            &source,
+            Some(&original.path().join("song.ocp")),
+            &target,
+        )
+        .is_err()
+    );
+    assert!(!target.exists());
+}
+
+#[test]
+fn duration_keeps_the_verified_handle_and_refuses_a_replaced_name() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("sound.wav");
+    std::fs::write(&path, wave()).unwrap();
+    let evidence =
+        crate::project_resources::ResourceEvidence::capture(path.clone(), 1024 * 1024).unwrap();
+    let file = evidence.open_verified().unwrap();
+    std::fs::rename(&path, root.path().join("first.wav")).unwrap();
+    std::fs::write(&path, b"not a wave").unwrap();
+    assert!(oc_engine::audio_clip::file_duration(&path, file).unwrap() > 0.0);
+    assert!(evidence.open_verified().is_err());
 }
 
 #[test]

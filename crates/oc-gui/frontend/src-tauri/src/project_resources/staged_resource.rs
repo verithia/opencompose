@@ -49,15 +49,22 @@ impl ResourceEvidence {
     }
 
     pub(crate) fn verify(&self) -> io::Result<()> {
-        if !self.path.parent().is_some_and(safe_directory)
-            || FileStamp::read(&open_regular_no_follow(&self.path)?)? != self.stamp
-        {
+        self.open_verified().map(drop)
+    }
+
+    /// Read from the qualified handle, even if the filename changes later.
+    pub(crate) fn open_verified(&self) -> io::Result<File> {
+        if !self.path.parent().is_some_and(safe_directory) {
+            return Err(io::Error::other("The resource directory changed"));
+        }
+        let file = open_regular_no_follow(&self.path)?;
+        if FileStamp::read(&file)? != self.stamp {
             return Err(io::Error::other(format!(
                 "Project resource changed before publication: {}",
                 self.path.display(),
             )));
         }
-        Ok(())
+        Ok(file)
     }
 }
 

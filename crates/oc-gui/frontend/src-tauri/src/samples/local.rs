@@ -535,6 +535,11 @@ impl AcceptedMedia<'_> {
 }
 
 impl ProjectCopy {
+    pub(crate) fn duration(&self) -> Result<f64, String> {
+        let file = self.evidence.open_verified().map_err(|e| e.to_string())?;
+        oc_engine::audio_clip::file_duration(&self.path, file)
+    }
+
     /// Match the prepared copy while the placement still owns the directory.
     pub(crate) fn accept(&self) -> Result<AcceptedMedia<'_>, LocalSampleError> {
         let changed =

@@ -432,7 +432,7 @@ pub(super) fn prepare(
         return Err(stale());
     }
     let copy = input.copy(&directory)?;
-    let seconds = duration(&copy.path)?;
+    let seconds = copy.duration()?;
     let logical_path = ticket
         .root
         .join(copy.path.strip_prefix(&directory).map_err(|_| stale())?);
@@ -453,13 +453,6 @@ pub(super) fn prepare(
         },
     );
     Ok(json!({ "ticket": id.to_string() }))
-}
-
-fn duration(path: &Path) -> Result<f64, String> {
-    if let Some(seconds) = oc_engine::audio_clip::probe_seconds(path) {
-        return Ok(seconds);
-    }
-    oc_engine::audio_clip::decoded_seconds(path)
 }
 
 fn publish(

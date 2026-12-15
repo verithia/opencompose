@@ -74,12 +74,17 @@ fn parse(bytes: &[u8]) -> Option<Credit> {
 }
 
 /// Keep the exact bytes that qualify against the audio in the collection.
-pub(crate) fn read_for_audio(path: &Path, audio: &[u8]) -> Option<Vec<u8>> {
-    let bytes = BoundedRegularFile::try_open_no_follow(path, MAX_BYTES)
-        .ok()?
-        .read()
-        .ok()?;
-    let credit = parse(&bytes)?;
+pub(crate) fn read_for_audio(path: &Path, audio: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    use oc_audio::bounded_file::{FileAccess, ReadError};
+    let file = match BoundedRegularFile::try_open_no_follow(path, MAX_BYTES) {
+        Ok(file) => file,
+        Err(ReadError::Io(FileAccess::Missing, _)) => return Ok(None),
+        Err(_) => return Err("Cannot open the sample credit within its size limit.".into()),
+    };
+    let bytes = file.read().map_err(|_| "Cannot read the sample credit.")?;
+    let Some(credit) = parse(&bytes) else {
+        return Ok(None);
+    };
     let audio = FileFingerprint::of_bytes(None, audio);
-    credit.matches(&audio).then_some(bytes)
+    Ok(credit.matches(&audio).then_some(bytes))
 }
