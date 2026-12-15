@@ -267,10 +267,34 @@ pub fn write_atomic_with(
     write_atomic_at(path, SystemTime::now(), write)
 }
 
+/// Stage synced private bytes and publish them with the caller's rename policy.
+pub fn write_atomic_with_publish(
+    path: &Path,
+    bytes: &[u8],
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::io::Write;
+    stage_and_publish(
+        path,
+        SystemTime::now(),
+        |file| file.write_all(bytes),
+        publish,
+    )
+}
+
 fn write_atomic_at(
     path: &Path,
     now: SystemTime,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    stage_and_publish(path, now, write, |from, to| std::fs::rename(from, to))
+}
+
+fn stage_and_publish(
+    path: &Path,
+    now: SystemTime,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = path
         .parent()
@@ -291,19 +315,16 @@ fn write_atomic_at(
         ".{name}.{}.{nanos}.{sequence}.tmp",
         std::process::id()
     ));
-    write_then_rename(path, &temporary, write)
+    write_then_publish(path, &temporary, write, publish)
 }
 
-/// Write `bytes` to `temporary`, then publish it at `path` with one `rename`.
-///
-/// `std::fs::rename` replaces an existing file on every platform; on Windows it
-/// is `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`. A failed rename therefore
-/// returns its original error and leaves the old file in place, so there is
-/// deliberately no delete-then-rename path.
-fn write_then_rename(
+/// Stage a complete private file. The publisher takes responsibility for its
+/// destination once the rename succeeds, including any subsequent sync errors.
+fn write_then_publish(
     path: &Path,
     temporary: &Path,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -315,7 +336,7 @@ fn write_then_rename(
     let mut file = options.open(temporary)?;
     let written = write(&mut file).and_then(|()| file.sync_all());
     drop(file);
-    let write = written.and_then(|()| std::fs::rename(temporary, path));
+    let write = written.and_then(|()| publish(temporary, path));
     if write.is_err() {
         let _ = std::fs::remove_file(temporary);
     }
@@ -453,6 +474,22 @@ mod tests {
     }
 
     #[test]
+    fn publisher_receives_the_complete_stage_and_its_refusal_preserves_the_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("receipt");
+        write_atomic(&path, b"old").unwrap();
+
+        let result = write_atomic_with_publish(&path, b"next", |staged, destination| {
+            assert_eq!(std::fs::read(staged)?, b"next");
+            assert_eq!(std::fs::read(destination)?, b"old");
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn a_failed_write_keeps_the_existing_file() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("config");
@@ -465,9 +502,12 @@ mod tests {
         let temporary = dir.join("blocked.tmp");
         std::fs::create_dir(&temporary).unwrap();
         assert!(
-            write_then_rename(&path, &temporary, |file| std::io::Write::write_all(
-                file, b"new"
-            ))
+            write_then_publish(
+                &path,
+                &temporary,
+                |file| std::io::Write::write_all(file, b"new"),
+                |_, _| panic!("a failed stage must not reach publication"),
+            )
             .is_err()
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"old");

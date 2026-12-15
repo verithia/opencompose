@@ -148,6 +148,365 @@ fn edit(source: &str, target: &str, revision: u64) -> Value {
 }
 
 #[test]
+fn publication_retries_at_the_exact_destination_without_another_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let next = CLIPS.replace("C4 q", "F4 q");
+    assert_eq!(
+        rig.send(
+            json!({"action":"invoke","id":"write","calls":[edit(CLIPS,&next,rig.revision())]})
+        )["ok"],
+        true
+    );
+    let original = &rig.binding.project;
+    let moved = dir.path().join("holding.ocp");
+    let revision = rig.revision();
+    let undo = json!({"action":"invoke","id":"undo-to-retry","binding":rig.binding,
+        "calls":[{"tool":"undo","args":{"expected_revision":revision}}]});
+    let partial = rig
+        .client(
+            &|id, args, owner| {
+                let reply = rig.dispatch(id, args, owner);
+                fs::rename(original, &moved).unwrap();
+                reply
+            },
+            &|_| true,
+            &|_| true,
+        )
+        .handle(undo.to_string().as_bytes());
+    assert_eq!(partial["outcome"]["applied"]["state"], "done");
+    assert_eq!(partial["outcome"]["journaled"]["state"], "done");
+    assert_eq!(partial["outcome"]["persisted"]["code"], "save_failed");
+    assert_eq!(fs::read_to_string(&moved).unwrap(), next);
+    fs::rename(&moved, original).unwrap();
+    let settled = rig.send(undo);
+    assert_eq!(settled["ok"], true, "{settled}");
+    assert_eq!(settled["outcome"]["persisted"]["state"], "done");
+    assert_eq!(fs::read_to_string(original).unwrap(), CLIPS);
+    assert_eq!(rig.revision(), revision + 1);
+}
+
+#[test]
+fn near_transport_limit_source_supports_a_small_subtree_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let comment = format!("// {}\n", "\"".repeat(65_500));
+    let mut source = comment.repeat(64);
+    source.push_str(CLIPS);
+    fs::write(dir.path().join("large.ocp"), &source).unwrap();
+    let rig = Rig::with_project(dir.path(), true, None, "large.ocp");
+    let inspection = rig.call("targets", "project_get", json!({}));
+    let clip = inspection["result"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["kind"] == "clip")
+        .unwrap();
+    let subtree = rig.call(
+        "declaration",
+        "project_extract",
+        json!({"path":clip["path"]}),
+    );
+    let text = subtree["result"]["dsl_text"]
+        .as_str()
+        .unwrap()
+        .replace("C4 q", "F4 q");
+    let args = json!({
+        "path":clip["path"], "expected_revision":rig.revision(),
+        "base":subtree["result"]["base"], "dsl":text,
+    });
+    assert!(args.to_string().len() < 1024);
+    let mut legacy = args.clone();
+    legacy.as_object_mut().unwrap().remove("base");
+    legacy["expected_dsl"] = json!(source);
+    assert_eq!(
+        rig.call("legacy", "project_edit", legacy)["code"],
+        "too_large"
+    );
+    let edited = rig.call("delta", "project_edit", args);
+    assert_eq!(edited["ok"], true, "{edited}");
+    assert!(rig.source().contains("F4 q"));
+}
+
+#[test]
+fn oversized_clip_inspection_refuses_before_enumerating_targets() {
+    use crate::agent_tools::clips::WALKS;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    rig.state()
+        .lock_inner()
+        .authored
+        .as_mut()
+        .unwrap()
+        .project
+        .name = Some("\"".repeat(MAX_RESULT_BYTES / 2));
+    WALKS.set(0);
+    let result = rig.call("oversized", "project_get", json!({}));
+    assert_eq!(result["code"], "too_large");
+    assert_eq!(WALKS.get(), 0);
+}
+
+#[test]
+fn expanded_clip_projection_releases_the_document_and_discards_a_stale_reply() {
+    use crate::agent_tools::clips::BEFORE_WALK;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let entered = std::sync::Arc::new(Barrier::new(2));
+    let resume = std::sync::Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        let rig = &rig;
+        let reading = entered.clone();
+        let continue_read = resume.clone();
+        let read = scope.spawn(move || {
+            BEFORE_WALK.set(Some(Box::new(move || {
+                reading.wait();
+                continue_read.wait();
+            })));
+            rig.call("expanded", "project_get", json!({}))
+        });
+        entered.wait();
+        let next = CLIPS.replace("C4 q", "F4 q");
+        let reply = rig.dispatch(
+            ToolId::ProjectEdit,
+            &edit(CLIPS, &next, rig.revision())["args"],
+            "test",
+        );
+        let revision = rig.revision();
+        resume.wait();
+        assert_eq!(reply.unwrap()["ok"], true);
+        assert_eq!(read.join().unwrap()["tool_code"], "clip.stale");
+        assert_eq!(rig.revision(), revision);
+    });
+}
+
+#[test]
+fn standalone_placement_batch_skips_target_walks_and_desktop_snapshots() {
+    use crate::agent_tools::clips::WALKS;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let revision = rig.revision();
+    let calls = (2..=17)
+        .map(|bar| placement_move(&rig, &format!("{bar}:1")))
+        .collect::<Vec<_>>();
+    WALKS.set(0);
+    let reply = rig.send(json!({"action":"invoke","id":"sixteen","calls":calls}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(WALKS.get(), 0);
+    assert_eq!(reply["revision"], revision + 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.state().lock_inner().undo.undo_entries().len(), 1);
+    assert!(rig.call("targets", "project_get", json!({}))["result"]["targets"].is_array());
+    assert_eq!(WALKS.get(), 1);
+}
+
+#[test]
+fn unfinished_acknowledgement_recovers_without_another_mutation_or_activity_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let revision = rig.revision();
+    let body = json!({"action":"invoke","id":"ack-gap","calls":[edit(CLIPS,&next,revision)]});
+    receipt::FAIL_ACK.set(true);
+    let interrupted = rig.send(body.clone());
+    assert_eq!(interrupted["outcome"]["applied"]["state"], "done");
+    assert_eq!(interrupted["outcome"]["acknowledged"]["state"], "failed");
+    assert_eq!(interrupted["outcome"]["retry"], "resume");
+    assert_eq!(rig.source(), next);
+    assert_eq!(rig.revision(), revision + 1);
+
+    let persisted = rig.send(json!({"action":"progress","id":"ack-gap"}));
+    assert_eq!(persisted["outcome"]["acknowledged"]["state"], "pending");
+    let settled = rig.send(body.clone());
+    assert_eq!(settled["ok"], true, "{settled}");
+    assert_eq!(settled["outcome"]["acknowledged"]["state"], "done");
+    assert_eq!(rig.send(body), settled);
+    assert_eq!(rig.revision(), revision + 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.host.store.view(&rig.binding.session).unwrap().len(), 1);
+}
+
+#[test]
+fn history_and_archive_failures_are_separate_from_file_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let revision = rig.revision();
+    let body = json!({"action":"invoke","id":"partial","calls":[edit(CLIPS,&next,revision)]});
+    outcome::FAIL_HISTORY.set(true);
+    outcome::FAIL_ARCHIVE_ACK.set(true);
+    let partial = rig.send(body.clone());
+    assert_eq!(partial["outcome"]["applied"]["state"], "done");
+    assert_eq!(partial["outcome"]["journaled"]["code"], "history");
+    assert_eq!(partial["outcome"]["persisted"]["state"], "done");
+    assert_eq!(partial["outcome"]["archived"]["code"], "session_store");
+    assert_eq!(partial["outcome"]["acknowledged"]["state"], "done");
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), next);
+    assert_eq!(
+        rig.send(json!({"action":"progress","id":"partial"})),
+        partial
+    );
+    let settled = rig.send(body.clone());
+    assert_eq!(settled["ok"], true, "{settled}");
+    assert_eq!(settled["outcome"]["journaled"]["state"], "done");
+    assert_eq!(settled["outcome"]["archived"]["state"], "done");
+    assert_eq!(rig.send(body), settled);
+    assert_eq!(rig.revision(), revision + 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.host.store.view(&rig.binding.session).unwrap().len(), 1);
+}
+
+#[test]
+fn reopened_standalone_confirms_publication_and_journal_after_a_lost_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    // A second commit captures its history cursor while the previous
+    // journal entry already exists on disk.
+    let first = CLIPS.replace("C4 q", "E4 q");
+    let prior = rig
+        .send(json!({"action":"invoke","id":"prior","calls":[edit(CLIPS,&first,rig.revision())]}));
+    assert_eq!(prior["ok"], true, "{prior}");
+    let next = first.replace("E4 q", "F4 q");
+    let request = json!({"action":"invoke","id":"lost-standalone-ack","calls":[edit(&first,&next,rig.revision())]});
+    receipt::FAIL_ACK.set(true);
+    let reply = rig.send(request.clone());
+    assert_eq!(reply["outcome"]["journaled"]["state"], "done");
+    assert_eq!(reply["outcome"]["persisted"]["state"], "done");
+    assert_eq!(reply["outcome"]["acknowledged"]["state"], "failed");
+    let session = rig.binding.session.clone();
+    drop(rig);
+
+    let reopened = Rig::new(dir.path(), true, Some(session));
+    let revision = reopened.revision();
+    assert_eq!(reopened.source(), next);
+    let retry = reopened.send(request.clone());
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(retry["outcome"]["journaled"]["state"], "done");
+    assert_eq!(retry["outcome"]["persisted"]["state"], "done");
+    assert_eq!(retry["outcome"]["acknowledged"]["state"], "done");
+    assert_eq!(reopened.send(request), retry);
+    assert_eq!(reopened.revision(), revision);
+    assert_eq!(reopened.events.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        reopened
+            .host
+            .store
+            .view(&reopened.binding.session)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn reopened_document_does_not_replay_or_publish_an_interrupted_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let revision = rig.revision();
+    let body = json!({"action":"invoke","id":"reopen","calls":[edit(CLIPS,&next,revision)]});
+    receipt::FAIL_ACK.set(true);
+    let partial = rig.send(body.clone());
+    assert_eq!(partial["outcome"]["applied"]["state"], "done");
+    let session = rig.binding.session.clone();
+    drop(rig);
+
+    let reopened = Rig::new(dir.path(), true, Some(session));
+    let before = reopened.source();
+    let revision = reopened.revision();
+    let retry = reopened.send(body);
+    assert_eq!(retry["outcome"]["applied"]["state"], "done");
+    assert_eq!(retry["outcome"]["journaled"]["state"], "unconfirmed");
+    assert_eq!(retry["outcome"]["retry"], "inspect");
+    assert_eq!(reopened.source(), before);
+    assert_eq!(reopened.revision(), revision);
+    assert_eq!(
+        fs::read_to_string(&reopened.binding.project).unwrap(),
+        CLIPS
+    );
+    assert_eq!(
+        reopened
+            .host
+            .store
+            .view(&reopened.binding.session)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn progress_storage_does_not_block_status_and_cannot_outlive_an_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    assert_eq!(rig.call("inspect", "project_get", json!({}))["ok"], true);
+    let entered = std::sync::Arc::new(Barrier::new(2));
+    let resume = std::sync::Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        let rig = &rig;
+        let reading = entered.clone();
+        let continue_read = resume.clone();
+        let progress = scope.spawn(move || {
+            receipt::BEFORE_READ.set(Some(Box::new(move || {
+                reading.wait();
+                continue_read.wait();
+            })));
+            rig.send(json!({"action":"progress","id":"inspect"}))
+        });
+        entered.wait();
+        assert_eq!(rig.send(json!({"action":"status"}))["ok"], true);
+        assert_eq!(rig.send(json!({"action":"detach"}))["ok"], true);
+        assert_eq!(rig.send(json!({"action":"attach"}))["ok"], true);
+        resume.wait();
+        assert_eq!(progress.join().unwrap()["code"], "not_attached");
+    });
+}
+
+#[test]
+fn clip_base_accepts_small_edit_and_refuses_mixed_stale_or_oversized_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let inspected = rig.call("base-inspect", "project_get", json!({}));
+    let base = &inspected["result"]["base"];
+    assert_eq!(base["revision"], rig.revision());
+    assert_eq!(base["source_sha256"].as_str().unwrap().len(), 64);
+
+    let revision = rig.revision();
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let args = json!({"path":"project","expected_revision":revision,"base":base,"dsl":next});
+    let mut mixed = args.clone();
+    mixed["expected_dsl"] = json!(CLIPS);
+    assert_eq!(
+        rig.call("mixed", "project_edit", mixed)["code"],
+        "invalid_args"
+    );
+    let mut large = args.clone();
+    large["dsl"] = json!(" ".repeat(1024 * 1024));
+    assert_eq!(
+        rig.call("large", "project_edit", large)["code"],
+        "too_large"
+    );
+    assert_eq!(
+        rig.send(json!({"action":"progress","id":"large"}))["code"],
+        "not_found"
+    );
+
+    assert_eq!(
+        rig.call("apply-base", "project_edit", args.clone())["ok"],
+        true
+    );
+    assert_eq!(rig.source(), next);
+    let mut stale = args;
+    stale["expected_revision"] = json!(rig.revision());
+    assert_eq!(
+        rig.call("stale-base", "project_edit", stale)["tool_code"],
+        "clip.source_changed"
+    );
+    assert_eq!(rig.revision(), revision + 1);
+}
+
+#[test]
 fn standalone_owns_history_and_persisted_audio_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);
@@ -202,9 +561,15 @@ fn standalone_owns_history_and_persisted_audio_across_restarts() {
         true
     );
     assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), next);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 3);
-    let audio = rig.call("listen", "audition_range", json!({"start":0.0,"end":0.5}));
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
+    receipt::FAIL_ACK.set(true);
+    let audition = || rig.call("listen", "audition_range", json!({"start":0.0,"end":0.5}));
+    let first = audition();
+    assert_eq!(first["outcome"]["archived"]["state"], "done");
+    assert_eq!(first["outcome"]["acknowledged"]["state"], "failed");
+    let audio = audition();
     assert_eq!(audio["ok"], true, "{audio}");
+    assert_eq!(audio["result"]["clip"], first["result"]["clip"]);
     let path = audio["result"]["source_render"].as_str().unwrap();
     assert!(std::path::Path::new(path).is_file());
     assert!(audio["result"]["audio"].get("base64").is_none());
@@ -213,6 +578,12 @@ fn standalone_owns_history_and_persisted_audio_across_restarts() {
         message_kind(row),
         Some(MessageKind::HostNotice | MessageKind::Audition)
     )));
+    assert_eq!(
+        view.iter()
+            .filter(|row| message_kind(row) == Some(MessageKind::Audition))
+            .count(),
+        1
+    );
     let row = view.last().unwrap();
     assert_eq!(row["source_render"], path);
     assert_eq!(row["media"][0], audio["result"]["clip"]);
@@ -383,7 +754,7 @@ fn placement_batch_carries_real_epochs_across_a_noop_and_replays_once() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["revision"], rev + 1);
     assert_eq!(rig.send(request), reply);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
     {
         let inner = rig.state().lock_inner();
         assert_eq!(reply["content_epoch"], inner.content_epoch);
@@ -411,7 +782,7 @@ fn placement_batch_carries_real_epochs_across_a_noop_and_replays_once() {
     assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), CLIPS);
     assert_eq!(rig.revision(), rev + 2);
     assert!(rig.state().lock_inner().undo.can_redo());
-    assert_eq!(rig.events.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -473,7 +844,7 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
         assert_eq!(inner.dsl_source, base);
         assert_eq!(inner.undo.undo_entries().len(), 1);
         assert!(inner.transaction.is_none());
-        assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.events.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), base);
     };
     assert_restored();
@@ -504,7 +875,7 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
     assert_eq!(accepted["changed"], false);
     assert_eq!(accepted["revision"], seed["revision"]);
     assert_ne!(accepted["content_epoch"], seed["content_epoch"]);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -582,7 +953,8 @@ fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
 #[test]
 fn batch_rolls_back_failed_edits_and_redo_and_notifies_once_on_success() {
     let dir = tempfile::tempdir().unwrap();
-    let rig = Rig::new(dir.path(), false, None);
+    let mut rig = Rig::new(dir.path(), false, None);
+    rig.as_desktop();
     let source = rig.source();
     let rev = rig.revision();
     let name = |text: &str, revision| json!({"tool":"project_set_name","args":{"name":text,"expected_revision":revision}});
@@ -761,7 +1133,7 @@ fn lost_loopback_response_has_a_durable_result_and_does_not_replay() {
     let receipt = rig.send(json!({"action":"progress","id":"once"}));
     assert_eq!(rig.send(body), receipt);
     assert_eq!(rig.revision(), rev + 1);
-    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
     assert!(!receipt.to_string().contains(&token));
 }
 
@@ -784,18 +1156,18 @@ fn replay_uses_current_permission_and_reservations_survive_an_interruption() {
     );
     let calls = json!([{"tool":"project_get","args":{}}]);
     let prepared: Vec<policy::Call> = serde_json::from_value(calls.clone()).unwrap();
-    drop(
-        receipt::Receipt::reserve(
-            &rig.host.store,
-            &rig.binding,
-            "unfinished",
-            &prepared,
-            |_| Ok(()),
-        )
-        .unwrap(),
-    );
+    let reserve = |id| {
+        receipt::Receipt::reserve(&rig.host.store, &rig.binding, id, &prepared, |_| Ok(())).unwrap()
+    };
+    drop(reserve("reserved"));
     assert_eq!(
-        rig.send(json!({"action":"invoke","id":"unfinished","calls":calls}))["code"],
+        rig.send(json!({"action":"invoke","id":"reserved","calls":calls}))["ok"],
+        true
+    );
+
+    reserve("started").start().unwrap();
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"started","calls":calls}))["code"],
         "indeterminate"
     );
 }

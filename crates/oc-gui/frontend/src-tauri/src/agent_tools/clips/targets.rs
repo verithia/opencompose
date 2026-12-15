@@ -2,7 +2,7 @@
 //! exact same source. An operation can allocate IDs out of source order.
 use super::{Candidate, Issue};
 use oc_dsl::authored::{self, ClipContent, Line, PlacedContent, Project};
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Serialize)]
@@ -14,7 +14,43 @@ pub(super) struct Hit {
     pub affected_placements: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BEFORE_WALK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn targets(project: &Project) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let Ok(()) = visit(project, |hit| {
+        hits.push(hit);
+        Ok::<(), std::convert::Infallible>(())
+    });
+    hits
+}
+
+/// Stream each target to the serializer, stopping as soon as its output is full.
+pub(super) struct TargetList<'a>(pub &'a Project);
+
+impl Serialize for TargetList<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        visit(self.0, |hit| seq.serialize_element(&hit))?;
+        seq.end()
+    }
+}
+
+pub(super) fn visit<E>(
+    project: &Project,
+    mut emit: impl FnMut(Hit) -> Result<(), E>,
+) -> Result<(), E> {
+    #[cfg(test)]
+    {
+        WALKS.set(WALKS.get() + 1);
+        if let Some(signal) = BEFORE_WALK.take() {
+            signal();
+        }
+    }
     let mut uses = BTreeMap::new();
     for placement in project.tracks.iter().flat_map(|t| &t.placements) {
         let id = match &placement.content {
@@ -25,59 +61,58 @@ pub(super) fn targets(project: &Project) -> Vec<Hit> {
             *uses.entry(id).or_insert(0usize) += 1;
         }
     }
-    let mut hits = Vec::new();
     let mut add = |kind, id, name: &str, affected_placements| {
-        hits.push(Hit {
+        emit(Hit {
             kind,
             id,
             path: format!("{kind}:{id}"),
             name: name.into(),
             affected_placements,
-        });
+        })
     };
     let mut presets = BTreeMap::new();
     for clip in project.definitions() {
         let count = uses.get(&clip.id).copied().unwrap_or_default();
-        add("clip", clip.id.0, &clip.name, count);
+        add("clip", clip.id.0, &clip.name, count)?;
         if let ClipContent::Instrument(body) = &clip.content {
             for part in &body.instruments {
-                add("instrument", part.id.0, &part.name, count);
+                add("instrument", part.id.0, &part.name, count)?;
                 *presets.entry(&part.preset).or_insert(0usize) += count;
             }
         }
     }
     for track in &project.tracks {
-        add("track", track.id.0, &track.name, track.placements.len());
+        add("track", track.id.0, &track.name, track.placements.len())?;
         for placement in &track.placements {
             add(
                 "placement",
                 placement.id.0,
                 placement.name.as_deref().unwrap_or(""),
                 1,
-            );
+            )?;
         }
     }
     for preset in &project.presets {
         let count = presets.get(&preset.name).copied().unwrap_or_default();
-        add("preset", preset.id.0, &preset.name, count);
+        add("preset", preset.id.0, &preset.name, count)?;
         for effect in preset.effects.iter().flat_map(|out| &out.chain) {
             add(
                 "effect",
                 effect.id.0,
                 effect.label.as_deref().unwrap_or(""),
                 count,
-            );
+            )?;
         }
     }
     for bus in &project.buses {
-        add("bus", bus.id.0, &bus.name, 0);
+        add("bus", bus.id.0, &bus.name, 0)?;
         for effect in &bus.effects {
             add(
                 "effect",
                 effect.id.0,
                 effect.label.as_deref().unwrap_or(""),
                 0,
-            );
+            )?;
         }
     }
     if let Some(master) = &project.master {
@@ -87,10 +122,10 @@ pub(super) fn targets(project: &Project) -> Vec<Hit> {
                 effect.id.0,
                 effect.label.as_deref().unwrap_or(""),
                 0,
-            );
+            )?;
         }
     }
-    hits
+    Ok(())
 }
 
 fn block(lines: &[Line<'_>], start: usize) -> Option<Range<usize>> {

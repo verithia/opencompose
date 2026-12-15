@@ -59,15 +59,23 @@ typed_arguments! {
         /// Current project revision from project_get
         pub expected_revision: ProjectRevision,
     }
-    /// Apply one complete DSL subtree replacement. Returns the new snapshot and a diff; path grammar is described by `read_skill dsl-subtree-paths`.
+    /// Apply one complete DSL subtree replacement. Clip projects return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.
     pub struct EditArgs => ProjectEdit {
         #[schemars(schema_with = "crate::tool_registry::arguments::subtree_path_schema")]
         pub path: String,
         /// Complete replacement DSL
         pub dsl: String,
-        /// Full project_dsl text. Required with expected_revision for clip documents.
+        /// Exact project_dsl text, a legacy alternative to base in clip documents.
         pub expected_dsl: Option<String>,
+        /// Published base supplied by clip document inspection.
+        #[serde(default)]
+        #[schemars(schema_with = "clip_base_schema")]
+        pub base: Option<super::clips::DocumentBase>,
     }
+}
+
+fn clip_base_schema(generator: &mut SchemaGenerator) -> Schema {
+    <super::clips::DocumentBase as schemars::JsonSchema>::json_schema(generator)
 }
 
 /// Longest project path the tool accepts, matching the session binding bound.
@@ -156,6 +164,9 @@ pub fn execute(state: State<'_, AppState>, request: Request) -> Result<Value, St
         Request::Undo(_) => commands::undo(state)?,
         Request::Redo(_) => commands::redo(state)?,
         Request::Edit(args) => {
+            if args.base.is_some() {
+                return Ok(json!({"ok":false,"code":"clip.base_unavailable"}));
+            }
             let before = commands::get_dsl_source(state.clone())?;
             let expected = args.expected_dsl.unwrap_or_else(|| before.clone());
             let check =

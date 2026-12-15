@@ -17,6 +17,7 @@ use std::{
 };
 
 mod execution;
+mod outcome;
 mod panel;
 mod permit;
 mod policy;
@@ -26,7 +27,9 @@ mod tests;
 
 pub(crate) use panel::{DesktopSelection, desktop_requested, start_conversation};
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub(crate) const MAX_RESULT_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Error {
     Arguments,
@@ -57,6 +60,7 @@ enum Error {
     ProjectAccessTimeout,
     ProjectUnavailable,
     SaveFailed,
+    History,
     Archive,
 }
 
@@ -153,8 +157,11 @@ impl Binding {
             .chain_update(project_lock.generation().to_le_bytes())
             .finalize();
         let session = lock.id.clone();
-        let workspace = commands::scoped_workspace(inner, None).ok_or(Error::Binding)?;
         let project = inner.file_path.clone().ok_or(Error::Binding)?;
+        let workspace = match &inner.workspace {
+            Some(WorkspaceChoice::Folder(root)) => root.clone(),
+            _ => project.parent().ok_or(Error::Binding)?.to_owned(),
+        };
         Ok(Self {
             host: format!("{host:x}"),
             session,
@@ -164,19 +171,16 @@ impl Binding {
     }
 
     fn current(host: &str, inner: &AppStateInner) -> Result<Self> {
-        let mut selected = Self::installed(host, inner)?;
-        selected.workspace = selected
-            .workspace
-            .canonicalize()
-            .map_err(|_| Error::Binding)?;
-        selected.project = selected
-            .project
-            .canonicalize()
-            .map_err(|_| Error::Binding)?;
-        if !selected.project.is_file() || !selected.project.starts_with(&selected.workspace) {
+        Self::installed(host, inner)?.canonical()
+    }
+
+    fn canonical(mut self) -> Result<Self> {
+        self.workspace = self.workspace.canonicalize().map_err(|_| Error::Binding)?;
+        self.project = self.project.canonicalize().map_err(|_| Error::Binding)?;
+        if !self.project.is_file() || !self.project.starts_with(&self.workspace) {
             return Err(Error::Binding);
         }
-        Ok(selected)
+        Ok(self)
     }
 
     fn check(&self, host: &str, inner: &AppStateInner, store: &Store) -> Result<SessionMeta> {
@@ -321,10 +325,12 @@ impl Host {
         let Some(proof) = &self.proof else {
             return Ok(());
         };
-        let control = self.control.lock().map_err(|_| std::io::ErrorKind::Other)?;
-        let binding = control
+        let binding = self
+            .control
+            .lock()
+            .map_err(|_| std::io::ErrorKind::Other)?
             .attached
-            .as_ref()
+            .clone()
             .ok_or(std::io::ErrorKind::InvalidData)?;
         let owner = json!({"host":binding.host,"pid":std::process::id(),"proof":proof});
         crate::private_fs::write_atomic(
@@ -334,7 +340,10 @@ impl Host {
     }
 
     fn clear_stale_attachment(&self, state: &AppState) -> bool {
-        self.clear_if_changed(|| Binding::current(&self.id, &state.lock_inner()).ok())
+        self.clear_if_changed(|| {
+            let installed = Binding::installed(&self.id, &state.lock_inner()).ok()?;
+            installed.canonical().ok()
+        })
     }
 
     fn clear_if_changed(&self, current: impl FnOnce() -> Option<Binding>) -> bool {
@@ -431,6 +440,12 @@ enum Action {
     },
 }
 
+fn same_authority(before: &SessionMeta, after: &SessionMeta) -> bool {
+    before.created == after.created
+        && before.permission == after.permission
+        && before.tool_surface == after.tool_surface
+}
+
 struct Client<'a> {
     host: &'a Host,
     state: &'a AppState,
@@ -441,8 +456,17 @@ struct Client<'a> {
 }
 
 impl Client<'_> {
-    fn check(&self, binding: &Binding, inner: &AppStateInner) -> Result<SessionMeta> {
-        binding.check(&self.host.id, inner, &self.host.store)
+    fn validate_binding(&self, binding: &Binding) -> Result<(Binding, SessionMeta)> {
+        let selected = Binding::installed(&self.host.id, &self.state.lock_inner())?;
+        let meta = binding.verify(selected.clone().canonical()?, &self.host.store)?;
+        Ok((selected, meta))
+    }
+
+    fn check_selection(&self, selected: &Binding, inner: &AppStateInner) -> Result<()> {
+        if &Binding::installed(&self.host.id, inner)? != selected {
+            return Err(Error::Binding);
+        }
+        Ok(())
     }
 
     fn checked_destination(
@@ -463,17 +487,23 @@ impl Client<'_> {
     /// Retry a failed save only at the original, unchanged destination.
     /// A completed standalone publication is already durable and must not
     /// be repeated on exit after a file was removed or externally replaced.
-    fn flush_standalone(&self, binding: &Binding, inner: &mut AppStateInner) -> Result<()> {
-        if !self.host.standalone() || !inner.dirty {
+    fn flush_standalone(&self, binding: &Binding) -> Result<()> {
+        if !self.host.standalone() || !self.state.lock_inner().dirty {
             return Ok(());
         }
-        self.check(binding, inner)?;
         let mut saved = self.checked_destination(binding)?;
-        let next = crate::project_data::content_sha256_bytes(inner.dsl_source.as_bytes())
-            .ok_or(Error::SaveFailed)?;
-        crate::project_persist::flush_checked(inner, saved.as_deref())
+        let inner = self.state.lock_inner();
+        let expected = saved.as_deref().ok_or(Error::SaveFailed)?;
+        crate::project_persist::flush_terminal(self.state, inner, expected)
             .map_err(|_| Error::SaveFailed)?;
-        *saved = Some(next);
+        let mut inner = self.state.lock_inner();
+        *saved = Some(
+            inner
+                .project_file
+                .as_ref()
+                .ok_or(Error::SaveFailed)?
+                .hex_digest(),
+        );
         inner.dirty = false;
         Ok(())
     }
@@ -490,39 +520,53 @@ impl Client<'_> {
     }
 
     fn route(&self, action: Action) -> Result<Value> {
-        let mut control = self.host.control.lock().map_err(|_| Error::Busy)?;
-        if control.stopping {
-            return Err(Error::Busy);
+        if let Action::Invoke { calls, .. } = &action {
+            policy::check_envelope(calls)?;
         }
-        if let Some(job) = &mut control.running {
-            let result = job.poll(&action);
-            if result.is_ok() && matches!(action, Action::Cancel { .. }) {
-                self.host.desktop.cancel_pending();
+        let attached = {
+            let mut control = self.host.control.lock().map_err(|_| Error::Busy)?;
+            if control.stopping {
+                return Err(Error::Busy);
             }
-            return result;
-        }
-        let inner = self.state.lock_inner();
-        // A moved file is never a target for a write. Allow only discovery
-        // and a clean owner shutdown using the immutable launch selection.
+            if let Some(job) = &mut control.running {
+                let result = job.poll(&action);
+                if result.is_ok() && matches!(action, Action::Cancel { .. }) {
+                    self.host.desktop.cancel_pending();
+                }
+                return result;
+            }
+            control.attached.clone()
+        };
+        let selected = {
+            let inner = self.state.lock_inner();
+            if matches!(action, Action::Discover)
+                && !self.host.standalone()
+                && Binding::needs_selection(&inner)
+            {
+                return Err(Error::SelectConversation);
+            }
+            Binding::installed(&self.host.id, &inner)?
+        };
+        // Only discovery or a clean owner shutdown may use the captured
+        // launch binding after the file has moved.
         let missing = self.host.standalone()
             && matches!(action, Action::Discover | Action::Shutdown { .. })
-            && control.attached.as_deref().is_some_and(|original| {
+            && attached.as_deref().is_some_and(|original| {
                 original
                     .project
                     .symlink_metadata()
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             });
+        let current = if missing {
+            selected.clone()
+        } else {
+            selected.clone().canonical()?
+        };
         let binding = match &action {
             Action::Ready { proof } if Some(proof) != self.host.proof.as_ref() => {
                 return Err(Error::NotOwner);
             }
-            Action::Discover if !self.host.standalone() && Binding::needs_selection(&inner) => {
-                return Err(Error::SelectConversation);
-            }
-            Action::Discover if missing => {
-                control.attached.as_deref().cloned().ok_or(Error::Binding)?
-            }
-            Action::Discover | Action::Ready { .. } => Binding::current(&self.host.id, &inner)?,
+            Action::Discover | Action::Ready { .. } => current.clone(),
             Action::Attach { binding }
             | Action::Detach { binding }
             | Action::Status { binding }
@@ -534,17 +578,13 @@ impl Client<'_> {
             | Action::Artifact { binding, .. }
             | Action::Shutdown { binding, .. } => binding.clone(),
         };
-        let check_binding = |inner: &AppStateInner| {
-            if missing {
-                if control.attached.as_deref() != Some(&binding) {
-                    return Err(Error::Binding);
-                }
-                binding.verify(Binding::installed(&self.host.id, inner)?, &self.host.store)
-            } else {
-                self.check(&binding, inner)
-            }
-        };
-        let meta = check_binding(&inner)?;
+        if missing && attached.as_deref() != Some(&binding) {
+            return Err(Error::Binding);
+        }
+        let meta = binding.verify(current, &self.host.store)?;
+        let mut control = self.recheck_attachment(attached.as_ref())?;
+        let inner = self.state.try_lock_inner().ok_or(Error::Busy)?;
+        self.check_selection(&selected, &inner)?;
         if !matches!(
             action,
             Action::Discover
@@ -582,17 +622,27 @@ impl Client<'_> {
                 if self.host.proof.as_ref() != Some(&proof) {
                     return Err(Error::NotOwner);
                 }
-                drop(inner);
-                let _claim = self.claim(&binding)?;
-                let mut inner = self.state.lock_inner();
-                check_binding(&inner)?;
                 execution::idle(&inner)?;
-                if missing && inner.dirty {
-                    return Err(Error::SaveFailed);
-                }
-                inner.sync_history();
-                self.flush_standalone(&binding, &mut inner)?;
+                drop(inner);
                 control.stopping = true;
+                drop(control);
+                let stopped = (|| {
+                    let _claim = self.claim(&binding)?;
+                    let _writing = self.state.terminal_edit();
+                    let mut inner = self.state.lock_inner();
+                    self.check_selection(&selected, &inner)?;
+                    execution::idle(&inner)?;
+                    if missing && inner.dirty {
+                        return Err(Error::SaveFailed);
+                    }
+                    inner.try_sync_history().map_err(|_| Error::History)?;
+                    drop(inner);
+                    self.flush_standalone(&binding)
+                })();
+                if stopped.is_err() {
+                    self.host.control.lock().map_err(|_| Error::Busy)?.stopping = false;
+                }
+                stopped?;
                 Ok(json!({"ok":true,"shutdown":true}))
             }
             Action::Tools { .. } | Action::Schema { .. } => {
@@ -601,25 +651,37 @@ impl Client<'_> {
                 } else {
                     None
                 };
-                policy::catalog(
-                    &meta,
-                    inner.authored.is_some(),
-                    self.host.edits,
-                    name.as_deref(),
-                )
+                let clips = inner.authored.is_some();
+                drop(inner);
+                drop(control);
+                policy::catalog(&meta, clips, self.host.edits, name.as_deref())
             }
             Action::Progress { ref id, .. } | Action::Artifact { ref id, .. } => {
-                let receipt = receipt::read(&self.host.store, &binding, id, |tool| {
-                    policy::access(tool, &meta, inner.authored.is_some(), self.host.edits)
-                })?;
-                if matches!(action, Action::Artifact { .. }) {
-                    return self
-                        .host
+                let clips = inner.authored.is_some();
+                drop(inner);
+                drop(control);
+                let load = |meta| {
+                    receipt::read(&self.host.store, &binding, id, |tool| {
+                        policy::access(tool, meta, clips, self.host.edits)
+                    })
+                };
+                let receipt = load(&meta)?;
+                let reply = if matches!(action, Action::Artifact { .. }) {
+                    self.host
                         .store
                         .terminal_artifact(&binding.session, &receipt["result"])
-                        .map_err(|_| Error::Archive);
+                        .map_err(|_| Error::Archive)?
+                } else {
+                    receipt
+                };
+                let (current, live_meta) = self.validate_binding(&binding)?;
+                if current != selected || !same_authority(&meta, &live_meta) {
+                    return Err(Error::Binding);
                 }
-                Ok(receipt)
+                let _control = self.recheck_attachment(attached.as_ref())?;
+                let inner = self.state.try_lock_inner().ok_or(Error::Busy)?;
+                self.check_selection(&selected, &inner)?;
+                Ok(reply)
             }
             Action::Cancel { .. } => Err(Error::TooLate),
             Action::Invoke { id, calls, .. } => {
@@ -627,20 +689,31 @@ impl Client<'_> {
                 let version = execution::Version::of(&inner);
                 let clips = inner.authored.is_some();
                 drop(inner);
+                drop(control);
                 let _claim = self.claim(&binding)?;
                 let _session = self
                     .host
                     .store
                     .acquire_lock(&binding.session)
                     .map_err(|_| Error::Busy)?;
-                // A permission update may have completed between inspecting
-                // the binding and claiming the slot. Check even a stored reply
-                // against the permission held through final publication.
-                let meta = self.check(&binding, &self.state.lock_inner())?;
+                // Read permission after claiming it, then check the same
+                // attachment and document again after reserving the receipt.
+                let (current, meta) = self.validate_binding(&binding)?;
+                if current != selected {
+                    return Err(Error::Binding);
+                }
                 let receipt =
                     receipt::Receipt::reserve(&self.host.store, &binding, &id, &calls, |tool| {
                         policy::access(tool, &meta, clips, self.host.edits)
                     })?;
+                let mut control = self.recheck_attachment(attached.as_ref())?;
+                let inner = self.state.try_lock_inner().ok_or(Error::Busy)?;
+                self.check_selection(&selected, &inner)?;
+                execution::idle(&inner)?;
+                if version != execution::Version::of(&inner) {
+                    return Err(Error::Stale);
+                }
+                drop(inner);
                 if let Some(value) = receipt.completed {
                     return Ok(value);
                 }
@@ -649,6 +722,22 @@ impl Client<'_> {
                 self.execute_and_record(&binding, version, clips, meta, calls, receipt)
             }
         }
+    }
+
+    fn recheck_attachment(
+        &self,
+        attached: Option<&Arc<Binding>>,
+    ) -> Result<std::sync::MutexGuard<'_, Control>> {
+        let control = self.host.control.lock().map_err(|_| Error::Busy)?;
+        if control.stopping || control.running.is_some() {
+            return Err(Error::Busy);
+        }
+        match (&control.attached, attached) {
+            (Some(live), Some(captured)) if Arc::ptr_eq(live, captured) => {}
+            (None, None) => {}
+            _ => return Err(Error::NotAttached),
+        }
+        Ok(control)
     }
 
     fn claim(&self, binding: &Binding) -> Result<crate::ai::agent_loop::host::Release<'_>> {

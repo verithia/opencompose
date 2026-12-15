@@ -50,3 +50,22 @@ pub(crate) fn rename(from: &Path, to: &Path, destination: Destination) -> io::Re
         }
     }
 }
+
+/// Replace a name and wait for the containing directory where supported.
+/// Windows uses the replacement's write-through flag.
+pub(crate) fn replace_durable(from: &Path, to: &Path) -> io::Result<()> {
+    rename(from, to, Destination::Replace)?;
+    sync_parent(to)
+}
+
+/// Make publication of a name in an established directory durable on Unix.
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
