@@ -1,0 +1,391 @@
+//! Render admitted source batches once and replay their PCM through the graph.
+
+use super::*;
+use crate::clip_pcm::{ClipPcm, PcmBuilder, ScratchDisk};
+use crate::render_cancel::{self, RenderStage};
+use crate::render_memory::PcmBudget;
+use crate::render_parallel::RenderWorkerOptions;
+use std::ops::Range;
+use std::sync::OnceLock;
+
+const BLOCK_FRAMES: usize = 8192;
+const SPOOL_WRITE_FRAMES: usize = 1 << 17;
+const DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+pub(super) struct Plan<'a> {
+    pub(super) frames: u64,
+    pub(super) track_frames: &'a [usize],
+    pub(super) workers: RenderWorkerOptions,
+}
+
+/// The shared block router preserves static sends, pan law and latency. Track,
+/// bus or master processing with other state needs a separate parity proof.
+pub(super) fn eligible(project: &Project) -> bool {
+    project.properties.control_sources.is_empty()
+        && project.properties.control_links.is_empty()
+        && project.presets.iter().all(|preset| {
+            matches!(
+                preset.source.as_deref(),
+                None | Some("builtin" | "soundfont" | "sample")
+            ) && !is_sfizz_sample_preset(preset)
+                && preset
+                    .effects
+                    .iter()
+                    .all(|effect| effect.effect_type.device_id().is_some())
+        })
+        && project.tracks.iter().all(|track| {
+            track.effects.is_empty()
+                && track.input_routes.is_empty()
+                && track.gain_automation.is_empty()
+                && track.mix.sends.iter().all(|send| send.source.is_none())
+        })
+        && project.buses.iter().all(|bus| {
+            bus.effects.is_empty()
+                && bus.input_routes.is_empty()
+                && bus.gain_automation.is_empty()
+                && bus.automation.is_empty()
+        })
+        && project.master.iter().all(|master| {
+            master.effects.is_empty()
+                && master.input_routes.is_empty()
+                && master.gain_automation.is_empty()
+                && master.automation.is_empty()
+        })
+}
+
+fn next_batch(start: usize, costs: &[usize]) -> Result<Range<usize>, String> {
+    let mut budget = PcmBudget::default();
+    budget.stereo(costs[start], 1)?;
+    let mut end = start + 1;
+    while let Some(&frames) = costs.get(end) {
+        if budget.stereo(frames, 1).is_err() {
+            break;
+        }
+        end += 1;
+    }
+    Ok(start..end)
+}
+
+struct TrackPcm {
+    file_frame: usize,
+    timeline: Range<usize>,
+    width: SourceWidth,
+}
+
+impl TrackPcm {
+    fn append(
+        spool: &mut PcmBuilder<'_>,
+        file_frame: usize,
+        samples: &[f32],
+        cancel: Option<&render_cancel::CancelToken>,
+    ) -> Result<Self, String> {
+        let stereo = samples.as_chunks::<2>().0;
+        let has_pcm = |frame: &[f32; 2]| frame.iter().any(|value| value.to_bits() != 0);
+        let start = stereo.iter().position(has_pcm).unwrap_or(0);
+        let end = stereo.iter().rposition(has_pcm).map_or(0, |last| last + 1);
+        for block in stereo[start..end].chunks(SPOOL_WRITE_FRAMES) {
+            if render_cancel::stopped(cancel) {
+                return Err(render_cancel::cancelled());
+            }
+            spool.append(block.as_flattened())?;
+        }
+        Ok(Self {
+            file_frame,
+            timeline: start..end,
+            width: SourceWidth::of_buffer(samples),
+        })
+    }
+
+    fn read(
+        &self,
+        file: &ClipPcm,
+        frames: Range<usize>,
+        buffer: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        buffer.resize(frames.len() * 2, 0.0);
+        buffer.fill(0.0);
+        let start = frames.start.max(self.timeline.start);
+        let end = frames.end.min(self.timeline.end);
+        if start < end {
+            file.visit(
+                self.file_frame + start - self.timeline.start,
+                end - start,
+                |at, pcm| {
+                    let write = (start - frames.start + at) * 2;
+                    buffer[write..write + pcm.len()].copy_from_slice(pcm);
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl RenderCache {
+    pub(super) fn render_spilled_mix(
+        &mut self,
+        requested: &Project,
+        expanded: &Project,
+        soundfont: &Path,
+        plan: Plan<'_>,
+    ) -> Result<Vec<f32>, String> {
+        static DISK: OnceLock<ScratchDisk> = OnceLock::new();
+        self.render_spilled_mix_with_disk(
+            requested,
+            expanded,
+            soundfont,
+            plan,
+            DISK.get_or_init(|| ScratchDisk::for_pool(DISK_BYTES, "render")),
+        )
+    }
+
+    fn render_spilled_mix_with_disk(
+        &mut self,
+        requested: &Project,
+        expanded: &Project,
+        soundfont: &Path,
+        plan: Plan<'_>,
+        disk: &ScratchDisk,
+    ) -> Result<Vec<f32>, String> {
+        let frames =
+            usize::try_from(plan.frames).map_err(|_| "Render length exceeds platform size")?;
+        PcmBudget::default().stereo(frames, 1)?;
+        // Free any previous timeline before preparing another source batch.
+        // The spilled result has no resident source cache to reuse.
+        self.discard_cached_pcm();
+        let cancel = self.cancel.clone();
+        let cancel = cancel.as_ref();
+        let mut scratch = RenderCache::new();
+        scratch.set_pattern_previews(false);
+        scratch.set_resource_root(self.resource_root.clone());
+        scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
+        scratch.cancel = cancel.cloned();
+        self.refresh_clip_fingerprints(expanded, self.sample_rate);
+        let clip_fingerprints = self.track_clip_fingerprints.clone();
+
+        // The PCM builder owns its file and disk lease, including on refusal.
+        // The process pool and volume checks also cover concurrent exports.
+        let dir =
+            tempfile::tempdir().map_err(|error| format!("Cannot stage render PCM: {error}"))?;
+        let mut spool = PcmBuilder::new(Some((dir.path(), 0, disk)));
+        let mut tracks = Vec::with_capacity(plan.track_frames.len());
+        let mut file_frame = 0usize;
+        let mut plugins = HashMap::new();
+        self.report_progress(RenderStage::Rendering, 0, plan.track_frames.len());
+        while tracks.len() < plan.track_frames.len() {
+            let batch: Vec<_> = next_batch(tracks.len(), plan.track_frames)?.collect();
+            scratch.render_scoped(
+                requested,
+                soundfont,
+                self.sample_rate,
+                &mut plugins,
+                RenderPass {
+                    scope: RenderScope::SourceBatch {
+                        tracks: &batch,
+                        frames: plan.frames,
+                    },
+                    target: RenderTarget::Scratch,
+                    workers: plan.workers,
+                },
+            )?;
+            for index in batch {
+                let samples = scratch.track_buffers[index]
+                    .take()
+                    .ok_or("Missing render source PCM")?;
+                let track = TrackPcm::append(&mut spool, file_frame, &samples, cancel)?;
+                file_frame += track.timeline.len();
+                tracks.push(track);
+                self.track_source_latencies[index] = scratch.track_source_latencies[index];
+            }
+            self.report_progress(
+                RenderStage::Rendering,
+                tracks.len(),
+                plan.track_frames.len(),
+            );
+        }
+        let pcm = spool.finish()?;
+        let mut graph = self.graph_for(expanded, self.sample_rate, None)?;
+        let layout = MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?;
+        let mut memory = PcmBudget::default();
+        memory.stereo(layout.render_total, 1)?;
+        memory.stereo(BLOCK_FRAMES, tracks.len())?;
+        graph.admit_offline_pcm(&mut memory, BLOCK_FRAMES, None)?;
+        let widths: Vec<_> = tracks.iter().map(|track| track.width).collect();
+        graph.set_track_widths(&widths);
+        graph
+            .prepare(BLOCK_FRAMES)
+            .map_err(|error| error.to_string())?;
+        let mut buffers = vec![Vec::new(); tracks.len()];
+        let mut master = Vec::new();
+        master
+            .try_reserve_exact(layout.render_stereo())
+            .map_err(|_| "Cannot allocate render mix")?;
+        let aux = HashMap::new();
+        for start in (0..layout.render_total).step_by(BLOCK_FRAMES) {
+            if render_cancel::stopped(cancel) {
+                return Err(render_cancel::cancelled());
+            }
+            let end = layout.render_total.min(start + BLOCK_FRAMES);
+            for (track, buffer) in tracks.iter().zip(&mut buffers) {
+                track.read(&pcm, start..end, buffer)?;
+            }
+            let transport = project_transport(expanded, start as u64, self.sample_rate);
+            let block =
+                graph.mix_processed_in_pool(&mut buffers, Some(transport), None, &aux, 1, None);
+            if block.len() != (end - start) * 2 {
+                return Err("The offline graph did not render a complete block".into());
+            }
+            master.extend(block);
+            self.report_progress(RenderStage::Mixing, end, layout.render_total);
+        }
+        if render_cancel::stopped(cancel) {
+            return Err(render_cancel::cancelled());
+        }
+        crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
+        if self
+            .native_state_stamps
+            .iter()
+            .any(|(path, stamp)| native_state_stamp(path).as_ref() != Ok(stamp))
+        {
+            return Err("Render source files changed during the spill pass".into());
+        }
+        self.refresh_clip_fingerprints(expanded, self.sample_rate);
+        if self.track_clip_fingerprints != clip_fingerprints {
+            return Err("Render clip media changed during the spill pass".into());
+        }
+        master.copy_within(layout.master_latency * 2.., 0);
+        master.truncate(layout.output_total * 2);
+        self.duration_seconds = layout.output_total as f64 / f64::from(self.sample_rate);
+        Ok(master)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn fixture(root: &Path) -> Project {
+        let mut wav = hound::WavWriter::create(
+            root.join("stereo.wav"),
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 8000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for index in 0..3000 {
+            wav.write_sample(if index % 20 < 10 { 4000_i16 } else { -4000_i16 })
+                .unwrap();
+            wav.write_sample(2000_i16).unwrap();
+        }
+        wav.finalize().unwrap();
+        let mut score = oc_dsl::authored::parse(
+            r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 130, amplitude: 0.25}
+@bus keys
+@clip stereo | sample: "stereo.wav", routes: [keys]
+@track notes
+  @clip chord [0q - 10q]
+    - i | preset: p, routes: [keys]
+      @0q C4 q
+      @2q E4 q
+@track recorded
+  clip: stereo [3q - 4q]
+"#,
+        )
+        .unwrap()
+        .lower()
+        .unwrap();
+        score.tracks[0].mix.pan = -0.4;
+        score.tracks[1].mix.pan = 0.3;
+        score.tracks[1].mix.latency_offset = 7;
+        score
+    }
+
+    fn cache(root: &Path, score: &Project) -> RenderCache {
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(root.to_path_buf()));
+        cache.set_pattern_previews(false);
+        cache.sample_rate = 8000;
+        cache.track_source_latencies = vec![0; score.tracks.len()];
+        cache.track_source_tails = vec![0; score.tracks.len()];
+        cache
+    }
+
+    #[test]
+    fn offline_spill_preserves_full_mix_with_stereo_balance_sends_and_source_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let score = fixture(dir.path());
+        let unused = Path::new("unused.sf2");
+        let mut ordinary = cache(dir.path(), &score);
+        ordinary.set_minimum_duration(5.0).unwrap();
+        let reference = ordinary
+            .render_full(&score, unused, 8000, &mut HashMap::new())
+            .unwrap();
+        let mut spilled = cache(dir.path(), &score);
+        let costs = vec![100 * 1024 * 1024; score.tracks.len()];
+        assert_eq!(next_batch(0, &costs).unwrap(), 0..1);
+        assert!(eligible(&score));
+        let actual = spilled
+            .render_spilled_mix(
+                &score,
+                &score,
+                unused,
+                Plan {
+                    frames: 40000,
+                    track_frames: &costs,
+                    workers: Default::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(actual.len(), reference.len());
+        if let Some((index, (left, right))) = actual
+            .iter()
+            .zip(&reference)
+            .enumerate()
+            .find(|(_, (left, right))| left != right)
+        {
+            panic!("spill differs at sample {index}: {left} != {right}");
+        }
+        assert!(spilled.master_buffer().is_none());
+        assert!(spilled.is_dirty());
+    }
+
+    #[test]
+    fn offline_spill_cancellation_releases_temporary_pcm() {
+        let dir = tempfile::tempdir().unwrap();
+        let score = fixture(dir.path());
+        let mut cache = cache(dir.path(), &score);
+        let token = render_cancel::CancelToken::new();
+        let cancelled = token.clone();
+        let disk = Arc::new(ScratchDisk::for_pool(1024 * 1024, "render-test"));
+        let observed_disk = disk.clone();
+        cache.set_cancel_token(token);
+        cache.set_progress(Box::new(move |progress| {
+            if progress.stage == RenderStage::Rendering && progress.fraction == 1.0 {
+                assert!(observed_disk.used() > 0);
+                cancelled.cancel();
+            }
+        }));
+        let costs = vec![40000; score.tracks.len()];
+        let result = cache.render_spilled_mix_with_disk(
+            &score,
+            &score,
+            Path::new("unused.sf2"),
+            Plan {
+                frames: 40000,
+                track_frames: &costs,
+                workers: Default::default(),
+            },
+            &disk,
+        );
+        assert_eq!(result.unwrap_err(), render_cancel::CANCELLED_MESSAGE);
+        assert_eq!(disk.used(), 0);
+        assert!(cache.master_buffer().is_none());
+        assert!(cache.is_dirty());
+    }
+}

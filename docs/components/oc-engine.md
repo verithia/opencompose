@@ -48,8 +48,15 @@ and auxiliary outputs count individually. The mix check also includes routing
 scratch, delay compensation, effect tails and physical stem taps before
 grouping. Range renders with a bounded execution path use their actual window
 or prefix. One-shot stem export moves source PCM into the mixer and retains
-only the mix and requested taps. An over-budget whole-span pass returns an
-error before allocating its buffers.
+only the mix and requested taps.
+
+For a full mix with compatible source devices and static mixer routing, an
+oversized source pass renders batches to temporary PCM and replays them through
+the same graph in blocks. The source pass measures each track's width over its
+full signal, and the replay preserves routing delays. Temporary PCM shares a
+16 GiB process budget and is removed when the render ends, including on error
+or cancellation. Renders that require a whole-span pass return an error if its
+PCM exceeds the budget.
 
 ## Key types
 

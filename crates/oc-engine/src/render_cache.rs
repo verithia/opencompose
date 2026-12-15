@@ -64,6 +64,7 @@ pub(crate) use vst2_runtime::encode_vst2_score;
 #[cfg(target_os = "macos")]
 pub(crate) use vst2_runtime::queue_translated_score;
 mod source_horizon;
+mod spill;
 mod vst2_batch;
 mod vst2_group;
 mod vst2_prepare;
@@ -208,6 +209,8 @@ enum RenderScope<'a> {
     Tracks(&'a [usize]),
     /// Full source and post-track-FX history for width witnesses, without a mix.
     TrackWidths(&'a [usize]),
+    /// Render an admitted subset of sources and their inserts at the full horizon.
+    SourceBatch { tracks: &'a [usize], frames: u64 },
     /// A time window of the timeline from silence; previews only.
     Window(&'a RangeRenderRequest),
     /// A cold full-mix prefix eligible for a sampler continuation. The request
@@ -223,7 +226,9 @@ impl<'a> RenderScope<'a> {
     fn tracks(&self) -> Option<&'a [usize]> {
         match self {
             Self::Full => None,
-            Self::Tracks(tracks) | Self::TrackWidths(tracks) => Some(tracks),
+            Self::Tracks(tracks) | Self::TrackWidths(tracks) | Self::SourceBatch { tracks, .. } => {
+                Some(tracks)
+            }
             Self::Window(request)
             | Self::DirectClips(request)
             | Self::SamplerWindow(request, _) => request.tracks.as_deref(),
@@ -245,6 +250,10 @@ impl<'a> RenderScope<'a> {
 
     fn widths_only(&self) -> bool {
         matches!(self, Self::TrackWidths(_))
+    }
+
+    fn retains_selected_sources_only(&self) -> bool {
+        self.widths_only() || matches!(self, Self::SourceBatch { .. })
     }
 }
 

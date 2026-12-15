@@ -70,7 +70,7 @@ impl RenderCache {
         // render. A clean master is not permission to bypass their authority.
         for instance in plugin_instances.values() {
             if let Err(error) = crate::processing_failure::effect(instance, self.cancel.as_ref()) {
-                self.invalidate_failed_render();
+                self.discard_cached_pcm();
                 return Err(error.to_string());
             }
         }
@@ -84,14 +84,14 @@ impl RenderCache {
             &mut state_files,
         );
         if result.is_err() {
-            self.invalidate_failed_render();
+            self.discard_cached_pcm();
         } else {
             self.vst_state_files = state_files;
         }
         result
     }
 
-    fn invalidate_failed_render(&mut self) {
+    pub(super) fn discard_cached_pcm(&mut self) {
         self.render_horizon_samples = 0;
         self.duration_seconds = 0.0;
         self.mark_all_dirty();
@@ -487,7 +487,9 @@ impl RenderCache {
             self.render_horizon_samples = 0;
             return Err("No events to render".into());
         }
-        let total_frames = if let Some(scope) = scope.window() {
+        let total_frames = if let RenderScope::SourceBatch { frames, .. } = scope {
+            frames
+        } else if let Some(scope) = scope.window() {
             scope.end_sample - scope.start_sample
         } else {
             let mut ends = vec![0; num_lanes];
@@ -536,18 +538,20 @@ impl RenderCache {
 
         // Source lanes and cached track PCM can coexist while their outputs
         // are folded. Include each independently captured auxiliary pair.
-        let mut source_memory = PcmBudget::default();
         let selected = scope.tracks();
-        let rendered_tracks = if scope.widths_only() {
-            selected.map_or(num_tracks, <[usize]>::len)
-        } else {
-            num_tracks
-        };
-        source_memory.stereo(total_samples, rendered_tracks)?;
         let included = |track| selected.is_none_or(|tracks| tracks.contains(&track));
+        let mut track_frames = vec![0usize; num_tracks];
+        for (track, frames) in track_frames.iter_mut().enumerate() {
+            if !scope.retains_selected_sources_only() || included(track) {
+                *frames = total_samples;
+            }
+        }
         for (track, pairs) in self.aux_pairs.iter().enumerate() {
             if included(track) {
-                source_memory.stereo(total_samples, pairs.len())?;
+                track_frames[track] = total_samples
+                    .checked_mul(pairs.len())
+                    .and_then(|extra| track_frames[track].checked_add(extra))
+                    .ok_or("Auxiliary output render length overflow")?;
             }
         }
         let mut extra_frames = Vec::with_capacity(num_lanes);
@@ -560,9 +564,30 @@ impl RenderCache {
                     .checked_add(extra)
                     .and_then(|frames| usize::try_from(frames).ok())
                     .ok_or("Source insert render length exceeds platform size")?;
-                source_memory.stereo(frames, 1)?;
+                track_frames[track] = track_frames[track]
+                    .checked_add(frames)
+                    .ok_or("Source PCM render length overflow")?;
             }
             extra_frames.push(extra);
+        }
+        let mut source_memory = PcmBudget::default();
+        if let Err(error) = track_frames
+            .iter()
+            .try_for_each(|&frames| source_memory.stereo(frames, 1))
+        {
+            if scope.is_full() && self.stem_capture.is_none() && spill::eligible(project) {
+                return self.render_spilled_mix(
+                    requested_project,
+                    project,
+                    soundfont_path,
+                    spill::Plan {
+                        frames: total_frames,
+                        track_frames: &track_frames,
+                        workers: worker_options,
+                    },
+                );
+            }
+            return Err(error);
         }
         if scope.is_full() && self.pattern_previews {
             let preview_start = std::time::Instant::now();
@@ -611,11 +636,11 @@ impl RenderCache {
                 if tracks.contains(&index) {
                     self.track_dirty[index] = true;
                 } else {
-                    self.track_buffers[index] = Some(if scope.widths_only() {
-                        Vec::new()
+                    self.track_buffers[index] = if scope.retains_selected_sources_only() {
+                        None
                     } else {
-                        vec![0.0; total_samples * 2]
-                    });
+                        Some(vec![0.0; total_samples * 2])
+                    };
                     self.track_source_latencies[index] = 0;
                     self.track_dirty[index] = false;
                 }
@@ -1611,6 +1636,9 @@ impl RenderCache {
             *dirty = false;
         }
         crate::stage_log::push("audio clips", clips_start);
+        if matches!(scope, RenderScope::SourceBatch { .. }) {
+            return Ok(Vec::new());
+        }
 
         // Mix all track buffers through the audio graph
         if self.mix_dirty || dirty_count > 0 {
@@ -1749,7 +1777,7 @@ impl RenderCache {
     ) -> Result<(Vec<f32>, MixLayout), String> {
         let result = self.mix_graph_inner(project, options, stems, graph);
         if result.is_err() {
-            self.invalidate_failed_render();
+            self.discard_cached_pcm();
             if let Some(capture) = stems {
                 clear_failed_capture(capture);
             }
@@ -2064,7 +2092,7 @@ impl RenderCache {
             Ok(Some(output)) => return Ok(output),
             Ok(None) => {}
             Err(error) => {
-                self.invalidate_failed_render();
+                self.discard_cached_pcm();
                 return Err(error);
             }
         }
@@ -2146,7 +2174,7 @@ impl RenderCache {
                 Ok(Some(output)) => return Ok(output),
                 Ok(None) => {}
                 Err(error) => {
-                    self.invalidate_failed_render();
+                    self.discard_cached_pcm();
                     return Err(error);
                 }
             }
