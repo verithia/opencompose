@@ -182,7 +182,10 @@ it("refuses terminal edits during a picker search and releases on Escape or unmo
   await waitFor(() => expect(combo()).toHaveFocus());
   find("studio bright");
   await probe(false);
+  expect(fireEvent.keyDown(combo(), { key: "Escape", isComposing: true })).toBe(true);
   expect(combo()).toHaveValue("studio bright");
+  expect(combo()).toHaveFocus();
+  await probe(false);
   key("Escape");
   await probe(true);
   fireEvent.click(addButton());

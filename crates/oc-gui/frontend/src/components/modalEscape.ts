@@ -16,7 +16,7 @@ export function useTopmostEscape(close: () => void, canClose: () => boolean = ()
     stack.push(entry);
     trackDialog();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.isComposing) return;
       if (stack[stack.length - 1] !== entry) return;
       event.preventDefault();
       event.stopPropagation();

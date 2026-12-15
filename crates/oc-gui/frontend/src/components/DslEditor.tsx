@@ -97,6 +97,7 @@ export function DslEditor() {
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
+    if (e.isComposing) return;
     if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
       e.preventDefault();
       const textarea = textareaRef!;

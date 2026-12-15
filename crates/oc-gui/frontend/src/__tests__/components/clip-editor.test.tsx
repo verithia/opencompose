@@ -573,6 +573,9 @@ it.each(["Escape", "Cancel", "correction"])("releases an incomplete optional vel
   expect(store.acceptsTerminalEdit(2)).toBe(false);
   expect(button(/^Cancel$/)).toBeEnabled();
   expect(button(/^Apply$/)).toBeDisabled();
+  expect(fireEvent.keyDown(field, { key: "Escape", isComposing: true })).toBe(true);
+  expect(screen.getByLabelText("Velocity")).toBe(field);
+  expect(store.acceptsTerminalEdit(2)).toBe(false);
   if (action === "Escape") fireEvent.keyDown(field, { key: "Escape" });
   else if (action === "Cancel") fireEvent.click(button(/^Cancel$/));
   else {

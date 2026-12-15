@@ -56,6 +56,12 @@ source Apply and relocation must leave competing fields intact. A save that
 applies source first takes its relocation claim after the source write
 settles and rechecks the other fields at that point.
 
+An inline name keeps its draft through a same-path save and submits against
+the current save stamp if its content and target still match. If the editor
+refuses the edit, you can correct the retained text or cancel. Timeline
+selection preserves unpublished clip fields. Escape during text composition
+leaves the field or picker open for the input method.
+
 ## Attached terminal writes
 
 The desktop answers each edit request once. The backend holds the permit

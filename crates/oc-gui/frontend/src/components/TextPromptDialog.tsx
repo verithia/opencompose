@@ -45,7 +45,7 @@ export function TextPromptDialog(props: {
         aria-label={props.title}
         onSubmit={(event) => { event.preventDefault(); submit(); }}
         onKeyDown={(event) => {
-          if (event.key === "Escape") {
+          if (event.key === "Escape" && !event.isComposing) {
             event.preventDefault();
             event.stopPropagation();
             props.onCancel();

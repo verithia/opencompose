@@ -1118,15 +1118,17 @@ function editOutput(expected: number, request: api.OutputEdit) {
   });
 }
 
-/** A context menu or its inline rename may outlive a save or a document load. */
+/** Keep menu actions on the captured publication and inline names on the captured content. */
 function captureLabelEdit() {
   const current = documentRequestOwner();
   const revision = documentRevision();
   const content = appliedContentEpoch();
   const saved = appliedSaveEpoch;
-  return async (edit: api.LabelEdit) => {
-    if (!current() || content !== appliedContentEpoch() || saved !== appliedSaveEpoch) return false;
-    return scopedEdit(revision, base => api.clipLabel(base, edit));
+  const path = filePath();
+  return async (edit: api.LabelEdit, owner?: DraftReader) => {
+    if (!current() || content !== appliedContentEpoch() || path !== filePath() ||
+        (!owner && saved !== appliedSaveEpoch)) return false;
+    return scopedEdit(revision, base => api.clipLabel(base, edit), owner);
   };
 }
 

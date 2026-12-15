@@ -52,6 +52,8 @@ describe("DslEditor", () => {
 
     expect(fireEvent.keyDown(textarea, { key: "Tab", shiftKey: true })).toBe(true);
     expect(textarea.value).toBe("line1\nline2");
+    expect(fireEvent.keyDown(textarea, { key: "Tab", isComposing: true })).toBe(true);
+    expect(textarea.value).toBe("line1\nline2");
     expect(fireEvent.keyDown(textarea, { key: "Tab" })).toBe(false);
     expect(textarea.value).toBe("line1\n  line2");
   });
@@ -60,8 +62,9 @@ describe("DslEditor", () => {
     const { container } = render(() => <DslEditor />);
     const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
 
-    // Set some DSL content
     fireEvent.input(textarea, { target: { value: '@project "Modified"\n  tempo: 140\n  time_signature: 4/4\n' } });
+    expect(fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, isComposing: true })).toBe(true);
+    expect(invokeMock.mock.calls.some(([command]) => command === "update_dsl")).toBe(false);
 
     invokeMock.mockResolvedValueOnce(makeSnapshot({ name: "Modified" }));
     fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });

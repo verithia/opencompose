@@ -61,7 +61,7 @@ export function ClipNoteFields(props: {
   return <form class="ce-note-fields" ref={form} onSubmit={event => { event.preventDefault(); submit(); }}
     onKeyDown={event => {
       event.stopPropagation();
-      if (event.key === "Escape") { event.preventDefault(); props.cancel(); }
+      if (event.key === "Escape" && !event.isComposing) { event.preventDefault(); props.cancel(); }
     }}>
     <Show when={initial.pad != null} fallback={
       <label>{t("clipEditor.pitch")}
