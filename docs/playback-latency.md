@@ -1128,14 +1128,21 @@ rebuild reads an empty ring, and the wrap becomes a dropout on every pass.
 ### What the wrap does
 
 As soon as the last chunk of a pass enters the ring, the render thread rewinds
-the lanes and replays the history up to the loop start. The callback plays the
-queued tail during this work, providing up to 500 ms of lookahead (24 000
-frames at 48 kHz).
+the lanes while the callback plays the queued tail. A pass can have up to
+500 ms of lookahead (24 000 frames at 48 kHz).
 
-An automatic wrap needs the voices already sounding at the loop start. It
-therefore completes that history even if the interactive seek budget expires.
-The worker checks for commands between chunks. Moving or disarming the loop
-discards a pending wrapped pass. A new seek takes over with its own budget.
+The worker can replay exact history when the prefix is at most 16 384 frames
+and at most four times the pass length. It checks for transport commands
+between 1 024-frame chunks and checks a separate 20 ms loop deadline before
+the next chunk. A longer prefix or an expired attempt restarts the lanes with
+the channel state and notes already active at the seam, including notes held
+by the sustain pedal after key-up.
+
+The worker scans past events once to prepare that state, then reuses it for
+subsequent wraps of the same region and event schedule. Restored voices start
+with fresh envelopes, and effects restart with fresh history. Moving or
+disarming the loop discards the pending pass and the saved event state. A new
+seek takes over with its own budget.
 
 Two fades keep the seam click-free. The closing chunk fades out over `RESUME_FADE_FRAMES` (96 frames, 2 ms at
 48 kHz), and the chunk that opens the next pass fades in over the same length.
@@ -1164,6 +1171,11 @@ starts on a period boundary, and the test reads the block in which the playhead
 wraps. The test sets the interactive seek budget to zero so a wrap that
 incorrectly releases held notes fails regardless of machine speed.
 
+The render-worker tests also force the loop deadline to expire and exercise a
+short region late in the project. They check sound after the restart,
+reuse of the event state on later passes, and that the original pedal lift
+still releases an authored or performance note.
+
 | Measurement | Measured |
 |---|---|
 | callback at the seam | longest run at exactly zero: 1 frame |
@@ -1179,11 +1191,9 @@ must be the same sine at the same phase, and it is.
 
 ### What it does not cover
 
-- A rebuild that outlives the queued tail still starves the callback. The rebuild
-  is bounded by the graph, not by the loop, so a project whose load takes longer
-  than the audio in the ring keeps the starve fade on the seam. The early wrap
-  removes the structural silence; it cannot remove a rebuild slower than the
-  audio the ring holds.
+- A slow plugin reset, the first event scan or an unusually slow block can
+  outlast the queued tail. The callback applies its starve fade if that
+  happens. Later passes reuse the prepared restart state.
 - The seam is a 4 ms level notch, not a crossfade. Two fades in sequence dip
   through zero at the junction, so a sustained note loops with a short soft blip
   instead of a dropout. These numbers are measurements only; the seam has not

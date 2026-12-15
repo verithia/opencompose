@@ -29,6 +29,7 @@ use oc_engine::graph::{AudioGraph, GraphLiveInputs, PreparedGraphBlock, PresetMa
 
 mod deferred_lanes;
 mod lane_build;
+mod loop_chase;
 mod rack_macro;
 use oc_engine::interpret::{self, InterpretSettings, MidiEvent, MidiMessage};
 use oc_engine::media_cache::MediaKey;
@@ -112,6 +113,10 @@ const ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 /// reconstructing the skipped audio. Past it the destination starts with its
 /// voices released: a jump must not hold the device silent for the whole gap.
 const SEEK_PREROLL_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The loop tail also needs time for the first audible block after the wrap.
+const LOOP_PREROLL_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
+const MAX_LOOP_HISTORY_FRAMES: u64 = 4 * CHUNK_FRAMES as u64;
 
 /// MIDI channels and notes a lane can hold; the sounding set is one bit per
 /// (channel, note) pair, so it never reallocates while rendering.
@@ -904,6 +909,7 @@ impl StreamingPlayback {
     }
 
     /// Where playback must jump back to, or `None` when it keeps playing.
+    #[cfg(test)]
     pub fn loop_wrap(&self, cursor: u64, playback_end: u64) -> Option<u64> {
         if !self.loop_enabled() {
             return None;
@@ -1327,7 +1333,7 @@ fn source_signature(project: &Project, soundfont_path: &Path, resource_root: Opt
 
 enum SeekTarget {
     Position(u64),
-    LoopStart(u64),
+    LoopStart(LoopRegion),
 }
 
 struct RenderState {
@@ -1343,6 +1349,8 @@ struct RenderState {
     preroll_deadline: Option<std::time::Instant>,
     /// How long a playing seek may reconstruct the gap; [`SEEK_PREROLL_BUDGET`].
     preroll_budget: std::time::Duration,
+    /// Event state for a loop whose full audio history does not fit its budget.
+    loop_chase: Option<loop_chase::LoopChase>,
     /// Warm-up staging: pre-render into `rendered_ahead` while playback is idle.
     warm_fill: bool,
     /// Independent pattern/track instrument instances; the SoundFont player is one adapter.
@@ -1500,6 +1508,7 @@ impl RenderState {
             seek_target: None,
             preroll_deadline: None,
             preroll_budget: SEEK_PREROLL_BUDGET,
+            loop_chase: None,
             warm_fill: false,
             renderers: Vec::new(),
             source_specs: Vec::new(),
@@ -2610,6 +2619,7 @@ impl RenderState {
         if lanes.is_empty() {
             return Ok(());
         }
+        self.loop_chase = None;
         for lane in lanes {
             self.pending_sources.retain(|target| *target != lane.target);
             let lane_index = self.renderers.len();
@@ -3141,8 +3151,7 @@ impl RenderState {
         self.begin_seek(SeekTarget::Position(frame))
     }
 
-    /// Both destinations replay history one chunk at a time so another
-    /// transport command can interrupt even a long rewind.
+    /// Both destinations poll transport commands between history chunks.
     fn begin_seek(&mut self, destination: SeekTarget) -> Result<(), String> {
         if self.project.is_none() {
             return Err("No streaming project loaded".into());
@@ -3152,7 +3161,8 @@ impl RenderState {
         self.loudness.reset();
         self.correlation.reset();
         let frame = match destination {
-            SeekTarget::Position(frame) | SeekTarget::LoopStart(frame) => frame,
+            SeekTarget::Position(frame) => frame,
+            SeekTarget::LoopStart(region) => region.start,
         };
         let target = frame.min(self.timeline_end());
         let playing = self.playing;
@@ -3170,6 +3180,20 @@ impl RenderState {
             SeekTarget::Position(_) => 0,
             SeekTarget::LoopStart(_) => crate::audio::RESUME_FADE_FRAMES,
         };
+        if let SeekTarget::LoopStart(region) = destination {
+            let frames = region.end.saturating_sub(region.start);
+            let history_limit = MAX_LOOP_HISTORY_FRAMES.min(frames.saturating_mul(4));
+            if self
+                .loop_chase
+                .as_ref()
+                .is_some_and(|chase| chase.frame != target)
+            {
+                self.loop_chase = None;
+            }
+            if self.loop_chase.is_some() || target > history_limit {
+                return self.restore_loop_chase(target);
+            }
+        }
         self.update_preroll_deadline();
         Ok(())
     }
@@ -3180,13 +3204,18 @@ impl RenderState {
     }
 
     fn update_preroll_deadline(&mut self) {
+        if self.loop_seam_fade > 0 {
+            self.preroll_deadline = self
+                .seek_target
+                .filter(|_| self.playing)
+                .map(|_| std::time::Instant::now() + LOOP_PREROLL_BUDGET);
+            return;
+        }
         // Chasing active keys alone loses voices held by an authored pedal
         // after key-up. Replay those projects in interruptible chunks.
         self.preroll_deadline = self
             .seek_target
-            // A resume during an unfinished loop rewind still needs the
-            // held voices at the seam, regardless of the interactive budget.
-            .filter(|_| self.playing && self.loop_seam_fade == 0)
+            .filter(|_| self.playing)
             .filter(|_| {
                 !self.project.as_ref().is_some_and(|project| {
                     project.tracks.iter().flat_map(|t| &t.phrases).any(|p| {
@@ -3311,6 +3340,22 @@ impl RenderState {
     fn preroll_expired(&self) -> bool {
         self.preroll_deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+
+    fn finish_expired_preroll(&mut self) -> Result<(), String> {
+        if let Some(target) = self.seek_target
+            && self.loop_seam_fade > 0
+        {
+            // The partial history has already started voices and effects.
+            // Reset before installing the event state from the seam.
+            if self.dsp_cursor > 0 {
+                self.rewind_for_seek()?;
+            }
+            self.restore_loop_chase(target)
+        } else {
+            self.abandon_preroll();
+            Ok(())
+        }
     }
 
     /// Start at the destination instead of reconstructing the skipped gap.
@@ -3451,8 +3496,13 @@ impl RenderState {
         let Some(target) = self.seek_target else {
             return 0;
         };
+        let limit = if self.loop_seam_fade > 0 {
+            target.min(self.render_cursor.saturating_add(FIRST_CHUNK_FRAMES as u64))
+        } else {
+            target
+        };
         let mut rendered = std::mem::take(&mut self.preroll_buffer);
-        self.render_chunk_before_into(target, true, &mut rendered);
+        self.render_chunk_before_into(limit, true, &mut rendered);
         let frames = (rendered.len() / 2) as u64;
         self.preroll_buffer = rendered;
         if self.render_cursor == target {
@@ -3884,15 +3934,24 @@ fn render_loop(
         let requested_loop = playback.loop_generation.load(Ordering::Acquire);
         if requested_loop != loop_generation {
             loop_generation = requested_loop;
+            state.loop_chase = None;
+            // A wrap already in flight may have published after the control
+            // thread cleared the previous seam.
+            playback.publish_loop_seam(None);
             // A failed seek already invalidates the graph and ring. The
             // dequeued command still needs dispatch and acknowledgement.
             // A region change supersedes a loop head even during its
             // preroll. A pending user seek still owns its destination.
-            if state.playing
+            if (state.playing || state.paused)
                 && !state.warm_fill
                 && (state.seek_target.is_none() || state.loop_seam_fade > 0)
             {
-                if let Err(error) = state.seek_to(playback.audible_frames()) {
+                let cursor = if state.paused {
+                    playback.timeline_frames()
+                } else {
+                    playback.audible_frames()
+                };
+                if let Err(error) = state.seek_to(cursor) {
                     let run = playback.play_applied.load(Ordering::Acquire);
                     discard_failed_graph(&mut state, &playback, error, Some(run));
                 } else {
@@ -4501,7 +4560,9 @@ fn render_loop(
 
         if state.seek_target.is_some() {
             if state.preroll_expired() {
-                state.abandon_preroll();
+                if let Err(error) = state.finish_expired_preroll() {
+                    fail_playback(&mut state, &playback, error);
+                }
                 continue;
             }
             let computed = state.preroll_chunk();
@@ -4534,15 +4595,15 @@ fn render_loop(
         // of silence; the playhead wraps where that audio does, not here.
         if state.playing
             && state.play_end_frame.is_none()
-            && let Some(target) = playback.loop_wrap(state.render_cursor, state.timeline_end())
+            && let Some(region) = playback.armed_loop_region()
+            && let Some(start) = region.wrap_target(state.render_cursor, state.timeline_end())
         {
-            if let Some(region) = playback.armed_loop_region() {
-                playback.publish_loop_seam(Some(LoopRegion {
-                    start: region.start,
-                    end: region.end.min(state.timeline_end()),
-                }));
-            }
-            seek_or_fail(&mut state, &playback, SeekTarget::LoopStart(target));
+            let seam = LoopRegion {
+                start,
+                end: region.end.min(state.timeline_end()),
+            };
+            playback.publish_loop_seam(Some(seam));
+            seek_or_fail(&mut state, &playback, SeekTarget::LoopStart(seam));
             continue;
         }
 

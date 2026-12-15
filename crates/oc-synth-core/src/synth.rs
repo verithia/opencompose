@@ -54,7 +54,8 @@ pub use preview::{
     PREVIEW_SAMPLE_RATE, WaveformPreview, WaveformPreviewer, waveform_preview,
 };
 pub use sub_osc::SubShape;
-const MAX_VOICES: usize = 32;
+/// Maximum simultaneous OpenSynth voices.
+pub const MAX_VOICES: usize = 32;
 /// Most per-voice traces one preview returns; the rest are summed only.
 const MAX_PREVIEW_TRACES: usize = 8;
 const MPE_UNASSIGNED: u8 = u8::MAX;
