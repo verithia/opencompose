@@ -24,7 +24,10 @@ beforeEach(async () => {
       return { ...makeSnapshot({ name: "Opened" }), file_path: (args as { path: string }).path,
         authored: { project: { tracks: [{ id: 7, name: "Keys", placements: [{ id: 21, name: "First" }] }], buses: [] }, playback_gap: null } };
     }
-    if (command === "get_project") return {...makeSnapshot(), file_path: "/music/current.ocp", dirty};
+    if (command === "get_project") return {
+      ...makeSnapshot(), file_path: "/music/current.ocp", dirty,
+      document_start: 7, content_epoch: 9, save_epoch: 0,
+    };
     return undefined;
   });
   await store.initProject();
@@ -47,7 +50,10 @@ describe("OS project delivery", () => {
     mount(new Promise<void>(resolve => { finish = resolve; }));
     await Promise.resolve(); wake(); expect(opened()).toHaveLength(0); finish();
     await vi.waitFor(() => expect(opened()).toHaveLength(1));
-    expect(opened()[0][1]).toEqual({path:"/music/cold.ocp", create: false, expectedRevision: 0});
+    expect(opened()[0][1]).toEqual({
+      path: "/music/cold.ocp", create: false, expectedRevision: 0,
+      base: { document_start: 7, revision: 0, content_epoch: 9, save_epoch: 0 },
+    });
     await vi.waitFor(() => expect(pending).toHaveLength(0));
   });
   it("handles warm notifications once and ignores current-document delivery", async () => {
