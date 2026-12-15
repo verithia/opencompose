@@ -426,6 +426,9 @@ export default function App() {
   // Every shortcut is a command; Escape stays here because it belongs to the
   // surface that is open (a take, a dialog, the bottom panel), not to a command.
   const handleKeyDown = (e: KeyboardEvent) => {
+    // Let the prompt handle Escape, Tab and button activation. Even commands
+    // allowed in text inputs must not open a palette behind the prompt.
+    if (quitPrompt() || store.unsavedPrompt()) return;
     if (onboardingStore.pending() || !languageChosen()) {
       dispatchKeydown(e, setupCommands);
       return;

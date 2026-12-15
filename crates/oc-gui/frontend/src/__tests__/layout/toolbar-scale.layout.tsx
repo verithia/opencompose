@@ -387,3 +387,29 @@ describe("custom buttons follow live theme changes without replacing their DOM",
     } finally { await page.close(); }
   });
 });
+
+it("blocks the entire draggable corner while an open request awaits an answer", async () => {
+  const page = await browser.newPage();
+  const mounted = mountFixture(false);
+  const original = store.dslSource();
+  try {
+    store.editDraft(original + "\n");
+    const decision = store.confirmDiscardChanges();
+    await waitFor(() => expect(mounted.container.querySelector(".quit-overlay")).toBeTruthy());
+    await page.setContent(frozenFixtureHtml(mounted.container, 1, "macos"));
+    const blocked = await page.evaluate(() =>
+      [".brand-block", ".brand-name", ".app-logo", ".daw-toolbar"].map(selector => {
+        const r = document.querySelector(selector)!.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return hit?.matches(".quit-overlay") && !hit.closest('[data-tauri-drag-region="deep"]');
+      }));
+    expect(blocked).toEqual([true, true, true, true]);
+    store.answerUnsavedPrompt("cancel");
+    expect(await decision).toBe(false);
+  } finally {
+    store.answerUnsavedPrompt("cancel");
+    store.editDraft(original);
+    mounted.unmount();
+    await page.close();
+  }
+});

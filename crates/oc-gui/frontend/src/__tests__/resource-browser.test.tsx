@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render } from "@solidjs/testing-library";
 import { expectInvoked, invokeMock, makeSnapshot, makeTrack } from "./setup";
+import { QuitDialog } from "../components/QuitDialog";
 import { ResourceBrowser } from "../components/ResourceBrowser";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
@@ -149,6 +150,28 @@ beforeEach(async () => {
 afterEach(() => cleanup());
 
 describe("the resource browser", () => {
+  it("keeps Tab inside Browse and yields focus to an unsaved prompt", async () => {
+    const { container } = await renderBrowser();
+    const close = container.querySelector(".resource-browser-close")!;
+    await vi.waitFor(() => expect(close).toHaveFocus());
+    fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+    expect(close).not.toHaveFocus();
+    expect(container.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    expect(close).toHaveFocus();
+
+    const cancel = vi.fn();
+    const guard = render(() => <QuitDialog onSave={vi.fn()} onDiscard={vi.fn()} onCancel={cancel} />);
+    const save = guard.container.querySelector(".quit-btn-save")!;
+    expect(save).toHaveFocus();
+    fireEvent.keyDown(save, { key: "Tab", shiftKey: true });
+    expect(guard.container.querySelector(".quit-btn-cancel")).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledOnce();
+    guard.unmount();
+    expect(close).toHaveFocus();
+  });
+
   it("offers the three tabs and opens on the plugin list", async () => {
     const { container } = await renderBrowser();
 
