@@ -1,4 +1,5 @@
 import { clipEditorCopy } from "./clipEditorCopy";
+import { resourceCopy } from "./resourceCopy";
 import { guideCopy } from "./guideCopy";
 import type { I18nKey } from "./en";
 import { esCompletion } from "./esCompletion";
@@ -7,6 +8,7 @@ import { synthCopyLocales } from "./synthCopy";
 import { toolResultCopy } from "./toolResultCopy";
 
 export const es = {
+  ...resourceCopy["es"],
   "device.flanger.voices": "Voces",
   "device.flanger.delay": "Retardo",
   "device.flanger.spread": "Dispersión",

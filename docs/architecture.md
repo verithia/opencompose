@@ -37,42 +37,49 @@ master limiter → 32-bit float mix
 
 `Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. The score identifies engine channels by instrument or sample. A single placement row can therefore feed several channels. In the remaining stages, a track means one of those channels.
 
-`oc_engine::interpret` turns the score into a flat timeline. The tempo and meter maps convert musical positions to sample times. The output is a per-track event list at sample-accurate positions. Nothing is
-rendered yet, which is why a dry interpretation is cheap enough for the GUI to
-run on every edit.
+`oc_engine::interpret` turns the score into a flat timeline. The tempo and meter maps convert musical positions to sample times. The output is a per-track event list at sample-accurate positions. Interpretation schedules events without producing audio. Its cost still depends on the event count and the placement windows.
 
 ## 3. Render the sources
 
 `oc_engine::block_source` asks each track's instrument for audio in blocks:
 OpenSynth and the drum-kit engine render natively, the SoundFont player renders
 `source: soundfont` presets, and `oc_host` drives a hosted plugin in its own
-format. A source is stateful and owns its renderer; nothing is cached at
-whole-song length.
-
-Plugin instances are host objects. They are created per render, kept alive for
-the length of that render, and handed to the graph, so a plugin's own latency
-and state stay consistent between the tracks that share it.
+format. A source owns its performance state across blocks. A single
+instrument can feed several output channels. Keep its source job separate
+from the work on each output so that advancing the instrument once produces
+all the outputs for that block.
 
 ## 4. Mix through the graph
 
-`oc_engine::graph::AudioGraph` is the only place that sums audio. For every
-block it applies, in order:
+### Signal order
 
-1. the track's effect chain;
-2. the track fader, pan and polarity;
-3. sends, each of which is post-fader by default or pre-fader when written
-   `pre`;
-4. the bus tree, depth-first, with each bus's own effects and fader;
-5. the master fader and master effects.
+`AudioGraph` prepares a directed acyclic graph of channel and bus dependencies.
+One channel can feed several buses, and several sends can meet at one bus.
+A sidechain supplies a processor input without adding that signal to the
+destination's audible mix.
 
-Solo, mute and solo-safe are resolved to a single set of audible tracks before
-the block loop, so a solo change does not rebuild the graph. Plugin delay
-compensation is applied at the same stage: each channel reports its latency and
-the graph delays its siblings to match.
+1. Process the channel inserts. A pre-fader send takes its signal before the
+   fader. The default post-fader send follows the channel level.
+2. Sum the routed inputs to each bus, process its inserts, then apply its
+   return level. A bus can feed another bus. Delay compensation aligns
+   paths that meet at a mix point.
+3. Collect the master input. The pre-master stem taps this sum. Process the
+   master inserts, then apply the master gain ramp. Lowering the master fader
+   therefore leaves the level driving a master compressor unchanged.
 
-The graph never allocates in the block loop. Buffers are sized when the graph is
-built, which is what lets the same code run in the realtime callback and in an
-offline render.
+### Execution order
+
+The streaming producer and offline renderer can schedule sources, track
+processing and buses together. The prepared graph in `graph/parallel.rs`
+owns the eligibility decision. A bus becomes runnable when the jobs supplying
+its inputs finish. The routing plan fixes the order of summation even when
+workers finish in a different order.
+
+When a spectrum analyser or control source needs a different read order,
+or the prepared plan does not match the source layout, the caller renders
+sources first and then runs the graph in stages. Use this same decision for
+new consumers. A second eligibility check in a caller can accidentally
+disable parallel work or advance a source twice.
 
 ## 5. Loudness, limiting and the sample rate
 
@@ -102,14 +109,14 @@ the command line, and the same seed and length always produce the same bytes.
 
 ## Where the caches sit
 
-Two caches make repeated renders cheap, and neither changes the result:
-
-- `oc_engine::media_cache` holds decoded and resampled media, keyed by path,
-  modification time and the resample rung. Audio clips are decoded once.
-- `oc_engine::render_cache` holds plugin-side state and per-track render
-  products for the GUI's streaming path. `render_offline` takes a snapshot,
-  releases the project lock, renders, and publishes afterwards, so a render
-  never blocks an edit and an edit never lands inside a render.
+- `media_cache` holds decoded audio, resampled buffers and waveform peaks.
+  File identity includes the path, modification time and size. Resampled
+  products also depend on the requested rate and quality. A short output
+  window alone tells you nothing about how much input a decoder reads.
+- `render_cache` can retain per-track products for reuse across renders.
+  An offline render may hold the entire mix. Streaming playback instead
+  prepares blocks ahead of the device. When you change a cache key, check
+  both reuse and invalidation against the inputs that change the audio.
 
 For a full cache render, each instrument's declared release extends from that
 source lane's last event. A later note or audio clip on another lane does not
@@ -119,12 +126,15 @@ extend the resulting source horizon.
 
 ## Realtime rules
 
-The audio callback runs one graph instance on one thread:
+The desktop render thread produces blocks and puts them in a ring buffer.
+The device callback consumes queued frames. It cannot wait for a graph job
+or a cache miss. Keep allocation, locks, logging, file access and worker
+creation out of the callback, including during seeks and resets.
 
-- no allocation, no locks and no thread creation in the block loop;
-- no per-voice threads: OpenSynth is single-threaded by design;
-- parallel work exists only in the offline renderer, where tracks render on a
-  worker pool before the graph sums them.
+Trace a playback change through `render_thread/lane_render.rs` for source
+submission, `graph/parallel.rs` for dependency scheduling and the desktop
+`audio.rs` for device consumption. Measure time to the first correct block
+separately from sustained throughput.
 
 See [Playback latency](playback-latency.md) for the measurements behind these
 rules, and [oc-engine](components/oc-engine.md) for the modules that implement

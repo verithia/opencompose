@@ -1,4 +1,5 @@
 import { clipEditorCopy } from "./clipEditorCopy";
+import { resourceCopy } from "./resourceCopy";
 import { guideCopy } from "./guideCopy";
 import type {
  I18nKey } from "./en";
@@ -7,6 +8,7 @@ import { synthCopyLocales } from "./synthCopy";
 import { toolResultCopy } from "./toolResultCopy";
 
 export const zhHans = {
+  ...resourceCopy["zh-Hans"],
   "device.flanger.voices": "声部数",
   "device.flanger.delay": "延迟",
   "device.flanger.spread": "扩散",

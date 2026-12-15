@@ -35,9 +35,32 @@ project = {
 version_line = { "@ocp" ~ string_literal }
 
 project_header = {
-    "@project" ~ string_literal? ~
+    "@project" ~ string_literal? ~ project_header_fields
+}
+
+project_header_fields = _{
     ("|" ~ project_property_list)? ~
     project_property*
+}
+
+// The clock is shared by score and clip documents. The body starts at a
+// declaration and remains outside this parse.
+project_clock = {
+    SOI ~ version_line? ~ project_clock_header? ~ &(EOI | project_clock_body)
+}
+project_clock_header = {
+    project_clock_declaration ~ project_header_fields
+}
+project_clock_declaration = ${
+    "@project" ~ !(ASCII_ALPHANUMERIC | "_") ~ ((" " | "\t")* ~ !"//" ~ project_clock_name)?
+}
+project_clock_name = ${
+    ("\"" ~ ("\\\"" | "\\\\" | (!("\"" | "\r" | "\n") ~ ANY))* ~ "\"") |
+    string_literal | identifier
+}
+project_clock_body = @{
+    "@" ~ !("project" ~ !(ASCII_ALPHANUMERIC | "_")) ~
+    (project_block_keyword | (("clip" | "phrase") ~ !(ASCII_ALPHANUMERIC | "_")))
 }
 
 // An `@` position marker touches its operand; no space or comment may follow it.

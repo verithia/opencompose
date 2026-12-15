@@ -19,6 +19,20 @@ The frontend (`crates/oc-gui/frontend`) is SolidJS + Vite: timeline, piano roll,
 mixer, device rack, patch editor, plugin browser, DSL editor and AI panel. It
 holds no audio code; every audio decision is a command into this backend.
 
+## Replacing the current project
+
+The desktop captures a document base before it stops playback for Open.
+Scoped clip edits and both project readers use the same four fields. The
+document start identifies the session, the revision orders edits, the
+content epoch catches an inverse edit that restores the revision, and the
+save epoch catches a publication without a new edit.
+
+A command without a panel base captures one at admission. After file and
+plugin work, the load gate orders competing opens. Under the document lock,
+the command compares the admitted base again before installing either type
+of project. A mismatch leaves the current document installed. Retry from
+its latest snapshot.
+
 ## Key types
 
 | Type | Role |
@@ -53,3 +67,20 @@ holds no audio code; every audio decision is a command into this backend.
 ## API
 
 [`api/oc_gui_lib/`](../api/oc_gui_lib/index.html).
+
+## File publication and media reservations
+
+`project_ownership.rs` owns the project lease and the no-overwrite operation
+shared by new files and same-folder moves. The relocation guard stays active
+through history relocation and cross-folder cleanup. Save and import use
+`project_resources::reservations` for media. A save checks up to 32 distinct
+parent paths and probes at most eight ancestors per path. A larger set or an
+unresolved alias uses a conservative shared reservation, so even an unrelated
+import can require a retry. Search holds a read reservation while inspecting
+a candidate. These reservations coordinate participating processes only.
+
+`file_rename` publishes both rendered files and project files. Only an
+explicit replacement may overwrite a destination. A move must preserve the
+original Windows attributes even on refusal. During history relocation,
+`project_persist.rs` refuses agent publication before capturing a new write,
+so the journal marker and backup still describe the relocated file.

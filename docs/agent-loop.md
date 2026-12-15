@@ -597,9 +597,20 @@ should use:
 {"path":"/tmp/lead.wav","tempo":120,"time_signature":"4/4","quantize":true}
 ```
 
-The window defaults to the whole file. `min_confidence` drops weak detector
-readings; `max_notes` caps the result earliest-first. A `project` path supplies
-tempo and meter when the WAV did not come from a render.
+Use `start` and `end` in file seconds to read just the selected frames. The
+reader rounds each endpoint to the nearest frame, clamps the end to the file
+and averages all channels. A window entirely past the end returns no notes.
+Invalid samples outside a selected passage do not affect it. Omit both bounds
+to analyze the whole file. `min_confidence` drops weak detector
+readings; `max_notes` caps the result earliest-first. When there is no usable
+render sidecar, the opening tempo and meter of the `.ocp` file supplied as
+`project` fill missing fields without loading samples or plugins. The grid
+stays constant even if the project changes tempo or meter. Set both
+`tempo` and `time_signature` to skip reading either fallback. An unreadable
+sidecar or one larger than 4 KiB is ignored. If a missing field requires
+the supplied project, an unreadable file or invalid clock header returns an error.
+The reader accepts both score and clip headers. It skips the musical body
+and does not validate placements or resolve media.
 
 Each note carries:
 

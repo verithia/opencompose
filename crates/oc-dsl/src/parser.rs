@@ -178,7 +178,7 @@ fn validate_line_layout(pair: &Pair, source: &str) -> Result<(), ParseError> {
         .filter(|child| child.as_rule() != Rule::EOI)
         .collect();
     match rule {
-        Rule::project => {
+        Rule::project | Rule::project_clock => {
             for pair in children.windows(2) {
                 ensure_gap_newline(
                     source,
@@ -188,11 +188,13 @@ fn validate_line_layout(pair: &Pair, source: &str) -> Result<(), ParseError> {
                 )?;
             }
         }
-        Rule::project_header => {
+        Rule::project_header | Rule::project_clock_header => {
             let mut header_end = pair.as_span().start() + "@project".len();
             for child in &children {
                 match child.as_rule() {
-                    Rule::string_literal => header_end = pair_token_end(source, child),
+                    Rule::string_literal | Rule::project_clock_declaration => {
+                        header_end = pair_token_end(source, child)
+                    }
                     Rule::project_property_list => header_end = pair_token_end(source, child),
                     Rule::project_property => {
                         ensure_gap_newline(
@@ -549,6 +551,75 @@ pub fn parse(source: &str) -> Result<Project, ParseError> {
 
     let project_pair = pairs.into_iter().next().unwrap();
     parse_project_with_map(project_pair, None, None, source)
+}
+
+/// Read the opening properties and clock changes from a score or clip document.
+/// The body is not parsed, so track and media references do not need to resolve.
+pub fn parse_project_clock(
+    source: &str,
+    limits: crate::source_map::SourceLimits,
+) -> Result<ProjectProperties, crate::source_map::DocumentParseError> {
+    use crate::source_map::SourceMapError;
+
+    if source.len() > limits.max_source_bytes() {
+        return Err(SourceMapError::SourceLimit.into());
+    }
+    // An authored clip document can place its header after another declaration.
+    let mut offset = 0;
+    let mut header = None;
+    for line in source.split_inclusive(['\r', '\n']) {
+        if line
+            .trim_start()
+            .strip_prefix("@project")
+            .is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(|ch: char| ch.is_whitespace() || matches!(ch, '|' | '"'))
+                    || rest.starts_with("//")
+            })
+            && header.replace(offset).is_some()
+        {
+            let (line, col) = source_line_col(source, offset);
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: "duplicate project header".into(),
+            }
+            .into());
+        }
+        offset += line.len();
+    }
+    let source = &source[header.unwrap_or(0)..];
+    let mut pairs =
+        OcpParser::parse(Rule::project_clock, source).map_err(|error| refuse(source, &error))?;
+    let pair = pairs.next().unwrap();
+    source_map::check_tree(pair.clone(), limits)?;
+    if let Some(header) = pair
+        .clone()
+        .into_inner()
+        .find(|part| part.as_rule() == Rule::project_clock_header)
+    {
+        ensure_line_after(
+            source,
+            pair_token_end(source, &header),
+            "top-level blocks start on their own line",
+        )?;
+        for meter in header
+            .into_inner()
+            .flatten()
+            .filter(|part| part.as_rule() == Rule::time_signature)
+        {
+            if meter
+                .clone()
+                .into_inner()
+                .any(|part| part.as_str().parse::<u8>().is_err())
+            {
+                return Err(unsupported(meter, "invalid time signature".into()).into());
+            }
+        }
+    }
+    let properties = parse_project_with_map(pair.clone(), None, None, source)?.properties;
+    crate::timing::ProjectClock::new(&properties).map_err(|error| unsupported(pair, error))?;
+    Ok(properties)
 }
 
 /// Parse a project and return its non-fatal authoring warnings alongside it.
@@ -1119,7 +1190,7 @@ fn parse_project_with_map(
                     ocp_version = Some(parse_string_literal(sl));
                 }
             }
-            Rule::project_header => {
+            Rule::project_header | Rule::project_clock_header => {
                 if let Some(map) = recorder.as_deref_mut() {
                     map.project_header(&inner);
                 }

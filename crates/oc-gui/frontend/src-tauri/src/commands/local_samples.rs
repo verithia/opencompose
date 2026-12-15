@@ -143,7 +143,7 @@ fn add_file(
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut inner = state.lock_inner();
-    let (snapshot, track) = place_copy(&mut inner, identity, &copy.path, &name, seconds, track)?;
+    let (snapshot, track) = place_copy(&mut inner, identity, &copy, &name, seconds, track)?;
     let file = copy.path.display().to_string();
     copy.keep();
     Ok((snapshot, track, file))
@@ -152,15 +152,18 @@ fn add_file(
 fn place_copy(
     inner: &mut AppStateInner,
     identity: &DocumentIdentity,
-    path: &Path,
+    copy: &local::ProjectCopy,
     name: &str,
     seconds: f64,
     track: Option<&str>,
-) -> Result<(super::shared::ProjectSnapshot, String), String> {
+) -> Result<(super::shared::ProjectSnapshot, String), SampleCommandError> {
     if DocumentIdentity::of(inner) != *identity {
-        return Err("the project changed while the sample was copied; nothing was added".into());
+        return Err(SampleCommandError::from(
+            "the project changed while the sample was copied; nothing was added".to_owned(),
+        ));
     }
-    place_clip(inner, path, name, seconds, track)
+    let accepted = copy.accept()?;
+    place_clip(inner, accepted.path(), name, seconds, track).map_err(SampleCommandError::from)
 }
 
 /// The header's length, or the decoded length when the header states none.
@@ -215,6 +218,30 @@ mod tests {
         assert!(Path::new(&file).exists());
         assert!(source.exists(), "the user's file stays where it was");
         assert_eq!(state.lock_inner().undo.undo_entries().len(), 1);
+    }
+
+    #[test]
+    fn a_changed_copy_is_refused_after_duration_probe_and_before_placement() {
+        let library = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let source = library.path().join("kick.wav");
+        wav(&source, 0.2);
+        let state = saved_state(project.path());
+        let identity = DocumentIdentity::capture(&state);
+        let copy = local::copy_into_project(&source, project.path()).unwrap();
+        let seconds = clip_seconds(&copy.path).unwrap();
+        let mut external = std::fs::read(&copy.path).unwrap();
+        let tail = external.last_mut().unwrap();
+        *tail ^= 1;
+        std::fs::write(&copy.path, &external).unwrap();
+        let mut inner = state.lock_inner();
+        assert!(place_copy(&mut inner, &identity, &copy, "kick", seconds, None).is_err());
+        assert!(inner.project.audio_clip(0).is_none());
+        assert!(inner.undo.undo_entries().is_empty());
+        drop(inner);
+        let path = copy.path.clone();
+        drop(copy);
+        assert_eq!(std::fs::read(path).unwrap(), external);
     }
 
     #[test]

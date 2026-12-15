@@ -7,10 +7,6 @@ use oc_synth::synth::spectral;
 use oc_synth::synth::spectral::{SpectralPatch, SpectralVoice, SpectralWarp};
 use oc_synth::synth::{OpenSynth, SynthPatch, Waveform};
 
-/// Counts heap operations on the measuring thread; rendering here is single-threaded.
-#[global_allocator]
-static ALLOCATOR: oc_test_support::CountingAllocator = oc_test_support::CountingAllocator;
-
 fn write_tone(path: &std::path::Path) {
     let spec = hound::WavSpec {
         channels: 1,

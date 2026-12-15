@@ -221,26 +221,62 @@ fn read_wav_selection(
         })
         .transpose()?
         .map(|range| range.start.saturating_sub(lead_frames)..range.end);
-    if let Some(range) = &window {
-        if channels > 2 {
-            return Err("only mono and stereo files are supported".into());
-        }
-        reader
-            .seek(range.start as u32)
-            .map_err(|error| error.to_string())?;
+    if window.is_some() && channels > 2 {
+        return Err("only mono and stereo files are supported".into());
     }
-    let limit = window
-        .as_ref()
-        .map_or(usize::MAX, |range| range.len() * channels);
+    let frames = window.unwrap_or(0..reader.duration() as usize);
+    let start_s = frames.start as f64 / f64::from(spec.sample_rate);
     let mut deinterleaved = vec![Vec::new(); channels];
+    visit_wav_samples(path, &mut reader, frames, |channel, sample| {
+        deinterleaved[channel].push(sample);
+    })?;
+    Ok((
+        AudioBuffer {
+            sample_rate: spec.sample_rate,
+            channels: deinterleaved,
+        },
+        start_s,
+    ))
+}
+
+/// Visit normalized interleaved samples from one validated frame range.
+/// Each consumer owns its rounding, channel policy and handling of the file end.
+pub(crate) fn visit_wav_samples<R: std::io::Read + std::io::Seek>(
+    path: &Path,
+    reader: &mut hound::WavReader<R>,
+    frames: std::ops::Range<usize>,
+    mut consume: impl FnMut(usize, f64),
+) -> Result<(), String> {
+    if frames.is_empty() {
+        return Ok(());
+    }
+    let spec = reader.spec();
+    let channels = usize::from(spec.channels);
+    if frames.end > reader.duration() as usize || channels == 0 {
+        return Err("Invalid WAV frame range".into());
+    }
+    if frames.start != 0 {
+        reader
+            .seek(frames.start as u32)
+            .map_err(|e| e.to_string())?;
+    }
+    let limit = frames
+        .len()
+        .checked_mul(channels)
+        .ok_or("WAV sample count overflow")?;
+    let mut count = 0usize;
+    let mut emit = |sample| {
+        consume(count % channels, sample);
+        count += 1;
+    };
     match spec.sample_format {
         hound::SampleFormat::Float => {
-            for (index, sample) in reader.samples::<f32>().take(limit).enumerate() {
+            for sample in reader.samples::<f32>().take(limit) {
                 let value = sample.map_err(|error| error.to_string())?;
                 if !value.is_finite() {
                     return Err(format!("{}: non-finite sample", path.display()));
                 }
-                deinterleaved[index % channels].push(f64::from(value));
+                emit(f64::from(value));
             }
         }
         hound::SampleFormat::Int => {
@@ -250,32 +286,16 @@ fn read_wav_selection(
                 .and_then(|shift| 1_u64.checked_shl(u32::from(shift)))
                 .ok_or_else(|| format!("{}: invalid WAV sample width", path.display()))?;
             let scale = 1.0 / magnitude as f64;
-            for (index, sample) in reader.samples::<i32>().take(limit).enumerate() {
+            for sample in reader.samples::<i32>().take(limit) {
                 let value = sample.map_err(|error| error.to_string())?;
-                deinterleaved[index % channels].push(f64::from(value) * scale);
+                emit(f64::from(value) * scale);
             }
         }
     }
-    let frames = deinterleaved.first().map_or(0, Vec::len);
-    if window.as_ref().is_some_and(|range| {
-        deinterleaved
-            .iter()
-            .any(|channel| channel.len() != range.len())
-    }) {
+    if count != limit {
         return Err("Audio source ended before the requested passage was read".into());
     }
-    for channel in &mut deinterleaved {
-        channel.truncate(frames);
-    }
-    Ok((
-        AudioBuffer {
-            sample_rate: spec.sample_rate,
-            channels: deinterleaved,
-        },
-        window.map_or(0.0, |range| {
-            range.start as f64 / f64::from(spec.sample_rate)
-        }),
-    ))
+    Ok(())
 }
 
 // ============================================================================

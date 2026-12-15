@@ -512,8 +512,10 @@ folders again.
 - **Kind** is read from the path the same way a market result's name is read,
   so `Loops/snare roll.wav` is a loop.
 - **Duration** reads the length from each file's header. A file whose header
-  states no length fails a duration bound, as a market result does. At most
-  400 headers are read per search.
+  states no length fails a duration bound, as a market result does. Each search
+  checks up to 400 ranked matches, including those in busy folders.
+- While a project is copying samples, search, preview and add may skip that
+  destination folder. Try again once the copy finishes.
 - **Commercial use OK** and the **Sources** boxes do not apply: these are your files.
 - At most 50 files are listed. When more match, the panel says so; add words to
   narrow the search.
@@ -524,7 +526,11 @@ through the audition stream, like a market preview. **Add** copies
 the file into `<project>/media/local-samples/` and places the clip as described
 above. The copy keeps the file's name with unsafe characters replaced; adding
 the same file again reuses its copy, and a different file with the same name
-gets a number. If the clip cannot be placed, the copy is removed.
+gets a number. Reuse checks the file contents and holds the copy until the
+clip is placed. If the source or copy changes while **Add** runs, try again
+with the current file. On a refused placement, OpenCompose removes a new copy
+whose contents it still owns. Existing and externally changed files stay in
+place.
 
 Preview and add accept only an audio file inside one of the searched sound
 folders. They refuse with `not_found` (the file is gone), `outside_folders`,

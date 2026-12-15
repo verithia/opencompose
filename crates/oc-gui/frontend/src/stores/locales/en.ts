@@ -1,4 +1,5 @@
 import { clipEditorCopy } from "./clipEditorCopy";
+import { resourceCopy } from "./resourceCopy";
 import { guideCopy } from "./guideCopy";
 import {
  presetCopy } from "./presetCopy";
@@ -6,6 +7,7 @@ import { synthCopyEn } from "./synthCopy";
 import { toolResultCopy } from "./toolResultCopy";
 
 export const en = {
+  ...resourceCopy["en"],
   "device.flanger.voices": "Voices",
   "device.flanger.delay": "Delay",
   "device.flanger.spread": "Spread",

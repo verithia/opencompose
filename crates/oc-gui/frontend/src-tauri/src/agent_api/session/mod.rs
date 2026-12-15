@@ -1,13 +1,14 @@
 //! A capability-scoped adapter on the existing listener. A terminal operation
 //! never starts a provider turn or adopts a transaction it found open.
 use super::{AppHandle, AppState, Emitter, Manager, VERSION, Value, json, make_token};
+use crate::project_ownership::ProjectLease;
 use crate::{
     ai::sessions::{BoundProject, SessionMeta, Store},
     ai_service::Requests,
     commands,
     state::{AppStateInner, OpenSessionLock, WorkspaceChoice},
 };
-use oc_audio::bounded_file::{FileAccess, ReadError, read_regular_file};
+use oc_audio::bounded_file::{FileAccess, ReadError};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
@@ -224,14 +225,14 @@ impl Host {
     }
 
     fn open(state: &AppState, store: Store, launch: Option<Launch>) -> Result<Self> {
-        Self::open_with(state, store, launch, read_regular_file)
+        Self::open_with(state, store, launch, ProjectLease::read)
     }
 
     fn open_with(
         state: &AppState,
         store: Store,
         launch: Option<Launch>,
-        read: impl FnOnce(&std::path::Path, usize) -> std::result::Result<Vec<u8>, ReadError>,
+        read: impl FnOnce(&mut ProjectLease, usize) -> std::result::Result<Vec<u8>, ReadError>,
     ) -> Result<Self> {
         let mut host = Self {
             id: make_token().map_err(|_| Error::Unavailable)?,

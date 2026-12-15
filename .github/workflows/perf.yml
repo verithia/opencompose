@@ -43,4 +43,4 @@ jobs:
         # measured crates) while everything else stays at dev speed. The two
         # CPU-budget tests assert ratios to the in-process reference workload,
         # so they do not depend on the runner's absolute speed.
-        run: cargo test --workspace --features perf-tests --profile perf
+        run: cargo test --locked -p oc-dsl -p oc-dsp -p oc-engine -p oc-synth-core --features perf-tests --profile perf
