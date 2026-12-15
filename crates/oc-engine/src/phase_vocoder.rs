@@ -637,10 +637,11 @@ mod tests {
     #[test]
     fn a_hard_left_signal_keeps_the_right_channel_silent() {
         let mut input = vec![0.0_f32; 48_000 * 2];
-        for frame in 0..48_000 {
-            input[frame * 2] = tone(48_000, 1_000.0, 0.5)[frame];
+        for (frame, sample) in input.chunks_exact_mut(2).zip(tone(48_000, 1_000.0, 0.5)) {
+            frame[0] = sample;
         }
         let output = stretch(&input, 1.25).unwrap();
+        assert!(output.iter().step_by(2).any(|sample| sample.abs() > 0.1));
         assert!(
             output
                 .iter()
