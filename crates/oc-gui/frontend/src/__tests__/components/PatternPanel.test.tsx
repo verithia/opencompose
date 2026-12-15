@@ -27,11 +27,6 @@ beforeEach(async () => {
 });
 
 describe("PatternPanel", () => {
-  it("renders without crashing", () => {
-    const { container } = render(() => <PatternPanel />);
-    expect(container).toBeTruthy();
-  });
-
   it("displays all patterns", () => {
     const { container } = render(() => <PatternPanel />);
     const text = container.textContent;

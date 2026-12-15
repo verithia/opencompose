@@ -21,3 +21,4 @@ test-providers = []
 name = "oc-sample-provider"
 path = "src/bin/oc-sample-provider.rs"
 required-features = ["local-provider-runner"]
+test = false

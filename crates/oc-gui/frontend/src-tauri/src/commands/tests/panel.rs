@@ -168,7 +168,7 @@ fn unique_suffix() -> u128 {
 fn fixture_library(directory: &Path) -> PathBuf {
     let library = super::support::lv2_fixture_library();
     let output = directory.join(library.file_name().unwrap());
-    std::fs::copy(&library, &output).unwrap();
+    std::fs::copy(library, &output).unwrap();
     output
 }
 

@@ -27,10 +27,10 @@ analysis tools the GUI and the agent surface call.
 | Type | Role |
 |---|---|
 | [`RenderCache`](../api/oc_engine/render_cache/struct.RenderCache.html) | The authoritative render path: shared instruments, output fan-out, effects, buses and delay compensation, with per-track products the GUI can reuse. |
-| [`AudioGraph`](../api/oc_engine/graph/struct.AudioGraph.html) | Track chains, sends, the bus tree and the master; the only place that sums audio. |
+| [`AudioGraph`](../api/oc_engine/graph/struct.AudioGraph.html) | Channel and bus routing, sidechain dependencies, prepared block scheduling and master processing. |
 | [`BlockSource`](../api/oc_engine/block_source/enum.BlockSource.html) | A stateful instrument that produces audio in blocks for the length of one render. |
-| [`MediaCache`](../api/oc_engine/media_cache/struct.MediaCache.html) | Decoded and resampled media, keyed by path, modification time and resample rung. |
-| [`RenderPool`](../api/oc_engine/render_parallel/struct.RenderPool.html) | The offline worker pool: tracks render in parallel, the graph sums sequentially. |
+| [`MediaCache`](../api/oc_engine/media_cache/struct.MediaCache.html) | Decoded media, waveform peaks and resampled products with memory and disk budgets. |
+| [`RenderPool`](../api/oc_engine/render_parallel/struct.RenderPool.html) | Parallel offline track rendering. See the [prepared graph](../architecture.md#execution-order) for scheduling across sources, tracks and buses. |
 | `PresetRegistry`, `Sf2Renderer`, `VocalAnalysis` | Preset resolution, the in-crate SoundFont player and the cached vocal analysis. |
 
 ## WAV analysis
@@ -49,8 +49,8 @@ It does not depend on the GUI, the CLI or the LSP.
 
 - One graph, one truth. Do not add a second mixing path or a second WAV writer;
   stems and the full mix come from the same graph so they line up.
-- The block loop allocates nothing and takes no locks. Anything that needs
-  either belongs in setup or in the offline worker pool.
+- Prepare buffers and worker resources before processing blocks. Keep the
+  device callback independent of the producer and its workers.
 - Plugin instances come from `oc-host` and are used here; scanning policy is not
   this crate's business.
 - Determinism is a feature: the same project, sample rate and options produce

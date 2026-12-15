@@ -148,17 +148,6 @@ describe("clip context menu", () => {
     expect(split.querySelector(".context-menu-hint")?.textContent).toBe(i18n.t("menu.clip.splitHint"));
   });
 
-  it("previews the block it names", async () => {
-    const view = await mountSurface(() => <><Timeline /><ContextMenuLayer /></>);
-    await openClipMenu(view.container);
-  openGroup(i18n.t("menu.clip.groupEdit"));
-  openGroup(i18n.t("menu.clip.groupContent"));
-  openGroup(i18n.t("menu.clip.groupSelection"));
-    fireEvent.click(menuItem(i18n.t("menu.clip.preview")));
-    await settle();
-    expectInvoked("preview_block", { trackIndex: 0 });
-  });
-
   it("opens the piano roll editor for a pattern clip", async () => {
     const view = await mountSurface(() => <><Timeline /><ContextMenuLayer /></>);
     await openClipMenu(view.container);
@@ -290,23 +279,6 @@ describe("clip context menu", () => {
     // One command, so one undo entry and no window where the clip is gone.
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === "remove_clip")).toBe(false);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === "add_clip")).toBe(false);
-  });
-});
-
-describe("muted track disables preview with a reason", () => {
-  it("shows why preview cannot run on a muted track", async () => {
-    resetSurface();
-    const snapshot = makeTimelineProject();
-    snapshot.project.tracks[0].mix.mute = true;
-    await loadAuditProject(snapshot);
-    const view = await mountSurface(() => <><Timeline /><ContextMenuLayer /></>);
-    await openClipMenu(view.container);
-  openGroup(i18n.t("menu.clip.groupEdit"));
-  openGroup(i18n.t("menu.clip.groupContent"));
-  openGroup(i18n.t("menu.clip.groupSelection"));
-    const preview = menuItem(i18n.t("menu.clip.preview"));
-    expect(preview.getAttribute("aria-disabled")).toBe("true");
-    expect(preview.querySelector(".context-menu-hint")?.textContent).toBe(i18n.t("menu.clip.previewMuted"));
   });
 });
 

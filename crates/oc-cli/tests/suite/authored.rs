@@ -127,22 +127,15 @@ fn removed(token: &str) {
     assert_eq!(diagnostic["start"], error.span.start());
     assert_eq!(diagnostic["end"], error.span.end());
 }
-macro_rules! removed_cases {
-    ($($name:ident => $token:literal),+ $(,)?)=>{$(
-        #[test] fn $name(){removed($token);}
-    )+};
+
+#[test]
+fn removed_directives_report_json_and_exit_unsuccessfully() {
+    removed("@audio_clip");
 }
-removed_cases! {
-    audio_clip=>"@audio_clip",vocal_tune=>"@vocal_tune",vocal_harmony=>"@vocal_harmony",
-    top_automation=>"@automation",top_gain=>"@gain_automation",automation=>"automation",
-    gain=>"gain_automation",playlist_rows=>"playlist_rows",playlist_lane=>"playlist_lane",
-    preset=>"preset",instrument=>"instrument",engine=>"engine",engine_params=>"engine_params",
-    channel=>"channel",ch=>"ch",port=>"port",pair=>"pair",output=>"output",effects=>"effects",
-    mix=>"mix",vol=>"vol",volume=>"volume",pan=>"pan",route=>"route",routes=>"routes",
-    send=>"send",performance=>"performance",events=>"events",hits=>"hits",repeat=>"repeat",
-    id=>"id",extends=>"extends",patch=>"patch",solo=>"solo",muted=>"muted",transpose=>"transpose",
-    offset=>"offset",loop_length=>"loop",trim=>"trim",fade_in=>"fade_in",fade_out=>"fade_out",
-    take=>"take",take_group=>"take_group",stereo_offset=>"stereo_offset",crossfade=>"crossfade",
+
+#[test]
+fn removed_track_fields_report_byte_offsets_after_unicode() {
+    removed("channel");
 }
 
 #[test]

@@ -29,13 +29,13 @@ class TestBinaryBudgetTests(unittest.TestCase):
         self.assertIn("within budget", out)
 
     def test_an_unexpected_extra_binary_fails(self):
-        code, out, err = self.run_check({"oc-engine": ["all", "one_off"], "oc-dsp": ["all"]})
+        code, out, err = self.run_check({"oc-synth": ["all", "source_render_alloc"]})
         self.assertEqual(code, 1)
-        self.assertIn("oc-engine", err)
-        self.assertIn("one_off", err)
+        self.assertIn("oc-synth", err)
+        self.assertIn("source_render_alloc", err)
 
     def test_allowlisted_harnesses_pass(self):
-        code, out, err = self.run_check({"oc-synth": ["all", "fx_parallel_alloc", "source_render_alloc"]})
+        code, out, err = self.run_check({"oc-host": ["all", "vst3_editor_lifecycle", "vst3_rt_alloc"]})
         self.assertEqual(code, 0, err)
         self.assertIn("within budget", out)
 
