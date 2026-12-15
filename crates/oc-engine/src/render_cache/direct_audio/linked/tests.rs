@@ -452,7 +452,7 @@ fn direct_clip_tape_shared_misses_for_changed_transform_and_evicted_owner() {
     other.stretch = 1.317;
     assert_eq!(read(&other, &shared, 21671).0, 17);
     assert_eq!(read(&clip, &shared, 21672).0, 17);
-    // A replacement and cache invalidation need not alter the public metadata key.
+    // A replacement can preserve the modification time and length.
     let key = crate::media_cache::media_key(&path).unwrap();
     let modified = path.metadata().unwrap().modified().unwrap();
     let owner = Arc::downgrade(&media.decoded(&path).unwrap());
@@ -465,7 +465,10 @@ fn direct_clip_tape_shared_misses_for_changed_transform_and_evicted_owner() {
         .unwrap()
         .set_modified(modified)
         .unwrap();
-    assert_eq!(crate::media_cache::media_key(&path).unwrap(), key);
+    assert_eq!(
+        crate::media_cache::media_key(&path).unwrap().mtime,
+        key.mtime
+    );
     let (frames, replacement) = read(&clip, &shared, 21671);
     assert_eq!(frames, 17);
     assert_ne!(replacement, first);
@@ -633,7 +636,10 @@ fn direct_clip_tape_history_requires_current_decode_and_skips_spools() {
         .unwrap()
         .set_modified(modified)
         .unwrap();
-    assert_eq!(crate::media_cache::media_key(&path).unwrap(), key);
+    assert_eq!(
+        crate::media_cache::media_key(&path).unwrap().mtime,
+        key.mtime
+    );
     let (frames, replacement) = read();
     assert_eq!(frames, 9000);
     assert_ne!(replacement, first);
@@ -881,7 +887,10 @@ fn direct_clip_stretch_partial_bake_requires_block_mode_and_current_decode() {
         .unwrap()
         .set_modified(modified)
         .unwrap();
-    assert_eq!(crate::media_cache::media_key(&path).unwrap(), key);
+    assert_eq!(
+        crate::media_cache::media_key(&path).unwrap().mtime,
+        key.mtime
+    );
     let mut next = [0.0; 64];
     assert!(reader.try_mix(&clip, 32_768, &mut next).unwrap());
     assert_ne!(first, next);

@@ -11,6 +11,8 @@ use super::*;
 use crate::render_cancel::{self, CancelToken};
 
 pub(super) struct Pass<'a> {
+    pub prior: &'a [Option<Evidence>],
+    pub fingerprints: &'a [u64],
     pub project: &'a Project,
     pub clips: &'a HashMap<&'a str, Vec<&'a oc_dsl::ast::AudioClip>>,
     pub start: u64,
@@ -21,7 +23,20 @@ pub(super) struct Pass<'a> {
     pub cancel: Option<&'a CancelToken>,
 }
 
+/// Only static, insert-free tracks take this path. The source fingerprint
+/// includes ordered placements, transforms, quality, clock and media versions.
+#[derive(Clone, Copy)]
+pub(super) struct Evidence {
+    fingerprint: u64,
+    rate: u32,
+    balance: bool,
+    width: SourceWidth,
+}
+
 pub(super) struct Output {
+    pub evidence: Option<Evidence>,
+    #[cfg(test)]
+    pub probe_frames: usize,
     pub samples: Vec<f32>,
     pub width: SourceWidth,
 }
@@ -88,13 +103,26 @@ impl Pass<'_> {
         if render_cancel::stopped(self.cancel) {
             return Err(render_cancel::cancelled());
         }
-        let mut width = if self.project.tracks[index].mix.stereo_balance {
+        #[cfg(test)]
+        let mut probe_frames = 0usize;
+        let balance = self.project.tracks[index].mix.stereo_balance;
+        let fingerprint = self.fingerprints.get(index).copied();
+        let known = self.prior.get(index).copied().flatten().filter(|proof| {
+            Some(proof.fingerprint) == fingerprint
+                && proof.rate == self.sample_rate
+                && proof.balance == balance
+        });
+        let mut width = if balance || known.is_some_and(|proof| proof.width == SourceWidth::Stereo)
+        {
             SourceWidth::Stereo
         } else {
             SourceWidth::of_buffer(&samples)
         };
+        // Silence cannot establish the pan law for another window.
+        let audible = width == SourceWidth::Stereo || samples.iter().any(|&s| s != 0.0);
         if width == SourceWidth::Mono
-            && samples.iter().any(|&s| s != 0.0)
+            && known.is_none()
+            && audible
             && !reader.proves_musical_mono(
                 &bounds,
                 start,
@@ -121,6 +149,10 @@ impl Pass<'_> {
                         break;
                     };
                     let frames = (stop - next).min(WIDTH_BLOCK as u64) as usize;
+                    #[cfg(test)]
+                    {
+                        probe_frames = probe_frames.saturating_add(frames);
+                    }
                     cursor = next + frames as u64;
                     prefix.resize(frames * 2, 0.0);
                     prefix.fill(0.0);
@@ -139,7 +171,21 @@ impl Pass<'_> {
                 }
             }
         }
-        Ok(Output { samples, width })
+        let evidence = fingerprint
+            .filter(|_| audible || known.is_some())
+            .map(|fingerprint| Evidence {
+                fingerprint,
+                rate: self.sample_rate,
+                balance,
+                width,
+            });
+        Ok(Output {
+            samples,
+            width,
+            evidence,
+            #[cfg(test)]
+            probe_frames,
+        })
     }
 
     pub(super) fn render(&self, workers: usize) -> Result<Vec<Output>, String> {
@@ -227,6 +273,8 @@ mod tests {
         let clips = HashMap::from([("tape", vec![project.audio_clip(0).unwrap()])]);
         let token = CancelToken::new();
         let pass = Pass {
+            prior: &[],
+            fingerprints: &[],
             project: &project,
             clips: &clips,
             start: 0,
@@ -287,6 +335,8 @@ mod tests {
             let track = |p: &Project| {
                 let clips = HashMap::from([("deck", p.tracks[0].audio_clips().collect())]);
                 let pass = Pass {
+                    prior: &[],
+                    fingerprints: &[],
                     project: p,
                     clips: &clips,
                     start: 0,

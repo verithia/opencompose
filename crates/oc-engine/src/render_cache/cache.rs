@@ -1541,13 +1541,16 @@ impl RenderCache {
         // Mark empty dirty tracks
         let clips_start = std::time::Instant::now();
         let empty = HashMap::new();
-        let mut direct = matches!(scope, RenderScope::DirectClips(_)).then(|| WindowMix {
-            widths: vec![SourceWidth::Mono; num_tracks],
-            post_fx: &empty,
-            capture: false,
-        });
-        if let Some(window) = &mut direct {
+        let mut direct = None;
+        if let RenderScope::DirectClips(_, prior) = scope {
+            let window = direct.insert(WindowMix {
+                widths: vec![SourceWidth::Mono; num_tracks],
+                post_fx: &empty,
+                capture: false,
+            });
             let pass = direct_audio::Pass {
+                prior,
+                fingerprints: &self.track_clip_fingerprints,
                 project,
                 clips: &audio,
                 start: timeline_start,
@@ -1557,11 +1560,14 @@ impl RenderCache {
                 root: self.resource_root.as_deref(),
                 cancel: cancel.as_ref(),
             };
-            for (i, output) in pass
-                .render(worker_options.workers())?
-                .into_iter()
-                .enumerate()
-            {
+            let outputs = pass.render(worker_options.workers())?;
+            self.direct_widths.clear();
+            for (i, output) in outputs.into_iter().enumerate() {
+                #[cfg(test)]
+                {
+                    self.counters.width_probe_frames += output.probe_frames;
+                }
+                self.direct_widths.push(output.evidence);
                 window.widths[i] = output.width;
                 self.track_buffers[i] = Some(output.samples);
                 self.track_source_latencies[i] = 0;

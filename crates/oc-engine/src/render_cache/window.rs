@@ -476,7 +476,9 @@ impl RenderCache {
             #[cfg(test)]
             {
                 self.counters.direct_clip_mix_frames += master.len() / 2;
+                self.counters.width_probe_frames += scratch.counters.width_probe_frames;
             }
+            self.direct_widths = std::mem::take(&mut scratch.direct_widths);
         } else {
             let ambiguous: Vec<_> = selected
                 .iter()
@@ -590,9 +592,10 @@ impl RenderCache {
                 window.as_ref().expect("sampler prefix requires window"),
                 end,
             ),
-            ScratchPurpose::DirectClips { .. } => {
-                RenderScope::DirectClips(window.as_ref().expect("direct clips require a window"))
-            }
+            ScratchPurpose::DirectClips { .. } => RenderScope::DirectClips(
+                window.as_ref().expect("direct clips require a window"),
+                &self.direct_widths,
+            ),
             ScratchPurpose::Audio => match &window {
                 Some(request) => RenderScope::Window(request),
                 None => RenderScope::Tracks(selected),

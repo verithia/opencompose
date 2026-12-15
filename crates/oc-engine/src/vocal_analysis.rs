@@ -593,6 +593,7 @@ mod tests {
         MediaKey {
             path: PathBuf::from(format!("/tmp/{name}.wav")),
             mtime: (1_700_000_000, 7),
+            version: None,
             size: 4096,
         }
     }

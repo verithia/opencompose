@@ -3,37 +3,30 @@
 //! Only this preflight can consume a checked length. A width probe or later
 //! audible use always goes through ordinary source preparation.
 
-use super::{MediaCache, audio_clip, source_version, source_window};
+use super::{Header, MediaCache, MediaKey, audio_clip, media_key, source_window};
 use crate::clip_pcm::{ClipCancellation, ClipPreparationError};
 use oc_dsl::ast::AudioSourceSlice;
-use std::{fs::Metadata, path::Path};
+use std::{fs::File, path::Path};
 
 pub(super) struct Checked {
-    version: Metadata,
     rate: u32,
     frames: usize,
 }
 
-// In addition to the regular canonical path, length and mtime, notice a
-// replacement with restored timestamps or a Unix permissions change.
-fn unchanged(a: &Metadata, b: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev()
-            && a.ino() == b.ino()
-            && a.ctime() == b.ctime()
-            && a.ctime_nsec() == b.ctime_nsec()
-    }
-    #[cfg(not(unix))]
-    {
-        a.created()
-            .is_ok_and(|stamp| b.created().ok() == Some(stamp))
-            && a.permissions().readonly() == b.permissions().readonly()
-    }
-}
-
 impl MediaCache {
+    fn cached_shape(&self, key: &MediaKey) -> Option<(u32, usize)> {
+        if !cfg!(target_endian = "little") {
+            return None;
+        }
+        let mut file = File::open(self.disk_path(key)?).ok()?;
+        let length = file.metadata().ok()?.len();
+        if length > self.disk_cap {
+            return None;
+        }
+        let header = Header::read(&mut file, length)?;
+        Some((header.sample_rate, header.frames))
+    }
+
     pub(crate) fn earlier_frames(
         &self,
         path: &Path,
@@ -64,14 +57,14 @@ impl MediaCache {
         cancellation: ClipCancellation<'_>,
     ) -> Result<Option<(u32, usize)>, ClipPreparationError> {
         cancellation.check()?;
-        let (key, version) = source_version(path)?;
+        let key = media_key(path)?;
         let hit = || {
             if let Some(entry) = self.memory_hit(&key) {
                 return Some((entry.sample_rate(), entry.frames()));
             }
             let inner = self.lock_inner();
             let checked = inner.validated.get(&key)?;
-            unchanged(&checked.version, &version).then_some((checked.rate, checked.frames))
+            Some((checked.rate, checked.frames))
         };
         if let Some(info) = hit() {
             return Ok(Some(info));
@@ -79,7 +72,7 @@ impl MediaCache {
         // Bound both the number of records and the heap owned by each path.
         // With a small or disabled cache keep the regular preparation policy.
         let limit = (self.memory_cap / (256 * 1024)).min(512);
-        if limit == 0 || key.path.as_os_str().len() > 1024 || !version.is_file() {
+        if limit == 0 || key.path.as_os_str().len() > 1024 {
             return Ok(None);
         }
         let gate = self.decode_gates.for_key(&key);
@@ -87,15 +80,24 @@ impl MediaCache {
         // Another reader may have finished and the path may have changed
         // while we waited. Check the requested path before using its result
         // or opening what used to be the canonical target.
-        let (now, after_wait) = source_version(path)?;
-        if now != key || !unchanged(&version, &after_wait) {
+        let now = media_key(path)?;
+        if now != key {
             return Ok(None);
         }
         if let Some(info) = hit() {
             return Ok(Some(info));
         }
-        // Leave existing persistent entries to the regular disk reader.
+        // A persisted entry already records the decoded shape. Read its
+        // fixed header rather than materializing the whole PCM; a malformed
+        // header still falls back to the regular reader.
         if self.disk_cap > 0 && self.disk_path(&key).is_some_and(|path| path.exists()) {
+            if let Some(shape) = self.cached_shape(&key) {
+                // Confirm the source did not change while the header was read.
+                let current = media_key(path)?;
+                if current == key {
+                    return Ok(Some(shape));
+                }
+            }
             return Ok(None);
         }
         let Some((rate, frames)) = audio_clip::inspect_earlier_audio(&key.path, cancellation)?
@@ -104,8 +106,8 @@ impl MediaCache {
         };
         cancellation.check()?;
         // Do not certify a path replaced between the initial stat and open.
-        let (current, metadata) = source_version(path)?;
-        if current != key || !unchanged(&version, &metadata) {
+        let current = media_key(path)?;
+        if current != key {
             return Ok(None);
         }
         if let Some(_commit) = self.generation.accept(generation) {
@@ -113,14 +115,7 @@ impl MediaCache {
             if inner.validated.len() >= limit {
                 inner.validated.clear();
             }
-            inner.validated.insert(
-                key,
-                Checked {
-                    version,
-                    rate,
-                    frames,
-                },
-            );
+            inner.validated.insert(key, Checked { rate, frames });
         }
         Ok(Some((rate, frames)))
     }

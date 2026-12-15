@@ -68,6 +68,21 @@ Key and control dependencies follow the graph's track order. Direct static
 clip seeks validate earlier media, share transformed blocks within a pass and
 prove the full track's pan law before mixing an ambiguous mono passage.
 
+## Direct clip windows
+
+A direct range render is eligible only when source clips can be summed
+without graph history. The pass shares converted blocks between placements,
+uses one checked header reader for cached PCM and shape validation, and checks
+earlier media even for a late seek. Cache entries include the opened file’s
+identity and change time so replacing a file with the same length and
+modification time cannot reuse stale samples.
+
+Pan law depends on the width of the summed track. A silent window cannot
+establish mono. When an audible dual-mono window needs evidence from outside
+its bounds, the worker checks the remaining occupied spans in bounded,
+cancellable blocks. Only a successful pass publishes the proof. Reuse requires
+the same track fingerprint, sample rate and balance mode.
+
 ## WAV analysis
 
 The WAV reader visits normalized interleaved samples from the selected frame

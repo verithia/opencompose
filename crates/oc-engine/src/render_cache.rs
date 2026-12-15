@@ -215,7 +215,7 @@ enum RenderScope<'a> {
     SamplerWindow(&'a RangeRenderRequest, u64),
     /// Scratch only. A static clip graph can start after zero once the
     /// source pass has proved each audible track's complete pan law.
-    DirectClips(&'a RangeRenderRequest),
+    DirectClips(&'a RangeRenderRequest, &'a [Option<direct_audio::Evidence>]),
 }
 
 impl<'a> RenderScope<'a> {
@@ -225,7 +225,7 @@ impl<'a> RenderScope<'a> {
             Self::Full => None,
             Self::Tracks(tracks) | Self::TrackWidths(tracks) => Some(tracks),
             Self::Window(request)
-            | Self::DirectClips(request)
+            | Self::DirectClips(request, _)
             | Self::SamplerWindow(request, _) => request.tracks.as_deref(),
         }
     }
@@ -233,7 +233,7 @@ impl<'a> RenderScope<'a> {
     fn window(&self) -> Option<&'a RangeRenderRequest> {
         match self {
             Self::Window(request)
-            | Self::DirectClips(request)
+            | Self::DirectClips(request, _)
             | Self::SamplerWindow(request, _) => Some(request),
             _ => None,
         }
@@ -360,6 +360,7 @@ pub struct RenderCache {
     /// Widths classified by the last full mix; a window reuses them so its pan
     /// law cannot depend on what the window happens to contain.
     full_mix_widths: Vec<SourceWidth>,
+    direct_widths: Vec<Option<direct_audio::Evidence>>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
     width_reference: Option<WidthReference>,
     bounded_range: Option<window::bounded::BoundedRange>,
@@ -388,6 +389,8 @@ pub(crate) struct RenderCounters {
     pub full_timeline_mix_passes: usize,
     #[cfg(test)]
     pub direct_clip_mix_frames: usize,
+    #[cfg(test)]
+    pub width_probe_frames: usize,
     #[cfg(test)]
     pub offline_graph_dag: usize,
 }
@@ -453,6 +456,7 @@ impl RenderCache {
             post_fx_bytes: 0,
             post_fx_clock: 0,
             full_mix_widths: Vec::new(),
+            direct_widths: Vec::new(),
             track_channel_symmetry: Vec::new(),
             width_reference: None,
             bounded_range: None,
@@ -797,6 +801,7 @@ impl RenderCache {
 
     /// Mark all tracks as dirty (full re-render needed).
     pub fn mark_all_dirty(&mut self) {
+        self.direct_widths.clear();
         self.bounded_range = None;
         for d in &mut self.track_dirty {
             *d = true;

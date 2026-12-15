@@ -386,7 +386,8 @@ pub fn resolve_path(file: &str, root: Option<&Path>) -> Result<PathBuf, String> 
     Ok(root.join(path))
 }
 
-/// Content identity of one clip's media: its length and modification time.
+/// Legacy length and modification time for display. Cache owners use the
+/// handle-derived version from [crate::media_cache::media_key].
 ///
 /// `None` when the file cannot be resolved, is missing or unreadable. The stamp
 /// leaves out the resolved absolute path, so moving a project does not change

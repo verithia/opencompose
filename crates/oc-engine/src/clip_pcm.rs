@@ -1544,6 +1544,7 @@ mod tests {
         let media = MediaKey {
             path: dir.path().join("source.wav"),
             mtime: (0, 0),
+            version: None,
             size: 0,
         };
         let plan = StretchPlan::stretched(2.0, StretchMode::Percussive);
@@ -1624,6 +1625,7 @@ mod tests {
         let media = MediaKey {
             path: source_dir.path().join("test.wav"),
             mtime: (0, 0),
+            version: None,
             size: 0,
         };
         let plan = StretchPlan::stretched(2.0, StretchMode::Percussive);

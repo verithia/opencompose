@@ -126,7 +126,8 @@ fn earlier_pcm_preserves_disk_hits_and_ordinary_fallbacks() {
     assert_eq!(cache.stats().disk_writes, 1);
     let other = MediaCache::new(Some(root), 1 << 20, 4 << 20);
     assert_eq!(read(&other), 27_001);
-    assert_eq!(other.stats().disk_hits, 1);
+    assert_eq!(other.stats().disk_hits, 0);
+    assert_eq!(other.stats().decoded_frames, 0);
     assert!(other.lock_inner().validated.is_empty());
     let tiny = MediaCache::new(None, 1, 0);
     assert_eq!(read(&tiny), 27_001);
@@ -218,7 +219,7 @@ fn earlier_pcm_reuses_aliases_and_not_replacements_with_identical_size_and_mtime
         .set_modified(time)
         .unwrap();
     fs::rename(&other, &path).unwrap();
-    assert_eq!(old, media_key(&alias).unwrap());
+    assert_ne!(old, media_key(&alias).unwrap());
     assert_eq!(read(&alias).unwrap(), 24_690);
     fs::remove_file(&path).unwrap();
     assert!(read(&alias).is_err());
@@ -319,4 +320,39 @@ fn earlier_mp3_validates_packets_without_writing_a_spool_or_peaks() {
     );
     assert_eq!(cache.stats().decodes, 1);
     assert!(cache.lock_inner().validated.is_empty());
+}
+
+#[test]
+fn earlier_pcm_reads_only_the_cached_header_and_falls_back_on_a_bad_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.wav");
+    let root = dir.path().join("cache");
+    wave(&path, 2, 32, true, 48_000, 27_001);
+    let writer = MediaCache::new(Some(root.clone()), 1 << 20, 4 << 20);
+    writer.decoded(&path).unwrap();
+    assert_eq!(writer.stats().decoded_frames, 27_001);
+    let read = |cache: &MediaCache| {
+        cache
+            .earlier_frames(&path, 48_000, None, Default::default())
+            .unwrap()
+    };
+    let reader = MediaCache::new(Some(root.clone()), 1 << 20, 4 << 20);
+    assert_eq!(read(&reader), 27_001);
+    assert_eq!(reader.stats().decodes, 0);
+    assert_eq!(reader.stats().disk_hits, 0);
+    assert_eq!(reader.stats().decoded_frames, 0);
+
+    // A truncated cache header cannot certify the placement. Validation then
+    // takes the regular decode path and still reports the media shape.
+    let cache_file = root.join(media_key(&path).unwrap().file_name());
+    fs::File::options()
+        .write(true)
+        .open(&cache_file)
+        .unwrap()
+        .set_len(20)
+        .unwrap();
+    let fallback = MediaCache::new(Some(root), 1 << 20, 4 << 20);
+    assert_eq!(read(&fallback), 27_001);
+    assert_eq!(fallback.stats().decodes, 1);
+    assert_eq!(fallback.stats().decoded_frames, 27_001);
 }

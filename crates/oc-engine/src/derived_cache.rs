@@ -943,6 +943,7 @@ mod tests {
             MediaKey {
                 path: PathBuf::from("/tmp/take.wav"),
                 mtime: (1_700_000_000, 7),
+                version: None,
                 size: 4096,
             },
             48_000,
@@ -963,6 +964,7 @@ mod tests {
         let media = MediaKey {
             path: PathBuf::from("/tmp/take.wav"),
             mtime: (1_700_000_000, 7),
+            version: None,
             size: 4096,
         };
         let mut moved = StretchPlan::stretched(0.7, StretchMode::Varispeed);
