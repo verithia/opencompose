@@ -30,6 +30,7 @@ pub(super) fn prepare_performance_tracks(
             .find(|p| Some(&p.name) == track.preset.as_ref())
             .ok_or("performance playback requires an explicit instrument preset")?;
         if crate::soundfont::is_explicit_source(preset) {
+            crate::performance_send::project_plan(project, index, sample_rate)?;
             result[index] = Some(oc_synth::performance::schedule(
                 timeline,
                 &clock,

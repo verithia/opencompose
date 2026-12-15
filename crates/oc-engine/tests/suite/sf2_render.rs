@@ -803,6 +803,35 @@ fn ordered_soundfont_performance_keeps_program_channel_and_release() {
 }
 
 #[test]
+fn ordered_soundfont_rejects_delegated_sends_before_loading_the_bank() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing_font = directory.path().join("missing.sf2");
+    let project = oc_dsl::parse(
+        r#"@project
+@preset tone
+  source: soundfont
+  program: 0
+  params: {performance.send91.bus: "room", performance.send91.initial: 12}
+@track performed | preset: tone, instrument: piano/acoustic_grand
+  mix: | send(room: 50%)
+  performance: { @0 ch0 note_on 60 100; @1 ch0 cc 91 32; }
+@bus room
+  routes: [master]
+"#,
+    )
+    .unwrap();
+    let mut cache = oc_engine::render_cache::RenderCache::new();
+    let error = cache
+        .render_full(&project, &missing_font, 8_000, &mut Default::default())
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "performance send delegation requires builtin.open_synth"
+    );
+    assert!(cache.master_buffer().is_none());
+}
+
+#[test]
 fn ordered_soundfont_performance_past_the_offline_limit_is_refused() {
     let font = fixture();
     let project = oc_dsl::parse(

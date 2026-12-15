@@ -54,6 +54,8 @@
 
 预设为引用它的乐器提供音色。SoundFont 用 `program:` 选音色，设备用 `source:` 和 `plugin:` 标识。用 `params:` 覆盖参数。要独立修改变体，可另起名称并复制设置。[鼓组](../drum-kit.md)也是预设。
 
+要渲染已有的有序 MIDI 事件流，请参阅[乐谱快照中的 SoundFont 演奏](syntax.md#soundfont-performance-in-score-snapshots)。
+
 ```ocp
 @preset dusk | source: builtin, plugin: "builtin.open_synth"
   params: {synth_version: 2, filter.cutoff: 1400Hz}
