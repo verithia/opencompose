@@ -1,4 +1,4 @@
-//! Bounded regular-file I/O for shared processor-state resources. Resource paths
+//! Bounded regular-file I/O for projects, media and processor state. Resource paths
 //! and format decoding belong to callers; this owner validates the opened handle.
 
 /// Maximum encoded state resource accepted by application/editor readers.
@@ -73,7 +73,7 @@ impl BoundedRegularFile {
     fn try_open(path: &Path, limit: usize) -> Result<Self, ReadError> {
         let file = open_regular_file(path, true).map_err(|error| {
             if error.kind() == ErrorKind::InvalidInput {
-                ReadError::Invalid("plugin state must be a regular file".into())
+                ReadError::Invalid("input must be a regular file".into())
             } else {
                 error.into()
             }
@@ -126,7 +126,7 @@ impl BoundedRegularFile {
             || after.modified().ok() != self.metadata.modified().ok()
         {
             return Err(ReadError::Invalid(
-                "plugin state file changed while reading".into(),
+                "input file changed while reading".into(),
             ));
         }
         Ok((bytes, self.file))
@@ -199,10 +199,10 @@ fn checked_read_limit(limit: usize) -> Result<u64, String> {
     u64::try_from(limit)
         .ok()
         .and_then(|limit| limit.checked_add(1))
-        .ok_or_else(|| "plugin state limit is out of range".into())
+        .ok_or_else(|| "input limit is out of range".into())
 }
 fn limit_error(limit: usize) -> String {
-    format!("plugin state exceeds the {limit}-byte limit")
+    format!("input exceeds the {limit}-byte limit")
 }
 
 /// Read at most limit+1, rejecting growth before extending the output. Empty
@@ -241,7 +241,7 @@ fn try_read_bytes(reader: impl Read, limit: usize) -> Result<Vec<u8>, ReadError>
                 .max(wanted);
             output
                 .try_reserve_exact(capacity - output.len())
-                .map_err(|error| format!("could not allocate bounded plugin state: {error}"))?;
+                .map_err(|error| format!("could not allocate bounded input: {error}"))?;
         }
         output.extend_from_slice(&chunk[..count]);
     }
@@ -276,7 +276,7 @@ mod tests {
         std::fs::write(&file, b"abc").unwrap();
         assert!(matches!(
             read_regular_file(&file, 2),
-            Err(ReadError::Invalid(_))
+            Err(ReadError::Invalid(message)) if message == "input exceeds the 2-byte limit"
         ));
         assert_eq!(read_regular_file(&file, 3).unwrap(), b"abc");
     }
