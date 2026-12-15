@@ -82,6 +82,10 @@ plugin’s default layout. Editor, controller metadata, factory and reference-co
 calls still have unguarded paths. Native memory faults and hangs require process
 isolation.
 
+The offline VST3 group services application callbacks after its final block
+while the group still owns the processor and controller. This service is
+enabled only inside the CLI's offline main-thread scope.
+
 ## AudioUnit process teardown
 
 An AudioUnit construction attempt can register global destructors even when
