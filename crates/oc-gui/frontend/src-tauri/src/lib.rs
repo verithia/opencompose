@@ -22,6 +22,7 @@ mod directory_reader;
 pub use diagnostics::profile_log_dir;
 mod edit_history;
 mod editor_helper;
+mod file_rename;
 mod first_block;
 #[cfg(test)]
 mod first_block_tests;

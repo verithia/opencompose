@@ -67,7 +67,7 @@ pub(crate) fn replace_staged(
     new.verify(staged)?;
     if let Some(previous) = &prepared.0 {
         previous.verify(target)?;
-        std::fs::rename(staged, target)?;
+        crate::file_rename::rename(staged, target, crate::file_rename::Destination::Replace)?;
     } else {
         // Exclusive creation protects a name claimed during staging.
         publish_new_name(staged, target)?;
@@ -79,14 +79,67 @@ pub(crate) fn replace_staged(
 /// rename where available. A refused rename must leave the source intact,
 /// even when it is the open document rather than a staged save.
 pub(crate) fn publish_new_name(from: &Path, to: &Path) -> io::Result<()> {
-    let mut source = tempfile::TempPath::try_from_path(from)?;
-    source.disable_cleanup(true);
-    source.persist_noclobber(to).map_err(|e| e.error)
+    crate::file_rename::rename(from, to, crate::file_rename::Destination::Vacant)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_move_preserves_windows_attributes_on_refusal_and_success() {
+        use std::io::Write;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("project.ocp");
+        let occupied = dir.path().join("occupied.ocp");
+        let vacant = dir.path().join("vacant.ocp");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN)
+            .open(&from)
+            .unwrap()
+            .write_all(b"project")
+            .unwrap();
+        std::fs::write(&occupied, b"other").unwrap();
+        let attributes = |path: &Path| path.metadata().unwrap().file_attributes();
+        let original = attributes(&from);
+        assert_ne!(original & FILE_ATTRIBUTE_HIDDEN, 0);
+        assert!(publish_new_name(&from, &occupied).is_err());
+        assert_eq!(attributes(&from), original);
+        assert_eq!(std::fs::read(&from).unwrap(), b"project");
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"other");
+
+        publish_new_name(&from, &vacant).unwrap();
+        assert!(!from.exists());
+        assert_eq!(attributes(&vacant), original);
+        assert_eq!(std::fs::read(&vacant).unwrap(), b"project");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_embedded_nul_does_not_redirect_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from.ocp");
+        let to = dir.path().join("to.ocp");
+        std::fs::write(&from, b"project").unwrap();
+        let invalid_from = dir.path().join("from.ocp\0suffix");
+        let invalid_to = dir.path().join("to.ocp\0suffix");
+        for (source, target) in [(&invalid_from, &to), (&from, &invalid_to)] {
+            assert_eq!(
+                publish_new_name(source, target).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+            );
+            assert_eq!(std::fs::read(&from).unwrap(), b"project");
+            assert!(!to.exists());
+        }
+    }
 
     #[test]
     fn a_changed_in_place_base_or_a_new_claim_is_preserved_through_save() {

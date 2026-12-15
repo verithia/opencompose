@@ -140,9 +140,6 @@ pub(crate) fn flush_checked(
     expected: Option<&str>,
 ) -> Result<Option<usize>, String> {
     let publication = snapshot_for_publish(inner)?;
-    if publication.is_some() && inner.pending_flush.0.is_some() {
-        return Err(BUSY.into());
-    }
     let Some(published) = publish_captured(publication, expected, None)? else {
         return Ok(None);
     };
@@ -247,6 +244,11 @@ fn flush_worker(
 fn snapshot_for_publish(inner: &AppStateInner) -> Result<Option<Publication>, String> {
     if !inner.dirty || inner.discard_pending || inner.previewing() || inner.transaction.is_some() {
         return Ok(None);
+    }
+    // Relocation still owns the published fingerprint and the backup. A
+    // second writer would leave history pointing at the older document.
+    if inner.history_move.is_some() || inner.pending_flush.0.is_some() {
+        return Err(BUSY.into());
     }
     let Some(path) = inner.file_path.clone() else {
         report_refusal(None, NO_PATH);

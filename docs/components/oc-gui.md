@@ -78,3 +78,9 @@ parent paths and probes at most eight ancestors per path. A larger set or an
 unresolved alias uses a conservative shared reservation, so even an unrelated
 import can require a retry. Search holds a read reservation while inspecting
 a candidate. These reservations coordinate participating processes only.
+
+`file_rename` publishes both rendered files and project files. Only an
+explicit replacement may overwrite a destination. A move must preserve the
+original Windows attributes even on refusal. During history relocation,
+`project_persist` refuses agent publication before capturing a new write,
+so the journal marker and backup still describe the relocated file.

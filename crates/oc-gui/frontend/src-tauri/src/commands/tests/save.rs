@@ -59,6 +59,17 @@ fn history_relocation_blocks_replacement_and_both_phases_of_save() {
     );
     assert!(snapshot_for_save(None, &state).is_err());
     assert!(save_captured(captured, &state).is_err());
+    let before = std::fs::read(&to).unwrap();
+    {
+        let mut inner = state.lock_inner();
+        inner.project.name = Some("Unsaved".into());
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dirty = true;
+        assert!(crate::project_persist::flush(&mut inner).is_err());
+    }
+    assert!(crate::project_persist::flush_state(&state).is_err());
+    assert_eq!(std::fs::read(&to).unwrap(), before);
+    assert!(state.lock_inner().dirty);
     assert_eq!(state.lock_inner().file_path.as_ref(), Some(&to));
 }
 
