@@ -95,11 +95,9 @@ impl RenderState {
         }
         lane_sounding(&mut self.sounding, lane).fill(0);
         self.source_chains[lane].reset();
-        self.source_delays[lane]
-            .iter_mut()
-            .for_each(|sample| *sample = 0.0);
+        self.source_delays[lane].reset();
         for delay in &mut self.aux_delays[lane] {
-            delay.iter_mut().for_each(|sample| *sample = 0.0);
+            delay.reset();
         }
         self.install_seek_controls(lane, frame, 0, 0, true)
     }

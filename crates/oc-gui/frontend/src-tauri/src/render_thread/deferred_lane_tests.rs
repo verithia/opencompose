@@ -223,6 +223,10 @@ fn a_later_lane_with_an_aux_return_keeps_the_block_scheduled() {
 
     assert_eq!(load_next(&mut state), 1);
     assert_eq!(state.source_outputs[1].aux_pairs(), &[1]);
+    let reserved = state.track_latency_plan[1];
+    assert!(reserved > 0);
+    assert_eq!(state.source_delays[1].delay_frames(), reserved);
+    assert_eq!(state.aux_delays[1][0].delay_frames(), reserved);
     let mut chunks = std::mem::take(&mut state.track_chunks);
     for chunk in &mut chunks {
         chunk.clear();
@@ -242,4 +246,8 @@ fn a_later_lane_with_an_aux_return_keeps_the_block_scheduled() {
         &mut mixed,
     );
     assert_eq!(scheduled, Some(true), "{:?}", state.render_error);
+    let aux = &state.aux_buffers[&(1, 1)];
+    let first = reserved as usize * 2;
+    assert!(aux[..first].iter().all(|&sample| sample == 0.0));
+    assert_eq!(aux[first..first + 2], [2.0, 2.5]);
 }

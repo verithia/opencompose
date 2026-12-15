@@ -6,6 +6,7 @@ use oc_synth::{
     performance::ScheduledCommand,
     synth::{MAX_VOICES, NativeVoiceEvent},
 };
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum VoiceKey {

@@ -607,7 +607,7 @@ fn streaming_delays_an_aux_pair_past_a_latent_lane_chain() {
     state.load_project(&project, PathBuf::new()).unwrap();
     let latency = state.source_chains[0].latency_samples() as usize;
     assert!(latency > 0, "preset compressor reports no latency");
-    assert_eq!(state.aux_delays[0][0].len(), latency * 2);
+    assert_eq!(state.aux_delays[0][0].delay_frames() as usize, latency);
 
     let _ = state.render_chunk(super::CHUNK_FRAMES);
     let aux = &state.aux_buffers[&(0, 1)];
@@ -625,6 +625,142 @@ fn streaming_delays_an_aux_pair_past_a_latent_lane_chain() {
         "{}",
         aux[latency * 2 + 1]
     );
+}
+
+#[test]
+fn streamed_lane_delays_drain_and_rewind_on_both_schedules() {
+    let project = oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset direct
+  source: vst3
+  plugin: "test.fake.two_bus"
+@preset latent
+  source: vst3
+  plugin: "test.fake.two_bus"
+  effects:
+    - compression: lookahead=10ms, max_lookahead=10ms
+@pattern delayed | preset: latent, instrument: synth/lead
+  events:
+    @0 E4 w mf
+@track host | preset: direct, instrument: synth/lead
+  mix: | send(host.out2->drums: 100%)
+  clip: delayed [1:1 - 2:1]
+  @phrase line [1:1 - 2:1]
+    C4 w mf
+@bus drums
+  routes: [master]
+"#,
+    )
+    .unwrap();
+
+    // Run past the source end in uneven blocks, including both a short block
+    // and a block longer than the delay. The fixture's return is 2.0 / 2.5.
+    let render = |state: &mut RenderState| -> (Vec<f32>, Vec<f32>) {
+        let mut mix = Vec::new();
+        let mut aux = Vec::new();
+        for frames in [31, 511, 147, 337, 512, 512] {
+            let block = state.render_chunk(frames);
+            if block.is_empty() {
+                break;
+            }
+            aux.extend_from_slice(&state.aux_buffers[&(0, 1)]);
+            mix.extend(block);
+        }
+        (mix, aux)
+    };
+
+    let mut serial = RenderState::new(48_000);
+    serial.load_project(&project, PathBuf::new()).unwrap();
+    let latency = serial
+        .source_chains
+        .iter()
+        .map(|chain| chain.latency_samples())
+        .max()
+        .unwrap() as usize;
+    assert!(
+        (1..511).contains(&latency),
+        "fixture latency is {latency} frames"
+    );
+    let end = 617_usize;
+    serial.total_frames = end as u64;
+    assert_eq!(serial.source_tracks, [0, 0]);
+    assert_eq!(
+        serial
+            .source_delays
+            .iter()
+            .map(|delay| delay.delay_frames())
+            .sum::<u32>(),
+        latency as u32
+    );
+    assert!(
+        serial
+            .aux_delays
+            .iter()
+            .all(|pairs| pairs[0].delay_frames() == latency as u32)
+    );
+    let (expected_mix, expected_aux) = render(&mut serial);
+
+    assert_eq!(expected_aux.len(), serial.playback_end() as usize * 2);
+    assert!(
+        expected_aux[..latency * 2]
+            .iter()
+            .all(|&sample| sample == 0.0)
+    );
+    assert!(
+        expected_aux[latency * 2..(end + latency) * 2]
+            .chunks_exact(2)
+            .all(|frame| frame == [4.0, 5.0])
+    );
+    assert!(
+        expected_aux[(end + latency) * 2..]
+            .iter()
+            .all(|&sample| sample == 0.0)
+    );
+    assert!(
+        expected_mix[..latency * 2]
+            .iter()
+            .all(|&sample| sample == 0.0)
+    );
+    assert!(
+        expected_mix[latency * 2..]
+            .iter()
+            .any(|sample| sample.abs() > 1.0)
+    );
+
+    let mut scheduled = RenderState::new(48_000);
+    scheduled.block_workers =
+        Some(oc_engine::block_workers::BlockWorkers::new(2, "ocp-test-delay", || {}).unwrap());
+    scheduled.load_project(&project, PathBuf::new()).unwrap();
+    scheduled.total_frames = end as u64;
+    assert_eq!(
+        scheduled
+            .graph
+            .as_ref()
+            .unwrap()
+            .parallel_shape()
+            .scheduled_sources,
+        2
+    );
+    let first_block = scheduled.render_chunk(31);
+    assert!(first_block.iter().all(|&sample| sample == 0.0));
+    // The delay lines contain undelivered PCM after this block. Rewinding
+    // discards it, so the entire restarted pass matches a fresh load.
+    scheduled.seek_to(0).unwrap();
+    let (mix, aux) = render(&mut scheduled);
+    for (role, actual, expected) in [
+        ("main", mix, expected_mix),
+        ("auxiliary", aux, expected_aux),
+    ] {
+        assert_eq!(actual.len(), expected.len(), "{role} length");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{role} sample {index}"
+            );
+        }
+    }
 }
 
 #[test]

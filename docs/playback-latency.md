@@ -240,6 +240,17 @@ DEVICE_LATENCY_BLOCKS (= 1) * device_buffer_frames + chain_latency_frames
   renderer is not touched at all: it already aligns sources and trims the master
   head.
 
+### Delay between source lanes
+
+When several instruments feed one track, their main outputs reach the
+track with the same latency as its slowest instrument and insert path. Auxiliary returns
+bypass those inserts and receive the corresponding delay separately.
+The render thread prepares both stereo delay lines in frames. Track jobs
+add the delayed main samples directly into the track's fixed-order sum,
+and auxiliary lines drain their queued samples after the source ends.
+A rewind clears both histories. A deferred lane starts with empty delay
+lines sized to the track's reserved latency.
+
 ### The metronome reference
 
 The metronome is audition material. The mixer sums it after the master chain, so
