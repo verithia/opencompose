@@ -512,8 +512,10 @@ folders again.
 - **Kind** is read from the path the same way a market result's name is read,
   so `Loops/snare roll.wav` is a loop.
 - **Duration** reads the length from each file's header. A file whose header
-  states no length fails a duration bound, as a market result does. At most
-  400 headers are read per search.
+  states no length fails a duration bound, as a market result does. Each search
+  checks up to 400 ranked matches, including those in busy folders.
+- While a project is copying samples, search, preview and add may skip that
+  destination folder. Try again once the copy finishes.
 - **Commercial use OK** and the **Sources** boxes do not apply: these are your files.
 - At most 50 files are listed. When more match, the panel says so; add words to
   narrow the search.

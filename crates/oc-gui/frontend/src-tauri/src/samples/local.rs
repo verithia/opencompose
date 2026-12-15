@@ -6,7 +6,7 @@
 //! Preview and add accept a path only when it is an audio file inside one of
 //! those folders, so the webview cannot name an arbitrary file.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,8 +24,8 @@ pub const DEFAULT_LIMIT: usize = 50;
 pub const MAX_LIMIT: usize = 200;
 /// Query words a search matches; more words only narrow an empty list.
 const MAX_WORDS: usize = 8;
-/// File headers one search may open for a duration bound.
-const MAX_DURATION_PROBES: usize = 400;
+/// Bound disk work after ranking, including busy folders and duration probes.
+const MAX_SEARCH_PROBES: usize = 400;
 /// How long a walk of the sound folders answers repeated searches.
 const CATALOGUE_TTL: Duration = Duration::from_secs(30);
 /// Largest file an add copies into the project.
@@ -349,18 +349,27 @@ impl Catalogue {
 
         let mut items = Vec::new();
         let mut truncated = false;
-        let mut probes = 0;
-        for (_, entry) in matches {
-            if items.len() == query.limit {
+        // Cache visibility for this query only. A walk can include provisional
+        // files, and the same walk must observe both acceptance and rollback.
+        // Inspect a reservation once per directory, never once per entry.
+        let mut directories = HashMap::new();
+        for (index, (_, entry)) in matches.into_iter().enumerate() {
+            if items.len() == query.limit || index == MAX_SEARCH_PROBES {
                 truncated = true;
                 break;
             }
+            let Some(directory) = entry.path.parent() else {
+                continue;
+            };
+            let visibility = directories.entry(directory).or_insert_with(|| {
+                ResourceLocks::read_sample_directory(directory).map(|guard| guard.is_some())
+            });
+            match visibility {
+                Err(_) => continue,
+                Ok(true) if !entry.path.is_file() => continue,
+                Ok(_) => {}
+            }
             let duration_seconds = if query.bounds_duration() {
-                if probes == MAX_DURATION_PROBES {
-                    truncated = true;
-                    break;
-                }
-                probes += 1;
                 // A file without a stated length fails a bound rather than
                 // passing on a guess, as a market result does.
                 match oc_engine::audio_clip::probe_seconds(&entry.path) {
@@ -393,12 +402,6 @@ impl Catalogue {
 pub fn resolve_in(roots: &[PathBuf], path: &str) -> Result<PathBuf, LocalSampleError> {
     let requested = Path::new(path);
     let file = requested.canonicalize().map_err(LocalSampleError::source)?;
-    if !file.metadata().map_err(LocalSampleError::source)?.is_file() {
-        return Err(LocalSampleError::refused(
-            LocalSampleRefusal::NotFound,
-            "The sample is not a regular file.",
-        ));
-    }
     if !crate::local_content::is_sample_file(&file) {
         return Err(LocalSampleError::refused(
             LocalSampleRefusal::NotAudio,
@@ -425,7 +428,26 @@ pub fn resolve_in(roots: &[PathBuf], path: &str) -> Result<PathBuf, LocalSampleE
             "The selected file is outside the searched sound folders.",
         ));
     }
+    let _reading = read_source_directory(&file)?;
+    if !file.metadata().map_err(LocalSampleError::source)?.is_file() {
+        return Err(LocalSampleError::refused(
+            LocalSampleRefusal::NotFound,
+            "The sample is not a regular file.",
+        ));
+    }
     Ok(file)
+}
+
+fn read_source_directory(path: &Path) -> Result<Option<ResourceLocks>, LocalSampleError> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| LocalSampleError::source(ErrorKind::InvalidInput.into()))?;
+    ResourceLocks::read_sample_directory(directory).map_err(|error| match error {
+        crate::process_lock::LockError::Io(error) => LocalSampleError::source(error),
+        crate::process_lock::LockError::InUse => {
+            LocalSampleError::source(ErrorKind::WouldBlock.into())
+        }
+    })
 }
 
 /// One walk of the sound folders and the folder list it walked.
@@ -610,6 +632,7 @@ pub fn copy_into_project(
     let source_error = LocalSampleError::source;
     let target_error = LocalSampleError::destination;
     let mut input = open_regular_no_follow(source).map_err(source_error)?;
+    let reading = read_source_directory(&source.canonicalize().map_err(source_error)?)?;
     let initial = FileStamp::read(&input).map_err(source_error)?;
     let bytes = input.metadata().map_err(source_error)?.len();
     if bytes > MAX_COPY_BYTES {
@@ -643,6 +666,15 @@ pub fn copy_into_project(
     staged.as_file().sync_all().map_err(target_error)?;
     let fingerprint =
         FileFingerprint::of_handle(staged.as_file_mut(), bytes).map_err(target_error)?;
+    if fingerprint.identity.is_none() {
+        return Err(target_error(io::Error::other(
+            "Cannot identify the staged sample",
+        )));
+    }
+    // An accepted sample can be added to its own project. Release the
+    // shared reader before taking the exclusive writer and recheck both
+    // source handles below, including when the two directories coincide.
+    drop(reading);
     let guard =
         ResourceLocks::reserve_sample_directory(&canonical_directory).map_err(
             |error| match error {
@@ -853,6 +885,37 @@ mod tests {
             .iter()
             .map(|item| item.relative.as_str())
             .collect()
+    }
+
+    #[test]
+    fn pending_media_is_hidden_until_accepted_and_disappears_on_rollback() {
+        let library = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let source = library.path().join("Kick.wav");
+        wav(&source, 0.1);
+        let roots = [project.path().to_path_buf()];
+        let copy = copy_into_project(&source, project.path()).unwrap();
+        let provisional = copy.path.canonicalize().unwrap();
+        let catalogue = Catalogue::build(&roots, &walk);
+        let search = || catalogue.search(&query("kick"));
+        let resolve = || resolve_in(&roots, provisional.to_str().unwrap());
+        assert!(search().items.is_empty());
+        assert!(resolve().is_err());
+        assert!(copy_into_project(&provisional, other.path()).is_err());
+        drop(copy);
+        assert!(search().items.is_empty());
+        assert!(resolve().is_err());
+
+        let accepted = copy_into_project(&source, project.path()).unwrap();
+        accepted.accept().unwrap();
+        accepted.keep();
+        assert_eq!(search().items.len(), 1);
+        assert_eq!(resolve().unwrap(), provisional);
+        let reused = copy_into_project(&provisional, project.path()).unwrap();
+        assert!(!reused.created);
+        drop(reused);
+        assert!(copy_into_project(&provisional, other.path()).is_ok());
     }
 
     #[test]

@@ -59,6 +59,31 @@ impl Drop for ResourceLocks {
 }
 
 impl ResourceLocks {
+    fn path(locks: &Path, key: &str) -> PathBuf {
+        locks.join(format!("resources-{key}.lock"))
+    }
+
+    /// Writers reserve the canonical directory before exposing the first
+    /// file. Ordinary library searches must not create locks in every folder.
+    pub(crate) fn read_sample_directory(directory: &Path) -> Result<Option<Self>, LockError> {
+        let account = ProcessLock::account_data()?;
+        let key = crate::project_data::canonical_key(directory);
+        let locks = ProcessLock::shared_directory(&account);
+        match Self::path(&locks, &key).symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(LockError::Io(error)),
+            Ok(_) => {}
+        }
+        Self::acquire(
+            &account,
+            BTreeSet::from([key]),
+            LockMode::Shared,
+            BTreeSet::new(),
+            LockMode::Shared,
+        )
+        .map(Some)
+    }
+
     // Project locks are reentrant within one process. A separate description
     // excludes overlapping operations even when they belong to the same app.
     fn acquire(
@@ -74,15 +99,12 @@ impl ResourceLocks {
         }
         crate::private_fs::ensure_dir(&locks).map_err(LockError::Io)?;
         let acquire = |key: &str, mode| {
-            crate::private_fs::lock(
-                &locks.join(format!("resources-{key}.lock")),
-                mode,
-                LockWait::NoWait,
+            crate::private_fs::lock(&Self::path(&locks, key), mode, LockWait::NoWait).map_err(
+                |error| match error.kind() {
+                    io::ErrorKind::WouldBlock => LockError::InUse,
+                    _ => LockError::Io(error),
+                },
             )
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::WouldBlock => LockError::InUse,
-                _ => LockError::Io(error),
-            })
         };
         let mut guards = Self {
             files: Vec::with_capacity(directories.len()),
