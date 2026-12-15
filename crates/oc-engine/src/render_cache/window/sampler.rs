@@ -172,6 +172,13 @@ struct Span {
 
 type MasterBlock<'a> = (&'a mut [f32], PluginTransport);
 
+fn fits_sampler_block(graph: &AudioGraph, lanes: usize) -> bool {
+    let mut scratch = PcmBudget::with_limit(BLOCK_PCM_BYTES);
+    scratch.stereo(BLOCK, lanes).is_ok()
+        && graph.admit_offline_pcm(&mut scratch, BLOCK, None).is_ok()
+        && crate::render_cache::cache::permits_offline_flow(graph, scratch, BLOCK)
+}
+
 impl SamplerPrefix {
     pub(in crate::render_cache) fn prepare(
         cache: &RenderCache,
@@ -211,10 +218,7 @@ impl SamplerPrefix {
             lanes[event.track_index].events.push(event.clone());
         }
         let graph = cache.graph_for(expanded, cache.sample_rate, None)?;
-        let mut scratch = PcmBudget::with_limit(BLOCK_PCM_BYTES);
-        if scratch.stereo(BLOCK, lanes.len()).is_err()
-            || graph.admit_offline_pcm(&mut scratch, BLOCK, None).is_err()
-        {
+        if !fits_sampler_block(&graph, lanes.len()) {
             return Ok(None);
         }
         let latency = u64::from(graph.master_chain.latency_samples());
@@ -654,4 +658,27 @@ impl SamplerPrefix {
             window: None,
         }
     }
+}
+
+#[test]
+fn sampler_windows_account_for_parallel_bus_scratch() {
+    use std::fmt::Write;
+    let mut score = String::from("@project\n");
+    for index in 0..32 {
+        writeln!(score, "@bus b{index}").unwrap();
+    }
+    for index in 0..220 {
+        writeln!(
+            score,
+            "@track t{index} | instrument: audio/clip\n  mix: | send(b{}: 50%)",
+            index % 32
+        )
+        .unwrap();
+    }
+    let project = oc_dsl::parse(&score).unwrap();
+    let graph = AudioGraph::try_from_project_with_source_latencies(&project, 8000, &[]).unwrap();
+    let mut scratch = PcmBudget::with_limit(BLOCK_PCM_BYTES);
+    scratch.stereo(BLOCK, project.tracks.len()).unwrap();
+    graph.admit_offline_pcm(&mut scratch, BLOCK, None).unwrap();
+    assert!(!fits_sampler_block(&graph, project.tracks.len()));
 }

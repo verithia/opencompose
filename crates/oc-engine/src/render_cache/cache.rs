@@ -30,6 +30,19 @@ impl BlockSources for PreparedTrackSources {
     }
 }
 
+pub(super) fn permits_offline_flow(graph: &AudioGraph, budget: PcmBudget, frames: usize) -> bool {
+    fits_offline_flow(
+        budget,
+        frames,
+        graph
+            .routing
+            .iter()
+            .filter(|route| route.sends.iter().any(|send| send.pre_fader))
+            .count(),
+        graph.bus_chains.len(),
+    )
+}
+
 /// A full-span schedule retains an additional tap per pre-fader source
 /// and at most one routing scratch buffer per bus. Decline it before
 /// preparing the graph when that storage exceeds 128 MiB or the remaining
@@ -2060,16 +2073,7 @@ impl RenderCache {
             && self.aux_buffers.is_empty()
             && !hosted
             && workers > 1
-            && fits_offline_flow(
-                mix_memory,
-                layout.render_total,
-                graph
-                    .routing
-                    .iter()
-                    .filter(|route| route.sends.iter().any(|send| send.pre_fader))
-                    .count(),
-                graph.bus_chains.len(),
-            )
+            && permits_offline_flow(&graph, mix_memory, layout.render_total)
             && let Ok(mut pool) = BlockWorkers::offline(workers, "offline-cache")
         {
             let transport = project_transport(project, timeline_start, graph.sample_rate);

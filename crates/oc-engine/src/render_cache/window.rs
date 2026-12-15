@@ -448,7 +448,7 @@ impl RenderCache {
         if direct && window_end - start > (isize::MAX as usize / size_of::<[f32; 2]>()) as u64 {
             return Err("clip range length exceeds platform size".into());
         }
-        let (mut scratch, master) = match self.render_selection_scratch(
+        let rendered = self.render_selection_scratch(
             project,
             soundfont_path,
             sample_rate,
@@ -469,17 +469,11 @@ impl RenderCache {
                 control_only: &[],
                 workers: pass.workers,
             },
-        ) {
-            Ok(rendered) => rendered,
-            // The ordinary full pass can spill eligible sources and graph blocks.
-            // A scratch prefix never publishes its partial timeline as a full cache.
-            Err(ScopedRenderError::PcmBudget(_)) if plugin_free && spill::eligible(project) => {
-                if crate::render_cancel::stopped(self.cancel.as_ref()) {
-                    return Err(crate::render_cancel::cancelled());
-                }
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
+        );
+        let Some((mut scratch, master)) =
+            self.cold_full_scratch_result(project, plugin_free, rendered)?
+        else {
+            return Ok(None);
         };
         if let Some(BoundedRange::Sampler(prefix)) = scratch.bounded_range.take() {
             let output = prefix.output(pass, false);
@@ -508,8 +502,8 @@ impl RenderCache {
                 .copied()
                 .filter(|&index| !cold_track_width_is_final(&scratch, project, index))
                 .collect();
-            if !ambiguous.is_empty()
-                && !self.resolve_mono_widths(
+            if !ambiguous.is_empty() {
+                let widths = self.resolve_mono_widths(
                     project,
                     soundfont_path,
                     sample_rate,
@@ -517,9 +511,10 @@ impl RenderCache {
                     &scratch,
                     &ambiguous,
                     pass.workers,
-                )?
-            {
-                return Ok(None);
+                );
+                if self.cold_full_scratch_result(project, plugin_free, widths)? != Some(true) {
+                    return Ok(None);
+                }
             }
         }
         #[cfg(any(test, feature = "test-support"))]
@@ -547,6 +542,25 @@ impl RenderCache {
             );
         }
         Ok(Some(output))
+    }
+
+    fn cold_full_scratch_result<T>(
+        &self,
+        project: &Project,
+        plugin_free: bool,
+        result: Result<T, ScopedRenderError>,
+    ) -> Result<Option<T>, String> {
+        match result {
+            Ok(rendered) => Ok(Some(rendered)),
+            // The full pass can spill eligible sources and graph blocks.
+            Err(ScopedRenderError::PcmBudget(_)) if plugin_free && spill::eligible(project) => {
+                if crate::render_cancel::stopped(self.cancel.as_ref()) {
+                    return Err(crate::render_cancel::cancelled());
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Render only `selected` in a fresh cache; `window_end` bounds the program
@@ -824,6 +838,77 @@ mod worker_snapshot_tests {
         assert_eq!(output.audio, full[1_000..32_000]);
         assert!(output.audio.iter().any(|sample| *sample != 0.0));
         assert!(cache.is_dirty());
+        assert!(cache.master_buffer().is_none());
+    }
+
+    #[test]
+    fn a_cold_full_range_can_spill_when_the_width_witness_exceeds_its_budget() {
+        let mut project = four_tone_tracks(
+            "  @phrase early [1:1 - 2:1]\n    C4 w\n  @phrase late [10:1 - 11:1]\n    E4 w\n",
+        );
+        let mut insert =
+            oc_dsl::parse("@project\n@preset x\n  effects:\n    - chorus: mix=0%\n").unwrap();
+        project.presets[0]
+            .effects
+            .append(&mut insert.presets[0].effects);
+        assert!(spill::eligible(&project));
+        let soundfont = Path::new("");
+        let rate = 8_000;
+        let mut plugins = HashMap::new();
+        let workers = crate::render_parallel::RenderWorkerOptions::from_pin(Some("1"), || 1);
+        let mut reference = RenderCache::new();
+        reference.set_worker_options(workers);
+        let full = reference
+            .render_full(&project, soundfont, rate, &mut plugins)
+            .unwrap();
+
+        let mut cache = RenderCache::new();
+        cache.set_worker_options(workers);
+        cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(3 * 1024 * 1024);
+        let request = RangeRenderRequest {
+            start_sample: 500,
+            end_sample: 4_000,
+            tracks: None,
+            stems: false,
+        };
+        let selected = [0, 1, 2, 3];
+        let (prefix, _) = cache
+            .render_selection_scratch(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                ScratchRenderPass {
+                    purpose: ScratchPurpose::Audio,
+                    selected: &selected,
+                    stems: false,
+                    window_end: Some(12_000),
+                    control_only: &[],
+                    workers,
+                },
+            )
+            .unwrap();
+        for index in selected {
+            assert!(!cold_track_width_is_final(&prefix, &project, index));
+        }
+        assert!(matches!(
+            cache.resolve_mono_widths(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                &prefix,
+                &selected,
+                workers,
+            ),
+            Err(ScopedRenderError::PcmBudget(_))
+        ));
+        drop(prefix);
+        let output = cache
+            .render_range(&project, soundfont, rate, &mut plugins, request)
+            .unwrap();
+        assert_eq!(output.audio, full[1_000..8_000]);
+        assert!(output.audio.iter().any(|sample| *sample != 0.0));
         assert!(cache.master_buffer().is_none());
     }
 
