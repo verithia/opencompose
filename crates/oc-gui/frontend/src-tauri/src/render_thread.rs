@@ -1288,6 +1288,11 @@ fn source_signature(project: &Project, soundfont_path: &Path, resource_root: Opt
     hash
 }
 
+enum SeekTarget {
+    Position(u64),
+    LoopStart(u64),
+}
+
 struct RenderState {
     project: Option<Project>,
     worker_report: Option<Arc<Mutex<WorkerReport>>>,
@@ -3095,9 +3100,13 @@ impl RenderState {
         }
     }
 
-    /// Start an interruptible, exact-history seek. Do not approximate held notes
-    /// by retriggering them at the destination with fresh attack envelopes.
     fn seek_to(&mut self, frame: u64) -> Result<(), String> {
+        self.begin_seek(SeekTarget::Position(frame))
+    }
+
+    /// Both destinations replay history one chunk at a time so another
+    /// transport command can interrupt even a long rewind.
+    fn begin_seek(&mut self, destination: SeekTarget) -> Result<(), String> {
         if self.project.is_none() {
             return Err("No streaming project loaded".into());
         }
@@ -3105,6 +3114,9 @@ impl RenderState {
         // A reading must never average audio from two places in the timeline.
         self.loudness.reset();
         self.correlation.reset();
+        let frame = match destination {
+            SeekTarget::Position(frame) | SeekTarget::LoopStart(frame) => frame,
+        };
         let target = frame.min(self.timeline_end());
         let playing = self.playing;
         let play_end_frame = self.play_end_frame;
@@ -3116,9 +3128,19 @@ impl RenderState {
         }
         self.playing = playing;
         self.play_end_frame = play_end_frame;
-        self.loop_seam_fade = 0;
         self.seek_target = (target > self.render_cursor).then_some(target);
-        self.update_preroll_deadline();
+        match destination {
+            SeekTarget::Position(_) => {
+                self.loop_seam_fade = 0;
+                self.update_preroll_deadline();
+            }
+            SeekTarget::LoopStart(_) => {
+                // The queued tail is still playing. Expiring this replay
+                // would release notes that must sound across the seam.
+                self.loop_seam_fade = crate::audio::RESUME_FADE_FRAMES;
+                self.preroll_deadline = None;
+            }
+        }
         Ok(())
     }
 
@@ -3577,8 +3599,8 @@ fn resolve_spectrum_target(target: &str) -> Option<oc_engine::spectrum::Spectrum
     None
 }
 
-fn seek_or_fail(state: &mut RenderState, playback: &StreamingPlayback, frame: u64) -> bool {
-    match state.seek_to(frame) {
+fn seek_or_fail(state: &mut RenderState, playback: &StreamingPlayback, target: SeekTarget) -> bool {
+    match state.begin_seek(target) {
         Ok(()) => true,
         Err(error) => {
             fail_playback(state, playback, error);
@@ -3812,7 +3834,12 @@ fn render_loop(
             loop_generation = requested_loop;
             // A failed seek already invalidates the graph and ring. The
             // dequeued command still needs dispatch and acknowledgement.
-            if state.playing && !state.warm_fill && state.seek_target.is_none() {
+            // A region change supersedes a loop head even during its
+            // preroll. A pending user seek still owns its destination.
+            if state.playing
+                && !state.warm_fill
+                && (state.seek_target.is_none() || state.loop_seam_fade > 0)
+            {
                 if let Err(error) = state.seek_to(playback.audible_frames()) {
                     let run = playback.play_applied.load(Ordering::Acquire);
                     discard_failed_graph(&mut state, &playback, error, Some(run));
@@ -4030,7 +4057,7 @@ fn render_loop(
                     {
                         continue;
                     }
-                    if !seek_or_fail(&mut state, &playback, frame) {
+                    if !seek_or_fail(&mut state, &playback, SeekTarget::Position(frame)) {
                         continue;
                     }
                     // The opening lookahead belongs to the previous position.
@@ -4463,10 +4490,7 @@ fn render_loop(
                     end: region.end.min(state.timeline_end()),
                 }));
             }
-            if !seek_or_fail(&mut state, &playback, target) {
-                continue;
-            }
-            state.loop_seam_fade = crate::audio::RESUME_FADE_FRAMES;
+            seek_or_fail(&mut state, &playback, SeekTarget::LoopStart(target));
             continue;
         }
 

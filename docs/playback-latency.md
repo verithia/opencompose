@@ -1127,11 +1127,15 @@ rebuild reads an empty ring, and the wrap becomes a dropout on every pass.
 
 ### What the wrap does
 
-The wrap does not wait for the drain. As soon as the last chunk of the pass is
-in the ring, the render thread rebuilds the pass from the region start while the
-callback plays the queued tail. The rebuild — reload the graph, replay the
-history before the region start — runs behind audio that already exists: it has
-up to the 500 ms lookahead (24 000 frames at 48 kHz) of queued audio to finish in.
+As soon as the last chunk of a pass enters the ring, the render thread rewinds
+the lanes and replays the history up to the loop start. The callback plays the
+queued tail during this work, providing up to 500 ms of lookahead (24 000
+frames at 48 kHz).
+
+An automatic wrap needs the voices already sounding at the loop start. It
+therefore completes that history even if the interactive seek budget expires.
+The worker checks for commands between chunks. Moving or disarming the loop
+discards a pending wrapped pass. A new seek takes over with its own budget.
 
 Two fades keep the seam click-free. The closing chunk fades out over `RESUME_FADE_FRAMES` (96 frames, 2 ms at
 48 kHz), and the chunk that opens the next pass fades in over the same length.
@@ -1157,7 +1161,8 @@ the callback reads two seam frames and applies the existing fade helper.
 drives the production callback over an armed region that ends inside a held
 note. The tone is a 250 Hz sine (a whole 32-frame period at 8 kHz), the region
 starts on a period boundary, and the test reads the block in which the playhead
-wraps.
+wraps. The test sets the interactive seek budget to zero so a wrap that
+incorrectly releases held notes fails regardless of machine speed.
 
 | Measurement | Measured |
 |---|---|

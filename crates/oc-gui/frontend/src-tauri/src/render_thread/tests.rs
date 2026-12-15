@@ -1649,6 +1649,24 @@ fn playing_during_a_paused_seek_limits_preroll() {
     assert!(state.seek_target.is_none());
 }
 
+#[test]
+fn a_position_change_interrupts_loop_history_and_recovers_the_seek_budget() {
+    let mut state = RenderState::new(8_000);
+    state.load_project(&tone_project(), PathBuf::new()).unwrap();
+    state.preroll_budget = std::time::Duration::ZERO;
+    state.start_playing();
+    state
+        .begin_seek(super::SeekTarget::LoopStart(8_000))
+        .unwrap();
+    assert!(!state.preroll_expired());
+    state.preroll_chunk();
+    assert_eq!(state.seek_target, Some(8_000));
+    state.seek_to(12_000).unwrap();
+    assert_eq!(state.seek_target, Some(12_000));
+    assert_eq!(state.loop_seam_fade, 0);
+    assert!(state.preroll_expired());
+}
+
 /// A forward seek keeps its history: no lane is rewound or rebuilt.
 #[test]
 fn a_forward_seek_keeps_the_fast_path() {
@@ -5367,6 +5385,9 @@ fn loop_seam_run() -> Option<String> {
     handle
         .wait_project_loaded(std::time::Duration::from_secs(5))
         .unwrap();
+    // Make an accidental interactive seek expire on its first chunk.
+    // The loop still has to recover the note that starts at frame zero.
+    handle.send(RenderCommand::TestPrerollBudget(std::time::Duration::ZERO));
     // 2.000 s to 2.512 s at 8 kHz: the region ends inside the held note, and
     // its distance from zero prices the preroll the wrap rebuilds.
     let (region_start, region_end) = (16_000u64, 20_096u64);
