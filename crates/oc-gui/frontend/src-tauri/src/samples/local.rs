@@ -7,10 +7,14 @@
 //! those folders, so the webview cannot name an arbitrary file.
 
 use std::collections::HashSet;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::project_ownership::{FileEvidence, FileFingerprint, FileStamp, withdraw_owned_file};
+use crate::project_resources::ResourceLocks;
+use oc_audio::bounded_file::open_regular_no_follow;
 use oc_sample::model::{MAX_QUERY_CHARS, SampleKind, classify};
 use serde::{Deserialize, Serialize};
 
@@ -428,9 +432,28 @@ pub fn resolve(path: &str) -> Result<PathBuf, LocalSampleError> {
 pub struct ProjectCopy {
     pub path: PathBuf,
     created: bool,
+    evidence: FileEvidence,
+    // The directory stays reserved through acceptance or rollback.
+    _directory: ResourceLocks,
+}
+
+pub(crate) struct AcceptedMedia<'a>(&'a ProjectCopy);
+
+impl AcceptedMedia<'_> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.path
+    }
 }
 
 impl ProjectCopy {
+    /// Match the prepared copy while the placement still owns the directory.
+    pub(crate) fn accept(&self) -> Result<AcceptedMedia<'_>, LocalSampleError> {
+        self.evidence.verify(&self.path).map_err(|_| {
+            LocalSampleError::failed("The project sample changed before it could be placed.")
+        })?;
+        Ok(AcceptedMedia(self))
+    }
+
     pub fn keep(mut self) {
         self.created = false;
     }
@@ -438,8 +461,10 @@ impl ProjectCopy {
 
 impl Drop for ProjectCopy {
     fn drop(&mut self) {
-        if self.created {
-            let _ = std::fs::remove_file(&self.path);
+        if self.created
+            && let Err(error) = withdraw_owned_file(&self.path, &self.evidence.fingerprint)
+        {
+            log::warn!("Could not withdraw the unaccepted sample copy: {error}");
         }
     }
 }
@@ -473,33 +498,32 @@ fn safe_stem(source: &Path) -> String {
     }
 }
 
-/// Whether two files hold the same bytes, read in chunks so a large sample is
-/// never held in memory twice.
-fn same_bytes(left: &Path, right: &Path) -> bool {
-    use std::io::Read;
-    let size = |path: &Path| std::fs::metadata(path).map(|meta| meta.len()).ok();
-    if size(left).is_none() || size(left) != size(right) {
-        return false;
-    }
-    let (Ok(mut left), Ok(mut right)) = (std::fs::File::open(left), std::fs::File::open(right))
-    else {
-        return false;
-    };
-    let mut left_chunk = vec![0u8; 64 * 1024];
-    let mut right_chunk = vec![0u8; 64 * 1024];
-    loop {
-        let Ok(read) = left.read(&mut left_chunk) else {
-            return false;
-        };
-        if read == 0 {
-            return true;
+/// Check each parent before creating its child, so a redirected media folder
+/// cannot receive a directory from an import into a different project.
+fn media_directory(root: &Path) -> io::Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let mut directory = root.clone();
+    for part in Path::new(PROJECT_DIR) {
+        let child = directory.join(part);
+        match child.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Err(error) = std::fs::create_dir(&child)
+                    && error.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
         }
-        if right.read_exact(&mut right_chunk[..read]).is_err()
-            || left_chunk[..read] != right_chunk[..read]
-        {
-            return false;
+        directory = child.canonicalize()?;
+        if !directory.starts_with(&root) || !directory.metadata()?.is_dir() {
+            return Err(io::Error::other(
+                "the media folder is outside the project folder",
+            ));
         }
     }
+    Ok(directory)
 }
 
 /// Copy `source` into [`PROJECT_DIR`] under `project_root`. The copy's path
@@ -510,11 +534,12 @@ pub fn copy_into_project(
     source: &Path,
     project_root: &Path,
 ) -> Result<ProjectCopy, LocalSampleError> {
-    let bytes = std::fs::metadata(source)
-        .map_err(|error| {
-            LocalSampleError::failed(format!("Cannot read '{}': {error}", source.display()))
-        })?
-        .len();
+    let source_error = |error: io::Error| {
+        LocalSampleError::failed(format!("Cannot read '{}': {error}", source.display()))
+    };
+    let mut input = open_regular_no_follow(source).map_err(source_error)?;
+    let initial = FileStamp::read(&input).map_err(source_error)?;
+    let bytes = input.metadata().map_err(source_error)?.len();
     if bytes > MAX_COPY_BYTES {
         return Err(LocalSampleError::refused(
             LocalSampleRefusal::TooLarge,
@@ -526,20 +551,9 @@ pub fn copy_into_project(
         ));
     }
     let directory = project_root.join(PROJECT_DIR);
-    std::fs::create_dir_all(&directory).map_err(|error| {
-        LocalSampleError::failed(format!("Cannot create the project media folder: {error}"))
+    let canonical_directory = media_directory(project_root).map_err(|error| {
+        LocalSampleError::failed(format!("Cannot open the project media folder: {error}"))
     })?;
-    let canonical_root = project_root.canonicalize().map_err(|error| {
-        LocalSampleError::failed(format!("Cannot resolve the project folder: {error}"))
-    })?;
-    let canonical_directory = directory.canonicalize().map_err(|error| {
-        LocalSampleError::failed(format!("Cannot resolve the project media folder: {error}"))
-    })?;
-    if !canonical_directory.starts_with(&canonical_root) {
-        return Err(LocalSampleError::failed(
-            "The project media folder resolves outside the project folder.",
-        ));
-    }
     let stem = safe_stem(source);
     let extension = source
         .extension()
@@ -549,25 +563,37 @@ pub fn copy_into_project(
         .prefix(".local-sample-")
         .tempfile_in(&canonical_directory)
         .map_err(|error| LocalSampleError::failed(format!("Cannot stage the sample: {error}")))?;
-    let mut input = std::fs::File::open(source).map_err(|error| {
-        LocalSampleError::failed(format!("Cannot read '{}': {error}", source.display()))
-    })?;
-    let copied = std::io::copy(
-        &mut std::io::Read::take(&mut input, MAX_COPY_BYTES + 1),
+    let copied = io::copy(
+        &mut Read::by_ref(&mut input).take(bytes + 1),
         staged.as_file_mut(),
     )
     .map_err(|error| {
         LocalSampleError::failed(format!("Cannot copy '{}': {error}", source.display()))
     })?;
-    if copied > MAX_COPY_BYTES {
-        return Err(LocalSampleError::refused(
-            LocalSampleRefusal::TooLarge,
-            format!(
-                "'{}' grew past the copy limit while it was read.",
-                source.display()
-            ),
+    if copied != bytes {
+        return Err(LocalSampleError::failed(
+            "The source sample changed while it was copied.",
         ));
     }
+    staged.as_file().sync_all().map_err(|error| {
+        LocalSampleError::failed(format!("Cannot sync the sample copy: {error}"))
+    })?;
+    let fingerprint =
+        FileFingerprint::of_handle(staged.as_file_mut(), MAX_COPY_BYTES).map_err(|error| {
+            LocalSampleError::failed(format!("Cannot verify the sample copy: {error}"))
+        })?;
+    let guard = ResourceLocks::reserve_sample_directory(&canonical_directory).map_err(|error| {
+        LocalSampleError::failed(format!("The project media folder is busy: {error}"))
+    })?;
+    let current = open_regular_no_follow(source).map_err(source_error)?;
+    if FileStamp::read(&input).map_err(source_error)? != initial
+        || FileStamp::read(&current).map_err(source_error)? != initial
+    {
+        return Err(LocalSampleError::failed(
+            "The source sample changed while it was copied.",
+        ));
+    }
+    let mut comparison_budget = MAX_COPY_BYTES;
     for index in 1..=1_000 {
         let name = if index == 1 {
             format!("{stem}.{extension}")
@@ -575,20 +601,56 @@ pub fn copy_into_project(
             format!("{stem}-{index}.{extension}")
         };
         let target = canonical_directory.join(&name);
-        if target.symlink_metadata().is_ok() {
-            if same_bytes(staged.path(), &target) {
-                return Ok(ProjectCopy {
-                    path: directory.join(&name),
-                    created: false,
-                });
+        let target_error = |error: io::Error| {
+            LocalSampleError::failed(format!("Cannot verify '{}': {error}", target.display()))
+        };
+        match target.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() && metadata.len() == bytes => {
+                comparison_budget = comparison_budget.checked_sub(bytes).ok_or_else(|| {
+                    LocalSampleError::failed("Too many same-size sample copies share this name.")
+                })?;
+                let existing = open_regular_no_follow(&target).map_err(target_error)?;
+                let evidence = FileEvidence::inspect(existing, bytes).map_err(target_error)?;
+                evidence.verify(&target).map_err(target_error)?;
+                if evidence.fingerprint.sha256 == fingerprint.sha256 {
+                    return Ok(ProjectCopy {
+                        path: directory.join(&name),
+                        created: false,
+                        evidence,
+                        _directory: guard,
+                    });
+                }
+                continue;
             }
-            continue;
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(target_error(error)),
         }
         match staged.persist_noclobber(&target) {
-            Ok(_) => {
+            Ok(installed) => {
+                let verified = FileEvidence::inspect(installed, bytes).and_then(|evidence| {
+                    if evidence.fingerprint != fingerprint {
+                        return Err(io::Error::other(
+                            "the staged sample changed before installation",
+                        ));
+                    }
+                    evidence.verify(&target)?;
+                    Ok(evidence)
+                });
+                let evidence = match verified {
+                    Ok(evidence) => evidence,
+                    Err(error) => {
+                        if let Err(cleanup) = withdraw_owned_file(&target, &fingerprint) {
+                            log::warn!("Could not withdraw the unaccepted sample copy: {cleanup}");
+                        }
+                        return Err(target_error(error));
+                    }
+                };
                 return Ok(ProjectCopy {
                     path: directory.join(&name),
                     created: true,
+                    evidence,
+                    _directory: guard,
                 });
             }
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -620,6 +682,50 @@ mod tests {
             oc_engine::wav::pcm_wav_bytes(&vec![0.1; frames * 2], rate, 2).unwrap(),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_redirected_media_parent_cannot_create_subdirectories_outside_the_project() {
+        let library = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let source = library.path().join("Kick.wav");
+        wav(&source, 0.1);
+        std::os::unix::fs::symlink(external.path(), project.path().join("media")).unwrap();
+
+        assert!(copy_into_project(&source, project.path()).is_err());
+        assert_eq!(std::fs::read_dir(external.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_provisional_sample_cannot_be_reused_and_a_changed_copy_is_preserved() {
+        let library = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let source = library.path().join("Kick.wav");
+        wav(&source, 0.1);
+        for replace in [false, true] {
+            let copy = copy_into_project(&source, project.path()).unwrap();
+            let accepted = copy.accept().unwrap();
+            assert_eq!(accepted.path(), copy.path);
+            assert!(copy_into_project(&source, project.path()).is_err());
+
+            let mut changed = std::fs::read(&copy.path).unwrap();
+            let middle = changed.len() / 2;
+            changed[middle] ^= 1;
+            if replace {
+                let external = project.path().join("new.wav");
+                std::fs::write(&external, &changed).unwrap();
+                std::fs::rename(external, &copy.path).unwrap();
+            } else {
+                std::fs::write(&copy.path, &changed).unwrap();
+            }
+            assert!(copy.accept().is_err());
+            let destination = copy.path.clone();
+            drop(copy);
+            assert_eq!(std::fs::read(&destination).unwrap(), changed);
+            std::fs::remove_file(destination).unwrap();
+        }
     }
 
     fn walk(root: &Path) -> Vec<PathBuf> {
@@ -810,30 +916,16 @@ mod tests {
     }
 
     #[test]
-    fn same_bytes_compares_content_not_only_size() {
-        let dir = tempfile::tempdir().unwrap();
-        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| dir.path().join(name));
-        let big = vec![7u8; 200 * 1024];
-        let mut changed = big.clone();
-        *changed.last_mut().unwrap() = 8;
-        std::fs::write(&a, &big).unwrap();
-        std::fs::write(&b, &big).unwrap();
-        std::fs::write(&c, &changed).unwrap();
-        std::fs::write(&d, &big[..10]).unwrap();
-        assert!(same_bytes(&a, &b));
-        assert!(!same_bytes(&a, &c));
-        assert!(!same_bytes(&a, &d));
-        assert!(!same_bytes(&a, &dir.path().join("missing")));
-    }
-
-    #[test]
     fn a_copy_reuses_identical_bytes_numbers_a_clash_and_drops_an_unkept_file() {
         let library = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let first = library.path().join("one/Snare (Tight).wav");
         let second = library.path().join("two/Snare (Tight).wav");
         wav(&first, 0.1);
-        wav(&second, 0.3);
+        let mut other_bytes = std::fs::read(&first).unwrap();
+        *other_bytes.last_mut().unwrap() ^= 1;
+        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+        std::fs::write(&second, &other_bytes).unwrap();
 
         let copy = copy_into_project(&first, project.path()).unwrap();
         let expected = project.path().join(PROJECT_DIR).join("Snare-Tight.wav");

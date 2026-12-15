@@ -64,6 +64,8 @@
 
 保存的对话有自己的锁 `ai/sessions/locks/session-<id>.lock`，参见[保存的 AI 对话](../ai-sessions.html)（英文）。
 
+导入本机采样时会占用目标媒体文件夹，直到工程接纳副本或导入撤回副本。**另存为**收集媒体时使用同一套文件夹占用规则。导入失败时，会在删除新副本前检查文件标识和内容。参见[本机文件](samples.md#samples-on-this-computer)。
+
 ## 编辑历史 {#edit-history}
 
 `<config>/history/<path key>/` 保存一个工程的编辑历史。

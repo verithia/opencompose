@@ -105,6 +105,12 @@ move anything there.
 A saved conversation has its own lock, `ai/sessions/locks/session-<id>.lock`.
 See [Saved AI conversations](ai-sessions.md).
 
+A local sample import reserves its destination media directory until the
+document accepts the copy or the import withdraws it. Save As uses the same
+directory reservation when collecting media. A failed import checks the
+file identity and bytes before removing its new copy. See
+[Local files](samples.md#samples-on-this-computer).
+
 ## Edit history
 
 `<config>/history/<path key>/` holds one project's edit history.

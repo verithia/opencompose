@@ -183,7 +183,8 @@ pub(crate) fn stage_clips_with_expectation(
 // A fork can retain the same open file description until exec. Closing
 // our descriptor alone would then keep the next nonblocking save out.
 // Keep each reservation through rollback, including partial staging.
-struct ResourceLocks {
+#[derive(Debug)]
+pub(crate) struct ResourceLocks {
     files: Vec<std::fs::File>,
 }
 
@@ -195,6 +196,46 @@ impl Drop for ResourceLocks {
                 log::warn!("Could not release the staged media lock: {error}");
             }
         }
+    }
+}
+
+impl ResourceLocks {
+    fn acquire(
+        account: &Path,
+        keys: impl IntoIterator<Item = String>,
+        mode: crate::private_fs::LockMode,
+    ) -> Result<Self, String> {
+        let directory = crate::process_lock::ProcessLock::shared_directory(account);
+        if directory
+            .symlink_metadata()
+            .is_ok_and(|entry| !entry.is_dir())
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
+        }
+        crate::private_fs::ensure_dir(&directory).map_err(|error| error.to_string())?;
+        let mut locks = Self { files: Vec::new() };
+        for key in keys {
+            // A separate file description also excludes another operation in
+            // this process while a provisional resource can be withdrawn.
+            let file = crate::private_fs::lock(
+                &directory.join(format!("resources-{key}.lock")),
+                mode,
+                crate::private_fs::LockWait::NoWait,
+            )
+            .map_err(|error| error.to_string())?;
+            locks.files.push(file);
+        }
+        Ok(locks)
+    }
+
+    pub(crate) fn reserve_sample_directory(directory: &Path) -> Result<Self, String> {
+        let account =
+            crate::process_lock::ProcessLock::account_data().map_err(|error| error.to_string())?;
+        Self::acquire(
+            &account,
+            [crate::project_data::path_key(directory)],
+            crate::private_fs::LockMode::Exclusive,
+        )
     }
 }
 
@@ -271,17 +312,6 @@ fn stage_text_in(
         .map_err(|e| e.to_string())?
         .as_nanos();
     let temporary = parent.join(format!(".ocp-save-{}-{stamp}.tmp", std::process::id()));
-    // Project locks are reentrant within one process. A separate description
-    // protects all names in this directory from adopting uncommitted media.
-    // A clip save can already own the document lock, so never wait here.
-    use crate::private_fs::{LockMode, LockWait};
-    let locks = crate::process_lock::ProcessLock::shared_directory(account);
-    if locks.symlink_metadata().is_ok_and(|entry| !entry.is_dir()) {
-        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
-    }
-    crate::private_fs::ensure_dir(&locks).map_err(|e| e.to_string())?;
-    // A nested project can refer to the same sample through a shorter
-    // relative path. Reserve each directory that receives media as well.
     let mut directories =
         std::collections::BTreeSet::from([crate::project_data::path_key(destination)]);
     for path in collection.files.keys() {
@@ -290,22 +320,11 @@ fn stage_text_in(
         }
     }
     let mode = if collection.files.is_empty() {
-        LockMode::Shared
+        crate::private_fs::LockMode::Shared
     } else {
-        LockMode::Exclusive
+        crate::private_fs::LockMode::Exclusive
     };
-    let mut resource_locks = ResourceLocks {
-        files: Vec::with_capacity(directories.len()),
-    };
-    for key in directories {
-        let guard = crate::private_fs::lock(
-            &locks.join(format!("resources-{key}.lock")),
-            mode,
-            LockWait::NoWait,
-        )
-        .map_err(|e| e.to_string())?;
-        resource_locks.files.push(guard);
-    }
+    let resource_locks = ResourceLocks::acquire(account, directories, mode)?;
     let collected = publish_collection(collection, destination, new)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)

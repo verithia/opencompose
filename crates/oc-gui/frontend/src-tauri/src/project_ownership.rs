@@ -130,8 +130,8 @@ impl FileFingerprint {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct FileStamp {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
     identity: FileIdentity,
     length: u64,
     modified: std::time::SystemTime,
@@ -139,7 +139,7 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn read(file: &File) -> io::Result<Self> {
+    pub(crate) fn read(file: &File) -> io::Result<Self> {
         let identity = identity_of(file)?
             .ok_or_else(|| io::Error::other("cannot verify the project file identity"))?;
         let metadata = file.metadata()?;
@@ -185,6 +185,7 @@ impl FileStamp {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct FileEvidence {
     stamp: FileStamp,
     pub(crate) fingerprint: FileFingerprint,
@@ -326,7 +327,7 @@ fn restore_parked_file(parked: tempfile::TempPath, path: &Path) -> io::Result<()
     Ok(())
 }
 
-fn withdraw_owned_file(path: &Path, expected: &FileFingerprint) -> io::Result<()> {
+pub(crate) fn withdraw_owned_file(path: &Path, expected: &FileFingerprint) -> io::Result<()> {
     let mut file = match open_regular_no_follow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -392,7 +393,7 @@ impl FileEvidence {
     /// Recheck both the held inode and the current path. The initial hash
     /// describes bytes read under the same change stamp, so publication only
     /// requires a metadata check.
-    fn verify(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn verify(&self, path: &Path) -> io::Result<()> {
         let current = open_regular_no_follow(path)?;
         if FileStamp::read(&current)? != self.stamp || FileStamp::read(&self.file)? != self.stamp {
             return Err(io::Error::other(
