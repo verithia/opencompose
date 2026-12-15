@@ -2029,16 +2029,26 @@ pub(crate) fn apply_plugin_state_value(
         if fixture {
             None
         } else {
-            Some(
-                oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format)
-                    .map_err(|error| error.to_string())?,
-            )
+            match oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format) {
+                Ok(info) => Some(info),
+                Err(
+                    oc_host::PluginResolveError::NotFound { .. }
+                    | oc_host::PluginResolveError::Unavailable { .. },
+                ) => None,
+                Err(error) => return Err(error.to_string()),
+            }
         }
     } else {
         None
     };
     let identity = resolved.as_ref().map_or_else(
-        || oc_host::plugin_state_identity(&plan.plugin_id, plan.format),
+        || {
+            if plan.format == oc_host::PluginFormat::Vst3 {
+                plan.plugin_id.trim().to_owned()
+            } else {
+                oc_host::plugin_state_identity(&plan.plugin_id, plan.format)
+            }
+        },
         oc_host::persisted_plugin_selector,
     );
     let context = resolved.as_ref().map_or_else(
