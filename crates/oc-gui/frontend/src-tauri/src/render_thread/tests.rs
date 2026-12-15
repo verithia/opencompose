@@ -1761,7 +1761,6 @@ fn late_short_loops_restore_pedalled_notes_in_authored_and_performance_lanes() {
         r#"@project
   tempo: 120
 @preset p | source: builtin, plugin: "builtin.open_synth"
-  params: {amp.release: 0.02s, amp.sustain: 0.9}
 @clip c
   - keys | preset: p
     @0 cc64 127
