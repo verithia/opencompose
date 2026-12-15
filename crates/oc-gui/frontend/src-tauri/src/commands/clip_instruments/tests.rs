@@ -166,7 +166,7 @@ fn unavailable_instrument_never_publishes_a_clone_or_a_preset() {
 }
 
 #[test]
-fn catalog_omits_effects_missing_files_and_ambiguous_plugin_ids() {
+fn catalog_omits_effects_missing_paths_and_ambiguous_plugin_ids() {
     let dir = tempfile::tempdir().unwrap();
     let entry = PluginInfo {
         id: "one".into(),
@@ -205,4 +205,33 @@ fn catalog_omits_effects_missing_files_and_ambiguous_plugin_ids() {
     let choices = plugins(&entries);
     assert_eq!(choices.len(), 1);
     assert_eq!(choices[0].id, "two");
+}
+
+#[test]
+fn unavailable_and_incomplete_plugin_inventory_have_distinct_statuses() {
+    let (plugins, stamp, status) = plugin_section(None);
+    assert!(plugins.is_empty());
+    assert_eq!(stamp, None);
+    assert_eq!(status, PluginInventoryStatus::Unavailable);
+
+    let snapshot = oc_host::InventorySnapshot {
+        generation: 42,
+        roots: vec![oc_host::RootInventory {
+            path: "/unavailable".into(),
+            origin: oc_host::FolderOrigin::User,
+            access: oc_host::RootAccess::Incomplete,
+            stale: true,
+            failures: vec![],
+            bundles: vec![],
+        }],
+        plugins: vec![],
+    };
+    let (_, stamp, status) = plugin_section(Some(&snapshot));
+    assert_eq!(stamp, Some(42));
+    assert_eq!(status, PluginInventoryStatus::Incomplete);
+    assert!(check_inventory_stamp(Some(42), stamp).is_ok());
+    assert_eq!(
+        check_inventory_stamp(Some(41), stamp).unwrap_err().code,
+        "clip.instrument_source_stale"
+    );
 }

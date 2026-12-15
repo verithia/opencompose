@@ -37,7 +37,10 @@ const catalog = {
     { format: "Vst3", id: "keys-b", name: "Bright", vendor: "Studio" },
   ],
   programs: [{ program: 1, name: "Verified piano" }],
+  inventory_stamp: 42,
+  plugin_inventory: "ready",
 };
+let inventory: typeof catalog | { plugins: []; programs: typeof catalog.programs; inventory_stamp: null; plugin_inventory: "unavailable" };
 const requests = () => invokeMock.mock.calls.filter(([command]) => command === "clip_add_instrument").map(([, a]) => a.request);
 const addButton = () => screen.getByRole("button", { name: "Add instrument" });
 const combo = () => screen.getByRole("combobox", { name: "Instrument Preset" });
@@ -55,10 +58,11 @@ beforeEach(async () => {
   });
   i18n.setLocale("en");
   add = async () => fixture(11, true);
+  inventory = catalog;
   invokeMock.mockReset();
   invokeMock.mockImplementation(async command => {
     if (command === "get_project") return fixture();
-    if (command === "clip_instrument_sources") return catalog;
+    if (command === "clip_instrument_sources") return inventory;
     if (command === "clip_add_instrument") return add();
     if (command === "get_undo_state") return { can_undo: true, can_redo: false };
     return undefined;
@@ -116,6 +120,38 @@ it("keeps duplicate names distinct and allows retry without reordering after fai
   fireEvent.click(addButton());
   find("bright");
   await waitFor(() => expect(within(screen.getByRole("listbox")).getAllByRole("option")[0]).toHaveTextContent("keys-b"));
+});
+
+it("keeps built-in instruments selectable when plugin discovery is unavailable", async () => {
+  inventory = { plugins: [], programs: catalog.programs, inventory_stamp: null, plugin_inventory: "unavailable" };
+  render(() => <ClipEditor />);
+  fireEvent.click(addButton());
+  expect(await screen.findByText("Scan for plugins to see installed instruments.")).toHaveAttribute("role", "status");
+  expect(screen.queryByRole("option", { name: /Bright/ })).toBeNull();
+  fireEvent.click(screen.getByRole("option", { name: /OpenSynth/ }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests()[0].source).toEqual({ kind: "synth" });
+});
+
+it("refreshes a refused plugin choice in place and submits the refreshed inventory stamp", async () => {
+  render(() => <ClipEditor />);
+  fireEvent.click(addButton());
+  find("studio bright");
+  const choice = await screen.findByRole("option", { name: /keys-b/ });
+  fireEvent.pointerMove(choice);
+  add = async () => {
+    inventory = { ...catalog, inventory_stamp: 43 };
+    throw { code: "clip.instrument_source_stale" };
+  };
+  fireEvent.click(choice);
+  expect(await screen.findByRole("alert")).toHaveTextContent("The plugin list changed.");
+  await waitFor(() => expect(combo()).toHaveFocus());
+  expect(combo()).toHaveValue("studio bright");
+  expect(screen.getByRole("option", { name: /keys-b/ })).toHaveAttribute("aria-selected", "true");
+  add = async () => fixture(11, true);
+  key("Enter");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests().map(request => request.source.inventory_stamp)).toEqual([42, 43]);
 });
 
 it.each([

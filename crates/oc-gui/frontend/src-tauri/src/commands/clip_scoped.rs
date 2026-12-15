@@ -209,6 +209,20 @@ pub(super) async fn edit(
     + Send
     + 'static,
 ) -> Result<ProjectSnapshot, Issue> {
+    edit_if(state, base, id, scope, label, apply, || Ok(())).await
+}
+
+pub(super) async fn edit_if(
+    state: &AppState,
+    base: Base,
+    id: PlacementId,
+    scope: Scope,
+    label: &'static str,
+    apply: impl FnOnce(&mut Project, ClipId, &mut Ids, Option<&Path>) -> Result<(), Issue>
+    + Send
+    + 'static,
+    check_dependencies: impl FnOnce() -> Result<(), Issue>,
+) -> Result<ProjectSnapshot, Issue> {
     let (project, source, root) = {
         let inner = state.lock_inner();
         base.check(&inner)?;
@@ -225,5 +239,8 @@ pub(super) async fn edit(
     })
     .await
     .map_err(publication)??;
-    base.publish(&mut state.lock_inner(), next, label)
+    let mut inner = state.lock_inner();
+    base.check(&inner)?;
+    check_dependencies()?;
+    base.publish(&mut inner, next, label)
 }
