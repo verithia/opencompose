@@ -65,6 +65,12 @@ struct Window {
 }
 
 impl Window {
+    fn reaches(&self, frame: u64) -> bool {
+        frame
+            .checked_sub(self.start)
+            .is_some_and(|offset| offset <= (self.samples.len() / 2) as u64)
+    }
+
     fn get(&self, range: &Range<u64>) -> Option<&[f32]> {
         let index = |time: u64| {
             usize::try_from(time.checked_sub(self.start)?)
@@ -80,6 +86,7 @@ struct ReadWindow {
     source: Arc<ClipLane>,
     start: u64,
     frames: usize,
+    required: usize,
 }
 
 struct Batch {
@@ -130,23 +137,43 @@ impl Reader {
                         }
                         let mut samples = vec![0.; window.frames * 2];
                         let result = (|| {
-                            // Reuse placement math, limiting the work between
-                            // cancellation checks even within one placement.
-                            for (index, chunk) in samples.chunks_mut(READ_FRAMES * 2).enumerate() {
-                                if superseded() {
-                                    return Ok(None);
+                            let (required, extra) = samples.split_at_mut(window.required * 2);
+                            let next = window.start + window.required as u64;
+                            for (needed, start, samples) in
+                                [(true, window.start, required), (false, next, extra)]
+                            {
+                                for (index, chunk) in
+                                    samples.chunks_mut(READ_FRAMES * 2).enumerate()
+                                {
+                                    if superseded() {
+                                        return Ok(None);
+                                    }
+                                    let start = start + (index * READ_FRAMES) as u64;
+                                    if let Err(error) = mix(window, start, chunk) {
+                                        // A later block can request the unread
+                                        // extent and receive its read error.
+                                        return if needed {
+                                            Err(error)
+                                        } else {
+                                            Ok(Some(window.required))
+                                        };
+                                    }
                                 }
-                                let start = window.start + (index * READ_FRAMES) as u64;
-                                mix(window, start, chunk)?;
                             }
-                            Ok(Some(Window {
-                                start: window.start,
-                                samples,
-                            }))
+                            Ok(Some(window.frames))
                         })();
                         match result {
                             Ok(None) => break,
-                            Ok(Some(prepared)) => results.push((window.index, Ok(prepared))),
+                            Ok(Some(frames)) => {
+                                samples.truncate(frames * 2);
+                                results.push((
+                                    window.index,
+                                    Ok(Window {
+                                        start: window.start,
+                                        samples,
+                                    }),
+                                ));
+                            }
                             Err(error) => results.push((window.index, Err(error))),
                         }
                     }
@@ -173,6 +200,7 @@ impl Reader {
 pub(super) struct PlaybackWindows {
     spooled: Vec<usize>,
     reader: Option<Reader>,
+    prepared_through: Option<u64>,
 }
 
 impl PlaybackWindows {
@@ -227,6 +255,7 @@ impl PlaybackWindows {
         let mut available = WINDOW_BYTES / FRAME_BYTES;
         let mut missing = Vec::new();
         let mut required = 0usize;
+        let mut sequential = self.prepared_through == Some(block.start);
         for &index in &self.spooled {
             let slot = &mut lanes[index];
             let range = slot.overlap(&block);
@@ -234,16 +263,21 @@ impl PlaybackWindows {
                 && let Some(window) = &slot.window
                 && window.get(&range).is_some()
             {
-                available -= window.samples.len() / 2;
+                available -= window.samples.capacity() / 2;
             } else {
-                slot.window = None;
                 if !range.is_empty() {
+                    sequential &= slot
+                        .window
+                        .as_ref()
+                        .is_some_and(|window| window.reaches(range.start));
                     missing.push(index);
                     required = required.saturating_add((range.end - range.start) as usize);
                 }
+                slot.window = None;
             }
         }
         if missing.is_empty() {
+            self.prepared_through = Some(block.end);
             return Ok(true);
         }
         if self.reader.as_ref().is_some_and(|r| r.pending.is_some()) {
@@ -281,7 +315,9 @@ impl PlaybackWindows {
                 total.saturating_add((range.end - range.start) as usize)
             })
         };
-        let span = if footprint(MAX_FRAMES) <= available {
+        let span = if !sequential {
+            frames
+        } else if footprint(MAX_FRAMES) <= available {
             MAX_FRAMES
         } else {
             let mut low = frames;
@@ -302,11 +338,13 @@ impl PlaybackWindows {
             .map(|index| {
                 let slot = &lanes[index];
                 let range = slot.overlap(&demand);
+                let overlap = slot.overlap(&block);
                 ReadWindow {
                     index,
                     source: slot.lane.clone(),
                     start: range.start,
                     frames: (range.end - range.start) as usize,
+                    required: (overlap.end - overlap.start) as usize,
                 }
             })
             .collect();
@@ -405,8 +443,12 @@ mod tests {
     }
 
     fn wait(lanes: &mut ClipLanes, start: u64) -> Result<(), String> {
+        wait_for(lanes, start..start + 4096)
+    }
+
+    fn wait_for(lanes: &mut ClipLanes, block: Range<u64>) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !lanes.ready_for(start, start + 4096)? {
+        while !lanes.ready_for(block.start, block.end)? {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
@@ -464,6 +506,51 @@ mod tests {
         lanes.mix_prepared(31999, &mut prepared).unwrap();
         assert_eq!(direct, prepared);
         assert!(lanes.ready_for(0, MAX_FRAMES as u64 + 1).is_err());
+    }
+
+    #[test]
+    fn fresh_and_discontinuous_demands_read_only_the_current_block() {
+        let (mut lanes, _) = spooled();
+        let (call, calls) = mpsc::channel();
+        lanes.windows.reader = Some(
+            Reader::spawn_with(move |window, start, samples| {
+                call.send((start, samples.len() / 2)).unwrap();
+                window.source.mix_into(start, samples)
+            })
+            .unwrap(),
+        );
+        wait_for(&mut lanes, 0..1024).unwrap();
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [(0, 1024)]);
+        wait(&mut lanes, 1024).unwrap();
+        let sequential: usize = calls.try_iter().map(|(_, frames)| frames).sum();
+        assert_eq!(sequential, MAX_FRAMES);
+        wait_for(&mut lanes, 32_000..33_024).unwrap();
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [(32_000, 1024)]);
+    }
+
+    #[test]
+    fn lookahead_failure_leaves_the_demanded_pcm_playable() {
+        let (mut lanes, _) = spooled();
+        lanes.windows.reader = Some(
+            Reader::spawn_with(|window, start, samples| {
+                if start >= 8192 {
+                    return Err("Cannot read this spool extent".into());
+                }
+                window.source.mix_into(start, samples)
+            })
+            .unwrap(),
+        );
+        wait(&mut lanes, 0).unwrap();
+        wait(&mut lanes, 4096).unwrap();
+        let mut reference = [vec![0.; 8192]];
+        let mut prepared = reference.clone();
+        lanes.mix_into(4096, &mut reference).unwrap();
+        lanes.mix_prepared(4096, &mut prepared).unwrap();
+        assert_eq!(reference, prepared);
+        assert_eq!(
+            wait(&mut lanes, 8192).unwrap_err(),
+            "Cannot read this spool extent"
+        );
     }
 
     #[test]
