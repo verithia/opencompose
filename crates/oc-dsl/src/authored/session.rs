@@ -330,7 +330,12 @@ impl Project {
                 }
             }
         }
-        Ok(ids.0.into_iter().max().unwrap_or_default())
+        Ok(ids
+            .0
+            .into_iter()
+            .max()
+            .unwrap_or_default()
+            .max(self.identity_high_water))
     }
 }
 

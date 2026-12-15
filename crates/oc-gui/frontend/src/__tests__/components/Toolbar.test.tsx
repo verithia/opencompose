@@ -724,6 +724,22 @@ describe("authored transport clock", () => {
     ]);
   });
 
+  it("keeps a surviving placement selected when a source rewrite reorders the row", async () => {
+    await open();
+    store.setSelectedPlacementId(11);
+    const reordered = clips(8);
+    reordered.dsl_source += "\n// reordered";
+    reordered.authored.project.tracks[0].placements.reverse();
+    expect(store.applyExternalSnapshot(reordered)).toBe(true);
+    expect(store.selectedPlacementId()).toBe(11);
+
+    const removed = clips(9);
+    removed.dsl_source += "\n// removed";
+    removed.authored.project.tracks[0].placements.pop();
+    expect(store.applyExternalSnapshot(removed)).toBe(true);
+    expect(store.selectedPlacementId()).toBe(null);
+  });
+
   it("shows the effective mapped values and explains why they must be changed in source", async () => {
     const snap = clips();
     const position = { bar: 1, beat: 1, subdivision: 0 };

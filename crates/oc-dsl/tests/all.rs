@@ -86,3 +86,6 @@ mod routing_resolution;
 
 #[path = "suite/validate_authored.rs"]
 mod validate_authored;
+
+#[path = "suite/source_identity.rs"]
+mod source_identity;

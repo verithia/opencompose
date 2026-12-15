@@ -12,6 +12,7 @@ import { resetPeaks } from "./audioPeaks";
 import { log } from "./log";
 import { invalidatePluginPanelCache } from "./pluginParamsCache";
 import { clipRows } from "../utils/clipRows";
+import { outputs, portKey, type Score } from "../utils/clipMusic";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
@@ -467,20 +468,30 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
       setSelectedPresetName(null);
     }
-    // A source reparse can assign a deleted placement's ID to another use.
-    // A typed placement edit preserves identities even when it rewrites the source.
+    // A surviving placement ID identifies the same use after a source rewrite.
     const placement = selectedPlacementId();
     const tracks = snap.authored?.project.tracks ?? [];
     const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
     if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
       setSelectedClipPart(undefined);
       setSelectedPlacementId(firstPlacement);
-    } else if (origin !== "placementEdit" && origin !== "clipClock" && snap.dsl_source !== dslSource()) {
-      setSelectedClipPart(undefined);
-      setSelectedPlacementId(null);
     } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
       setSelectedClipPart(undefined);
-      setSelectedPlacementId(firstPlacement);
+      setSelectedPlacementId(null);
+    } else if (!origin && snap.authored && snap.dsl_source !== dslSource()) {
+      const pick = selectedClipPart();
+      if (pick) {
+        const rows = clipRows(snap.authored.project, projectClock(snap.project.properties));
+        const use = rows.flatMap(row => row.placements).find(use => use.id === pick.placement);
+        const score = use?.kind === "notes" && use.clipId === pick.clip ? use.data as Score : undefined;
+        const part = score?.instruments.find(part => part.id === pick.part);
+        if (!score || !part || (pick.output !== undefined &&
+          !outputs(score, part).some(output => portKey(output.selector) === pick.output))) {
+          setSelectedClipPart(undefined);
+        } else if (part.name !== pick.name) {
+          setSelectedClipPart({ ...pick, name: part.name });
+        }
+      }
     }
     if (replacing || snap.file_path !== filePath()) resetPeaks();
     setAuthored(snap.authored);

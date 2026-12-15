@@ -1,7 +1,6 @@
 //! A clip workspace owns its source and identities. Only a checked, disposable
 //! playback projection reaches the engine. History stores the typed document
 //! alongside the exact source because parsing fresh text assigns fresh IDs.
-mod identities;
 use super::{AppStateInner, UndoEdit, UndoEntry, UndoStack, fresh_entry_id};
 use oc_dsl::{
     ast,
@@ -222,8 +221,17 @@ impl Candidate {
     }
 
     pub(crate) fn parse_edit(source: String, previous: &authored::Project) -> Result<Self, Issue> {
+        Self::parse_edit_with_anchor(source, previous, None)
+    }
+
+    pub(crate) fn parse_edit_with_anchor(
+        source: String,
+        previous: &authored::Project,
+        anchor: Option<authored::IdentityAnchor>,
+    ) -> Result<Self, Issue> {
         let (parsed, warnings) = Self::read(&source)?;
-        let project = identities::reconcile(previous, &parsed).unwrap_or(parsed);
+        let project = authored::reconcile_identity_with_anchor(previous, &parsed, anchor)
+            .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
         Ok(Self::prepare(project, source, warnings))
     }
 
@@ -249,7 +257,10 @@ impl Candidate {
         Ok(Self::prepare(project, source, warnings))
     }
 
-    fn prepare(project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
+    fn prepare(mut project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
+        if let Ok(high_water) = project.checked_last_id() {
+            project.identity_high_water = high_water;
+        }
         let (score, playback_gap) = match project.lower() {
             Ok(score) => (score, None),
             Err(error) => {
@@ -570,6 +581,11 @@ impl AppStateInner {
             next.document = current.clone();
             next.score = self.project.clone();
         }
+        next.document.project.identity_high_water = next
+            .document
+            .project
+            .identity_high_water
+            .max(current.project.identity_high_water);
         let before = match &self.transaction {
             Some(batch) => (
                 batch.authored.as_ref().ok_or("Workspace changed")?,
@@ -627,6 +643,11 @@ impl AppStateInner {
     }
 
     pub(super) fn install_clip(&mut self, next: Candidate) {
+        let high_water = self
+            .authored
+            .as_ref()
+            .map_or(0, |previous| previous.project.identity_high_water)
+            .max(next.document.project.identity_high_water);
         // An inverse proposal and an undo can both return to the base. Preserve
         // its identities and leave earlier provisional steps available to undo.
         if let Some(batch) = &mut self.transaction
@@ -638,6 +659,9 @@ impl AppStateInner {
         } else {
             self.authored = Some(next.document);
             self.project = next.score;
+        }
+        if let Some(document) = &mut self.authored {
+            document.project.identity_high_water = high_water;
         }
         self.dsl_source = next.source;
         self.resync_after_history();

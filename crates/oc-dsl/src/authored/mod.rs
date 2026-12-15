@@ -57,6 +57,9 @@ macro_rules! project_fields {
             $(pub $field:$ty,)+
             #[serde(skip_serializing_if="LengthSpellings::is_empty")]
             pub length_spellings:LengthSpellings,
+            /// Largest identity allocated on this editor lineage, including retired objects.
+            #[serde(skip_serializing_if="identity::is_zero")]
+            pub identity_high_water: u64,
         }
 
         // Spellings preserve bounded syntax. The exact numeric fields carry
@@ -69,9 +72,9 @@ macro_rules! project_fields {
             fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error>{
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
-                struct Wire { $($field:$ty,)+ #[serde(default)] length_spellings:LengthSpellings, }
+                struct Wire { $($field:$ty,)+ #[serde(default)] length_spellings:LengthSpellings, #[serde(default)] identity_high_water:u64, }
                 let wire=Wire::deserialize(d)?;
-                let project=Project { $($field:wire.$field,)+ length_spellings:wire.length_spellings, };
+                let project=Project { $($field:wire.$field,)+ length_spellings:wire.length_spellings, identity_high_water:wire.identity_high_water, };
                 project.check_session().map_err(serde::de::Error::custom)?;
                 Ok(project)
             }
@@ -725,6 +728,11 @@ pub enum LinkSource {
 mod rename;
 pub use rename::RenameError;
 
+mod identity;
+pub use identity::{
+    IdentityAnchor, IdentityError, reconcile as reconcile_identity,
+    reconcile_with_anchor as reconcile_identity_with_anchor,
+};
 mod session;
 
 impl DeviceKind {
