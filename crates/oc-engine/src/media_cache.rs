@@ -971,6 +971,13 @@ fn platform_cache_dir() -> Option<PathBuf> {
 
 static SHARED: OnceLock<MediaCache> = OnceLock::new();
 
+/// Look up an entry already indexed by this process for the current media key.
+/// Passage reads can use its PCM without opening or populating the disk cache.
+pub(crate) fn ready_decoded(path: &Path) -> Option<Arc<MediaEntry>> {
+    let cache = SHARED.get()?;
+    cache.memory_hit(&media_key(path).ok()?)
+}
+
 /// Process-wide cache used by the render path and the GUI peaks command.
 pub fn shared() -> &'static MediaCache {
     SHARED.get_or_init(MediaCache::from_env)

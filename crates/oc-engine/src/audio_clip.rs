@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use oc_dsl::ast::{AudioClip, AudioFadeBezier, AudioFadeCurves, Project};
 use symphonia::core::audio::{Channels, SampleBuffer};
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::{CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
@@ -32,6 +32,10 @@ impl DecodedAudio {
 
 /// Matches the existing audio-region media bound.
 pub(crate) const MAX_CLIP_SECONDS: u64 = 30 * 60;
+/// Maximum duration of a source passage or an inline audition.
+pub const AUDITION_MAX_SECONDS: f64 = 30.0;
+const MAX_PASSAGE_FRAMES: usize =
+    AUDITION_MAX_SECONDS as usize * crate::encode::MAX_SAMPLE_RATE as usize;
 
 /// Decode any symphonia-supported container to interleaved stereo at its native rate.
 pub fn decode(path: &Path) -> Result<DecodedAudio, String> {
@@ -51,11 +55,11 @@ pub(crate) fn decode_packets(
     path: &Path,
     mut emit: impl FnMut(&[f32]) -> Result<(), ClipPreparationError>,
 ) -> Result<u32, ClipPreparationError> {
-    let (sample_rate, _) = decode_until(path, |block, _, _| {
+    let progress = decode_until(path, |block, _, _| {
         emit(block)?;
         Ok(true)
     })?;
-    Ok(sample_rate)
+    Ok(progress.sample_rate)
 }
 
 /// A decoded window of an audio clip.
@@ -63,8 +67,89 @@ pub struct DecodedPassage {
     pub audio: DecodedAudio,
     pub first_frame: usize,
     pub requested_frames: usize,
-    /// The exact source frame count, when decoding reached the end.
+    /// Source length when available. The packet-only readers report it on EOF.
     pub source_frames: Option<usize>,
+}
+
+/// Read a raw source window for audition. Reuse qualified PCM that playback or
+/// waveform preparation already indexed. A cold source needs only its passage.
+pub fn read_source_passage(
+    path: &Path,
+    start: f64,
+    duration: f64,
+) -> Result<DecodedPassage, String> {
+    if !start.is_finite()
+        || start < 0.0
+        || !duration.is_finite()
+        || duration <= 0.0
+        || duration > AUDITION_MAX_SECONDS
+    {
+        return Err(format!(
+            "Source audition needs a nonnegative start and a duration greater than 0 and at most {AUDITION_MAX_SECONDS} seconds"
+        ));
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        && let Ok(mut reader) = crate::wav::open_reader(path)
+        && matches!(reader.spec().channels, 1 | 2)
+        && reader.spec().sample_rate > 0
+    {
+        return read_known_source_passage(
+            path,
+            start,
+            duration,
+            reader.spec().sample_rate,
+            reader.duration() as usize,
+            |frames| crate::wav::read_stereo_window(&mut reader, frames),
+        );
+    }
+    if let Some(media) = crate::media_cache::ready_decoded(path) {
+        return read_known_source_passage(
+            path,
+            start,
+            duration,
+            media.sample_rate(),
+            media.frames(),
+            |frames| media.read_window(frames),
+        );
+    }
+    let (mut passage, progress) = decode_selected_passage(path, start, duration, 0)?;
+    passage.source_frames = passage.source_frames.or(progress.declared_frames);
+    Ok(passage)
+}
+
+fn read_known_source_passage(
+    path: &Path,
+    start: f64,
+    duration: f64,
+    sample_rate: u32,
+    source_frames: usize,
+    read: impl FnOnce(std::ops::Range<usize>) -> Result<Vec<f32>, String>,
+) -> Result<DecodedPassage, String> {
+    let rate = f64::from(sample_rate);
+    let first_frame = (start * rate).round() as usize;
+    if first_frame >= source_frames {
+        return Err("Source audition starts at or beyond the end of the file".into());
+    }
+    let requested_frames = ((duration * rate).round() as usize).max(1);
+    let count = requested_frames.min(source_frames - first_frame);
+    if count > MAX_PASSAGE_FRAMES {
+        return Err("Audio passage exceeds the sample budget".into());
+    }
+    let samples = read(first_frame..first_frame + count)?;
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(format!("{}: non-finite sample", path.display()));
+    }
+    Ok(DecodedPassage {
+        audio: DecodedAudio {
+            sample_rate,
+            samples: Arc::new(samples),
+        },
+        first_frame,
+        requested_frames,
+        source_frames: Some(source_frames),
+    })
 }
 
 /// Decode in packet order so codec delay and gapless trimming match a full
@@ -80,19 +165,33 @@ pub fn decode_passage_with_lead(
     duration: f64,
     lead_frames: usize,
 ) -> Result<DecodedPassage, String> {
-    if !((0.0..MAX_CLIP_SECONDS as f64).contains(&start) && 0.0 < duration && duration <= 30.0) {
-        return Err("Audio passage needs a start before 30 minutes and a duration greater than 0 and at most 30 seconds".into());
+    decode_selected_passage(path, start, duration, lead_frames).map(|(passage, _)| passage)
+}
+
+fn decode_selected_passage(
+    path: &Path,
+    start: f64,
+    duration: f64,
+    lead_frames: usize,
+) -> Result<(DecodedPassage, PacketDecode), String> {
+    if !((0.0..MAX_CLIP_SECONDS as f64).contains(&start)
+        && 0.0 < duration
+        && duration <= AUDITION_MAX_SECONDS)
+    {
+        return Err(format!(
+            "Audio passage needs a start before 30 minutes and a duration greater than 0 and at most {AUDITION_MAX_SECONDS} seconds"
+        ));
     }
     let mut samples = Vec::new();
     let mut selection = None;
-    let (sample_rate, source_frames) = decode_until(path, |block, rate, offset| {
+    let progress = decode_until(path, |block, rate, offset| {
         let (first_rate, first, count, lead) = *selection.get_or_insert_with(|| {
             let first = (start * f64::from(rate)).round() as usize;
             let count = ((duration * f64::from(rate)).round() as usize).max(1);
             let from = first.saturating_sub(lead_frames);
             (rate, from, count, first - from)
         });
-        if rate != first_rate || count > 30 * 192_000 {
+        if rate != first_rate || count > MAX_PASSAGE_FRAMES {
             return Err("Audio passage changes sample rate or exceeds the sample budget".into());
         }
         let end = first + lead + count;
@@ -108,15 +207,18 @@ pub fn decode_passage_with_lead(
     if samples.is_empty() {
         return Err("Audio passage starts at or beyond the end of the file".into());
     }
-    Ok(DecodedPassage {
-        audio: DecodedAudio {
-            sample_rate,
-            samples: Arc::new(samples),
+    Ok((
+        DecodedPassage {
+            audio: DecodedAudio {
+                sample_rate: progress.sample_rate,
+                samples: Arc::new(samples),
+            },
+            first_frame,
+            requested_frames: count + lead,
+            source_frames: progress.reached_eof.then_some(progress.decoded_frames),
         },
-        first_frame,
-        requested_frames: count + lead,
-        source_frames,
-    })
+        progress,
+    ))
 }
 
 /// The length a file's header declares, read without decoding a packet.
@@ -143,11 +245,18 @@ pub fn probe_seconds(path: &Path) -> Option<f64> {
     (frames > 0).then(|| frames as f64 / f64::from(rate))
 }
 
+struct PacketDecode {
+    sample_rate: u32,
+    decoded_frames: usize,
+    reached_eof: bool,
+    declared_frames: Option<usize>,
+}
+
 /// The packet callback returns whether more PCM is needed.
 fn decode_until(
     path: &Path,
     mut emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
-) -> Result<(u32, Option<usize>), ClipPreparationError> {
+) -> Result<PacketDecode, ClipPreparationError> {
     let file = std::fs::File::open(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             format!("file not found: {}", path.display())
@@ -184,13 +293,13 @@ fn decode_until(
     let mut sample_rate = codec_params.sample_rate.unwrap_or(0);
     let mut stereo = Vec::new();
     let mut frames = 0_u64;
-    loop {
+    let reached_eof = loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(SymphoniaError::IoError(error))
                 if error.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                break;
+                break true;
             }
             Err(error) => return Err(format!("read error: {error}").into()),
         };
@@ -220,13 +329,36 @@ fn decode_until(
             return Err(format!("clip exceeds the {MAX_CLIP_SECONDS}s decode bound").into());
         }
         if !emit(&stereo, sample_rate, offset as usize)? {
-            return Ok((sample_rate, None));
+            break false;
         }
-    }
+    };
     if frames == 0 || sample_rate == 0 {
         return Err("decoded no audio frames".into());
     }
-    Ok((sample_rate, Some(frames as usize)))
+    // The MPEG reader can estimate a length from bitrate. Require gapless
+    // metadata before using its count, and accept only counts in PCM frames.
+    let mpeg = matches!(
+        codec_params.codec,
+        CODEC_TYPE_MP1 | CODEC_TYPE_MP2 | CODEC_TYPE_MP3
+    );
+    let declared_frames = codec_params
+        .n_frames
+        .filter(|declared| {
+            !reached_eof
+                && *declared >= frames
+                && codec_params.sample_rate == Some(sample_rate)
+                && codec_params
+                    .time_base
+                    .is_some_and(|base| base.numer == 1 && base.denom == sample_rate)
+                && (!mpeg || (codec_params.delay.is_some() && codec_params.padding.is_some()))
+        })
+        .and_then(|declared| usize::try_from(declared).ok());
+    Ok(PacketDecode {
+        sample_rate,
+        decoded_frames: frames as usize,
+        reached_eof,
+        declared_frames,
+    })
 }
 
 /// Decode and resample to the project rate in one step.
@@ -1584,6 +1716,45 @@ mod tests {
             );
             assert!(super::decode_passage(&path, full.frames() as f64 / rate, 0.01).is_err());
         }
+    }
+
+    #[test]
+    fn flac_passage_decodes_the_same_prefix_with_a_longer_suffix() {
+        use crate::encode::{EncodeSpec, FlacOptions, encode_to_file};
+
+        const RATE: u32 = 8_000;
+        // Level zero produces packets of at most 1,152 frames.
+        let spec = EncodeSpec {
+            container: oc_dsl::ast::ExportContainer::Flac,
+            wav: Default::default(),
+            flac: FlacOptions {
+                level: 0,
+                ..Default::default()
+            },
+            mp3: Default::default(),
+            sample_rate: RATE,
+            channels: 2,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let payload = [0.0, 0.125].repeat(8 * RATE as usize);
+        let decode = |seconds: usize| {
+            let path = dir.path().join(format!("{seconds}.flac"));
+            let frames = seconds * RATE as usize;
+            encode_to_file(&path, &spec, &payload[..frames * 2]).unwrap();
+            let (passage, progress) = decode_selected_passage(&path, 0.25, 0.25, 0).unwrap();
+            assert_eq!(progress.declared_frames, Some(frames));
+            assert!(!progress.reached_eof);
+            assert!(
+                progress.decoded_frames <= passage.first_frame + passage.requested_frames + 1_152
+            );
+            assert_eq!(passage.audio.frames(), RATE as usize / 4);
+            (
+                passage.audio.samples.capacity(),
+                passage.audio.samples,
+                progress.decoded_frames,
+            )
+        };
+        assert_eq!(decode(1), decode(8));
     }
 
     use super::*;

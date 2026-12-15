@@ -773,6 +773,102 @@ fn audition_clip_source_reads_the_selected_source_seconds_and_channel() {
 }
 
 #[test]
+fn indexed_flac_audition_matches_an_exact_path_without_populating_the_source_cache() {
+    use crate::commands::{
+        AuditionChannel, audio_clip_source_path, audition_clip_source, audition_source_window,
+    };
+    use base64::Engine as _;
+    use oc_engine::encode::{EncodeSpec, FlacOptions, encode_to_file};
+    use oc_engine::media_cache::{media_key, shared};
+
+    const RATE: u32 = 8_000;
+    let dir = tempfile::tempdir().unwrap();
+    let short_path = dir.path().join("short.flac");
+    let long = dir.path().join("long.flac");
+    let spec = EncodeSpec {
+        container: oc_dsl::ast::ExportContainer::Flac,
+        wav: Default::default(),
+        flac: FlacOptions {
+            level: 0,
+            ..Default::default()
+        },
+        mp3: Default::default(),
+        sample_rate: RATE,
+        channels: 2,
+    };
+    let mut signal = vec![0.0; RATE as usize / 2];
+    signal.extend([0.0, 0.125].repeat(3 * RATE as usize / 4));
+    encode_to_file(&short_path, &spec, &signal).unwrap();
+    signal.extend([0.0, -0.125].repeat(7 * RATE as usize));
+    encode_to_file(&long, &spec, &signal).unwrap();
+
+    let state = super::support::state_with_project(
+        "@project\n@audio_clip raw [1:1 - 2:1] | track: tape\n  file: \"long.flac\"\n@track tape | instrument: audio/clip\n",
+        dir.path(),
+    );
+    let source = audio_clip_source_path(&state, 0).unwrap();
+    assert_eq!(source, long);
+    assert!(audio_clip_source_path(&state, 1).is_err());
+    let keyed = audition_clip_source(&source, 0, 0.25, 0.25, AuditionChannel::Right, RATE).unwrap();
+    let by_path =
+        audition_source_window(&long, None, 0.25, 0.25, AuditionChannel::Right, RATE).unwrap();
+    let short = audition_source_window(&short_path, None, 0.25, 0.25, AuditionChannel::Right, RATE)
+        .unwrap();
+    assert_eq!(keyed.clip_index, Some(0));
+    assert_eq!(by_path.clip_index, None);
+    assert_eq!(
+        (keyed.start_s, keyed.end_s, keyed.duration_s),
+        (0.25, 0.5, 0.25)
+    );
+    assert_eq!(keyed.source_duration_s, Some(8.0));
+    assert_eq!(by_path.source_duration_s, keyed.source_duration_s);
+    assert_eq!(short.source_duration_s, Some(1.0));
+    assert!(!keyed.truncated);
+    assert_eq!(keyed.audio.base64, by_path.audio.base64);
+    assert_eq!(keyed.audio.base64, short.audio.base64);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&keyed.audio.base64)
+        .unwrap();
+    let (wav, pcm) = decoded(&bytes);
+    assert_eq!((wav.sample_rate, wav.channels, pcm.len()), (RATE, 1, 2_000));
+    assert!(pcm.iter().all(|sample| *sample > 4_000));
+
+    let tail = audition_clip_source(&source, 0, 7.875, 0.5, AuditionChannel::Right, RATE).unwrap();
+    assert_eq!(
+        (tail.start_s, tail.end_s, tail.source_duration_s),
+        (7.875, 8.0, Some(8.0))
+    );
+    assert!(tail.truncated);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(tail.audio.base64)
+        .unwrap();
+    assert!(decoded(&bytes).1.iter().all(|sample| *sample < -4_000));
+
+    let cache = shared();
+    let key = media_key(&source).unwrap();
+    assert_eq!(cache.decodes_for(&source), 0);
+    assert!(
+        cache
+            .dir()
+            .is_none_or(|dir| !dir.join(key.file_name()).exists())
+    );
+    let cached = cache.decoded(&source).unwrap();
+    assert_eq!(cached.frames(), 8 * RATE as usize);
+    let warm = audition_clip_source(&source, 0, 0.25, 0.25, AuditionChannel::Right, RATE).unwrap();
+    assert_eq!(warm.source_duration_s, keyed.source_duration_s);
+    assert_eq!(warm.audio.base64, keyed.audio.base64);
+    assert_eq!(cache.decodes_for(&source), 1);
+
+    std::fs::copy(&short_path, &source).unwrap();
+    assert_ne!(media_key(&source).unwrap(), key);
+    let replaced =
+        audition_clip_source(&source, 0, 0.25, 0.25, AuditionChannel::Right, RATE).unwrap();
+    assert_eq!(replaced.source_duration_s, short.source_duration_s);
+    assert_eq!(replaced.audio.base64, short.audio.base64);
+    assert_eq!(cache.decodes_for(&source), 1);
+}
+
+#[test]
 fn an_implicit_audition_writes_a_wav_and_grid_to_owned_scratch() {
     let state = render_state();
     let result = audition(
