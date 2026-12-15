@@ -212,7 +212,7 @@ pub(super) async fn edit(
     edit_if(state, base, id, scope, label, apply, || Ok(())).await
 }
 
-pub(super) async fn edit_if(
+pub(super) async fn edit_if<Permit>(
     state: &AppState,
     base: Base,
     id: PlacementId,
@@ -221,7 +221,7 @@ pub(super) async fn edit_if(
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids, Option<&Path>) -> Result<(), Issue>
     + Send
     + 'static,
-    check_dependencies: impl FnOnce() -> Result<(), Issue>,
+    check_dependencies: impl FnOnce() -> Result<Permit, Issue>,
 ) -> Result<ProjectSnapshot, Issue> {
     let (project, source, root) = {
         let inner = state.lock_inner();
@@ -241,6 +241,6 @@ pub(super) async fn edit_if(
     .map_err(publication)??;
     let mut inner = state.lock_inner();
     base.check(&inner)?;
-    check_dependencies()?;
+    let _permit = check_dependencies()?;
     base.publish(&mut inner, next, label)
 }

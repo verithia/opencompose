@@ -380,13 +380,11 @@ async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapsh
             add(project, clip, ids, request.source, font.as_deref())
         },
         move || {
-            if let Some(stamp) = stamp {
-                check_inventory_stamp(
-                    Some(stamp),
-                    oc_host::published_scan_snapshot().map(|scan| scan.generation),
-                )?;
-            }
-            Ok(())
+            stamp
+                .map(|stamp| {
+                    oc_host::pin_plugin_inventory_generation(stamp).ok_or_else(stale_inventory)
+                })
+                .transpose()
         },
     )
     .await

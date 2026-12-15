@@ -14,7 +14,7 @@
 //!
 //! Global plugin inventory — published once, replaced when a scan finishes.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 
 /// The published inventory. Readers keep a `'static` slice, so a replacement
 /// publishes a new snapshot and leaves the previous one allocated: the
@@ -32,6 +32,7 @@ static PLUGIN_INVENTORY: Mutex<PublishedInventory> = Mutex::new(PublishedInvento
     snapshot: None,
     generation: 0,
 });
+static INVENTORY_PUBLICATION: RwLock<()> = RwLock::new(());
 /// Serialises the first scan: readers that arrive while it runs wait for it.
 static INVENTORY_SCAN: Mutex<()> = Mutex::new(());
 static RESOLVED_PLUGIN_CACHE: OnceLock<resolution_cache::ResolutionCache> = OnceLock::new();
@@ -51,6 +52,9 @@ fn inventory() -> std::sync::MutexGuard<'static, PublishedInventory> {
 
 /// Publish metadata supplied by an embedder or fixture.
 pub fn install_plugin_inventory(plugins: Vec<PluginInfo>) -> &'static [PluginInfo] {
+    let _publication = INVENTORY_PUBLICATION
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
     let mut published = inventory();
     publish_inventory(&mut published, None, plugins)
 }
@@ -79,12 +83,32 @@ pub fn install_plugin_inventory_snapshot(
     snapshot: InventorySnapshot,
     expected_generation: u64,
 ) -> Option<&'static [PluginInfo]> {
+    let _publication = INVENTORY_PUBLICATION
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
     let mut published = inventory();
     if published.generation != expected_generation {
         return None;
     }
     let plugins = snapshot.plugins.clone();
     Some(publish_inventory(&mut published, Some(snapshot), plugins))
+}
+
+/// Keeps the checked inventory generation current through a short commit.
+pub struct PluginInventoryPermit {
+    _publication: RwLockReadGuard<'static, ()>,
+}
+
+/// Take this after staging. The caller must not scan or publish inventory
+/// while holding the permit.
+pub fn pin_plugin_inventory_generation(expected: u64) -> Option<PluginInventoryPermit> {
+    let publication = INVENTORY_PUBLICATION
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    published_scan_snapshot().filter(|snapshot| snapshot.generation == expected)?;
+    Some(PluginInventoryPermit {
+        _publication: publication,
+    })
 }
 
 /// The current scan and its coverage, without accessing the filesystem.
