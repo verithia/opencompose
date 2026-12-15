@@ -87,6 +87,11 @@ pub(crate) struct PlacementBlock<'a> {
 }
 
 impl<'a> PlacementBlock<'a> {
+    /// Contiguous interleaved stereo only when memory order is playback order.
+    pub(crate) fn forward_samples(&self) -> Option<&'a [f32]> {
+        (!self.reversed).then_some(self.samples)
+    }
+
     /// Interleaved stereo frames in playback order, so index zero is the first
     /// frame the listener hears from this block in either direction.
     pub(crate) fn frames(&self) -> impl Iterator<Item = &'a [f32; 2]> + '_ {

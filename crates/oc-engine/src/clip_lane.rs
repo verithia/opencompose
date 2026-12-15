@@ -190,17 +190,20 @@ impl<S: PlacementSource> PlacementMix<S> {
         }
         let range = (first - self.start) as usize..(last - self.start) as usize;
         let placement = self.placement;
+        let fixed = self
+            .points
+            .fixed_gain(self.gain, self.fades, self.frames, range.clone());
         let envelope = |frame| {
-            let source_seconds =
-                crate::audio_clip::original_file_seconds(frame, placement, &self.clock);
-            crate::audio_clip::clip_gain(
-                self.gain,
-                self.fades,
-                frame,
-                self.frames,
-                &self.points,
-                source_seconds,
-            )
+            fixed.unwrap_or_else(|| {
+                crate::audio_clip::clip_gain(
+                    self.gain,
+                    self.fades,
+                    frame,
+                    self.frames,
+                    &self.points,
+                    || crate::audio_clip::original_file_seconds(frame, placement, &self.clock),
+                )
+            })
         };
         let destination = |frame| ((self.start + frame as u64 - chunk_start) as usize) * 2;
         let error = |error| format!("Audio clip '{}': {error}", self.name);
@@ -208,6 +211,18 @@ impl<S: PlacementSource> PlacementMix<S> {
             return self
                 .samples
                 .visit_placement(self.placement, range, 0, |start, block| {
+                    if let Some(gain) = fixed
+                        && let Some(samples) = block.forward_samples()
+                    {
+                        let first = destination(start);
+                        oc_dsp::simd::accumulate_channel_gains(
+                            &mut output[first..first + samples.len()],
+                            samples,
+                            gain,
+                            gain,
+                        );
+                        return;
+                    }
                     for (index, sample) in block.frames().enumerate() {
                         let frame = start + index;
                         let gain = envelope(frame);
@@ -783,6 +798,78 @@ impl ClipLanes {
 mod tests {
     use super::*;
     use crate::clip_pcm::ScratchDisk;
+
+    #[test]
+    fn fixed_gain_chunks_match_point_interpolation_bit_for_bit() {
+        use oc_dsl::ast::{ClipGainInterpolation, GainEnvelopePoint};
+        let project = oc_dsl::parse(
+            r#"@project "Loop"
+  tempo: 120
+@audio_clip hit [1:1 - 2:1] | track: tape
+  file: "sample.wav"
+@track tape | instrument: audio/clip
+"#,
+        )
+        .unwrap();
+        let pcm = ClipPcm::Resident(Arc::new(
+            (0..512).map(|i| (i as f32 * 0.31).sin()).collect(),
+        ));
+        let lane = |clip: &AudioClip| {
+            ClipLane::from_samples(
+                &project,
+                clip,
+                0,
+                1000,
+                MediaKey {
+                    path: "sample.wav".into(),
+                    mtime: (1, 0),
+                    size: 2048,
+                },
+                pcm.clone(),
+                crate::audio_clip::SourceClock::bypass(1000),
+            )
+            .unwrap()
+        };
+        for (reverse, delay) in [(false, 0.0), (true, 0.0), (false, -0.003)] {
+            for interpolation in [
+                ClipGainInterpolation::Decibels,
+                ClipGainInterpolation::LinearAmplitude,
+            ] {
+                for single in [false, true] {
+                    let mut clip = project.audio_clip(0).unwrap().clone();
+                    clip.gain_db = -4.0;
+                    clip.invert = true;
+                    clip.reverse = reverse;
+                    clip.stereo_offset_seconds = delay;
+                    clip.offset_seconds = 0.007;
+                    clip.loop_seconds = 0.107;
+                    clip.gain_envelope_interpolation = interpolation;
+                    let point = |position| GainEnvelopePoint {
+                        position,
+                        gain_db: if single { -5.0 } else { 0.0 },
+                        authored_position: None,
+                    };
+                    if single {
+                        clip.gain_envelope.push(point(0.0));
+                    }
+                    let fixed = lane(&clip);
+                    // Two identical points force the ordinary interpolating path.
+                    clip.gain_envelope = vec![point(0.0), point(1.0)];
+                    let curve = lane(&clip);
+                    for (start, frames) in [(0, 2000), (101, 537), (1987, 24)] {
+                        let mut actual = vec![0.13; frames * 2];
+                        let mut expected = actual.clone();
+                        fixed.mix_into(start, &mut actual).unwrap();
+                        curve.mix_into(start, &mut expected).unwrap();
+                        assert!(actual.iter().any(|&v| v != 0.13));
+                        for (a, b) in actual.iter().zip(expected) {
+                            assert_eq!(a.to_bits(), b.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn dropping_graph_cancels_in_flight_preparation_and_skips_queued_clips() {

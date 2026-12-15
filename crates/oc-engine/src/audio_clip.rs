@@ -913,6 +913,7 @@ fn mix_window(
     let buffer_end = buffer_start.saturating_add((buffer.len() / 2) as u64);
     let first = buffer_start.saturating_sub(start).min(frames as u64) as usize;
     let last = buffer_end.saturating_sub(start).min(frames as u64) as usize;
+    let fixed = points.fixed_gain(gain, fades, frames, first..last);
     for frame in first..last {
         let destination = (start + frame as u64 - buffer_start) as usize * 2;
         let local = if loop_frames > 0 {
@@ -920,8 +921,11 @@ fn mix_window(
         } else {
             frame
         };
-        let source_seconds = original_file_seconds(local, timing.placement, &timing.clock);
-        let envelope = clip_gain(gain, fades, frame, frames, &points, source_seconds);
+        let envelope = fixed.unwrap_or_else(|| {
+            clip_gain(gain, fades, frame, frames, &points, || {
+                original_file_seconds(local, timing.placement, &timing.clock)
+            })
+        });
         let source = offset + local;
         buffer[destination] += audio[source * 2] * envelope * left;
         buffer[destination + 1] += audio[source * 2 + 1] * envelope * right;
@@ -1017,7 +1021,7 @@ pub(crate) fn clip_gain(
     frame: usize,
     frames: usize,
     points: &ClipGainEnvelope,
-    source_seconds: f64,
+    source_seconds: impl FnOnce() -> f64,
 ) -> f32 {
     let mut envelope = gain;
     if frame < fades.fade_in {
@@ -1050,7 +1054,14 @@ pub(crate) fn clip_gain(
             envelope *= (phase * std::f32::consts::FRAC_PI_2).sin();
         }
     }
-    envelope * points.factor(source_seconds)
+    // Fades use placement frames. Only interpolation between two or more
+    // envelope points needs the inverse stretch, pitch and placement clock.
+    envelope
+        * points.factor(if points.points.len() > 1 {
+            source_seconds()
+        } else {
+            0.0
+        })
 }
 
 /// Converts processed-media frames back to original-file seconds.
@@ -1192,6 +1203,24 @@ impl ClipGainEnvelope {
                 .collect(),
             interpolation,
         }
+    }
+
+    /// The fade intervals are relative to the entire placement, even when
+    /// the mixer only requests an interior chunk. A single point holds both ways.
+    pub(crate) fn fixed_gain(
+        &self,
+        gain: f32,
+        fades: ClipFades,
+        frames: usize,
+        range: std::ops::Range<usize>,
+    ) -> Option<f32> {
+        if self.points.len() > 1
+            || range.start < fades.fade_in.max(fades.crossfade)
+            || range.end > frames.saturating_sub(fades.fade_out.max(fades.crossfade))
+        {
+            return None;
+        }
+        Some(gain * self.factor(0.0))
     }
 
     /// Evaluate the envelope at original-file seconds.
@@ -1466,7 +1495,7 @@ mod tests {
         assert_eq!(oc_dsl::parse(&serialized).unwrap(), project);
         let clip = project.audio_clip(0).unwrap();
         let fades = ClipFades::new(clip, 1_000);
-        let gain = |frame| clip_gain(1.0, fades, frame, 100, &Default::default(), 0.0);
+        let gain = |frame| clip_gain(1.0, fades, frame, 100, &Default::default(), || 0.0);
         assert_eq!(gain(0), 0.0);
         assert!((gain(5) - 0.25).abs() < 1e-6);
         assert_eq!(gain(12), 1.0);
@@ -2295,6 +2324,34 @@ mod tests {
     }
 
     #[test]
+    fn fixed_gain_respects_whole_clip_fades_and_only_reads_a_clock_for_curves() {
+        use super::{ClipFades, ClipGainEnvelope};
+        let fades = ClipFades {
+            fade_in: 7,
+            fade_out: 4,
+            crossfade: 5,
+            ..Default::default()
+        };
+        let mut points = ClipGainEnvelope::default();
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 7..95), Some(-0.3));
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 6..95), None);
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 7..96), None);
+        assert_eq!(points.fixed_gain(-0.3, fades, 8, 6..7), None);
+        points.points.push((1.0, -6.0));
+        let held = clip_gain(-0.3, fades, 7, 100, &points, || {
+            panic!("single point read the clock")
+        });
+        assert_eq!(held, -0.3 * 10.0_f32.powf(-6.0 / 20.0));
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 7..95), Some(held));
+        points.points.push((3.0, 0.0));
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 7..95), None);
+        assert_eq!(
+            clip_gain(-0.3, fades, 7, 100, &points, || 2.0),
+            -0.3 * 10.0_f32.powf(-3.0 / 20.0)
+        );
+    }
+
+    #[test]
     fn an_empty_gain_envelope_leaves_the_static_gain_alone() {
         let mixed = render_envelope(None, "");
         assert!(
@@ -2309,7 +2366,7 @@ mod tests {
                 123,
                 1000,
                 &Default::default(),
-                0.0,
+                || panic!("empty envelope read the source clock"),
             )
             .to_bits()
                 == 1.0_f32.to_bits(),
