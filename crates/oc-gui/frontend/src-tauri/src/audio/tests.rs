@@ -2135,6 +2135,13 @@ fn qualified_performance_projects_use_block_sources() {
         assert!(project_needs_plugin_aware_render(&project));
         assert!(supports_block_sources(&project), "{source}");
     }
+
+    let explicit = "@project\n@preset p\n  source: soundfont\n  program: 0\n@track t | preset: p, instrument: piano/acoustic_grand\n  performance: { @0 ch0 note_on 60 90; @1 ch0 note_off 60 37; }\n";
+    let project = oc_dsl::parse(explicit).unwrap();
+    assert!(project_needs_plugin_aware_render(&project));
+    assert!(supports_block_sources(&project));
+    let implicit = oc_dsl::parse(&explicit.replace("  source: soundfont\n", "")).unwrap();
+    assert!(!supports_block_sources(&implicit));
 }
 
 #[test]

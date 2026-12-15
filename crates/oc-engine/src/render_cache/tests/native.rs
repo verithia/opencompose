@@ -30,7 +30,10 @@ fn performance_preflight_rejects_lossy_backends_and_shared_instances() {
     let mut project = oc_dsl::parse("@project\n@preset p\n  source: builtin\n  plugin: \"builtin.test_tone\"\n@track t | preset: p, instrument: synth/lead_square\n  performance: { @0 ch0 note_on 60 90; @1 ch0 note_off 60 37; }\n").unwrap();
     let instances = std::collections::HashMap::new();
     let error = super::prepare_performance_tracks(&project, 48000, &instances).unwrap_err();
-    assert!(error.contains("MIDI1 CLAP"), "{error}");
+    assert!(
+        error.contains("Preset 'p' cannot play ordered MIDI events"),
+        "{error}"
+    );
     project.presets[0].source = Some("clap".into());
     project.presets[0].plugin = Some("org.example.instrument".into());
     let mut second = project.tracks[0].clone();

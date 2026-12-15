@@ -15,6 +15,46 @@ mod shared;
 
 pub use shared::SharedSoundFontRenderer;
 
+/// Whether a preset explicitly chooses the native SoundFont player.
+pub fn is_explicit_source(preset: &PresetDef) -> bool {
+    preset.source.as_deref() == Some("soundfont") && preset.plugin.is_none()
+}
+
+/// Preserve channel and command order. The player uses the zone envelope on
+/// release, independently of NoteOff velocity.
+pub(crate) fn performance_message(
+    command: &oc_synth::performance::ScheduledCommand,
+) -> MidiMessage {
+    use oc_dsl::performance::ChannelCommand;
+
+    let channel = command.channel;
+    match command.message {
+        ChannelCommand::NoteOn { note, velocity } => MidiMessage::NoteOn {
+            channel,
+            note,
+            velocity,
+        },
+        ChannelCommand::NoteOff { note, .. } => MidiMessage::NoteOff { channel, note },
+        ChannelCommand::ControlChange { controller, value } => MidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        },
+        ChannelCommand::ProgramChange { program } => {
+            MidiMessage::ProgramChange { channel, program }
+        }
+        ChannelCommand::PitchBend { value } => MidiMessage::PitchBend { channel, value },
+        ChannelCommand::ChannelPressure { pressure } => {
+            MidiMessage::ChannelPressure { channel, pressure }
+        }
+        ChannelCommand::PolyPressure { note, pressure } => MidiMessage::PolyPressure {
+            channel,
+            note,
+            pressure,
+        },
+    }
+}
+
 /// One track's hairpin ramps in output frames, shifted by `offset` for a
 /// window render. A track with no mark returns an empty list.
 pub(crate) fn dynamic_layer_ramps(

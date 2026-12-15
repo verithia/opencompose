@@ -3328,7 +3328,10 @@ impl RenderState {
                 &self.soundfont_path,
                 self.sample_rate,
                 tempo,
-                commands,
+                oc_engine::block_source::PerformanceSourcePreparation {
+                    commands,
+                    workers: self.worker_options,
+                },
                 self.root.as_deref(),
             )
         } else {

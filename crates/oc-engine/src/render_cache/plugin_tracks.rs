@@ -29,6 +29,14 @@ pub(super) fn prepare_performance_tracks(
             .iter()
             .find(|p| Some(&p.name) == track.preset.as_ref())
             .ok_or("performance playback requires an explicit instrument preset")?;
+        if crate::soundfont::is_explicit_source(preset) {
+            result[index] = Some(oc_synth::performance::schedule(
+                timeline,
+                &clock,
+                sample_rate,
+            )?);
+            continue;
+        }
         if preset.source.as_deref() == Some("builtin")
             && preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
         {
@@ -75,7 +83,10 @@ pub(super) fn prepare_performance_tracks(
             continue;
         }
         if preset.source.as_deref() != Some("clap") {
-            return Err("performance playback currently requires a MIDI1 CLAP backend".into());
+            return Err(format!(
+                "Preset '{}' cannot play ordered MIDI events: use a SoundFont, OpenSynth, or MIDI-capable hosted instrument",
+                preset.name
+            ));
         }
         if project
             .tracks

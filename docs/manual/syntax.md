@@ -98,3 +98,13 @@ Work on a copy. Convert the source and event owners first, then place the clips 
 | `mpe:`, `solo_safe:`, `pdc:`, `latency:`, `smart_disable:`, `display_name:`, `pan_law:` | Use device or session controls where available. Name the row directly. These mixer overrides have no row equivalent |
 | `placement_start_quantization:`, `gain_envelope_interpolation:`, `stretch_to:`, `fit_crop:`, sample `mode:` | Use placement endpoints, source-time gain points and a `stretch:` ratio. Print the source when an exact algorithm or interpolation matters |
 | Pad `tune:`, `cents:`, `pan:`, `release:`, `reverse:`, `voice:` and layer `gain:` | Set [kit parameters](../drum-kit.md) such as `params: {pad.kick.tune: -12}`. For one layer, add its gain in dB to the pad gain |
+
+### SoundFont performance in score snapshots
+
+To render an existing ordered `performance:` stream from an `.ocpc` score
+snapshot, use a track with an explicit `source: soundfont` preset. Set `file:`
+on the preset or pass `--soundfont` to `ocp render`. Program
+changes and note commands at the same time run in the stream's original
+order. MIDI channel 10 (`ch9` in the score) selects percussion bank 128.
+CC123 releases the channel's voices. The SoundFont zone's envelope controls
+release after a note-off regardless of the command's release velocity.

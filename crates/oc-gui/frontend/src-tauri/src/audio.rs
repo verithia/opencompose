@@ -4077,7 +4077,8 @@ fn supports_resolved_block_sources(project: &Project) -> bool {
             || t.preset.as_ref().is_some_and(|name| {
                 project.presets.iter().any(|p| {
                     &p.name == name
-                        && (p.plugin.as_deref() == Some("builtin.open_synth")
+                        && (oc_engine::soundfont::is_explicit_source(p)
+                            || p.plugin.as_deref() == Some("builtin.open_synth")
                             || matches!(p.source.as_deref(), Some("clap" | "vst2" | "vst3")))
                 })
             }))
