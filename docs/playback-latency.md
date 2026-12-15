@@ -76,6 +76,14 @@ even when nothing structural changed.
   publishes anyway. The callback checks the generation *before* the
   `active` flag, so a paused-but-running stream still acks and a later resume
   does not have to wait. `Play` invalidates before enabling output.
+- **Device progress belongs to one run.** The worker publishes a fresh
+  progress slot when it invalidates the ring or starts a play. The device
+  pins its slot and checks the publication token before it reads samples.
+  Three preallocated slots let the worker keep publishing even if a callback
+  stalls. Only its pinned slot receives cursor, count-in, fade and take
+  updates. A late callback cannot change a newer run, even on a warm resume
+  that keeps the ring. A/B playback reserves both reads before committing
+  either. Each first-block receipt identifies the press it measured.
 - **Non-blocking play.** `play()` dispatches `ProjectChanged`/`Play` and
   returns; `TransportSnapshot` reports `starting` and, after a 5 s deadline,
   `status` while the transport pauses instead of spinning. A `Play` resume flag
@@ -104,6 +112,16 @@ after the start, though.
   note is nearest in play order from the current position, following the loop
   region when one is active. A seek or an edit changes the next pick without
   any message to the loader (`render_thread/deferred_lanes.rs`).
+- **Disk-backed clips are prepared before dispatch.** The producer admits a
+  chunk only when each intersecting disk placement has an immutable stereo
+  window covering that chunk. One background reader per loaded clip set
+  prepares one batch at a time, sharing 16 MiB across placements with at most
+  16,384 frames per window. Opening and discontinuous reads load only the
+  current overlaps. Consecutive reads can extend their windows with lookahead.
+  A seek checks absolute coverage again. A miss waits before the graph runs.
+  A failure in lookahead leaves the current chunk usable. A read failure or
+  budget overflow in the current chunk stops playback with an error. Resident
+  sources still mix directly. Neither the serial nor parallel track job reads a file.
 - **A stand-in never stands in for audio.** A block in which a pending lane
   holds a note waits for that lane, the same way a block waits for an audio
   clip still decoding. The transport reports the wait and the panel shows
@@ -1012,16 +1030,43 @@ already filled the ring.
 
 ### What keeps each path inside the bound
 
-1. **The seek preroll is bounded.** Rendering the skipped range of a forward
+1. **Ordinary seeks have a preroll budget.** Rendering the skipped range of a forward
    seek costs time proportional to the distance (575 ms and 229 024 computed
    frames for a 4.8 s jump), so a jump across a song would hold the device
-   silent for seconds. A seek that arrives while the transport plays therefore
+   silent for seconds. An ordinary seek while the transport plays therefore
    spends at most `SEEK_PREROLL_BUDGET` (20 ms) on exact history. Past that it
    starts at the destination with its voices released: the notes that were held
    across the jump are released, the last program/controller/pitch value before
    the destination is re-applied, and the skipped events are dropped. A paused
    seek keeps exact history, because nothing is waiting for sound; that is the
    behaviour the parity tests pin.
+
+   A voice held by an engaged sustain pedal at the destination needs exact
+   history. The worker indexes these intervals per lane when the schedule
+   changes. Score and performance events use the loop recovery rules for
+   keys, pedal releases and device-specific resets. For a native MPE score,
+   master pedal messages follow the instrument's member channels. A later
+   pedal, a lifted pedal or a pedal on an empty channel leaves the ordinary
+   budget in force.
+   A playing seek replays the source lanes and inserts of each track that
+   holds a voice under sustain. In an independent graph, the other track and
+   source jobs keep their slots, publish silence and leave their DSP state
+   idle during replay. The worker releases their voices and restores the
+   destination's indexed channel controls, including bank and program
+   selections. Notes and controllers exactly at the destination are dispatched
+   by the first audible block. A later seek that needs a previously skipped
+   history rewinds and reconstructs it. A seek that interrupts suspension
+   rewinds the graph before reconstructing the replacement destination.
+
+   Shared routing and master effects, sidechain or control inputs, route
+   delays, analyser input, clip lanes, deferred sources and hosted sources
+   that would require reduced state use whole-graph replay. The worker checks
+   transport commands between discarded blocks, so another seek or Stop can
+   replace the request. This exact replay can exceed 20 ms. The first-block
+   snapshot exposes the fallback reason, target, replay start and current frame,
+   number of pedal-dependent and replayed lanes, and the accumulated source-lane
+   frames. Playback can reuse its continuous DSP state on a forward seek.
+   Saved DSP checkpoints are a separate extension.
 2. **Playback requires streaming support.** A project that cannot stream is
    refused with its affected tracks named. Playback never renders a whole song
    before starting the device.

@@ -317,8 +317,9 @@ fn resample_slice(
     let beta_window = bessel_i0(rung.beta);
     let period = phase_period(source_rate, target_rate);
     let phases = period.min(frames.len());
+    let stereo = samples.as_chunks::<2>().0;
     let mut slots: Vec<_> = (0..phases.min(PHASE_STRIPE))
-        .map(|_| (u64::MAX, Vec::with_capacity(rung.taps())))
+        .map(|_| (u64::MAX, 0.0_f64, Vec::with_capacity(rung.taps())))
         .collect();
     let mut output = vec![0.0; frames.len() * 2];
 
@@ -338,7 +339,7 @@ fn resample_slice(
                 until_poll = PHASE_STRIPE;
             }
             until_poll -= count;
-            for (offset, (key, weights)) in slots[..count].iter_mut().enumerate() {
+            for (offset, (key, sum, weights)) in slots[..count].iter_mut().enumerate() {
                 let index = base + offset;
                 let frame = frames.start + index;
                 let position = frame as f64 * f64::from(source_rate) / f64::from(target_rate);
@@ -347,7 +348,7 @@ fn resample_slice(
                 // Rounding can differ by a few bits at larger positions.
                 // Never reuse coefficients based only on the phase number.
                 if *key != fraction.to_bits() {
-                    build_weights(
+                    *sum = build_weights(
                         weights,
                         fraction,
                         rung.half_taps,
@@ -359,15 +360,30 @@ fn resample_slice(
                 }
                 let mut left = 0.0_f64;
                 let mut right = 0.0_f64;
-                let mut weight_sum = 0.0_f64;
-                for (tap_index, weight) in weights.iter().enumerate() {
-                    let tap = 1 - rung.half_taps + tap_index as isize;
-                    let source =
-                        (centre + tap).clamp(0, source_frames as isize - 1) as usize - source_start;
-                    left += f64::from(samples[source * 2]) * weight;
-                    right += f64::from(samples[source * 2 + 1]) * weight;
-                    weight_sum += *weight;
+                // Check a complete tap span once for both channels.
+                // The slice can begin at a nonzero absolute frame. Retain the
+                // original per-tap extension at either end of the full source.
+                let first = centre - (rung.half_taps - 1);
+                if let Ok(absolute) = usize::try_from(first)
+                    && let Some(local) = absolute.checked_sub(source_start)
+                    && let Some(window) = stereo
+                        .get(local..)
+                        .and_then(|tail| tail.get(..weights.len()))
+                {
+                    for (&[l, r], &weight) in window.iter().zip(weights.iter()) {
+                        left += f64::from(l) * weight;
+                        right += f64::from(r) * weight;
+                    }
+                } else {
+                    for (tap_index, &weight) in weights.iter().enumerate() {
+                        let frame =
+                            (first + tap_index as isize).clamp(0, source_frames as isize - 1);
+                        let [l, r] = stereo[frame as usize - source_start];
+                        left += f64::from(l) * weight;
+                        right += f64::from(r) * weight;
+                    }
                 }
+                let weight_sum = *sum;
                 if weight_sum.abs() > 1e-12 {
                     left /= weight_sum;
                     right /= weight_sum;
@@ -389,7 +405,8 @@ fn phase_period(source: u32, target: u32) -> usize {
     (target / a) as usize
 }
 
-/// Coefficients for one delay fraction, in ascending tap order.
+/// Coefficients and their normalization sum for one exact delay fraction.
+/// Accumulate the sum in ascending tap order, including zero taps.
 fn build_weights(
     weights: &mut Vec<f64>,
     fraction: f64,
@@ -397,20 +414,136 @@ fn build_weights(
     beta: f64,
     beta_window: f64,
     cutoff: f64,
-) {
+) -> f64 {
+    let mut sum = 0.0_f64;
     #[cfg(test)]
     KERNEL_BUILDS.with(|count| count.set(count.get() + 1));
-    weights.clear();
-    for tap in 1 - half_taps..=half_taps {
-        let distance = (tap as f64 - fraction) / half_taps as f64;
-        if distance.abs() >= 1.0 {
-            weights.push(0.0);
-            continue;
+    weights.resize((2 * half_taps) as usize, 0.0);
+    for (group, chunk) in weights.chunks_mut(LANES).enumerate() {
+        let first = 1 - half_taps + (group * LANES) as isize;
+        let offset: [f64; LANES] = std::array::from_fn(|i| (first + i as isize) as f64 - fraction);
+        let distance = offset.map(|x| x / half_taps as f64);
+        // The final group may be short. Excluded and padding taps have
+        // zero argument and never enter the sinc calculation.
+        let window = bessel_batch(distance.map(|x| {
+            if x.abs() >= 1.0 {
+                0.0
+            } else {
+                beta * (1.0 - x * x).sqrt()
+            }
+        }));
+        for (i, weight) in chunk.iter_mut().enumerate() {
+            *weight = if distance[i].abs() >= 1.0 {
+                0.0
+            } else {
+                cutoff * sinc(cutoff * offset[i]) * (window[i] / beta_window)
+            };
+            sum += *weight;
         }
-        let window = bessel_i0(beta * (1.0 - distance * distance).sqrt()) / beta_window;
-        let weight = cutoff * sinc(cutoff * (tap as f64 - fraction)) * window;
-        weights.push(weight);
     }
+    sum
+}
+
+const LANES: usize = 4;
+
+/// Independent I0 series for adjacent taps. Keep the division, both
+/// multiplications and the accumulation in the scalar order in every lane.
+#[inline]
+fn bessel_batch(values: [f64; LANES]) -> [f64; LANES] {
+    let half = values.map(|v| v / 2.0);
+    let mut sums = [1.0; LANES];
+    let mut terms = [1.0; LANES];
+    let step = |order: i32, sums: &mut [f64; LANES], terms: &mut [f64; LANES]| {
+        for i in 0..LANES {
+            let scale = half[i] / f64::from(order);
+            terms[i] *= scale * scale;
+            sums[i] += terms[i];
+        }
+    };
+
+    // For positive h = value/2, S_n/T_n = 1 + (n/h)^2 S_(n-1)/T_(n-1).
+    // It grows with n and falls with h. At (h,n) = (2.5,15), (3.25,17)
+    // and (4,19) it stays below 8.4e13, safely short of the 1e14 stop.
+    // Interior taps can therefore omit more of the per-term lane masks.
+    let first = if half.iter().all(|&x| x >= 2.5) {
+        // Dividing h by 2n rounds to exactly half of h/n, including ties,
+        // and squaring it gives exactly a quarter of the rounded square.
+        // All these factors are normal in this range. Retain the original
+        // product and sum sequence, reusing only the squared scales.
+        let square = |n: f64| {
+            half.map(|h| {
+                let x = h / n;
+                x * x
+            })
+        };
+        let quarter = |factor: [f64; LANES]| factor.map(|x| x * 0.25);
+        let mut apply = |factor: [f64; LANES]| {
+            for i in 0..LANES {
+                terms[i] *= factor[i];
+                sums[i] += terms[i];
+            }
+        };
+        let q1 = square(1.0);
+        let q2 = quarter(q1);
+        let q3 = square(3.0);
+        let q4 = quarter(q2);
+        let q5 = square(5.0);
+        let q6 = quarter(q3);
+        let q7 = square(7.0);
+        let q8 = quarter(q4);
+        let q9 = square(9.0);
+        apply(q1);
+        apply(q2);
+        apply(q3);
+        apply(q4);
+        apply(q5);
+        apply(q6);
+        apply(q7);
+        apply(q8);
+        apply(q9);
+        apply(quarter(q5));
+        apply(square(11.0));
+        apply(quarter(q6));
+        apply(square(13.0));
+        apply(quarter(q7));
+        apply(square(15.0));
+        if half.iter().all(|&x| x >= 3.25) {
+            apply(quarter(q8));
+            apply(square(17.0));
+            if half.iter().all(|&x| x >= 4.0) {
+                apply(quarter(q9));
+                apply(square(19.0));
+                20
+            } else {
+                18
+            }
+        } else {
+            16
+        }
+    } else if half.iter().all(|&x| x >= 1.0) {
+        // S_10/T_10 < 3 * (10!)^2 < 4e13 for h >= 1.
+        for order in 1..=10 {
+            step(order, &mut sums, &mut terms);
+        }
+        11
+    } else {
+        1
+    };
+    for order in first..=48 {
+        step(order, &mut sums, &mut terms);
+        let mut more = false;
+        for i in 0..LANES {
+            // Include the stopping term, then freeze this positive sum.
+            // Zero stays zero under every subsequent finite scale.
+            let active = terms[i] >= 1e-14 * sums[i];
+            terms[i] = if active { terms[i] } else { 0.0 };
+            more |= active;
+        }
+        if !more {
+            break;
+        }
+    }
+    sums
 }
 
 fn sinc(value: f64) -> f64 {
@@ -625,6 +758,161 @@ mod tests {
         let reference = ideal_reference(&signal, case.0, case.1);
         let reference_db = thd_n(&reference, case.1, case.2, case.3, case.4, start, length);
         (values, reference_db)
+    }
+
+    #[test]
+    fn batched_kaiser_stops_independently_at_the_scalar_term() {
+        let upper = ResampleQuality::BEST.beta();
+        for values in [
+            [0.0, 1e-8, 2.0, upper],
+            [2.0_f64.next_down(), upper, 3.0, 8.6],
+            [upper, 2.0, 2.0_f64.next_up(), 8.6],
+            [2.0, 2.0, 2.0, 2.0],
+        ] {
+            assert_eq!(
+                bessel_batch(values).map(f64::to_bits),
+                values.map(bessel_i0).map(f64::to_bits)
+            );
+        }
+    }
+
+    #[test]
+    fn batched_kaiser_prefix_boundaries_keep_every_scalar_bit() {
+        let upper = ResampleQuality::BEST.beta();
+        for threshold in [5.0_f64, 6.5, 8.0] {
+            for edge in [threshold.next_down(), threshold, threshold.next_up()] {
+                for lane in 0..LANES {
+                    let mut group = [upper, 8.6, upper, 8.1];
+                    group[lane] = edge;
+                    assert_eq!(
+                        bessel_batch(group).map(f64::to_bits),
+                        group.map(bessel_i0).map(f64::to_bits)
+                    );
+                }
+            }
+        }
+        for i in 0..4096 {
+            let x = 5.0 + (upper - 5.0) * f64::from(i) / 4096.0;
+            let group = [x, x.next_down(), x.next_up(), upper];
+            assert_eq!(
+                bessel_batch(group).map(f64::to_bits),
+                group.map(bessel_i0).map(f64::to_bits)
+            );
+        }
+    }
+
+    #[test]
+    fn batched_kernels_match_scalar_bits_across_rungs_and_partial_groups() {
+        // Reuse the same storage across different coefficients and sizes.
+        let mut weights = Vec::new();
+        for quality in ResampleQuality::ALL {
+            let rung = Rung::of(quality);
+            let beta_window = bessel_i0(rung.beta);
+            let h = rung.half_taps;
+            for cutoff in [1.0, 46634.0 / 48000.0 * rung.guard] {
+                for fraction in
+                    (0..127)
+                        .map(|i| f64::from(i) / 127.0)
+                        .chain([1e-12, 0.5, 1.0_f64.next_down()])
+                {
+                    let sum =
+                        build_weights(&mut weights, fraction, h, rung.beta, beta_window, cutoff);
+                    let mut expected_sum = 0.0_f64;
+                    assert_eq!(weights.len(), rung.taps());
+                    for (&weight, tap) in weights.iter().zip(1 - h..=h) {
+                        let offset = tap as f64 - fraction;
+                        let distance = offset / h as f64;
+                        let scalar = if distance.abs() >= 1.0 {
+                            0.0
+                        } else {
+                            let window = bessel_i0(rung.beta * (1.0 - distance * distance).sqrt())
+                                / beta_window;
+                            cutoff * sinc(cutoff * offset) * window
+                        };
+                        expected_sum += scalar;
+                        assert_eq!(
+                            weight.to_bits(),
+                            scalar.to_bits(),
+                            "{quality}, fraction {fraction}, tap {tap}, cutoff {cutoff}"
+                        );
+                    }
+                    assert_eq!(sum.to_bits(), expected_sum.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_tap_spans_match_per_tap_clamping_for_all_rungs() {
+        let samples: Vec<f32> = (0..1024)
+            .flat_map(|i| {
+                let x = (i as f32 * 0.29).sin();
+                [x, (x * 0.7 + 0.15).cos() - 0.8]
+            })
+            .collect();
+        let mut weights = Vec::new();
+        for quality in ResampleQuality::ALL {
+            let rung = Rung::of(quality);
+            let beta_window = bessel_i0(rung.beta);
+            for (input, output, size) in [
+                (48_000, 44_100, 1),
+                (44_100, 48_000, 1024),
+                (48_000, 46_633, 1024),
+                (96_000, 48_000, 1024),
+            ] {
+                let n = converted_frames(size, input, output);
+                let ratio = f64::from(output) / f64::from(input);
+                let cutoff = if ratio < 1.0 { ratio * rung.guard } else { 1.0 };
+                for range in [
+                    0..n.min(96),
+                    n / 3..(n / 3 + 187).min(n),
+                    n.saturating_sub(96)..n,
+                ] {
+                    let result = resample_read_window(
+                        size,
+                        input,
+                        output,
+                        quality,
+                        range.clone(),
+                        Default::default(),
+                        |span| Ok(samples[2 * span.start..2 * span.end].to_vec()),
+                    )
+                    .unwrap();
+                    for (index, frame) in range.enumerate() {
+                        let position = frame as f64 * f64::from(input) / f64::from(output);
+                        let centre = position.floor() as isize;
+                        build_weights(
+                            &mut weights,
+                            position - centre as f64,
+                            rung.half_taps,
+                            rung.beta,
+                            beta_window,
+                            cutoff,
+                        );
+                        let mut sum = 0.0_f64;
+                        let mut sides = [0.0_f64; 2];
+                        for (tap, &weight) in (1 - rung.half_taps..=rung.half_taps).zip(&weights) {
+                            let source = (centre + tap).clamp(0, size as isize - 1) as usize;
+                            sides[0] += f64::from(samples[source * 2]) * weight;
+                            sides[1] += f64::from(samples[source * 2 + 1]) * weight;
+                            sum += weight;
+                        }
+                        for (side, value) in sides.into_iter().enumerate() {
+                            let expected = if sum.abs() > 1e-12 {
+                                value / sum
+                            } else {
+                                value
+                            };
+                            assert_eq!(
+                                result[index * 2 + side].to_bits(),
+                                (expected as f32).to_bits(),
+                                "{quality} {input}->{output} frame {frame}, side {side}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

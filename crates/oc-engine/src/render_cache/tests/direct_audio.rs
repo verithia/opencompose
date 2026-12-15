@@ -360,3 +360,65 @@ fn direct_clip_reversed_loop_keeps_fades_and_channel_delay_across_mix_blocks() {
     assert!(seek.audio.iter().any(|s| s.abs() > 0.01));
     assert_eq!(seek.audio, full[222..63_954]);
 }
+
+#[test]
+fn direct_width_is_reused_only_for_the_same_source_and_balance() {
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 32_000, 0.25, 18_000);
+    let mut project = direct_clip_project(true);
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let first = sample_window(&mut cache, &project, 1_000, 3_000).unwrap();
+    let scanned = cache.render_counters().width_probe_frames;
+    assert!(scanned > 0);
+    let second = sample_window(&mut cache, &project, 2_000, 4_000).unwrap();
+    assert_eq!(&first.audio[2_000..], &second.audio[..2_000]);
+    assert_eq!(cache.render_counters().width_probe_frames, scanned);
+
+    let media = root.path().join("voice.wav");
+    let modified = media.metadata().unwrap().modified().unwrap();
+    let replacement = tempfile::tempdir_in(root.path()).unwrap();
+    window_sample(replacement.path(), 32_000, 0.25, 32_000);
+    let file = replacement.path().join("voice.wav");
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    std::fs::rename(file, &media).unwrap();
+    let changed = sample_window(&mut cache, &project, 1_000, 3_000).unwrap();
+    assert_ne!(first.audio, changed.audio);
+    assert!(cache.render_counters().width_probe_frames > scanned);
+    project.tracks[0].mix.stereo_balance = true;
+    let balanced = sample_window(&mut cache, &project, 1_000, 3_000).unwrap();
+    assert_eq!(first.audio, balanced.audio);
+}
+
+#[test]
+fn source_change_between_lookup_and_direct_read_refuses_stale_width() {
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 32_000, 0.25, 32_000);
+    let project = direct_clip_project(true);
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    sample_window(&mut cache, &project, 1_000, 3_000).unwrap();
+    assert!(cache.direct_widths[0].is_some());
+    let clips = clips_by_track(&project);
+    let fingerprint = track_clip_fingerprint(&project, &project.tracks[0], 8000, Some(root.path()));
+    let pass = direct_audio::Pass {
+        prior: &cache.direct_widths,
+        fingerprints: &[fingerprint],
+        project: &project,
+        clips: &clips,
+        start: 1_000,
+        frames: 2_000,
+        skip: 0,
+        sample_rate: 8000,
+        root: Some(root.path()),
+        cancel: None,
+    };
+    // The local samples are unchanged. Only the later region becomes stereo.
+    window_sample(root.path(), 32_000, 0.25, 18_000);
+    assert!(pass.render(1).err().unwrap().contains("source changed"));
+}

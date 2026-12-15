@@ -2,6 +2,7 @@
 //! Offline/load time only: the audio callback reads the baked stereo buffer.
 
 use std::f64::consts::{PI, TAU};
+use std::ops::Range;
 
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
@@ -57,16 +58,23 @@ pub(crate) fn stretch_cancellable(
     if samples.is_empty() || ratio == 1.0 {
         return Ok(samples.to_vec());
     }
-    process(samples, ratio, cancellation)
+    let frames = crate::stretch::stretched_frames(samples.len() / 2, ratio);
+    continuous_window(samples, ratio, 0..frames, cancellation)
 }
 
-fn process(
+/// A slice of a validated non-unity, continuous musical plan. Use the entire
+/// source for onset detection, segment slopes and transient splice bounds.
+pub(crate) fn continuous_window(
     samples: &[f32],
     ratio: f64,
+    window: Range<usize>,
     cancellation: crate::clip_pcm::ClipCancellation<'_>,
 ) -> Result<Vec<f32>, String> {
     let frames_in = samples.len() / 2;
     let out_frames = crate::stretch::stretched_frames(frames_in, ratio);
+    if window.is_empty() || window.end > out_frames {
+        return Err("Invalid musical stretch window".into());
+    }
     let frames_out = (out_frames + FFT_SIZE / 2).div_ceil(HOP) + 1;
     let mono: Vec<f32> = samples
         .chunks_exact(2)
@@ -79,11 +87,18 @@ fn process(
         samples,
         &positions,
         &reset,
-        out_frames,
+        window.clone(),
         frames_in,
         cancellation,
     )?;
-    splice_transients(&mut output, samples, &onsets, ratio, frames_in, out_frames);
+    splice_transients(
+        &mut output,
+        samples,
+        &onsets,
+        ratio,
+        window.start,
+        out_frames,
+    );
     Ok(output)
 }
 
@@ -154,7 +169,7 @@ fn resynthesize(
     samples: &[f32],
     positions: &[isize],
     reset: &[bool],
-    out_frames: usize,
+    range: Range<usize>,
     frames_in: usize,
     cancellation: crate::clip_pcm::ClipCancellation<'_>,
 ) -> Result<Vec<f32>, String> {
@@ -178,13 +193,20 @@ fn resynthesize(
     let mut previous_left = vec![0.0_f64; BINS];
     let mut previous_right = vec![0.0_f64; BINS];
     let mut mid = vec![0.0_f64; BINS];
+    let out_frames = range.len();
     let mut output = vec![0.0_f32; out_frames * 2];
     let mut covered = vec![0.0_f32; out_frames];
     let scale = 1.0 / FFT_SIZE as f64;
     let half = (FFT_SIZE / 2) as isize;
     let mut previous_position = positions.first().copied().unwrap_or(0);
 
-    for (frame, &position) in positions.iter().enumerate() {
+    // A hop contributes [centre - half, centre + half). Start the phase
+    // recurrence at the last reset no later than the first contributing hop.
+    // A reset overwrites both phases and saves both analysis spectra.
+    let first = range.start.saturating_sub(FFT_SIZE / 2 - 1).div_ceil(HOP);
+    let begin = reset[..=first].iter().rposition(|&r| r).unwrap_or(0);
+    let end = (range.end + FFT_SIZE / 2).div_ceil(HOP);
+    for (frame, &position) in positions.iter().enumerate().take(end).skip(begin) {
         cancellation.check()?;
         let hop = (position - previous_position).max(1) as f64;
         previous_position = position;
@@ -234,6 +256,9 @@ fn resynthesize(
         );
         previous_left.copy_from_slice(&analysis_left);
         previous_right.copy_from_slice(&analysis_right);
+        if frame < first {
+            continue;
+        }
 
         for bin in 0..BINS {
             synthesis_left[bin] = Complex::from_polar(magnitude_left[bin], phase_left[bin]);
@@ -244,7 +269,7 @@ fn resynthesize(
         inverse.process(&mut synthesis_left);
         inverse.process(&mut synthesis_right);
 
-        let start = frame as isize * HOP as isize - half;
+        let start = frame as isize * HOP as isize - half - range.start as isize;
         for index in 0..FFT_SIZE {
             let destination = start + index as isize;
             if destination < 0 {
@@ -339,9 +364,11 @@ fn splice_transients(
     samples: &[f32],
     onsets: &[usize],
     ratio: f64,
-    frames_in: usize,
+    first: usize,
     out_frames: usize,
 ) {
+    let frames_in = samples.len() / 2;
+    let end = first + output.len() / 2;
     for (index, &onset) in onsets.iter().enumerate() {
         let target = (onset as f64 * ratio).round() as usize;
         if target >= out_frames {
@@ -359,6 +386,9 @@ fn splice_transients(
         let limit = (SPLICE_SPAN as f64 * ratio).round() as usize + HOP;
         let before = limit.min((target - previous) / 2);
         let after = limit.min((next - target) / 2);
+        if target + after <= first || target - before >= end {
+            continue;
+        }
         let fade_in = SPLICE_FADE.min(before).max(1);
         let fade_out = SPLICE_FADE.min(after).max(1);
         for offset in -(before as isize)..after as isize {
@@ -368,9 +398,10 @@ fn splice_transients(
             ) else {
                 continue;
             };
-            if destination >= out_frames || source >= frames_in {
+            if destination < first || destination >= end || source >= frames_in {
                 continue;
             }
+            let destination = destination - first;
             let gain = if offset < 0 {
                 (before as isize + offset) as f32 / fade_in as f32
             } else {
@@ -567,7 +598,7 @@ mod tests {
             &input,
             &positions,
             &reset,
-            mono.len(),
+            0..mono.len(),
             mono.len(),
             Default::default(),
         )
@@ -666,12 +697,12 @@ mod tests {
             &input,
             &positions,
             &reset,
-            out_frames,
+            0..out_frames,
             mono.len(),
             Default::default(),
         )
         .unwrap();
-        let spliced = process(&input, 1.5, Default::default()).unwrap();
+        let spliced = stretch(&input, 1.5).unwrap();
         let target = 72_000;
         let peak = |samples: &[f32]| {
             samples
@@ -697,6 +728,53 @@ mod tests {
             raw_db - spliced_db > 12.0,
             "splice must remove at least 12 dB ({raw_db:.1} -> {spliced_db:.1})"
         );
+    }
+
+    #[test]
+    fn continuous_musical_windows_match_full_phase_history_and_splice_edges() {
+        let mut seed = 47_u32;
+        for (frames, ratio, attacks) in [(240_059, 1.2001, true), (32_903, 0.8, false)] {
+            let mut input = stereo(&chord(frames));
+            if attacks {
+                // Sharp transients over a quiet bed cause multiple resets.
+                for (i, pair) in input.chunks_exact_mut(2).enumerate() {
+                    pair[0] *= 0.001;
+                    pair[1] *= 0.001;
+                    if i % 24_001 == 0 {
+                        pair[0] = 0.98;
+                    }
+                }
+            } else {
+                // The onset detector sees silence. Every late read has to
+                // reproduce the uninterrupted analysis history from frame 0.
+                for pair in input.chunks_exact_mut(2) {
+                    pair[1] = -pair[0];
+                }
+            }
+            let full = stretch(&input, ratio).unwrap();
+            let n = full.len() / 2;
+            let mut ranges = vec![0..1, 1024..4099, n - 2113..n, n - 1..n];
+            if attacks {
+                let at = (24_001.0 * ratio).round() as usize;
+                ranges.extend([at - 577..at, at..at + 1599, 32_008..n - 1003]);
+            }
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let start = seed as usize % n;
+                ranges.push(start..(start + 1 + (seed >> 16) as usize % 5003).min(n));
+            }
+            for range in ranges {
+                let part =
+                    continuous_window(&input, ratio, range.clone(), Default::default()).unwrap();
+                let expected = &full[range.start * 2..range.end * 2];
+                assert!(
+                    part.iter()
+                        .map(|x| x.to_bits())
+                        .eq(expected.iter().map(|x| x.to_bits())),
+                    "{range:?}"
+                );
+            }
+        }
     }
 
     #[test]

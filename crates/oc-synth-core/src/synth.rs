@@ -5464,6 +5464,13 @@ impl OpenSynth {
         }
     }
 
+    /// Wire channels receiving this MPE master's sustain and channel resets.
+    pub fn mpe_member_channels(&self, master: u8) -> Option<std::ops::RangeInclusive<u8>> {
+        let (_, range) = self.mpe_zone_for_master(master)?;
+        let (first, last) = range.bounds();
+        Some(first..=last)
+    }
+
     fn mpe_allocate_member(&mut self, zone: usize, range: MpeMemberRange) -> u8 {
         let (low, high) = range.bounds();
         let span = high - low + 1;
@@ -5587,9 +5594,8 @@ impl OpenSynth {
     }
 
     pub fn set_sustain(&mut self, channel: u8, enabled: bool) {
-        if let Some((_, range)) = self.mpe_zone_for_master(channel) {
-            let (low, high) = range.bounds();
-            for member in low..=high {
+        if let Some(members) = self.mpe_member_channels(channel) {
+            for member in members {
                 self.set_sustain(member, enabled);
             }
             return;
@@ -5694,9 +5700,8 @@ impl OpenSynth {
 
     pub fn all_notes_off(&mut self, channel: u8) {
         let channel = channel.min(15);
-        if let Some((_, range)) = self.mpe_zone_for_master(channel) {
-            let (low, high) = range.bounds();
-            for member in low..=high {
+        if let Some(members) = self.mpe_member_channels(channel) {
+            for member in members {
                 self.all_notes_off(member);
             }
             return;
@@ -5727,9 +5732,8 @@ impl OpenSynth {
 
     pub fn all_sound_off(&mut self, channel: u8) {
         let channel = channel.min(15);
-        if let Some((_, range)) = self.mpe_zone_for_master(channel) {
-            let (low, high) = range.bounds();
-            for member in low..=high {
+        if let Some(members) = self.mpe_member_channels(channel) {
+            for member in members {
                 self.all_sound_off(member);
             }
             return;
@@ -5762,9 +5766,8 @@ impl OpenSynth {
 
     pub fn reset_controllers(&mut self, channel: u8) {
         let channel = channel.min(15);
-        if let Some((_, range)) = self.mpe_zone_for_master(channel) {
-            let (low, high) = range.bounds();
-            for member in low..=high {
+        if let Some(members) = self.mpe_member_channels(channel) {
+            for member in members {
                 self.reset_controllers(member);
             }
             return;

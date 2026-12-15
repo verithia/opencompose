@@ -14,7 +14,7 @@ use std::fmt::Write;
 
 // At most 64 MiB of interleaved history. Scratch grows with the block size,
 // never the length of the program. Bound the decoded assets independently.
-const MAX_FRAMES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_FRAMES: usize = 8 * 1024 * 1024;
 const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
 const BLOCK: usize = 32_768;
 const MAX_SFZ_BYTES: usize = 16 * 1024 * 1024;
@@ -85,8 +85,16 @@ struct Lane {
     params: Vec<(String, ParamValue)>,
     events: Vec<MidiEvent>,
     sampler: Option<Sampler>,
+    release_fits: bool,
     symmetric: bool,
     files: Box<[u32]>,
+}
+
+fn opens_sampler(event: &MidiEvent) -> bool {
+    matches!(
+        event.event,
+        MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. } | MidiMessage::NativeVoice(_)
+    )
 }
 
 struct SourceJob<'a> {
@@ -160,6 +168,15 @@ pub(in crate::render_cache) struct SamplerPrefix {
     audio: Vec<f32>,
 }
 
+struct Span {
+    start: u64,
+    target: u64,
+    guaranteed: u64,
+    prove_end: bool,
+}
+
+type MasterBlock<'a> = (&'a mut [f32], PluginTransport);
+
 impl SamplerPrefix {
     pub(in crate::render_cache) fn prepare(
         cache: &RenderCache,
@@ -190,6 +207,7 @@ impl SamplerPrefix {
                 params,
                 events: Vec::new(),
                 sampler: None,
+                release_fits: false,
                 symmetric: false,
                 files: Box::default(),
             });
@@ -277,6 +295,16 @@ impl SamplerPrefix {
         sources == self.sources
     }
 
+    #[cfg(test)]
+    pub(in crate::render_cache) fn append_master_probe(&mut self, probe: Box<dyn AudioEffect>) {
+        self.graph
+            .get_mut()
+            .unwrap()
+            .master_chain
+            .effects
+            .push(probe);
+    }
+
     pub(super) fn covers(&self, end: u64) -> bool {
         (self.audio.len() / 2) as u64 >= end.saturating_add(self.latency)
     }
@@ -288,13 +316,54 @@ impl SamplerPrefix {
         workers: crate::render_parallel::RenderWorkerOptions,
     ) -> Result<bool, String> {
         let target = end.saturating_add(self.latency);
-        // Tail and padding policy remain owned by the ordinary renderer.
-        if target > self.last_event || target > MAX_FRAMES as u64 {
+        // source_horizon::render_horizon always includes the fallback tail
+        // after the last event. Continue actual voices, sends and effects
+        // through that lower bound, including the latency needed to read the
+        // master. Never infer silence or use an assumed longer release.
+        let tail = u64::from(self.rate) * u64::from(DEFAULT_RENDER_TAIL_SECONDS);
+        let Some(guaranteed) = self.last_event.checked_add(tail) else {
+            return Ok(false);
+        };
+        if target > MAX_FRAMES as u64 {
             return Ok(false);
         }
         let cancel = cache.cancel.as_ref();
         let graph = self.graph.get_mut().expect("exclusively owned sampler mix");
-        let mut start = (self.audio.len() / 2) as u64;
+        // Only the full pass knows whether a requested suffix is padding.
+        // For the sampler-only graph we can prove its exact horizon when
+        // every declared source release fits the default tail and the graph
+        // adds no tail or routing latency. The master still needs a flush.
+        let prove_end = target > guaranteed;
+        let target = if prove_end {
+            if cache.minimum_duration_seconds != 0.0
+                || graph.pre_master_latency_samples() != 0
+                || graph.max_effect_tail_samples() != 0
+            {
+                return Ok(false);
+            }
+            for lane in &self.lanes {
+                if crate::render_cancel::stopped(cancel) {
+                    return Err(crate::render_cancel::cancelled());
+                }
+                // Warm lanes have already passed the prefix identity check.
+                // Every pending voice event precedes the cutoff, so the load
+                // below can prove its release before we flush. Even a silent
+                // lane can lengthen the ordinary render. Decline if it would
+                // never load, avoiding an extra sidecar read.
+                let eligible = if lane.sampler.is_some() {
+                    lane.release_fits
+                } else {
+                    lane.events.iter().any(opens_sampler)
+                };
+                if !eligible {
+                    return Ok(false);
+                }
+            }
+            target.min(guaranteed.saturating_add(self.latency))
+        } else {
+            target
+        };
+        let start = (self.audio.len() / 2) as u64;
         // Power-of-two growth keeps an oddly sized first window from
         // doubling capacity beyond the history limit.
         let required = target as usize * 2;
@@ -309,17 +378,93 @@ impl SamplerPrefix {
                 Ok(true)
             };
         }
+        if crate::render_cancel::stopped(cancel) {
+            return Err(crate::render_cancel::cancelled());
+        }
+        let span = Span {
+            start,
+            target,
+            guaranteed,
+            prove_end,
+        };
+        // The caller may change media at progress boundaries, so do not
+        // advance the producer past a callback. Short extensions keep their
+        // existing worker pool. Reserve one configured worker for the master.
+        if workers.workers() >= 3
+            && target - start >= 2 * BLOCK as u64
+            && cache.progress.is_none()
+            && let Some(mut master) = graph.take_sampler_master(BLOCK)?
+        {
+            let result = std::thread::scope(|scope| {
+                let (send, receive) = std::sync::mpsc::sync_channel::<MasterBlock<'_>>(0);
+                let master = &mut master;
+                let worker = std::thread::Builder::new()
+                    .name("range-master".into())
+                    .spawn_scoped(scope, move || -> Result<(), String> {
+                        for (output, transport) in receive {
+                            if crate::render_cancel::stopped(cancel) {
+                                return Err(crate::render_cancel::cancelled());
+                            }
+                            let began = std::time::Instant::now();
+                            master.process(output, &transport, cancel)?;
+                            crate::stage_log::push_worker("sampler window master", began);
+                        }
+                        Ok(())
+                    })
+                    .map_err(|error| error.to_string())?;
+                // Ownership of the only sender ends on every exit, even a
+                // declined width proof. Join before consulting either result.
+                let mixed = self.mix_blocks(cache, span, workers.workers() - 1, Some(send));
+                worker
+                    .join()
+                    .map_err(|_| "Sampler master worker panicked".to_string())??;
+                mixed
+            });
+            master.restore(self.graph.get_mut().expect("exclusively owned sampler mix"));
+            if crate::render_cancel::stopped(cancel) {
+                return Err(crate::render_cancel::cancelled());
+            }
+            return result;
+        }
+        self.mix_blocks(cache, span, workers.workers(), None)
+    }
+
+    fn mix_blocks<'a>(
+        &'a mut self,
+        cache: &RenderCache,
+        span: Span,
+        workers: usize,
+        send: Option<std::sync::mpsc::SyncSender<MasterBlock<'a>>>,
+    ) -> Result<bool, String> {
+        let Span {
+            mut start,
+            target,
+            guaranteed,
+            prove_end,
+        } = span;
+        let graph = self.graph.get_mut().expect("exclusively owned sampler mix");
+        let cancel = cache.cancel.as_ref();
+        // Capacity was admitted above. Each handoff transfers exclusive
+        // access to disjoint stereo frames, without another history buffer.
+        self.audio.resize(target as usize * 2, 0.0);
+        let mut remaining = &mut self.audio[start as usize * 2..];
         // A request owns its workers and scratch. A hit needs neither, and
         // the cached DSP state never keeps a thread alive between requests.
         let mut source_workers = None;
-        let parallelism = workers.workers().min(self.lanes.len());
+        let parallelism = workers.min(self.lanes.len());
         let mut buffers = vec![Vec::new(); self.lanes.len()];
         let rate = self.rate;
         while start < target {
             if crate::render_cancel::stopped(cancel) {
                 return Err(crate::render_cancel::cancelled());
             }
-            let stop = target.min(start + BLOCK as u64);
+            let flushing = start >= guaranteed;
+            let limit = if flushing {
+                target
+            } else {
+                target.min(guaranteed)
+            };
+            let stop = limit.min(start + BLOCK as u64);
             let samples = (stop - start) as usize * 2;
             let mut jobs = Vec::with_capacity(self.lanes.len());
             jobs.resize_with(self.lanes.len(), || None);
@@ -329,6 +474,12 @@ impl SamplerPrefix {
                 if crate::render_cancel::stopped(cancel) {
                     return Err(crate::render_cancel::cancelled());
                 }
+                if flushing {
+                    // The complete renderer pads track inputs with silence
+                    // while running the master's remaining lookahead.
+                    buffer.resize(samples, 0.0);
+                    continue;
+                }
                 let first = lane
                     .events
                     .partition_point(|event| event.time_samples < start);
@@ -337,14 +488,7 @@ impl SamplerPrefix {
                     .partition_point(|event| event.time_samples < stop);
                 let events = &lane.events[first..last];
                 if lane.sampler.is_none() {
-                    if !events.iter().any(|event| {
-                        matches!(
-                            event.event,
-                            MidiMessage::NoteOn { .. }
-                                | MidiMessage::NoteOff { .. }
-                                | MidiMessage::NativeVoice(_)
-                        )
-                    }) {
+                    if !events.iter().any(opens_sampler) {
                         continue;
                     }
                     let _stage = crate::stage_log::stage("sampler window load");
@@ -356,6 +500,13 @@ impl SamplerPrefix {
                     if patch.regions.len() > 4096
                         || self.sources.values().map(String::len).sum::<usize>() > MAX_SFZ_BYTES
                     {
+                        return Ok(false);
+                    }
+                    // Certify the exact patch that supplies the voice. A
+                    // separate file read can observe a different release.
+                    lane.release_fits =
+                        patch.max_release_seconds() <= f64::from(DEFAULT_RENDER_TAIL_SECONDS);
+                    if prove_end && !lane.release_fits {
                         return Ok(false);
                     }
                     let available = MAX_ASSET_BYTES
@@ -420,15 +571,16 @@ impl SamplerPrefix {
                 );
             }
             let transport = project_transport(&self.project, start, self.rate);
-            let offset = self.audio.len();
+            let output = remaining
+                .split_off_mut(..samples)
+                .expect("block within sampler extension");
             let scheduled = if let Some(pool) = source_workers.as_mut() {
                 let _stage = crate::stage_log::stage("sampler window scheduled mix");
-                self.audio.resize(offset + samples, 0.0);
                 graph
                     .process_offline_with_sources(
                         &mut buffers,
                         Some(&transport),
-                        &mut self.audio[offset..],
+                        output,
                         pool,
                         &SamplerBlock {
                             jobs: DisjointSlice::new(&mut jobs),
@@ -442,7 +594,6 @@ impl SamplerPrefix {
                 false
             };
             if !scheduled {
-                self.audio.truncate(offset);
                 let _stage = crate::stage_log::stage("sampler window serial mix");
                 for (job, buffer) in jobs.iter_mut().zip(&mut buffers) {
                     if let Some(job) = job {
@@ -457,9 +608,9 @@ impl SamplerPrefix {
                 if buffers.iter().all(Vec::is_empty) {
                     buffers[0].resize(samples, 0.0);
                 }
-                self.audio.extend(graph.mix_processed_in_pool(
+                output.copy_from_slice(&graph.mix_processed_in_pool(
                     &mut buffers,
-                    Some(transport),
+                    Some(transport.clone()),
                     None,
                     &HashMap::new(),
                     1,
@@ -469,6 +620,10 @@ impl SamplerPrefix {
             crate::processing_failure::graph(graph, cancel).map_err(|error| error.to_string())?;
             if jobs.iter().flatten().any(|job| job.ambiguous) {
                 return Ok(false);
+            }
+            if let Some(send) = &send {
+                send.send((output, transport))
+                    .map_err(|_| "Sampler master worker stopped".to_string())?;
             }
             start = stop;
             cache.report_progress(

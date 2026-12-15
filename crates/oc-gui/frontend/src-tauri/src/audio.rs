@@ -951,9 +951,9 @@ impl AudioState {
         self.parked_cursor = self
             .parked_cursor
             .or_else(|| {
-                self.render_thread.as_ref().map(|rt| {
-                    ParkedCursor::Seek(rt.playback.play_cursor_frames.load(Ordering::Acquire))
-                })
+                self.render_thread
+                    .as_ref()
+                    .map(|rt| ParkedCursor::Seek(rt.playback.timeline_frames()))
             })
             .or_else(|| {
                 self.playback
@@ -998,7 +998,7 @@ impl AudioState {
         let resume = retry.is_none();
         let frame = match retry {
             Some(cursor) => pending_frame.unwrap_or_else(|| cursor.frame()),
-            None => rt.playback.play_cursor_frames.load(Ordering::Acquire),
+            None => rt.playback.timeline_frames(),
         };
         rt.send(RenderCommand::Play {
             start_frame: frame,
@@ -1097,7 +1097,7 @@ impl AudioState {
         if self.parked_cursor.is_some()
             || self.pending_count_in.is_some()
             || self.pending_start.is_some_and(|start| !start.applied(pb))
-            || pb.count_in_remaining.load(Ordering::Acquire) != 0
+            || pb.progress().remaining.load(Ordering::Acquire) != 0
         {
             return None;
         }
@@ -1114,7 +1114,7 @@ impl AudioState {
             && let Some(rt) = &self.render_thread
         {
             let pb = &rt.playback;
-            let remaining = pb.count_in_remaining.load(Ordering::Acquire);
+            let remaining = pb.progress().remaining.load(Ordering::Acquire);
             let total = pb.total_frames.load(Ordering::Acquire);
             let pending = self.pending_cursor_frame(pb);
             let played_out = pending.is_none() && pb.has_played_out();
@@ -1355,7 +1355,7 @@ impl AudioState {
         if streaming && let Some(ref rt) = self.render_thread {
             let pb = &rt.playback;
             let starting = self.pending_start;
-            let count_in_remaining = pb.count_in_remaining.load(Ordering::Acquire);
+            let count_in_remaining = pb.progress().remaining.load(Ordering::Acquire);
             let total_frames = pb.total_frames.load(Ordering::Acquire);
             let pending = self.pending_cursor_frame(pb);
             let played_out = pending.is_none() && pb.has_played_out();
@@ -1738,8 +1738,7 @@ impl AudioState {
                     .as_ref()
                     .unwrap()
                     .playback
-                    .play_cursor_frames
-                    .load(Ordering::Acquire),
+                    .timeline_frames(),
                 true,
             ),
         };
@@ -2198,8 +2197,7 @@ impl AudioState {
             }
             let frame = render
                 .playback
-                .play_cursor_frames
-                .load(Ordering::Acquire)
+                .timeline_frames()
                 .max(self.audition_start_frame);
             if self.audition_end_frame.is_some_and(|end| frame >= end) {
                 self.audition_paused = false;
@@ -2222,7 +2220,7 @@ impl AudioState {
                 return Err(error);
             }
             render.send(RenderCommand::Play {
-                start_frame: render.playback.play_cursor_frames.load(Ordering::Acquire),
+                start_frame: render.playback.timeline_frames(),
                 resume: true,
                 end_frame: self.audition_end_frame,
             });
@@ -2274,7 +2272,7 @@ impl AudioState {
         let frames = self
             .audition_render
             .as_ref()
-            .map(|r| r.playback.play_cursor_frames.load(Ordering::Acquire))
+            .map(|r| r.playback.timeline_frames())
             .or_else(|| {
                 self.audition_playback
                     .as_ref()
@@ -2417,11 +2415,8 @@ impl AudioState {
                 pending.retry = Some(ParkedCursor::Seek(frame));
             }
             if let Some(ref rt) = self.render_thread {
-                // Update the shared cursor immediately so transport_snapshot
-                // reads the correct position without waiting for the render thread.
-                rt.playback
-                    .play_cursor_frames
-                    .store(frame, Ordering::Release);
+                // pending_live_seek owns the immediate display until the worker
+                // installs a fresh execution cursor.
                 rt.playback.first_block.begin_at(now_ns(), StartPath::Seek);
                 rt.send(RenderCommand::Seek { frame });
                 self.pending_live_seek = Some((
@@ -2844,7 +2839,7 @@ impl AudioState {
             && self
                 .render_thread
                 .as_ref()
-                .is_none_or(|rt| rt.playback.play_cursor_frames.load(Ordering::Acquire) == 0);
+                .is_none_or(|rt| rt.playback.timeline_frames() == 0);
 
         // Send project to render thread (it will load in background)
         #[cfg(test)]
@@ -3020,15 +3015,13 @@ impl AudioState {
                 .as_ref()
                 .unwrap()
                 .playback
-                .play_cursor_frames
-                .load(Ordering::Acquire),
+                .timeline_frames(),
             self.audition_pair
                 .as_ref()
                 .unwrap()
                 .0
                 .playback
-                .play_cursor_frames
-                .load(Ordering::Acquire),
+                .timeline_frames(),
         )
     }
 
@@ -3040,8 +3033,7 @@ impl AudioState {
         selected.store(side, Ordering::Release);
         if let Some(first) = &self.audition_render {
             let ended = self.audition_end_frame.is_some_and(|end| {
-                first.playback.play_cursor_frames.load(Ordering::Acquire) >= end
-                    && second.playback.play_cursor_frames.load(Ordering::Acquire) >= end
+                first.playback.timeline_frames() >= end && second.playback.timeline_frames() >= end
             });
             if ended {
                 self.audition_paused = false;
@@ -3489,8 +3481,7 @@ impl AudioState {
             return Err(format!("Track preview failed: {error}"));
         }
         let requested = self.parked_cursor.map(ParkedCursor::frame);
-        let start_frame =
-            requested.unwrap_or_else(|| rt.playback.play_cursor_frames.load(Ordering::Acquire));
+        let start_frame = requested.unwrap_or_else(|| rt.playback.timeline_frames());
         let resume = requested.is_none();
         if end_frame.is_some_and(|end| start_frame >= end) {
             return Err("Track preview has finished; start it again".into());
@@ -4509,6 +4500,16 @@ impl RenderSink for PairedStreamingSource {
     }
 
     fn fill(&self, output: &mut [f32]) {
+        self.consume_pair(output, || {});
+    }
+    fn failed(&self, error: String) {
+        StreamingSink(self.a.clone()).failed(error.clone());
+        StreamingSink(self.b.clone()).failed(error);
+    }
+}
+
+impl PairedStreamingSource {
+    fn consume_pair(&self, output: &mut [f32], before_commit: impl FnOnce()) {
         output.fill(0.0);
         // Empty callbacks acknowledge seeks even while paused, without consuming.
         for playback in [&self.a, &self.b] {
@@ -4528,10 +4529,18 @@ impl RenderSink for PairedStreamingSource {
         }) {
             return;
         }
+        let (Some(left), Some(right)) = (
+            self.a
+                .enter_device_run(self.a.callback_generation.load(Ordering::Acquire)),
+            self.b
+                .enter_device_run(self.b.callback_generation.load(Ordering::Acquire)),
+        ) else {
+            return;
+        };
         // A completed pair can restart its two workers independently; wait
         // until both seek handshakes have reached the same cursor.
-        if self.a.play_cursor_frames.load(Ordering::Acquire)
-            != self.b.play_cursor_frames.load(Ordering::Acquire)
+        if left.progress().cursor.load(Ordering::Acquire)
+            != right.progress().cursor.load(Ordering::Acquire)
         {
             return;
         }
@@ -4548,6 +4557,9 @@ impl RenderSink for PairedStreamingSource {
         }) {
             return;
         }
+        if !left.current() || !right.current() {
+            return;
+        }
         let side = self.selected.load(Ordering::Acquire);
         let mut gains = self
             .previous
@@ -4558,7 +4570,15 @@ impl RenderSink for PairedStreamingSource {
             .each_ref()
             .map(|g| f32::from_bits(g.load(Ordering::Acquire)));
         let steps = std::array::from_fn::<_, 2, _>(|i| (targets[i] - gains[i]) / self.ramp_frames);
-        for (index, sample) in output.iter_mut().take(samples).enumerate() {
+        let (Ok(a_chunk), Ok(b_chunk)) = (a.read_chunk(samples), b.read_chunk(samples)) else {
+            return;
+        };
+        let (head, tail) = if side {
+            b_chunk.as_slices()
+        } else {
+            a_chunk.as_slices()
+        };
+        for (index, (sample, input)) in output.iter_mut().zip(head.iter().chain(tail)).enumerate() {
             if index % 2 == 0 {
                 for i in 0..2 {
                     if (targets[i] - gains[i]).abs() <= steps[i].abs() {
@@ -4568,26 +4588,31 @@ impl RenderSink for PairedStreamingSource {
                     }
                 }
             }
-            let av = a.pop().expect("paired ring availability");
-            let bv = b.pop().expect("paired ring availability");
-            *sample = if side { bv * gains[1] } else { av * gains[0] };
+            *sample = *input * gains[usize::from(side)];
+        }
+        // Hold both read reservations until both runs are still current.
+        // Dropping either reservation consumes nothing on the surviving side.
+        before_commit();
+        if !left.current() || !right.current() {
+            output.fill(0.0);
+            return;
+        }
+        a_chunk.commit_all();
+        b_chunk.commit_all();
+        for playback in [&self.a, &self.b] {
+            playback.consumed_samples(samples);
         }
         for (previous, gain) in self.previous.iter().zip(gains) {
             previous.store(gain.to_bits(), Ordering::Relaxed);
         }
-        for playback in [&self.a, &self.b] {
-            playback.consumed_samples(samples);
-            playback
-                .play_cursor_frames
+        for (playback, run) in [(&self.a, &left), (&self.b, &right)] {
+            run.progress()
+                .cursor
                 .fetch_add((samples / 2) as u64, Ordering::Release);
             playback
                 .device_buffer_frames
                 .store((output.len() / 2) as u64, Ordering::Relaxed);
         }
-    }
-    fn failed(&self, error: String) {
-        StreamingSink(self.a.clone()).failed(error.clone());
-        StreamingSink(self.b.clone()).failed(error);
     }
 }
 
@@ -4727,6 +4752,11 @@ fn audio_callback(output: &mut [f32], playback: &AudioPlayback) {
 /// audio to play) and on the end of the pass, which is not counted as one.
 /// On seek: discards stale data from the old position before reading new audio.
 pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingPlayback) {
+    consume_stream(output, playback, || {});
+}
+
+fn consume_stream(output: &mut [f32], playback: &StreamingPlayback, before_commit: impl FnOnce()) {
+    let trace = playback.first_block.seq();
     let take_run = playback.play_applied.load(Ordering::Acquire);
     // SAFETY: The audio callback is the only thread that reads from the consumer.
     // This is guaranteed by cpal's single-callback-thread model.
@@ -4765,10 +4795,15 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
         return;
     }
 
+    let Some(run) = playback.enter_device_run(current_gen) else {
+        output.fill(0.0);
+        return;
+    };
+    let progress = run.progress();
     let available = consumer.slots();
     // An old callback may have stalled across the producer timeout. Never
     // include newly queued samples in the old generation's read.
-    if playback.seek_generation.load(Ordering::Acquire) != current_gen {
+    if !run.current() || playback.seek_generation.load(Ordering::Acquire) != current_gen {
         output.fill(0.0);
         return;
     }
@@ -4779,7 +4814,7 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
         // empty ring is the end of the program rather than a starve. Clearing
         // the fade keeps the next play starting on its own first sample.
         if playback.has_played_out() {
-            playback.resume_fade.store(0, Ordering::Relaxed);
+            progress.fade.store(0, Ordering::Relaxed);
             output.fill(0.0);
             return;
         }
@@ -4789,9 +4824,7 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
         // dip instead of a step into the waveform.
         if playback.ready.load(Ordering::Acquire) {
             playback.underruns.fetch_add(1, Ordering::Relaxed);
-            playback
-                .resume_fade
-                .store(RESUME_FADE_FRAMES, Ordering::Relaxed);
+            progress.fade.store(RESUME_FADE_FRAMES, Ordering::Relaxed);
         }
         output.fill(0.0);
         return;
@@ -4810,21 +4843,24 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
             written += second_len;
         }
         // Audio that follows a starve fades in.
-        let mut resume_fade = playback.resume_fade.load(Ordering::Relaxed);
+        let mut resume_fade = progress.fade.load(Ordering::Relaxed);
         if resume_fade > 0 {
             fade_in_head(output, written / 2, &mut resume_fade);
-            playback.resume_fade.store(resume_fade, Ordering::Relaxed);
+            progress.fade.store(resume_fade, Ordering::Relaxed);
         }
         // Audio that stops early fades out instead of stepping to silence, and
         // the audio after it fades in for the same reason.
         if written < requested {
             if playback.ready.load(Ordering::Acquire) {
                 fade_out_tail(output, written);
-                playback
-                    .resume_fade
-                    .store(RESUME_FADE_FRAMES, Ordering::Relaxed);
+                progress.fade.store(RESUME_FADE_FRAMES, Ordering::Relaxed);
             }
             output[written..].fill(0.0);
+        }
+        before_commit();
+        if !run.current() {
+            output.fill(0.0);
+            return;
         }
         read_chunk.commit_all();
         playback.consumed_samples(written);
@@ -4833,17 +4869,17 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
         // not for the count-in: it sounds before the timeline and is not part
         // of its position.
         let frames_read = (written / 2) as u64;
-        let count_in_left = playback.count_in_remaining.load(Ordering::Acquire);
+        let count_in_left = progress.remaining.load(Ordering::Acquire);
         let count_in_read = frames_read.min(count_in_left);
         if count_in_read > 0 {
-            playback
-                .count_in_remaining
+            progress
+                .remaining
                 .store(count_in_left - count_in_read, Ordering::Release);
         }
         if frames_read > count_in_read {
-            playback.count_take_device_frames(take_run, frames_read - count_in_read);
-            playback
-                .play_cursor_frames
+            progress.count_take(take_run, frames_read - count_in_read);
+            progress
+                .cursor
                 .fetch_add(frames_read - count_in_read, Ordering::Release);
         }
         // A loop wrap keeps the ring running across the seam, so the playhead
@@ -4851,15 +4887,16 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
         if frames_read > 0
             && let Some(seam) = playback.loop_seam()
         {
-            let cursor = playback.timeline_frames();
+            let cursor = progress.cursor.load(Ordering::Relaxed);
             if cursor >= seam.end {
-                playback
-                    .play_cursor_frames
+                progress
+                    .cursor
                     .store(seam.start + (cursor - seam.end), Ordering::Release);
             }
         }
         // The first non-empty block for this start is now at the device sink.
-        playback.first_block.observe(
+        playback.first_block.observe_for(
+            trace,
             frames_read,
             (output.len() / 2) as u64,
             (available / 2).saturating_sub(frames_read as usize) as u64,
@@ -4869,7 +4906,7 @@ pub(crate) fn streaming_audio_callback(output: &mut [f32], playback: &StreamingP
     }
     // Scrub mute silences output, not the transport clock or seek handshake.
     // Consume only this callback's frames, never discard the whole lookahead.
-    if playback.muted.load(Ordering::Acquire) {
+    if !run.current() || playback.muted.load(Ordering::Acquire) {
         output.fill(0.0);
     }
 }

@@ -357,12 +357,10 @@ fn spawn_analysis(request: AbAnalysis) {
                     return Err("analysis timeout".into());
                 }
                 let mut block = [0.0; 512];
-                let before = render.playback.play_cursor_frames.load(Ordering::Acquire);
+                let before = render.playback.timeline_frames();
                 let take = block.len().min(frames as usize * 2 - samples.len());
                 crate::audio::streaming_audio_callback(&mut block[..take], &render.playback);
-                let count = (render.playback.play_cursor_frames.load(Ordering::Acquire) - before)
-                    as usize
-                    * 2;
+                let count = (render.playback.timeline_frames() - before) as usize * 2;
                 samples.extend_from_slice(&block[..count.min(take)]);
                 if count == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(2));

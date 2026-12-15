@@ -72,7 +72,8 @@ pub trait BlockSources: Sync {
     unsafe fn render(&self, source: usize);
 
     /// Sum the sources of `track` into `buffer`, which holds the block's
-    /// silence, and into the track's auxiliary outputs.
+    /// silence, and into the track's auxiliary outputs. An offline pass with
+    /// prefilled tracks and no source jobs leaves that existing sum in place.
     ///
     /// # Safety
     /// Called once per block for each track, after `render` returned for
@@ -280,6 +281,7 @@ struct FlowBlock<'a> {
     source_latencies: &'a [u32],
     performance_sends: &'a HashMap<(usize, String), crate::performance_send::SendEnvelope>,
     prepared_tracks: &'a [prepared::PreparedTrack],
+    seek_suspended: &'a [bool],
     track_taps: &'a prepared::PreparedSignals,
     send_start: u64,
     ramp_frames: u32,
@@ -680,6 +682,13 @@ fn buses_capacity(graph: &AudioGraph) -> usize {
         .unwrap_or(0)
 }
 
+/// Streaming reuses prepared storage. A one-shot mix can hand its master
+/// directly to the renderer and discard the consumed preparation.
+enum BlockOutput<'a> {
+    Copy(&'a mut [f32]),
+    Take(usize, &'a mut Vec<f32>),
+}
+
 impl AudioGraph {
     /// Track chains with the free chains spread over `workers`.
     pub(super) fn process_track_effects_parallel(
@@ -701,9 +710,11 @@ impl AudioGraph {
             .parallel
             .take()
             .expect("prepared graphs carry a plan");
+        let seek_suspended = &prepared.seek_suspended;
         for &index in &plan.free_tracks {
-            if !self.routing.get(index).is_some_and(|route| route.mute)
-                || self.key_plan.is_tapped(index)
+            if seek_suspended.get(index) != Some(&true)
+                && (!self.routing.get(index).is_some_and(|route| route.mute)
+                    || self.key_plan.is_tapped(index))
             {
                 self.tap_spectrum(&SpectrumTarget::Track(index), &track_buffers[index]);
             }
@@ -719,7 +730,9 @@ impl AudioGraph {
             let free = &plan.free_tracks;
             let result = workers.dispatch(free.len(), &|job| {
                 let index = free[job];
-                if routing.get(index).is_some_and(|route| route.mute) && !key_plan.is_tapped(index)
+                if seek_suspended.get(index) == Some(&true)
+                    || (routing.get(index).is_some_and(|route| route.mute)
+                        && !key_plan.is_tapped(index))
                 {
                     return;
                 }
@@ -741,6 +754,9 @@ impl AudioGraph {
             } else {
                 position
             };
+            if prepared.seek_suspended.get(index) == Some(&true) {
+                continue;
+            }
             let tapped = self.key_plan.is_tapped(index);
             if self.routing.get(index).is_some_and(|route| route.mute) && !tapped {
                 continue;
@@ -952,7 +968,13 @@ impl AudioGraph {
         workers: &mut BlockWorkers,
         sources: &dyn BlockSources,
     ) -> Result<bool, PreparationError> {
-        self.process_scheduled_block::<true>(tracks, transport, output, workers, sources)
+        self.process_scheduled_block::<true>(
+            tracks,
+            transport,
+            BlockOutput::Copy(output),
+            workers,
+            sources,
+        )
     }
 
     /// Offline blocks can have empty tracks when a lane is idle and has no
@@ -969,26 +991,58 @@ impl AudioGraph {
             self.set_block_sources(Some(sources.source_tracks()));
         }
         self.ensure_prepared(tracks, &HashMap::new(), output.len());
-        self.process_scheduled_block::<false>(tracks, transport, output, workers, sources)
+        self.process_scheduled_block::<false>(
+            tracks,
+            transport,
+            BlockOutput::Copy(output),
+            workers,
+            sources,
+        )
+    }
+
+    /// Schedule a final offline mix. No further block will reuse its master.
+    pub(crate) fn take_offline_mix(
+        &mut self,
+        tracks: &mut [Vec<f32>],
+        transport: &PluginTransport,
+        samples: usize,
+        workers: &mut BlockWorkers,
+        sources: &dyn BlockSources,
+    ) -> Result<Option<Vec<f32>>, PreparationError> {
+        self.set_block_sources(Some(sources.source_tracks()));
+        self.ensure_prepared(tracks, &HashMap::new(), samples);
+        let mut master = Vec::new();
+        let ran = self.process_scheduled_block::<false>(
+            tracks,
+            Some(transport),
+            BlockOutput::Take(samples, &mut master),
+            workers,
+            sources,
+        )?;
+        Ok(ran.then_some(master))
     }
 
     fn process_scheduled_block<const STREAMING: bool>(
         &mut self,
         tracks: &mut [Vec<f32>],
         transport: Option<&PluginTransport>,
-        output: &mut [f32],
+        output: BlockOutput<'_>,
         workers: &mut BlockWorkers,
         sources: &dyn BlockSources,
     ) -> Result<bool, PreparationError> {
+        let samples = match &output {
+            BlockOutput::Copy(buffer) => buffer.len(),
+            BlockOutput::Take(samples, _) => *samples,
+        };
         let prepared = self
             .prepared
             .as_ref()
             .ok_or(PreparationError::NotPrepared)?;
         let no_aux = HashMap::new();
-        prepared.preflight(self, tracks, &no_aux, output.len())?;
+        prepared.preflight(self, tracks, &no_aux, samples)?;
         if let Some(transport) = transport {
             transport
-                .checked_block_end(output.len() / 2)
+                .checked_block_end(samples / 2)
                 .map_err(PreparationError::TransportRange)?;
         }
         if let Some(error) = self
@@ -1000,11 +1054,11 @@ impl AudioGraph {
         {
             return Err(PreparationError::ChainProcessing(error));
         }
-        if output.is_empty()
+        if samples == 0
             || workers.parallelism() <= 1
             || tracks
                 .iter()
-                .any(|track| track.len() != output.len() && (STREAMING || !track.is_empty()))
+                .any(|track| track.len() != samples && (STREAMING || !track.is_empty()))
             || !self.schedules_sources(tracks.len(), sources.source_tracks())
         {
             return Ok(false);
@@ -1028,7 +1082,7 @@ impl AudioGraph {
             plan,
             FlowInput {
                 tracks,
-                samples: output.len(),
+                samples,
                 transport,
                 sources,
             },
@@ -1040,9 +1094,14 @@ impl AudioGraph {
         let mut master = std::mem::take(&mut prepared.master);
         let ramp_frames = gain_ramp::ramp_frames(self.sample_rate);
         self.finish_master(&mut master, &prepared, transport, ramp_frames, None);
-        output.copy_from_slice(&master);
-        prepared.master = master;
-        self.prepared = Some(prepared);
+        match output {
+            BlockOutput::Copy(buffer) => {
+                buffer.copy_from_slice(&master);
+                prepared.master = master;
+                self.prepared = Some(prepared);
+            }
+            BlockOutput::Take(_, owned) => *owned = master,
+        }
         Ok(true)
     }
 
@@ -1127,6 +1186,7 @@ impl AudioGraph {
                 source_latencies: &self.source_latencies,
                 performance_sends: &self.performance_sends,
                 prepared_tracks: &prepared.tracks,
+                seek_suspended: &prepared.seek_suspended,
                 track_taps: &prepared.track_taps,
                 send_start,
                 ramp_frames,
@@ -1279,6 +1339,12 @@ impl BusJobs<'_> {
     /// Runs once per block for `track`, after every source of the track and
     /// before any bus that hears it or reads its key.
     unsafe fn run_track(&self, flow: &FlowBlock<'_>, track: usize) {
+        if flow.seek_suspended.get(track) == Some(&true) {
+            // SAFETY: this track job owns its buffer. Its default block
+            // result already excludes it from all routes.
+            unsafe { flow.buffers.get(track) }.fill(0.0);
+            return;
+        }
         // SAFETY: guaranteed by the caller: no other job touches this track's
         // buffer, chain, width, block entry, pre-fader copy or ramps now.
         let (buffer, chain, width, block, pre_fader) = unsafe {
