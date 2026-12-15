@@ -61,8 +61,11 @@ fn inactive_envelope_skip_preserves_events_and_partition_boundaries() {
     });
     let mut unbounded = envelope.clone();
     unbounded.time_range = None;
+    let mut stepped = unbounded.clone();
+    stepped.smoothing_ms = 0.0;
+    stairs(&mut stepped);
     let lfo = wobble_lane(LfoSpeed::Hz { hz: 2.0 });
-    for lane in [&envelope, &unbounded, &lfo] {
+    for lane in [&envelope, &unbounded, &stepped, &lfo] {
         for block in [1, 17, 128, 1024] {
             let compiled = compile(
                 &plugin_effect(),

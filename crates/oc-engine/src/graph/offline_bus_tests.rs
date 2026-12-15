@@ -44,6 +44,144 @@ fn offline_bus_dag_preserves_serial_rounding_and_stem_order() {
     same_stems(&a, &b);
 }
 
+#[test]
+fn undelayed_bus_routes_share_source_without_copying_into_delay_scratch() {
+    let mut graph = graph();
+    graph.prepare(2).unwrap();
+    let prepared = graph.prepared.take().unwrap();
+    let plan = &prepared.buses[0];
+    assert_eq!(plan.name, "a");
+    assert!(
+        graph
+            .bus_route_delays
+            .values()
+            .all(StereoDelayCompensator::is_empty)
+    );
+    graph.bus_chains.get_mut("b").unwrap().buffer.resize(4, 0.0);
+    graph.bus_chains.get_mut("z").unwrap().buffer.resize(4, 0.0);
+    let source = [0.25, -0.25, -0.5, 0.5];
+    let mut routed = vec![42.0; 4];
+    let mut master = [0.0; 4];
+    let mut capture = StemCapture {
+        capture_master_inputs: true,
+        ..StemCapture::default()
+    };
+    graph.route_prepared_bus(
+        plan,
+        &source,
+        &mut routed,
+        &mut master,
+        &mut Some(&mut capture),
+    );
+    assert_eq!(master, source);
+    assert_eq!(graph.bus_chains["b"].buffer, source);
+    assert_eq!(graph.bus_chains["z"].buffer, source);
+    assert_eq!(
+        capture.master_inputs,
+        [("bus:a".to_owned(), source.to_vec())]
+    );
+    assert_eq!(routed, [42.0; 4]);
+}
+
+#[test]
+fn compensated_bus_fanout_mixes_directly_and_preserves_capture_and_delay_history() {
+    let mut graph = graph();
+    graph.prepare(6).unwrap();
+    let prepared = graph.prepared.take().unwrap();
+    let plan = &prepared.buses[0];
+    assert_eq!(plan.name, "a");
+    let mut expected_delays: HashMap<_, _> = [("b", 1), ("z", 7), ("master", 3)]
+        .into_iter()
+        .map(|(target, frames)| {
+            graph.bus_route_delays.insert(
+                (plan.name.clone(), target.to_owned()),
+                StereoDelayCompensator::new(frames),
+            );
+            (target, StereoDelayCompensator::new(frames))
+        })
+        .collect();
+
+    let mut scratch = vec![42.0; 12];
+    for (block, frames) in [2, 6, 1, 5, 6, 3].into_iter().enumerate() {
+        let source: Vec<_> = (0..frames * 2)
+            .map(|index| ((block * 13 + index) as f32 - 17.0) * -0.0625)
+            .collect();
+        let mut expected = HashMap::new();
+        for (&target, delay) in &mut expected_delays {
+            let mut delayed = source.clone();
+            delay.process(&mut delayed);
+            expected.insert(target, delayed);
+        }
+        let mut master = vec![0.125; source.len()];
+        let mut capture = StemCapture {
+            capture_master_inputs: true,
+            ..StemCapture::default()
+        };
+        if block == 3 {
+            // A shorter destination still consumes the entire delay input.
+            master.truncate(4);
+        }
+        for name in ["b", "z"] {
+            graph.bus_chains.get_mut(name).unwrap().buffer = vec![-0.5; source.len()];
+        }
+        if block == 4 {
+            graph.route_prepared_bus(
+                plan,
+                &source,
+                &mut scratch,
+                &mut master,
+                &mut Some(&mut capture),
+            );
+            assert_eq!(
+                capture.master_inputs,
+                [("bus:a".to_owned(), expected["master"].clone())]
+            );
+        } else {
+            scratch.fill(42.0);
+            let operations = crate::test_alloc::operations(|| {
+                graph.route_prepared_bus(plan, &source, &mut scratch, &mut master, &mut None);
+            });
+            assert_eq!(operations, 0);
+            if block != 3 {
+                assert!(scratch.iter().all(|&sample| sample == 42.0));
+            }
+        }
+        for name in ["b", "z"] {
+            let mut sum = vec![-0.5; source.len()];
+            sum_buffer(&mut sum, &expected[name], 1.0);
+            assert_eq!(graph.bus_chains[name].buffer, sum);
+        }
+        let mut sum = vec![0.125; master.len()];
+        sum_buffer(&mut sum, &expected["master"], 1.0);
+        assert_eq!(master, sum);
+    }
+}
+
+#[test]
+fn streaming_fanout_returns_bus_storage_without_copying_into_route_scratch() {
+    let mut graph = graph();
+    graph.prepare(2).unwrap();
+    graph
+        .prepared
+        .as_mut()
+        .unwrap()
+        .route_source
+        .resize(4, 42.0);
+    let bus_storage = graph.bus_chains["a"].buffer.as_ptr();
+    let mut tracks = [vec![0.25, -0.25, -0.5, 0.5], vec![0.0; 4]];
+    let mut output = [0.0; 4];
+    let aux = HashMap::new();
+    let operations = crate::test_alloc::operations(|| {
+        graph
+            .process_into(&mut tracks, None, &aux, &mut output)
+            .unwrap();
+    });
+    assert_eq!(operations, 0);
+    assert_eq!(output, [0.5, -0.5, -1.0, 1.0]);
+    assert_eq!(graph.bus_chains["a"].buffer.as_ptr(), bus_storage);
+    assert_eq!(graph.prepared.as_ref().unwrap().route_source, [42.0; 4]);
+}
+
 struct Delay {
     state: StereoDelayCompensator,
     frames: u32,

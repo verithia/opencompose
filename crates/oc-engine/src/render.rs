@@ -3399,6 +3399,8 @@ mod tests {
 
     #[test]
     fn native_insert_large_offline_blocks_match_the_authored_gain() {
+        #[cfg(target_os = "macos")]
+        oc_host::application_main::ApplicationMainExecutor::ensure_test_executor().unwrap();
         let dry = project_with_effect_line("");
         let wet = project_with_effect_line(r#"- plugin("vst2.test.fixture.vst2.gain"): Gain=0.25"#);
         let dry = render_to_buffer_per_track(&dry, Path::new("unused.sf2"), 48_000).unwrap();

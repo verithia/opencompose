@@ -2,9 +2,9 @@
 //!
 //! Each lane owns its instrument, event cursors, sounding-note words, insert
 //! chain, delay line and output buffers, so lanes render concurrently into
-//! lane-owned buffers. Each track then sums its lanes in lane order, followed
-//! by its clips in clip order, which keeps every sum's operand order, and so
-//! the mixed block, identical to rendering the lanes one by one.
+//! lane-owned buffers. Each track applies the main delay while summing its
+//! lanes in lane order, then adds clips in clip order. Both schedules use
+//! the same sum order.
 //!
 //! When the graph can schedule them, lanes are jobs of the graph's own block
 //! ([`oc_engine::graph::BlockSources`]): a track mixes its lanes as soon as
@@ -35,14 +35,13 @@ struct LaneParts<'a> {
     cursor: &'a mut usize,
     performance_cursor: &'a mut usize,
     sounding: &'a mut [u64],
-    aux_delays: &'a mut [VecDeque<f32>],
+    aux_delays: &'a mut [StereoDelayCompensator],
     chain: &'a mut oc_engine::graph::EffectChain,
-    delay: &'a mut VecDeque<f32>,
     audio: &'a mut Vec<f32>,
     aux: &'a mut Vec<Vec<f32>>,
 }
 
-/// Render one lane through its inserts and delay into `parts.audio`, with its
+/// Render one lane through its inserts into `parts.audio`, with its delayed
 /// auxiliary pairs in `parts.aux` (in `aux_pairs` order).
 fn render_lane(block: &LaneBlock<'_>, lane: usize, parts: LaneParts<'_>) -> Result<(), String> {
     let LaneParts {
@@ -53,7 +52,6 @@ fn render_lane(block: &LaneBlock<'_>, lane: usize, parts: LaneParts<'_>) -> Resu
         sounding,
         aux_delays,
         chain,
-        delay,
         audio,
         aux,
     } = parts;
@@ -169,12 +167,7 @@ fn render_lane(block: &LaneBlock<'_>, lane: usize, parts: LaneParts<'_>) -> Resu
     // Past the program end, delayed auxiliary audio keeps draining.
     let drain_start = source_end.saturating_sub(chunk_start) as usize * 2;
     for (buffer, delay) in aux.iter_mut().zip(aux_delays.iter_mut()) {
-        if !delay.is_empty() {
-            for out in &mut buffer[drain_start..] {
-                delay.push_back(0.0);
-                *out += delay.pop_front().unwrap();
-            }
-        }
+        delay.mix_silence_into(&mut buffer[drain_start..]);
     }
     let transport = block.transport.at_sample(chunk_start);
     chain
@@ -187,36 +180,19 @@ fn render_lane(block: &LaneBlock<'_>, lane: usize, parts: LaneParts<'_>) -> Resu
             },
         )
         .map_err(|error| error.to_string())?;
-    if !delay.is_empty() {
-        for sample in audio.iter_mut() {
-            delay.push_back(*sample);
-            *sample = delay.pop_front().unwrap();
-        }
-    }
     Ok(())
 }
 
 /// Accumulate a source's auxiliary pairs into the lane's own buffers.
 fn accumulate_lane_aux(
     output: &SourceOutput,
-    delays: &mut [VecDeque<f32>],
+    delays: &mut [StereoDelayCompensator],
     aux: &mut [Vec<f32>],
     offset: usize,
 ) {
     for (((_, samples), delay), buffer) in output.aux().zip(delays.iter_mut()).zip(aux.iter_mut()) {
         let start = offset.min(buffer.len());
-        let frames = samples.len().min(buffer.len() - start);
-        let buffer = &mut buffer[start..start + frames];
-        if delay.is_empty() {
-            for (out, sample) in buffer.iter_mut().zip(&samples[..frames]) {
-                *out += sample;
-            }
-        } else {
-            for (out, sample) in buffer.iter_mut().zip(&samples[..frames]) {
-                delay.push_back(*sample);
-                *out += delay.pop_front().unwrap();
-            }
-        }
+        delay.mix_into(samples, &mut buffer[start..]);
     }
 }
 
@@ -321,7 +297,7 @@ impl RenderState {
             ),
             aux_delays: DisjointSlice::new(&mut self.aux_delays),
             chains: DisjointSlice::new(&mut self.source_chains),
-            delays: DisjointSlice::new(&mut self.source_delays),
+            main_delays: DisjointSlice::new(&mut self.source_delays),
             audio: DisjointSlice::new(&mut self.lane_buffers),
             aux: DisjointSlice::new(&mut self.lane_aux),
             errors: DisjointSlice::new(&mut self.lane_errors),
@@ -403,12 +379,7 @@ impl RenderState {
         }
         for lane in 0..lanes {
             let target = self.source_tracks[lane];
-            for (out, sample) in track_chunks[target]
-                .iter_mut()
-                .zip(self.lane_buffers[lane].iter().copied())
-            {
-                *out += sample;
-            }
+            self.source_delays[lane].mix_into(&self.lane_buffers[lane], &mut track_chunks[target]);
             for (&pair, samples) in self.source_outputs[lane]
                 .aux_pairs()
                 .iter()
@@ -691,9 +662,9 @@ pub(super) struct LaneSources<'a> {
     cursors: DisjointSlice<'a, usize>,
     performance_cursors: DisjointSlice<'a, usize>,
     sounding: DisjointSlice<'a, [u64; SOUNDING_WORDS]>,
-    aux_delays: DisjointSlice<'a, Vec<VecDeque<f32>>>,
+    aux_delays: DisjointSlice<'a, Vec<StereoDelayCompensator>>,
     chains: DisjointSlice<'a, oc_engine::graph::EffectChain>,
-    delays: DisjointSlice<'a, VecDeque<f32>>,
+    main_delays: DisjointSlice<'a, StereoDelayCompensator>,
     audio: DisjointSlice<'a, Vec<f32>>,
     aux: DisjointSlice<'a, Vec<Vec<f32>>>,
     errors: DisjointSlice<'a, Option<String>>,
@@ -737,7 +708,6 @@ impl BlockSources for LaneSources<'_> {
                     sounding: self.sounding.get(lane),
                     aux_delays: self.aux_delays.get(lane),
                     chain: self.chains.get(lane),
-                    delay: self.delays.get(lane),
                     audio: self.audio.get(lane),
                     aux: self.aux.get(lane),
                 },
@@ -752,18 +722,17 @@ impl BlockSources for LaneSources<'_> {
 
     unsafe fn mix_track(&self, track: usize, buffer: &mut [f32]) {
         for &lane in self.tables.lanes_of(track) {
-            // SAFETY: the lane has rendered, and only this track's job reads
-            // it until the next block.
-            let (audio, output, aux) = unsafe {
+            // SAFETY: the lane has rendered. Its owning track job exclusively
+            // uses the lane buffers and advances the main delay until the next block.
+            let (audio, delay, output, aux) = unsafe {
                 (
                     self.audio.get(lane),
+                    self.main_delays.get(lane),
                     self.outputs.get(lane),
                     self.aux.get(lane),
                 )
             };
-            for (out, sample) in buffer.iter_mut().zip(audio.iter().copied()) {
-                *out += sample;
-            }
+            delay.mix_into(audio, buffer);
             for (&pair, samples) in output.aux_pairs().iter().zip(aux.iter()) {
                 if let Some(target) = self.tables.aux_of(track, pair) {
                     // SAFETY: this track's job is the return's only writer.

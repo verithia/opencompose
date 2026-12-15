@@ -6,6 +6,7 @@
 //! block before the fade-in, so the splice never steps.
 
 use crate::dsp::AudioEffect;
+use oc_audio::{AudioProcessContext, AudioProcessInput};
 
 /// Reserved effect parameter that keeps a hosted plugin processing while its
 /// lane is silent. The gate is enabled unless it is set to `false`.
@@ -235,25 +236,35 @@ impl IdleGatedPlugin {
         Self { inner, gate }
     }
 
-    fn run(&mut self, buffer: &mut [f32], run: impl FnOnce(&mut dyn AudioEffect, &mut [f32])) {
-        let frames = buffer.len() / 2;
+    fn run(
+        &mut self,
+        buffer: &mut [f32],
+        input: AudioProcessInput<'_>,
+        process: impl FnOnce(&mut dyn AudioEffect, &mut [f32]),
+    ) {
         if !self.gate.is_active() {
-            run(self.inner.as_mut(), buffer);
+            process(self.inner.as_mut(), buffer);
             return;
         }
-        let input_silent = buffer_peak(buffer) <= SILENCE_PEAK;
+        let input_silent = buffer_peak(buffer) <= SILENCE_PEAK
+            && match input {
+                AudioProcessInput::Main => true,
+                AudioProcessInput::Sidechain(signal) | AudioProcessInput::Control(signal) => {
+                    buffer_peak(signal) <= SILENCE_PEAK
+                }
+            };
         match self.gate.begin(input_silent) {
-            // The input is already below the silence threshold; passing it
-            // through is what the paused plugin would have produced.
             GateAction::Skip => {}
             GateAction::Mute => {
-                run(self.inner.as_mut(), buffer);
+                process(self.inner.as_mut(), buffer);
                 buffer.fill(0.0);
             }
             GateAction::Process => {
-                run(self.inner.as_mut(), buffer);
-                let peak = buffer_peak(buffer);
-                if let Some(ramp) = self.gate.end(input_silent, peak, frames) {
+                process(self.inner.as_mut(), buffer);
+                if let Some(ramp) =
+                    self.gate
+                        .end(input_silent, buffer_peak(buffer), buffer.len() / 2)
+                {
                     apply_ramp(buffer, ramp);
                 }
             }
@@ -278,7 +289,15 @@ impl AudioEffect for IdleGatedPlugin {
     }
 
     fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
-        self.run(buffer, |inner, buffer| inner.process(buffer, sample_rate));
+        self.run(buffer, AudioProcessInput::Main, |inner, buffer| {
+            inner.process(buffer, sample_rate);
+        });
+    }
+
+    fn process_with_context(&mut self, buffer: &mut [f32], context: AudioProcessContext<'_>) {
+        self.run(buffer, context.input, |inner, buffer| {
+            inner.process_with_context(buffer, context);
+        });
     }
 
     fn process_with_transport(
@@ -287,7 +306,7 @@ impl AudioEffect for IdleGatedPlugin {
         sample_rate: u32,
         transport: Option<oc_audio::PluginTransport>,
     ) {
-        self.run(buffer, |inner, buffer| {
+        self.run(buffer, AudioProcessInput::Main, |inner, buffer| {
             inner.process_with_transport(buffer, sample_rate, transport);
         });
     }
@@ -299,9 +318,13 @@ impl AudioEffect for IdleGatedPlugin {
         sample_rate: u32,
         transport: Option<oc_audio::PluginTransport>,
     ) {
-        self.run(buffer, |inner, buffer| {
-            inner.process_with_sidechain(buffer, sidechain, sample_rate, transport);
-        });
+        self.run(
+            buffer,
+            AudioProcessInput::Sidechain(sidechain),
+            |inner, buffer| {
+                inner.process_with_sidechain(buffer, sidechain, sample_rate, transport);
+            },
+        );
     }
 
     fn process_with_control(
@@ -311,9 +334,13 @@ impl AudioEffect for IdleGatedPlugin {
         sample_rate: u32,
         transport: Option<oc_audio::PluginTransport>,
     ) {
-        self.run(buffer, |inner, buffer| {
-            inner.process_with_control(buffer, control, sample_rate, transport);
-        });
+        self.run(
+            buffer,
+            AudioProcessInput::Control(control),
+            |inner, buffer| {
+                inner.process_with_control(buffer, control, sample_rate, transport);
+            },
+        );
     }
 
     fn supports_sidechain(&self) -> bool {
@@ -358,6 +385,7 @@ impl AudioEffect for IdleGatedPlugin {
     }
 
     fn reset(&mut self) {
+        self.gate.rewind();
         self.inner.reset();
     }
 
@@ -413,12 +441,79 @@ impl AudioEffect for IdleGatedPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// One 128-frame stereo block of silence at 48 kHz.
     const BLOCK: usize = 128;
 
     fn silent_block() -> Vec<f32> {
         vec![0.0; BLOCK * 2]
+    }
+
+    struct SilentProcessor(Arc<AtomicUsize>);
+
+    impl AudioEffect for SilentProcessor {
+        fn process(&mut self, _buffer: &mut [f32], _sample_rate: u32) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn set_param(&mut self, _name: &str, _value: f64) {}
+        fn get_param(&self, _name: &str) -> Option<f64> {
+            None
+        }
+        fn reset(&mut self) {}
+        fn name(&self) -> &str {
+            "Silent processor"
+        }
+    }
+
+    #[test]
+    fn a_detector_keeps_a_silent_main_effect_running_and_wakes_it() {
+        const RATE: u32 = 32;
+        let mut main = silent_block();
+        let key = vec![0.75; BLOCK * 2];
+        let control = vec![0.5; BLOCK];
+        for input in [
+            AudioProcessInput::Sidechain(&key),
+            AudioProcessInput::Control(&control),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let gate = IdleGate::new(RATE, Some(0), false);
+            let mut plugin = IdleGatedPlugin::new(Box::new(SilentProcessor(calls.clone())), gate);
+            plugin.set_streaming_idle_gate(true);
+            let context = AudioProcessContext {
+                sample_rate: RATE,
+                transport: None,
+                input,
+            };
+            plugin.process_with_context(&mut main, context);
+            plugin.process_with_context(&mut main, context);
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+            plugin.process(&mut main, RATE);
+            plugin.process(&mut main, RATE);
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+            plugin.process_with_context(&mut main, context);
+            assert_eq!(calls.load(Ordering::Relaxed), 4);
+        }
+    }
+
+    #[test]
+    fn resetting_an_idle_effect_restores_the_initial_processing_state() {
+        const RATE: u32 = 32;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = IdleGate::new(RATE, Some(0), false);
+        let mut plugin = IdleGatedPlugin::new(Box::new(SilentProcessor(calls.clone())), gate);
+        let mut main = silent_block();
+        plugin.set_streaming_idle_gate(true);
+        plugin.process(&mut main, RATE);
+        plugin.process(&mut main, RATE);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        plugin.reset();
+        plugin.process(&mut main, RATE);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     /// Model one gated block exactly like `IdleGatedPlugin`.

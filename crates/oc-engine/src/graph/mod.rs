@@ -36,9 +36,11 @@ mod rewind;
 #[cfg(feature = "plugin-host")]
 mod sampler_master;
 mod stem_selection;
+mod stereo_delay;
 pub use process_boundary::EffectChainProcessError;
 use process_boundary::ProcessBoundary;
 pub use stem_selection::StemCaptureSelection;
+pub use stereo_delay::StereoDelayCompensator;
 #[cfg(test)]
 mod prepared_tests;
 pub use parallel::{BlockSources, ParallelShape};
@@ -330,104 +332,6 @@ impl KeyPlan {
             .iter()
             .enumerate()
             .filter_map(|(index, tapped)| tapped.then_some(index))
-    }
-}
-
-/// Streaming stereo delay used to align lower-latency parallel graph paths.
-struct StereoDelayCompensator {
-    buffer: Vec<f32>,
-    position: usize,
-}
-
-impl StereoDelayCompensator {
-    fn new(delay_frames: u32) -> Self {
-        Self {
-            buffer: vec![0.0; delay_frames as usize * 2],
-            position: 0,
-        }
-    }
-
-    fn process(&mut self, samples: &mut [f32]) {
-        if self.buffer.is_empty() {
-            return;
-        }
-        for sample in samples {
-            std::mem::swap(sample, &mut self.buffer[self.position]);
-            self.position += 1;
-            if self.position == self.buffer.len() {
-                self.position = 0;
-            }
-        }
-    }
-
-    fn reset(&mut self) {
-        self.buffer.fill(0.0);
-        self.position = 0;
-    }
-
-    fn set_frames(&mut self, frames: u32) {
-        if self.buffer.len() / 2 != frames as usize {
-            *self = Self::new(frames);
-        }
-    }
-
-    /// Push silence through the line without producing output, so a gated
-    /// route keeps its place in the compensation timeline.
-    fn advance_silent(&mut self, samples: usize) {
-        if self.buffer.is_empty() {
-            return;
-        }
-        for _ in 0..samples {
-            self.buffer[self.position] = 0.0;
-            self.position += 1;
-            if self.position == self.buffer.len() {
-                self.position = 0;
-            }
-        }
-    }
-
-    /// Sum a delayed stereo copy with one gain per channel.
-    fn mix_into_panned(&mut self, source: &[f32], target: &mut [f32], gain_l: f32, gain_r: f32) {
-        if self.buffer.is_empty() {
-            simd::accumulate_channel_gains(target, source, gain_l, gain_r);
-            return;
-        }
-        for (index, (target, source)) in target.iter_mut().zip(source).enumerate() {
-            let delayed = self.buffer[self.position];
-            self.buffer[self.position] = *source;
-            self.position += 1;
-            if self.position == self.buffer.len() {
-                self.position = 0;
-            }
-            *target += delayed * if index % 2 == 0 { gain_l } else { gain_r };
-        }
-    }
-
-    /// Sum a delayed stereo copy at a level that moves across the block.
-    fn mix_into_panned_ramped(
-        &mut self,
-        source: &[f32],
-        target: &mut [f32],
-        pan: (f32, f32),
-        ramp: &mut GainRamp,
-    ) {
-        if self.buffer.is_empty() {
-            for (index, (target, source)) in target.iter_mut().zip(source).enumerate() {
-                let gain = if index % 2 == 0 { pan.0 } else { pan.1 } * ramp.next();
-                *target += source * gain;
-            }
-            return;
-        }
-        for (index, (target, source)) in target.iter_mut().zip(source).enumerate() {
-            let delayed = self.buffer[self.position];
-            self.buffer[self.position] = *source;
-            self.position += 1;
-            if self.position == self.buffer.len() {
-                self.position = 0;
-            }
-            let gain = if index % 2 == 0 { pan.0 } else { pan.1 } * ramp.next();
-            *target += delayed * gain;
-        }
     }
 }
 
@@ -2877,12 +2781,12 @@ impl AudioGraph {
     pub(crate) fn has_track_route_delay(&self, index: usize) -> bool {
         self.direct_delays
             .get(index)
-            .is_some_and(|delay| !delay.buffer.is_empty())
+            .is_some_and(|delay| !delay.is_empty())
             || self
                 .send_delays
                 .iter()
                 .chain(&self.aux_send_delays)
-                .any(|(&(track, _), delay)| track == index && !delay.buffer.is_empty())
+                .any(|(&(track, _), delay)| track == index && !delay.is_empty())
     }
 
     /// Maximum latency before the common master chain. Offline renderers use
@@ -3647,8 +3551,16 @@ impl AudioGraph {
                         .push((plan.name.clone(), source.buffer.clone()));
                 }
                 if live {
-                    prepared.route_source.clear();
-                    prepared.route_source.extend_from_slice(&source.buffer);
+                    // Checked projects have no self-routes. Detach the buffer
+                    // while borrowing the destinations, then return its storage.
+                    // A legacy self-route needs a snapshot of its old samples.
+                    let self_route = plan.routes.iter().any(|route| route.target == plan.name);
+                    if self_route {
+                        prepared.route_source.clear();
+                        prepared.route_source.extend_from_slice(&source.buffer);
+                    } else {
+                        std::mem::swap(&mut source.buffer, &mut prepared.route_source);
+                    }
                     self.route_prepared_bus(
                         plan,
                         &prepared.route_source,
@@ -3656,6 +3568,10 @@ impl AudioGraph {
                         &mut master_buf,
                         &mut stems,
                     );
+                    if !self_route {
+                        let source = self.bus_chains.get_mut(&plan.name).unwrap();
+                        std::mem::swap(&mut source.buffer, &mut prepared.route_source);
+                    }
                 }
             }
         }

@@ -2364,13 +2364,13 @@ fn stable_latency_plan_preserves_streaming_delay_history() {
         control_fresh: Vec::new(),
     };
     assert!(graph.refresh_latency_compensation());
-    graph.direct_delays[0].process(&mut [1.0, 1.0]);
-    let position = graph.direct_delays[0].position;
-    let buffered = graph.direct_delays[0].buffer.clone();
+    assert_eq!(graph.direct_delays[0].delay_frames(), 2);
+    graph.direct_delays[0].process(&mut [1.0, 2.0]);
 
     assert!(!graph.refresh_latency_compensation());
-    assert_eq!(graph.direct_delays[0].position, position);
-    assert_eq!(graph.direct_delays[0].buffer, buffered);
+    let mut tail = [0.0; 4];
+    graph.direct_delays[0].process(&mut tail);
+    assert_eq!(tail, [0.0, 0.0, 1.0, 2.0]);
 }
 
 #[test]
@@ -2444,15 +2444,18 @@ fn changed_effect_latency_invalidates_compensation_plan() {
         control_fresh: Vec::new(),
     };
     assert!(graph.refresh_latency_compensation());
-    assert_eq!(graph.direct_delays[0].buffer.len(), 4);
+    assert_eq!(graph.direct_delays[0].delay_frames(), 2);
+    graph.direct_delays[0].process(&mut [1.0, 2.0]);
     assert!(graph.has_track_route_delay(0));
     assert!(!graph.has_track_route_delay(1));
 
     latency.store(4, Ordering::Relaxed);
 
     assert!(graph.refresh_latency_compensation());
-    assert_eq!(graph.direct_delays[0].buffer.len(), 8);
-    assert_eq!(graph.direct_delays[0].position, 0);
+    assert_eq!(graph.direct_delays[0].delay_frames(), 4);
+    let mut silence = [0.0; 8];
+    graph.direct_delays[0].process(&mut silence);
+    assert_eq!(silence, [0.0; 8]);
 }
 
 #[test]
@@ -2982,7 +2985,7 @@ fn tap<'a>(stems: &'a StemCapture, name: &str) -> &'a [f32] {
 }
 
 fn applied_delay(delay: &StereoDelayCompensator) -> u32 {
-    (delay.buffer.len() / 2) as u32
+    delay.delay_frames()
 }
 
 /// Three-track series/parallel graph: A(0) -> B(128) -> master, A -> master

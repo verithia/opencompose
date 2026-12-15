@@ -14,6 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use oc_dsl::ast::{PresetDef, Project, Track};
+use oc_engine::graph::StereoDelayCompensator;
 use oc_engine::interpret::{MidiEvent, MidiMessage};
 
 use crate::build_progress::{BuildScope, Stage};
@@ -410,8 +411,7 @@ impl super::RenderState {
             self.prepare_streaming()?;
         } else {
             // The stand-in was silent, so the lane's delay lines start empty.
-            self.source_delays[lane] =
-                std::collections::VecDeque::from(vec![0.0; (planned - latency) as usize * 2]);
+            self.source_delays[lane] = StereoDelayCompensator::new(planned - latency);
             self.admit_lane_outputs(&project, lane, planned);
         }
         if self.dsp_cursor != 0 {
@@ -443,16 +443,10 @@ impl super::RenderState {
         self.warned_aux = warned;
         self.warned_ports = warned_ports;
         self.source_outputs[lane] = oc_engine::block_source::SourceOutput::new(main_pair, &wanted);
-        let delay = planned.saturating_sub(self.renderers[lane].latency_samples()) as usize * 2;
+        let delay = planned.saturating_sub(self.renderers[lane].latency_samples());
         self.aux_delays[lane] = wanted
             .iter()
-            .map(|_| {
-                let mut line = std::collections::VecDeque::with_capacity(
-                    delay + oc_engine::block_source::MAX_SOURCE_BLOCK_FRAMES * 2,
-                );
-                line.extend(std::iter::repeat_n(0.0, delay));
-                line
-            })
+            .map(|_| StereoDelayCompensator::new(delay))
             .collect();
         if !wanted.is_empty() {
             // The stand-in had no returns, so the scheduled block's tables

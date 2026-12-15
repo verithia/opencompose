@@ -11,7 +11,7 @@
 //! and outputs silence on underrun.
 
 use std::cell::UnsafeCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -22,10 +22,12 @@ use oc_audio::click::{ClickEvent, ClickSettings, ClickTrack, CountInPlan};
 use oc_audio::{AudioProcessContext, AudioProcessInput};
 use oc_dsl::ast::{Effect, InstrumentPath, ParamValue, PresetDef, Project};
 use oc_dsl::timing::ProjectClock;
-use oc_engine::block_source::{BlockSource, MAX_SOURCE_BLOCK_FRAMES, SmartSource, SourceOutput};
+use oc_engine::block_source::{BlockSource, SmartSource, SourceOutput};
 use oc_engine::clip_lane::ClipLanes;
 use oc_engine::control_link::MidiControlInput;
-use oc_engine::graph::{AudioGraph, GraphLiveInputs, PreparedGraphBlock, PresetMacroInput};
+use oc_engine::graph::{
+    AudioGraph, GraphLiveInputs, PreparedGraphBlock, PresetMacroInput, StereoDelayCompensator,
+};
 
 mod deferred_lanes;
 mod device_progress;
@@ -1426,7 +1428,7 @@ struct RenderState {
     /// Per-chunk auxiliary returns keyed by (hosting track, stereo pair).
     aux_buffers: HashMap<(usize, usize), Vec<f32>>,
     /// Per-lane, per-pair PDC delay for auxiliary returns; sized at load.
-    aux_delays: Vec<Vec<VecDeque<f32>>>,
+    aux_delays: Vec<Vec<StereoDelayCompensator>>,
     /// Auxiliary sends already reported as unsupported, so each warns once.
     warned_aux: HashSet<(usize, usize)>,
     /// Tracks already reported to route an output port the source lacks.
@@ -1436,7 +1438,7 @@ struct RenderState {
     /// instantiating every plugin again.
     source_signature: u64,
     source_chains: Vec<oc_engine::graph::EffectChain>,
-    source_delays: Vec<std::collections::VecDeque<f32>>,
+    source_delays: Vec<StereoDelayCompensator>,
     /// All MIDI events sorted by time
     events: Vec<MidiEvent>,
     /// Events split by track index
@@ -2261,11 +2263,7 @@ impl RenderState {
             .iter()
             .zip(source_latencies)
             .map(|(&target, latency)| {
-                std::collections::VecDeque::from(vec![
-                    0.0;
-                    (track_latencies[target] - latency) as usize
-                        * 2
-                ])
+                StereoDelayCompensator::new(track_latencies[target] - latency)
             })
             .collect();
         self.track_latency_plan.clone_from(&track_latencies);
@@ -2632,19 +2630,16 @@ impl RenderState {
                 .get(target)
                 .copied()
                 .unwrap_or(0)
-                .saturating_sub(source.latency_samples()) as usize
-                * 2;
+                .saturating_sub(source.latency_samples());
             let pairs = self
                 .source_outputs
                 .get(lane)
                 .map_or(0, |output| output.aux_pairs().len());
-            let mut lane_delays = Vec::with_capacity(pairs);
-            for _ in 0..pairs {
-                let mut line = VecDeque::with_capacity(delay + MAX_SOURCE_BLOCK_FRAMES * 2);
-                line.extend(std::iter::repeat_n(0.0, delay));
-                lane_delays.push(line);
-            }
-            delays.push(lane_delays);
+            delays.push(
+                (0..pairs)
+                    .map(|_| StereoDelayCompensator::new(delay))
+                    .collect(),
+            );
         }
         self.aux_delays = delays;
     }
@@ -3343,17 +3338,12 @@ impl RenderState {
             publish_chain_latency(&self.chain_latency_frames, graph);
             self.update_drain_frames();
         }
-        for delay in &mut self.source_delays {
-            for sample in delay.iter_mut() {
-                *sample = 0.0;
-            }
-        }
-        for lane in &mut self.aux_delays {
-            for delay in lane {
-                for sample in delay.iter_mut() {
-                    *sample = 0.0;
-                }
-            }
+        for delay in self
+            .source_delays
+            .iter_mut()
+            .chain(self.aux_delays.iter_mut().flatten())
+        {
+            delay.reset();
         }
         self.render_cursor = 0;
         self.dsp_cursor = 0;
