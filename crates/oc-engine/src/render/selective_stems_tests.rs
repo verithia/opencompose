@@ -256,3 +256,86 @@ fn dormant_detector_stems_preserve_distinct_output_ports() {
     }
     assert!(export.mix.iter().all(|sample| *sample == 0.0));
 }
+
+#[test]
+fn offline_pcm_budget_rejects_large_placement_fanout_and_keeps_short_auditions() {
+    use std::fmt::Write;
+
+    let mut document = String::from(
+        r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.25}
+@clip c
+  - i | preset: tone
+    C4 q
+@track row
+"#,
+    );
+    for start in (0..16).map(|placement| placement * 300) {
+        writeln!(document, "  clip: c [{start}q - {}q]", start + 1).unwrap();
+    }
+    let project = oc_dsl::authored::parse(&document).unwrap();
+    let (score, groups) = super::StemGroups::lower(&project, &Default::default()).unwrap();
+    let unused = Path::new("unused.sf2");
+    let sample_rate = 8000;
+    let mut cache = crate::render_cache::RenderCache::new();
+    let mut plugins = HashMap::new();
+    for error in [
+        cache
+            .render_full(&score, unused, sample_rate, &mut plugins)
+            .unwrap_err(),
+        super::render_to_buffer_per_track(&score, unused, sample_rate).unwrap_err(),
+        super::render_with_stem_groups(
+            &score,
+            unused,
+            &mut plugins,
+            super::RenderOptions::new(sample_rate, Default::default()),
+            Default::default(),
+            Some(&groups),
+        )
+        .unwrap_err()
+        .to_string(),
+    ] {
+        assert!(error.contains("PCM buffer budget"), "{error}");
+    }
+    assert!(cache.master_buffer().is_none());
+    let range = cache
+        .render_solo_window(
+            &score,
+            unused,
+            sample_rate,
+            &mut plugins,
+            crate::render_cache::RangeRenderRequest {
+                start_sample: 0,
+                end_sample: 800,
+                tracks: Some(vec![0]),
+                stems: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(range.audio.len(), 1600);
+    assert!(range.audio.iter().any(|sample| sample.abs() > 0.01));
+}
+
+#[test]
+fn offline_pcm_budget_counts_selected_physical_stem_taps() {
+    use crate::render_memory::PcmBudget;
+
+    let project = builtin_project(220);
+    let graph =
+        super::AudioGraph::try_from_project_with_source_latencies(&project, 8000, &[]).unwrap();
+    let frames = 64 * 1024 * 1024;
+    let mut capture = crate::graph::StemCapture {
+        capture_master_inputs: false,
+        ..Default::default()
+    };
+    let admit = |capture: &crate::graph::StemCapture| {
+        let mut memory = PcmBudget::default();
+        memory.stereo(frames, 1)?;
+        graph.admit_offline_pcm(&mut memory, frames, Some(capture))
+    };
+    assert!(admit(&capture).is_err());
+    capture.selection.tracks = false;
+    admit(&capture).unwrap();
+}

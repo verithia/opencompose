@@ -40,6 +40,17 @@ generation also rechecks load eligibility and the executable digest. A lost
 or refused bundle invalidates retained PCM even when its executable bytes
 still match.
 
+## Offline PCM allocation
+
+The whole-span renderer checks a 1 GiB PCM budget before allocating source
+buffers and again before mixing and capturing stems. Placement performances
+and auxiliary outputs count individually. The mix check also includes routing
+scratch, delay compensation, effect tails and physical stem taps before
+grouping. Range renders with a bounded execution path use their actual window
+or prefix. One-shot stem export moves source PCM into the mixer and retains
+only the mix and requested taps. An over-budget whole-span pass returns an
+error before allocating its buffers.
+
 ## Key types
 
 | Type | Role |

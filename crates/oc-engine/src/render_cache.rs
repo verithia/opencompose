@@ -695,10 +695,22 @@ impl RenderCache {
         sample_rate: u32,
     ) -> Result<(Vec<f32>, crate::graph::StemCapture), String> {
         self.capture_export_stems();
+        let (audio, stems) =
+            self.render_once(project, soundfont, sample_rate, &mut HashMap::new())?;
+        Ok((audio, stems.ok_or("missing export stems")?))
+    }
+
+    /// Move source PCM into the mixer when no later command can reuse it.
+    pub(crate) fn render_once(
+        mut self,
+        project: &Project,
+        soundfont: &Path,
+        sample_rate: u32,
+        plugin_instances: &mut HashMap<String, ClapInstance>,
+    ) -> Result<(Vec<f32>, Option<crate::graph::StemCapture>), String> {
         self.consume_source_buffers = true;
-        let audio = self.render_full(project, soundfont, sample_rate, &mut HashMap::new())?;
-        let stems = self.stem_capture.take().ok_or("missing export stems")?;
-        Ok((audio, stems))
+        let audio = self.render_full(project, soundfont, sample_rate, plugin_instances)?;
+        Ok((audio, self.take_stems()))
     }
 
     /// Explicit offline export bounds, processed through the complete graph.

@@ -1,7 +1,11 @@
 //! Prepared scratch and preflight for bounded graph blocks.
 
 use super::*;
+#[cfg(feature = "plugin-host")]
+use crate::render_memory::PcmBudget;
 use std::cell::UnsafeCell;
+#[cfg(feature = "plugin-host")]
+use std::collections::HashSet;
 
 /// A graph block was refused before any audio or DSP state was consumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,6 +448,68 @@ pub struct PreparedGraphBlock<'a> {
 }
 
 impl AudioGraph {
+    /// Count the graph's whole-span PCM before the offline mixer sizes scratch
+    /// or captures physical taps. Streaming block preparation has its own bound.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn admit_offline_pcm(
+        &self,
+        budget: &mut PcmBudget,
+        frames: usize,
+        capture: Option<&StemCapture>,
+    ) -> Result<(), String> {
+        let has_buses = !self.bus_chains.is_empty();
+        budget.stereo(frames, 1 + 2 * usize::from(has_buses))?;
+        budget.stereo(frames, self.bus_chains.len())?;
+        budget.stereo(
+            frames,
+            usize::from(self.routing.iter().any(|route| !route.sends.is_empty())),
+        )?;
+        budget.stereo(frames, self.key_plan.tapped_tracks().count())?;
+        let sidechains: HashSet<_> = self
+            .bus_chains
+            .values()
+            .flat_map(|bus| bus.chain.sidechain_sources())
+            .chain(self.master_chain.sidechain_sources())
+            .collect();
+        budget.stereo(frames, sidechains.len())?;
+        // Each control has a runtime reader and a prepared graph signal.
+        budget.stereo(frames, self.control_runtimes.len())?;
+        if let Some(capture) = capture {
+            if capture.selection.tracks {
+                budget.stereo(frames, self.routing.len())?;
+            }
+            budget.stereo(
+                frames,
+                self.bus_chains
+                    .keys()
+                    .filter(|name| capture.selection.captures_bus(name))
+                    .count(),
+            )?;
+            if capture.capture_master_inputs {
+                budget.stereo(
+                    frames,
+                    self.routing
+                        .iter()
+                        .filter(|route| route.direct_to_master)
+                        .count(),
+                )?;
+                for bus in self.bus_chains.values() {
+                    budget.stereo(
+                        frames,
+                        effective_bus_routes(bus)
+                            .iter()
+                            .filter(|target| target.as_str() == "master")
+                            .count(),
+                    )?;
+                }
+            }
+            if capture.capture_master_inputs || capture.selection.pre_master {
+                budget.stereo(frames, 1)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Allocate block scratch and compile routing lookups outside processing.
     /// Re-run after structural edits or an effect's reported latency changes.
     /// A sample-rate change requires rebuilding the graph's devices first.

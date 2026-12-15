@@ -106,6 +106,8 @@ pub mod render;
 pub mod render_cache;
 pub mod render_cancel;
 pub mod render_control;
+#[cfg(feature = "plugin-host")]
+mod render_memory;
 pub mod render_parallel;
 pub mod render_warnings;
 pub mod resample;

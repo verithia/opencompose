@@ -724,8 +724,14 @@ fn render_to_buffer_per_track_raw(
         None,
     )?;
     // Render the master chain's latency as extra frames, then shift it back.
-    let master_shift = graph.master_chain.latency_samples() as usize * 2;
-    let render_frames = total_frames + master_shift / 2;
+    let master_latency = graph.master_chain.latency_samples() as usize;
+    let render_frames = total_frames
+        .checked_add(master_latency)
+        .ok_or("master PDC render length overflow")?;
+    let mut memory = crate::render_memory::PcmBudget::default();
+    memory.stereo(render_frames, project.tracks.len())?;
+    graph.admit_offline_pcm(&mut memory, render_frames, None)?;
+    let master_shift = master_latency * 2;
     let render_samples = render_frames * 2;
     let mut track_buffers = Vec::with_capacity(project.tracks.len());
     for track_index in 0..project.tracks.len() {
@@ -1267,6 +1273,7 @@ pub fn render_with_stem_groups(
 
     let mut cache = crate::render_cache::RenderCache::new();
     cache.set_worker_options(workers);
+    cache.set_pattern_previews(false);
     cache
         .set_minimum_duration(minimum_duration_seconds)
         .map_err(RenderError::Message)?;
@@ -1281,18 +1288,13 @@ pub fn render_with_stem_groups(
     if let Some(progress) = progress {
         cache.set_progress(progress);
     }
-    let rendered = cache.render_full(project, soundfont_path, sample_rate, plugin_instances);
-    // Stem reuse verifies the admitted instrument files. Keep cancellation
+    let rendered = cache.render_once(project, soundfont_path, sample_rate, plugin_instances);
+    // Stem capture verifies the admitted instrument files. Keep cancellation
     // live through those reads, including a request from the last mix report.
     if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(RenderError::Cancelled);
     }
-    let mut mix = rendered.map_err(RenderError::Message)?;
-    let capture = cache.take_stems();
-    cache.clear_render_controls();
-    if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-        return Err(RenderError::Cancelled);
-    }
+    let (mut mix, capture) = rendered.map_err(RenderError::Message)?;
     let capture = capture
         .ok_or_else(|| RenderError::Message("render completed without stem capture".into()))?;
     let loudness =

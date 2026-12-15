@@ -1,6 +1,7 @@
 //! Incremental render driver and mixing.
 
 use super::*;
+use crate::render_memory::PcmBudget;
 
 impl RenderCache {
     /// Incrementally render only dirty tracks, then remix.
@@ -461,19 +462,6 @@ impl RenderCache {
             .map(|event| event.sample)
             .max();
         crate::stage_log::push("interpret", interpret_start);
-        // Interpret/check timing before allocating any preview audio.
-        let t0 = std::time::Instant::now();
-        if scope.is_full() && self.pattern_previews {
-            let preview_start = std::time::Instant::now();
-            self.render_patterns(
-                project,
-                soundfont_path,
-                sample_rate,
-                project.properties.tempo,
-            )?;
-            crate::stage_log::push("pattern previews", preview_start);
-        }
-        log::info!("Pattern render took {:.2}s", t0.elapsed().as_secs_f64());
         let mut audio_end = crate::audio_clip::project_end_frame(project, sample_rate)?;
         for track in &lane_project.tracks {
             let preset = lane_project
@@ -545,6 +533,47 @@ impl RenderCache {
         self.duration_seconds = total_frames as f64 / sample_rate as f64;
         let total_samples = usize::try_from(total_frames)
             .map_err(|_| "instrument tail render length exceeds platform size".to_string())?;
+
+        // Source lanes and cached track PCM can coexist while their outputs
+        // are folded. Include each independently captured auxiliary pair.
+        let mut source_memory = PcmBudget::default();
+        let selected = scope.tracks();
+        let rendered_tracks = if scope.widths_only() {
+            selected.map_or(num_tracks, <[usize]>::len)
+        } else {
+            num_tracks
+        };
+        source_memory.stereo(total_samples, rendered_tracks)?;
+        let included = |track| selected.is_none_or(|tracks| tracks.contains(&track));
+        for (track, pairs) in self.aux_pairs.iter().enumerate() {
+            if included(track) {
+                source_memory.stereo(total_samples, pairs.len())?;
+            }
+        }
+        let mut extra_frames = Vec::with_capacity(num_lanes);
+        for (&track, chain) in targets.iter().zip(&source_chains) {
+            let extra = u64::from(chain.latency_samples())
+                .checked_add(bounded_tail_samples(chain.tail_samples(), sample_rate))
+                .ok_or("Source insert render length overflow")?;
+            if included(track) {
+                let frames = total_frames
+                    .checked_add(extra)
+                    .and_then(|frames| usize::try_from(frames).ok())
+                    .ok_or("Source insert render length exceeds platform size")?;
+                source_memory.stereo(frames, 1)?;
+            }
+            extra_frames.push(extra);
+        }
+        if scope.is_full() && self.pattern_previews {
+            let preview_start = std::time::Instant::now();
+            self.render_patterns(
+                project,
+                soundfont_path,
+                sample_rate,
+                project.properties.tempo,
+            )?;
+            crate::stage_log::push("pattern previews", preview_start);
+        }
 
         // Split events by source lane. Interpretation runs over the lane
         // project, so its track index is already a lane index.
@@ -1417,14 +1446,6 @@ impl RenderCache {
         // latency in the lane's identity before aligning independent sources.
         let instrument_latencies = lane_latencies.clone();
         let source_insert_stage = crate::stage_log::stage("source insert chains");
-        let extra_frames = source_chains
-            .iter()
-            .map(|chain| {
-                u64::from(chain.latency_samples())
-                    .checked_add(bounded_tail_samples(chain.tail_samples(), sample_rate))
-                    .ok_or("Source insert render length overflow")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let source_transport = project_transport(project, timeline_start, sample_rate);
         crate::source_lanes::process_source_inserts(
             crate::source_lanes::SourceInsertLanes {
@@ -1802,6 +1823,23 @@ impl RenderCache {
         let cancel = self.cancel.clone();
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
+        }
+        let mut mix_memory = PcmBudget::default();
+        let selected_tracks = selection.map_or(self.track_buffers.len(), <[usize]>::len);
+        mix_memory.stereo(layout.render_total, selected_tracks)?;
+        if !self.consume_source_buffers {
+            for samples in self.track_buffers.iter().flatten() {
+                mix_memory.mono(samples.capacity(), 1)?;
+            }
+        }
+        if purpose == GraphMixPurpose::Audio {
+            mix_memory.stereo(layout.render_total, self.aux_buffers.len())?;
+            if selection.is_some() {
+                for samples in self.aux_buffers.values() {
+                    mix_memory.mono(samples.capacity(), 1)?;
+                }
+            }
+            graph.admit_offline_pcm(&mut mix_memory, layout.render_total, stems.as_ref())?;
         }
         let mut track_bufs: Vec<Vec<f32>> = Vec::with_capacity(self.track_buffers.len());
         for (index, buffer) in self.track_buffers.iter_mut().enumerate() {
@@ -2245,6 +2283,11 @@ fn validate_range(project: &Project, request: &RangeRenderRequest) -> Result<usi
         if let Some(index) = tracks.iter().find(|index| **index >= project.tracks.len()) {
             return Err(format!("track {index} out of range"));
         }
+    }
+    let mut memory = PcmBudget::default();
+    memory.stereo(frames, 1)?;
+    if request.stems {
+        memory.stereo(frames, project.tracks.len())?;
     }
     Ok(frames)
 }
