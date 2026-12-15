@@ -35,7 +35,7 @@ master limiter → 32-bit float mix
 
 ## 2. Interpret the arrangement
 
-`Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. Each placement owns an independent performance for each instrument it uses. Passes of that placement share the same notes, controller state, and inserts. Reusing the clip creates separate performances while keeping the same authored preset. A single playlist row can feed several score tracks. In the remaining stages, a track means one of those channels.
+`Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. Each placement owns an independent performance for each instrument it uses. Passes of that placement share one note history, controller state, and insert chain. Reusing the clip creates separate performances while keeping the same authored preset. A single playlist row can feed several score tracks. In the remaining stages, a track means one of those channels.
 
 `oc_engine::interpret` turns the score into a flat timeline. The tempo and meter maps convert musical positions to sample times. The output is a per-track event list at sample-accurate positions. Interpretation schedules events without producing audio. Its cost still depends on the event count and the placement windows.
 
@@ -52,11 +52,13 @@ all the outputs for that block.
 Numbered hosted outputs map to the source's flat stereo pairs. Offline render
 checks the requested pairs against the loaded instrument. Streaming playback
 warns when a requested pair is outside the loaded source's capacity. Named
-ports require a native inventory with display names at score preparation. The
-desktop and CLI currently obtain channel and pair counts from instantiated
-sources. These inventories do not expose display names to authored lowering.
-Hosted parameter lanes require receiver identity and value-domain facts, including
-the value to restore when a lane ends.
+ports use display names from prepared CLAP and direct VST3 sources in desktop
+playback and export and in CLI rendering. Preparation binds a name only when
+its bus occupies one aligned stereo pair. Translated instruments and other
+formats can use numbered outputs where their renderer supports them. Named
+routes require the preparation path to verify the preset state and bus layout.
+Hosted parameter lanes require receiver identity and value-domain facts,
+including the value to restore when a lane ends.
 
 ## 4. Mix through the graph
 

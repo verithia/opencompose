@@ -832,13 +832,13 @@ fn authored_auxiliary_insert_automation_reaches_the_real_cli_render() {
   tempo: 120
 @preset p | source: vst3, plugin: "test.fake.two_bus"
   effects:
-    out(2):
+    out("Bus 2"):
       - gain: factor=0.5
 @clip c
   - i | preset: p
     C4 q
   - i.out2 | routes: [return]
-@clip automation | automation: clip(c).i.out(out2).fx1.factor, hold
+@clip automation | automation: clip(c).i.out("Bus 2").fx1.factor, hold
   @0 0.25
   @1 0.25
 @track t

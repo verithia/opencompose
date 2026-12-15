@@ -62,6 +62,8 @@ pub mod align;
 pub mod analysis;
 pub mod audio_clip;
 pub mod audio_peaks;
+#[cfg(feature = "plugin-host")]
+pub mod authored_routes;
 pub mod automation;
 #[cfg(feature = "plugin-host")]
 pub mod block_source;

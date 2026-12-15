@@ -301,6 +301,22 @@ impl PortCatalog {
         }
     }
 
+    /// Give each active preset insert group one resolved endpoint before
+    /// lowering. An unbound alias could otherwise drop an entire chain.
+    pub(super) fn unresolved_insert_group<'a>(
+        &self,
+        preset: &'a PresetDefinition,
+    ) -> Option<&'a OutputSelector> {
+        let mut seen = BTreeSet::new();
+        preset.effects.iter().find_map(|group| {
+            self.resolve(preset.id, &group.selector)
+                .map_or(Some(&group.selector), |port| {
+                    (port.support == PortSupport::NeedsFacts || !seen.insert(port.id))
+                        .then_some(&group.selector)
+                })
+        })
+    }
+
     /// The insert chain addressed by this resolved endpoint.
     pub fn chain<'a>(
         &self,

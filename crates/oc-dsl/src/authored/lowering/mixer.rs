@@ -468,6 +468,7 @@ pub(super) fn project(
         nodes.push((owner, index, &b.mix));
     }
     let default_mix = OutputMix::default();
+    let mut checked_presets = BTreeSet::new();
     for (source_index, track) in output.tracks.iter_mut().enumerate() {
         let key = &track.name;
         let Some(id) = plan.performance_id(key) else {
@@ -479,6 +480,11 @@ pub(super) fn project(
         let ClipContent::Instrument(c) = &instance.clip.content else {
             unreachable!()
         };
+        if checked_presets.insert(instance.preset.id)
+            && let Some(selector) = catalog.unresolved_insert_group(instance.preset)
+        {
+            return Err(gap(selector.canonical_text(), PlaybackGap::OutputSelector));
+        }
         let selected = catalog
             .selected_outputs(c, instance.id.instrument, instance.preset.id)
             .map_err(|_| gap(instance.label(), PlaybackGap::OutputSelector))?;

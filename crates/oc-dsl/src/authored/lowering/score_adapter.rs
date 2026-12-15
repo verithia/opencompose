@@ -22,6 +22,133 @@ impl Project {
     ) -> Result<score::Project> {
         self.project_score(purpose, capabilities, None, None)
     }
+    /// Build only the native presets needed to bind authored output names.
+    /// Each reusable preset is inspected once for the current projection.
+    pub fn native_output_probes(&self) -> Result<Vec<(PresetId, score::PresetDef)>> {
+        let mut scoped = BTreeSet::new();
+        let mut preset_targets = BTreeSet::new();
+        let mut named = |mix: &OutputMix| {
+            if let AuthoredRoutes::Explicit(routes) = &mix.routes {
+                for route in routes {
+                    if let RouteDestination::Sidechain {
+                        owner:
+                            crate::address::SidechainOwner::Clip {
+                                clip,
+                                instrument,
+                                output: OutputSelector::Port(_),
+                            },
+                        ..
+                    } = &route.destination
+                    {
+                        scoped.insert((clip.clone(), instrument.clone()));
+                    }
+                }
+            }
+        };
+        for bus in &self.buses {
+            named(&bus.mix);
+        }
+        for clip in self.definitions() {
+            match &clip.content {
+                ClipContent::Instrument(content) => {
+                    for part in &content.instruments {
+                        if let Some(mix) = &part.main_mix {
+                            named(mix);
+                        }
+                    }
+                    for output in &content.outputs {
+                        named(&output.mix);
+                    }
+                }
+                ClipContent::Sample(sample) => named(&sample.mix),
+                ClipContent::Automation(_) => {}
+            }
+        }
+        let mut active = BTreeSet::new();
+        for row in self.tracks.iter().filter(|row| !row.muted) {
+            for placement in row.placements.iter().filter(|placement| !placement.muted) {
+                match &placement.content {
+                    PlacedContent::Inline(clip) => {
+                        active.insert(clip.id);
+                    }
+                    PlacedContent::Shared(reference) => {
+                        active.extend(reference.id);
+                    }
+                }
+            }
+        }
+        for clip in self.definitions().filter(|clip| active.contains(&clip.id)) {
+            let ClipContent::Automation(lane) = &clip.content else {
+                continue;
+            };
+            if !matches!(lane.target.output_selector(), Some(OutputSelector::Port(_))) {
+                continue;
+            }
+            match &lane.target {
+                Address::ClipOutputEffect {
+                    clip, instrument, ..
+                }
+                | Address::ClipMix {
+                    clip,
+                    instrument: Some(instrument),
+                    ..
+                } => {
+                    scoped.insert((clip.clone(), instrument.clone()));
+                }
+                Address::PresetOutputEffect { preset, .. } => {
+                    preset_targets.insert(preset.as_str());
+                }
+                _ => {}
+            }
+        }
+        let presets: BTreeMap<_, _> = self
+            .presets
+            .iter()
+            .map(|def| (def.name.as_str(), def))
+            .collect();
+        let mut probes = BTreeMap::new();
+        let limits = crate::source_map::SourceLimits::default();
+        let mut budget = Budget {
+            work: limits.max_index_entries,
+            payload: limits.document.max_decoded_bytes,
+        };
+        for clip in self.definitions().filter(|clip| active.contains(&clip.id)) {
+            let ClipContent::Instrument(content) = &clip.content else {
+                continue;
+            };
+            let configured: BTreeSet<_> = content
+                .outputs
+                .iter()
+                .filter_map(|o| {
+                    matches!(o.selector, OutputSelector::Port(_)).then_some(o.instrument)
+                })
+                .collect();
+            for part in &content.instruments {
+                let Some(&def) = presets.get(part.preset.as_str()) else {
+                    continue;
+                };
+                if matches!(
+                    def.source,
+                    PresetSource::Device {
+                        kind: DeviceKind::Clap | DeviceKind::Vst3,
+                        ..
+                    }
+                ) && (configured.contains(&part.id)
+                    || preset_targets.contains(def.name.as_str())
+                    || scoped.contains(&(clip.name.clone(), part.name.clone()))
+                    || def
+                        .effects
+                        .iter()
+                        .any(|group| matches!(group.selector, OutputSelector::Port(_))))
+                    && let std::collections::btree_map::Entry::Vacant(entry) = probes.entry(def.id)
+                {
+                    entry.insert(preset(&def.name, def, ScorePurpose::Playback, &mut budget)?);
+                }
+            }
+        }
+        Ok(probes.into_iter().collect())
+    }
+
     /// Keep the complete source performance and record its authored owners
     /// alongside the score. Validation precedes publication of either part.
     pub fn lower_with_contributions(&self) -> Result<ExportScore> {

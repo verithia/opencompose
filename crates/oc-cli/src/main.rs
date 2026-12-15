@@ -1301,7 +1301,7 @@ fn run() -> Result<()> {
             } else {
                 ScorePurpose::Playback
             };
-            let (mut project, _) = project::render(&input, purpose)?;
+            let (mut project, _) = project::render(&input, purpose, sample_rate)?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -1637,7 +1637,8 @@ fn run() -> Result<()> {
             soundfont,
             sample_rate,
         } => {
-            let (mut project, document) = project::render(&input, ScorePurpose::FullPerformance)?;
+            let (mut project, document) =
+                project::render(&input, ScorePurpose::FullPerformance, sample_rate)?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -2717,9 +2718,16 @@ fn export_midi_file(
     if json_report {
         println!("{}", serde_json::to_string_pretty(&result.report)?);
     } else {
+        let stream_count = result
+            .report
+            .written
+            .iter()
+            .map(|track| track.smf_track)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         println!(
             "Exported {} track(s), {} note(s) → {} ({} bytes)",
-            result.report.written.len(),
+            stream_count,
             result
                 .report
                 .written

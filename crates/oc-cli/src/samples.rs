@@ -382,12 +382,17 @@ pub fn apply(
 
 /// The engine's tune coordinates are relative to the measured window.
 /// Only a single untrimmed, unwarped placement shares original-file time.
-pub fn render(project: &Project, purpose: ScorePurpose) -> Result<ast::Project> {
+pub fn render(
+    project: &Project,
+    purpose: ScorePurpose,
+    capabilities: &oc_dsl::authored::validation::Capabilities,
+) -> Result<ast::Project> {
+    let lower = |project: &Project| Ok(project.lower_with_capabilities(purpose, capabilities)?);
     if !project
         .definitions()
         .any(|c| matches!(&c.content,ClipContent::Sample(s) if s.tune.is_some()))
     {
-        return Ok(project.lower_for(purpose)?);
+        return lower(project);
     }
     let mut playback = project.clone();
     let mut tunes = Vec::new();
@@ -433,7 +438,7 @@ pub fn render(project: &Project, purpose: ScorePurpose) -> Result<ast::Project> 
         }
         tunes.push((instance_key(&c.name, "sample"), tune(&c.name, &settings)));
     }
-    let mut score = playback.lower_for(purpose)?;
+    let mut score = lower(&playback)?;
     let mut clips = HashMap::new();
     for clip in score.audio_clips_mut() {
         clips

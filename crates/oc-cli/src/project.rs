@@ -75,7 +75,11 @@ pub fn read(input: &Path) -> Result<Project> {
     checked(&bytes(input)?)
 }
 
-pub fn render(input: &Path, purpose: ScorePurpose) -> Result<(ast::Project, Option<Project>)> {
+pub fn render(
+    input: &Path,
+    purpose: ScorePurpose,
+    sample_rate: Option<u32>,
+) -> Result<(ast::Project, Option<Project>)> {
     let data = bytes(input)?;
     if data.starts_with(b"OCPC") || (!data.is_empty() && b"OCPC".starts_with(&data)) {
         return Ok((
@@ -83,10 +87,21 @@ pub fn render(input: &Path, purpose: ScorePurpose) -> Result<(ast::Project, Opti
             None,
         ));
     }
-    let project = checked(&data)?;
-    let score = crate::samples::render(&project, purpose)?;
-    declared_media(&project, &score, input)?;
-    Ok((score, Some(project)))
+    let document = authored::parse_bytes(&data, Default::default())?;
+    let rate = sample_rate
+        .or_else(|| {
+            document
+                .project
+                .export
+                .and_then(|settings| settings.sample_rate)
+        })
+        .unwrap_or(44_100);
+    let caps = oc_engine::authored_routes::capabilities(&document.project, rate, Some(root(input)))
+        .map_err(anyhow::Error::msg)?;
+    diagnostics::require_valid(&authored::validation::validate_with(&document, &caps))?;
+    let score = crate::samples::render(&document.project, purpose, &caps)?;
+    declared_media(&document.project, &score, input)?;
+    Ok((score, Some(document.project)))
 }
 
 pub fn canonical(project: &Project) -> Result<String> {
@@ -266,9 +281,11 @@ fn preflight(document: &Project, project: &ast::Project, input: &Path) -> Result
 }
 
 pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
+    let caps = oc_engine::authored_routes::capabilities(document, 48_000, Some(root(input)))
+        .map_err(anyhow::Error::msg)?;
     preflight(
         document,
-        &crate::samples::render(document, ScorePurpose::Playback)?,
+        &crate::samples::render(document, ScorePurpose::Playback, &caps)?,
         input,
     )
 }

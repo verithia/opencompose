@@ -529,13 +529,13 @@ fn authored_auxiliary_insert_automation_reaches_the_streaming_graph() {
   tempo: 120
 @preset p | source: vst3, plugin: "test.fake.two_bus_unity"
   effects:
-    out(2):
+    out("Bus 2"):
       - gain: factor=0.5
 @clip c
   - i | preset: p
     C4 q
-  - i.out2 | routes: [return]
-@clip automation | automation: clip(c).i.out(out2).fx1.factor, hold
+  - i."Bus 2" | routes: [return]
+@clip automation | automation: clip(c).i.out("Bus 2").fx1.factor, hold
   @0 0.25
   @1 0.25
 @track t
@@ -545,10 +545,28 @@ fn authored_auxiliary_insert_automation_reaches_the_streaming_graph() {
             .into(),
     )
     .unwrap();
-    assert!(candidate.document.playback_gap.is_none());
+    assert!(candidate.document.playback_gap.is_some());
+    let root = tempfile::tempdir().unwrap();
+    let app = crate::state::AppState::new();
+    {
+        let mut inner = app.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            root.path().join("aux.ocp"),
+            candidate,
+            true,
+        )
+        .unwrap();
+    }
+    let prepared = crate::commands::plugin_host::prepare_clap_playback(&app).unwrap();
+    assert!(prepared.matches(&app.lock_inner()));
+    let offline =
+        crate::commands::capture_offline_snapshot(&app, None, &Default::default()).unwrap();
+    assert_eq!(prepared.project, offline.project);
     let mut state = super::RenderState::new(48_000);
     state
-        .load_project(&candidate.score, PathBuf::new())
+        .load_project(&prepared.project, PathBuf::new())
         .unwrap();
     assert_eq!(state.renderers[0].output_ports().len(), 2);
     assert_eq!(state.source_outputs[0].aux_pairs(), &[1]);
