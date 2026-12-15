@@ -1,7 +1,8 @@
-import { onCleanup, onMount } from "solid-js";
+import { createSignal, onCleanup, onMount } from "solid-js";
 import { Portal } from "solid-js/web";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
+import { useDocumentDraft } from "../stores/documentAdmission";
 import type { LabelEdit } from "../stores/projectApi";
 import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
 import { COLOUR_PALETTE } from "../utils/colourPalette";
@@ -19,6 +20,9 @@ export interface RenameTarget {
 /** The field stays legible even when the selected use spans only a few pixels. */
 export function InlineTimelineName(props: { target: RenameTarget; close: () => void }) {
   let input!: HTMLInputElement;
+  const [draft, setDraft] = createSignal(props.target.initial);
+  const changed = () => draft() !== props.target.initial;
+  useDocumentDraft(() => changed() ? draft() : undefined);
   function cancel(restore: boolean) {
     const anchor = props.target.anchor;
     props.close();
@@ -52,13 +56,16 @@ export function InlineTimelineName(props: { target: RenameTarget; close: () => v
   });
   return <Portal>
     <input ref={input} class="timeline-label-input" aria-label={props.target.title}
-      required value={props.target.initial} onInput={() => {
+      required value={props.target.initial} readOnly={store.documentLoadPending} onInput={() => {
+        setDraft(input.value);
         input.removeAttribute("aria-invalid");
         input.setCustomValidity("");
       }}
-      onBlur={() => cancel(false)} onKeyDown={e => {
+      onBlur={() => {
+        if (!store.documentDecisionActive() && !changed()) cancel(false);
+      }} onKeyDown={e => {
         e.stopPropagation();
-        if (e.isComposing) return;
+        if (e.isComposing || store.documentDecisionActive()) return;
         if (e.key === "Escape") {
           e.preventDefault();
           cancel(true);

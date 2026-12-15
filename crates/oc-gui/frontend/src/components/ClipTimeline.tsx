@@ -1,8 +1,8 @@
 import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
 import { peaksMissing } from "../stores/audioPeaks";
-import { holdDockDraft, useDockDraft } from "../stores/dockDrafts";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
+import { holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
 import { panelStore } from "../stores/panels";
 import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
@@ -91,7 +91,7 @@ export function ClipTimeline() {
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
   const [rename, setRename] = createSignal<RenameTarget>();
   const [menuOpener, setMenuOpener] = createSignal<ClipRowPlacement>();
-  useDockDraft(() => !!prompt() || !!dragging() || !!rename());
+  useDocumentDraft(() => prompt() ?? rename(), "terminal");
   // Menus and their inputs move focus away from the button. On close they clear their
   // state before restoring focus, so keep the opener through that handoff.
   createEffect(() => {
@@ -201,7 +201,7 @@ export function ClipTimeline() {
     const x = cursor() * scale() - viewport.scrollLeft;
     if (x < 0 || x > available()) viewport.scrollLeft += x - available() / 6;
   });
-  const blocked = () => terminalEditing() || store.documentLoadPending || !!store.dslDraft() ||
+  const blocked = () => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending || !!store.dslDraft() ||
     pendingOwner() === store.documentIdentity().generation;
   async function edit(id: number | { track: number }, run: () => Promise<boolean>) {
     if (blocked()) return;
@@ -213,7 +213,6 @@ export function ClipTimeline() {
     const moved = (event: FocusEvent) => { if (event.relatedTarget) restore = false; };
     opener?.addEventListener("focusout", moved);
     setPendingOwner(generation);
-    const release = holdDockDraft(() => generation === store.documentIdentity().generation);
     try {
       if (!await run() || !restore || opener?.isConnected || !viewport.isConnected ||
         document.activeElement !== document.body || generation !== store.documentIdentity().generation ||
@@ -233,7 +232,6 @@ export function ClipTimeline() {
     catch (err) { if (generation === store.documentIdentity().generation) store.setError(String(err)); }
     finally {
       opener?.removeEventListener("focusout", moved);
-      release();
       setPendingOwner(owner => owner === generation ? undefined : owner);
     }
   }
@@ -269,6 +267,7 @@ export function ClipTimeline() {
     cancel?.();
     if (!p) setSeeking(start);
     else setDragging(p);
+    const releaseDrag = p ? holdDocumentWrite(() => generation === store.documentIdentity().generation) : undefined;
     cancel = beginPointerDrag({
       element: e.currentTarget, pointerId: e.pointerId,
       onMove(x, y) {
@@ -279,20 +278,23 @@ export function ClipTimeline() {
         setGhost(dropTarget(x, y));
       },
       onEnd(committed, release) {
+        cancel = undefined;
         if (owner !== undefined) endBlockGesture(owner);
         setDragging(undefined);
         setGhost(undefined);
         setSeeking(undefined);
-        if (!committed || !release || !current()) return;
-        if (!p) { void store.seek(at(release.clientX)); return; }
-        if (owner === undefined) return;
-        // Pointer capture can deliver a release after scrolling or crossing
-        // a row boundary without another move. The ghost is only a preview.
-        const end = dropTarget(release.clientX, release.clientY);
-        if (!end || (row?.id === end.row && p.start === end.start)) return;
-        // Vertical motion must preserve the source expression, including exact time.
-        const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
-        if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));
+        try {
+          if (!committed || !release || !current()) return;
+          if (!p) { void store.seek(at(release.clientX)); return; }
+          if (owner === undefined) return;
+          // Pointer capture can deliver a release after scrolling or crossing
+          // a row boundary without another move. The ghost is only a preview.
+          const end = dropTarget(release.clientX, release.clientY);
+          if (!end || (row?.id === end.row && p.start === end.start)) return;
+          // Vertical motion must preserve the source expression, including exact time.
+          const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
+          if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));
+        } finally { releaseDrag?.(); }
       },
     });
   }

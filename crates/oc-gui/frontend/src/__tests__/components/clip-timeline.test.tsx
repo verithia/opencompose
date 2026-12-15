@@ -8,6 +8,7 @@ import { gridDivision } from "../../stores/grid";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { ClipEditor } from "../../components/ClipEditor";
+import { Toolbar } from "../../components/Toolbar";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { TooltipLayer } from "../../components/Tooltip";
 
@@ -494,6 +495,28 @@ it("keeps the keyboard rename local, cancels on Escape and restores focus after 
   }
   expect(labels()).toEqual([{ base, edit: { action: "placement_name", id: 6, name: "Bridge" } }]);
   expect(store.selectedPlacementId()).toBe(6);
+});
+
+it("retains the typed placement label when Open moves focus and is cancelled", async () => {
+  render(() => <><Toolbar /><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.keyDown(placement(6), { key: "F10", shiftKey: true });
+  fireEvent.click(await screen.findByRole("menuitem", { name: i18n.t("arrangement.placementLabel") }));
+  const field = screen.getByRole("textbox", { name: i18n.t("arrangement.placementLabel") });
+  fireEvent.input(field, { target: { value: "Bridge" } });
+  const open = screen.getByLabelText(i18n.t("toolbar.openFile"));
+  open.focus();
+  expect(field).toBeInTheDocument();
+  field.focus();
+  fireEvent.click(open);
+  const prompt = await screen.findByRole("dialog", { name: i18n.t("dialog.unsavedTitle") });
+  expect(prompt.querySelector(".quit-btn-save")).toBeDisabled();
+  fireEvent.click(prompt.querySelector(".quit-btn-cancel")!);
+  await waitFor(() => expect(store.documentDecisionActive()).toBe(false));
+  expect(field).toHaveFocus();
+  expect(field).toHaveValue("Bridge");
+  expect(labels()).toEqual([]);
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(labels()).toEqual([{ base, edit: { action: "placement_name", id: 6, name: "Bridge" } }]));
 });
 
 it("identifies the shared clip before a keyboard colour change without forking the placement", async () => {

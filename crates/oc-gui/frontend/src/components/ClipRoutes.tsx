@@ -4,6 +4,7 @@ import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
 import { resolveBinding } from "../stores/keymap";
 import { store } from "../stores/project";
+import { useDocumentDraft } from "../stores/documentAdmission";
 import type { BusTarget, ClipScope, OutputAction } from "../stores/projectApi";
 import { destination, level, port } from "../utils/clipInfo";
 import { outputEffects, portKey, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
@@ -39,10 +40,11 @@ export function ClipRoutes(props: Props) {
   let mix!: HTMLDivElement;
   let live = true;
   onCleanup(() => { live = false; });
-  const same = () => store.authored() === source && !store.documentLoadPending && !store.dslDraft() && !store.loading();
+  const same = () => store.authored() === source && !store.dslDraft();
   const currentIntent = (target: Intent) => same() && target.scope === props.scope && target.path === store.filePath()
     && target.revision === store.documentRevision() && target.generation === store.documentIdentity().generation;
-  const blocked = () => terminalEditing() || !live || props.noteEditing || !same() || store.selectedPlacementId() !== placement.id || pending();
+  const blocked = () => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending || store.loading() ||
+    !live || props.noteEditing || !same() || store.selectedPlacementId() !== placement.id || pending();
   const close = () => { setIntent(undefined); setError(""); };
   createEffect(() => {
     const target = intent();
@@ -146,6 +148,7 @@ function pickerNavigation(event: KeyboardEvent) {
 function RoutePicker(props: PickerProps) {
   const id = createUniqueId();
   const [query, setQuery] = createSignal("");
+  useDocumentDraft(() => query() || undefined);
   const [index, setIndex] = createSignal(0);
   const [creating, setCreating] = createSignal(false);
   let root!: HTMLDivElement;
@@ -208,7 +211,7 @@ function RoutePicker(props: PickerProps) {
           <header>
             <input type="search" role="combobox" value={query()} aria-expanded="true" aria-controls={id}
               aria-activedescendant={matches().length ? id + "-" + index() : undefined}
-              aria-label={t("routing.targetLabel")} placeholder={t("plugin.searchPlaceholder")} readOnly={pending()}
+              aria-label={t("routing.targetLabel")} placeholder={t("plugin.searchPlaceholder")} readOnly={pending() || store.documentLoadPending}
               onInput={e => { setQuery(e.currentTarget.value); setIndex(0); props.clearError(); }} onKeyDown={keydown} />
             <button type="button" aria-label={t("routing.createBus")} disabled={pending()}
               onClick={() => { props.clearError(); setCreating(true); }}>{t("routing.addBusButton")}</button>
@@ -249,6 +252,7 @@ function NewBus(props: PickerProps & {
   // An unconfigured output already feeds Master. Replace that path by
   // default so a first bus does not double the signal at the final mix.
   const [mode, setMode] = createSignal(props.intent.index ?? (implicit ? 0 : -1));
+  useDocumentDraft(createMemo(() => [draft(), mode()]));
   const name = () => draft().trim();
   const issue = createMemo(() => {
     if (!draft()) return "";
@@ -276,7 +280,7 @@ function NewBus(props: PickerProps & {
     <strong>{props.label} · <span id={props.scopeId}>{props.scopeLabel}</span></strong>
     <span>{t("clipEditor.projectBus")} → {destination("Master")}</span>
     <label>{t("routing.newBusName")}
-      <input type="text" ref={field} value={draft()} aria-invalid={!!issue()} readOnly={pending()}
+      <input type="text" ref={field} value={draft()} aria-invalid={!!issue()} readOnly={pending() || store.documentLoadPending}
         onInput={e => { setDraft(e.currentTarget.value); props.clearError(); }} onKeyDown={e => {
           if (e.key !== "Enter" || !pickerNavigation(e)) return;
           e.preventDefault();

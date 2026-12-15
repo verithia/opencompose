@@ -1,7 +1,7 @@
 import { createRollZoom } from "./ClipRollZoom";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
-import { holdDockDraft, useDockDraft } from "../stores/dockDrafts";
+import { holdDocumentWrite } from "../stores/documentAdmission";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
@@ -129,7 +129,6 @@ export function ClipRoll(props: Props) {
   let grid!: HTMLDivElement;
   let add!: HTMLButtonElement;
   let cancel: (() => void) | undefined;
-  useDockDraft(() => !!cancel);
   const zoom = createRollZoom(() => ({ viewport, grid, lanes }), () => roll().end, () => cancel?.());
   const defaultLane = () => roll().pads[0] ?? 60;
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[aria-pressed=true]");
@@ -170,14 +169,13 @@ export function ClipRoll(props: Props) {
     onCleanup(stop);
   });
   async function commit(change: ClipNoteChange) {
-    if (blocked()) return;
+    if (blocked() || store.documentDecisionActive()) return;
     const before = context();
     let latest = before;
     const opener = document.activeElement;
     const panel = viewport.closest(".ce-performance");
     let restore = false;
     setPending(before.generation);
-    const release = holdDockDraft(() => before.generation === store.documentIdentity().generation);
     try {
       const ok = await store.scopedEdit(before.revision, async base => {
         const next = await editClipNote(base, {
@@ -210,11 +208,11 @@ export function ClipRoll(props: Props) {
         if (events[index]) select({ event: events[index].id, member: note.member });
       }
       insert(undefined);
+      setPending(active => active === before.generation ? undefined : active);
       if (restore && (document.activeElement === opener || document.activeElement === document.body)) focusNote();
     } catch (error) {
       if (context() === before) store.setError((error as { message?: string })?.message ?? String(error));
     } finally {
-      release();
       setPending(active => active === before.generation ? undefined : active);
     }
   }
@@ -282,7 +280,7 @@ export function ClipRoll(props: Props) {
     if (lane != null) return { lane, q: (x - rect.left) / rect.width * roll().end };
   }
   function gesture(e: PointerEvent & { currentTarget: HTMLButtonElement }, note: Note) {
-    if (e.button !== 0 || isSecondaryClick(e) || blocked()) return;
+    if (e.button !== 0 || isSecondaryClick(e) || blocked() || store.documentDecisionActive()) return;
     select(note);
     insert(undefined);
     e.currentTarget.focus({ preventScroll: true });
@@ -307,13 +305,17 @@ export function ClipRoll(props: Props) {
       if (start !== note.start) patch.start = snapped(start);
       if (Object.keys(patch).length) return { lane: to.lane, start, duration: note.duration, patch };
     };
+    cancel?.();
+    const releaseDrag = holdDocumentWrite(() => before.generation === store.documentIdentity().generation);
     cancel = beginPointerDrag({ element: e.currentTarget, pointerId: e.pointerId, cursor: resize ? "ew-resize" : "move",
       onMove: (x, y) => preview(proposal(x, y)),
       onEnd(committed, release) {
         cancel = undefined;
         preview(undefined);
-        const final = committed && release && proposal(release.clientX, release.clientY);
-        if (final) update(note, final.patch);
+        try {
+          const final = committed && release && proposal(release.clientX, release.clientY);
+          if (final) update(note, final.patch);
+        } finally { releaseDrag(); }
       },
     });
   }

@@ -2,7 +2,7 @@
 import { createEffect, createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { store } from "./project";
+import { store, type DocumentDecision } from "./project";
 
 interface ProjectOpenRequest { id: number; path: string }
 function request(value: unknown): ProjectOpenRequest | null {
@@ -29,10 +29,18 @@ export async function hasQueuedProject(): Promise<boolean> {
 }
 
 /** Register before startup completes; consume only afterward, with acknowledgment. */
-export function mountOsProjectOpen(startupReady: Promise<unknown>, blocked: () => boolean = () => false): () => void {
+export function mountOsProjectOpen(startupReady: Promise<unknown>, modal: () => boolean = () => false): () => void {
+  const blocked = () => modal() || store.documentDecisionPending();
   const [ready, setReady] = createSignal(false);
   let alive = true, running = false, rerun = false;
   let unlisten: (() => void) | undefined;
+  let held: DocumentDecision | null = null;
+  let handled: number | undefined;
+  async function acknowledge(id: number) {
+    await invoke("acknowledge_project_open_request", { id });
+    handled = undefined;
+  }
+
   const drain = async () => {
     rerun = true;
     if (running || !ready() || blocked()) return;
@@ -43,13 +51,27 @@ export function mountOsProjectOpen(startupReady: Promise<unknown>, blocked: () =
         while (alive && !blocked()) {
           const pending = await peek();
           if (!pending || !alive || blocked()) break;
+          if (handled === pending.id) {
+            await acknowledge(pending.id);
+            continue;
+          }
+          const owner = store.beginDocumentDecision();
+          if (!owner) break;
+          held = owner;
           try {
             // Duplicate delivery of the current document is only a focus request.
-            if ((pending.path !== store.filePath() || !store.authored()) && await store.confirmDiscardChanges() && alive) {
-              await store.openFile(pending.path);
+            if ((pending.path !== store.filePath() || !store.authored()) &&
+                await store.confirmDiscardChanges(owner) && alive) {
+              await store.openFile(pending.path, "clip", owner);
             }
           } finally {
-            if (alive) await invoke("acknowledge_project_open_request", { id: pending.id });
+            try {
+              handled = pending.id;
+              if (alive) await acknowledge(pending.id);
+            } finally {
+              held = null;
+              owner.release();
+            }
           }
         }
       } while (alive && rerun && !blocked());
@@ -65,5 +87,9 @@ export function mountOsProjectOpen(startupReady: Promise<unknown>, blocked: () =
     if (alive) store.setError(String(error));
   });
   createEffect(() => { if (ready() && !blocked()) void drain(); });
-  return () => { alive = false; unlisten?.(); };
+  return () => {
+    alive = false;
+    unlisten?.();
+    held?.release();
+  };
 }

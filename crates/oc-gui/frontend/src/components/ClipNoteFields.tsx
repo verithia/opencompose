@@ -1,5 +1,5 @@
-import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { useDockDraft } from "../stores/dockDrafts";
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { useDocumentDraft } from "../stores/documentAdmission";
 import { i18n } from "../stores/i18n";
 import type { ClipNoteChange, ClipNoteUpdate } from "../stores/projectApi";
 import { midiNoteName } from "../utils/keyswitches";
@@ -36,7 +36,7 @@ export function ClipNoteFields(props: {
     gate() !== initial.gate || velocity() !== (initial.velocity?.toString() ?? "");
   createEffect(() => props.onDirty(draft()));
   onCleanup(() => props.onDirty(false));
-  useDockDraft(draft);
+  useDocumentDraft(createMemo(() => draft() ? [key(), start(), gate(), velocity()] : undefined));
   let form!: HTMLFormElement;
   onMount(() => { if (!props.selected) form.querySelector<HTMLElement>("input, select")?.focus(); });
   const quarters = (s: string) => /^\d+(?:[./]\d+)?$/.test(s.trim()) ? s.trim() + "q" : s.trim();

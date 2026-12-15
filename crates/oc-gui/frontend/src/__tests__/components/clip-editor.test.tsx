@@ -353,6 +353,21 @@ it.each([true, false])("keeps later navigation when a pending deletion retains a
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
 
+it("returns focus to Insert after deleting the last drum event", async () => {
+  render(() => <ClipEditor />);
+  fireEvent.click(button(/^Groove/));
+  const rim = button(/^Rim ·/);
+  rim.focus();
+  const finish = delayNoteEdit();
+  fireEvent.keyDown(rim, { key: "Delete" });
+  expect(edits()[0].request.change).toEqual({ action: "delete", event_id: 23 });
+  const next = fixture(2);
+  next.authored.project.clips[0].content.Instrument.instruments[1].events.length = 0;
+  await finish(next);
+  expect(button(/^Insert note$/)).toBeEnabled();
+  expect(button(/^Insert note$/)).toHaveFocus();
+});
+
 it("keeps keyboard focus on a newly chosen instrument while an earlier note edit completes", async () => {
   render(() => <ClipEditor />);
   localScope();

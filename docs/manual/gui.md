@@ -655,6 +655,15 @@ open request. Opening the current clip file again only brings its window forward
 keeps your edits. Requests that arrive while the app is starting or another
 dialog is open wait until the document can answer them safely.
 
+An unfinished note, name, or tempo or meter field can open the same prompt
+even when the project file is current. **Save** writes the project. Apply the
+field in its editor to include it. If only an unfinished field remains,
+choose **Cancel** to keep editing or **Don’t Save** to continue without it.
+If the project still needs a filename, finish the field before the first save.
+An operating-system open request waits for a submitted edit to finish. If a
+connected terminal session asks to edit while the desktop holds draft input,
+apply or cancel that input before retrying from the terminal.
+
 Closing the last document window quits the app after the same unsaved-work
 choice. Hiding or minimizing the window keeps the project and the playback
 session in the running app; on macOS, clicking the Dock icon brings the window

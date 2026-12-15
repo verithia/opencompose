@@ -2,6 +2,7 @@ import { createComputed, createRoot, createSignal } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
 import { dialogOpen } from "./dialog";
+import { holdDocumentWrite } from "./documentAdmission";
 import { store } from "./project";
 import { log } from "./log";
 import { i18n } from "./i18n";
@@ -11,13 +12,6 @@ const [attachedGeneration, setAttachedGeneration] = createSignal<number>();
 export const terminalAttached = () => attachedGeneration() === store.documentIdentity().generation;
 const setTerminalAttached = (attached: boolean) =>
   setAttachedGeneration(attached ? store.documentIdentity().generation : undefined);
-
-// A clock submission may outlive the toolbar that initiated it.
-const clockDrafts = new Set<() => boolean>();
-export function holdClockDraft(active: () => boolean) {
-  clockDrafts.add(active);
-  return () => { clockDrafts.delete(active); };
-}
 
 type Check = TerminalEditStamp & { reply: string };
 
@@ -57,6 +51,8 @@ function current() {
   return owner;
 }
 export const terminalEditing = () => !!current();
+// The protocol owns the writer until its acknowledgement and publication settle.
+holdDocumentWrite(terminalEditing);
 export const terminalRefreshNeeded = () => !!current()?.retry;
 
 async function refresh(owner: Grant) {
@@ -126,8 +122,7 @@ async function answer(request: Check, ready: boolean) {
   if (pending?.request.reply === reply) return;
   const live = store.clockTarget();
   const accept = ready && !pending && validStamp(request) && live.document_start === request.document_start &&
-    live.content_epoch === request.content_epoch && store.acceptsTerminalEdit(request.revision) &&
-    ![...clockDrafts].some(active => active());
+    live.content_epoch === request.content_epoch && store.acceptsTerminalEdit(request.revision);
   if (!accept) {
     try { await terminalEditAnswer(reply, false); }
     catch (error) { log.warn("project", String(error)); }
